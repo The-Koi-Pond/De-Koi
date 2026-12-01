@@ -63,6 +63,10 @@ const castMemberSchema = z.object({
   fear: text(240),
   secret: text(320),
   towardPlayer: text(240),
+  towardCast: z
+    .array(z.object({ castId: modelId, text: text(200) }))
+    .max(6)
+    .default([]),
   ladder: z
     .array(z.object({ looksLike: text(240), opensNext: text(240) }))
     .max(5)
@@ -234,6 +238,8 @@ export const storedCampaignSchema = z.object({
         fear: storedText,
         secret: storedText,
         towardPlayer: storedText,
+        // Campaigns built before cast relations have none.
+        towardCast: z.array(z.object({ castId: storedText, text: storedText })).default([]),
         ladder: z.array(z.object({ looksLike: storedText, opensNext: storedText })),
       }),
     ),

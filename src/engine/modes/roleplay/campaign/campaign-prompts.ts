@@ -135,7 +135,7 @@ export const BIBLE_SHAPE = `{
   "truth": "what is really going on, for the GM only (max 150 words)",
   "keyTruths": [{ "id": "short-id", "text": "one thing the player can discover" }],
   "tableRules": "max 120 words, written to the narrator, specific to THIS campaign: tone, how consequences work here, how intimacy is handled, what the narrator never does",
-  "cast": [{ "id": "short-id", "name": "", "role": "", "want": "", "fear": "", "secret": "", "towardPlayer": "how they treat the player at first, knowing only what they would really know of them in the fiction", "ladder": [{ "looksLike": "this stage of closeness in play", "opensNext": "what has to happen for the next stage" }] }],
+  "cast": [{ "id": "short-id", "name": "", "role": "", "want": "", "fear": "", "secret": "", "towardPlayer": "how they treat the player at first, knowing only what they would really know of them in the fiction", "towardCast": [{ "castId": "another cast member's id", "text": "how they treat that person when both are in the room" }], "ladder": [{ "looksLike": "this stage of closeness in play", "opensNext": "what has to happen for the next stage" }] }],
   "endings": [{ "id": "short-id", "condition": "when it happens, in terms of what the player did", "tone": "" }]
 }`;
 
@@ -165,6 +165,7 @@ export function bibleMessages(
         "Step 1 of 3: the campaign bible.",
         `- Each new cast member's first name starts with one of these letters, a different letter for each where there are enough: ${letters.join(", ")}. The player's own characters keep their names.`,
         "- 2 to 5 cast members (more only if the ask needs a crowd). Characters the relationship focus is about get a ladder of 3-5 stages; others get an empty ladder.",
+        "- Each cast member gets towardCast lines for the one to three other cast members they have the most going on with: what anyone watching the two together would see (who needles whom, who owes whom, who goes quiet around whom, who they show off for). One-directional, so the two sides can differ. Concrete and specific to these two people. Nothing from secret, and nothing that gives away the truth.",
         "- 1 to 3 key truths the player can discover.",
         "- 2 to 4 endings that differ in what they mean, each reached by the player's own choices. No ending is just 'you lose'.",
         "Respond with only one JSON object in this exact shape:",

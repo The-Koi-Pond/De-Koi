@@ -103,10 +103,26 @@ function uniqueById<T extends { id: string }>(items: readonly T[]): T[] {
   return items.filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true)));
 }
 
+/** Keeps one relation per other cast member, dropping ones aimed at themselves or at someone not in the cast. */
+function cleanCastRelations(cast: CampaignBible["cast"]): CampaignBible["cast"] {
+  const castIds = new Set(cast.map((member) => member.id));
+  return cast.map((member) => {
+    const seen = new Set<string>();
+    return {
+      ...member,
+      towardCast: member.towardCast.filter((relation) => {
+        if (relation.castId === member.id || !castIds.has(relation.castId) || seen.has(relation.castId)) return false;
+        seen.add(relation.castId);
+        return true;
+      }),
+    };
+  });
+}
+
 /** The plan to store: the bible plus the reviewed situations, with every dangling reference removed. */
 export function assemblePlan(bible: CampaignBible, draft: CampaignSituations): CampaignPlan {
   const truthIds = new Set(bible.keyTruths.map((truth) => truth.id));
-  const cast = uniqueById(bible.cast);
+  const cast = cleanCastRelations(uniqueById(bible.cast));
   const clues = uniqueById(draft.clues).filter((clue) => truthIds.has(clue.truthId));
   const situations = uniqueById(draft.situations);
   return {
