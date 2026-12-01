@@ -61,6 +61,7 @@ function campaign(overrides: Partial<RoleplayCampaignState> = {}): RoleplayCampa
           fear: "the sea",
           secret: "he helped",
           towardPlayer: "wary",
+          towardCast: [],
           ladder: [
             { looksLike: "short answers", opensNext: "the player keeps a promise" },
             { looksLike: "jokes", opensNext: "the player shares a secret" },
@@ -370,6 +371,92 @@ describe("campaign prompt block", () => {
 
     expect(block("I climb to the lamp room.", 20)).toContain("coming back after a break of about 20 hours");
     expect(block("I climb to the lamp room.", 72)).toContain("about 3 days");
+  });
+
+  it("shows how the present cast treat each other only when both are in the room", () => {
+    const base = campaign();
+    const ivo = { ...base.plan.cast[0]!, towardCast: [{ castId: "mara", text: "goes quiet when she talks" }] };
+    const mara = {
+      ...ivo,
+      id: "mara",
+      name: "Mara",
+      towardCast: [
+        { castId: "ivo", text: "needles him about the boat." },
+        { castId: "ghost", text: "nobody here" },
+      ],
+    };
+    const withCast = (present: string[]) =>
+      campaign({
+        plan: {
+          ...base.plan,
+          cast: [ivo, mara],
+          situations: base.plan.situations.map((s) => (s.id === "arrival" ? { ...s, present } : s)),
+        },
+      });
+    const block = (present: string[], latestUserInput = "I climb to the lamp room.") =>
+      buildCampaignContext({
+        chatId: "c1",
+        chatMode: "roleplay",
+        metadata: { roleplayCampaign: withCast(present) },
+        messages: [opening],
+        latestUserInput,
+      })!.block;
+
+    const both = block(["ivo", "mara"]);
+    expect(both).toContain("Between them (how it shows when they share the room):");
+    expect(both).toContain("- Ivo toward Mara: goes quiet when she talks.");
+    expect(both).toContain("- Mara toward Ivo: needles him about the boat.");
+    expect(both).not.toContain("nobody here");
+    expect(both).toContain("in the room with each other");
+
+    const alone = block(["ivo"]);
+    expect(alone).not.toContain("Between them");
+    expect(alone).not.toContain("in the room with each other");
+
+    const lost = block(["ivo", "mara"], "wait, who is that?");
+    expect(lost).toContain("Between them");
+    expect(lost).not.toContain("in the room with each other");
+  });
+
+  it("keeps every present cast member's first relation when a big scene hits the cap", () => {
+    const base = campaign();
+    const ids = ["a", "b", "c", "d"];
+    const cast = ids.map((id) => ({
+      ...base.plan.cast[0]!,
+      id,
+      name: id.toUpperCase(),
+      towardCast: ids.filter((other) => other !== id).map((other) => ({ castId: other, text: `watches ${other}` })),
+    }));
+    const state = campaign({
+      plan: {
+        ...base.plan,
+        cast,
+        situations: base.plan.situations.map((s) => (s.id === "arrival" ? { ...s, present: ids } : s)),
+      },
+    });
+    const block = buildCampaignContext({
+      chatId: "c1",
+      chatMode: "roleplay",
+      metadata: { roleplayCampaign: state },
+      messages: [opening],
+      latestUserInput: "I climb to the lamp room.",
+    })!.block;
+
+    const between = block.split("\n").filter((line) => / toward [A-D]: /.test(line));
+    expect(between).toHaveLength(6);
+    for (const name of ["A", "B", "C", "D"])
+      expect(between.some((line) => line.startsWith(`- ${name} toward`))).toBe(true);
+  });
+
+  it("reads a campaign stored before cast relations with none, and keeps stored ones", () => {
+    const state = campaign();
+    const { towardCast: _dropped, ...oldIvo } = state.plan.cast[0]!;
+    const old = { ...state, plan: { ...state.plan, cast: [oldIvo] } };
+    expect(readCampaign({ roleplayCampaign: old })?.plan.cast[0]?.towardCast).toEqual([]);
+
+    const relation = { castId: "mara", text: "owes her" };
+    const kept = { ...state, plan: { ...state.plan, cast: [{ ...state.plan.cast[0]!, towardCast: [relation] }] } };
+    expect(readCampaign({ roleplayCampaign: kept })?.plan.cast[0]?.towardCast).toEqual([relation]);
   });
 
   it("adds nothing outside Roleplay or once the campaign has ended", () => {

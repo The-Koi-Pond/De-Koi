@@ -16,6 +16,10 @@ export interface CampaignPromptContext {
 
 const MAX_FACTS = 6;
 const MAX_CLUES = 2;
+const MAX_BETWEEN = 6;
+
+const ENSEMBLE_LINE =
+  "The people here are in the room with each other, not only with the player. Let them talk across the player, needle, interrupt, take sides and react to one another the way the lines above say, each in their own voice. Keep it tight: the player's move still matters most, and the reply ends on something for the player to answer.";
 /** Hours since the last story reply after which the next reply first grounds a returning player. */
 const BREAK_HOURS = 6;
 
@@ -95,6 +99,26 @@ function castLines(state: RoleplayCampaignState, situation: CampaignSituation, p
     });
 }
 
+/**
+ * How the present cast treat each other, for pairs who are both in the room. Takes everyone's first line before
+ * anyone's second, so a big scene's cap doesn't leave the last cast members out.
+ */
+function betweenLines(state: RoleplayCampaignState, situation: CampaignSituation): string[] {
+  const present = state.plan.cast.filter((member) => situation.present.includes(member.id));
+  const nameById = new Map(present.map((member) => [member.id, member.name]));
+  const perMember = present.map((member) =>
+    member.towardCast
+      .filter((relation) => relation.castId !== member.id && nameById.has(relation.castId))
+      .map((relation) => `- ${member.name} toward ${nameById.get(relation.castId)}: ${sentence(relation.text)}`),
+  );
+  const rounds = Math.max(0, ...perMember.map((lines) => lines.length));
+  const lines: string[] = [];
+  for (let round = 0; round < rounds; round += 1) {
+    for (const memberLines of perMember) if (memberLines[round]) lines.push(memberLines[round]);
+  }
+  return lines.slice(0, MAX_BETWEEN);
+}
+
 function clueLines(state: RoleplayCampaignState, situation: CampaignSituation, progress: CampaignProgress): string[] {
   const revealed = new Set(progress.revealedClueIds);
   return state.plan.clues
@@ -113,6 +137,7 @@ function campaignBlock(
   if (!situation) return null;
   const pressureStep = situation.pressure[Math.min(progress.clock, situation.pressure.length - 1)];
   const cast = castLines(state, situation, progress);
+  const between = betweenLines(state, situation);
   const clues = clueLines(state, situation, progress);
   const debt = progress.debts.find((candidate) => candidate.due === "soon") ?? progress.debts[0];
   const facts = progress.facts.slice(-MAX_FACTS);
@@ -128,12 +153,14 @@ function campaignBlock(
     `The open question for the player: ${situation.question}`,
     `If the player lets it ride: ${pressureStep}`,
     ...(cast.length > 0 ? ["Present:", ...cast] : []),
+    ...(between.length > 0 ? ["Between them (how it shows when they share the room):", ...between] : []),
     ...(clues.length > 0 ? ["May come out if the player looks or asks (show, don't explain):", ...clues] : []),
     ...(situation.holds.length > 0 ? [`Keep hidden for now: ${situation.holds.join("; ")}.`] : []),
     ...(facts.length > 0 ? ["What has changed so far:", ...facts.map((fact) => `- ${fact}`)] : []),
     ...(debt ? [`Owed to the player (bring it back when it fits): ${debt.text}`] : []),
     "",
     pacingLine(progress.pacing, situation, progress, state),
+    ...(between.length > 0 && !player.lost ? [ENSEMBLE_LINE] : []),
     ...(player.breakHours !== null && player.breakHours >= BREAK_HOURS ? [breakLine(player.breakHours)] : []),
     ...(player.lost ? [LOST_LINE] : []),
     "Characters know the player only from what they have seen, heard or been told in play; the player's card is for you, not for them.",

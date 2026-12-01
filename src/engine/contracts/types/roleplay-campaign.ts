@@ -41,6 +41,13 @@ interface CampaignLadderStage {
   opensNext: string;
 }
 
+interface CampaignCastRelation {
+  /** The other cast member. */
+  castId: string;
+  /** How this one treats them when both are in the room, as anyone watching would see it. */
+  text: string;
+}
+
 interface CampaignCastMember {
   id: string;
   name: string;
@@ -50,6 +57,8 @@ interface CampaignCastMember {
   secret: string;
   /** How they treat the player's character at the start. */
   towardPlayer: string;
+  /** How they treat other cast members; one-directional, empty for campaigns built before cast relations. */
+  towardCast: CampaignCastRelation[];
   /** Stages of closeness with the player; empty when this character is not a relationship focus. */
   ladder: CampaignLadderStage[];
 }
