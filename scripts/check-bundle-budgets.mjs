@@ -33,7 +33,9 @@ export const DEFAULT_BUNDLE_BUDGETS = Object.freeze({
   // Main measured 1737.7 KiB on 2026-11-20; Roleplay campaigns add 21.4 KiB (the builder and its prompts are about
   // 9 KiB, the runner, plan checks and prompt block about 8 KiB, the setup card, Deki card and campaign panel about
   // 4 KiB, all lazy), so it moved to 1775 KiB.
-  totalJs: 1775 * 1024,
+  // Main measured 1774.7 KiB on 2026-12-02; campaigns dropping unwanted plots add 2.9 KiB (the read and replan prompts
+  // and rules about 2 KiB, the campaign panel's Not interested in box about 1 KiB, all lazy), so it moved to 1790 KiB.
+  totalJs: 1790 * 1024,
   largestLazyJs: 300 * 1024,
   css: 120 * 1024,
 });
