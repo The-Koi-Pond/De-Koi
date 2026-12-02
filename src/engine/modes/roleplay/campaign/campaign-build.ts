@@ -269,6 +269,7 @@ function campaignStateFromDraft(
     progress: [
       {
         key: START_KEY,
+        begun: true,
         situationId: first.id,
         clock: 0,
         replies: 0,
