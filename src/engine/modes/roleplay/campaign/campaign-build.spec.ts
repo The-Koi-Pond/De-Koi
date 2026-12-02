@@ -215,6 +215,58 @@ describe("building a campaign", () => {
     expect(rows.chats).toEqual([]);
   });
 
+  // Durable test rationale: Stop once did nothing. The app's gateway ignores the signal and nothing else checked it, so
+  // a stopped build ran on, saved itself and opened its chat. The model here ignores the signal too, and its late
+  // answer is broken, so a repair call would show up as well.
+  it("stops right away, asks the model nothing more, saves nothing and can be started again", async () => {
+    for (const stopAt of [1, 2, 4]) {
+      const { storage, rows } = memoryStorage();
+      const controller = new AbortController();
+      const llm = fakeLlm();
+      let release = () => {};
+      const stalled = {
+        ...llm,
+        async complete(request: Parameters<LlmGateway["complete"]>[0]) {
+          const answer = await llm.complete(request);
+          if (llm.calls.length === stopAt) {
+            controller.abort();
+            await new Promise<void>((resolve) => (release = resolve));
+            return "not json";
+          }
+          return answer;
+        },
+      } as LlmGateway;
+      await expect(buildCampaign({ storage, llm: stalled }, INPUT, { signal: controller.signal })).rejects.toThrow(
+        "aborted",
+      );
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(llm.calls).toHaveLength(stopAt);
+      expect([rows.characters, rows.lorebooks, rows.chats]).toEqual([[], [], []]);
+      await expect(buildCampaign({ storage, llm: fakeLlm() }, INPUT)).resolves.toMatchObject({
+        title: "The Last Lamp",
+      });
+    }
+  });
+
+  it("saves nothing when it is stopped between the last call and saving", async () => {
+    const { storage, rows } = memoryStorage();
+    const controller = new AbortController();
+    const llm = fakeLlm();
+    const last = {
+      ...llm,
+      async complete(request: Parameters<LlmGateway["complete"]>[0]) {
+        const answer = await llm.complete(request);
+        if (llm.calls.length === 4) controller.abort();
+        return answer;
+      },
+    } as LlmGateway;
+    await expect(buildCampaign({ storage, llm: last }, INPUT, { signal: controller.signal })).rejects.toThrow(
+      "aborted",
+    );
+    expect(rows.chats).toEqual([]);
+  });
+
   it("goes in blind without a teaser", async () => {
     const { storage } = memoryStorage();
     const built = await buildCampaign({ storage, llm: fakeLlm() }, { ...INPUT, blind: true });

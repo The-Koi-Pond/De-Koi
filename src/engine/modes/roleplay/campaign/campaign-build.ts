@@ -444,6 +444,8 @@ export async function buildCampaign(
       onStep: options.onStep,
       signal: options.signal,
     });
+    // Stopped: nothing is saved.
+    options.signal?.throwIfAborted();
     options.onStep?.("saving");
     return await saveCampaignDraft(storage, input, draft, options.now?.() ?? new Date().toISOString());
   } finally {
