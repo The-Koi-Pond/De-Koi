@@ -47,6 +47,8 @@ export async function generateStructured<T>(
 
     lastErrors = validation.errors;
     if (attempt <= maxRepairAttempts) {
+      // Stopped while the model answered: don't start another (paid) call to repair a reply nobody wants.
+      signal?.throwIfAborted();
       messages = buildRepairMessages(input, lastRaw, lastErrors);
     }
   }

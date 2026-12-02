@@ -8,6 +8,7 @@ import { noteHelperPick, pickHelperConnection } from "../../../generation/helper
 import { chatConnectionRule, noteHelperRun, resolveHelperRoute } from "../../../generation/helper-runs";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
 import { generateStructured } from "../../../generation/structured-generation";
+import { untilAborted } from "../../../shared/until-aborted";
 import { userFacingError } from "../../../shared/user-facing-error";
 
 export interface CampaignCapabilities {
@@ -157,7 +158,11 @@ const FAILURE: Record<CampaignCallKind, string> = {
   replan: "The model's replan wasn't usable.",
 };
 
-/** One structured campaign call with a single repair attempt. Throws {@link CampaignCallError} with the reason. */
+/**
+ * One structured campaign call with a single repair attempt. Throws {@link CampaignCallError} with the reason, or an
+ * AbortError as soon as the signal aborts: the app's gateway can't cancel a call already sent, so its late answer is
+ * dropped, and no further call starts.
+ */
 export async function campaignCall<T>(
   capabilities: CampaignCapabilities,
   request: {
@@ -173,7 +178,8 @@ export async function campaignCall<T>(
 ): Promise<T> {
   const settings = SETTINGS[request.kind];
   const reasoningEffort = request.reasoningEffort ?? settings.reasoningEffort;
-  const result = await generateStructured(
+  signal?.throwIfAborted();
+  const work = generateStructured(
     capabilities,
     {
       taskName: `campaign_${request.kind}`,
@@ -191,6 +197,7 @@ export async function campaignCall<T>(
     },
     signal,
   );
+  const result = await untilAborted(work, signal);
   if (!result.ok) {
     throw new CampaignCallError(
       request.kind,
