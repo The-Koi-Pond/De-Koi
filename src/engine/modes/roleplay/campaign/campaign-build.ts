@@ -152,7 +152,11 @@ async function draftCampaign(
   let request = cleanRequest(input);
   const [persona, library] = await Promise.all([
     personaFor(capabilities.storage, input.personaId),
-    loadCampaignLibrary(capabilities.storage, { characterIds: input.characterIds, lorebookIds: input.lorebookIds }),
+    loadCampaignLibrary(capabilities.storage, {
+      characterIds: input.characterIds,
+      lorebookIds: input.lorebookIds,
+      ask: request.ask,
+    }),
   ]);
   const context: PlannerContext = { persona, library };
 
