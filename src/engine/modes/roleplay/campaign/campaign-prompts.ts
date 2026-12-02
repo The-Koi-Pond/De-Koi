@@ -9,7 +9,8 @@ import type {
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
 import { libraryPromptLines, type CampaignLibrary } from "./campaign-library";
 import type { CampaignBible, CampaignSituations } from "./campaign-schemas";
-import { currentSituation, playedSituationIds } from "./campaign-state";
+import { currentSituation, playedSituationIds, unplannedUnwanted, unwantedThreads } from "./campaign-state";
+import { rejectedReplies } from "./campaign-swipes";
 
 const SITUATION_COUNT: Record<CampaignLength, number> = { short: 5, medium: 9, long: 13 };
 const LENGTH_WORDS: Record<CampaignLength, string> = {
@@ -361,12 +362,17 @@ export const TICK_SHAPE = `{
   "stances": [{ "castId": "", "text": "where they stand with the player now" }],
   "ladder": [{ "castId": "", "stage": 0 }],
   "pacing": "hold | press | turn | land",
+  "swipedAway": ["what a thrown-away version brought in that the kept reply leaves out"],
+  "notInterested": ["a thread the player turned down"],
   "endingId": "an ending id if this exchange closed the story on it, else null",
   "replan": false,
   "replanWhy": ""
 }`;
 
 const MAX_TURN_CHARS = 2_400;
+/** Newest thrown-away versions of one reply a read sees, and how much of each. */
+const MAX_REJECTED = 3;
+const MAX_REJECTED_CHARS = 1_400;
 
 function transcript(turns: readonly JsonRecord[]): string {
   return turns
@@ -375,6 +381,21 @@ function transcript(turns: readonly JsonRecord[]): string {
       return `${who}: ${readString(turn.content).trim().slice(0, MAX_TURN_CHARS)}`;
     })
     .join("\n\n");
+}
+
+/** The versions of the read replies the player swiped away, after the story itself so they can't pass for it. */
+function swipedAwayLines(turns: readonly JsonRecord[]): string[] {
+  const versions = turns.flatMap((turn) => {
+    if (readString(turn.role) === "user") return [];
+    const rejected = rejectedReplies(turn).slice(-MAX_REJECTED);
+    const kept = readString(turn.content).trim().slice(0, 80);
+    return rejected.map(
+      (text, index) =>
+        `Version ${index + 1} of ${rejected.length}, thrown away before the kept reply that starts "${kept}": ${text.slice(0, MAX_REJECTED_CHARS)}`,
+    );
+  });
+  if (versions.length === 0) return [];
+  return ["", "NOT part of the story, only for swipedAway and notInterested:", ...versions];
 }
 
 export function tickMessages(
@@ -404,6 +425,8 @@ export function tickMessages(
         "- debtsCreated: a promise made, an enemy made, a wound, a theft, a kindness: something that should come back. Rare; most exchanges create none.",
         "- ladder: a cast member's closeness stage (0-based) only when the reply clearly moved it.",
         "- pacing for the NEXT reply: 'hold' while the player is enjoying something here (talking, intimacy, exploring), however short their messages are; 'press' when the scene idles or the player is waiting for something to happen; 'turn' only together with resolved/left; 'land' only together with an endingId.",
+        '- swipedAway: only when thrown-away versions of the reply are shown: the arrival, interruption, person, message or plot that they brought in and the kept reply leaves out. Name the person or plot itself in at most eight words, not the one moment ("the debt collector and the stolen ring", not "a man bangs on the door"), reusing the wording under \'Swiped away once\' when it is the same thing. Nothing when they differ only in wording, tone, length or detail, or when the kept reply has it too.',
+        "- notInterested: a thread the player, not just their character, doesn't want in the game: they said so, in or out of character; or they swiped it away in two thrown-away versions of this reply, or in one when it is already under 'Swiped away once', and the kept reply leaves it out; or it has come up more than once and they ignored or brushed it off each time. A character refusing, fearing, fighting or hating something is playing with it, not turning it down, and somebody the player keeps engaging with is never a dropped thread. Name the person or plot itself in at most eight words, with nothing the player doesn't know. Rare. Don't repeat anything already listed. Also list in debtsPaidIds every open debt that belongs to a thread the player isn't interested in, and create no debts for one.",
         "- endingId: only together with resolved, when the exchange shows the ending's condition fully happen as the close of the story. Never for a line that only sounds like it in the middle of a scene.",
         "- replan: true only when the player is in or heading for something the upcoming situations don't cover, made one of them impossible, or plainly wants a different kind of game.",
         "Respond with only one JSON object in this exact shape:",
@@ -426,16 +449,20 @@ export function tickMessages(
         `Open debts: ${progress.debts.map((debt) => `${debt.id}: ${debt.text}`).join(" | ") || "none"}`,
         `Endings: ${state.plan.endings.map((ending) => `${ending.id}: ${ending.condition}`).join(" | ")}`,
         `Upcoming situations: ${upcoming.join(" | ") || "none left"}`,
+        `Not interested in: ${unwantedThreads(state, progress).join(" | ") || "nothing so far"}`,
+        `Swiped away once: ${progress.swipedAway.join(" | ") || "nothing so far"}`,
         `Pacing asked for the reply below: ${progress.pacing}`,
         "",
         "The latest exchange:",
         transcript(turns),
+        ...swipedAwayLines(turns),
       ].join("\n"),
     },
   ];
 }
 
 export const REPLAN_SHAPE = `{
+  "current": { "happening": "", "question": "", "present": [], "pressure": [], "clueIds": [], "holds": [], "exits": [] } or null,
   "situations": [ /* the unplayed situations, same shape as before, in play order */ ],
   "clues": [ /* only NEW clues, same shape as before */ ],
   "endings": [{ "id": "", "condition": "", "tone": "" }]
@@ -450,6 +477,8 @@ export function replanMessages(
   const played = playedSituationIds(progress);
   const remaining = state.plan.situations.filter((situation) => !played.has(situation.id));
   const current = progress.begun ? currentSituation(state, progress) : null;
+  const unwanted = unwantedThreads(state, progress);
+  const removing = unplannedUnwanted(state, progress).length > 0;
   return [
     {
       role: "system",
@@ -457,8 +486,17 @@ export function replanMessages(
         "You are the game master of a roleplay campaign in play. The player has gone somewhere the plan did not expect. Rewrite the unplayed part of the plan the way a professional GM would:",
         "- Say yes. Follow what the player is clearly interested in.",
         "- Move open questions and unshown clues to where the player is going. Let skipped material die quietly.",
-        "- What they walked away from keeps moving without them and comes back as consequences.",
+        "- What they walked away from keeps moving without them and comes back as consequences, except what is listed as 'Not interested in': that is over.",
+        ...(unwanted.length > 0
+          ? [
+              "- What the player is not interested in is finished, quietly and off the page. No situation, pressure step, exit, clue or ending of yours brings back it, its consequences, or anyone who is only there for it. Where the truth leans on it, let the rest carry the story.",
+            ]
+          : []),
         "- Never undo or contradict anything already shown. The truth, the cast and every played situation stay fixed.",
+        "- Keep to the table rules and to what must never happen.",
+        removing && current
+          ? "- current: the situation in play with what the player is not interested in taken out of it, and nothing else changed: same place, same people otherwise, the same number of pressure steps and the same exit ids. Null if none of it is in there."
+          : "- current: null.",
         "- If the player plainly wants a different kind of game, rebuild around that.",
         "- When nothing is in play now and the plan doesn't cover the scene the player is in, make that scene the first situation and let the rest follow from it.",
         "- Keep about as many situations as remain now. Keep the three-clue rule for every truth not yet found. Endings may change to fit.",
@@ -470,7 +508,10 @@ export function replanMessages(
     {
       role: "user",
       content: [
-        `Why a replan: ${why || "the player has left the planned road"}`,
+        `Why a replan: ${why || (removing ? "the player doesn't want some of what is planned" : "the player has left the planned road")}`,
+        ...(unwanted.length > 0 ? [`Not interested in: ${unwanted.join(" | ")}`] : []),
+        `Table rules: ${state.plan.tableRules}`,
+        ...(state.request.limits.length > 0 ? [`Must never happen: ${state.request.limits.join("; ")}`] : []),
         `Truth: ${state.plan.truth}`,
         `Key truths: ${JSON.stringify(state.plan.keyTruths)}`,
         `Cast: ${JSON.stringify(state.plan.cast)}`,

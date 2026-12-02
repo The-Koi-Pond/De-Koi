@@ -145,8 +145,10 @@ export function assemblePlan(bible: CampaignBible, draft: CampaignSituations): C
 }
 
 /**
- * The plan after a replan: played situations and the one in play (once it has begun) stay exactly as they were, the unplayed rest is
- * replaced, new clues are added (an id already taken is kept as it was), and the endings are replaced.
+ * The plan after a replan: played situations and the one in play (once it has begun) stay exactly as they were, the
+ * unplayed rest is replaced, new clues are added (an id already taken is kept as it was), and the endings are replaced.
+ * `replan.current` rewrites the one in play; the caller passes it only when a thread the player doesn't want has to
+ * come out of it.
  */
 export function mergeReplan(
   state: RoleplayCampaignState,
@@ -154,7 +156,13 @@ export function mergeReplan(
   replan: CampaignReplan,
 ): CampaignPlan {
   const played = playedSituationIds(progress);
-  const kept = state.plan.situations.filter((situation) => played.has(situation.id));
+  const kept = state.plan.situations
+    .filter((situation) => played.has(situation.id))
+    .map((situation) =>
+      replan.current && progress.begun && situation.id === progress.situationId
+        ? { ...situation, ...replan.current }
+        : situation,
+    );
   const fresh = uniqueById(replan.situations).filter((situation) => !played.has(situation.id));
   const takenClues = new Set(state.plan.clues.map((clue) => clue.id));
   const truthIds = new Set(state.plan.keyTruths.map((truth) => truth.id));

@@ -7,7 +7,7 @@ import type {
   RoleplayCampaignState,
 } from "../../../contracts/types/roleplay-campaign";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
-import { currentProgress, currentSituation, readCampaign } from "./campaign-state";
+import { currentProgress, currentSituation, readCampaign, unplannedUnwanted, unwantedThreads } from "./campaign-state";
 
 export interface CampaignPromptContext {
   block: string;
@@ -23,6 +23,12 @@ const ENSEMBLE_LINE =
 
 const WAITING_LINE =
   "This reply: the situation above has not started. Stay in the scene the player is in and react fully to what they do there. Don't cut to the situation, and nobody acts as if it were already happening; let it come only when this moment has run its course.";
+
+const REDO_LINE =
+  "The player threw away an earlier version of this reply and wants a different one. Bring in nobody and nothing new that they didn't ask for: no arrival, interruption, message or errand. Stay with who and what is already in the scene.";
+
+/** Thrown-away versions of one reply after which moving the story on was the problem, not the wording. */
+const REDOS_AGAINST_TURN = 2;
 
 /** Hours since the last story reply after which the next reply first grounds a returning player. */
 const BREAK_HOURS = 6;
@@ -47,6 +53,16 @@ function hoursSinceLastReply(messages: readonly JsonRecord[], nowMs: number): nu
 function breakLine(hours: number): string {
   const span = hours >= 48 ? `${Math.round(hours / 24)} days` : `${Math.round(hours)} hours`;
   return `The player is coming back after a break of about ${span}. Open this reply with two or three plain sentences in the fiction that ground them: where they are, who is with them, and what was happening when they left off. Then carry on from their message.`;
+}
+
+/**
+ * The pacing this reply gets: the snapshot's, except that pressure the player just swiped away, or that may come from
+ * a thread they don't want, isn't brought in again, and a move to the next situation they threw away twice waits.
+ */
+function replyPacing(progress: CampaignProgress, thrownAway: number, unwantedInPlan: boolean): CampaignPacing {
+  if (progress.pacing === "press" && (thrownAway > 0 || unwantedInPlan)) return "hold";
+  if (progress.pacing === "turn" && !progress.begun && thrownAway >= REDOS_AGAINST_TURN) return "hold";
+  return progress.pacing;
 }
 
 function pacingLine(
@@ -136,16 +152,21 @@ function clueLines(state: RoleplayCampaignState, situation: CampaignSituation, p
 function campaignBlock(
   state: RoleplayCampaignState,
   progress: CampaignProgress,
-  player: { lost: boolean; breakHours: number | null },
+  player: { lost: boolean; breakHours: number | null; thrownAway: number },
 ): string {
   const situation = currentSituation(state, progress);
   const pressureStep = situation.pressure[Math.min(progress.clock, situation.pressure.length - 1)];
   const cast = castLines(state, situation, progress);
   const between = betweenLines(state, situation);
   const clues = clueLines(state, situation, progress);
+  const unwanted = unwantedThreads(state, progress);
+  const unwantedInPlan = unplannedUnwanted(state, progress).length > 0;
+  const pacing = replyPacing(progress, player.thrownAway, unwantedInPlan);
+  // Nothing the plan would push in: the player threw a version away, or the plan still holds what they don't want.
+  const quiet = player.thrownAway > 0 || unwantedInPlan;
   // The story is still in the moment before this situation and the player is enjoying it: name what is coming, and
   // keep its cast, clues and pressure out of the scene they are in.
-  const waiting = !progress.begun && progress.pacing === "hold";
+  const waiting = !progress.begun && pacing === "hold";
   const debt = progress.debts.find((candidate) => candidate.due === "soon") ?? progress.debts[0];
   const facts = progress.facts.slice(-MAX_FACTS);
   const limits = state.request.limits.length > 0 ? `Never: ${state.request.limits.join("; ")}.` : "";
@@ -153,6 +174,11 @@ function campaignBlock(
     "<campaign>",
     "Private notes from the game master for this reply. Use them to decide what happens; never quote them, mention a plan or a game master, or let a character know something only these notes say.",
     `Table rules: ${state.plan.tableRules}${limits ? ` ${limits}` : ""}`,
+    ...(unwanted.length > 0
+      ? [
+          `The player isn't interested in: ${unwanted.join("; ")}. That is over, whatever else these notes say: nobody brings it up, nobody who is only there for it appears, and nothing comes of it, unless the player goes back to it themselves.`,
+        ]
+      : []),
     "",
     waiting
       ? `Coming next, not started — ${situation.title}. How it will open: ${situation.happening}`
@@ -163,16 +189,17 @@ function campaignBlock(
       ? []
       : [
           `The open question for the player: ${situation.question}`,
-          `If the player lets it ride: ${pressureStep}`,
+          ...(quiet ? [] : [`If the player lets it ride: ${pressureStep}`]),
           ...(cast.length > 0 ? ["Present:", ...cast] : []),
           ...(between.length > 0 ? ["Between them (how it shows when they share the room):", ...between] : []),
           ...(clues.length > 0 ? ["May come out if the player looks or asks (show, don't explain):", ...clues] : []),
         ]),
     ...(situation.holds.length > 0 ? [`Keep hidden for now: ${situation.holds.join("; ")}.`] : []),
     ...(facts.length > 0 ? ["What has changed so far:", ...facts.map((fact) => `- ${fact}`)] : []),
-    ...(debt ? [`Owed to the player (bring it back when it fits): ${debt.text}`] : []),
+    ...(debt && !quiet ? [`Owed to the player (bring it back when it fits): ${debt.text}`] : []),
     "",
-    pacingLine(progress.pacing, situation, progress, state),
+    pacingLine(pacing, situation, progress, state),
+    ...(player.thrownAway > 0 && pacing === "hold" ? [REDO_LINE] : []),
     ...(between.length > 0 && !player.lost && !waiting ? [ENSEMBLE_LINE] : []),
     ...(player.breakHours !== null && player.breakHours >= BREAK_HOURS ? [breakLine(player.breakHours)] : []),
     ...(player.lost ? [LOST_LINE] : []),
@@ -193,6 +220,8 @@ export function buildCampaignContext(input: {
   messages: readonly JsonRecord[];
   /** The message being answered; when it sounds lost, the reply reorients the player first. */
   latestUserInput?: string;
+  /** How many versions of this reply the player has thrown away; above 0 when it is being redone. */
+  thrownAwayVersions?: number;
   nowMs?: number;
 }): CampaignPromptContext | null {
   if (input.chatMode !== "roleplay") return null;
@@ -202,6 +231,7 @@ export function buildCampaignContext(input: {
   const block = campaignBlock(state, progress, {
     lost: LOST_PATTERN.test(input.latestUserInput ?? ""),
     breakHours: hoursSinceLastReply(input.messages, input.nowMs ?? Date.now()),
+    thrownAway: input.thrownAwayVersions ?? 0,
   });
   return {
     block,

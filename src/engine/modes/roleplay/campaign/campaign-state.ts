@@ -15,6 +15,8 @@ export const START_KEY = "start";
 const KEPT_SNAPSHOTS = 8;
 const MAX_FACTS = 20;
 const MAX_DEBTS = 8;
+const MAX_SWIPED_AWAY = 6;
+const MAX_NOT_INTERESTED = 10;
 /** Replies a situation may sit still before the pressure is brought in regardless. */
 const PATIENCE = { short: 2, medium: 3, long: 5 } as const;
 /**
@@ -144,6 +146,52 @@ function nextSituationId(
   return after?.id ?? null;
 }
 
+function sameThread(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** `threads` plus the ones in `added` it doesn't name yet, newest kept. */
+function addThreads(threads: readonly string[], added: readonly string[], max: number): string[] {
+  const all = [...threads];
+  for (const thread of added) if (!all.some((known) => sameThread(known, thread))) all.push(thread);
+  return all.slice(-max);
+}
+
+/** Everything the player doesn't want in this campaign: what they said themselves, then what they showed in play. */
+export function unwantedThreads(state: RoleplayCampaignState, progress: CampaignProgress): string[] {
+  return addThreads(state.notInterested, progress.notInterested, 2 * MAX_NOT_INTERESTED);
+}
+
+/** The unwanted threads the plan may still hold: no replan has taken them out yet. */
+export function unplannedUnwanted(state: RoleplayCampaignState, progress: CampaignProgress): string[] {
+  return unwantedThreads(state, progress).filter(
+    (thread) => !state.plannedWithout.some((done) => sameThread(done, thread)),
+  );
+}
+
+/** The campaign with a thread the player doesn't want added. */
+export function withoutThread(state: RoleplayCampaignState, thread: string, now: string): RoleplayCampaignState {
+  const text = thread.replace(/\s+/g, " ").trim();
+  if (!text) return state;
+  return { ...state, notInterested: addThreads(state.notInterested, [text], MAX_NOT_INTERESTED), updatedAt: now };
+}
+
+/** The campaign with a turned-down thread allowed again, however it was turned down. The plan isn't put back. */
+export function withThreadAllowed(state: RoleplayCampaignState, thread: string, now: string): RoleplayCampaignState {
+  const drop = (threads: string[]) => threads.filter((candidate) => !sameThread(candidate, thread));
+  return {
+    ...state,
+    notInterested: drop(state.notInterested),
+    plannedWithout: drop(state.plannedWithout),
+    progress: state.progress.map((snapshot) => ({
+      ...snapshot,
+      notInterested: drop(snapshot.notInterested),
+      swipedAway: drop(snapshot.swipedAway),
+    })),
+    updatedAt: now,
+  };
+}
+
 function newDebtId(progress: CampaignProgress, index: number): string {
   return `debt-${progress.turn + 1}-${index + 1}`;
 }
@@ -271,6 +319,13 @@ export function applyTick(
     if (pacing === "press" && clock >= steps) pacing = "hold";
   }
 
+  // What the player threw away doesn't come straight back: the situation's patience starts over, and nothing is pushed
+  // until a replan has taken a thread they turned down out of the plan.
+  const swipedAway = addThreads(from.swipedAway, tick.swipedAway, MAX_SWIPED_AWAY);
+  const notInterested = addThreads(from.notInterested, tick.notInterested, MAX_NOT_INTERESTED);
+  if (begun && status === "ongoing" && tick.swipedAway.length > 0) replies = 0;
+  if (pacing === "press" && (tick.swipedAway.length > 0 || tick.notInterested.length > 0)) pacing = "hold";
+
   if (endingId) pacing = "land";
 
   const next: CampaignProgress = {
@@ -286,6 +341,8 @@ export function applyTick(
     stances,
     ladder,
     pacing,
+    swipedAway,
+    notInterested,
     endingId,
     turn: from.turn + 1,
   };
@@ -323,9 +380,14 @@ export function campaignWithStatus(
   return { ...state, status, updatedAt: now };
 }
 
-/** Whether this snapshot asks for a replan and enough replies have passed since the last one. */
+/**
+ * Whether this snapshot asks for a replan and enough replies have passed since the last one. A thread the player
+ * doesn't want is taken out of the plan without waiting.
+ */
 export function replanDue(state: RoleplayCampaignState, progress: CampaignProgress, asked: boolean): boolean {
-  if (!asked || state.status !== "playing" || progress.endingId) return false;
+  if (state.status !== "playing" || progress.endingId) return false;
+  if (unplannedUnwanted(state, progress).length > 0) return true;
+  if (!asked) return false;
   return progress.turn - state.lastReplanTurn >= REPLAN_GAP;
 }
 

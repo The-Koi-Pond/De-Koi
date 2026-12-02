@@ -7,8 +7,9 @@ import type { LlmGateway } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import { buildCampaign } from "./campaign-build";
 import { matchLibraryNames } from "./campaign-library";
-import { readCampaign } from "./campaign-state";
-import { runCampaignReplan, runCampaignTick } from "./campaign-runner";
+import { readCampaign, withoutThread } from "./campaign-state";
+import { changeCampaign, runCampaignReplan, runCampaignTick } from "./campaign-runner";
+import { thrownAwayVersions } from "./campaign-swipes";
 
 const BIBLE = {
   focus: "story",
@@ -343,6 +344,114 @@ describe("running a campaign", () => {
     // The situation in play is kept exactly as it was.
     expect(next?.plan.situations[0]?.clueIds).toEqual(["c1"]);
     expect(readCampaign(rows.chats![0]!.metadata)?.plan.revision).toBe(1);
+  });
+});
+
+// Durable test rationale: a swipe leaves no other trace, and nothing fails when the read can't see it: the thread the
+// player keeps swiping away just keeps coming back. These pin what the read is shown, that a turned-down thread is
+// planned out at once (the situation in play too), and what a redo counts.
+describe("a thread the player doesn't want", () => {
+  async function swipedCampaign(tick: Record<string, unknown>, replan?: Record<string, unknown>) {
+    const store = memoryStorage();
+    const llm = fakeLlm({ tick, ...(replan ? { replan } : {}) });
+    const built = await buildCampaign({ storage: store.storage, llm }, INPUT);
+    await store.storage.createChatMessage(built.chatId, { role: "user", content: "I stay by the fire with Ivo." });
+    await store.storage.createChatMessage(built.chatId, {
+      role: "assistant",
+      content: "Ivo pours the tea.",
+      activeSwipeIndex: 1,
+      swipePreviews: [{ content: "Mehmet bursts in." }, { content: "Ivo pours the tea." }],
+    });
+    return { ...store, llm, chatId: built.chatId };
+  }
+
+  it("shows the read the versions the player swiped away, apart from the story", async () => {
+    const { storage, llm, chatId } = await swipedCampaign({ situation: "ongoing", pacing: "hold" });
+    await runCampaignTick({ storage, llm }, chatId);
+    const [story, swiped] = llm.prompts.at(-1)!.split("NOT part of the story");
+    expect(story).toContain("NARRATOR: Ivo pours the tea.");
+    expect(story).not.toContain("Mehmet bursts in.");
+    expect(swiped).toContain("Mehmet bursts in.");
+  });
+
+  it("takes it out of the plan at once, the situation in play included", async () => {
+    const {
+      id: _id,
+      act: _act,
+      title: _title,
+      ...current
+    } = {
+      ...situation("arrival", ["c1"]),
+      pressure: ["the tea goes cold", "the fire dies"],
+    };
+    const { storage, llm, chatId, rows } = await swipedCampaign(
+      { situation: "ongoing", pacing: "press", notInterested: ["Mehmet"] },
+      { current, situations: [situation("harbor", ["c2", "c3"])], clues: [], endings: BIBLE.endings },
+    );
+    const result = await runCampaignTick({ storage, llm }, chatId);
+    expect(result.status === "ticked" && result.replan.due).toBe(true);
+    await runCampaignReplan({ storage, llm }, chatId, "");
+    expect(llm.prompts.at(-1)).toContain("Not interested in: Mehmet");
+    expect(llm.prompts.at(-1)).toContain("Table rules: Consequences stick.");
+    const state = readCampaign(rows.chats![0]!.metadata)!;
+    expect(state.plannedWithout).toEqual(["Mehmet"]);
+    expect(state.plan.situations.map((s) => s.id)).toEqual(["arrival", "harbor"]);
+    expect(state.plan.situations[0]).toMatchObject({
+      title: "arrival",
+      pressure: ["the tea goes cold", "the fire dies"],
+    });
+    // Any other replan leaves the situation in play exactly as it was.
+    await runCampaignReplan(
+      {
+        storage,
+        llm: fakeLlm({
+          replan: {
+            current: { ...current, pressure: ["x"] },
+            situations: [situation("harbor", [])],
+            clues: [],
+            endings: BIBLE.endings,
+          },
+        }),
+      },
+      chatId,
+      "the harbor",
+    );
+    expect(readCampaign(rows.chats![0]!.metadata)!.plan.situations[0]!.pressure).toEqual([
+      "the tea goes cold",
+      "the fire dies",
+    ]);
+  });
+
+  it("saves what the player typed onto the newest campaign, not over a read that landed meanwhile", async () => {
+    const { storage, llm, chatId, rows } = await swipedCampaign({ situation: "ongoing", pacing: "hold" });
+    const update = storage.updateChatIfUnchanged!.bind(storage);
+    let raced = false;
+    const racing = {
+      ...storage,
+      async updateChatIfUnchanged(...args: Parameters<typeof update>) {
+        if (!raced) {
+          raced = true;
+          await runCampaignTick({ storage, llm }, chatId);
+        }
+        return update(...args);
+      },
+    } as unknown as StorageGateway;
+    await changeCampaign(racing, chatId, (state, now) => withoutThread(state, "Mehmet", now));
+    const state = readCampaign(rows.chats![0]!.metadata)!;
+    expect(state.notInterested).toEqual(["Mehmet"]);
+    expect(state.progress).toHaveLength(2);
+  });
+
+  it("counts the versions a redo throws away, only in a playing campaign", async () => {
+    const { storage, rows, messages } = await swipedCampaign({});
+    const reply = messages.at(-1)!;
+    const withGet = { ...storage, getChatMessage: async () => reply } as unknown as StorageGateway;
+    const metadata = rows.chats![0]!.metadata;
+    expect(await thrownAwayVersions(withGet, metadata, reply.id)).toBe(2);
+    reply.swipePreviews = [];
+    expect(await thrownAwayVersions(withGet, metadata, reply.id)).toBe(1);
+    expect(await thrownAwayVersions(withGet, metadata, "")).toBe(0);
+    expect(await thrownAwayVersions(withGet, {}, reply.id)).toBe(0);
   });
 });
 
