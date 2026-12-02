@@ -9,7 +9,7 @@ import type {
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
 import { libraryPromptLines, type CampaignLibrary } from "./campaign-library";
 import type { CampaignBible, CampaignSituations } from "./campaign-schemas";
-import { playedSituationIds, situationById } from "./campaign-state";
+import { currentSituation, playedSituationIds } from "./campaign-state";
 
 const SITUATION_COUNT: Record<CampaignLength, number> = { short: 5, medium: 9, long: 13 };
 const LENGTH_WORDS: Record<CampaignLength, string> = {
@@ -352,6 +352,7 @@ export const TICK_SHAPE = `{
   "situation": "ongoing | resolved | left",
   "exitId": "the exit id that matches what happened, or null",
   "outcome": "one line: how it resolved, if it did",
+  "onPage": "the id of the current or an upcoming situation that is on the page, or null",
   "clockAdvanced": false,
   "newFacts": ["what changed and will matter later, one short line each"],
   "revealedClueIds": ["clue ids the reply actually showed"],
@@ -360,7 +361,7 @@ export const TICK_SHAPE = `{
   "stances": [{ "castId": "", "text": "where they stand with the player now" }],
   "ladder": [{ "castId": "", "stage": 0 }],
   "pacing": "hold | press | turn | land",
-  "endingId": "an ending id if its condition is now met, else null",
+  "endingId": "an ending id if this exchange closed the story on it, else null",
   "replan": false,
   "replanWhy": ""
 }`;
@@ -381,11 +382,13 @@ export function tickMessages(
   progress: CampaignProgress,
   turns: readonly JsonRecord[],
 ): LlmMessage[] {
-  const situation = situationById(state, progress.situationId);
+  const situation = currentSituation(state, progress);
   const played = playedSituationIds(progress);
-  const upcoming = state.plan.situations
+  const index = state.plan.situations.indexOf(situation);
+  // Ones the player went past come last: they can still be played.
+  const upcoming = [...state.plan.situations.slice(index + 1), ...state.plan.situations.slice(0, index)]
     .filter((candidate) => !played.has(candidate.id))
-    .slice(0, 3)
+    .slice(0, 5)
     .map((candidate) => `${candidate.id}: ${candidate.title} — ${candidate.happening}`);
   const revealed = new Set(progress.revealedClueIds);
   return [
@@ -393,14 +396,16 @@ export function tickMessages(
       role: "system",
       content: [
         "You keep the game master's notes for a roleplay campaign. Read the latest exchange and report what changed. Be literal: count only what is on the page, not what was hinted or planned.",
-        "- situation: 'resolved' when the player's action answered the open question (name the matching exitId, or describe the outcome in one line if none matches); 'left' when the player walked away from it entirely; otherwise 'ongoing'.",
+        "- onPage: the situation actually being played at the end of the exchange: the current one, or an upcoming one if the story went there instead (the player may take them in another order). It counts once its own place, gathering or event is there. Null while the story is still in the scene before it or in a scene none of them covers, even if the same people or things are in both.",
+        "- situation: 'resolved' when the player's action answered this situation's open question on the page (name the matching exitId, or describe the outcome in one line if none matches). Something said in the heat of another scene that only resembles an answer is not one. 'left' when the player walked away from it entirely or, if it has not begun, when it can no longer happen at all and nothing upcoming is on the page; not having come up yet is 'ongoing'. Otherwise 'ongoing'.",
         "- clockAdvanced: true only if the reply showed the next pressure step happening.",
         "- revealedClueIds: only clues the reply showed or said outright.",
         "- newFacts: lasting changes only: a promise or deal, a secret learned, an injury, something gained or lost, a way closed for good, a relationship that shifted. Never scene details, positions, distances or timings. Most exchanges add none or one.",
         "- debtsCreated: a promise made, an enemy made, a wound, a theft, a kindness: something that should come back. Rare; most exchanges create none.",
         "- ladder: a cast member's closeness stage (0-based) only when the reply clearly moved it.",
-        "- pacing for the NEXT reply: 'hold' while the player is enjoying something here (talking, intimacy, exploring); 'press' when the scene idles or the player is waiting for something to happen; 'turn' only together with resolved/left; 'land' when an ending's condition is met.",
-        "- replan: true only when the player is heading somewhere the upcoming situations don't cover, made one of them impossible, or plainly wants a different kind of game.",
+        "- pacing for the NEXT reply: 'hold' while the player is enjoying something here (talking, intimacy, exploring), however short their messages are; 'press' when the scene idles or the player is waiting for something to happen; 'turn' only together with resolved/left; 'land' only together with an endingId.",
+        "- endingId: only together with resolved, when the exchange shows the ending's condition fully happen as the close of the story. Never for a line that only sounds like it in the middle of a scene.",
+        "- replan: true only when the player is in or heading for something the upcoming situations don't cover, made one of them impossible, or plainly wants a different kind of game.",
         "Respond with only one JSON object in this exact shape:",
         TICK_SHAPE,
       ].join("\n"),
@@ -409,6 +414,7 @@ export function tickMessages(
       role: "user",
       content: [
         `Current situation: ${JSON.stringify(situation)}`,
+        `Has it begun on the page before this exchange: ${progress.begun ? "yes" : "not yet"}`,
         `Pressure steps already landed: ${progress.clock}`,
         `Cast: ${state.plan.cast.map((member) => `${member.id} = ${member.name}${member.ladder.length ? ` (ladder ${member.ladder.length} stages, now ${progress.ladder[member.id] ?? 0})` : ""}`).join("; ")}`,
         `Clues not yet shown: ${
@@ -443,7 +449,7 @@ export function replanMessages(
 ): LlmMessage[] {
   const played = playedSituationIds(progress);
   const remaining = state.plan.situations.filter((situation) => !played.has(situation.id));
-  const current = situationById(state, progress.situationId);
+  const current = progress.begun ? currentSituation(state, progress) : null;
   return [
     {
       role: "system",
@@ -454,6 +460,7 @@ export function replanMessages(
         "- What they walked away from keeps moving without them and comes back as consequences.",
         "- Never undo or contradict anything already shown. The truth, the cast and every played situation stay fixed.",
         "- If the player plainly wants a different kind of game, rebuild around that.",
+        "- When nothing is in play now and the plan doesn't cover the scene the player is in, make that scene the first situation and let the rest follow from it.",
         "- Keep about as many situations as remain now. Keep the three-clue rule for every truth not yet found. Endings may change to fit.",
         "Situations use the same shape as the plan's. leadsTo may name a new situation id, or null for the next in order.",
         "Respond with only one JSON object in this exact shape:",
@@ -469,7 +476,7 @@ export function replanMessages(
         `Cast: ${JSON.stringify(state.plan.cast)}`,
         `Clues (shown: ${progress.revealedClueIds.join(", ") || "none"}): ${JSON.stringify(state.plan.clues)}`,
         `Played so far: ${JSON.stringify(progress.outcomes)}`,
-        `In play now (fixed): ${JSON.stringify(current)}`,
+        `In play now (fixed): ${current ? JSON.stringify(current) : "none of them; see the recent play"}`,
         `Facts: ${JSON.stringify(progress.facts)}`,
         `Debts: ${JSON.stringify(progress.debts)}`,
         `Unplayed situations to rewrite: ${JSON.stringify(remaining)}`,

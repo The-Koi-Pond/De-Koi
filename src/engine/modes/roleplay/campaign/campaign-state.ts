@@ -19,10 +19,10 @@ const MAX_DEBTS = 8;
 const PATIENCE = { short: 2, medium: 3, long: 5 } as const;
 /**
  * Replies after which an unsettled situation is left behind (the moment passes, and the plan moves on) unless the
- * player is plainly enjoying it there.
+ * player is plainly enjoying it there. Also how long a situation that hasn't begun waits before it is brought in.
  */
 const LINGER_LIMIT = { short: 5, medium: 7, long: 10 } as const;
-/** User turns this short count as passive; three in a row and the story stops waiting. */
+/** User turns this short count as passive; three in a row and the pressure comes in. */
 const PASSIVE_USER_CHARS = 60;
 const PASSIVE_TURNS = 3;
 /** Fewest replies between two replans. */
@@ -118,8 +118,18 @@ export function unreadExchange(
   return { from, turns: unread.some((message) => message.role === "user") ? unread : [] };
 }
 
-export function situationById(state: RoleplayCampaignState, id: string): CampaignSituation | null {
+function situationById(state: RoleplayCampaignState, id: string): CampaignSituation | null {
   return state.plan.situations.find((situation) => situation.id === id) ?? null;
+}
+
+/** The situation in play or waited for. A replan may have rewritten a waited-for one: then the first unplayed one. */
+export function currentSituation(state: RoleplayCampaignState, progress: CampaignProgress): CampaignSituation {
+  const played = new Set(progress.outcomes.map((outcome) => outcome.situationId));
+  return (
+    situationById(state, progress.situationId) ??
+    state.plan.situations.find((situation) => !played.has(situation.id)) ??
+    state.plan.situations[0]!
+  );
 }
 
 /** The situation that comes after `situation` when an exit names none: the next unplayed one in order. */
@@ -148,8 +158,10 @@ export interface TickContext {
 
 /**
  * Applies the runner's read of one exchange and returns the next snapshot. The model proposes; these rules keep the
- * story moving and the state honest: unknown ids are dropped, a clock that runs out resolves the situation, a
- * situation that sits still too long brings its pressure in, and a passive player never stalls the story.
+ * story moving and the state honest: unknown ids are dropped, a situation that sits still too long or a passive player
+ * brings the pressure in, and a clock that ran out moves the story on once the player has had a reply to answer it.
+ * The campaign never runs ahead of the page: a situation that has not begun there can't be settled, pressed or ended,
+ * and one the player is enjoying, or the last one, is never taken away from them.
  */
 export function applyTick(
   state: RoleplayCampaignState,
@@ -157,7 +169,15 @@ export function applyTick(
   tick: CampaignTick,
   context: TickContext,
 ) {
-  const situation = situationById(state, from.situationId) ?? state.plan.situations[0]!;
+  const planned = currentSituation(state, from);
+  const before = new Set(from.outcomes.map((outcome) => outcome.situationId));
+  const shown = tick.onPage === undefined ? planned.id : tick.onPage;
+  const onPage = shown !== null && !before.has(shown) ? situationById(state, shown) : null;
+  // The player took the plan in another order: what is on the page is in play, and the one not settled stays unplayed.
+  const followed = onPage !== null && onPage.id !== planned.id && (!from.begun || tick.situation === "ongoing");
+  const situation = followed && onPage ? onPage : planned;
+  const inPlay = from.begun && !followed;
+  const clockBefore = followed ? 0 : from.clock;
   const castIds = new Set(state.plan.cast.map((member) => member.id));
   const clueIds = new Set(state.plan.clues.map((clue) => clue.id));
   const endingIds = new Set(state.plan.endings.map((ending) => ending.id));
@@ -181,11 +201,18 @@ export function applyTick(
     ladder[member.id] = current + Math.sign(target - current);
   }
 
-  let clock = from.clock + (tick.clockAdvanced ? 1 : 0);
+  const steps = situation.pressure.length;
+  const following = nextSituationId(state, situation, new Set([...before, situation.id]));
+  let clock = inPlay && tick.clockAdvanced ? Math.min(steps, clockBefore + 1) : clockBefore;
   let status = tick.situation;
   let outcomeText = tick.outcome;
-  // The clock ran past its last step: what happens when nobody acts has happened.
-  if (status === "ongoing" && clock >= situation.pressure.length) {
+  // Not on the page before this exchange: all that can happen to it is being dropped for the next one. Opening it and
+  // the player's answer to it are never the same exchange.
+  if (!inPlay && !(status === "left" && !onPage && following)) status = "ongoing";
+  const canMoveOn = inPlay && status === "ongoing" && following !== null && tick.pacing !== "hold";
+  // The last step landed in an earlier reply and the player has answered since: what happens when nobody acts has
+  // happened.
+  if (canMoveOn && clockBefore >= steps) {
     status = "left";
     outcomeText = `The pressure ran out: ${situation.pressure.at(-1)}`;
   }
@@ -194,19 +221,18 @@ export function applyTick(
     context.recentUserLengths.length >= PASSIVE_TURNS &&
     context.recentUserLengths.slice(-PASSIVE_TURNS).every((length) => length < PASSIVE_USER_CHARS);
   // Lingering past the limit without the player enjoying it here: the moment passes and the story moves on.
-  if (
-    status === "ongoing" &&
-    from.replies + 1 >= LINGER_LIMIT[state.request.length] &&
-    (tick.pacing !== "hold" || passive)
-  ) {
+  if (canMoveOn && status === "ongoing" && from.replies + 1 >= LINGER_LIMIT[state.request.length]) {
     status = "left";
     outcomeText = "The moment passed before it was settled.";
   }
 
   let pacing: CampaignPacing = tick.pacing;
-  let endingId = tick.endingId && endingIds.has(tick.endingId) ? tick.endingId : null;
+  // An ending closes a situation the player settled; a line that only sounds like one mid-scene is not an ending.
+  let endingId = inPlay && status !== "ongoing" && tick.endingId && endingIds.has(tick.endingId) ? tick.endingId : null;
+  if (pacing === "land" && !endingId) pacing = "hold";
   let situationId = situation.id;
-  let replies = from.replies + 1;
+  let begun = from.begun || onPage !== null;
+  let replies = begun && !inPlay ? 1 : from.replies + 1;
   const outcomes = [...from.outcomes];
 
   if (status !== "ongoing") {
@@ -218,30 +244,39 @@ export function applyTick(
     const played = new Set(outcomes.map((outcome) => outcome.situationId));
     const named =
       exit?.leadsTo && situationById(state, exit.leadsTo) && !played.has(exit.leadsTo) ? exit.leadsTo : null;
-    const next = named ?? nextSituationId(state, situation, played);
+    const moved = onPage && !played.has(onPage.id) ? onPage.id : null;
+    const next = moved ?? named ?? nextSituationId(state, situation, played);
     if (next) {
       situationId = next;
+      begun = moved !== null;
       clock = 0;
       replies = 0;
-      if (pacing !== "land") pacing = "turn";
+      if (pacing !== "land") pacing = begun ? "hold" : "turn";
     } else {
       // Nothing left to play: land an ending.
       pacing = "land";
       endingId ??= state.plan.endings[0]?.id ?? null;
     }
-  } else if (pacing === "turn") {
+  } else if (!begun) {
+    // Still in the moment before it: leave the player there while they enjoy it, else carry them in.
+    const waitedLong = replies % LINGER_LIMIT[state.request.length] === 0;
+    pacing = pacing === "hold" && !waitedLong ? "hold" : "turn";
+  } else {
     // "Turn" means moving on, which only a resolved situation does.
-    pacing = "press";
+    if (pacing === "turn") pacing = "press";
+    // One beat of pressure at a time while the player is enjoying it: the reply after one is theirs.
+    const due = replies >= PATIENCE[state.request.length] || passive;
+    if (pacing === "hold" && due && from.pacing !== "press") pacing = "press";
+    // Every step has landed: nothing left to bring in, the player answers it.
+    if (pacing === "press" && clock >= steps) pacing = "hold";
   }
 
   if (endingId) pacing = "land";
-  if (pacing === "hold" && status === "ongoing") {
-    if (replies >= PATIENCE[state.request.length] || passive) pacing = "press";
-  }
 
   const next: CampaignProgress = {
     key: context.key,
     situationId,
+    begun,
     clock,
     replies,
     outcomes,
@@ -294,7 +329,25 @@ export function replanDue(state: RoleplayCampaignState, progress: CampaignProgre
   return progress.turn - state.lastReplanTurn >= REPLAN_GAP;
 }
 
-/** The situations a replan may not touch: everything already resolved, and the one in play. */
+/** The situations a replan may not touch: everything already resolved, and the one in play once it has begun. */
 export function playedSituationIds(progress: CampaignProgress): Set<string> {
-  return new Set([...progress.outcomes.map((outcome) => outcome.situationId), progress.situationId]);
+  return new Set([
+    ...progress.outcomes.map((outcome) => outcome.situationId),
+    ...(progress.begun ? [progress.situationId] : []),
+  ]);
+}
+
+/** After a replan, a story still waiting for a situation to begin waits for the first one of the new plan. */
+export function progressAfterReplan(
+  state: RoleplayCampaignState,
+  latest: CampaignProgress,
+  plan: RoleplayCampaignState["plan"],
+): CampaignProgress[] {
+  if (latest.begun) return state.progress;
+  const played = playedSituationIds(latest);
+  const first = plan.situations.find((situation) => !played.has(situation.id));
+  if (!first) return state.progress;
+  return state.progress.map((snapshot) =>
+    snapshot === latest ? { ...snapshot, situationId: first.id, clock: 0, replies: 0 } : snapshot,
+  );
 }

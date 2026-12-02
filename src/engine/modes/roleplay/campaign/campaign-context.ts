@@ -7,7 +7,7 @@ import type {
   RoleplayCampaignState,
 } from "../../../contracts/types/roleplay-campaign";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
-import { currentProgress, readCampaign, situationById } from "./campaign-state";
+import { currentProgress, currentSituation, readCampaign } from "./campaign-state";
 
 export interface CampaignPromptContext {
   block: string;
@@ -20,6 +20,10 @@ const MAX_BETWEEN = 6;
 
 const ENSEMBLE_LINE =
   "The people here are in the room with each other, not only with the player. Let them talk across the player, needle, interrupt, take sides and react to one another the way the lines above say, each in their own voice. Keep it tight: the player's move still matters most, and the reply ends on something for the player to answer.";
+
+const WAITING_LINE =
+  "This reply: the situation above has not started. Stay in the scene the player is in and react fully to what they do there. Don't cut to the situation, and nobody acts as if it were already happening; let it come only when this moment has run its course.";
+
 /** Hours since the last story reply after which the next reply first grounds a returning player. */
 const BREAK_HOURS = 6;
 
@@ -53,6 +57,7 @@ function pacingLine(
 ): string {
   switch (pacing) {
     case "hold":
+      if (!progress.begun) return WAITING_LINE;
       return "This reply: stay in the moment. Let the player linger, talk, touch and explore. React fully to what they did; bring no new pressure unless they invite it.";
     case "press": {
       const step = situation.pressure[Math.min(progress.clock, situation.pressure.length - 1)];
@@ -132,13 +137,15 @@ function campaignBlock(
   state: RoleplayCampaignState,
   progress: CampaignProgress,
   player: { lost: boolean; breakHours: number | null },
-): string | null {
-  const situation = situationById(state, progress.situationId);
-  if (!situation) return null;
+): string {
+  const situation = currentSituation(state, progress);
   const pressureStep = situation.pressure[Math.min(progress.clock, situation.pressure.length - 1)];
   const cast = castLines(state, situation, progress);
   const between = betweenLines(state, situation);
   const clues = clueLines(state, situation, progress);
+  // The story is still in the moment before this situation and the player is enjoying it: name what is coming, and
+  // keep its cast, clues and pressure out of the scene they are in.
+  const waiting = !progress.begun && progress.pacing === "hold";
   const debt = progress.debts.find((candidate) => candidate.due === "soon") ?? progress.debts[0];
   const facts = progress.facts.slice(-MAX_FACTS);
   const limits = state.request.limits.length > 0 ? `Never: ${state.request.limits.join("; ")}.` : "";
@@ -147,20 +154,26 @@ function campaignBlock(
     "Private notes from the game master for this reply. Use them to decide what happens; never quote them, mention a plan or a game master, or let a character know something only these notes say.",
     `Table rules: ${state.plan.tableRules}${limits ? ` ${limits}` : ""}`,
     "",
-    progress.replies === 0
-      ? `Situation — ${situation.title}. How it opens: ${situation.happening}`
-      : `Situation — ${situation.title}, already under way (don't restage how it began): ${situation.happening}`,
-    `The open question for the player: ${situation.question}`,
-    `If the player lets it ride: ${pressureStep}`,
-    ...(cast.length > 0 ? ["Present:", ...cast] : []),
-    ...(between.length > 0 ? ["Between them (how it shows when they share the room):", ...between] : []),
-    ...(clues.length > 0 ? ["May come out if the player looks or asks (show, don't explain):", ...clues] : []),
+    waiting
+      ? `Coming next, not started — ${situation.title}. How it will open: ${situation.happening}`
+      : !progress.begun || progress.replies === 0
+        ? `Situation — ${situation.title}. How it opens: ${situation.happening}`
+        : `Situation — ${situation.title}, already under way (don't restage how it began): ${situation.happening}`,
+    ...(waiting
+      ? []
+      : [
+          `The open question for the player: ${situation.question}`,
+          `If the player lets it ride: ${pressureStep}`,
+          ...(cast.length > 0 ? ["Present:", ...cast] : []),
+          ...(between.length > 0 ? ["Between them (how it shows when they share the room):", ...between] : []),
+          ...(clues.length > 0 ? ["May come out if the player looks or asks (show, don't explain):", ...clues] : []),
+        ]),
     ...(situation.holds.length > 0 ? [`Keep hidden for now: ${situation.holds.join("; ")}.`] : []),
     ...(facts.length > 0 ? ["What has changed so far:", ...facts.map((fact) => `- ${fact}`)] : []),
     ...(debt ? [`Owed to the player (bring it back when it fits): ${debt.text}`] : []),
     "",
     pacingLine(progress.pacing, situation, progress, state),
-    ...(between.length > 0 && !player.lost ? [ENSEMBLE_LINE] : []),
+    ...(between.length > 0 && !player.lost && !waiting ? [ENSEMBLE_LINE] : []),
     ...(player.breakHours !== null && player.breakHours >= BREAK_HOURS ? [breakLine(player.breakHours)] : []),
     ...(player.lost ? [LOST_LINE] : []),
     "Characters know the player only from what they have seen, heard or been told in play; the player's card is for you, not for them.",
@@ -190,7 +203,6 @@ export function buildCampaignContext(input: {
     lost: LOST_PATTERN.test(input.latestUserInput ?? ""),
     breakHours: hoursSinceLastReply(input.messages, input.nowMs ?? Date.now()),
   });
-  if (!block) return null;
   return {
     block,
     attributionItems: [

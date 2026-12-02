@@ -145,6 +145,8 @@ export const tickSchema = z.object({
   situation: z.enum(["ongoing", "resolved", "left"]),
   exitId: modelId.nullable().default(null),
   outcome: optionalText(240),
+  /** Unset counts as the current situation. */
+  onPage: modelId.nullable().optional(),
   clockAdvanced: z.boolean().default(false),
   newFacts: z.array(text(200)).max(4).default([]),
   revealedClueIds: idList,
@@ -183,6 +185,8 @@ const storedText = z.string();
 const progressSchema = z.object({
   key: storedText,
   situationId: storedText,
+  // Snapshots stored before situations had to start on the page count as started.
+  begun: z.boolean().default(true),
   clock: z.number().int().min(0),
   replies: z.number().int().min(0),
   outcomes: z.array(z.object({ situationId: storedText, text: storedText })),

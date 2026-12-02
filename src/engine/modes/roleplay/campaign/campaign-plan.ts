@@ -145,7 +145,7 @@ export function assemblePlan(bible: CampaignBible, draft: CampaignSituations): C
 }
 
 /**
- * The plan after a replan: played situations and the one in play stay exactly as they were, the unplayed rest is
+ * The plan after a replan: played situations and the one in play (once it has begun) stay exactly as they were, the unplayed rest is
  * replaced, new clues are added (an id already taken is kept as it was), and the endings are replaced.
  */
 export function mergeReplan(

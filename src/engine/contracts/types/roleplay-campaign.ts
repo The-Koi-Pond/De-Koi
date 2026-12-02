@@ -149,9 +149,11 @@ export interface CampaignProgress {
   /** `start`, or the processed assistant reply's key (id plus a hash of its text). */
   key: string;
   situationId: string;
+  /** Whether that situation has started on the page; until it has, it can't be settled, pressed or ended. */
+  begun: boolean;
   /** How many pressure steps have landed in the current situation. */
   clock: number;
-  /** Replies spent in the current situation. */
+  /** Replies spent in the current situation, or waiting for it while it hasn't begun. */
   replies: number;
   outcomes: CampaignOutcome[];
   facts: string[];

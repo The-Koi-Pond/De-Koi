@@ -13,6 +13,7 @@ import {
   applyTick,
   CAMPAIGN_METADATA_KEY,
   currentProgress,
+  progressAfterReplan,
   readCampaign,
   replanDue,
   replyKey,
@@ -145,9 +146,11 @@ export async function runCampaignReplan(
   for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
     const latest = currentProgress(state, messages);
     const now = options.now?.() ?? new Date().toISOString();
+    const plan = mergeReplan(state, latest, replan);
     const next: RoleplayCampaignState = {
       ...state,
-      plan: mergeReplan(state, latest, replan),
+      plan,
+      progress: progressAfterReplan(state, latest, plan),
       lastReplanTurn: latest.turn,
       updatedAt: now,
     };

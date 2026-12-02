@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import type { CampaignProgress, RoleplayCampaignState } from "../../../contracts/types/roleplay-campaign";
 import { buildCampaignContext } from "./campaign-context";
+import { mergeReplan } from "./campaign-plan";
 import type { CampaignTick } from "./campaign-schemas";
 import {
   applyTick,
   currentProgress,
+  currentSituation,
+  progressAfterReplan,
   readCampaign,
   replyKey,
   START_KEY,
@@ -19,6 +22,7 @@ function start(): CampaignProgress {
   return {
     key: START_KEY,
     situationId: "arrival",
+    begun: true,
     clock: 0,
     replies: 0,
     outcomes: [],
@@ -137,6 +141,7 @@ function tick(overrides: Partial<CampaignTick> = {}): CampaignTick {
     situation: "ongoing",
     exitId: null,
     outcome: "",
+    onPage: undefined,
     clockAdvanced: false,
     newFacts: [],
     revealedClueIds: [],
@@ -241,10 +246,18 @@ describe("campaign state", () => {
     expect(next.situationId).toBe("cellar");
   });
 
-  it("resolves the situation when its clock runs out", () => {
+  it("resolves the situation when its clock ran out, after the player has had a reply to answer the last step", () => {
     const state = campaign();
-    const ticking = { ...state.progress[0]!, clock: 1 };
-    const next = applyTick(state, ticking, tick({ clockAdvanced: true }), ctx("k"));
+    const ticking: CampaignProgress = { ...state.progress[0]!, clock: 1, pacing: "press" };
+    const landed = applyTick(state, ticking, tick({ clockAdvanced: true, pacing: "press" }), ctx("k"));
+    expect(landed).toMatchObject({ situationId: "arrival", clock: 2, pacing: "hold", outcomes: [] });
+    // The player is playing out what it brought: the story stays with them.
+    expect(applyTick(state, landed, tick({ pacing: "hold" }), ctx("k2")).situationId).toBe("arrival");
+    // The player's answer settles it like any other move.
+    expect(
+      applyTick(state, landed, tick({ situation: "resolved", exitId: "climb", pacing: "turn" }), ctx("k2")).situationId,
+    ).toBe("tower");
+    const next = applyTick(state, landed, tick({ pacing: "press" }), ctx("k2"));
     expect(next.outcomes[0]?.text).toContain("The boat drifts off.");
     expect(next.situationId).toBe("cellar");
     expect(next.pacing).toBe("turn");
@@ -256,6 +269,8 @@ describe("campaign state", () => {
     expect(applyTick(state, still, tick(), ctx("k")).pacing).toBe("press");
     expect(applyTick(state, state.progress[0]!, tick(), ctx("k", [10, 12, 8])).pacing).toBe("press");
     expect(applyTick(state, state.progress[0]!, tick(), ctx("k", [10, 200, 8])).pacing).toBe("hold");
+    // The reply after a beat of pressure is the player's while they are enjoying it.
+    expect(applyTick(state, { ...still, pacing: "press" }, tick(), ctx("k")).pacing).toBe("hold");
   });
 
   it("lets a lingering moment pass unless the player is enjoying it there", () => {
@@ -265,7 +280,136 @@ describe("campaign state", () => {
     expect(moved.situationId).toBe("cellar");
     expect(moved.outcomes[0]?.text).toBe("The moment passed before it was settled.");
     expect(applyTick(state, lingering, tick({ pacing: "hold" }), ctx("k")).situationId).toBe("arrival");
-    expect(applyTick(state, lingering, tick({ pacing: "hold" }), ctx("k", [5, 9, 7])).situationId).toBe("cellar");
+    // Short messages are not the player leaving.
+    expect(applyTick(state, lingering, tick({ pacing: "hold" }), ctx("k", [5, 9, 7])).situationId).toBe("arrival");
+  });
+
+  it("settles, presses and ends nothing that has not begun on the page", () => {
+    const state = campaign();
+    const waiting: CampaignProgress = {
+      ...state.progress[0]!,
+      situationId: "tower",
+      begun: false,
+      pacing: "turn",
+      outcomes: [{ situationId: "arrival", text: "a" }],
+    };
+    const early = tick({
+      situation: "resolved",
+      exitId: "light",
+      endingId: "found",
+      pacing: "land",
+      clockAdvanced: true,
+    });
+    // Still in the scene before it: a line that sounds like the finale's answer is not one.
+    const still = applyTick(state, waiting, { ...early, onPage: null }, ctx("k"));
+    expect(still).toMatchObject({ situationId: "tower", begun: false, clock: 0, endingId: null });
+    expect(still.outcomes).toHaveLength(1);
+    expect(still.pacing).toBe("hold");
+    // It opens in this reply: the player answers it in a later one.
+    const opened = applyTick(state, waiting, early, ctx("k"));
+    expect(opened).toMatchObject({ situationId: "tower", begun: true, clock: 0, replies: 1, endingId: null });
+    // Short as the player's lines are, waiting brings no pressure in; when they are done, the story moves on.
+    expect(applyTick(state, waiting, tick({ onPage: null }), ctx("k", [5, 9, 7])).pacing).toBe("hold");
+    expect(applyTick(state, waiting, tick({ onPage: null, pacing: "press" }), ctx("k")).pacing).toBe("turn");
+    const long: CampaignProgress = { ...waiting, replies: 4, pacing: "hold" };
+    expect(applyTick(state, long, tick({ onPage: null }), ctx("k")).pacing).toBe("turn");
+    // The last situation is never dropped unplayed; one with another after it can be.
+    const gone = tick({ onPage: null, situation: "left", pacing: "turn" });
+    expect(applyTick(state, waiting, gone, ctx("k")).situationId).toBe("tower");
+    const cellar = { ...waiting, situationId: "cellar" };
+    expect(applyTick(state, cellar, gone, ctx("k"))).toMatchObject({ situationId: "tower", begun: false });
+  });
+
+  it("follows a player who takes the plan in another order, keeping what they went past", () => {
+    const state = campaign();
+    const waiting: CampaignProgress = {
+      ...state.progress[0]!,
+      situationId: "cellar",
+      begun: false,
+      outcomes: [{ situationId: "arrival", text: "a" }],
+    };
+    const there = applyTick(state, waiting, tick({ onPage: "tower" }), ctx("k"));
+    expect(there).toMatchObject({ situationId: "tower", begun: true, replies: 1 });
+    expect(there.outcomes).toHaveLength(1);
+    // A played or unknown situation is nowhere to go.
+    for (const onPage of ["arrival", "nowhere"])
+      expect(applyTick(state, waiting, tick({ onPage }), ctx("k"))).toMatchObject({
+        situationId: "cellar",
+        begun: false,
+      });
+    // Mid-scene too: the one left unsettled stays unplayed, and the new one opens fresh.
+    const inPlay: CampaignProgress = { ...waiting, begun: true, clock: 1, replies: 3 };
+    const went = applyTick(state, inPlay, tick({ onPage: "tower", clockAdvanced: true, endingId: "found" }), ctx("k"));
+    expect(went).toMatchObject({ situationId: "tower", begun: true, clock: 0, replies: 1, endingId: null });
+    expect(went.outcomes).toHaveLength(1);
+    expect(applyTick(state, went, tick({ onPage: "cellar" }), ctx("k2")).situationId).toBe("cellar");
+    // Settling one goes where the story already is.
+    const settled = tick({ situation: "resolved", exitId: "open", onPage: "tower", pacing: "turn" });
+    expect(applyTick(state, inPlay, settled, ctx("k"))).toMatchObject({
+      situationId: "tower",
+      begun: true,
+      pacing: "hold",
+    });
+  });
+
+  it("lets a replan rewrite a situation that has not begun, and waits for the new plan's first one", () => {
+    const state = campaign();
+    const waiting: CampaignProgress = {
+      ...state.progress[0]!,
+      key: "k1",
+      situationId: "tower",
+      begun: false,
+      outcomes: [
+        { situationId: "arrival", text: "a" },
+        { situationId: "cellar", text: "b" },
+      ],
+    };
+    const stored = { ...state, progress: [state.progress[0]!, waiting] };
+    const boat = { ...state.plan.situations[2]!, id: "boat", title: "Boat" };
+    const replan = { situations: [boat, state.plan.situations[2]!], clues: [], endings: state.plan.endings };
+    const plan = mergeReplan(stored, waiting, replan);
+    expect(plan.situations.map((situation) => situation.id)).toEqual(["arrival", "cellar", "boat", "tower"]);
+    expect(progressAfterReplan(stored, waiting, plan).map((p) => p.situationId)).toEqual(["arrival", "boat"]);
+    // Once it has begun it is fixed.
+    const begun = { ...waiting, begun: true };
+    const fixed = mergeReplan(stored, begun, replan);
+    expect(fixed.situations.map((situation) => situation.id)).toEqual(["arrival", "cellar", "tower", "boat"]);
+    // An older snapshot waiting for one the replan dropped waits for the first unplayed one.
+    const dropped = { ...stored, plan: { ...plan, situations: plan.situations.filter((s) => s.id !== "tower") } };
+    expect(currentSituation(dropped, waiting).id).toBe("boat");
+  });
+
+  it("leaves the last situation to the player, and lands no ending before they settle it", () => {
+    const state = campaign();
+    const last: CampaignProgress = {
+      ...state.progress[0]!,
+      situationId: "tower",
+      clock: 2,
+      replies: 20,
+      outcomes: [
+        { situationId: "arrival", text: "a" },
+        { situationId: "cellar", text: "b" },
+      ],
+    };
+    const next = applyTick(state, last, tick({ pacing: "land", endingId: "gone" }), ctx("k"));
+    expect(next).toMatchObject({ situationId: "tower", endingId: null, pacing: "hold" });
+    expect(applyTick(state, last, tick({ pacing: "press" }), ctx("k"))).toMatchObject({
+      situationId: "tower",
+      endingId: null,
+    });
+    const settled = applyTick(
+      state,
+      last,
+      tick({ situation: "resolved", exitId: "light", endingId: "gone" }),
+      ctx("k"),
+    );
+    expect(settled).toMatchObject({ endingId: "gone", pacing: "land" });
+  });
+
+  it("reads a snapshot stored before situations had to begin as begun", () => {
+    const state = campaign();
+    const { begun: _dropped, ...old } = state.progress[0]!;
+    expect(readCampaign({ roleplayCampaign: { ...state, progress: [old] } })?.progress[0]?.begun).toBe(true);
   });
 
   it("does not turn without a resolution, and drops ids the plan does not have", () => {
@@ -371,6 +515,26 @@ describe("campaign prompt block", () => {
 
     expect(block("I climb to the lamp room.", 20)).toContain("coming back after a break of about 20 hours");
     expect(block("I climb to the lamp room.", 72)).toContain("about 3 days");
+  });
+
+  it("keeps a situation that has not begun out of the scene the player is enjoying", () => {
+    const state = campaign();
+    const block = (overrides: Partial<CampaignProgress>) =>
+      buildCampaignContext({
+        chatId: "c1",
+        chatMode: "roleplay",
+        metadata: { roleplayCampaign: { ...state, progress: [{ ...state.progress[0]!, ...overrides }] } },
+        messages: [opening],
+      })!.block;
+
+    const waiting = block({ begun: false, pacing: "hold", replies: 2 });
+    expect(waiting).toContain("Coming next, not started — Arrival.");
+    expect(waiting).toContain("Stay in the scene the player is in");
+    expect(waiting).not.toContain("A storm rolls in.");
+    expect(waiting).not.toContain("Dry boots by the door.");
+    expect(waiting).not.toContain("Present:");
+    expect(block({ begun: false, pacing: "turn", replies: 2 })).toContain("Situation — Arrival. How it opens:");
+    expect(block({ begun: true, replies: 2 })).toContain("already under way");
   });
 
   it("shows how the present cast treat each other only when both are in the room", () => {
