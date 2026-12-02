@@ -323,6 +323,53 @@ describe("building around the player's own characters and world", () => {
     expect(llm.prompts[0]).toContain("The Big Top: A striped tent.");
   });
 
+  // Durable test rationale: a cut world book is invisible in the app (the planner just invents its own version of
+  // what it never saw, as with a 57-entry book cut after entry 17), so the whole-book and cut-book rules are pinned
+  // here against the planner's prompt.
+  it("sends the planner a whole world book, and cuts an oversized one by what the campaign needs", async () => {
+    const whole = withLibrary();
+    const longEntry = `Fools wear pink and black. ${"They smile. ".repeat(100)}`.trim();
+    whole.entries.push(
+      ...Array.from({ length: 40 }, (_, n) => ({
+        lorebookId: "circus",
+        name: `Filler ${n}`,
+        content: `Filler fact ${n}. ${"x".repeat(600)}`,
+      })),
+      { lorebookId: "circus", name: "The Fools", keys: ["Fools"], content: longEntry },
+    );
+    const llm = fakeLlm({}, [withHarlequin]);
+    await buildCampaign(
+      { storage: whole.storage, llm },
+      { ...INPUT, characterIds: ["harlequin"], lorebookIds: ["circus"] },
+    );
+    expect(llm.prompts[0]).toContain(`The Fools: ${longEntry}`);
+    expect(llm.prompts[0]).not.toContain("left out here for space");
+
+    const huge = withLibrary();
+    huge.entries.push(
+      ...Array.from({ length: 80 }, (_, n) => ({
+        lorebookId: "circus",
+        name: `Filler ${n}`,
+        content: `Filler fact ${n}. ${"x".repeat(1_000)}`,
+      })),
+      { lorebookId: "circus", name: "Rules", constant: true, content: "Nobody leaves after dark." },
+      { lorebookId: "circus", name: "The Fools", keys: ["Fools"], content: "Fools wear pink and black." },
+      { lorebookId: "circus", name: "Harlequin's tent", content: "Harlequin keeps a green tent." },
+    );
+    const cut = fakeLlm({}, [withHarlequin]);
+    await buildCampaign(
+      { storage: huge.storage, llm: cut },
+      { ...INPUT, ask: "the Fools turn on Harlequin", characterIds: ["harlequin"], lorebookIds: ["circus"] },
+    );
+    const prompt = cut.prompts[0]!;
+    expect(prompt).toContain("Rules: Nobody leaves after dark.");
+    expect(prompt).toContain("The Fools: Fools wear pink and black.");
+    expect(prompt).toContain("Harlequin's tent: Harlequin keeps a green tent.");
+    expect(prompt).toMatch(
+      /left out here for space \(they are part of the world; never invent replacements for them\): .*Filler 79/,
+    );
+  });
+
   it("asks once more when the cast leaves out the player's character, and stops if it still does", async () => {
     const retried = withLibrary();
     const llm = fakeLlm({}, [BIBLE, withHarlequin]);

@@ -7,8 +7,13 @@ import { userFacingError } from "../../../shared/user-facing-error";
 const MAX_PICKS = 6;
 const CHARACTER_CHARS = 3_500;
 const FIELD_CHARS = 1_400;
-const LOREBOOK_CHARS = 8_000;
-const ENTRY_CHARS = 700;
+/**
+ * Prompt text all picked lorebooks share: no more than six books could fill before, but now one big book can use it
+ * all, so a whole world book reaches the planner instead of its first few entries.
+ */
+const LOREBOOK_CHARS = 48_000;
+const ENTRY_CHARS = 1_500;
+const LEFT_OUT_CHARS = 1_500;
 
 interface LibraryCharacter {
   id: string;
@@ -61,41 +66,121 @@ function cardText(record: JsonRecord): { name: string; card: string } {
   return { name, card: clip(card.replaceAll("{{char}}", name), CHARACTER_CHARS) };
 }
 
-function lorebookText(entries: readonly JsonRecord[]): string {
-  const lines: string[] = [];
-  let used = 0;
+interface BookLine {
+  name: string;
+  line: string;
+  /** Lower goes in first when the book has to be cut. */
+  rank: number;
+}
+
+/** True when `phrase` appears as whole words in `text` (both already normalized). */
+function hasWords(text: string, phrase: string): boolean {
+  return phrase.length >= 3 && ` ${text} `.includes(` ${phrase} `);
+}
+
+/**
+ * A book's enabled entries in book order, ranked for cutting: always-on entries first, then the ones the ask or a
+ * picked character's name brings up, then the ones that mention a picked character, then the rest.
+ */
+function bookLines(entries: readonly JsonRecord[], wanted: string, characterNames: readonly string[]): BookLine[] {
+  const lines: BookLine[] = [];
   for (const entry of entries) {
     if (!boolish(entry.enabled, true)) continue;
     const content = clip(readString(entry.content), ENTRY_CHARS);
     if (!content) continue;
-    const line = `- ${readString(entry.name).trim() || "Entry"}: ${content}`;
-    if (used + line.length > LOREBOOK_CHARS) break;
-    lines.push(line);
-    used += line.length;
+    const name = readString(entry.name).trim() || "Entry";
+    const keys = [name, ...(Array.isArray(entry.keys) ? entry.keys.map((key) => readString(key)) : [])].map(
+      normalizedName,
+    );
+    const text = normalizedName(content);
+    const rank = boolish(entry.constant, false)
+      ? 0
+      : keys.some((key) => hasWords(wanted, key))
+        ? 1
+        : characterNames.some((character) => hasWords(text, character))
+          ? 2
+          : 3;
+    lines.push({ name, line: `- ${name}: ${content}`, rank });
   }
-  return lines.join("\n");
+  return lines;
 }
 
-/** Reads the picked characters and lorebooks. A pick that no longer exists fails with its name, not silently. */
+function lineChars(lines: readonly BookLine[]): number {
+  return lines.reduce((total, line) => total + line.line.length + 1, 0);
+}
+
+/**
+ * The book as prompt text within `budget`. A book that doesn't fit keeps its best-ranked entries (in book order) and
+ * names the rest, so the planner knows they exist instead of inventing its own versions.
+ */
+function lorebookText(lines: readonly BookLine[], budget: number): string {
+  if (lineChars(lines) <= budget) return lines.map((line) => line.line).join("\n");
+  const kept = new Set<number>();
+  let used = 0;
+  const byRank = lines.map((_, index) => index).sort((a, b) => lines[a]!.rank - lines[b]!.rank || a - b);
+  for (const index of byRank) {
+    const size = lines[index]!.line.length + 1;
+    if (used + size > budget) continue;
+    kept.add(index);
+    used += size;
+  }
+  const leftOut = lines.filter((_, index) => !kept.has(index)).map((line) => line.name);
+  return [
+    ...lines.filter((_, index) => kept.has(index)).map((line) => line.line),
+    clip(
+      `Also in this lorebook, left out here for space (they are part of the world; never invent replacements for them): ${leftOut.join("; ")}`,
+      LEFT_OUT_CHARS,
+    ),
+  ].join("\n");
+}
+
+/** Splits `total` so small books get all they need and the big ones share what's left evenly. */
+function shareBudget(needs: readonly number[], total: number): number[] {
+  const shares = needs.map(() => 0);
+  const smallestFirst = needs.map((_, index) => index).sort((a, b) => needs[a]! - needs[b]!);
+  let left = total;
+  smallestFirst.forEach((index, done) => {
+    shares[index] = Math.min(needs[index]!, Math.floor(left / (smallestFirst.length - done)));
+    left -= shares[index]!;
+  });
+  return shares;
+}
+
+/**
+ * Reads the picked characters and lorebooks. A pick that no longer exists fails with its name, not silently. The ask
+ * decides which lorebook entries go first when the books are too big to send whole.
+ */
 export async function loadCampaignLibrary(
   storage: StorageGateway,
-  picks: { characterIds?: readonly string[]; lorebookIds?: readonly string[] },
+  picks: { characterIds?: readonly string[]; lorebookIds?: readonly string[]; ask?: string },
 ): Promise<CampaignLibrary> {
-  const characters = await Promise.all(
-    uniqueIds(picks.characterIds ?? []).map(async (id) => {
-      const row = await storage.get<unknown>("characters", id);
-      if (!isRecord(row)) throw userFacingError("One of the picked characters no longer exists. Pick again.");
-      return { id, ...cardText(row) };
-    }),
-  );
-  const lorebooks = await Promise.all(
-    uniqueIds(picks.lorebookIds ?? []).map(async (id) => {
-      const row = await storage.get<unknown>("lorebooks", id);
-      if (!isRecord(row)) throw userFacingError("One of the picked lorebooks no longer exists. Pick again.");
-      const entries = (await storage.listLorebookEntries<unknown>(id)).filter(isRecord);
-      return { id, name: readString(row.name).trim() || "Untitled lorebook", text: lorebookText(entries) };
-    }),
-  );
+  const [characters, books] = await Promise.all([
+    Promise.all(
+      uniqueIds(picks.characterIds ?? []).map(async (id) => {
+        const row = await storage.get<unknown>("characters", id);
+        if (!isRecord(row)) throw userFacingError("One of the picked characters no longer exists. Pick again.");
+        return { id, ...cardText(row) };
+      }),
+    ),
+    Promise.all(
+      uniqueIds(picks.lorebookIds ?? []).map(async (id) => {
+        const row = await storage.get<unknown>("lorebooks", id);
+        if (!isRecord(row)) throw userFacingError("One of the picked lorebooks no longer exists. Pick again.");
+        const entries = (await storage.listLorebookEntries<unknown>(id)).filter(isRecord);
+        return { id, name: readString(row.name).trim() || "Untitled lorebook", entries };
+      }),
+    ),
+  ]);
+  // "Pierrot (Pro Dom)" is called Pierrot in the world's entries.
+  const characterNames = characters.map((character) => normalizedName(character.name.replace(/\([^)]*\)/g, " ")));
+  const wanted = normalizedName([picks.ask ?? "", ...characters.map((character) => character.name)].join(" "));
+  const lines = books.map((book) => bookLines(book.entries, wanted, characterNames));
+  const budgets = shareBudget(lines.map(lineChars), LOREBOOK_CHARS);
+  const lorebooks = books.map((book, index) => ({
+    id: book.id,
+    name: book.name,
+    text: lorebookText(lines[index]!, budgets[index]!),
+  }));
   return { characters, lorebooks };
 }
 
