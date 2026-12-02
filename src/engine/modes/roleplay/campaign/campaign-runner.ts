@@ -5,9 +5,11 @@ import type { StorageGateway } from "../../../capabilities/storage";
 import type { RoleplayCampaignState } from "../../../contracts/types/roleplay-campaign";
 import { trackPostReplyWork } from "../../../generation/post-reply-work";
 import { oldestFirst, parseRecord, readString, type JsonRecord } from "../../../generation/runtime-records";
+import { userFacingError } from "../../../shared/user-facing-error";
 import { campaignCall, campaignRunConnection, type CampaignCapabilities } from "./campaign-calls";
 import { mergeReplan } from "./campaign-plan";
 import { REPLAN_SHAPE, replanMessages, TICK_SHAPE, tickMessages } from "./campaign-prompts";
+import { SWIPE_FIELDS } from "./campaign-swipes";
 import { replanSchema, tickSchema } from "./campaign-schemas";
 import {
   applyTick,
@@ -17,7 +19,9 @@ import {
   readCampaign,
   replanDue,
   replyKey,
+  unplannedUnwanted,
   unreadExchange,
+  unwantedThreads,
   visibleTurns,
   withProgress,
 } from "./campaign-state";
@@ -42,7 +46,7 @@ async function loadMessages(storage: StorageGateway, chatId: string): Promise<Js
     orderBy: "createdAt",
     descending: true,
     limit: MESSAGE_PAGE,
-    fields: ["id", "role", "content", "extra", "hiddenFromAI", "createdAt"],
+    fields: ["id", "role", "content", "extra", "hiddenFromAI", "createdAt", ...SWIPE_FIELDS],
   });
   return oldestFirst(page);
 }
@@ -68,6 +72,23 @@ async function saveIfUnchanged(
     { metadata: { [CAMPAIGN_METADATA_KEY]: next } },
   );
   return result.updated;
+}
+
+/**
+ * Changes the stored campaign against its newest version, so a read saved at the same moment is never overwritten.
+ */
+export async function changeCampaign(
+  storage: StorageGateway,
+  chatId: string,
+  change: (state: RoleplayCampaignState, now: string) => RoleplayCampaignState,
+): Promise<void> {
+  for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
+    const chat = await loadChat(storage, chatId);
+    const state = chat ? readCampaign(chat.metadata) : null;
+    if (!chat || !state) throw userFacingError("This chat's campaign couldn't be read.");
+    if (await saveIfUnchanged(storage, chatId, storedValue(chat), change(state, new Date().toISOString()))) return;
+  }
+  throw userFacingError("The campaign kept changing while saving. Try again.");
 }
 
 /** Reads the replies the campaign has not seen yet and stores the next snapshot. */
@@ -110,7 +131,7 @@ export async function runCampaignTick(
   return {
     status: "ticked",
     state: saved,
-    replan: { due: replanDue(saved, next, tick.replan), why: tick.replanWhy },
+    replan: { due: replanDue(saved, next, tick.replan), why: tick.replan ? tick.replanWhy : "" },
   };
 }
 
@@ -130,6 +151,8 @@ export async function runCampaignReplan(
   if (!chat || !state || state.status !== "playing") return null;
   let messages = await loadMessages(storage, chatId);
   const progress = currentProgress(state, messages);
+  const unwanted = unwantedThreads(state, progress);
+  const pending = unplannedUnwanted(state, progress);
   const connectionId = await campaignRunConnection(storage, chat, "replan", state.planningConnectionId);
   const replan = await campaignCall(
     capabilities,
@@ -146,11 +169,14 @@ export async function runCampaignReplan(
   for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
     const latest = currentProgress(state, messages);
     const now = options.now?.() ?? new Date().toISOString();
-    const plan = mergeReplan(state, latest, replan);
+    // The rewrite of the situation in play only fits while that situation is still the one in play.
+    const fits = pending.length > 0 && latest.begun && latest.situationId === progress.situationId;
+    const plan = mergeReplan(state, latest, { ...replan, current: fits ? replan.current : null });
     const next: RoleplayCampaignState = {
       ...state,
       plan,
       progress: progressAfterReplan(state, latest, plan),
+      plannedWithout: unwanted,
       lastReplanTurn: latest.turn,
       updatedAt: now,
     };

@@ -10,10 +10,15 @@ import {
   currentSituation,
   progressAfterReplan,
   readCampaign,
+  replanDue,
   replyKey,
   START_KEY,
+  unplannedUnwanted,
   unreadExchange,
+  unwantedThreads,
+  withoutThread,
   withProgress,
+  withThreadAllowed,
 } from "./campaign-state";
 
 const NOW = "2026-11-20T12:00:00.000Z";
@@ -32,6 +37,8 @@ function start(): CampaignProgress {
     stances: {},
     ladder: {},
     pacing: "hold",
+    swipedAway: [],
+    notInterested: [],
     endingId: null,
     turn: 0,
   };
@@ -125,6 +132,8 @@ function campaign(overrides: Partial<RoleplayCampaignState> = {}): RoleplayCampa
       revision: 0,
     },
     progress: [start()],
+    notInterested: [],
+    plannedWithout: [],
     lastReplanTurn: 0,
     narratorCharacterId: null,
     lorebookId: null,
@@ -150,6 +159,8 @@ function tick(overrides: Partial<CampaignTick> = {}): CampaignTick {
     stances: [],
     ladder: [],
     pacing: "hold",
+    swipedAway: [],
+    notInterested: [],
     endingId: null,
     replan: false,
     replanWhy: "",
@@ -366,7 +377,12 @@ describe("campaign state", () => {
     };
     const stored = { ...state, progress: [state.progress[0]!, waiting] };
     const boat = { ...state.plan.situations[2]!, id: "boat", title: "Boat" };
-    const replan = { situations: [boat, state.plan.situations[2]!], clues: [], endings: state.plan.endings };
+    const replan = {
+      current: null,
+      situations: [boat, state.plan.situations[2]!],
+      clues: [],
+      endings: state.plan.endings,
+    };
     const plan = mergeReplan(stored, waiting, replan);
     expect(plan.situations.map((situation) => situation.id)).toEqual(["arrival", "cellar", "boat", "tower"]);
     expect(progressAfterReplan(stored, waiting, plan).map((p) => p.situationId)).toEqual(["arrival", "boat"]);
@@ -447,6 +463,47 @@ describe("campaign state", () => {
     const withLanding = withProgress(state, state.progress[0]!, landing, NOW);
     const after = applyTick(withLanding, landing, tick(), ctx("k2"));
     expect(withProgress(withLanding, landing, after, NOW).status).toBe("ended");
+  });
+
+  it("drops what the player turned down: nothing is pushed until the plan is rewritten without it", () => {
+    const state = campaign();
+    const still = { ...state.progress[0]!, replies: 3 };
+    const dropped = applyTick(state, still, tick({ notInterested: ["Mehmet"] }), ctx("k"));
+    expect(dropped).toMatchObject({ pacing: "hold", notInterested: ["Mehmet"] });
+    const saved = withProgress(state, state.progress[0]!, dropped, NOW);
+    // Replans are rare, but this one doesn't wait; once the plan was rewritten without it, it is not asked for again.
+    expect(replanDue(saved, dropped, false)).toBe(true);
+    const planned = { ...saved, plannedWithout: ["mehmet"] };
+    expect(replanDue(planned, dropped, false)).toBe(false);
+    expect(applyTick(planned, { ...dropped, replies: 3 }, tick(), ctx("k2"))).toMatchObject({
+      pacing: "press",
+      notInterested: ["Mehmet"],
+    });
+    // It belongs to the reply it was seen in: redo that reply and it is undecided again.
+    expect(unwantedThreads(saved, saved.progress[0]!)).toEqual([]);
+  });
+
+  it("gives a thread swiped away once a rest, and remembers it", () => {
+    const state = campaign();
+    const still = { ...state.progress[0]!, replies: 3 };
+    const rested = applyTick(state, still, tick({ swipedAway: ["the storm"], pacing: "press" }), ctx("k"));
+    expect(rested).toMatchObject({ pacing: "hold", replies: 0, swipedAway: ["the storm"], notInterested: [] });
+    expect(replanDue(state, rested, false)).toBe(false);
+  });
+
+  it("keeps what the player typed through a rollback, and lets them take any of it back", () => {
+    const state = campaign();
+    const seen = applyTick(state, state.progress[0]!, tick({ notInterested: ["the boat"] }), ctx("k"));
+    const typed = withoutThread(withProgress(state, state.progress[0]!, seen, NOW), "  Mehmet ", NOW);
+    expect(unwantedThreads(typed, typed.progress[0]!)).toEqual(["Mehmet"]);
+    expect(unwantedThreads(typed, typed.progress[1]!)).toEqual(["Mehmet", "the boat"]);
+    expect(withoutThread(typed, "mehmet", NOW).notInterested).toEqual(["Mehmet"]);
+    const allowed = withThreadAllowed({ ...typed, plannedWithout: ["the boat"] }, "The boat", NOW);
+    expect(unwantedThreads(allowed, allowed.progress[1]!)).toEqual(["Mehmet"]);
+    expect(allowed.plannedWithout).toEqual([]);
+    // All of it survives being stored.
+    const stored = readCampaign({ roleplayCampaign: { ...typed, plannedWithout: ["Mehmet"] } })!;
+    expect(unplannedUnwanted(stored, stored.progress[1]!)).toEqual(["the boat"]);
   });
 
   it("keeps start plus the newest snapshots and drops ones from replaced replies", () => {
@@ -621,6 +678,59 @@ describe("campaign prompt block", () => {
     const relation = { castId: "mara", text: "owes her" };
     const kept = { ...state, plan: { ...state.plan, cast: [{ ...state.plan.cast[0]!, towardCast: [relation] }] } };
     expect(readCampaign({ roleplayCampaign: kept })?.plan.cast[0]?.towardCast).toEqual([relation]);
+  });
+
+  it("reads a campaign stored before threads could be turned down with none", () => {
+    const { notInterested: _a, plannedWithout: _b, ...state } = campaign();
+    const { notInterested: _c, swipedAway: _d, ...snapshot } = start();
+    const read = readCampaign({ roleplayCampaign: { ...state, progress: [snapshot] } })!;
+    expect(unwantedThreads(read, read.progress[0]!)).toEqual([]);
+    expect(read.progress[0]!.swipedAway).toEqual([]);
+  });
+
+  it("leaves what it was pushing out of a redone reply, and waits with the next situation after two redos", () => {
+    const base = campaign();
+    const block = (overrides: Partial<CampaignProgress>, thrownAwayVersions: number) =>
+      buildCampaignContext({
+        chatId: "c1",
+        chatMode: "roleplay",
+        metadata: { roleplayCampaign: { ...base, progress: [{ ...base.progress[0]!, ...overrides }] } },
+        messages: [opening],
+        thrownAwayVersions,
+      })!.block;
+
+    const owed = { pacing: "press" as const, debts: [{ id: "d", text: "Ivo owes a lamp.", due: "soon" as const }] };
+    const first = block(owed, 0);
+    expect(first).toContain("bring the pressure in now");
+    expect(first).toContain("A storm rolls in.");
+    expect(first).toContain("Ivo owes a lamp.");
+    const redo = block(owed, 1);
+    expect(redo).toContain("stay in the moment");
+    expect(redo).toContain("threw away an earlier version");
+    expect(redo).not.toContain("A storm rolls in.");
+    expect(redo).not.toContain("Ivo owes a lamp.");
+
+    const turning = { pacing: "turn" as const, begun: false };
+    expect(block(turning, 1)).toContain("move the story on");
+    expect(block(turning, 2)).toContain("Coming next, not started");
+    expect(block({ pacing: "land", endingId: "found" }, 2)).toContain("an ending has been reached");
+  });
+
+  it("tells the writer an unwanted thread is over, and pushes nothing until the plan is rewritten without it", () => {
+    const state = campaign({ notInterested: ["the storm"] });
+    const block = (stored: RoleplayCampaignState) =>
+      buildCampaignContext({
+        chatId: "c1",
+        chatMode: "roleplay",
+        metadata: { roleplayCampaign: { ...stored, progress: [{ ...start(), pacing: "press" }] } },
+        messages: [opening],
+      })!.block;
+    const pending = block(state);
+    expect(pending).toContain("The player isn't interested in: the storm.");
+    expect(pending).not.toContain("A storm rolls in.");
+    const planned = block({ ...state, plannedWithout: ["the storm"] });
+    expect(planned).toContain("The player isn't interested in: the storm.");
+    expect(planned).toContain("bring the pressure in now");
   });
 
   it("adds nothing outside Roleplay or once the campaign has ended", () => {

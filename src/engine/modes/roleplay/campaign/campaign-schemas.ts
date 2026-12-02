@@ -164,14 +164,23 @@ export const tickSchema = z.object({
     .max(6)
     .default([]),
   pacing: z.enum(PACING),
+  swipedAway: z.array(text(160)).max(4).default([]),
+  notInterested: z.array(text(160)).max(4).default([]),
   endingId: modelId.nullable().default(null),
   replan: z.boolean().default(false),
   replanWhy: optionalText(240),
 });
 export type CampaignTick = z.infer<typeof tickSchema>;
 
-/** A replan's answer: the unplayed situations and the endings, rewritten. */
+/**
+ * A replan's answer: the unplayed situations and the endings, rewritten, and the situation in play when a thread the
+ * player doesn't want had to come out of it.
+ */
 export const replanSchema = z.object({
+  current: situationSchema
+    .pick({ happening: true, question: true, present: true, pressure: true, clueIds: true, holds: true, exits: true })
+    .nullable()
+    .default(null),
   situations: z.array(situationSchema).min(1).max(14),
   clues: z.array(clueSchema).max(30).default([]),
   endings: z.array(endingSchema).min(2).max(4),
@@ -196,6 +205,9 @@ const progressSchema = z.object({
   stances: z.record(z.string(), storedText),
   ladder: z.record(z.string(), z.number().int().min(0)),
   pacing: z.enum(PACING),
+  // Snapshots stored before the player could turn a thread down have none.
+  swipedAway: z.array(storedText).default([]),
+  notInterested: z.array(storedText).default([]),
   endingId: storedText.nullable(),
   turn: z.number().int().min(0),
 });
@@ -253,6 +265,9 @@ export const storedCampaignSchema = z.object({
     revision: z.number().int().min(0),
   }),
   progress: z.array(progressSchema).min(1),
+  // Campaigns built before the player could turn a thread down have none.
+  notInterested: z.array(storedText).default([]),
+  plannedWithout: z.array(storedText).default([]),
   lastReplanTurn: z.number().int().min(0),
   narratorCharacterId: storedText.nullable(),
   lorebookId: storedText.nullable(),

@@ -52,6 +52,7 @@ import {
 import { formatZonedDate, formatZonedTime, getZonedWeekdayName, normalizeUserTimeZone } from "../shared/time/timezone";
 import { compactQuestProgressForContext } from "../shared/tracker-state/player-stats";
 import { buildCampaignContext } from "../modes/roleplay/campaign/campaign-context";
+import { thrownAwayVersions } from "../modes/roleplay/campaign/campaign-swipes";
 import { buildContinuityDirectorContext } from "../modes/roleplay/continuity-director/continuity-director-context";
 import { fanficChapterLayout } from "../modes/fanfic/chapter-refs";
 import {
@@ -4688,6 +4689,11 @@ export async function assembleGenerationPrompt(
     metadata: chatMeta,
     messages: input.storedMessages,
     latestUserInput: input.userRegenerationSourceMessage?.content ?? input.latestUserInput,
+    thrownAwayVersions: await thrownAwayVersions(
+      storage,
+      chatMeta,
+      readString(input.request.regenerateMessageId).trim(),
+    ),
   });
   // A campaign plans the story itself; a Director's beats beside it would pull the other way.
   const continuityDirectorContext = campaignContext

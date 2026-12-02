@@ -1,19 +1,26 @@
-import { useMemo, useState } from "react";
-import { CircleCheck, CircleDot, Circle, EyeOff, Loader2 } from "lucide-react";
+import { useId, useMemo, useState, type FormEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { CircleCheck, CircleDot, Circle, EyeOff, Loader2, X } from "lucide-react";
 import { toast } from "sonner";
 
 import type { CampaignProgress, RoleplayCampaignState } from "../../../../engine/contracts/types/roleplay-campaign";
+import { changeCampaign } from "../../../../engine/modes/roleplay/campaign/campaign-runner";
 import {
   campaignWithStatus,
   CAMPAIGN_METADATA_KEY,
   currentProgress,
   readCampaign,
+  unwantedThreads,
+  withoutThread,
+  withThreadAllowed,
 } from "../../../../engine/modes/roleplay/campaign/campaign-state";
 import type { JsonRecord } from "../../../../engine/generation/runtime-records";
+import { storageApi } from "../../../../shared/api/storage-api";
 import { Modal } from "../../../../shared/components/ui/Modal";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { toUserMessage } from "../../../../shared/lib/error-message";
 import { cn } from "../../../../shared/lib/utils";
-import { useUpdateChatMetadata } from "../../../catalog/chats/index";
+import { chatKeys, useUpdateChatMetadata } from "../../../catalog/chats/index";
 
 const STATUS_TEXT: Record<RoleplayCampaignState["status"], string> = {
   playing: "Playing. The game master's notes update after each reply.",
@@ -129,8 +136,81 @@ function BehindTheScreen({ state, progress }: { state: RoleplayCampaignState; pr
 }
 
 /**
- * A campaign chat's panel: its name, the teaser unless the player went in blind, whether it's running, and the whole
- * plan behind a spoiler warning, so the player is never locked out of their own campaign.
+ * What the player doesn't want in this campaign: what they typed here, and what the game master's read saw them turn
+ * down. Only things they have already met or named, so it spoils nothing.
+ */
+function NotInterested({ chatId, threads }: { chatId: string; threads: string[] }) {
+  const queryClient = useQueryClient();
+  const inputId = useId();
+  const [text, setText] = useState("");
+  const change = useMutation({
+    mutationFn: (next: { thread: string; allowed: boolean }) =>
+      changeCampaign(storageApi, chatId, (state, now) =>
+        next.allowed ? withThreadAllowed(state, next.thread, now) : withoutThread(state, next.thread, now),
+      ),
+    onSuccess: (_saved, next) => {
+      if (!next.allowed) setText("");
+      return queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
+    },
+    onError: (error) => toast.error(toUserMessage(error, { fallback: "Couldn't change the campaign. Try again." })),
+  });
+  const add = (event: FormEvent) => {
+    event.preventDefault();
+    if (text.trim()) change.mutate({ thread: text, allowed: false });
+  };
+  return (
+    <form onSubmit={add} className="flex flex-col gap-1.5">
+      <label htmlFor={inputId} className="text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+        Not interested in
+      </label>
+      <p className="text-xs text-[var(--muted-foreground)]">
+        A person, plot or thing you don't want. It's dropped from the next reply on and taken out of the plan.
+      </p>
+      {threads.length > 0 && (
+        <ul className="flex flex-wrap gap-1.5">
+          {threads.map((thread) => (
+            <li
+              key={thread}
+              className="flex max-w-full items-center gap-1 rounded-lg py-1 pl-2.5 pr-1 text-xs ring-1 ring-[var(--border)]"
+            >
+              <span className="min-w-0 break-words">{thread}</span>
+              <button
+                type="button"
+                aria-label={`Allow ${thread} again`}
+                disabled={change.isPending}
+                onClick={() => change.mutate({ thread, allowed: true })}
+                className="shrink-0 rounded p-1 text-[var(--muted-foreground)] hover:bg-[var(--accent)] disabled:opacity-50"
+              >
+                <X size="0.8rem" aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex gap-2">
+        <input
+          id={inputId}
+          value={text}
+          maxLength={120}
+          onChange={(event) => setText(event.target.value)}
+          className="min-w-0 flex-1 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)]"
+        />
+        <button
+          type="submit"
+          disabled={change.isPending || !text.trim()}
+          className="rounded-lg px-3 py-2 text-xs font-medium ring-1 ring-[var(--border)] hover:bg-[var(--accent)] disabled:opacity-50"
+        >
+          Drop it
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * A campaign chat's panel: its name, the teaser unless the player went in blind, whether it's running, what the player
+ * doesn't want in it, and the whole plan behind a spoiler warning, so the player is never locked out of their own
+ * campaign.
  */
 export function RoleplayCampaignPanel({
   chatId,
@@ -193,6 +273,8 @@ export function RoleplayCampaignPanel({
         {state.status === "ended" && ending && (
           <p className="text-xs text-[var(--foreground)]">Your ending: {ending.tone}.</p>
         )}
+
+        {state.status === "playing" && <NotInterested chatId={chatId} threads={unwantedThreads(state, progress)} />}
 
         <div className="flex flex-wrap gap-2">
           {state.status !== "ended" && (

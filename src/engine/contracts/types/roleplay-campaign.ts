@@ -164,6 +164,10 @@ export interface CampaignProgress {
   /** Cast id -> current ladder stage index. */
   ladder: Record<string, number>;
   pacing: CampaignPacing;
+  /** What the player swiped away once and kept a version without; a second time drops it. */
+  swipedAway: string[];
+  /** Threads the player turned down in play, named as they saw them. */
+  notInterested: string[];
   /** Set once an ending is reached. */
   endingId: string | null;
   /** Assistant replies processed so far. */
@@ -177,6 +181,10 @@ export interface RoleplayCampaignState {
   plan: CampaignPlan;
   /** Oldest first; the first is always the `start` snapshot. */
   progress: CampaignProgress[];
+  /** Threads the player said they don't want, in their own words; unlike a snapshot's, these never roll back. */
+  notInterested: string[];
+  /** The unwanted threads the plan has already been rewritten without. */
+  plannedWithout: string[];
   /** `turn` of the last replan, so replans stay rare. */
   lastReplanTurn: number;
   /** Library rows the campaign created, so the player can find them and a failed build can remove them. */
