@@ -679,22 +679,91 @@ function authoritativePronounFamily(description: string): PronounFamily | null {
   return "they";
 }
 
-function identityContradictionEvidence(
+const PRONOUNS: Record<PronounFamily, string> = {
+  he: "he|him|his|himself",
+  she: "she|her|hers|herself",
+  they: "they|them|their|theirs|themself|themselves",
+};
+
+/** Every pronoun of the other two families. */
+function conflictingPronouns(family: PronounFamily): string {
+  return (Object.keys(PRONOUNS) as PronounFamily[])
+    .filter((other) => other !== family)
+    .map((other) => PRONOUNS[other])
+    .join("|");
+}
+
+/** A line of speech that is nothing but a pronoun: "They," or "*Them.*" */
+function pronounOnlyLine(family: PronounFamily): RegExp {
+  return new RegExp(`["“][*_]*(?:${PRONOUNS[family]})[*_]*[,.!]?[*_]*["”]`, "giu");
+}
+
+const PRONOUN_TALK_PATTERN = /\bpronouns?\b|\bmisgender/i;
+/** How far back the wrong pronoun can be: one short reply and its tag. */
+const PRONOUN_SLIP_REACH = 300;
+
+/**
+ * A reply that says the wrong pronoun and then puts it right on the page ("She's asking you." / "They," Jester says).
+ * Speech usually leaves the player's name out, so a named check never sees these. Not when the player brought
+ * pronouns up: then the cast answering is the scene.
+ */
+function pronounSelfCorrectionEvidence(
   content: string,
-  personaName: string,
-  personaDescription: string,
+  family: PronounFamily,
+  latestUserInput: unknown,
 ): string | null {
-  const family = authoritativePronounFamily(personaDescription);
-  if (!family || !personaName.trim()) return null;
-  const conflict =
-    family === "they"
-      ? /\b(?:he|him|his|himself|she|her|hers|herself)\b/i
-      : family === "she"
-        ? /\b(?:he|him|his|himself|they|them|their|theirs|themself|themselves)\b/i
-        : /\b(?:she|her|hers|herself|they|them|their|theirs|themself|themselves)\b/i;
-  const name = new RegExp(`\\b${escapedPattern(personaName.trim())}\\b`, "iu");
-  for (const sentence of content.split(/(?<=[.!?])\s+|\n+/)) {
-    if (name.test(sentence) && conflict.test(sentence)) return sentence;
+  const userText = readString(latestUserInput);
+  if (PRONOUN_TALK_PATTERN.test(userText) || pronounOnlyLine(family).test(userText)) return null;
+
+  const wrong = `(?:${conflictingPronouns(family)})`;
+  const midLine = new RegExp(
+    `\\b${wrong}\\s*[—–]\\s*(?:no,?\\s+|sorry,?\\s+)?(?:${PRONOUNS[family]})\\s*[—–,.]`,
+    "iu",
+  ).exec(content);
+  if (midLine) return midLine[0];
+
+  const speechWithWrong = new RegExp(`["“][^"”\\n]*\\b${wrong}\\b[^"”\\n]*["”]`, "giu");
+  for (const correction of content.matchAll(pronounOnlyLine(family))) {
+    const reach = Math.max(0, correction.index - PRONOUN_SLIP_REACH);
+    const slip = [...content.slice(reach, correction.index).matchAll(speechWithWrong)].at(-1);
+    if (slip) return content.slice(reach + slip.index, correction.index + correction[0].length);
+  }
+  return null;
+}
+
+/** Speech and narration as separate sentences, so `"Good evening, Chai." He steps in` is not one claim about Chai. */
+function sentencesBySpeaker(content: string): Array<{ text: string; spoken: boolean }> {
+  return content
+    .split(/(["“][^"”\n]*["”])/u)
+    .flatMap((part) => part.split(/(?<=[.!?])\s+|\n+/).map((text) => ({ text, spoken: /^["“]/u.test(part) })));
+}
+
+/** A sentence about the persona by name that gives them another family's pronoun, with nobody else it could mean. */
+function namedPronounEvidence(
+  content: string,
+  family: PronounFamily,
+  personaName: string,
+  characterNames: string[],
+): string | null {
+  const name = new RegExp(`\\b${escapedPattern(personaName)}\\b`, "iu");
+  const conflict = new RegExp(`\\b(?:${conflictingPronouns(family)})\\b`, "iu");
+  const others = characterNames
+    .map((other) => other.replace(/\s*\(.*$/, "").trim())
+    .filter((other) => other && other.toLowerCase() !== personaName.toLowerCase())
+    .map((other) => new RegExp(`\\b${escapedPattern(other)}\\b`, "iu"));
+  const namesOther = (text: string) => others.some((other) => other.test(text));
+
+  for (const { text, spoken } of sentencesBySpeaker(content)) {
+    const named = name.exec(text);
+    if (!named) continue;
+    const before = text.slice(0, named.index);
+    const after = text.slice(named.index + named[0].length);
+    if (spoken && (/[,—–]\s*$/u.test(before) || /^\s*[,.!?]/u.test(after))) continue;
+    const pronoun = conflict.exec(after);
+    if (!pronoun || conflict.test(before) || namesOther(before)) continue;
+    const between = after.slice(0, pronoun.index);
+    if (namesOther(between) || /\s\p{Lu}\p{Ll}/u.test(between)) continue;
+    return text;
   }
   return null;
 }
@@ -741,20 +810,32 @@ export function analyzeRoleplayResponse(input: RoleplayResponseQualityInput): Ro
     );
   }
 
-  const identityConflict = identityContradictionEvidence(
-    content,
-    input.personaName?.trim() ?? "",
-    input.personaDescription?.trim() ?? "",
-  );
-  if (identityConflict) {
-    signals.push(
-      signal(
-        "identity_contradiction",
-        identityConflict,
-        "Audit the explicit persona identity contradiction against authoritative pronouns.",
-        "high",
-      ),
-    );
+  const pronounFamily = authoritativePronounFamily(input.personaDescription ?? "");
+  const personaName = input.personaName?.trim() ?? "";
+  if (pronounFamily && personaName) {
+    const corrected = pronounSelfCorrectionEvidence(content, pronounFamily, input.latestUserInput);
+    const named = corrected
+      ? null
+      : namedPronounEvidence(content, pronounFamily, personaName, input.characterNames ?? []);
+    if (corrected) {
+      signals.push(
+        signal(
+          "identity_contradiction",
+          corrected,
+          `The cast says the wrong pronoun for ${personaName} and then corrects it aloud. If both are about ${personaName}, return one continuity edit that covers the wrong line and every line that corrects or reacts to it: use the persona's pronoun the first time (fix verb agreement), cut the correction, and keep the rest. No edit if the pronoun is about someone else, or the recent messages show the player agreeing to it in this scene.`,
+          "high",
+        ),
+      );
+    } else if (named) {
+      signals.push(
+        signal(
+          "identity_contradiction",
+          named,
+          `If this pronoun is about ${personaName}, put the persona's pronoun in its place with a continuity edit (fix verb agreement). No edit if it is about someone else, or the recent messages show the player agreeing to it in this scene.`,
+          "high",
+        ),
+      );
+    }
   }
 
   const echo = latestUserEcho(content, input.latestUserInput);
@@ -817,7 +898,6 @@ export function analyzeRoleplayResponse(input: RoleplayResponseQualityInput): Ro
     );
   }
 
-  const personaName = input.personaName?.trim() ?? "";
   if (strictAgencyContract(input.agencyContract)) {
     const innerOrAction = personaInnerOrLeadingActionSentences(
       content,

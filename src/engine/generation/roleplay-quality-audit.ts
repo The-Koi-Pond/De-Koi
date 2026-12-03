@@ -16,6 +16,8 @@ export interface RoleplayQualityRepair {
 
 export interface RoleplayQualityAuditValidationOptions {
   allowedReasons?: RoleplayQualityChangeReason[];
+  /** The reply has the wrong pronoun for the persona: "she's" to "they're" needs a few more characters. */
+  pronounFix?: boolean;
 }
 
 interface PositionedReplacement {
@@ -34,6 +36,8 @@ const CHANGE_REASONS = new Set<RoleplayQualityChangeReason>([
   "malformed",
 ]);
 const MAX_AUDIT_EDITS = 6;
+/** Room for a pronoun and its verb in one edit: "she's" to "they're", "he has" to "they have". */
+const PRONOUN_FIX_GROWTH = 8;
 const MAX_EVIDENCE_LENGTH = 240;
 const INTERNAL_OUTPUT_PATTERN =
   /<\/?(?:analysis|assistant_response|roleplay_quality|roleplay_quality_audit)\b|^\s*```(?:json)?/i;
@@ -153,7 +157,10 @@ export function validateRoleplayQualityAudit(
   for (const replacement of [...positioned].sort((left, right) => right.start - left.start)) {
     edited = edited.slice(0, replacement.start) + replacement.after + edited.slice(replacement.end);
   }
-  if (!edited.trim() || edited.length > original.length || comparable(edited) === comparable(original)) {
+  const growth = options.pronounFix
+    ? PRONOUN_FIX_GROWTH * positioned.filter((edit) => edit.reason === "continuity").length
+    : 0;
+  if (!edited.trim() || edited.length > original.length + growth || comparable(edited) === comparable(original)) {
     return unchanged(original, durationMs);
   }
 
