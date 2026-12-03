@@ -161,6 +161,27 @@ describe("roleplay quality audit validation", () => {
     ).toEqual(expect.objectContaining({ content: source, changed: false, reasons: [], evidence: [] }));
   });
 
+  it("lets a pronoun fix grow by a few characters, and nothing else", () => {
+    const source = '"She\'s late," Sal says.';
+    const fix = result({ edits: [edit("She's late", "They're late", "continuity")] });
+    const allowedReasons: Array<"continuity" | "pacing"> = ["continuity", "pacing"];
+
+    expect(validateRoleplayQualityAudit(source, fix, { allowedReasons, pronounFix: true }).content).toBe(
+      '"They\'re late," Sal says.',
+    );
+    expect(validateRoleplayQualityAudit(source, fix, { allowedReasons }).changed).toBe(false);
+    for (const tooMuch of [
+      edit("She's late", "They're late again, as always", "continuity"),
+      edit("says", "mutters", "pacing"),
+    ]) {
+      const repair = validateRoleplayQualityAudit(source, result({ edits: [tooMuch] }), {
+        allowedReasons,
+        pronounFix: true,
+      });
+      expect(repair.changed).toBe(false);
+    }
+  });
+
   it("rejects the entire edit batch when one source span is ambiguous", () => {
     const source = "Mira waits. Mira closes the ledger.";
     const repair = validateRoleplayQualityAudit(

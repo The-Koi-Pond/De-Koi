@@ -3270,6 +3270,8 @@ function finalAssistantContent(input: StartGenerationInput, rawContent: string):
 }
 
 const ROLEPLAY_QUALITY_AUDIT_TIMEOUT_MS = 8_000;
+/** A wrong pronoun is rare and worth the wait; helper models often take 8 to 9 seconds on a long scene. */
+const ROLEPLAY_PRONOUN_AUDIT_TIMEOUT_MS = 15_000;
 
 interface AutomaticRoleplayQualityCorrectionResult {
   content: string;
@@ -3301,7 +3303,10 @@ function automaticRoleplayQualityCorrectionEnabled(chat: JsonRecord, input: Star
   return parseRecord(chat.metadata).automaticRoleplayQualityCorrection !== false;
 }
 
-function createRoleplayQualityAuditDeadline(parentSignal?: AbortSignal): {
+function createRoleplayQualityAuditDeadline(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): {
   signal: AbortSignal;
   dispose(): void;
 } {
@@ -3314,7 +3319,7 @@ function createRoleplayQualityAuditDeadline(parentSignal?: AbortSignal): {
   }
   const timeout = setTimeout(
     () => controller.abort(new DOMException("Roleplay quality audit timed out.", "TimeoutError")),
-    ROLEPLAY_QUALITY_AUDIT_TIMEOUT_MS,
+    timeoutMs,
   );
   return {
     signal: controller.signal,
@@ -3353,7 +3358,11 @@ async function applyAutomaticRoleplayQualityCorrection(args: {
   const allowedReasons = roleplayQualityReasonsForSignals(signals);
   if (allowedReasons.length === 0) return { content: args.content, correction: null };
 
-  const deadline = createRoleplayQualityAuditDeadline(args.signal);
+  const pronounFix = signals.some((entry) => entry.kind === "identity_contradiction");
+  const deadline = createRoleplayQualityAuditDeadline(
+    args.signal,
+    pronounFix ? ROLEPLAY_PRONOUN_AUDIT_TIMEOUT_MS : ROLEPLAY_QUALITY_AUDIT_TIMEOUT_MS,
+  );
   try {
     const result = await runFocusedRoleplayQualityAudit(
       {
@@ -3372,6 +3381,7 @@ async function applyAutomaticRoleplayQualityCorrection(args: {
     throwIfAborted(args.signal);
     const repair = validateRoleplayQualityAudit(args.content, result, {
       allowedReasons,
+      pronounFix,
     });
     if (!repair.changed || repair.evidence.length === 0) {
       return { content: args.content, correction: null };

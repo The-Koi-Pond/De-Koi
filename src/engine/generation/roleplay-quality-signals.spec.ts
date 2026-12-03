@@ -291,6 +291,42 @@ describe("roleplay quality response signals", () => {
     );
   });
 
+  const pronounCheck = (content: string, latestUserInput = "I wait.") =>
+    analyzeRoleplayResponse({
+      content,
+      latestUserInput,
+      personaName: "Rowan",
+      personaDescription: "Pronouns: they/them.",
+      characterNames: ["Marr (Pro Dom)", "Sal"],
+    }).signals.filter((entry) => entry.kind === "identity_contradiction");
+
+  it.each([
+    ["a second speaker correcting the first", '"She wants the key," Sal says.\n\n"They," Marr says, not looking up.'],
+    ["a speaker correcting their own line", '"Watch her catch up."\n\nHe pauses before you can speak.\n\n"*Them.*"'],
+    ["curly quotes", "“She’s late,” Sal says. “They,” Marr says."],
+    ["a correction inside one line", '"And then she—they—took the key," Sal says.'],
+  ])("flags a wrong pronoun the cast corrects on the page: %s", (_label, content) => {
+    expect(pronounCheck(content)).toEqual([expect.objectContaining({ severity: "high" })]);
+  });
+
+  it.each([
+    ["no wrong pronoun before it", '"Who took the key?" Sal asks.\n\n"They," Marr says, pointing at the crew.'],
+    ["a question back", '"She took it," Sal says.\n\n"Them?" Marr asks.'],
+    ["someone else as she", '"She bit me," Sal says of the scorpion. "They all bite."'],
+    ["a vocative and another speaker", '"Good evening, Rowan." He steps in and hangs up her coat.'],
+    ["another character's pronoun", "Marr pulls Rowan against his chest."],
+    ["a pronoun set up before the name", "He laughs, and Rowan sees his hands shake."],
+    ["a character named in between", "The note fits Rowan, and it gave Sal something he could hold."],
+  ])("does not flag a pronoun that is not the persona's: %s", (_label, content) => {
+    expect(pronounCheck(content)).toEqual([]);
+  });
+
+  it("leaves pronoun talk alone when the player started it", () => {
+    const content = '"She wants the key," Sal says.\n\n"They," Marr says.';
+    expect(pronounCheck(content, '"My pronouns are they/them," I say.')).toEqual([]);
+    expect(pronounCheck(content, '"They," I say, tired of it.')).toEqual([]);
+  });
+
   it("flags malformed internal or mixed-script output but not ordinary Unicode", () => {
     expect(analyzeRoleplayResponse({ content: "Mara hand鞭s over the key." }).shouldAudit).toBe(true);
     expect(analyzeRoleplayResponse({ content: "Mara\u0001 hands over the key." }).shouldAudit).toBe(true);
