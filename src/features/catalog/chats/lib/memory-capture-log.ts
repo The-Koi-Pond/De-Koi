@@ -83,6 +83,8 @@ export const MEMORY_CAPTURE_NOT_CHECKED_COPY: Record<MemoryCaptureNotCheckedReas
   transcript_changed: "The messages changed while memory was running.",
   configuration_error:
     "The memory model's connection refused it, often because its login ran out. Check that connection in Connections; this reply is tried again once it works.",
+  out_of_credit:
+    "The memory model's account is out of credit (the provider said payment required). Add credit with that provider; this reply is tried again once memory works.",
   route_unavailable:
     "Helper Models sends memory to a connection that's missing or not ready. Fix it in Connections → Helper Models.",
   provider_error: "The memory model kept failing (3 tries).",
