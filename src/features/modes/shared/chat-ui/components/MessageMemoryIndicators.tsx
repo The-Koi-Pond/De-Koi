@@ -46,6 +46,13 @@ const MEMORY_CAPTURE_LIFECYCLE_PRESENTATION: Record<
   },
 };
 
+const OUT_OF_CREDIT_PRESENTATION = {
+  label: "memory out of credit",
+  title: "Memory out of credit",
+  detail:
+    "Memory capture stopped because the memory model's account has no credit. The conversation reply is still safe.",
+};
+
 function normalizeMemoryCaptureStatus(value: unknown): MessageMemoryDisplayStatus {
   if (typeof value !== "string") return "unsupported";
   return MEMORY_CAPTURE_STATUSES.has(value as MessageMemoryCaptureStatus)
@@ -123,8 +130,14 @@ export function MessageMemoryIndicators({ isUser, memoryCapture, className }: Me
   const unavailableCapture = captureStatus === "completed" && savedMemories.length === 0 && captureHasProblems;
   const lifecycleStatus: MessageMemoryLifecycleStatus | null =
     !isUser && captureStatus && captureStatus !== "completed" ? captureStatus : null;
-  const lifecyclePresentation = lifecycleStatus ? MEMORY_CAPTURE_LIFECYCLE_PRESENTATION[lifecycleStatus] : null;
   const notCheckedReason = memoryCapture?.notCheckedReason;
+  // Name an empty account on the chip itself: it's the one failure the user fixes outside De-Koi.
+  const lifecyclePresentation =
+    lifecycleStatus === "failed" && notCheckedReason === "out_of_credit"
+      ? OUT_OF_CREDIT_PRESENTATION
+      : lifecycleStatus
+        ? MEMORY_CAPTURE_LIFECYCLE_PRESENTATION[lifecycleStatus]
+        : null;
   const notCheckedCopy =
     (lifecycleStatus === "failed" || lifecycleStatus === "skipped") && notCheckedReason
       ? (MEMORY_CAPTURE_NOT_CHECKED_COPY[notCheckedReason] ?? null)

@@ -1070,6 +1070,78 @@ describe("automatic memory capture queue", () => {
       expect(harness.jobs.get(firstId)).toMatchObject({ status: "failed" });
     });
 
+    it("fails an empty account once as out of credit and runs it again after a top-up", async () => {
+      const harness = queueStorage();
+      const first = await harness.enqueue();
+      const outOfCredit = async (): Promise<string> => {
+        throw new Error(
+          "Provider returned HTTP 402 Payment Required: Insufficient USD balance. Available 0.000329 USD, required 0.000645 USD.",
+        );
+      };
+
+      const result = await processAutomaticMemoryCaptureQueue(
+        { storage: harness.storage, llm: passingValueReviewLlm(outOfCredit) },
+        { now: "2026-01-01T00:03:00.000Z" },
+      );
+
+      const firstId = String(first?.id);
+      expect(result).toMatchObject({ failed: 1, retryable: 0 });
+      expect(harness.jobs.get(firstId)).toMatchObject({
+        status: "failed",
+        attempts: 1,
+        notCheckedReason: "out_of_credit",
+        failedConnectionId: "connection-1",
+      });
+      expect((harness.messages.get("assistant-1")?.extra as JsonRecord).memoryCapture).toMatchObject({
+        status: "failed",
+        notCheckedReason: "out_of_credit",
+      });
+
+      harness.messages.set("user-2", message("user-2", "user", "Miso hates the vacuum."));
+      harness.messages.set("assistant-2", message("assistant-2", "assistant", "Poor Miso."));
+      await enqueueAutomaticMemoryCaptureJob(
+        harness.storage,
+        {
+          chat: { id: "chat-1", mode: "conversation" },
+          characters: [{ id: "char-1" }],
+          savedUserMessage: harness.messages.get("user-2"),
+          savedAssistantMessage: harness.messages.get("assistant-2"),
+          connectionId: "connection-1",
+        },
+        "2026-01-02T00:00:00.000Z",
+      );
+      await processAutomaticMemoryCaptureQueue(harness.dependencies, { now: "2026-01-02T00:01:00.000Z" });
+
+      expect(harness.jobs.get(firstId)).toMatchObject({ status: "pending", attempts: 0, failedCaptureRetries: 1 });
+    });
+
+    it("also runs again an empty-account failure saved before out_of_credit existed", async () => {
+      const { harness, firstId, secondId } = await failFirstThenQueueSecond();
+      harness.jobs.set(firstId, {
+        ...harness.jobs.get(firstId)!,
+        notCheckedReason: "provider_error",
+        lastError: "Provider returned HTTP 402 Payment Required: Insufficient USD balance.",
+      });
+
+      await processAutomaticMemoryCaptureQueue(harness.dependencies, { now: "2026-01-02T00:01:00.000Z" });
+
+      expect(harness.jobs.get(secondId)).toMatchObject({ status: "completed" });
+      expect(harness.jobs.get(firstId)).toMatchObject({ status: "pending", failedCaptureRetries: 1 });
+    });
+
+    it("leaves an ordinary provider failure alone after a success", async () => {
+      const { harness, firstId } = await failFirstThenQueueSecond();
+      harness.jobs.set(firstId, {
+        ...harness.jobs.get(firstId)!,
+        notCheckedReason: "provider_error",
+        lastError: "Provider returned HTTP 503: overloaded",
+      });
+
+      await processAutomaticMemoryCaptureQueue(harness.dependencies, { now: "2026-01-02T00:01:00.000Z" });
+
+      expect(harness.jobs.get(firstId)).toMatchObject({ status: "failed" });
+    });
+
     it("stops after two extra tries and ignores failures older than 30 days", async () => {
       const { harness, firstId } = await failFirstThenQueueSecond();
       harness.jobs.set(firstId, { ...harness.jobs.get(firstId)!, failedCaptureRetries: 2 });

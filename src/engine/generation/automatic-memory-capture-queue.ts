@@ -21,7 +21,7 @@ import {
 import { backgroundConnectionRule, resolveBackgroundTextConnection } from "./background-llm-connection";
 import { noteHelperRun, resolveHelperRoute } from "./helper-runs";
 import { isModelRouteError } from "./model-routing";
-import { isTerminalBackgroundGenerationError } from "./background-generation-error";
+import { isOutOfCreditError, isTerminalBackgroundGenerationError } from "./background-generation-error";
 import { wakeAutomaticMemoryMaintenanceQueueProcessing } from "./automatic-memory-maintenance-queue";
 import { legacyMemoryId, sha256MemoryId } from "./deterministic-memory-id";
 import { knowledgeEdgesForCapturedMemory } from "./automatic-memory-knowledge";
@@ -210,17 +210,25 @@ function retryTime(now: string, attempts: number): string {
   return new Date((Number.isFinite(timestamp) ? timestamp : Date.now()) + delay).toISOString();
 }
 
-// A lapsed login (HTTP 401) or a rejected request fails a capture for good, so every reply sent while the
-// helper was broken would stay unchecked. Once a capture succeeds on that connection again, those captures
-// run again, oldest first. Each one gets two more tries, so one that fails for its own reason stops.
+// A lapsed login (HTTP 401), a rejected request or an empty account (HTTP 402) fails a capture for good, so
+// every reply sent while the helper was broken would stay unchecked. Once a capture succeeds on that connection
+// again, those captures run again, oldest first. Each one gets two more tries, so one that fails for its own
+// reason stops.
 const FAILED_CAPTURE_RETRY_WINDOW_MS = 30 * 24 * 60 * 60_000;
 const MAX_FAILED_CAPTURE_RETRIES = 2;
+
+function retriesAfterSuccess(job: JsonRecord): boolean {
+  const reason = readString(job.notCheckedReason).trim();
+  if (reason === "configuration_error" || reason === "out_of_credit") return true;
+  // Before out_of_credit existed, an empty account used up its tries and was saved as provider_error.
+  return reason === "provider_error" && isOutOfCreditError(readString(job.lastError));
+}
 
 function capturesToRetryAfterSuccess(jobs: JsonRecord[], connectionId: string, now: string): JsonRecord[] {
   const cutoff = Date.parse(now) - FAILED_CAPTURE_RETRY_WINDOW_MS;
   return jobs.filter((job) => {
     if (jobStatus(job) !== "failed") return false;
-    if (readString(job.notCheckedReason).trim() !== "configuration_error") return false;
+    if (!retriesAfterSuccess(job)) return false;
     if (readNumber(job.failedCaptureRetries, 0) >= MAX_FAILED_CAPTURE_RETRIES) return false;
     // Jobs that failed before this field existed name no connection; one success anywhere retries them once.
     const failedOn = readString(job.failedConnectionId).trim();
@@ -235,6 +243,7 @@ const TRANSCRIPT_CHANGED_ERROR = /capture preview is stale|capture is no longer 
 
 function captureFailureReason(error: unknown, configurationFailure: boolean): MemoryCaptureNotCheckedReason {
   if (isModelRouteError(error)) return "route_unavailable";
+  if (isOutOfCreditError(error)) return "out_of_credit";
   if (configurationFailure) return "configuration_error";
   return TRANSCRIPT_CHANGED_ERROR.test(errorMessage(error)) ? "transcript_changed" : "provider_error";
 }
@@ -839,8 +848,9 @@ export async function processAutomaticMemoryCaptureQueue(
           });
         }
       } catch (error) {
-        // A broken helper route fails the same way on every retry; the user has to fix the route.
-        const configurationFailure = isTerminalBackgroundGenerationError(error) || isModelRouteError(error);
+        // A broken helper route or an empty account fails the same way on every retry; the user has to fix it.
+        const configurationFailure =
+          isTerminalBackgroundGenerationError(error) || isModelRouteError(error) || isOutOfCreditError(error);
         const terminal = configurationFailure || attempts >= maxAttempts;
         const failureReason = captureFailureReason(error, configurationFailure);
         const nextAttemptAt = terminal ? null : retryTime(now, attempts);

@@ -221,6 +221,30 @@ describe("MessageMemoryIndicators", () => {
     expect(container.textContent).not.toContain("provider unavailable");
   });
 
+  it("names an empty provider account on the chip and says how to fix it", () => {
+    const memoryCapture = {
+      status: "failed",
+      jobId: "job-1",
+      sourceMessageIds: ["user-1", "assistant-1"],
+      attempts: 1,
+      updatedAt: "2026-12-04T00:00:00.000Z",
+      failureCategory: "configuration_error",
+      notCheckedReason: "out_of_credit",
+    } as unknown as MessageExtra["memoryCapture"];
+
+    act(() => {
+      root = createRoot(container);
+      root.render(<MessageMemoryIndicators memoryCapture={memoryCapture} />);
+    });
+
+    const button = container.querySelector("button");
+    expect(button?.textContent).toBe("memory out of credit");
+    act(() => button?.click());
+    expect(container.textContent).toContain("Memory out of credit");
+    expect(container.textContent).toContain("Add credit with that provider");
+    expect(container.textContent).not.toContain("after several attempts");
+  });
+
   it("presents an unknown persisted capture status as unavailable instead of remembered", () => {
     const memoryCapture = {
       status: "legacy_unknown",

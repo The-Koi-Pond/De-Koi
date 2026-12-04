@@ -546,6 +546,7 @@ export type MemoryCaptureNotCheckedReason =
   | "source_character_changed"
   | "transcript_changed"
   | "configuration_error"
+  | "out_of_credit"
   | "route_unavailable"
   | "provider_error";
 
