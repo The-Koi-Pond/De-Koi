@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { StorageGateway } from "../capabilities/storage";
 import { CHARACTER_WILL_NOTES } from "./character-will";
-import { assembleGenerationPrompt, PROSE_STYLE_NOTE } from "./prompt-assembly";
+import { assembleGenerationPrompt, PROSE_STYLE_NOTE, ROLEPLAY_DIALOGUE_NOTE } from "./prompt-assembly";
 
 function storage(): StorageGateway {
   const character = { id: "mira", data: { name: "Mira", description: "Mira is a careful festival guide." } };
@@ -51,13 +51,22 @@ function latestNonSystem(messages: Array<{ role: string; content: string }>) {
 }
 
 describe("prose style note", () => {
-  it.each(["roleplay", "conversation"])("ends the latest user turn in %s mode", async (mode) => {
+  it.each([
+    [
+      "roleplay",
+      `${PROSE_STYLE_NOTE}
+
+${ROLEPLAY_DIALOGUE_NOTE}`,
+    ],
+    ["conversation", PROSE_STYLE_NOTE],
+  ])("ends the latest user turn in %s mode", async (mode, ending) => {
     const { messages, storedMessages } = await assemble(mode);
     const latest = latestNonSystem(messages);
 
     expect(latest.role).toBe("user");
     expect(latest.content).toContain("What happens next?");
-    expect(latest.content.endsWith(PROSE_STYLE_NOTE)).toBe(true);
+    // Roleplay adds the dialogue note after it; Conversation has none.
+    expect(latest.content.endsWith(ending)).toBe(true);
     expect(messages.filter((message) => message.content.includes(PROSE_STYLE_NOTE))).toHaveLength(1);
     expect(storedMessages[2]!.content).toBe("What happens next?");
   });
@@ -73,6 +82,8 @@ describe("prose style note", () => {
 
     expect(impersonated.messages.some((message) => message.content.includes(PROSE_STYLE_NOTE))).toBe(false);
     expect(continued.messages.some((message) => message.content.includes(PROSE_STYLE_NOTE))).toBe(false);
+    expect(impersonated.messages.some((message) => message.content.includes(ROLEPLAY_DIALOGUE_NOTE))).toBe(false);
+    expect(continued.messages.some((message) => message.content.includes(ROLEPLAY_DIALOGUE_NOTE))).toBe(false);
   });
 });
 

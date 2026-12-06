@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import type { StorageEntity, StorageGateway } from "../capabilities/storage";
-import { assembleGenerationPrompt, ROLEPLAY_FILLER_NOTE, ROLEPLAY_HABITS_NOTE_HEADER } from "./prompt-assembly";
+import {
+  assembleGenerationPrompt,
+  ROLEPLAY_DIALOGUE_NOTE,
+  ROLEPLAY_FILLER_NOTE,
+  ROLEPLAY_HABITS_NOTE_HEADER,
+} from "./prompt-assembly";
 import { withModeProseShapeGuidance } from "./prose-shape-guidance";
 
 const CHARACTER_FIRST_MESSAGE = "MIRA_FIRST_MESSAGE_SENTINEL: The archive doors complain before Mira does.";
@@ -181,6 +186,8 @@ describe("Roleplay quality prompt guidance", () => {
     expect(latestUser?.content).toContain(ROLEPLAY_HABITS_NOTE_HEADER);
     expect(latestUser?.content).toContain('The stock phrase "for a long moment"');
     expect(latestUser?.content).toContain(ROLEPLAY_FILLER_NOTE);
+    // Last on the turn, where the blind line test put it.
+    expect(latestUser?.content.endsWith(ROLEPLAY_DIALOGUE_NOTE)).toBe(true);
     expect(
       result.messages.filter((message) => message.role === "system" && message.content.includes("Habits to avoid")),
     ).toEqual([]);
@@ -208,6 +215,7 @@ describe("Roleplay quality prompt guidance", () => {
 
     expect(promptText(result)).not.toContain(ROLEPLAY_HABITS_NOTE_HEADER);
     expect(promptText(result)).not.toContain(ROLEPLAY_FILLER_NOTE);
+    expect(promptText(result)).not.toContain(ROLEPLAY_DIALOGUE_NOTE);
     expect(promptText(result)).not.toContain("roleplay_quality");
     expect(result.contextAttributionItems).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ sourceId: "core-roleplay-quality" })]),

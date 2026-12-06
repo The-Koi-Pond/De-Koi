@@ -2934,6 +2934,13 @@ export const ROLEPLAY_FILLER_NOTE = [
   "Don't end reply after reply the same way (someone waiting on the user, an either/or ultimatum, an ominous noise).",
 ].join("\n");
 
+/**
+ * Left alone, characters narrate their own psychology in long, quotable lines ("I assume the worst because it's
+ * faster..."). Blind line picks on real roleplay turns preferred the short, plain lines this note produces.
+ */
+export const ROLEPLAY_DIALOGUE_NOTE =
+  "[Dialogue for this reply, do not mention it] Characters don't explain themselves or their reasons. Keep their lines short and plain, and let them carry more than they say.";
+
 export const PROSE_STYLE_NOTE = [
   "[Style for this reply, do not mention it] Write like a person, not a model. These habits make text read as AI-generated; do not use them unless the user explicitly asks for that style:",
   "- Em dashes or en dashes. Use a comma, a period, or parentheses instead.",
@@ -2963,6 +2970,10 @@ function appendReplyNotesToLatestUserTurn(
       : "";
   const fillerNote =
     input.request.impersonate !== true && (mode === "roleplay" || mode === "visual_novel") ? ROLEPLAY_FILLER_NOTE : "";
+  const dialogueNote =
+    input.request.impersonate !== true && (mode === "roleplay" || mode === "visual_novel")
+      ? ROLEPLAY_DIALOGUE_NOTE
+      : "";
   const willNote = characterWillNote(mode, input.latestUserInput, input.request.impersonate === true);
   const notes = [
     ...conversationTurnNotes.map((note) => note.content),
@@ -2970,6 +2981,7 @@ function appendReplyNotesToLatestUserTurn(
     fillerNote,
     styleNote,
     roleplayQuality?.note ?? "",
+    dialogueNote,
   ].filter(Boolean);
   if (notes.length === 0) return messages;
   let latestTurnIndex = -1;

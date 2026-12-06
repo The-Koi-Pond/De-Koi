@@ -336,3 +336,5 @@ Don't end reply after reply the same way (someone waiting on the user, an either
 - Lines that sum up the moment as a lesson or aphorism, especially as the closing line.
 - Stock beats: "Of course he...", "For once...", "A beat.", "A pause."
 Plain, specific, slightly uneven sentences are better than polished ones.
+
+[Dialogue for this reply, do not mention it] Characters don't explain themselves or their reasons. Keep their lines short and plain, and let them carry more than they say.
