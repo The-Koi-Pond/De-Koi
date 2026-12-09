@@ -136,7 +136,7 @@ export const BIBLE_SHAPE = `{
   "truth": "what is really going on, for the GM only (max 150 words)",
   "keyTruths": [{ "id": "short-id", "text": "one thing the player can discover" }],
   "tableRules": "max 120 words, written to the narrator, specific to THIS campaign: tone, how consequences work here, how intimacy is handled, what the narrator never does",
-  "cast": [{ "id": "short-id", "name": "", "role": "", "want": "", "fear": "", "secret": "", "towardPlayer": "how they treat the player at first, knowing only what they would really know of them in the fiction", "towardCast": [{ "castId": "another cast member's id", "text": "how they treat that person when both are in the room" }], "ladder": [{ "looksLike": "this stage of closeness in play", "opensNext": "what has to happen for the next stage" }] }],
+  "cast": [{ "id": "short-id", "name": "", "role": "", "want": "", "fear": "", "secret": "", "towardPlayer": "how they treat the player at first, knowing only what they would really know of them in the fiction", "towardCast": [{ "castId": "another cast member's id", "text": "how they treat that person when both are in the room" }], "ladder": [{ "looksLike": "this stage of closeness in play", "opensNext": "what has to happen for the next stage; empty on the last stage" }] }],
   "endings": [{ "id": "short-id", "condition": "when it happens, in terms of what the player did", "tone": "" }]
 }`;
 

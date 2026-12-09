@@ -68,7 +68,8 @@ const castMemberSchema = z.object({
     .max(6)
     .default([]),
   ladder: z
-    .array(z.object({ looksLike: text(240), opensNext: text(240) }))
+    // The last stage has no next one, so its opensNext is often empty.
+    .array(z.object({ looksLike: text(240), opensNext: optionalText(240) }))
     .max(5)
     .default([]),
 });

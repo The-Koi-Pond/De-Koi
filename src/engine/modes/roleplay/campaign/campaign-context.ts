@@ -113,7 +113,9 @@ function castLines(state: RoleplayCampaignState, situation: CampaignSituation, p
       return [
         `- ${member.name} (${member.role}). Wants: ${sentence(member.want)}`,
         `With the player: ${sentence(stance)}`,
-        stage ? `Closeness now: ${sentence(stage.looksLike)} Opens next when: ${sentence(stage.opensNext)}` : "",
+        stage
+          ? `Closeness now: ${sentence(stage.looksLike)}${stage.opensNext ? ` Opens next when: ${sentence(stage.opensNext)}` : ""}`
+          : "",
       ]
         .filter(Boolean)
         .join(" ");
