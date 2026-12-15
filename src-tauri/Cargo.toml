@@ -38,6 +38,7 @@ desktop = [
   "dep:tauri",
   "dep:tauri-build",
   "dep:tauri-plugin-dialog",
+  "dep:tauri-plugin-fs",
   "dep:tauri-plugin-notification",
   "dep:tauri-plugin-opener",
   "dep:tauri-plugin-updater",
@@ -66,6 +67,7 @@ rand = "0.10"
 tauri = { version = "2", features = ["protocol-asset"], optional = true }
 tauri-plugin-devtools = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-fs = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
