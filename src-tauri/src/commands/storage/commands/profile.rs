@@ -228,29 +228,44 @@ pub fn profile_import(state: State<'_, AppState>, envelope: Value) -> Result<Val
 
 #[tauri::command]
 pub fn profile_import_preview_file(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Value, AppError> {
-    profile::preview_profile_file_path(&state, &path)
+    match open_picked_content_uri(&app, &path)? {
+        Some(file) => profile::preview_profile_opened_file(&state, file),
+        None => profile::preview_profile_file_path(&state, &path),
+    }
 }
 
 #[tauri::command]
 pub fn profile_import_file_events(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: String,
     preview_fingerprint: Option<String>,
     on_event: tauri::ipc::Channel<Value>,
 ) -> Result<Value, AppError> {
-    let result = profile::import_profile_file_path_with_progress(
-        &state,
-        &path,
-        preview_fingerprint.as_deref(),
-        |event| {
-            on_event
-                .send(event)
-                .map_err(|error| AppError::new("profile_import_event_error", error.to_string()))
-        },
-    );
+    let emit = |event| {
+        on_event
+            .send(event)
+            .map_err(|error| AppError::new("profile_import_event_error", error.to_string()))
+    };
+    let result = match open_picked_content_uri(&app, &path) {
+        Ok(Some(file)) => profile::import_profile_opened_file_with_progress(
+            &state,
+            file,
+            preview_fingerprint.as_deref(),
+            emit,
+        ),
+        Ok(None) => profile::import_profile_file_path_with_progress(
+            &state,
+            &path,
+            preview_fingerprint.as_deref(),
+            emit,
+        ),
+        Err(error) => Err(error),
+    };
     match result {
         Ok(value) => {
             if let Err(error) = on_event.send(json!({ "type": "done", "data": value.clone() })) {
@@ -264,6 +279,27 @@ pub fn profile_import_file_events(
             Err(error)
         }
     }
+}
+
+/// Android's file picker returns `content://` URIs, which are not filesystem paths:
+/// only the platform's content resolver can open them. Returns `None` for anything
+/// else, which stays on the plain-path import.
+fn open_picked_content_uri(app: &tauri::AppHandle, value: &str) -> Result<Option<File>, AppError> {
+    use tauri_plugin_fs::FsExt;
+    let Ok(url) = tauri::Url::parse(value.trim()) else {
+        return Ok(None);
+    };
+    if url.scheme() != "content" {
+        return Ok(None);
+    }
+    let mut options = tauri_plugin_fs::OpenOptions::new();
+    options.read(true);
+    app.fs()
+        .open(tauri_plugin_fs::FilePath::Url(url), options)
+        .map(Some)
+        .map_err(|error| {
+            AppError::invalid_input(format!("Could not open the picked profile file: {error}"))
+        })
 }
 
 fn profile_import_error_event(error: &AppError) -> Value {

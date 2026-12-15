@@ -250,6 +250,9 @@ pub fn run() {
 
     builder
         .plugin(tauri_plugin_dialog::init())
+        // Rust-side only (no fs permissions in capabilities): opens the content:// URIs
+        // Android's file picker returns, which are not filesystem paths.
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {

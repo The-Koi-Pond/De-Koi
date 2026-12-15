@@ -260,6 +260,35 @@ pub(crate) fn preview_profile_file_path(state: &AppState, value: &str) -> AppRes
     preview_profile_file(state, &path)
 }
 
+/// Where a picked profile file comes from. Android's file picker returns a `content://`
+/// URI that only the platform can open, so the Tauri adapter opens it and hands over
+/// the open file; it has no file name to read the format from.
+enum ProfileFileSource<'a> {
+    Path(&'a Path),
+    Opened(File),
+}
+
+/// Previews a profile file the caller already opened (an Android `content://` pick).
+pub(crate) fn preview_profile_opened_file(state: &AppState, file: File) -> AppResult<Value> {
+    preview_profile_source(state, ProfileFileSource::Opened(file))
+}
+
+/// Imports a profile file the caller already opened (an Android `content://` pick).
+pub(crate) fn import_profile_opened_file_with_progress(
+    state: &AppState,
+    file: File,
+    preview_fingerprint: Option<&str>,
+    emit: impl FnMut(Value) -> AppResult<()>,
+) -> AppResult<Value> {
+    let mut progress = ProfileImportProgress::new(emit);
+    import_profile_file_with_preview_fingerprint_inner(
+        state,
+        ProfileFileSource::Opened(file),
+        preview_fingerprint,
+        &mut progress,
+    )
+}
+
 pub(crate) fn import_profile_file(state: &AppState, path: &Path) -> AppResult<Value> {
     import_profile_file_with_preview_fingerprint(state, path, None)
 }
@@ -272,7 +301,7 @@ pub(crate) fn import_profile_file_with_preview_fingerprint(
     let mut progress = ProfileImportProgress::disabled();
     import_profile_file_with_preview_fingerprint_inner(
         state,
-        path,
+        ProfileFileSource::Path(path),
         preview_fingerprint,
         &mut progress,
     )
@@ -287,7 +316,7 @@ pub(crate) fn import_profile_file_with_preview_fingerprint_and_progress(
     let mut progress = ProfileImportProgress::new(emit);
     import_profile_file_with_preview_fingerprint_inner(
         state,
-        path,
+        ProfileFileSource::Path(path),
         preview_fingerprint,
         &mut progress,
     )
@@ -295,11 +324,11 @@ pub(crate) fn import_profile_file_with_preview_fingerprint_and_progress(
 
 fn import_profile_file_with_preview_fingerprint_inner(
     state: &AppState,
-    path: &Path,
+    source: ProfileFileSource<'_>,
     preview_fingerprint: Option<&str>,
     progress: &mut ProfileImportProgress<'_>,
 ) -> AppResult<Value> {
-    with_profile_file_snapshot(state, path, |snapshot_path, extension, fingerprint| {
+    with_profile_file_snapshot(state, source, |snapshot_path, extension, fingerprint| {
         if let Some(expected) = preview_fingerprint
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -333,7 +362,11 @@ fn import_profile_file_with_preview_fingerprint_inner(
 }
 
 pub(crate) fn preview_profile_file(state: &AppState, path: &Path) -> AppResult<Value> {
-    with_profile_file_snapshot(state, path, |snapshot_path, extension, fingerprint| {
+    preview_profile_source(state, ProfileFileSource::Path(path))
+}
+
+fn preview_profile_source(state: &AppState, source: ProfileFileSource<'_>) -> AppResult<Value> {
+    with_profile_file_snapshot(state, source, |snapshot_path, extension, fingerprint| {
         let result = match extension {
             "json" => preview_profile(
                 state,
@@ -430,14 +463,24 @@ fn profile_upload_bytes(filename: &str, base64: &str) -> AppResult<(String, Vec<
 
 fn with_profile_file_snapshot<T>(
     state: &AppState,
-    path: &Path,
+    source: ProfileFileSource<'_>,
     operation: impl FnOnce(&Path, &str, &str) -> AppResult<T>,
 ) -> AppResult<T> {
-    validate_profile_file_path(path)?;
-    let extension = profile_file_extension(path)?;
+    let (reader, extension): (Box<dyn Read>, String) = match source {
+        ProfileFileSource::Path(path) => {
+            validate_profile_file_path(path)?;
+            let extension = profile_file_extension(path)?;
+            (Box::new(File::open(path)?), extension)
+        }
+        ProfileFileSource::Opened(mut file) => {
+            let head = read_profile_file_head(&mut file)?;
+            let extension = sniff_profile_file_extension(&head)?.to_string();
+            (Box::new(std::io::Cursor::new(head).chain(file)), extension)
+        }
+    };
     let upload_dir = state.data_dir.join(".profile-upload-imports");
     fs::create_dir_all(&upload_dir)?;
-    let snapshot = copy_profile_file_snapshot(path, &upload_dir, &extension)?;
+    let snapshot = copy_profile_file_snapshot(reader, &upload_dir, &extension)?;
     let result = operation(&snapshot.path, &extension, &snapshot.fingerprint);
     let _ = fs::remove_file(snapshot.path);
     result
@@ -471,6 +514,33 @@ fn profile_file_extension(path: &Path) -> AppResult<String> {
     }
 }
 
+const PROFILE_FILE_HEAD_BYTES: usize = 512;
+
+fn read_profile_file_head(file: &mut File) -> AppResult<Vec<u8>> {
+    let mut head = Vec::with_capacity(PROFILE_FILE_HEAD_BYTES);
+    Read::by_ref(file)
+        .take(PROFILE_FILE_HEAD_BYTES as u64)
+        .read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// Names the format of an opened profile file from its first bytes, for sources with
+/// no file name (Android `content://` picks). Same formats as `profile_file_extension`.
+fn sniff_profile_file_extension(head: &[u8]) -> AppResult<&'static str> {
+    if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        return Ok("zip");
+    }
+    if head.starts_with(b"SQLite format 3\0") {
+        return Ok("sqlite3");
+    }
+    match head.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        Some(b'{') | Some(b'[') => Ok("json"),
+        _ => Err(AppError::invalid_input(
+            profile_import_supported_file_message(),
+        )),
+    }
+}
+
 fn profile_import_supported_file_message() -> &'static str {
     "Profile import must be a .json, .zip, or legacy SQLite .db/.sqlite/.sqlite3 file"
 }
@@ -489,11 +559,10 @@ fn legacy_sqlite_profile_unsupported_error() -> AppError {
 }
 
 fn copy_profile_file_snapshot(
-    source_path: &Path,
+    mut source: impl Read,
     upload_dir: &Path,
     extension: &str,
 ) -> AppResult<ProfileFileSnapshot> {
-    let mut source = File::open(source_path)?;
     let (path, mut output) =
         create_profile_temp_file(upload_dir, "profile-file-snapshot", extension)?;
     let mut hasher = Sha256::new();
@@ -3244,6 +3313,74 @@ mod tests {
             .get("chats", "chat-preview")
             .expect("chat lookup should not fail")
             .is_none());
+    }
+
+    #[test]
+    fn opened_profile_file_without_a_name_imports_by_its_content() {
+        // Android content:// picks arrive as an opened file with no name or extension.
+        let source = test_state("opened-profile-source");
+        let mut collections = complete_empty_profile_collections();
+        collections.insert(
+            "characters".to_string(),
+            json!([
+                { "id": "opened-character-1", "name": "Opened 1" },
+                { "id": "opened-character-2", "name": "Opened 2" }
+            ]),
+        );
+        import_profile(
+            &source,
+            json!({
+                "type": "marinara_profile",
+                "version": 1,
+                "data": { "collections": collections, "assets": [] }
+            }),
+        )
+        .expect("source profile should import");
+        let target = test_state("opened-profile-target");
+        let picked = target.data_dir.join("picked-document");
+        std::fs::write(
+            &picked,
+            v2::export_profile_v2_bytes(&source).expect("profile zip should export"),
+        )
+        .expect("picked file should write");
+
+        let preview = preview_profile_opened_file(
+            &target,
+            File::open(&picked).expect("picked file should open"),
+        )
+        .expect("preview should read the zip without a file name");
+        let fingerprint = preview["fileFingerprint"]
+            .as_str()
+            .expect("preview should include a file fingerprint")
+            .to_string();
+        let result = import_profile_opened_file_with_progress(
+            &target,
+            File::open(&picked).expect("picked file should open"),
+            Some(&fingerprint),
+            |_| Ok(()),
+        )
+        .expect("import should read the zip without a file name");
+
+        assert_eq!(result["success"], true);
+        assert!(target
+            .storage
+            .get("characters", "opened-character-2")
+            .expect("character lookup should not fail")
+            .is_some());
+        assert_eq!(
+            sniff_profile_file_extension(b"  {\"type\":1}").ok(),
+            Some("json")
+        );
+        assert_eq!(
+            sniff_profile_file_extension(b"SQLite format 3\0...").ok(),
+            Some("sqlite3")
+        );
+        assert_eq!(
+            sniff_profile_file_extension(b"\x89PNG\r\n")
+                .expect_err("a picture is not a profile")
+                .code,
+            "invalid_input"
+        );
     }
 
     #[test]
