@@ -61,6 +61,8 @@ import { ChatInput } from "../../shared/chat-ui/index";
 import { CyoaChoices } from "./CyoaChoices";
 import { ContinuityDirectorReviewBadge, continuityDirectorReviewLabel } from "./ContinuityDirectorReviewBadge";
 import { RoleplaySceneSoundBar } from "./RoleplaySceneSoundBar";
+import { RoleplayCoachButton, RoleplayCoachCard } from "./RoleplayCoachCard";
+import { useRoleplayCoach } from "../hooks/use-roleplay-coach";
 import { ConcludedSceneCard } from "../../shared/scene-ui/ConcludedSceneCard";
 import { EndSceneBar } from "../../shared/scene-ui/EndSceneBar";
 import { SceneInProgressCard } from "../../shared/scene-ui/SceneInProgressCard";
@@ -1069,6 +1071,7 @@ export function ChatRoleplaySurface({
     setTranscriptWindowStart,
     scrollContainerRef: scrollRef,
   });
+  const coach = useRoleplayCoach(isRoleplay ? activeChatId : null);
   const newestMsgId = messages?.[messages.length - 1]?.id;
   useEffect(() => {
     const previousTail = previousTailRef.current;
@@ -1619,6 +1622,26 @@ export function ChatRoleplaySurface({
                       })}
                     onExpressionChange={onExpressionChange}
                     onPeekPrompt={onPeekPrompt}
+                    aboveInput={
+                      isRoleplay ? (
+                        <RoleplayCoachCard
+                          state={coach.state}
+                          onAnother={coach.another}
+                          onRetry={coach.retry}
+                          onClose={coach.close}
+                        />
+                      ) : undefined
+                    }
+                    renderInputAction={
+                      isRoleplay
+                        ? (getDraft) => (
+                            <RoleplayCoachButton
+                              onClick={() => coach.ask(getDraft())}
+                              busy={coach.state.status === "loading"}
+                            />
+                          )
+                        : undefined
+                    }
                   />
                 )}
               </div>

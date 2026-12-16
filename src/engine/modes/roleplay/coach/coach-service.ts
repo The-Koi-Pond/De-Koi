@@ -22,8 +22,9 @@ export class RoleplayCoachError extends Error {
   constructor(
     public readonly code: RoleplayCoachErrorCode,
     message: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "RoleplayCoachError";
   }
 }
@@ -122,7 +123,8 @@ export async function askRoleplayCoach(
     );
   } catch (error) {
     if (signal?.aborted) throw error;
-    throw new RoleplayCoachError("model_failed", errorMessage(error));
+    // The original stays as the cause so the UI can tell provider copy from internal text.
+    throw new RoleplayCoachError("model_failed", errorMessage(error), { cause: error });
   }
   if (!generated.ok) throw new RoleplayCoachError("invalid_output", generated.failure.message);
   return generated.data;
