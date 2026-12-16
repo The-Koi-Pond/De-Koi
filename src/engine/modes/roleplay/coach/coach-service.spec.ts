@@ -4,13 +4,8 @@ import type { LlmGateway, LlmRequest } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import { askRoleplayCoach, RoleplayCoachError } from "./coach-service";
 
-const ADVICE = {
-  verdict: "rut",
-  whatISee: "  You agree to everything Mara asks.  ",
-  askYourself: "What does Chai want from this trip?",
-  tieItBack: "",
-  tryNext: "Refuse one part of the plan.",
-};
+const NOTE =
+  "You say yes to everything Mara asks. What does Chai actually want out of this trip? Try refusing one part of the plan.";
 
 function harness(
   responses: string[],
@@ -78,20 +73,23 @@ function chatWrites(storage: StorageGateway) {
 }
 
 describe("askRoleplayCoach", () => {
-  it("returns parsed advice", async () => {
-    const h = harness([JSON.stringify(ADVICE)]);
+  it("returns the coach's note as plain text", async () => {
+    const h = harness([`\n  ${NOTE}  \n`]);
 
-    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toEqual({
-      verdict: "rut",
-      whatISee: "You agree to everything Mara asks.",
-      askYourself: "What does Chai want from this trip?",
-      tieItBack: null,
-      tryNext: "Refuse one part of the plan.",
-    });
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toBe(NOTE);
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it("drops markdown headings, labels and bold the model adds anyway", async () => {
+    const h = harness(["## Scene coach\n**What I see:** You say yes a lot.\n\nTry saying no once."]);
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toBe(
+      "You say yes a lot.\n\nTry saying no once.",
+    );
   });
 
   it("uses the chat's connection when no route is set", async () => {
-    const h = harness([JSON.stringify(ADVICE)]);
+    const h = harness([NOTE]);
 
     await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
 
@@ -99,7 +97,7 @@ describe("askRoleplayCoach", () => {
   });
 
   it("runs a random-pool chat on the random pool", async () => {
-    const h = harness([JSON.stringify(ADVICE)], { connectionId: "random" });
+    const h = harness([NOTE], { connectionId: "random" });
 
     await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
 
@@ -107,28 +105,30 @@ describe("askRoleplayCoach", () => {
   });
 
   it("uses the coach route when one is set", async () => {
-    const h = harness([JSON.stringify(ADVICE)], {}, { "model-routing": { value: { routes: { coach: "cheap" } } } });
+    const h = harness([NOTE], {}, { "model-routing": { value: { routes: { coach: "cheap" } } } });
 
     await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
 
     expect(h.requests[0]?.connectionId).toBe("cheap");
   });
 
-  it("sends the draft and the previous advice", async () => {
-    const h = harness([JSON.stringify(ADVICE)]);
+  it("sends the draft, the previous note and the chat's brief", async () => {
+    const h = harness([NOTE], { metadata: { roleplayCoachBrief: "Critique like Hemingway." } });
 
     await askRoleplayCoach(
       { storage: h.storage, llm: h.llm },
-      { chatId: "chat-1", draft: "I nod quietly.", previous: { ...ADVICE, verdict: "rut", tieItBack: null } },
+      { chatId: "chat-1", draft: "I nod quietly.", previous: "Say no to Mara once." },
     );
 
     const user = String(h.requests[0]?.messages.at(-1)?.content);
     expect(user).toContain("I nod quietly.");
-    expect(user).toContain("different angle");
+    expect(user).toContain("Say no to Mara once.");
+    expect(user).toContain("another take");
+    expect(user).toContain("Critique like Hemingway.");
   });
 
   it("never sends campaign plans", async () => {
-    const h = harness([JSON.stringify(ADVICE)], { metadata: { roleplayCampaign: { secret: "THE TWIST" } } });
+    const h = harness([NOTE], { metadata: { roleplayCampaign: { secret: "THE TWIST" } } });
 
     await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
 
@@ -160,13 +160,12 @@ describe("askRoleplayCoach", () => {
     });
   });
 
-  it("rejects junk output and writes nothing", async () => {
-    const h = harness(["nope", "nope"]);
+  it("rejects an empty answer and writes nothing", async () => {
+    const h = harness(["   \n  "]);
 
     await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).rejects.toMatchObject({
       code: "invalid_output",
     });
-    expect(h.requests).toHaveLength(2);
     expect(chatWrites(h.storage)).toEqual([]);
   });
 
@@ -181,7 +180,7 @@ describe("askRoleplayCoach", () => {
   });
 
   it("writes nothing on success", async () => {
-    const h = harness([JSON.stringify(ADVICE)]);
+    const h = harness([NOTE]);
 
     await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
 

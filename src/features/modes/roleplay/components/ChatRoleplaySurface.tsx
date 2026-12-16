@@ -17,6 +17,7 @@ import type { SpritePlacement, SpriteSide } from "../../../../engine/contracts/t
 import type { JsonRecord } from "../../../../engine/generation/runtime-records";
 import { countProposedContinuityDirectorBeats } from "../../../../engine/modes/roleplay/continuity-director/continuity-director-state";
 import { readWorldTickOffer } from "../../../../engine/modes/roleplay/world-tick/world-tick-state";
+import { readCoachBrief } from "../../../../engine/modes/roleplay/coach/coach-prompt";
 import {
   FolderOpen,
   Image,
@@ -50,7 +51,9 @@ import {
   buildSaveMomentSummaryDraft,
   ChatMessage,
   getTranscriptRenderWindow,
+  readTranscriptScrollMetrics,
   TRANSCRIPT_RENDER_WINDOW_STEP,
+  transcriptScrollTopAfterBottomInsetGrowth,
 } from "../../shared/chat-ui/index";
 import {
   CharacterPublicProfilePopover,
@@ -1228,6 +1231,18 @@ export function ChatRoleplaySurface({
     return () => observer.disconnect();
   }, [activeChatId, addonsReady, agentsUiEnabled, centerCompact, chatMeta.sceneStatus, encountersEnabled]);
 
+  // The transcript's bottom padding follows the input chrome; when the chrome grows (the coach's note opens,
+  // the message box gets taller), keep a reader who was at the bottom there instead of hiding the newest message.
+  const previousBottomChromeRef = useRef(chromeHeights.bottom);
+  useLayoutEffect(() => {
+    const growth = chromeHeights.bottom - previousBottomChromeRef.current;
+    previousBottomChromeRef.current = chromeHeights.bottom;
+    const element = scrollRef.current;
+    if (!element) return;
+    const scrollTop = transcriptScrollTopAfterBottomInsetGrowth(readTranscriptScrollMetrics(element), growth);
+    if (scrollTop !== null) element.scrollTop = scrollTop;
+  }, [chromeHeights.bottom, scrollRef]);
+
   useEffect(() => {
     setAddonsReady(false);
     setTranscriptWindowStart(null);
@@ -1627,9 +1642,12 @@ export function ChatRoleplaySurface({
                         ? (getDraft) => (
                             <RoleplayCoachCard
                               state={coach.state}
+                              brief={readCoachBrief(chatMeta)}
+                              savingBrief={coach.savingBrief}
                               onAnother={() => coach.another(getDraft())}
                               onRetry={() => coach.retry(getDraft())}
                               onClose={coach.close}
+                              onSaveBrief={(brief) => coach.saveBrief(brief, getDraft)}
                             />
                           )
                         : undefined

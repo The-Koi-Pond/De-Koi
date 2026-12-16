@@ -2,87 +2,98 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 
-import type { CoachAdvice } from "../../../../engine/modes/roleplay/coach/coach-prompt";
 import { RoleplayCoachError } from "../../../../engine/modes/roleplay/coach/coach-service";
 
 const ask = vi.hoisted(() => vi.fn());
+const saveMetadata = vi.hoisted(() => vi.fn());
 vi.mock("../../../../shared/api/roleplay-coach-api", () => ({ roleplayCoachApi: { ask } }));
+vi.mock("../../../catalog/chats/index", () => ({
+  useUpdateChatMetadata: () => ({ mutate: saveMetadata, isPending: false }),
+}));
 
 import { useRoleplayCoach } from "./use-roleplay-coach";
 
-const advice: CoachAdvice = {
-  verdict: "rut",
-  whatISee: "You agree to everything.",
-  askYourself: "What do you want?",
-  tieItBack: null,
-  tryNext: "Refuse one thing.",
-};
+const note = "You agree to everything. Try refusing one thing.";
 
-it("drops a pending card when the chat changes", async () => {
-  let resolve: (value: CoachAdvice) => void = () => {};
-  ask.mockImplementationOnce(() => new Promise<CoachAdvice>((done) => (resolve = done)));
+function mount(chatId = "a") {
   let coach: ReturnType<typeof useRoleplayCoach> | null = null;
-  function Probe({ chatId }: { chatId: string }) {
-    coach = useRoleplayCoach(chatId);
+  function Probe({ id }: { id: string }) {
+    coach = useRoleplayCoach(id);
     return null;
   }
   const root = createRoot(document.createElement("div"));
+  act(() => root.render(<Probe id={chatId} />));
+  return {
+    coach: () => coach!,
+    switchTo: (id: string) => act(() => root.render(<Probe id={id} />)),
+    unmount: () => act(() => root.unmount()),
+  };
+}
 
-  act(() => root.render(<Probe chatId="a" />));
-  act(() => coach!.ask("I nod."));
-  expect(coach!.state.status).toBe("loading");
+it("drops a pending note when the chat changes", async () => {
+  let resolve: (value: string) => void = () => {};
+  ask.mockImplementationOnce(() => new Promise<string>((done) => (resolve = done)));
+  const view = mount("a");
+
+  act(() => view.coach().ask("I nod."));
+  expect(view.coach().state.status).toBe("loading");
   expect(ask).toHaveBeenCalledWith("a", { draft: "I nod.", previous: null }, expect.any(AbortSignal));
   const signal = ask.mock.calls[0]![2] as AbortSignal;
 
-  act(() => root.render(<Probe chatId="b" />));
+  view.switchTo("b");
   expect(signal.aborted).toBe(true);
-  expect(coach!.state.status).toBe("idle");
+  expect(view.coach().state.status).toBe("idle");
 
-  await act(async () => resolve(advice));
-  expect(coach!.state.status).toBe("idle");
+  await act(async () => resolve(note));
+  expect(view.coach().state.status).toBe("idle");
 
-  act(() => root.render(<Probe chatId="a" />));
-  expect(coach!.state.status).toBe("idle");
-  act(() => root.unmount());
+  view.switchTo("a");
+  expect(view.coach().state.status).toBe("idle");
+  view.unmount();
 });
 
-it("asks for another angle on the message box's current text, passing the shown card", async () => {
-  ask.mockResolvedValueOnce(advice).mockResolvedValueOnce({ ...advice, tryNext: "Hide something." });
-  let coach: ReturnType<typeof useRoleplayCoach> | null = null;
-  function Probe() {
-    coach = useRoleplayCoach("a");
-    return null;
-  }
-  const root = createRoot(document.createElement("div"));
-  act(() => root.render(<Probe />));
+it("asks for another take on the message box's current text, passing the shown note", async () => {
+  ask.mockResolvedValueOnce(note).mockResolvedValueOnce("Hide something from Mara.");
+  const view = mount();
 
-  await act(async () => coach!.ask("draft"));
-  expect(coach!.state).toEqual({ status: "ready", advice });
+  await act(async () => view.coach().ask("draft"));
+  expect(view.coach().state).toEqual({ status: "ready", note });
   // The draft was sent in the meantime, so the box is empty now.
-  await act(async () => coach!.another(""));
+  await act(async () => view.coach().another(""));
 
-  expect(ask).toHaveBeenLastCalledWith("a", { draft: "", previous: advice }, expect.any(AbortSignal));
-  expect(coach!.state).toMatchObject({ status: "ready", advice: { tryNext: "Hide something." } });
-  act(() => root.unmount());
+  expect(ask).toHaveBeenLastCalledWith("a", { draft: "", previous: note }, expect.any(AbortSignal));
+  expect(view.coach().state).toEqual({ status: "ready", note: "Hide something from Mara." });
+  view.unmount();
 });
 
 it("shows the coach's error and retries the same ask on the current text", async () => {
   ask
-    .mockRejectedValueOnce(new RoleplayCoachError("invalid_output", "The coach's answer didn't make sense. Try again."))
-    .mockResolvedValueOnce(advice);
-  let coach: ReturnType<typeof useRoleplayCoach> | null = null;
-  function Probe() {
-    coach = useRoleplayCoach("a");
-    return null;
-  }
-  const root = createRoot(document.createElement("div"));
-  act(() => root.render(<Probe />));
+    .mockRejectedValueOnce(new RoleplayCoachError("invalid_output", "The coach didn't say anything. Try again."))
+    .mockResolvedValueOnce(note);
+  const view = mount();
 
-  await act(async () => coach!.ask("draft"));
-  expect(coach!.state).toEqual({ status: "error", message: "The coach's answer didn't make sense. Try again." });
-  await act(async () => coach!.retry("draft, edited"));
+  await act(async () => view.coach().ask("draft"));
+  expect(view.coach().state).toEqual({ status: "error", message: "The coach didn't say anything. Try again." });
+  await act(async () => view.coach().retry("draft, edited"));
 
   expect(ask).toHaveBeenLastCalledWith("a", { draft: "draft, edited", previous: null }, expect.any(AbortSignal));
-  expect(coach!.state).toEqual({ status: "ready", advice });
-  act(() => root.unmount());
+  expect(view.coach().state).toEqual({ status: "ready", note });
+  view.unmount();
+});
+
+it("saves the chat's brief and only then asks again", async () => {
+  ask.mockResolvedValueOnce(note);
+  const view = mount();
+
+  act(() => view.coach().saveBrief("  Critique like Hemingway.  ", () => "my draft"));
+
+  expect(saveMetadata).toHaveBeenCalledWith(
+    { id: "a", roleplayCoachBrief: "Critique like Hemingway." },
+    expect.objectContaining({ onSuccess: expect.any(Function) }),
+  );
+  const callsBefore = ask.mock.calls.length;
+  await act(async () => saveMetadata.mock.calls.at(-1)![1].onSuccess());
+  expect(ask.mock.calls.length).toBe(callsBefore + 1);
+  expect(ask).toHaveBeenLastCalledWith("a", { draft: "my draft", previous: null }, expect.any(AbortSignal));
+  view.unmount();
 });
