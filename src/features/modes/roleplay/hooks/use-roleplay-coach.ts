@@ -23,7 +23,7 @@ function coachErrorMessage(error: unknown): string {
 export function useRoleplayCoach(chatId: string | null) {
   const [stored, setStored] = useState<{ chatId: string; state: RoleplayCoachCardState } | null>(null);
   const request = useRef<AbortController | null>(null);
-  const lastAsk = useRef<{ draft: string; previous: CoachAdvice | null }>({ draft: "", previous: null });
+  const lastPrevious = useRef<CoachAdvice | null>(null);
 
   useEffect(
     () => () => {
@@ -42,7 +42,7 @@ export function useRoleplayCoach(chatId: string | null) {
       request.current?.abort();
       const controller = new AbortController();
       request.current = controller;
-      lastAsk.current = { draft, previous };
+      lastPrevious.current = previous;
       setStored({ chatId, state: { status: "loading" } });
       roleplayCoachApi.ask(chatId, { draft, previous }, controller.signal).then(
         (advice) => {
@@ -60,10 +60,11 @@ export function useRoleplayCoach(chatId: string | null) {
     [chatId],
   );
 
+  // Every call takes the message box's text as it is now: the user may have edited or sent the draft since.
   const ask = useCallback((draft: string) => run(draft, null), [run]);
   const shownAdvice = state.status === "ready" ? state.advice : null;
-  const another = useCallback(() => run(lastAsk.current.draft, shownAdvice), [run, shownAdvice]);
-  const retry = useCallback(() => run(lastAsk.current.draft, lastAsk.current.previous), [run]);
+  const another = useCallback((draft: string) => run(draft, shownAdvice), [run, shownAdvice]);
+  const retry = useCallback((draft: string) => run(draft, lastPrevious.current), [run]);
   const close = useCallback(() => {
     request.current?.abort();
     request.current = null;

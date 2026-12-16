@@ -47,13 +47,14 @@ export function RoleplayCoachCard({
 
   return (
     <section
-      aria-label="Scene coach"
-      aria-live="polite"
+      aria-labelledby="roleplay-coach-title"
       className="mb-1.5 max-h-[45dvh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--card)]/95 px-3 py-2 text-xs text-[var(--card-foreground)] shadow-sm backdrop-blur"
     >
       <div className="mb-1 flex items-center gap-2">
         <GraduationCap size="0.875rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
-        <h2 className="flex-1 text-xs font-semibold">{title}</h2>
+        <p id="roleplay-coach-title" className="flex-1 text-xs font-semibold">
+          {title}
+        </p>
         {state.status === "ready" && (
           <button
             type="button"
@@ -76,12 +77,23 @@ export function RoleplayCoachCard({
         </button>
       </div>
 
-      {state.status === "loading" && (
-        <p className="flex items-center gap-1.5 text-[var(--muted-foreground)]">
-          <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
-          Reading the scene…
-        </p>
-      )}
+      {/* One live region for loading and advice (the error is its own alert), so each change is read once. */}
+      <div aria-live="polite">
+        {state.status === "loading" && (
+          <p className="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+            <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+            Reading the scene…
+          </p>
+        )}
+        {state.status === "ready" && (
+          <dl className="space-y-1.5">
+            <Row label="What I see" text={state.advice.whatISee} />
+            <Row label="Ask yourself" text={state.advice.askYourself} />
+            {state.advice.tieItBack && <Row label="Tie it back" text={state.advice.tieItBack} />}
+            <Row label="Try next" text={state.advice.tryNext} />
+          </dl>
+        )}
+      </div>
 
       {state.status === "error" && (
         <div className="flex flex-wrap items-center gap-2">
@@ -97,15 +109,6 @@ export function RoleplayCoachCard({
           </button>
         </div>
       )}
-
-      {state.status === "ready" && (
-        <dl className="space-y-1.5">
-          <Row label="What I see" text={state.advice.whatISee} />
-          <Row label="Ask yourself" text={state.advice.askYourself} />
-          {state.advice.tieItBack && <Row label="Tie it back" text={state.advice.tieItBack} />}
-          <Row label="Try next" text={state.advice.tryNext} />
-        </dl>
-      )}
     </section>
   );
 }
@@ -117,8 +120,9 @@ export function RoleplayCoachButton({ onClick, busy }: { onClick: () => void; bu
       type="button"
       onClick={onClick}
       disabled={busy}
-      aria-label="Coach"
-      title="Coach"
+      aria-busy={busy}
+      aria-label={busy ? "Coach is reading the scene" : "Coach"}
+      title={busy ? "Coach is reading the scene" : "Coach"}
       className={cn(
         CHAT_INPUT_ICON_BUTTON_CLASS,
         busy ? CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS : CHAT_INPUT_ICON_BUTTON_IDLE_CLASS,

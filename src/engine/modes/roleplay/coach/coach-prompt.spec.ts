@@ -6,7 +6,6 @@ import type { CoachSource } from "./coach-source";
 function source(overrides: Partial<CoachSource> = {}): CoachSource {
   return {
     chatId: "chat-1",
-    chatConnectionId: "writer",
     personaName: "Chai",
     personaDescription: "A courier who never says where she's from.",
     characters: [

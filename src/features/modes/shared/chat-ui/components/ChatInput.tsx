@@ -158,8 +158,8 @@ interface ChatInputProps {
     options?: { immediate?: boolean },
   ) => void | Promise<void>;
   onPeekPrompt?: (options?: PeekPromptOptions) => void;
-  /** Shown at the top of the input area, above the slash-command list (a mode's card, for example). */
-  aboveInput?: ReactNode;
+  /** Shown at the top of the input area, above the slash-command list (a mode's card, for example); it can read the unsent text. */
+  renderAboveInput?: (getDraft: () => string) => ReactNode;
   /** A mode's own input button, placed just before Send; it can read the unsent text. */
   renderInputAction?: (getDraft: () => string) => ReactNode;
 }
@@ -179,7 +179,7 @@ export const ChatInput = memo(function ChatInput({
   chatCharacters,
   onExpressionChange,
   onPeekPrompt,
-  aboveInput,
+  renderAboveInput,
   renderInputAction,
 }: ChatInputProps) {
   const [hasInput, setHasInput] = useState(false);
@@ -1438,7 +1438,7 @@ export const ChatInput = memo(function ChatInput({
 
   return (
     <div className="mari-chat-input chat-input-container px-3 pb-3">
-      {aboveInput}
+      {renderAboveInput?.(getDraft)}
       {/* Slash command autocomplete popup */}
       {completions.length > 0 && (
         <div className="mb-2 max-h-[min(18rem,45dvh)] overflow-y-auto rounded-xl border border-foreground/10 bg-[var(--card)] shadow-xl backdrop-blur-xl [-webkit-overflow-scrolling:touch]">

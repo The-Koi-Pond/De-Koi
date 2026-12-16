@@ -70,8 +70,9 @@ async function loadRoleplayChat(storage: StorageGateway, chatId: string): Promis
 }
 
 /**
- * One card of advice on the user's own writing, from one model call. Reads only what is on the page
- * (never a campaign's hidden plan) and saves nothing to the chat.
+ * One card of advice on the user's own writing (one model call, plus one repair call if the answer
+ * doesn't parse). Reads only what is on the page (never a campaign's hidden plan) and saves nothing
+ * to the chat. Aborting `signal` stops waiting for the answer; the gateway may still finish the call.
  */
 export async function askRoleplayCoach(
   capabilities: RoleplayCoachCapabilities,
@@ -86,9 +87,10 @@ export async function askRoleplayCoach(
   try {
     ({ connectionId } = await pickHelperConnection(storage, "coach", chat, {
       chatId: input.chatId,
-      job: "",
+      job: "advice",
       missing: "Pick a connection for this chat first.",
-      gone: "The coach's connection was deleted.",
+      gone: "This chat's connection was deleted. Pick another one first.",
+      allowRandom: true,
     }));
   } catch (error) {
     // A broken route, no connection on the chat, or a deleted one; storage failures pass through.

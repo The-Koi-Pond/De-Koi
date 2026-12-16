@@ -1622,15 +1622,17 @@ export function ChatRoleplaySurface({
                       })}
                     onExpressionChange={onExpressionChange}
                     onPeekPrompt={onPeekPrompt}
-                    aboveInput={
-                      isRoleplay ? (
-                        <RoleplayCoachCard
-                          state={coach.state}
-                          onAnother={coach.another}
-                          onRetry={coach.retry}
-                          onClose={coach.close}
-                        />
-                      ) : undefined
+                    renderAboveInput={
+                      isRoleplay
+                        ? (getDraft) => (
+                            <RoleplayCoachCard
+                              state={coach.state}
+                              onAnother={() => coach.another(getDraft())}
+                              onRetry={() => coach.retry(getDraft())}
+                              onClose={coach.close}
+                            />
+                          )
+                        : undefined
                     }
                     renderInputAction={
                       isRoleplay

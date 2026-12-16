@@ -98,6 +98,14 @@ describe("askRoleplayCoach", () => {
     expect(h.requests[0]?.connectionId).toBe("writer");
   });
 
+  it("runs a random-pool chat on the random pool", async () => {
+    const h = harness([JSON.stringify(ADVICE)], { connectionId: "random" });
+
+    await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
+
+    expect(h.requests[0]?.connectionId).toBe("random");
+  });
+
   it("uses the coach route when one is set", async () => {
     const h = harness([JSON.stringify(ADVICE)], {}, { "model-routing": { value: { routes: { coach: "cheap" } } } });
 

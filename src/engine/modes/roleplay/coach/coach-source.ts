@@ -5,7 +5,6 @@ import { loadContinuityDirectorSource } from "../continuity-director/continuity-
 /** What the coach reads: only what is on the page, never a campaign's hidden plan. */
 export interface CoachSource {
   chatId: string;
-  chatConnectionId: string | null;
   personaName: string;
   personaDescription: string;
   characters: Array<{ name: string; description: string }>;
@@ -16,6 +15,7 @@ export interface CoachSource {
 const DESCRIPTION_CHARS = 600;
 const MAX_CHARACTERS = 8;
 const MAX_THREADS = 8;
+const THREAD_CHARS = 300;
 const TRANSCRIPT_MESSAGES = 16;
 
 function clip(text: string, limit: number): string {
@@ -29,7 +29,7 @@ function description(row: JsonRecord | null): string {
 }
 
 async function readRow(storage: StorageGateway, entity: "characters" | "personas", id: string) {
-  return storage.get<JsonRecord>(entity, id).catch(() => null);
+  return storage.get<JsonRecord>(entity, id);
 }
 
 /**
@@ -47,12 +47,11 @@ export async function loadCoachSource(storage: StorageGateway, chatId: string): 
 
   const threads = new Set<string>();
   for (const item of source.story) {
-    for (const hook of item.unresolvedHooks) if (hook.trim()) threads.add(hook.trim());
+    for (const hook of item.unresolvedHooks) if (hook.trim()) threads.add(clip(hook, THREAD_CHARS));
   }
 
   return {
     chatId,
-    chatConnectionId: source.writerConnectionId,
     personaName: source.personaNames[0] ?? "",
     personaDescription: description(personaRow),
     characters: characterIds.map((id, index) => ({
