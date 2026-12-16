@@ -1,35 +1,37 @@
+import { parseRecord, readString } from "../../../generation/runtime-records";
 import type { CoachSource } from "./coach-source";
 
-/** One card of advice on the user's own writing. */
-export interface CoachAdvice {
-  /** "good" when the user's writing is already doing the work. */
-  verdict: "rut" | "good";
-  whatISee: string;
-  askYourself: string;
-  /** A thread, card or persona detail from this story to pull in; null when nothing fits. */
-  tieItBack: string | null;
-  tryNext: string;
-}
+/** Chat metadata key for what the player asked of their coach in this chat ("critique like Hemingway"). */
+export const COACH_BRIEF_KEY = "roleplayCoachBrief";
 
-export const COACH_LIMITS = { transcriptChars: 9000, draftChars: 2000, messageChars: 1500 } as const;
+export const COACH_LIMITS = {
+  transcriptChars: 9000,
+  draftChars: 2000,
+  messageChars: 1500,
+  briefChars: 500,
+  previousChars: 1500,
+} as const;
 
 function clip(text: string, limit: number): string {
   const trimmed = text.trim();
   return trimmed.length > limit ? `${trimmed.slice(0, limit)}…` : trimmed;
 }
 
+/** The chat's coach brief, or "" when there is none. Only this key is read from the metadata. */
+export function readCoachBrief(metadata: unknown): string {
+  return readString(parseRecord(metadata)[COACH_BRIEF_KEY]).trim();
+}
+
 export function coachSystemPrompt(): string {
   return [
-    "You are a writing coach for the human player in a roleplay. You help them write deeper replies themselves.",
-    "Read the scene, weigh the player's own lines (marked YOU) most, and give one card of advice.",
-    "Never write the user's reply: no lines to paste, no dialogue for their character, no example sentences. Describe what to try; they write it.",
+    "You are a writing coach for the human player in a roleplay, talking to them like a real person: someone who just read their scene and has a few thoughts. You help them write better replies themselves.",
+    'Answer with a few sentences (two to five) of plain, conversational prose, in one or two short paragraphs. No headings, labels, bullet points, lists or markdown. Talk to the player as "you".',
+    "Weigh the player's own lines (marked YOU) most. Say what you notice, and leave them with one thing to try or one question about their character (what they want, fear or hide). If an open thread or a detail from the cards or persona would help, mention it, but only from the material given to you.",
+    "When the writing already works, say so and say what is working.",
+    "Never write the user's reply: no lines to paste, no dialogue for their character, no example sentences. You may quote a few of their own words back to them. Describe what to try; they write it.",
     "Coach for depth, not less heat: whatever the content, help it land with more want, conflict, texture and consequence. Never scold or moralise about the content, never lecture, and never add warnings.",
     "Common ruts to name when you see them: agreeing to everything, short replies that only react, never wanting anything, never refusing or hiding anything, ignoring what the other characters set up.",
-    'When the writing already works, say so: set verdict to "good" and use whatISee to name what is working.',
-    "Each field is one or two plain, friendly sentences.",
-    "whatISee: what you notice in the player's recent writing. askYourself: one question about their character (what they want, what they fear, what they hide). tryNext: one concrete thing to try in the next reply.",
-    "tieItBack: one open thread, character card detail or persona detail from the material given to you that the player could pull in. Use only what is given; if nothing fits, use null.",
-    'Return only JSON: {"verdict":"rut"|"good","whatISee":"string","askYourself":"string","tieItBack":"string or null","tryNext":"string"}',
+    "If the player gave you a brief, follow it: take on the voice, focus or goal it asks for (a famous writer's way of critiquing, a kind of scene they want to get better at, more fun, more realism). It changes how you coach, not the rules above.",
   ].join("\n");
 }
 
@@ -54,9 +56,15 @@ function sceneLines(source: CoachSource): { lines: string[]; dropped: boolean } 
   return { lines: lines.reverse(), dropped: false };
 }
 
-export function coachUserPrompt(source: CoachSource, input: { draft: string; previous: CoachAdvice | null }): string {
+export function coachUserPrompt(
+  source: CoachSource,
+  input: { draft: string; previous: string | null; brief: string },
+): string {
   const persona = source.personaName || "the user's character";
   const sections: string[] = [];
+
+  const brief = input.brief.trim();
+  if (brief) sections.push(`THE PLAYER'S BRIEF FOR YOU:\n${clip(brief, COACH_LIMITS.briefChars)}`);
 
   sections.push(
     [`USER'S CHARACTER: ${persona}`, source.personaDescription].filter(Boolean).join("\n"),
@@ -95,13 +103,13 @@ export function coachUserPrompt(source: CoachSource, input: { draft: string; pre
       : "TASK: The user hasn't written a reply yet. Coach them on how to open: what their character could want or bring into this scene.";
   sections.push(task);
 
-  if (input.previous) {
+  const previous = input.previous?.trim();
+  if (previous) {
     sections.push(
       [
-        "The user asked for a different angle. Your last card said:",
-        `- What I see: ${input.previous.whatISee}`,
-        `- Try next: ${input.previous.tryNext}`,
-        "Give a different angle on the writing: don't repeat that advice.",
+        "The user asked for another take. Last time you said:",
+        clip(previous, COACH_LIMITS.previousChars),
+        "Come at the writing from a different direction: don't repeat that advice.",
       ].join("\n"),
     );
   }

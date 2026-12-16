@@ -1,13 +1,10 @@
-import { z } from "zod";
-
 import type { LlmGateway } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import { pickHelperConnection } from "../../../generation/helper-connection";
 import { isModelRouteError } from "../../../generation/model-routing";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
-import { generateStructured } from "../../../generation/structured-generation";
 import { errorMessage } from "../../../shared/error-text";
-import { coachSystemPrompt, coachUserPrompt, type CoachAdvice } from "./coach-prompt";
+import { coachSystemPrompt, coachUserPrompt, readCoachBrief } from "./coach-prompt";
 import { loadCoachSource } from "./coach-source";
 
 export type RoleplayCoachErrorCode =
@@ -38,23 +35,28 @@ export interface AskRoleplayCoachInput {
   chatId: string;
   /** The message box's unsent text; when present the coach reviews it instead of the last sent reply. */
   draft?: string;
-  /** The card being replaced by "Another angle". */
-  previous?: CoachAdvice | null;
+  /** The note being replaced by "Another take". */
+  previous?: string | null;
 }
 
-const text = z.string().trim().min(1).max(2000);
-
-// Lenient on purpose: a missing or empty tieItBack just leaves that row off the card.
-const adviceSchema = z.object({
-  verdict: z.enum(["rut", "good"]).catch("rut"),
-  whatISee: text,
-  askYourself: text,
-  tieItBack: z
-    .string()
-    .nullish()
-    .transform((value) => value?.trim() || null),
-  tryNext: text,
-});
+/**
+ * The note as the player should read it: plain sentences. Models sometimes add a heading, a bold label or
+ * bullets despite the prompt, so those are taken off.
+ */
+function cleanCoachNote(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => !/^\s*#{1,6}\s/.test(line))
+    .map((line) =>
+      line
+        .replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "")
+        .replace(/^\s*\*\*[^*\n]{1,40}:\*\*\s*/, "")
+        .replace(/\*\*([^*\n]+)\*\*/g, "$1"),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 function isUserFacing(error: unknown): boolean {
   return error instanceof Error && (error as { code?: unknown }).code === "user_facing";
@@ -70,15 +72,15 @@ async function loadRoleplayChat(storage: StorageGateway, chatId: string): Promis
 }
 
 /**
- * One card of advice on the user's own writing (one model call, plus one repair call if the answer
- * doesn't parse). Reads only what is on the page (never a campaign's hidden plan) and saves nothing
- * to the chat. Aborting `signal` stops waiting for the answer; the gateway may still finish the call.
+ * A few sentences from the coach on the user's own writing, in one model call, following the chat's coach
+ * brief when there is one. Reads only what is on the page and the brief (never a campaign's hidden plan) and
+ * saves nothing to the chat. Aborting `signal` stops waiting for the answer; the gateway may still finish it.
  */
 export async function askRoleplayCoach(
   capabilities: RoleplayCoachCapabilities,
   input: AskRoleplayCoachInput,
   signal?: AbortSignal,
-): Promise<CoachAdvice> {
+): Promise<string> {
   const { storage, llm } = capabilities;
   const chat = await loadRoleplayChat(storage, input.chatId);
   const source = await loadCoachSource(storage, input.chatId);
@@ -100,26 +102,21 @@ export async function askRoleplayCoach(
     throw error;
   }
 
-  let generated: Awaited<ReturnType<typeof generateStructured<z.infer<typeof adviceSchema>>>>;
+  const userPrompt = coachUserPrompt(source, {
+    draft: input.draft ?? "",
+    previous: input.previous ?? null,
+    brief: readCoachBrief(chat.metadata),
+  });
+  let answer: string;
   try {
-    generated = await generateStructured(
-      { llm },
+    answer = await llm.complete(
       {
-        taskName: "roleplay-coach",
         connectionId,
         messages: [
           { role: "system", content: coachSystemPrompt() },
-          {
-            role: "user",
-            content: coachUserPrompt(source, { draft: input.draft ?? "", previous: input.previous ?? null }),
-          },
+          { role: "user", content: userPrompt },
         ],
-        parameters: { temperature: 0.8, max_tokens: 700 },
-        schema: adviceSchema,
-        schemaDescription:
-          '{"verdict":"rut"|"good","whatISee":"string","askYourself":"string","tieItBack":"string or null","tryNext":"string"}',
-        maxRepairAttempts: 1,
-        failureMessage: "The coach's answer didn't make sense. Try again.",
+        parameters: { temperature: 0.8, maxTokens: 600 },
       },
       signal,
     );
@@ -128,6 +125,7 @@ export async function askRoleplayCoach(
     // The original stays as the cause so the UI can tell provider copy from internal text.
     throw new RoleplayCoachError("model_failed", errorMessage(error), { cause: error });
   }
-  if (!generated.ok) throw new RoleplayCoachError("invalid_output", generated.failure.message);
-  return generated.data;
+  const note = cleanCoachNote(answer);
+  if (!note) throw new RoleplayCoachError("invalid_output", "The coach didn't say anything. Try again.");
+  return note;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { COACH_LIMITS, coachSystemPrompt, coachUserPrompt, type CoachAdvice } from "./coach-prompt";
+import { COACH_BRIEF_KEY, COACH_LIMITS, coachSystemPrompt, coachUserPrompt, readCoachBrief } from "./coach-prompt";
 import type { CoachSource } from "./coach-source";
 
 function source(overrides: Partial<CoachSource> = {}): CoachSource {
@@ -22,17 +22,11 @@ function source(overrides: Partial<CoachSource> = {}): CoachSource {
   };
 }
 
-const advice: CoachAdvice = {
-  verdict: "rut",
-  whatISee: "You agree to everything.",
-  askYourself: "What does Chai want?",
-  tieItBack: "The letter.",
-  tryNext: "Push back on one thing Mara asks.",
-};
+const none = { draft: "", previous: null, brief: "" };
 
 describe("coachUserPrompt", () => {
   it("marks the user's own turns", () => {
-    const prompt = coachUserPrompt(source(), { draft: "", previous: null });
+    const prompt = coachUserPrompt(source(), none);
 
     expect(prompt).toContain("YOU (Chai): Sure, I'll do it.");
     expect(prompt).toContain("CHARACTER: Mara asks if you'll carry a letter.");
@@ -45,41 +39,52 @@ describe("coachUserPrompt", () => {
   });
 
   it("names the user's turns plainly when there is no persona", () => {
-    const prompt = coachUserPrompt(source({ personaName: "", personaDescription: "" }), { draft: "", previous: null });
+    const prompt = coachUserPrompt(source({ personaName: "", personaDescription: "" }), none);
 
     expect(prompt).toContain("YOU: Sure, I'll do it.");
   });
 
   it("reviews the draft when there is one", () => {
-    const withDraft = coachUserPrompt(source(), { draft: "I nod.", previous: null });
+    const withDraft = coachUserPrompt(source(), { ...none, draft: "I nod." });
     expect(withDraft).toContain("UNSENT DRAFT");
     expect(withDraft).toContain("I nod.");
     expect(withDraft).not.toContain("Review the user's latest sent reply");
 
-    const withoutDraft = coachUserPrompt(source(), { draft: "   ", previous: null });
+    const withoutDraft = coachUserPrompt(source(), { ...none, draft: "   " });
     expect(withoutDraft).not.toContain("UNSENT DRAFT");
     expect(withoutDraft).toContain("Review the user's latest sent reply");
   });
 
   it("asks how to open when the user hasn't written yet", () => {
-    const prompt = coachUserPrompt(source({ transcript: [{ role: "assistant", content: "Mara waves you over." }] }), {
-      draft: "",
-      previous: null,
-    });
+    const prompt = coachUserPrompt(
+      source({ transcript: [{ role: "assistant", content: "Mara waves you over." }] }),
+      none,
+    );
 
     expect(prompt).toContain("hasn't written a reply yet");
     expect(prompt).not.toContain("Review the user's latest sent reply");
   });
 
-  it("asks for a different angle", () => {
-    const prompt = coachUserPrompt(source(), { draft: "", previous: advice });
+  it("asks for another take", () => {
+    const prompt = coachUserPrompt(source(), { ...none, previous: "You keep saying yes. Push back on Mara once." });
 
-    expect(prompt).toContain("different angle");
-    expect(prompt).toContain("Push back on one thing Mara asks.");
+    expect(prompt).toContain("another take");
+    expect(prompt).toContain("You keep saying yes. Push back on Mara once.");
+  });
+
+  it("passes on the player's brief, capped", () => {
+    const prompt = coachUserPrompt(source(), { ...none, brief: "Critique like you're Ernest Hemingway." });
+    expect(prompt).toContain("THE PLAYER'S BRIEF");
+    expect(prompt).toContain("Critique like you're Ernest Hemingway.");
+
+    expect(coachUserPrompt(source(), none)).not.toContain("THE PLAYER'S BRIEF");
+
+    const long = coachUserPrompt(source(), { ...none, brief: "z".repeat(5000) });
+    expect(long).not.toContain("z".repeat(COACH_LIMITS.briefChars + 1));
   });
 
   it("caps long text", () => {
-    const long = coachUserPrompt(source(), { draft: "x".repeat(5000), previous: null });
+    const long = coachUserPrompt(source(), { ...none, draft: "x".repeat(5000) });
     expect(long).toContain(`${"x".repeat(COACH_LIMITS.draftChars)}…`);
     expect(long).not.toContain("x".repeat(COACH_LIMITS.draftChars + 1));
 
@@ -87,7 +92,7 @@ describe("coachUserPrompt", () => {
       role: "user" as const,
       content: `turn-${index} ${"y".repeat(3000)}`,
     }));
-    const prompt = coachUserPrompt(source({ transcript }), { draft: "", previous: null });
+    const prompt = coachUserPrompt(source({ transcript }), none);
     expect(prompt).toContain("turn-15");
     expect(prompt).not.toContain("turn-0 ");
     expect(prompt).not.toContain("y".repeat(COACH_LIMITS.messageChars + 1));
@@ -96,18 +101,29 @@ describe("coachUserPrompt", () => {
   });
 
   it("handles an empty scene", () => {
-    const prompt = coachUserPrompt(source({ transcript: [], openThreads: [] }), { draft: "", previous: null });
+    const prompt = coachUserPrompt(source({ transcript: [], openThreads: [] }), none);
 
     expect(prompt).toContain("The scene hasn't started");
   });
 });
 
 describe("coachSystemPrompt", () => {
-  it("keeps the coaching rules", () => {
+  it("asks for a few plain sentences and keeps the coaching rules", () => {
     const prompt = coachSystemPrompt();
 
+    expect(prompt).toContain("No headings");
     expect(prompt).toContain("Never write the user's reply");
     expect(prompt).toContain("depth, not less heat");
     expect(prompt).toContain("never lecture");
+  });
+});
+
+describe("readCoachBrief", () => {
+  it("reads the chat's brief from metadata", () => {
+    expect(readCoachBrief({ [COACH_BRIEF_KEY]: "  More fun, please.  " })).toBe("More fun, please.");
+    expect(readCoachBrief(JSON.stringify({ [COACH_BRIEF_KEY]: "Realism." }))).toBe("Realism.");
+    expect(readCoachBrief({})).toBe("");
+    expect(readCoachBrief(null)).toBe("");
+    expect(readCoachBrief({ [COACH_BRIEF_KEY]: 4 })).toBe("");
   });
 });

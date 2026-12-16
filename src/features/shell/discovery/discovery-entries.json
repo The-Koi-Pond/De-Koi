@@ -1741,7 +1741,7 @@
     "id": "roleplay-scene-coach",
     "title": "Scene coach",
     "category": "Chat modes",
-    "summary": "A writing tutor for you, not the characters. Press Coach by the Roleplay message box and one card reads the scene and your recent replies: what it sees in your writing, a question about your character, an open thread or card detail from this story to pull in, and one thing to try next. With text in the box, it comments on that draft before you send it. It never writes your reply, aims for depth rather than less heat, and says so when your writing is already working. Another angle asks again for a different take. The card is never saved to the chat or shown to the character's model, never reads a campaign's hidden plan, and makes one model call per press, or two if the first answer doesn't parse (the Scene coach Helper Models route, else the chat's own connection).",
+    "summary": "A writing coach for you, not the characters. Press Coach by the Roleplay message box and it reads the scene and your recent replies, then tells you its thoughts in a few plain sentences, like a person who just read your scene: what it notices in your writing and one thing to try or think about. With text in the box, it comments on that draft before you send it. Tell your coach what you want from it, per chat: \"critique like Ernest Hemingway\", \"help me write better sex scenes\", \"I just want to have more fun\", \"keep it realistic\". It never writes your reply, aims for depth rather than less heat, and says so when your writing is already working. Another take asks again for a different angle. The coach's note is never saved to the chat or shown to the character's model, never reads a campaign's hidden plan, and makes one model call per press (the Scene coach Helper Models route, else the chat's own connection).",
     "keywords": [
       "coach",
       "tutor",
@@ -1750,7 +1750,9 @@
       "depth",
       "better replies",
       "writing advice",
-      "feedback on my writing"
+      "feedback on my writing",
+      "critique",
+      "coach brief"
     ],
     "audience": "Roleplay users who want to write deeper, more active replies themselves.",
     "where": "Open a Roleplay chat > Coach (graduation cap beside Send).",

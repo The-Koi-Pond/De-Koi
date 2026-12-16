@@ -2,77 +2,103 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { CoachAdvice } from "../../../../engine/modes/roleplay/coach/coach-prompt";
 import { RoleplayCoachCard, type RoleplayCoachCardState } from "./RoleplayCoachCard";
 
-const advice: CoachAdvice = {
-  verdict: "rut",
-  whatISee: "You agree to everything Mara asks.",
-  askYourself: "What does your courier want?",
-  tieItBack: "The unsigned letter from the first scene.",
-  tryNext: "Refuse one part of the plan.",
-};
+const note = "You agree to everything Mara asks.\n\nWhat does your courier want? Try refusing one part of the plan.";
 
 let root: Root | null = null;
 
-function render(
-  state: RoleplayCoachCardState,
-  handlers: Partial<Record<"onAnother" | "onRetry" | "onClose", () => void>> = {},
-) {
-  const container = document.createElement("div");
+type Handlers = Partial<{
+  onAnother: () => void;
+  onRetry: () => void;
+  onClose: () => void;
+  onSaveBrief: (brief: string) => void;
+}>;
+
+function render(state: RoleplayCoachCardState, handlers: Handlers = {}, brief = "") {
+  // Attached, so the brief form's submit button really submits.
+  const container = document.body.appendChild(document.createElement("div"));
   root = createRoot(container);
   act(() =>
     root!.render(
       <RoleplayCoachCard
         state={state}
+        brief={brief}
+        savingBrief={false}
         onAnother={handlers.onAnother ?? vi.fn()}
         onRetry={handlers.onRetry ?? vi.fn()}
         onClose={handlers.onClose ?? vi.fn()}
+        onSaveBrief={handlers.onSaveBrief ?? vi.fn()}
       />,
     ),
   );
   return container;
 }
 
+function button(container: HTMLElement, text: string) {
+  return [...container.querySelectorAll("button")].find((element) => element.textContent?.includes(text));
+}
+
 afterEach(() => {
   if (root) act(() => root!.unmount());
   root = null;
+  document.body.innerHTML = "";
 });
 
 describe("RoleplayCoachCard", () => {
-  it("shows the four rows", () => {
-    const text = render({ status: "ready", advice }).textContent ?? "";
+  it("shows the note as plain paragraphs, with no headings or labels", () => {
+    const container = render({ status: "ready", note });
+    const paragraphs = [...container.querySelectorAll("[data-coach-note] p")].map((p) => p.textContent);
 
-    for (const label of ["What I see", "Ask yourself", "Tie it back", "Try next"]) expect(text).toContain(label);
-    for (const line of [advice.whatISee, advice.askYourself, advice.tieItBack!, advice.tryNext]) {
-      expect(text).toContain(line);
-    }
-    expect(text).not.toContain("this is working");
+    expect(paragraphs).toEqual([
+      "You agree to everything Mara asks.",
+      "What does your courier want? Try refusing one part of the plan.",
+    ]);
+    expect(container.querySelector("h1, h2, h3, h4, dl, dt")).toBeNull();
+    expect(container.textContent).not.toContain("What I see");
   });
 
-  it("hides Tie it back when null", () => {
-    const text = render({ status: "ready", advice: { ...advice, tieItBack: null } }).textContent ?? "";
-
-    expect(text).not.toContain("Tie it back");
-    expect(text).toContain("Try next");
-  });
-
-  it("shows the good verdict title", () => {
-    const text = render({ status: "ready", advice: { ...advice, verdict: "good" } }).textContent ?? "";
-
-    expect(text).toContain("Scene coach — this is working");
-  });
-
-  it("asks for another angle and closes", () => {
+  it("asks for another take and closes", () => {
     const onAnother = vi.fn();
     const onClose = vi.fn();
-    const container = render({ status: "ready", advice }, { onAnother, onClose });
+    const container = render({ status: "ready", note }, { onAnother, onClose });
 
     act(() => container.querySelector<HTMLButtonElement>("button[data-coach-another]")!.click());
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Close coach"]')!.click());
 
     expect(onAnother).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("edits and saves the chat's brief", () => {
+    const onSaveBrief = vi.fn();
+    const container = render({ status: "ready", note }, { onSaveBrief }, "Critique like Hemingway.");
+    expect(container.textContent).toContain("Brief: Critique like Hemingway.");
+
+    act(() => container.querySelector<HTMLButtonElement>("button[data-coach-brief]")!.click());
+    const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(textarea.value).toBe("Critique like Hemingway.");
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      setValue.call(textarea, "I just want to have more fun.");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => button(container, "Save and ask again")!.click());
+
+    expect(onSaveBrief).toHaveBeenCalledWith("I just want to have more fun.");
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("offers a brief when there is none, and Cancel leaves it alone", () => {
+    const onSaveBrief = vi.fn();
+    const container = render({ status: "ready", note }, { onSaveBrief });
+
+    act(() => button(container, "Tell your coach what you want")!.click());
+    act(() => button(container, "Cancel")!.click());
+
+    expect(onSaveBrief).not.toHaveBeenCalled();
+    expect(container.querySelector("textarea")).toBeNull();
   });
 
   it("shows loading", () => {
@@ -84,8 +110,7 @@ describe("RoleplayCoachCard", () => {
     const container = render({ status: "error", message: "The model is rate limited." }, { onRetry });
 
     expect(container.textContent).toContain("The model is rate limited.");
-    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "Try again");
-    act(() => retry!.click());
+    act(() => button(container, "Try again")!.click());
     expect(onRetry).toHaveBeenCalledOnce();
   });
 

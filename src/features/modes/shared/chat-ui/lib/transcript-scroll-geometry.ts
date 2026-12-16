@@ -161,6 +161,22 @@ export function scrollTranscriptToBottom(element: HTMLElement): number {
   return element.scrollTop;
 }
 
+/**
+ * When the chrome over the bottom of the transcript grows (a card or bar opens above the message box), the
+ * transcript's bottom padding grows with it but its scroll position doesn't, so the newest messages slide
+ * under the chrome. A reader who was at the bottom before the growth stays there: returns the scrollTop that
+ * keeps them there, or null to leave the scroll alone. `metrics` are read after the padding grew.
+ */
+export function transcriptScrollTopAfterBottomInsetGrowth(
+  metrics: TranscriptScrollMetrics,
+  growthPx: number,
+  thresholdPx = 150,
+): number | null {
+  if (growthPx <= 0) return null;
+  const distanceBefore = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight - growthPx;
+  return distanceBefore < thresholdPx ? metrics.scrollTop + growthPx : null;
+}
+
 export function preserveTranscriptScrollAfterPrepend(element: HTMLElement, previousScrollHeight: number): void {
   const nextScrollHeight = element.scrollHeight;
   element.scrollTop += nextScrollHeight - previousScrollHeight;

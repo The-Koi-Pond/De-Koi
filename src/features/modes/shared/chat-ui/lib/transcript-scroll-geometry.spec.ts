@@ -6,7 +6,29 @@ import {
   scheduleTranscriptBottomLock,
   shouldFollowTranscriptBottom,
   shouldRevealLatestTranscriptWindow,
+  transcriptScrollTopAfterBottomInsetGrowth,
 } from "./transcript-scroll-geometry";
+
+describe("transcriptScrollTopAfterBottomInsetGrowth", () => {
+  // The bottom padding just grew by 120px (a card opened above the message box), so scrollHeight already includes it.
+  it("keeps a reader who was at the bottom at the bottom", () => {
+    expect(
+      transcriptScrollTopAfterBottomInsetGrowth({ scrollHeight: 2120, scrollTop: 1000, clientHeight: 1000 }, 120),
+    ).toBe(1120);
+  });
+
+  it("leaves a reader who had scrolled up where they are", () => {
+    expect(
+      transcriptScrollTopAfterBottomInsetGrowth({ scrollHeight: 2120, scrollTop: 400, clientHeight: 1000 }, 120),
+    ).toBeNull();
+  });
+
+  it("does nothing when the inset shrank or stayed the same", () => {
+    const metrics = { scrollHeight: 2000, scrollTop: 1000, clientHeight: 1000 };
+    expect(transcriptScrollTopAfterBottomInsetGrowth(metrics, 0)).toBeNull();
+    expect(transcriptScrollTopAfterBottomInsetGrowth(metrics, -80)).toBeNull();
+  });
+});
 
 describe("transcript scroll geometry", () => {
   it("keeps locking to the latest bottom while transcript height settles", () => {
