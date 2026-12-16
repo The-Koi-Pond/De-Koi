@@ -1,7 +1,7 @@
 // ──────────────────────────────────────────────
 // Chat: Input — mode-aware styling
 // ──────────────────────────────────────────────
-import { useState, useRef, useCallback, useEffect, useMemo, memo } from "react";
+import { useState, useRef, useCallback, useEffect, useMemo, memo, type ReactNode } from "react";
 import {
   Send,
   Paperclip,
@@ -158,6 +158,10 @@ interface ChatInputProps {
     options?: { immediate?: boolean },
   ) => void | Promise<void>;
   onPeekPrompt?: (options?: PeekPromptOptions) => void;
+  /** Shown at the top of the input area, above the slash-command list (a mode's card, for example); it can read the unsent text. */
+  renderAboveInput?: (getDraft: () => string) => ReactNode;
+  /** A mode's own input button, placed just before Send; it can read the unsent text. */
+  renderInputAction?: (getDraft: () => string) => ReactNode;
 }
 
 type SubmittedInputSnapshot = {
@@ -175,6 +179,8 @@ export const ChatInput = memo(function ChatInput({
   chatCharacters,
   onExpressionChange,
   onPeekPrompt,
+  renderAboveInput,
+  renderInputAction,
 }: ChatInputProps) {
   const [hasInput, setHasInput] = useState(false);
   const [completions, setCompletions] = useState<SlashCommand[]>([]);
@@ -1404,6 +1410,8 @@ export const ChatInput = memo(function ChatInput({
     textareaRef.current.focus();
   }, [activeChatId, isTranslatingDraft, quoteFormat, setInputDraft, syncInputState, translateDraft]);
 
+  const getDraft = useCallback(() => textareaRef.current?.value ?? "", []);
+
   const handleSpeechTranscript = useCallback(
     (transcript: string) => {
       const el = textareaRef.current;
@@ -1430,6 +1438,7 @@ export const ChatInput = memo(function ChatInput({
 
   return (
     <div className="mari-chat-input chat-input-container px-3 pb-3">
+      {renderAboveInput?.(getDraft)}
       {/* Slash command autocomplete popup */}
       {completions.length > 0 && (
         <div className="mb-2 max-h-[min(18rem,45dvh)] overflow-y-auto rounded-xl border border-foreground/10 bg-[var(--card)] shadow-xl backdrop-blur-xl [-webkit-overflow-scrolling:touch]">
@@ -1678,6 +1687,8 @@ export const ChatInput = memo(function ChatInput({
         {showQuickRepliesMenu && quickReplyActions.length > 0 && (
           <QuickReplyMenu actions={quickReplyActions} disabled={quickReplyActions.every((action) => action.disabled)} />
         )}
+
+        {renderInputAction?.(getDraft)}
 
         {/* Send / Stop button */}
 

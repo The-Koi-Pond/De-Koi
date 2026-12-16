@@ -1738,6 +1738,31 @@
     "coverage": "core"
   },
   {
+    "id": "roleplay-scene-coach",
+    "title": "Scene coach",
+    "category": "Chat modes",
+    "summary": "A writing tutor for you, not the characters. Press Coach by the Roleplay message box and one card reads the scene and your recent replies: what it sees in your writing, a question about your character, an open thread or card detail from this story to pull in, and one thing to try next. With text in the box, it comments on that draft before you send it. It never writes your reply, aims for depth rather than less heat, and says so when your writing is already working. Another angle asks again for a different take. The card is never saved to the chat or shown to the character's model, never reads a campaign's hidden plan, and makes one model call per press, or two if the first answer doesn't parse (the Scene coach Helper Models route, else the chat's own connection).",
+    "keywords": [
+      "coach",
+      "tutor",
+      "writing help",
+      "roleplay tips",
+      "depth",
+      "better replies",
+      "writing advice",
+      "feedback on my writing"
+    ],
+    "audience": "Roleplay users who want to write deeper, more active replies themselves.",
+    "where": "Open a Roleplay chat > Coach (graduation cap beside Send).",
+    "actions": [
+      {
+        "type": "show-active-chat",
+        "label": "Go to your chat"
+      }
+    ],
+    "coverage": "core"
+  },
+  {
     "id": "roleplay-campaigns",
     "title": "Roleplay campaigns",
     "category": "Chat modes",
