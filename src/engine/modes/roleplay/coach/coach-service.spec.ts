@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from "vitest";
+
+import type { LlmGateway, LlmRequest } from "../../../capabilities/llm";
+import type { StorageGateway } from "../../../capabilities/storage";
+import { askRoleplayCoach, RoleplayCoachError } from "./coach-service";
+
+const ADVICE = {
+  verdict: "rut",
+  whatISee: "  You agree to everything Mara asks.  ",
+  askYourself: "What does Chai want from this trip?",
+  tieItBack: "",
+  tryNext: "Refuse one part of the plan.",
+};
+
+function harness(
+  responses: string[],
+  chatOverrides: Record<string, unknown> = {},
+  settings: Record<string, unknown> = {},
+) {
+  const chat: Record<string, unknown> = {
+    id: "chat-1",
+    mode: "roleplay",
+    connectionId: "writer",
+    characterIds: ["mara"],
+    personaId: "chai",
+    metadata: {},
+    ...chatOverrides,
+  };
+  const messages = [
+    { id: "m1", role: "assistant", content: "Mara asks you to carry a letter." },
+    { id: "m2", role: "user", content: "Sure." },
+  ];
+  const connections: Record<string, Record<string, unknown>> = {
+    writer: { id: "writer", name: "Writer", model: "big", enabled: true },
+    cheap: { id: "cheap", name: "Cheap", model: "small", enabled: true },
+  };
+  const requests: LlmRequest[] = [];
+  const storage = {
+    get: vi.fn(async (entity: string, id: string) => {
+      if (entity === "chats") return id === chat.id ? chat : null;
+      if (entity === "characters") return { id, data: { name: "Mara", description: "A ferrywoman." } };
+      if (entity === "personas") return { id, name: "Chai", description: "A courier." };
+      if (entity === "connections") return connections[id] ?? null;
+      if (entity === "app-settings") return settings[id] ?? null;
+      return null;
+    }),
+    list: vi.fn(async (entity: string) => (entity === "connections" ? Object.values(connections) : [])),
+    listChatMessages: vi.fn(async () => messages),
+    queryMemories: vi.fn(async () => []),
+    queryKnowledgeEdges: vi.fn(async () => []),
+    create: vi.fn(async (_entity: string, value: Record<string, unknown>) => value),
+    update: vi.fn(async (_entity: string, _id: string, value: Record<string, unknown>) => value),
+    updateChatIfUnchanged: vi.fn(),
+    createChatMessage: vi.fn(),
+    updateChatMessage: vi.fn(),
+  } as unknown as StorageGateway;
+  const queue = [...responses];
+  const llm = {
+    complete: vi.fn(async (request: LlmRequest) => {
+      requests.push(request);
+      return queue.shift() ?? "";
+    }),
+  } as unknown as LlmGateway;
+  return { storage, llm, requests };
+}
+
+/** Writes other than the Helper Models run note, which every helper keeps in app settings. */
+function chatWrites(storage: StorageGateway) {
+  const mocks = storage as unknown as Record<string, { mock: { calls: unknown[][] } }>;
+  const outsideSettings = (name: string) => mocks[name]!.mock.calls.filter((call) => call[0] !== "app-settings");
+  return [
+    ...outsideSettings("create"),
+    ...outsideSettings("update"),
+    ...mocks.updateChatIfUnchanged!.mock.calls,
+    ...mocks.createChatMessage!.mock.calls,
+    ...mocks.updateChatMessage!.mock.calls,
+  ];
+}
+
+describe("askRoleplayCoach", () => {
+  it("returns parsed advice", async () => {
+    const h = harness([JSON.stringify(ADVICE)]);
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toEqual({
+      verdict: "rut",
+      whatISee: "You agree to everything Mara asks.",
+      askYourself: "What does Chai want from this trip?",
+      tieItBack: null,
+      tryNext: "Refuse one part of the plan.",
+    });
+  });
+
+  it("uses the chat's connection when no route is set", async () => {
+    const h = harness([JSON.stringify(ADVICE)]);
+
+    await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
+
+    expect(h.requests[0]?.connectionId).toBe("writer");
+  });
+
+  it("uses the coach route when one is set", async () => {
+    const h = harness([JSON.stringify(ADVICE)], {}, { "model-routing": { value: { routes: { coach: "cheap" } } } });
+
+    await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
+
+    expect(h.requests[0]?.connectionId).toBe("cheap");
+  });
+
+  it("sends the draft and the previous advice", async () => {
+    const h = harness([JSON.stringify(ADVICE)]);
+
+    await askRoleplayCoach(
+      { storage: h.storage, llm: h.llm },
+      { chatId: "chat-1", draft: "I nod quietly.", previous: { ...ADVICE, verdict: "rut", tieItBack: null } },
+    );
+
+    const user = String(h.requests[0]?.messages.at(-1)?.content);
+    expect(user).toContain("I nod quietly.");
+    expect(user).toContain("different angle");
+  });
+
+  it("never sends campaign plans", async () => {
+    const h = harness([JSON.stringify(ADVICE)], { metadata: { roleplayCampaign: { secret: "THE TWIST" } } });
+
+    await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
+
+    expect(JSON.stringify(h.requests)).not.toContain("THE TWIST");
+  });
+
+  it("rejects missing and non-roleplay chats", async () => {
+    const missing = harness([]);
+    await expect(
+      askRoleplayCoach({ storage: missing.storage, llm: missing.llm }, { chatId: "gone" }),
+    ).rejects.toMatchObject({ code: "chat_not_found" });
+
+    const conversation = harness([], { mode: "conversation" });
+    const error = await askRoleplayCoach(
+      { storage: conversation.storage, llm: conversation.llm },
+      { chatId: "chat-1" },
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(RoleplayCoachError);
+    expect(error).toMatchObject({ code: "not_roleplay" });
+    expect(conversation.requests).toHaveLength(0);
+  });
+
+  it("says when the chat has no connection", async () => {
+    const h = harness([], { connectionId: "" });
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).rejects.toMatchObject({
+      code: "connection_unavailable",
+      message: "Pick a connection for this chat first.",
+    });
+  });
+
+  it("rejects junk output and writes nothing", async () => {
+    const h = harness(["nope", "nope"]);
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).rejects.toMatchObject({
+      code: "invalid_output",
+    });
+    expect(h.requests).toHaveLength(2);
+    expect(chatWrites(h.storage)).toEqual([]);
+  });
+
+  it("reports a failed model call", async () => {
+    const h = harness([]);
+    vi.mocked(h.llm.complete).mockRejectedValueOnce(new Error("rate limited"));
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).rejects.toMatchObject({
+      code: "model_failed",
+      message: "rate limited",
+    });
+  });
+
+  it("writes nothing on success", async () => {
+    const h = harness([JSON.stringify(ADVICE)]);
+
+    await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
+
+    expect(chatWrites(h.storage)).toEqual([]);
+  });
+});

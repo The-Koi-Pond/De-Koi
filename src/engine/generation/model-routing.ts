@@ -29,6 +29,7 @@ export const MODEL_ROUTE_TASKS = [
   "encounters",
   "campaign",
   "campaignPlanning",
+  "coach",
 ] as const;
 export type ModelRouteTask = (typeof MODEL_ROUTE_TASKS)[number];
 
@@ -46,6 +47,7 @@ export const MODEL_ROUTE_TASK_LABELS: Record<ModelRouteTask, string> = {
   encounters: "Encounters",
   campaign: "Campaign notes",
   campaignPlanning: "Campaign planning",
+  coach: "Scene coach",
 };
 
 export interface ModelRoutingSettings {
