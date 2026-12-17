@@ -160,8 +160,8 @@ interface ChatInputProps {
   onPeekPrompt?: (options?: PeekPromptOptions) => void;
   /** Shown at the top of the input area, above the slash-command list (a mode's card, for example); it can read the unsent text. */
   renderAboveInput?: (getDraft: () => string) => ReactNode;
-  /** A mode's own input button, placed just before Send; it can read the unsent text. */
-  renderInputAction?: (getDraft: () => string) => ReactNode;
+  /** A mode's own input buttons, placed just before Send; they can read and replace the unsent text. */
+  renderInputAction?: (getDraft: () => string, setDraft: (text: string) => void) => ReactNode;
 }
 
 type SubmittedInputSnapshot = {
@@ -1411,6 +1411,21 @@ export const ChatInput = memo(function ChatInput({
   }, [activeChatId, isTranslatingDraft, quoteFormat, setInputDraft, syncInputState, translateDraft]);
 
   const getDraft = useCallback(() => textareaRef.current?.value ?? "", []);
+  /** Replaces the unsent text the way the draft translator does: quotes formatted, box resized, draft saved. */
+  const setDraft = useCallback(
+    (text: string) => {
+      const el = textareaRef.current;
+      if (!el) return;
+      const formatted = formatTextQuotes(text, quoteFormat);
+      el.value = formatted;
+      el.style.height = "auto";
+      el.style.height = Math.min(el.scrollHeight, 200) + "px";
+      syncInputState(formatted);
+      if (activeChatId) setInputDraft(activeChatId, formatted);
+      el.focus();
+    },
+    [activeChatId, quoteFormat, setInputDraft, syncInputState],
+  );
 
   const handleSpeechTranscript = useCallback(
     (transcript: string) => {
@@ -1688,7 +1703,7 @@ export const ChatInput = memo(function ChatInput({
           <QuickReplyMenu actions={quickReplyActions} disabled={quickReplyActions.every((action) => action.disabled)} />
         )}
 
-        {renderInputAction?.(getDraft)}
+        {renderInputAction?.(getDraft, setDraft)}
 
         {/* Send / Stop button */}
 

@@ -46,6 +46,8 @@ const TASK_SCOPE: Record<ModelRouteTask, string> = {
   campaignPlanning:
     "Building a campaign and rewriting its plan. A planning model picked when building it comes first; replies stay on the chat's model.",
   coach: "The Coach button in Roleplay: advice on your own writing. Your replies stay on the chat's model.",
+  fleshOut:
+    "The Flesh it out button in Roleplay: turns your quick sketch into a fuller reply in your style, in the message box for you to edit.",
 };
 
 function connectionLabel(connection: JsonRecord): string {

@@ -1765,6 +1765,33 @@
     "coverage": "core"
   },
   {
+    "id": "roleplay-flesh-it-out",
+    "title": "Flesh it out",
+    "category": "Chat modes",
+    "summary": "For when you're on your phone, tired, or too into the scene to write much. Type a quick sketch of your next Roleplay reply (\"kiss him, pull his hair\") and press Flesh it out: your sketch becomes the fuller reply you'd have written, in your own style, right in the message box for you to edit before you send. It keeps every action, line and choice you sketched, adds only the how (body language, senses, your character's thoughts), never acts or speaks for other characters, and doesn't tone the scene down. Undo brings your sketch back, and if you change the box while it's writing it leaves your text alone. Unlike Impersonate, nothing is sent until you send it. One model call per press (the Flesh it out Helper Models route, else the chat's own connection); it never reads a campaign's hidden plan.",
+    "keywords": [
+      "flesh it out",
+      "expand my reply",
+      "lazy reply",
+      "quick reply",
+      "write more",
+      "sketch",
+      "mobile",
+      "phone",
+      "longer replies",
+      "impersonate"
+    ],
+    "audience": "Roleplay users who want full replies without typing them out.",
+    "where": "Open a Roleplay chat > type a sketch > Flesh it out (magic wand beside Send).",
+    "actions": [
+      {
+        "type": "show-active-chat",
+        "label": "Go to your chat"
+      }
+    ],
+    "coverage": "core"
+  },
+  {
     "id": "roleplay-campaigns",
     "title": "Roleplay campaigns",
     "category": "Chat modes",
