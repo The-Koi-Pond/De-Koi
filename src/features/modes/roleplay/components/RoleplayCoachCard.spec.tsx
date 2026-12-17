@@ -47,7 +47,7 @@ afterEach(() => {
 
 describe("RoleplayCoachCard", () => {
   it("shows the note as plain paragraphs, with no headings or labels", () => {
-    const container = render({ status: "ready", note });
+    const container = render({ status: "ready", note, verdict: null });
     const paragraphs = [...container.querySelectorAll("[data-coach-note] p")].map((p) => p.textContent);
 
     expect(paragraphs).toEqual([
@@ -58,10 +58,24 @@ describe("RoleplayCoachCard", () => {
     expect(container.textContent).not.toContain("What I see");
   });
 
+  it("shows the coach's verdict as a chip, and no chip without one", () => {
+    const labels = { nothing: "Nothing to fix", tweak: "Small tweak", fix: "Worth fixing" } as const;
+    for (const [verdict, label] of Object.entries(labels)) {
+      const container = render({ status: "ready", note, verdict: verdict as keyof typeof labels });
+      const chip = container.querySelector(`[data-coach-verdict="${verdict}"]`);
+      expect(chip?.textContent).toBe(label);
+      act(() => root!.unmount());
+      root = null;
+      document.body.innerHTML = "";
+    }
+
+    expect(render({ status: "ready", note, verdict: null }).querySelector("[data-coach-verdict]")).toBeNull();
+  });
+
   it("asks for another take and closes", () => {
     const onAnother = vi.fn();
     const onClose = vi.fn();
-    const container = render({ status: "ready", note }, { onAnother, onClose });
+    const container = render({ status: "ready", note, verdict: null }, { onAnother, onClose });
 
     act(() => container.querySelector<HTMLButtonElement>("button[data-coach-another]")!.click());
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Close coach"]')!.click());
@@ -72,7 +86,7 @@ describe("RoleplayCoachCard", () => {
 
   it("edits and saves the chat's brief", () => {
     const onSaveBrief = vi.fn();
-    const container = render({ status: "ready", note }, { onSaveBrief }, "Critique like Hemingway.");
+    const container = render({ status: "ready", note, verdict: null }, { onSaveBrief }, "Critique like Hemingway.");
     expect(container.textContent).toContain("Brief: Critique like Hemingway.");
 
     act(() => container.querySelector<HTMLButtonElement>("button[data-coach-brief]")!.click());
@@ -92,7 +106,7 @@ describe("RoleplayCoachCard", () => {
 
   it("offers a brief when there is none, and Cancel leaves it alone", () => {
     const onSaveBrief = vi.fn();
-    const container = render({ status: "ready", note }, { onSaveBrief });
+    const container = render({ status: "ready", note, verdict: null }, { onSaveBrief });
 
     act(() => button(container, "Tell your coach what you want")!.click());
     act(() => button(container, "Cancel")!.click());

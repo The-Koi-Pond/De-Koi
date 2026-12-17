@@ -49,6 +49,9 @@ describe("coachUserPrompt", () => {
     expect(withDraft).toContain("UNSENT DRAFT");
     expect(withDraft).toContain("I nod.");
     expect(withDraft).not.toContain("Review the user's latest sent reply");
+    // A draft can be ready as it is: the task doesn't assume something needs changing.
+    expect(withDraft).toContain("is it ready to send");
+    expect(withDraft).not.toContain("how could it go deeper");
 
     const withoutDraft = coachUserPrompt(source(), { ...none, draft: "   " });
     expect(withoutDraft).not.toContain("UNSENT DRAFT");
@@ -85,6 +88,8 @@ describe("coachUserPrompt", () => {
 
     expect(prompt).toContain("hasn't written a reply yet");
     expect(prompt).not.toContain("Review the user's latest sent reply");
+    // Nothing to judge yet, so no verdict chip.
+    expect(prompt).toContain("Don't start with a VERDICT line");
   });
 
   it("asks for another take", () => {
@@ -138,6 +143,18 @@ describe("coachSystemPrompt", () => {
     expect(prompt).toContain("depth, not less heat");
     expect(prompt).toContain("never lecture");
     expect(prompt).toContain("never fault a line for not reacting to something written after it");
+  });
+
+  it("asks for an honest verdict first and lets good writing be left alone", () => {
+    const prompt = coachSystemPrompt();
+
+    expect(prompt).toContain("VERDICT: nothing");
+    expect(prompt).toContain("VERDICT: tweak");
+    expect(prompt).toContain("VERDICT: fix");
+    expect(prompt).toContain("don't hunt for a problem");
+    expect(prompt).toContain("When the verdict is nothing");
+    // The old rule made every note end in a suggestion, so the coach always found something wrong.
+    expect(prompt).not.toMatch(/^Weigh the player's own lines.*leave them with one thing to try/m);
   });
 });
 

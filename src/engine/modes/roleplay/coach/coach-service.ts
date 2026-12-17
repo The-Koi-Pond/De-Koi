@@ -39,6 +39,29 @@ export interface AskRoleplayCoachInput {
   previous?: string | null;
 }
 
+/** How much the reviewed reply or draft needs changing, in the coach's own judgement. */
+export type CoachVerdict = "nothing" | "tweak" | "fix";
+
+export interface CoachNote {
+  /** Null when the model gave no verdict line (or there was nothing to judge yet). */
+  verdict: CoachVerdict | null;
+  text: string;
+}
+
+// "VERDICT: tweak", "**Verdict:** Nothing to fix", "verdict - worth fixing", ...
+const VERDICT_LINE = /^[\s*_#>]*verdict[\s*_]*[:\-–—][\s*_]*(nothing|small tweak|tweak|worth fixing|fix)\b/i;
+
+/** Takes the coach's verdict line off its answer. Only the first line that looks like one is read. */
+function splitVerdict(answer: string): { verdict: CoachVerdict | null; rest: string } {
+  const lines = answer.split("\n");
+  const index = lines.findIndex((line) => VERDICT_LINE.test(line));
+  if (index < 0) return { verdict: null, rest: answer };
+  const word = VERDICT_LINE.exec(lines[index]!)![1]!.toLowerCase();
+  const verdict: CoachVerdict = word.includes("tweak") ? "tweak" : word.includes("fix") ? "fix" : "nothing";
+  lines.splice(index, 1);
+  return { verdict, rest: lines.join("\n") };
+}
+
 /**
  * The note as the player should read it: plain sentences. Models sometimes add a heading, a bold label or
  * bullets despite the prompt, so those are taken off.
@@ -72,15 +95,16 @@ async function loadRoleplayChat(storage: StorageGateway, chatId: string): Promis
 }
 
 /**
- * A few sentences from the coach on the user's own writing, in one model call, following the chat's coach
- * brief when there is one. Reads only what is on the page and the brief (never a campaign's hidden plan) and
- * saves nothing to the chat. Aborting `signal` stops waiting for the answer; the gateway may still finish it.
+ * A few sentences from the coach on the user's own writing, with its verdict, in one model call, following
+ * the chat's coach brief when there is one. Reads only what is on the page and the brief (never a campaign's
+ * hidden plan) and saves nothing to the chat. Aborting `signal` stops waiting for the answer; the gateway may
+ * still finish it.
  */
 export async function askRoleplayCoach(
   capabilities: RoleplayCoachCapabilities,
   input: AskRoleplayCoachInput,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<CoachNote> {
   const { storage, llm } = capabilities;
   const chat = await loadRoleplayChat(storage, input.chatId);
   const source = await loadCoachSource(storage, input.chatId);
@@ -125,7 +149,8 @@ export async function askRoleplayCoach(
     // The original stays as the cause so the UI can tell provider copy from internal text.
     throw new RoleplayCoachError("model_failed", errorMessage(error), { cause: error });
   }
-  const note = cleanCoachNote(answer);
-  if (!note) throw new RoleplayCoachError("invalid_output", "The coach didn't say anything. Try again.");
-  return note;
+  const { verdict, rest } = splitVerdict(answer);
+  const text = cleanCoachNote(rest);
+  if (!text) throw new RoleplayCoachError("invalid_output", "The coach didn't say anything. Try again.");
+  return { verdict, text };
 }

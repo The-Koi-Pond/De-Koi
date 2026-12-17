@@ -1,11 +1,11 @@
 import type { LlmGateway } from "../../engine/capabilities/llm";
 import type { StorageGateway } from "../../engine/capabilities/storage";
-import { askRoleplayCoach } from "../../engine/modes/roleplay/coach/coach-service";
+import { askRoleplayCoach, type CoachNote } from "../../engine/modes/roleplay/coach/coach-service";
 import { llmApi } from "./llm-api";
 import { storageApi } from "./storage-api";
 
 export interface RoleplayCoachApi {
-  ask(chatId: string, input: { draft?: string; previous?: string | null }, signal?: AbortSignal): Promise<string>;
+  ask(chatId: string, input: { draft?: string; previous?: string | null }, signal?: AbortSignal): Promise<CoachNote>;
 }
 
 /** Runs the engine's scene coach on the active runtime's storage and model transport. */
