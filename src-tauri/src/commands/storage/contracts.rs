@@ -110,6 +110,7 @@ const CONNECTION_FIELDS: &[TypedJsonField] = &[
     boolish("default"),
     boolish("useForRandom"),
     boolish("defaultForAgents"),
+    boolish("useOwnSamplingSettings"),
 ];
 const CUSTOM_TOOL_FIELDS: &[TypedJsonField] = &[object("parametersSchema")];
 const GAME_STATE_SNAPSHOT_FIELDS: &[TypedJsonField] = &[

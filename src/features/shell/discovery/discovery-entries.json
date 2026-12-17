@@ -1098,10 +1098,11 @@
     "id": "recommended-generation-profiles",
     "title": "Recommended Generation Profiles",
     "category": "Advanced",
-    "summary": "Let De-Koi choose stable generation and prompt-budget settings for each chat mode and model, or switch to explicit Custom values.",
+    "summary": "Let De-Koi choose stable generation and prompt-budget settings for each chat mode and model, or switch to explicit Custom values. A connection's Use my own sampling settings switch keeps its own and its preset's values instead.",
     "keywords": [
       "recommended generation",
       "generation profile",
+      "use my own sampling settings",
       "advanced parameters",
       "temperature",
       "max tokens",
