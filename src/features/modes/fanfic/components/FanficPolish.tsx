@@ -3,21 +3,18 @@ import { toast } from "sonner";
 import type { FanficPolishReport, FanficPolishStep, FanficState } from "../../../../engine/contracts/types/fanfic";
 import { fanficAutoPolishOn } from "../../../../engine/modes/fanfic/polish";
 import { toUserMessage } from "../../../../shared/lib/error-message";
-import { useUpdateChatMetadata } from "../../../catalog/chats/index";
+import { useFanficStateUpdate } from "../hooks/use-fanfic";
 import { FANFIC_AUTO_POLISH_HINT } from "./fanfic-ui";
 
 /** The auto-polish switch in the reader, so it can be turned on or off mid-fic without editing the request. */
 export function FanficAutoPolishSwitch({ chatId, state, busy }: { chatId: string; state: FanficState; busy: boolean }) {
-  const updateMetadata = useUpdateChatMetadata();
+  const stateUpdate = useFanficStateUpdate(chatId);
   const on = fanficAutoPolishOn(state);
   const toggle = (autoPolish: boolean) => {
-    updateMetadata.mutate(
-      { id: chatId, fanfic: { ...state, request: { ...state.request, autoPolish } } },
-      {
-        onError: (error) =>
-          toast.error(toUserMessage(error, { fallback: "Couldn't save the polish setting. Try again." })),
-      },
-    );
+    stateUpdate.mutate((latest) => ({ ...latest, request: { ...latest.request, autoPolish } }), {
+      onError: (error) =>
+        toast.error(toUserMessage(error, { fallback: "Couldn't save the polish setting. Try again." })),
+    });
   };
   return (
     <label className="flex items-start gap-2 text-sm text-[var(--foreground)]" title={FANFIC_AUTO_POLISH_HINT}>
@@ -25,7 +22,7 @@ export function FanficAutoPolishSwitch({ chatId, state, busy }: { chatId: string
         type="checkbox"
         className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--primary)]"
         checked={on}
-        disabled={busy || updateMetadata.isPending}
+        disabled={busy || stateUpdate.isPending}
         onChange={(event) => toggle(event.target.checked)}
       />
       <span>
