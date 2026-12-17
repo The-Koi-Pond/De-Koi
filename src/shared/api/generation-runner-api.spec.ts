@@ -39,6 +39,40 @@ describe("generationRunnerApi.follow", () => {
   });
 });
 
+describe("generationRunnerApi.start", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useUIStore.setState({ remoteRuntimeUrl: "" });
+  });
+
+  it("hands back the job already running for the chat when the runner answers 409", async () => {
+    useUIStore.setState({ remoteRuntimeUrl: "http://runtime.test" });
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ error: "A reply is already running for this chat", jobId: "job-running" }, { status: 409 }),
+        ),
+    );
+
+    await expect(generationRunnerApi.start({ chatId: "chat-1" })).resolves.toEqual({
+      jobId: "job-running",
+      alreadyRunning: true,
+    });
+  });
+
+  it("returns a new job as not already running", async () => {
+    useUIStore.setState({ remoteRuntimeUrl: "http://runtime.test" });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ jobId: "job-new" })));
+
+    await expect(generationRunnerApi.start({ chatId: "chat-1" })).resolves.toEqual({
+      jobId: "job-new",
+      alreadyRunning: false,
+    });
+  });
+});
+
 describe("generationRunnerAvailable", () => {
   afterEach(() => {
     vi.unstubAllGlobals();

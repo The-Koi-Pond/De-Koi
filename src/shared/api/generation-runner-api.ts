@@ -1,3 +1,4 @@
+import { isRecord } from "../../engine/shared/value-readers";
 import { ApiError } from "./api-errors";
 import {
   fetchRemoteRuntime,
@@ -91,12 +92,23 @@ async function runnerFetch(path: string, init: RequestInit): Promise<Response> {
 }
 
 export const generationRunnerApi = {
-  /** Starts a reply on the runner; returns its job id. */
-  async start(input: Record<string, unknown>): Promise<string> {
-    const response = await runnerFetch("/runner/generate", { method: "POST", body: JSON.stringify({ input }) });
+  /**
+   * Starts a reply on the runner. When the chat already has one running (409), returns that job instead, marked
+   * `alreadyRunning`: this input was not started.
+   */
+  async start(input: Record<string, unknown>): Promise<{ jobId: string; alreadyRunning: boolean }> {
+    let response: Response;
+    try {
+      response = await runnerFetch("/runner/generate", { method: "POST", body: JSON.stringify({ input }) });
+    } catch (error) {
+      const running =
+        error instanceof ApiError && error.status === 409 && isRecord(error.details) ? error.details.jobId : null;
+      if (typeof running === "string" && running) return { jobId: running, alreadyRunning: true };
+      throw error;
+    }
     const body = (await response.json()) as { jobId?: unknown };
     if (typeof body.jobId !== "string" || !body.jobId) throw new ApiError("The runner did not return a job id", 500);
-    return body.jobId;
+    return { jobId: body.jobId, alreadyRunning: false };
   },
 
   /**
