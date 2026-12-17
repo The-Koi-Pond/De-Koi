@@ -2,6 +2,7 @@ import { GraduationCap, Loader2, Pencil, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
 
 import { COACH_LIMITS } from "../../../../engine/modes/roleplay/coach/coach-prompt";
+import type { CoachVerdict } from "../../../../engine/modes/roleplay/coach/coach-service";
 import { cn } from "../../../../shared/lib/utils";
 import {
   CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS,
@@ -10,7 +11,16 @@ import {
 } from "../../shared/chat-ui/index";
 
 export type RoleplayCoachCardState =
-  { status: "idle" } | { status: "loading" } | { status: "ready"; note: string } | { status: "error"; message: string };
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; note: string; verdict: CoachVerdict | null }
+  | { status: "error"; message: string };
+
+const VERDICT_CHIP: Record<CoachVerdict, { label: string; tone: string }> = {
+  nothing: { label: "Nothing to fix", tone: "border-emerald-400/40 bg-emerald-500/15" },
+  tweak: { label: "Small tweak", tone: "border-amber-400/40 bg-amber-500/15" },
+  fix: { label: "Worth fixing", tone: "border-red-400/40 bg-red-500/15" },
+};
 
 const QUIET_BUTTON =
   "rounded-lg px-2 py-1 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40";
@@ -117,6 +127,17 @@ export function RoleplayCoachCard({
         )}
         {state.status === "ready" && (
           <div className="space-y-1.5 leading-relaxed" data-coach-note="">
+            {state.verdict && (
+              <span
+                data-coach-verdict={state.verdict}
+                className={cn(
+                  "inline-block rounded-full border px-2 py-0.5 text-[0.6875rem] font-semibold text-[var(--foreground)]",
+                  VERDICT_CHIP[state.verdict].tone,
+                )}
+              >
+                {VERDICT_CHIP[state.verdict].label}
+              </span>
+            )}
             {state.note.split(/\n{2,}/).map((paragraph, index) => (
               <p key={index} className="whitespace-pre-line">
                 {paragraph}

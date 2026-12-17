@@ -14,6 +14,7 @@ vi.mock("../../../catalog/chats/index", () => ({
 import { useRoleplayCoach } from "./use-roleplay-coach";
 
 const note = "You agree to everything. Try refusing one thing.";
+const answer = { verdict: "fix" as const, text: note };
 
 function mount(chatId = "a") {
   let coach: ReturnType<typeof useRoleplayCoach> | null = null;
@@ -31,8 +32,8 @@ function mount(chatId = "a") {
 }
 
 it("drops a pending note when the chat changes", async () => {
-  let resolve: (value: string) => void = () => {};
-  ask.mockImplementationOnce(() => new Promise<string>((done) => (resolve = done)));
+  let resolve: (value: typeof answer) => void = () => {};
+  ask.mockImplementationOnce(() => new Promise<typeof answer>((done) => (resolve = done)));
   const view = mount("a");
 
   act(() => view.coach().ask("I nod."));
@@ -44,7 +45,7 @@ it("drops a pending note when the chat changes", async () => {
   expect(signal.aborted).toBe(true);
   expect(view.coach().state.status).toBe("idle");
 
-  await act(async () => resolve(note));
+  await act(async () => resolve(answer));
   expect(view.coach().state.status).toBe("idle");
 
   view.switchTo("a");
@@ -53,23 +54,23 @@ it("drops a pending note when the chat changes", async () => {
 });
 
 it("asks for another take on the message box's current text, passing the shown note", async () => {
-  ask.mockResolvedValueOnce(note).mockResolvedValueOnce("Hide something from Mara.");
+  ask.mockResolvedValueOnce(answer).mockResolvedValueOnce({ verdict: null, text: "Hide something from Mara." });
   const view = mount();
 
   await act(async () => view.coach().ask("draft"));
-  expect(view.coach().state).toEqual({ status: "ready", note });
+  expect(view.coach().state).toEqual({ status: "ready", note, verdict: "fix" });
   // The draft was sent in the meantime, so the box is empty now.
   await act(async () => view.coach().another(""));
 
   expect(ask).toHaveBeenLastCalledWith("a", { draft: "", previous: note }, expect.any(AbortSignal));
-  expect(view.coach().state).toEqual({ status: "ready", note: "Hide something from Mara." });
+  expect(view.coach().state).toEqual({ status: "ready", note: "Hide something from Mara.", verdict: null });
   view.unmount();
 });
 
 it("shows the coach's error and retries the same ask on the current text", async () => {
   ask
     .mockRejectedValueOnce(new RoleplayCoachError("invalid_output", "The coach didn't say anything. Try again."))
-    .mockResolvedValueOnce(note);
+    .mockResolvedValueOnce(answer);
   const view = mount();
 
   await act(async () => view.coach().ask("draft"));
@@ -77,12 +78,12 @@ it("shows the coach's error and retries the same ask on the current text", async
   await act(async () => view.coach().retry("draft, edited"));
 
   expect(ask).toHaveBeenLastCalledWith("a", { draft: "draft, edited", previous: null }, expect.any(AbortSignal));
-  expect(view.coach().state).toEqual({ status: "ready", note });
+  expect(view.coach().state).toEqual({ status: "ready", note, verdict: "fix" });
   view.unmount();
 });
 
 it("saves the chat's brief and only then asks again", async () => {
-  ask.mockResolvedValueOnce(note);
+  ask.mockResolvedValueOnce(answer);
   const view = mount();
 
   act(() => view.coach().saveBrief("  Critique like Hemingway.  ", () => "my draft"));

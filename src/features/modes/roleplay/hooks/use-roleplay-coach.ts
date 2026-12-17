@@ -48,10 +48,10 @@ export function useRoleplayCoach(chatId: string | null) {
       lastPrevious.current = previous;
       setStored({ chatId, state: { status: "loading" } });
       roleplayCoachApi.ask(chatId, { draft, previous }, controller.signal).then(
-        (note) => {
+        ({ verdict, text }) => {
           if (request.current !== controller) return;
           request.current = null;
-          setStored({ chatId, state: { status: "ready", note } });
+          setStored({ chatId, state: { status: "ready", note: text, verdict } });
         },
         (error: unknown) => {
           if (request.current !== controller) return;

@@ -76,16 +76,52 @@ describe("askRoleplayCoach", () => {
   it("returns the coach's note as plain text", async () => {
     const h = harness([`\n  ${NOTE}  \n`]);
 
-    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toBe(NOTE);
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toEqual({
+      verdict: null,
+      text: NOTE,
+    });
     expect(h.requests).toHaveLength(1);
+  });
+
+  it("takes the verdict line off the note", async () => {
+    const h = harness([`VERDICT: tweak\n${NOTE}`]);
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toEqual({
+      verdict: "tweak",
+      text: NOTE,
+    });
+  });
+
+  it.each([
+    ["**Verdict:** Nothing to fix\n\nThe pause before you answer works.", "nothing"],
+    ["verdict - worth fixing\nYou agree to everything.", "fix"],
+    ["VERDICT: small tweak.\nCut the last line.", "tweak"],
+    ["Verdict: NOTHING\nThat's a strong refusal.", "nothing"],
+  ])("reads the verdict the way models write it: %j", async (answer, verdict) => {
+    const h = harness([answer]);
+
+    const note = await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" });
+
+    expect(note.verdict).toBe(verdict);
+    expect(note.text).not.toMatch(/verdict/i);
+    expect(note.text.length).toBeGreaterThan(0);
+  });
+
+  it("rejects a verdict with no note", async () => {
+    const h = harness(["VERDICT: nothing\n\n"]);
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).rejects.toMatchObject({
+      code: "invalid_output",
+    });
   });
 
   it("drops markdown headings, labels and bold the model adds anyway", async () => {
     const h = harness(["## Scene coach\n**What I see:** You say yes a lot.\n\nTry saying no once."]);
 
-    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toBe(
-      "You say yes a lot.\n\nTry saying no once.",
-    );
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toEqual({
+      verdict: null,
+      text: "You say yes a lot.\n\nTry saying no once.",
+    });
   });
 
   it("uses the chat's connection when no route is set", async () => {
