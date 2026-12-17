@@ -55,6 +55,28 @@ describe("coachUserPrompt", () => {
     expect(withoutDraft).toContain("Review the user's latest sent reply");
   });
 
+  it("keeps replies the user hasn't answered yet apart from the reply under review", () => {
+    const transcript: CoachSource["transcript"] = [
+      { role: "assistant", content: "Mara asks if you'll carry a letter." },
+      { role: "user", content: "Sure, I'll do it." },
+      { role: "assistant", content: "Tov grabs your wrist and whispers a warning." },
+    ];
+    const prompt = coachUserPrompt(source({ transcript }), none);
+
+    const scene = prompt.slice(prompt.indexOf("RECENT SCENE"), prompt.indexOf("AFTER YOUR LATEST REPLY"));
+    expect(scene).toContain("YOU (Chai): Sure, I'll do it.");
+    expect(scene).not.toContain("Tov grabs your wrist");
+    const after = prompt.slice(prompt.indexOf("AFTER YOUR LATEST REPLY"), prompt.indexOf("TASK:"));
+    expect(after).toContain("hasn't answered");
+    expect(after).toContain("CHARACTER: Tov grabs your wrist and whispers a warning.");
+    expect(prompt).toContain("only against what came before it");
+
+    expect(coachUserPrompt(source(), none)).not.toContain("AFTER YOUR LATEST REPLY");
+    expect(coachUserPrompt(source({ transcript }), { ...none, draft: "I pull free." })).not.toContain(
+      "AFTER YOUR LATEST REPLY",
+    );
+  });
+
   it("asks how to open when the user hasn't written yet", () => {
     const prompt = coachUserPrompt(
       source({ transcript: [{ role: "assistant", content: "Mara waves you over." }] }),
@@ -115,6 +137,7 @@ describe("coachSystemPrompt", () => {
     expect(prompt).toContain("Never write the user's reply");
     expect(prompt).toContain("depth, not less heat");
     expect(prompt).toContain("never lecture");
+    expect(prompt).toContain("never fault a line for not reacting to something written after it");
   });
 });
 

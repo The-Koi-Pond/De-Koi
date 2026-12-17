@@ -31,6 +31,7 @@ export function coachSystemPrompt(): string {
     "Never write the user's reply: no lines to paste, no dialogue for their character, no example sentences. You may quote a few of their own words back to them. Describe what to try; they write it.",
     "Coach for depth, not less heat: whatever the content, help it land with more want, conflict, texture and consequence. Never scold or moralise about the content, never lecture, and never add warnings.",
     "Common ruts to name when you see them: agreeing to everything, short replies that only react, never wanting anything, never refusing or hiding anything, ignoring what the other characters set up.",
+    "Judge each of the player's lines only against what came before it: never fault a line for not reacting to something written after it. Messages the player hasn't answered yet are their next move, not a miss.",
     "If the player gave you a brief, follow it: take on the voice, focus or goal it asks for (a famous writer's way of critiquing, a kind of scene they want to get better at, more fun, more realism). It changes how you coach, not the rules above.",
   ].join("\n");
 }
@@ -40,18 +41,23 @@ function speakerLabel(role: CoachSource["transcript"][number]["role"], personaNa
   return role === "narrator" ? "NARRATOR" : "CHARACTER";
 }
 
+interface SceneLine {
+  role: CoachSource["transcript"][number]["role"];
+  text: string;
+}
+
 /** The newest messages that fit the budget, oldest first, each capped. */
-function sceneLines(source: CoachSource): { lines: string[]; dropped: boolean } {
-  const lines: string[] = [];
+function sceneLines(source: CoachSource): { lines: SceneLine[]; dropped: boolean } {
+  const lines: SceneLine[] = [];
   let used = 0;
   for (let index = source.transcript.length - 1; index >= 0; index -= 1) {
     const message = source.transcript[index]!;
-    const line = `${speakerLabel(message.role, source.personaName)}: ${clip(message.content, COACH_LIMITS.messageChars)}`;
-    if (lines.length > 0 && used + line.length > COACH_LIMITS.transcriptChars) {
+    const text = `${speakerLabel(message.role, source.personaName)}: ${clip(message.content, COACH_LIMITS.messageChars)}`;
+    if (lines.length > 0 && used + text.length > COACH_LIMITS.transcriptChars) {
       return { lines: lines.reverse(), dropped: true };
     }
-    lines.push(line);
-    used += line.length;
+    lines.push({ role: message.role, text });
+    used += text.length;
   }
   return { lines: lines.reverse(), dropped: false };
 }
@@ -81,25 +87,46 @@ export function coachUserPrompt(
     sections.push(["OPEN STORY THREADS:", ...source.openThreads.map((thread) => `- ${thread}`)].join("\n"));
   }
 
+  const draft = input.draft.trim();
   const scene = sceneLines(source);
+  // Without a draft the coach reviews the latest sent reply, so what came after it is kept apart: the player
+  // couldn't react to it yet.
+  let lastYou = -1;
+  if (!draft) {
+    for (let index = scene.lines.length - 1; index >= 0; index -= 1) {
+      if (scene.lines[index]?.role === "user") {
+        lastYou = index;
+        break;
+      }
+    }
+  }
+  const before = lastYou >= 0 ? scene.lines.slice(0, lastYou + 1) : scene.lines;
+  const after = lastYou >= 0 ? scene.lines.slice(lastYou + 1) : [];
   sections.push(
     scene.lines.length
       ? [
           "RECENT SCENE (oldest first):",
           ...(scene.dropped ? ["(earlier messages left out)"] : []),
-          ...scene.lines,
+          ...before.map((line) => line.text),
         ].join("\n")
       : "RECENT SCENE: The scene hasn't started; nobody has written anything yet.",
   );
+  if (after.length) {
+    sections.push(
+      [
+        "AFTER YOUR LATEST REPLY (written after it; the user hasn't answered these yet):",
+        ...after.map((line) => line.text),
+      ].join("\n"),
+    );
+  }
 
-  const draft = input.draft.trim();
   if (draft)
     sections.push(`UNSENT DRAFT (the user's next reply, not sent yet):\n${clip(draft, COACH_LIMITS.draftChars)}`);
 
   const task = draft
     ? "TASK: Review the unsent draft above: how could it go deeper before they send it?"
     : source.transcript.some((message) => message.role === "user")
-      ? "TASK: Review the user's latest sent reply (the last YOU line) in the light of the scene."
+      ? `TASK: Review the user's latest sent reply (the last YOU line) only against what came before it.${after.length ? " Never fault it for not reacting to the messages after it: those weren't written yet. Use them only for what the user could try next." : ""}`
       : "TASK: The user hasn't written a reply yet. Coach them on how to open: what their character could want or bring into this scene.";
   sections.push(task);
 
