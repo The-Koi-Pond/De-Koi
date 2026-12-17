@@ -4,7 +4,7 @@ import type { GenerationParameters } from "../contracts/types/prompt";
 import { normalizeCustomThinkingTags } from "../generation-core/llm/inline-thinking";
 import { getAttachmentFilename, type PromptAttachment } from "../shared/attachments/image-attachments";
 import {
-  connectionUsesOwnSamplingSettings,
+  inheritedGenerationParameterLayers,
   resolveRecommendedGenerationProfile,
   type RecommendedGenerationProfile,
 } from "./recommended-generation-profile";
@@ -455,9 +455,7 @@ export function generationParameterSources(
   const profile = recommendedGenerationProfileForRequest(connection, input, chat);
   // Recommended values replace connection and preset values unless the connection opts out.
   const inheritedDefaults = mergeStoredGenerationParameters(
-    connection?.defaultParameters,
-    promptPresetParameters,
-    connectionUsesOwnSamplingSettings(connection) ? undefined : profile.parameters,
+    ...inheritedGenerationParameterLayers(connection, promptPresetParameters, profile.parameters),
   );
   for (const key of profile.suppressedParameters ?? []) {
     if (inheritedDefaults) suppressInheritedGenerationParameter(inheritedDefaults, key);

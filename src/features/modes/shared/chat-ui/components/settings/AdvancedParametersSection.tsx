@@ -22,6 +22,7 @@ import { useUpdateChatMetadata } from "../../../../../catalog/chats/index";
 import { reasoningEffortSentAs } from "../../../../../../engine/generation/provider-visible-parameters";
 import {
   connectionUsesOwnSamplingSettings,
+  inheritedGenerationParameterLayers,
   resolveRecommendedGenerationProfile,
 } from "../../../../../../engine/generation/recommended-generation-profile";
 import { ChatSettingsSectionHeader } from "./ChatSettingsSections";
@@ -86,12 +87,13 @@ export function AdvancedParametersSection({
     verbosity: null,
   };
   const recommendedSkipped = connectionUsesOwnSamplingSettings(conn);
-  const recommendedDefaults = recommendedSkipped
-    ? recommendedEditorFallback
-    : getEditableGenerationParameters(recommendedEditorFallback, recommendedProfile.parameters);
+  // Same layer order as the send path, so the fields show the values that are sent.
+  const defaults = inheritedGenerationParameterLayers(
+    conn,
+    promptPresetParameters,
+    recommendedProfile.parameters,
+  ).reduce(getEditableGenerationParameters, recommendedEditorFallback);
   const storedConnection = storedConnectionForDefaults(connectionId, connections);
-  const connectionDefaults = getEditableGenerationParameters(recommendedDefaults, conn?.defaultParameters);
-  const defaults = getEditableGenerationParameters(connectionDefaults, promptPresetParameters);
   const saveDefaults = useSaveConnectionDefaults();
   const [expanded, setExpanded] = useState(false);
   const params = generationParameterRecord(metadata.chatParameters);
@@ -106,8 +108,11 @@ export function AdvancedParametersSection({
   const retainedNonEditableParams = retainNonEditableGenerationParameters(params);
   const effectiveParams = getEditableGenerationParameters(defaults, params);
   const currentEditableOverrides = getEditableGenerationParameterOverrides(defaults, effectiveParams);
-  // Save connection defaults from connection-scoped values only; prompt presets are chat/runtime inheritance.
-  const connectionScopedParams = getEditableGenerationParameters(connectionDefaults, currentEditableOverrides);
+  // Save the connection's own stored values plus the chat's edits only: no preset or recommended values.
+  const connectionScopedParams = getEditableGenerationParameters(
+    getEditableGenerationParameters(recommendedEditorFallback, conn?.defaultParameters),
+    currentEditableOverrides,
+  );
 
   const setParameters = (next: EditableGenerationParameters) => {
     const editableOverrides = getEditableGenerationParameterOverrides(defaults, next) ?? {};

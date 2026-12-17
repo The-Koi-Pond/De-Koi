@@ -58,6 +58,23 @@ export function connectionUsesOwnSamplingSettings(connection: { useOwnSamplingSe
   return value === true || (typeof value === "string" && value.trim().toLowerCase() === "true");
 }
 
+/**
+ * The inherited parameter layers, lowest first: the connection's defaults, the prompt preset's
+ * parameters, then the recommended values (left out when the connection uses its own sampling
+ * settings). The send path and the parameters display both merge these, so they agree.
+ */
+export function inheritedGenerationParameterLayers(
+  connection: { defaultParameters?: unknown; useOwnSamplingSettings?: unknown } | null | undefined,
+  promptPresetParameters: unknown,
+  recommendedParameters: RecommendedGenerationParameters,
+): unknown[] {
+  return [
+    connection?.defaultParameters,
+    promptPresetParameters,
+    connectionUsesOwnSamplingSettings(connection) ? undefined : recommendedParameters,
+  ];
+}
+
 type PromptBudgetRequest = Record<string, unknown>;
 
 function normalizedPromptBudget(key: keyof RecommendedPromptBudgetGuidance, value: unknown): number | undefined {

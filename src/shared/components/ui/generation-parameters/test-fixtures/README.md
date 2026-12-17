@@ -105,7 +105,22 @@ Expected differences from decisions 2 and 3: field `name`s, the trash button
 
 `recorded-advanced-1.json` and `recorded-advanced-2.json` (one recording split
 in two) and `recorded-setup.json`, jsdom, with the real callers and the old
-module. Top level: `connections` (the `ConnectionSummary` list), `metadata`
+module. The two `recorded-advanced-*.json` files were re-made on 2026-12-17 (fix 12,
+after #1859): the section now layers inherited values in the send path's order
+(connection, then prompt preset, then the recommended profile unless the
+connection uses its own sampling settings), where the old module put the
+recommended profile at the bottom; and "Save as Connection Default" now saves
+the connection's own stored values (over the mode defaults) plus the chat's
+edits, never untouched preset or recommended values. They were re-made through
+the replay harness with the same inputs and steps, after checking that the
+harness reproduced the old files byte for byte. 372 of 804 scenarios changed:
+358 where the old and new layering give different displayed defaults, 14 where
+only the save base differs. In the 67 scenarios whose saved defaults changed,
+every changed key is explained by the old save base (which held the recommended
+`temperature`, `maxTokens`, `topP`, `reasoningEffort`, `verbosity`) or by that
+key's displayed default, and no saved value is an untouched recommended one. None
+has the switch on. Top level: `connections` (the
+`ConnectionSummary` list), `metadata`
 (chat metadata by key), `presets` (prompt preset parameters by key; `none` is
 `undefined`), `scenarios`.
 
