@@ -32,6 +32,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+mod runner_gate;
+
 const CSRF_HEADER_NAME: &str = "x-marinara-csrf";
 const CSRF_HEADER_VALUE: &str = "1";
 const ADMIN_SECRET_HEADER_NAME: &str = "x-admin-secret";
@@ -153,6 +155,10 @@ pub fn router(state: AppState) -> Router {
         .route("/notice", get(notice_text))
         .route("/source", get(source_info))
         .route(SPOTIFY_CALLBACK_PATH, get(spotify_callback))
+        .route(
+            runner_gate::RUNNER_AUTHORIZE_PATH,
+            post(runner_gate::runner_authorize),
+        )
         .route("/api/invoke", post(invoke))
         .route("/api/profile/export", get(profile_export_download))
         .route(
@@ -2512,10 +2518,22 @@ impl SecurityConfig {
             return Ok(());
         }
 
-        let ip = remote_ip(request);
+        self.evaluate_caller(remote_ip(request), method, path, request.headers())
+    }
+
+    /// The access rules for a caller already resolved to `ip` (see
+    /// `resolve_client_ip`). Shared with the reply runner's gate
+    /// (`runner_gate.rs`), so both admit exactly the same callers.
+    fn evaluate_caller(
+        &self,
+        ip: IpAddr,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), SecurityRejection> {
         self.enforce_ip_allowlist(ip)?;
-        self.enforce_basic_auth(ip, request.headers())?;
-        self.enforce_csrf(method, path, request.headers())?;
+        self.enforce_basic_auth(ip, headers)?;
+        self.enforce_csrf(method, path, headers)?;
         Ok(())
     }
 
@@ -3028,7 +3046,7 @@ mod tests {
         AppState::from_data_dir(root, Vec::new()).expect("test app state should initialize")
     }
 
-    fn test_security() -> SecurityConfig {
+    pub(super) fn test_security() -> SecurityConfig {
         SecurityConfig {
             cors_wildcard: false,
             cors_origins: DEFAULT_CORS_ORIGINS
