@@ -90,6 +90,17 @@ describe("fleshOutReply", () => {
     await expect(ask(harness([`\`\`\`\n${REPLY}\n\`\`\``]))).resolves.toBe(REPLY);
   });
 
+  // Same call as the scene coach: no thinking (it ate the 900-token budget), one roomier retry when empty.
+  it("asks the model not to think and retries once when the answer comes back empty", async () => {
+    const h = harness(["", REPLY]);
+
+    await expect(ask(h)).resolves.toBe(REPLY);
+    expect(h.requests.map((request) => request.parameters)).toMatchObject([
+      { maxTokens: 900, reasoningEffort: "none" },
+      { maxTokens: 4996, reasoningEffort: "none" },
+    ]);
+  });
+
   it("refuses an empty sketch without calling the model", async () => {
     const h = harness([REPLY]);
 

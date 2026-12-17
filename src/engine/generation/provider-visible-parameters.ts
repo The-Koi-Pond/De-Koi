@@ -134,6 +134,10 @@ function isReservedCustomParameterKey(key: string): boolean {
   return ["model", "messages", "input", "contents", "systemInstruction", "stream", "tools"].includes(key);
 }
 
+function isOpenAiResponsesReasoningUnsupportedCustomParameterKey(key: string): boolean {
+  return isOpenAiResponsesUnsupportedCustomParameterKey(key) || ["top_logprobs", "topLogprobs"].includes(key);
+}
+
 function isOpenAiResponsesUnsupportedCustomParameterKey(key: string): boolean {
   return [
     "top_k",
@@ -388,6 +392,22 @@ function openAiReasoningEffort(model: string, parameters: JsonRecord): string | 
   return null;
 }
 
+/**
+ * Whether an OpenAI Responses request reasons. GPT-5.1 and later default to no reasoning; GPT-5, the o-series, Codex
+ * and the Pro models always reason. While a model reasons OpenAI rejects temperature, top_p and top_logprobs.
+ */
+function openAiResponsesReasoningActive(model: string, parameters: JsonRecord): boolean {
+  const effort = openAiReasoningEffort(model, parameters);
+  if (effort) return effort !== "none";
+  return openAiModelReasonsByDefault(model);
+}
+
+function openAiModelReasonsByDefault(model: string): boolean {
+  if (supportsOpenAiNoneReasoningModel(model)) return false;
+  const id = openAiModelId(model);
+  return /^(gpt-5|o1|o3|o4)/.test(id) || id.includes("codex");
+}
+
 function supportsMistralAdjustableReasoning(model: string): boolean {
   const normalized = model.toLowerCase();
   return (
@@ -633,7 +653,9 @@ function visibleAnthropicParameters(
   const samplingRestricted = isAnthropicSamplingRestrictedModel(model);
   const effort = anthropicThinkingEffort(model, parameters);
   const adaptiveThinking = shouldUseAnthropicAdaptiveThinking(model, parameters, effort);
-  const sendTemperatureAndTopK = !samplingRestricted && !adaptiveThinking;
+  // Thinking (adaptive or a manual budget) rejects temperature and top_k and takes top_p only from 0.95 to 1.
+  const thinking = adaptiveThinking || effort !== null;
+  const sendTemperatureAndTopK = !samplingRestricted && !thinking;
   const body: Record<string, unknown> = {
     max_tokens: requestMaxTokens(connection, parameters),
   };
@@ -643,7 +665,7 @@ function visibleAnthropicParameters(
     if (temperature !== null) body.temperature = temperature;
   }
   const topP = parameterNumber(parameters, ["topP", "top_p"]);
-  if (!samplingRestricted && topP !== null && (!adaptiveThinking || topP >= 0.95)) body.top_p = topP;
+  if (!samplingRestricted && topP !== null && (!thinking || (topP >= 0.95 && topP <= 1))) body.top_p = topP;
   if (sendTemperatureAndTopK) {
     const topK = parameterInteger(parameters, ["topK", "top_k"]);
     if (topK !== null) body.top_k = topK;
@@ -661,7 +683,7 @@ function visibleAnthropicParameters(
   const stop = stopSequences(parameters);
   if (stop) body.stop_sequences = stop;
   applyCustomParameters(body, parameters, {
-    stripSampling: samplingRestricted || adaptiveThinking,
+    stripSampling: samplingRestricted || thinking,
     stripStop: false,
   });
   return body;
@@ -676,12 +698,20 @@ function visibleOpenAiResponsesParameters(
     stream: options.stream === true,
     max_output_tokens: requestMaxTokens(connection, parameters),
   };
-  const effort = openAiReasoningEffort(readString(connection.model), parameters);
+  const model = readString(connection.model);
+  const effort = openAiReasoningEffort(model, parameters);
   if (effort) body.reasoning = { effort, summary: "auto" };
-  const temperature = parameterNumber(parameters, ["temperature"]);
-  if (temperature !== null) body.temperature = temperature;
-  const topP = parameterNumber(parameters, ["topP", "top_p"]);
-  if (topP !== null) body.top_p = topP;
+  // The ChatGPT sign-in route always asks for an effort ("low" by default) and never sends sampling settings
+  // (`build_openai_chatgpt_responses_body`).
+  const chatGpt = readString(connection.provider).trim() === "openai_chatgpt";
+  const reasoningActive = chatGpt ? effort !== "none" : openAiResponsesReasoningActive(model, parameters);
+  const sendSampling = !chatGpt && shouldSendOpenAiSamplingParameters(model) && !reasoningActive;
+  if (sendSampling) {
+    const temperature = parameterNumber(parameters, ["temperature"]);
+    if (temperature !== null) body.temperature = temperature;
+    const topP = parameterNumber(parameters, ["topP", "top_p"]);
+    if (topP !== null) body.top_p = topP;
+  }
   const serviceTier = parameterString(parameters, ["serviceTier", "service_tier"]);
   if (serviceTier && isOpenAiServiceTier(serviceTier)) body.service_tier = serviceTier;
   const responseFormat = parameterString(parameters, ["responseFormat", "response_format"]);
@@ -693,9 +723,11 @@ function visibleOpenAiResponsesParameters(
     body.text = text;
   }
   applyCustomParameters(body, parameters, {
-    stripSampling: false,
+    stripSampling: !sendSampling,
     stripStop: false,
-    skipKey: isOpenAiResponsesUnsupportedCustomParameterKey,
+    skipKey: reasoningActive
+      ? isOpenAiResponsesReasoningUnsupportedCustomParameterKey
+      : isOpenAiResponsesUnsupportedCustomParameterKey,
   });
   return body;
 }

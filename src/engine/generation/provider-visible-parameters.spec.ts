@@ -41,6 +41,60 @@ describe("providerVisibleLlmParameters", () => {
     });
   });
 
+  // Mirrors `anthropic_budget_thinking_body_drops_temperature_and_top_k` in the llm crate.
+  it("drops temperature and top_k from Anthropic budget-thinking requests", () => {
+    const connection = { provider: "anthropic", model: "claude-sonnet-4-5" };
+    const sampling = {
+      maxTokens: 600,
+      temperature: 0.8,
+      topP: 0.9,
+      topK: 40,
+      customParameters: { temperature: 0.4, top_k: 20 },
+    };
+
+    const thinking = providerVisibleLlmParameters(connection, { ...sampling, reasoningEffort: "low" });
+    expect(thinking).toMatchObject({ thinking: { type: "enabled", budget_tokens: 1024 }, max_tokens: 1624 });
+    expect(thinking).not.toHaveProperty("temperature");
+    expect(thinking).not.toHaveProperty("top_k");
+    expect(thinking).not.toHaveProperty("top_p");
+    expect(providerVisibleLlmParameters(connection, { ...sampling, topP: 0.97, reasoningEffort: "low" })).toMatchObject(
+      { top_p: 0.97 },
+    );
+
+    const plain = providerVisibleLlmParameters(connection, { ...sampling, reasoningEffort: "none" });
+    expect(plain).not.toHaveProperty("thinking");
+    expect(plain).toMatchObject({ temperature: 0.8, top_k: 40 });
+  });
+
+  // Mirrors `openai_responses_body_strips_sampling_while_reasoning` in the llm crate.
+  it("drops OpenAI Responses sampling settings while the model reasons", () => {
+    const sampling = {
+      temperature: 0.8,
+      topP: 0.9,
+      customParameters: { temperature: 0.4, top_p: 0.5, top_logprobs: 3 },
+    };
+    const visible = (model: string, reasoningEffort?: string) =>
+      providerVisibleLlmParameters(
+        { provider: "openai", model },
+        reasoningEffort ? { ...sampling, reasoningEffort } : sampling,
+      );
+
+    for (const body of [
+      visible("gpt-5.2", "medium"),
+      visible("gpt-5"),
+      visible("o4-mini"),
+      visible("gpt-5.1-codex"),
+      providerVisibleLlmParameters({ provider: "openai_chatgpt", model: "gpt-5.2" }, sampling),
+    ]) {
+      expect(body).not.toHaveProperty("temperature");
+      expect(body).not.toHaveProperty("top_p");
+      expect(body).not.toHaveProperty("top_logprobs");
+    }
+    for (const body of [visible("gpt-5.2", "none"), visible("gpt-5.1")]) {
+      expect(body).toMatchObject({ temperature: 0.8, top_p: 0.9, top_logprobs: 3 });
+    }
+  });
+
   it("applies provider capability filtering after resolving a recommendation", () => {
     const recommendation = resolveRecommendedGenerationProfile({
       mode: "conversation",

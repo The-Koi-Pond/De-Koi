@@ -4,6 +4,7 @@ import { pickHelperConnection } from "../../../generation/helper-connection";
 import { isModelRouteError } from "../../../generation/model-routing";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
 import { errorMessage } from "../../../shared/error-text";
+import { completeCoachText } from "./coach-call";
 import { coachSystemPrompt, coachUserPrompt, readCoachBrief } from "./coach-prompt";
 import { loadCoachSource } from "./coach-source";
 
@@ -97,8 +98,7 @@ async function loadRoleplayChat(storage: StorageGateway, chatId: string): Promis
 /**
  * A few sentences from the coach on the user's own writing, with its verdict, in one model call, following
  * the chat's coach brief when there is one. Reads only what is on the page and the brief (never a campaign's
- * hidden plan) and saves nothing to the chat. Aborting `signal` stops waiting for the answer; the gateway may
- * still finish it.
+ * hidden plan) and saves nothing to the chat. Aborting `signal` cancels the model call.
  */
 export async function askRoleplayCoach(
   capabilities: RoleplayCoachCapabilities,
@@ -133,14 +133,16 @@ export async function askRoleplayCoach(
   });
   let answer: string;
   try {
-    answer = await llm.complete(
+    answer = await completeCoachText(
+      llm,
       {
         connectionId,
         messages: [
           { role: "system", content: coachSystemPrompt() },
           { role: "user", content: userPrompt },
         ],
-        parameters: { temperature: 0.8, maxTokens: 600 },
+        temperature: 0.8,
+        maxTokens: 600,
       },
       signal,
     );

@@ -484,7 +484,8 @@ pub(crate) fn build_openai_responses_body(request: &LlmRequest, stream: bool) ->
     }
     let messages = request_messages(request);
     let preserve_encrypted_reasoning = openai_responses_preserve_encrypted_reasoning(request);
-    let send_sampling = should_send_openai_sampling_parameters(request);
+    let reasoning_active = openai_responses_reasoning_active(request);
+    let send_sampling = should_send_openai_sampling_parameters(request) && !reasoning_active;
     let mut body = json!({
         "model": request.connection.model,
         "input": responses_input(&messages, preserve_encrypted_reasoning),
@@ -532,12 +533,17 @@ pub(crate) fn build_openai_responses_body(request: &LlmRequest, stream: bool) ->
         );
         body["tool_choice"] = json!("auto");
     }
+    let skip_keys = if reasoning_active {
+        OPENAI_RESPONSES_REASONING_UNSUPPORTED_CUSTOM_PARAMETER_KEYS
+    } else {
+        OPENAI_RESPONSES_UNSUPPORTED_CUSTOM_PARAMETER_KEYS
+    };
     apply_custom_parameters_to_object(
         &mut body,
         &request.parameters,
         !send_sampling,
         false,
-        OPENAI_RESPONSES_UNSUPPORTED_CUSTOM_PARAMETER_KEYS,
+        skip_keys,
     );
     if preserve_encrypted_reasoning {
         ensure_openai_responses_include(&mut body, OPENAI_RESPONSES_ENCRYPTED_REASONING_INCLUDE);

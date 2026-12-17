@@ -23,15 +23,17 @@ interface CallSettings {
   maxTokens: number;
   /** Unset leaves the effort to the connection's own defaults, which the transport fits to its model. */
   reasoningEffort?: "low";
+  /** The build's Stop cancels the model call itself; the background tick and replan keep theirs running. */
+  cancelOnAbort: boolean;
 }
 
 const SETTINGS: Record<CampaignCallKind, CallSettings> = {
-  bible: { temperature: 0.95, maxTokens: 6_000 },
-  situations: { temperature: 0.9, maxTokens: 12_000 },
-  review: { temperature: 0.7, maxTokens: 12_000 },
-  content: { temperature: 0.8, maxTokens: 9_000 },
-  tick: { temperature: 0.1, maxTokens: 1_500, reasoningEffort: "low" },
-  replan: { temperature: 0.8, maxTokens: 10_000 },
+  bible: { temperature: 0.95, maxTokens: 6_000, cancelOnAbort: true },
+  situations: { temperature: 0.9, maxTokens: 12_000, cancelOnAbort: true },
+  review: { temperature: 0.7, maxTokens: 12_000, cancelOnAbort: true },
+  content: { temperature: 0.8, maxTokens: 9_000, cancelOnAbort: true },
+  tick: { temperature: 0.1, maxTokens: 1_500, reasoningEffort: "low", cancelOnAbort: false },
+  replan: { temperature: 0.8, maxTokens: 10_000, cancelOnAbort: false },
 };
 
 const NO_CONNECTION = "There's no model connection to build the campaign with. Add one in Connections.";
@@ -160,8 +162,8 @@ const FAILURE: Record<CampaignCallKind, string> = {
 
 /**
  * One structured campaign call with a single repair attempt. Throws {@link CampaignCallError} with the reason, or an
- * AbortError as soon as the signal aborts: the app's gateway can't cancel a call already sent, so its late answer is
- * dropped, and no further call starts.
+ * AbortError as soon as the signal aborts, and no further call starts. A build call is cancelled at the provider; a
+ * tick or replan already sent runs on and its late answer is dropped.
  */
 export async function campaignCall<T>(
   capabilities: CampaignCapabilities,
@@ -194,6 +196,7 @@ export async function campaignCall<T>(
       schemaDescription: request.shape,
       maxRepairAttempts: 1,
       failureMessage: FAILURE[request.kind],
+      cancelOnAbort: settings.cancelOnAbort,
     },
     signal,
   );

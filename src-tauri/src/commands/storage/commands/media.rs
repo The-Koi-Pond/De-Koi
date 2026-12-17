@@ -335,8 +335,12 @@ pub fn connection_image_upload(
 }
 
 #[tauri::command]
-pub async fn llm_complete(state: State<'_, AppState>, request: Value) -> Result<Value, AppError> {
-    llm::llm_complete(&state, request).await
+pub async fn llm_complete(
+    state: State<'_, AppState>,
+    request: Value,
+    cancel_id: Option<String>,
+) -> Result<Value, AppError> {
+    llm::llm_complete(&state, request, cancel_id).await
 }
 
 #[tauri::command]

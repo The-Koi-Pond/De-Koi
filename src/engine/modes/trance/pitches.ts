@@ -257,7 +257,9 @@ export async function suggestTrancePitches(
   const messages = buildTrancePitchMessages(input, card, source);
   for (let attempt = 0; ; attempt += 1) {
     const raw = await untilAborted(
-      deps.llm.complete({ connectionId, messages, parameters: { maxTokens, temperature: 1 } }, signal),
+      deps.llm.complete({ connectionId, messages, parameters: { maxTokens, temperature: 1 } }, signal, {
+        cancelOnAbort: true,
+      }),
       signal,
     );
     try {

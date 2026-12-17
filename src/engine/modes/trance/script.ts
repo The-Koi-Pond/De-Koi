@@ -271,6 +271,7 @@ export async function generateTranceScript(
           parameters: { maxTokens, temperature: 1 },
         },
         signal,
+        { cancelOnAbort: true },
       ),
       signal,
     );

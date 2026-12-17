@@ -69,7 +69,10 @@ pub(crate) fn build_anthropic_body(request: &LlmRequest, stream: bool) -> Value 
         &request.parameters,
         thinking_effort,
     );
-    let send_temperature_and_top_k = !sampling_restricted && !adaptive_thinking;
+    // Thinking (adaptive or a manual budget) rejects `temperature` and `top_k` and takes `top_p` only
+    // from 0.95 to 1.
+    let thinking = adaptive_thinking || thinking_effort.is_some();
+    let send_temperature_and_top_k = !sampling_restricted && !thinking;
     if send_temperature_and_top_k {
         if let Some(temp) = temperature(&request.parameters) {
             body["temperature"] = json!(temp);
@@ -77,7 +80,7 @@ pub(crate) fn build_anthropic_body(request: &LlmRequest, stream: bool) -> Value 
     }
     if !sampling_restricted {
         if let Some(top_p) = param_f64(&request.parameters, &["topP", "top_p"]) {
-            if !adaptive_thinking || top_p >= 0.95 {
+            if !thinking || (0.95..=1.0).contains(&top_p) {
                 body["top_p"] = json!(top_p);
             }
         }
@@ -108,7 +111,7 @@ pub(crate) fn build_anthropic_body(request: &LlmRequest, stream: bool) -> Value 
     apply_custom_parameters_to_object(
         &mut body,
         &request.parameters,
-        sampling_restricted || adaptive_thinking,
+        sampling_restricted || thinking,
         false,
         &[],
     );
