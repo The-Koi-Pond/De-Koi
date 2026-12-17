@@ -40,6 +40,17 @@ export function fanficStepsAfterJob(
   return { chatId, updateLedger: steps.updateLedger, proposePlan: steps.proposePlan };
 }
 
+/**
+ * The steps to run after fanfic write `input` was stopped: a stopped polish ends on the chapter as it was before it,
+ * finished, and the screen that stopped it no longer follows the job, so they run here. None for other stopped writes.
+ */
+export function fanficStepsAfterStoppedJob(
+  input: Record<string, unknown>,
+  events: readonly RunnerEvent[],
+): FanficServerSteps | null {
+  return input.fanficKind === "polish" ? fanficStepsAfterJob(input, events, null) : null;
+}
+
 /** The engine calls behind each step (the runner wires them to the hosted runtime). */
 export interface FanficStepRunners {
   updateLedger: (chatId: string) => Promise<unknown>;

@@ -293,17 +293,26 @@ export function useFanficWriter(chatId: string, connectionId: string | null) {
         userTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       };
       let finished = (): FanficWrittenChapter | null => null;
-      const written = await runGenerationWithUi(queryClient, args, (streamArgs, signal) => {
-        const tracked = trackFanficWriteFinished(
-          fanficWriteEvents(
-            streamArgs as GenerateArgs & StartFanficGenerationInput,
-            { batch, runnerJobId: runnerJobId ?? null },
-            signal,
-          ),
-        );
-        finished = tracked.finished;
-        return tracked.events;
-      });
+      let written: boolean;
+      try {
+        written = await runGenerationWithUi(queryClient, args, (streamArgs, signal) => {
+          const tracked = trackFanficWriteFinished(
+            fanficWriteEvents(
+              streamArgs as GenerateArgs & StartFanficGenerationInput,
+              { batch, runnerJobId: runnerJobId ?? null },
+              signal,
+            ),
+          );
+          finished = tracked.finished;
+          return tracked.events;
+        });
+      } catch (error) {
+        // A stopped polish ends on the chapter as it was before it, which is finished, so the steps that waited for the
+        // polish still run on it. (On a hosted install the runner runs them: this screen stopped following the job.)
+        const kept = kind === "polish" && error instanceof Error && error.name === "AbortError" ? finished() : null;
+        if (kept) return kept;
+        throw error;
+      }
       return written ? finished() : null;
     },
     [chatId, connectionId, queryClient],

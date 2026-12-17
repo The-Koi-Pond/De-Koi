@@ -363,6 +363,7 @@ export async function keepFanficVersion(
 }
 
 const BORN_UNFINISHED: FanficUnfinished = { reason: "failure", code: null, message: null };
+const STOPPED: FanficUnfinished = { reason: "stopped", code: null, message: null };
 
 function isAbort(error: unknown, signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true || (error instanceof Error && error.name === "AbortError");
@@ -415,9 +416,10 @@ export async function* settleFanficWrite(
     }
   } catch (error) {
     if (!held) throw error;
-    // A Stop is not an interruption: the kept text is the chapter as the requester left it.
+    // A Stop mid-write keeps the text so far as an unfinished chapter, so it can be continued, kept or reset; a Stop
+    // in the work after a whole chapter was saved leaves the chapter as written.
     if (isAbort(error, signal)) {
-      yield* settleHeld(null);
+      yield* settleHeld(isFailureWithSavedPartial(error) ? STOPPED : ended(held));
       throw error;
     }
     // The reply was saved whole, and the failure came from the work after the save.
