@@ -75,9 +75,18 @@ export interface LlmChunk {
   providerMetadata?: unknown;
 }
 
+export interface LlmCompleteOptions {
+  /**
+   * Cancel the provider call itself when `signal` aborts, and reject at once. Off by default: without it an
+   * abort is ignored and the call runs to its end, which some callers rely on (a deadline or a pause that must not
+   * cut a call short). Turn it on only for calls a user's Stop should end.
+   */
+  cancelOnAbort?: boolean;
+}
+
 export interface LlmGateway {
-  complete(request: LlmRequest, signal?: AbortSignal): Promise<string>;
-  completeRich?(request: LlmRequest, signal?: AbortSignal): Promise<LlmCompletion>;
+  complete(request: LlmRequest, signal?: AbortSignal, options?: LlmCompleteOptions): Promise<string>;
+  completeRich?(request: LlmRequest, signal?: AbortSignal, options?: LlmCompleteOptions): Promise<LlmCompletion>;
   stream(request: LlmRequest, signal?: AbortSignal): AsyncGenerator<LlmChunk>;
   listModels(connectionId?: string | null): Promise<Array<{ id: string; name?: string; provider?: string }>>;
   embed?(request: LlmEmbeddingRequest, signal?: AbortSignal): Promise<number[][] | null>;

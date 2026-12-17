@@ -1433,7 +1433,14 @@ pub(crate) async fn dispatch_for_runtime_owner(
             required_string(&args, "id")?,
             optional_value(&args, "body"),
         ),
-        "llm_complete" => llm::llm_complete(state, optional_value(&args, "request")).await,
+        "llm_complete" => {
+            llm::llm_complete(
+                state,
+                optional_value(&args, "request"),
+                optional_string(&args, "cancelId"),
+            )
+            .await
+        }
         "llm_embed" => llm::llm_embed(state, optional_value(&args, "body")).await,
         "llm_list_models" => {
             llm::llm_models(state, optional_string(&args, "connectionId").as_deref()).await

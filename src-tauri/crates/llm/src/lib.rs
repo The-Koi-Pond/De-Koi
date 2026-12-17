@@ -917,6 +917,29 @@ fn openai_reasoning_effort(request: &LlmRequest) -> Option<String> {
     }
 }
 
+/// Whether an OpenAI Responses request reasons. GPT-5.1 and later default to no reasoning; GPT-5, the
+/// o-series, Codex and the Pro models always reason. While a model reasons OpenAI rejects `temperature`,
+/// `top_p` and `top_logprobs`.
+fn openai_responses_reasoning_active(request: &LlmRequest) -> bool {
+    match openai_reasoning_effort(request).as_deref() {
+        Some("none") => false,
+        Some(_) => true,
+        None => openai_model_reasons_by_default(&request.connection.model),
+    }
+}
+
+fn openai_model_reasons_by_default(model: &str) -> bool {
+    if supports_openai_none_reasoning_model(model) {
+        return false;
+    }
+    let id = openai_model_id(model);
+    id.starts_with("gpt-5")
+        || id.starts_with("o1")
+        || id.starts_with("o3")
+        || id.starts_with("o4")
+        || id.contains("codex")
+}
+
 fn supports_mistral_adjustable_reasoning(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     matches!(
@@ -1139,6 +1162,20 @@ const OPENAI_RESPONSES_UNSUPPORTED_CUSTOM_PARAMETER_KEYS: &[&str] = &[
     "stop",
     "stopSequences",
     "stop_sequences",
+];
+
+const OPENAI_RESPONSES_REASONING_UNSUPPORTED_CUSTOM_PARAMETER_KEYS: &[&str] = &[
+    "top_k",
+    "topK",
+    "frequency_penalty",
+    "frequencyPenalty",
+    "presence_penalty",
+    "presencePenalty",
+    "stop",
+    "stopSequences",
+    "stop_sequences",
+    "top_logprobs",
+    "topLogprobs",
 ];
 
 fn is_mistral_unsupported_custom_parameter_key(key: &str) -> bool {
@@ -5029,6 +5066,44 @@ data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":
     }
 
     #[test]
+    fn openai_responses_body_strips_sampling_while_reasoning() {
+        let sampling = json!({
+            "temperature": 0.8,
+            "topP": 0.9,
+            "customParameters": { "temperature": 0.4, "top_p": 0.5, "top_logprobs": 3 }
+        });
+        let with_effort = |model: &str, effort: Option<&str>| {
+            let mut parameters = sampling.clone();
+            if let Some(effort) = effort {
+                parameters["reasoningEffort"] = json!(effort);
+            }
+            build_openai_responses_body(&request_for("openai", model, parameters), false)
+        };
+
+        // Reasoning on: an explicit effort, or a model that always reasons.
+        for body in [
+            with_effort("gpt-5.2", Some("medium")),
+            with_effort("gpt-5", None),
+            with_effort("o4-mini", None),
+            with_effort("gpt-5.1-codex", None),
+        ] {
+            assert!(body.get("temperature").is_none(), "{body}");
+            assert!(body.get("top_p").is_none(), "{body}");
+            assert!(body.get("top_logprobs").is_none(), "{body}");
+        }
+
+        // GPT-5.1 and later default to no reasoning, and "none" switches it off.
+        for body in [
+            with_effort("gpt-5.2", Some("none")),
+            with_effort("gpt-5.1", None),
+        ] {
+            assert_eq!(body["temperature"], json!(0.8), "{body}");
+            assert_eq!(body["top_p"], json!(0.9), "{body}");
+            assert_eq!(body["top_logprobs"], json!(3), "{body}");
+        }
+    }
+
+    #[test]
     fn openai_compatible_content_reads_gemini_parts_object() {
         let message = json!({
             "content": {
@@ -5477,6 +5552,44 @@ data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":
                 "cache_control": { "type": "ephemeral" }
             }])
         );
+    }
+
+    #[test]
+    fn anthropic_budget_thinking_body_drops_temperature_and_top_k() {
+        let request = request_for(
+            "anthropic",
+            "claude-sonnet-4-5",
+            json!({
+                "maxTokens": 600,
+                "reasoningEffort": "low",
+                "temperature": 0.8,
+                "topP": 0.9,
+                "topK": 40,
+                "customParameters": { "temperature": 0.4, "top_k": 20 }
+            }),
+        );
+        let body = build_anthropic_body(&request, false);
+
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 1024 })
+        );
+        assert_eq!(body["max_tokens"], json!(1624));
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_k").is_none(), "{body}");
+        // top_p below 0.95 is rejected while thinking.
+        assert!(body.get("top_p").is_none(), "{body}");
+
+        let mut allowed = request.clone();
+        allowed.parameters["topP"] = json!(0.97);
+        assert_eq!(build_anthropic_body(&allowed, false)["top_p"], json!(0.97));
+
+        let mut no_thinking = request;
+        no_thinking.parameters["reasoningEffort"] = json!("none");
+        let body = build_anthropic_body(&no_thinking, false);
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["temperature"], json!(0.8));
+        assert_eq!(body["top_k"], json!(40));
     }
 
     #[test]

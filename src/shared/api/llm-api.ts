@@ -1,4 +1,10 @@
-import type { LlmChunk, LlmCompletion, LlmGateway, LlmRequest } from "../../engine/capabilities/llm";
+import type {
+  LlmChunk,
+  LlmCompleteOptions,
+  LlmCompletion,
+  LlmGateway,
+  LlmRequest,
+} from "../../engine/capabilities/llm";
 import { Channel } from "@tauri-apps/api/core";
 import { ApiError } from "./api-errors";
 import { ignoreLlmStreamCancelFailure } from "./llm-cancel-logging";
@@ -55,16 +61,41 @@ function normalizeLlmCompletion(value: unknown): LlmCompletion {
   };
 }
 
-async function completeRich(request: LlmRequest): Promise<LlmCompletion> {
-  return normalizeLlmCompletion(
-    await invokeTauri(
-      "llm_complete",
-      {
-        request,
-      },
-      { timeoutMs: LLM_COMPLETE_TIMEOUT_MS },
-    ),
-  );
+function abortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+/**
+ * An abort only cancels a completion when the caller opts in with `cancelOnAbort`; otherwise the signal is
+ * ignored and the call runs to its end (the Continuity Director's deadline and background memory's pause rely on that).
+ * An opted-in call carries a cancel id, and an abort sends `llm_stream_cancel` with it on either runtime.
+ */
+async function completeRich(
+  request: LlmRequest,
+  signal?: AbortSignal,
+  options: LlmCompleteOptions = {},
+): Promise<LlmCompletion> {
+  if (!options.cancelOnAbort || !signal) {
+    return normalizeLlmCompletion(
+      await invokeTauri("llm_complete", { request }, { timeoutMs: LLM_COMPLETE_TIMEOUT_MS }),
+    );
+  }
+  if (signal.aborted) throw abortError();
+  const cancelId = createStreamId();
+  return new Promise<LlmCompletion>((resolve, reject) => {
+    const abort = () => {
+      void ignoreLlmStreamCancelFailure(
+        remoteRuntimeTarget() ? "remote" : "tauri",
+        cancelId,
+        invokeTauri("llm_stream_cancel", { streamId: cancelId }),
+      );
+      reject(abortError());
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    invokeTauri("llm_complete", { request, cancelId }, { timeoutMs: LLM_COMPLETE_TIMEOUT_MS, signal })
+      .then((value) => resolve(normalizeLlmCompletion(value)), reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 function chunkText(event: LlmChunk): string | undefined {
@@ -149,7 +180,7 @@ function installUnloadCancellation() {
 }
 
 export const llmApi: LlmGateway = {
-  complete: async (request: LlmRequest) => (await completeRich(request)).content,
+  complete: async (request, signal, options) => (await completeRich(request, signal, options)).content,
   completeRich,
   embed: async (request) => {
     const body = {

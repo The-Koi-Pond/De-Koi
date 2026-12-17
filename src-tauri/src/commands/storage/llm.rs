@@ -204,7 +204,35 @@ fn llm_tools_from_body(body: &Value) -> AppResult<Vec<Value>> {
     }
 }
 
-pub(crate) async fn llm_complete(state: &AppState, body: Value) -> AppResult<Value> {
+/// A completion. With a `cancel_id` the call is registered like a stream, so `llm_stream_cancel` with that id
+/// drops the provider request; callers opt in per call (see `LlmCompleteOptions.cancelOnAbort`).
+pub(crate) async fn llm_complete(
+    state: &AppState,
+    body: Value,
+    cancel_id: Option<String>,
+) -> AppResult<Value> {
+    let Some(cancel_id) = cancel_id.filter(|id| !id.trim().is_empty()) else {
+        return complete_llm_request(state, body).await;
+    };
+    let mut cancellation = state.register_llm_stream(&cancel_id)?;
+    let _registration = LlmStreamRegistration {
+        state,
+        stream_id: &cancel_id,
+    };
+    if *cancellation.borrow() {
+        return Err(llm_complete_cancelled_error());
+    }
+    tokio::select! {
+        result = complete_llm_request(state, body) => result,
+        _ = cancellation.changed() => Err(llm_complete_cancelled_error()),
+    }
+}
+
+fn llm_complete_cancelled_error() -> AppError {
+    AppError::new("llm_cancelled", "The model call was cancelled.")
+}
+
+async fn complete_llm_request(state: &AppState, body: Value) -> AppResult<Value> {
     let _sidecar_lease = if llm_body_uses_sidecar_connection(&body) {
         Some(sidecar::begin_inference_request(state, true).await?)
     } else {
@@ -3544,6 +3572,54 @@ mod tests {
             .cancel_llm_stream(stream_id)
             .expect("completed stream should be unregistered"));
         state.unregister_llm_stream(stream_id);
+    }
+
+    #[tokio::test]
+    async fn llm_complete_with_cancel_id_stops_when_cancelled() {
+        let state = test_state("complete-cancel");
+        // A provider that accepts the request and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let body = json!({
+            "connection": {
+                "provider": "openai",
+                "baseUrl": format!("http://{address}/v1"),
+                "apiKey": "sk-test-key",
+                "model": "gpt-4o"
+            },
+            "messages": [{ "role": "user", "content": "hello" }]
+        });
+        let cancel_id = "complete-cancel-1";
+
+        let (result, _) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                llm_complete(&state, body, Some(cancel_id.to_string())),
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    state.cancel_llm_stream(cancel_id)
+                }
+            )
+        })
+        .await
+        .expect("a cancelled completion should stop without waiting for the provider");
+        server.abort();
+
+        assert_eq!(
+            result.expect_err("a cancelled completion fails").code,
+            "llm_cancelled"
+        );
+        assert!(!state
+            .cancel_llm_stream(cancel_id)
+            .expect("finished completion should be unregistered"));
+        state.unregister_llm_stream(cancel_id);
     }
 
     #[test]

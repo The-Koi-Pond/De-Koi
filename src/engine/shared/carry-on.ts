@@ -169,7 +169,9 @@ export async function carryChatOn(
   let setup: { storySoFar: string; opening: string } | null = null;
   for (let attempt = 0; !setup; attempt += 1) {
     const raw = await untilAborted(
-      deps.llm.complete({ ...request, parameters: { maxTokens: REPLY_TOKENS } }, options.signal),
+      deps.llm.complete({ ...request, parameters: { maxTokens: REPLY_TOKENS } }, options.signal, {
+        cancelOnAbort: true,
+      }),
       options.signal,
     );
     try {

@@ -4,6 +4,7 @@ import { pickHelperConnection } from "../../../generation/helper-connection";
 import { isModelRouteError } from "../../../generation/model-routing";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
 import { errorMessage } from "../../../shared/error-text";
+import { completeCoachText } from "../coach/coach-call";
 import { loadCoachSource } from "../coach/coach-source";
 import { fleshOutSystemPrompt, fleshOutUserPrompt } from "./flesh-out-prompt";
 
@@ -64,7 +65,7 @@ async function loadRoleplayChat(storage: StorageGateway, chatId: string): Promis
 /**
  * Turns the player's quick sketch into the fuller reply they would have written, in their own style, in one
  * model call. Reads only what is on the page (never a campaign's hidden plan) and saves nothing: the caller
- * puts the text in the message box for the player to edit and send. Aborting `signal` stops waiting for it.
+ * puts the text in the message box for the player to edit and send. Aborting `signal` cancels the model call.
  */
 export async function fleshOutReply(
   capabilities: FleshOutCapabilities,
@@ -96,14 +97,16 @@ export async function fleshOutReply(
 
   let answer: string;
   try {
-    answer = await llm.complete(
+    answer = await completeCoachText(
+      llm,
       {
         connectionId,
         messages: [
           { role: "system", content: fleshOutSystemPrompt() },
           { role: "user", content: fleshOutUserPrompt(source, sketch) },
         ],
-        parameters: { temperature: 0.8, maxTokens: 900 },
+        temperature: 0.8,
+        maxTokens: 900,
       },
       signal,
     );

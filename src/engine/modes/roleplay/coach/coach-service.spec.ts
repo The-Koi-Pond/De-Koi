@@ -215,6 +215,44 @@ describe("askRoleplayCoach", () => {
     });
   });
 
+  // On thinking models the thinking shares the 600-token budget and used it all, so the coach came back empty.
+  it("asks the model not to think, and lets Stop cancel the call", async () => {
+    const h = harness([NOTE]);
+    const controller = new AbortController();
+
+    await askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" }, controller.signal);
+
+    expect(h.requests[0]?.parameters).toMatchObject({ temperature: 0.8, maxTokens: 600, reasoningEffort: "none" });
+    expect(vi.mocked(h.llm.complete).mock.calls[0]?.slice(1)).toEqual([controller.signal, { cancelOnAbort: true }]);
+  });
+
+  it.each([
+    ["an empty-answer error", new Error("Provider returned reasoning but no final assistant text.")],
+    ["a blank answer", "  "],
+  ])("retries once with room to think after %s", async (_label, first) => {
+    const h = harness([]);
+    const complete = vi.mocked(h.llm.complete);
+    if (typeof first === "string") complete.mockResolvedValueOnce(first);
+    else complete.mockRejectedValueOnce(first);
+    complete.mockResolvedValueOnce(NOTE);
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).resolves.toEqual({
+      verdict: null,
+      text: NOTE,
+    });
+    expect(complete.mock.calls.map(([request]) => request.parameters?.maxTokens)).toEqual([600, 4696]);
+  });
+
+  it("does not retry other failures", async () => {
+    const h = harness([NOTE]);
+    vi.mocked(h.llm.complete).mockRejectedValueOnce(new Error("HTTP 401"));
+
+    await expect(askRoleplayCoach({ storage: h.storage, llm: h.llm }, { chatId: "chat-1" })).rejects.toMatchObject({
+      code: "model_failed",
+    });
+    expect(h.llm.complete).toHaveBeenCalledTimes(1);
+  });
+
   it("writes nothing on success", async () => {
     const h = harness([NOTE]);
 

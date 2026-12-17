@@ -23,6 +23,8 @@ export interface StructuredGenerationInput<T> {
   schemaDescription: string;
   maxRepairAttempts?: number;
   failureMessage: string;
+  /** Cancel each model call itself when `signal` aborts (see `LlmCompleteOptions`); off by default. */
+  cancelOnAbort?: boolean;
 }
 
 export async function generateStructured<T>(
@@ -41,7 +43,9 @@ export async function generateStructured<T>(
       messages,
       parameters: input.parameters,
     };
-    lastRaw = await capabilities.llm.complete(request, signal);
+    lastRaw = input.cancelOnAbort
+      ? await capabilities.llm.complete(request, signal, { cancelOnAbort: true })
+      : await capabilities.llm.complete(request, signal);
     const validation = parseAndValidate(lastRaw, input.schema);
     if (validation.ok) return { ok: true, data: validation.data, raw: lastRaw, attempts: attempt };
 
