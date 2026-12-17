@@ -3,7 +3,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { toUserMessage } from "../../../../shared/lib/error-message";
-import { useUpdateChatMetadata } from "../../../catalog/chats/index";
 import type { FanficOutline, FanficState, FanficVoiceSheet } from "../../../../engine/contracts/types/fanfic";
 import { applyFanficPlan, type FanficPlanProposal } from "../../../../engine/modes/fanfic/plan";
 import { fanficVoiceCharacters, withFanficVoices } from "../../../../engine/modes/fanfic/voices";
@@ -24,6 +23,7 @@ import {
   useFanficVoices,
   useFanficOutline,
   useFanficRequestSave,
+  useFanficStateUpdate,
   useFanficWriter,
   useFanficRunnerReattach,
   nextFanficWrite,
@@ -50,7 +50,7 @@ function errorText(error: unknown, fallback = "That didn't work. Try again."): s
 export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
   const { chat, state, chapters, isLoading, messagesComplete, error } = useFanficChat(activeChatId);
   const generation = useFanficGenerationState(activeChatId);
-  const updateMetadata = useUpdateChatMetadata();
+  const stateUpdate = useFanficStateUpdate(activeChatId);
   const saveRequest = useFanficRequestSave(activeChatId);
   const outline = useFanficOutline(activeChatId);
   const connectionId = chat?.connectionId ?? null;
@@ -240,7 +240,8 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
 
   useEffect(() => () => outlineAbort.current?.abort(), []);
 
-  const saveState = (next: FanficState) => updateMetadata.mutateAsync({ id: activeChatId, fanfic: next });
+  // Each save changes only its own field on top of what storage holds now, not this screen's cached copy.
+  const saveState = (update: (latest: FanficState) => FanficState) => stateUpdate.mutateAsync(update);
 
   // Planning starts from the effect above once the saved request is back in the chat cache.
   const submitRequest = (value: FanficRequestSubmit) => {
@@ -256,15 +257,14 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
 
   const approveOutline = async (approved: FanficOutline, researchNotes: string | null) => {
     if (!state) return;
-    let next: FanficState;
     try {
-      next = withFanficResearchNotes(approveFanficOutline(state, approved), researchNotes);
+      approveFanficOutline(state, approved);
     } catch {
       toast.error("Give every chapter a title or some beats before writing.");
       return;
     }
     try {
-      await saveState(next);
+      await saveState((latest) => withFanficResearchNotes(approveFanficOutline(latest, approved), researchNotes));
     } catch (error) {
       const text = errorText(error, "Couldn't save the outline. Try again.");
       if (text) toast.error(text);
@@ -276,7 +276,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
   const saveVoices = async (sheets: FanficVoiceSheet[]) => {
     if (!state) return;
     try {
-      await saveState(withFanficVoices(state, sheets));
+      await saveState((latest) => withFanficVoices(latest, sheets));
       toast.success("Voice sheets saved. The next chapter uses them.");
     } catch (error) {
       const text = errorText(error, "Couldn't save the voice sheets. Try again.");
@@ -286,15 +286,14 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
 
   const saveOutline = async (edited: FanficOutline): Promise<boolean> => {
     if (!state) return false;
-    let next: FanficState;
     try {
-      next = editFanficOutline(state, edited);
+      editFanficOutline(state, edited);
     } catch {
       toast.error("Give every chapter a title or some beats before saving.");
       return false;
     }
     try {
-      await saveState(next);
+      await saveState((latest) => editFanficOutline(latest, edited));
       toast.success("Outline saved. The next chapter follows it.");
       return true;
     } catch (error) {
@@ -307,7 +306,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
   const applyPlanProposal = async (proposal: FanficPlanProposal) => {
     if (!state) return;
     try {
-      await saveState(applyFanficPlan(state, proposal));
+      await saveState((latest) => applyFanficPlan(latest, proposal));
       await plan.dismiss();
       toast.success("The outline is updated. The next chapter follows the new plan.");
     } catch (error) {
@@ -318,9 +317,11 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
 
   const saveBannedPhrases = async (phrases: string[] | null) => {
     if (!state) return;
-    const { bannedPhrases: _previous, ...rest } = state;
     try {
-      await saveState(phrases ? { ...rest, bannedPhrases: phrases } : rest);
+      await saveState((latest) => {
+        const { bannedPhrases: _previous, ...rest } = latest;
+        return phrases ? { ...rest, bannedPhrases: phrases } : rest;
+      });
       toast.success(phrases ? "Banned phrases saved." : "Back to the default banned phrases.");
     } catch (error) {
       const text = errorText(error, "Couldn't save the banned phrases. Try again.");
@@ -391,7 +392,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
               voices={state.voices ?? []}
               controller={voices}
               canBuild={fanficVoiceCharacters(state.request).length > 0}
-              busy={updateMetadata.isPending}
+              busy={stateUpdate.isPending}
               onSave={saveVoices}
               helperNote={
                 <HelperRunNote
@@ -411,7 +412,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
               <HelperRunNote task="fanficPlanning" job="outline" chatId={activeChatId} className={PLANNING_NOTE} />
             </details>
           }
-          saving={updateMetadata.isPending}
+          saving={stateUpdate.isPending}
           onApprove={(approved, notes) => void approveOutline(approved, notes)}
           onReplan={replan}
           onEditRequest={() => setEditingRequest(true)}

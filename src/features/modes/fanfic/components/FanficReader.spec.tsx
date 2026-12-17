@@ -41,7 +41,6 @@ vi.mock("../../../catalog/chats/index", () => ({
   useChat: () => ({ data: { id: "fic-1", connectionId: "conn-1", metadata: chat.metadata } }),
   useSetActiveSwipe: mutation,
   useUpdateMessage: mutation,
-  useUpdateChatMetadata: () => metadataUpdate,
 }));
 vi.mock("../../../catalog/connections/index", () => ({ HelperRunNote: () => null }));
 vi.mock("../../../runtime/generation/index", () => ({ GenerationFailureNotice: () => null }));
@@ -56,6 +55,7 @@ vi.mock("../hooks/use-fanfic", () => ({
   useFanficKeepVersion: () => keep,
   useFanficExtraCanon: () => canon,
   useFanficDeleteChapter: () => deleting,
+  useFanficStateUpdate: () => metadataUpdate,
 }));
 vi.mock("../../../../engine/modes/fanfic/repetition", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../../engine/modes/fanfic/repetition")>();
@@ -314,10 +314,11 @@ describe("FanficReader", () => {
 
       await click(input);
 
-      expect(metadataUpdate.mutate).toHaveBeenCalledWith(
-        { id: "fic-1", fanfic: { ...state, request: { ...state.request, autoPolish: false } } },
-        expect.anything(),
-      );
+      // The switch changes only autoPolish, on top of whatever storage holds when it saves.
+      expect(metadataUpdate.mutate).toHaveBeenCalledWith(expect.any(Function), expect.anything());
+      const update = metadataUpdate.mutate.mock.calls[0]![0] as (latest: FanficState) => FanficState;
+      const latest: FanficState = { ...state, bannedPhrases: ["a beat"] };
+      expect(update(latest)).toEqual({ ...latest, request: { ...latest.request, autoPolish: false } });
     });
   });
 

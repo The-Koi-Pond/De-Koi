@@ -63,6 +63,7 @@ import {
   type FanficVoicesResult,
 } from "../../../../engine/modes/fanfic/voices";
 import { saveFanficRequest, type SaveFanficRequestInput } from "../../../../engine/modes/fanfic/request-save";
+import { updateFanficState } from "../../../../engine/modes/fanfic/state-update";
 import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { fanficResearchApi } from "../../../../shared/api/fanfic-research-api";
 import { integrationGateway } from "../../../../shared/api/integration-gateway";
@@ -365,6 +366,16 @@ export function useFanficRequestSave(chatId: string) {
         queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
         queryClient.invalidateQueries({ queryKey: chatKeys.list() }),
       ]),
+  });
+}
+
+/** Saves one change to the fic's state on top of what storage holds now; see updateFanficState. */
+export function useFanficStateUpdate(chatId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    meta: { handlesOwnErrors: true },
+    mutationFn: (update: (latest: FanficState) => FanficState) => updateFanficState(storageApi, chatId, update),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
   });
 }
 
