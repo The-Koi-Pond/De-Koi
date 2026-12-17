@@ -3,7 +3,8 @@
 // ──────────────────────────────────────────────
 // A job is one startGeneration run on the server. Every event it yields is kept, so a tab that reconnects (or a
 // second device) can replay the reply from the start and then follow it live. Finished jobs stay readable for a
-// while so a tab that reopens right after the reply still sees how it ended.
+// while so a tab that reopens right after the reply still sees how it ended, then are freed: on reads, on each new
+// job, and on the timer pruneEvery starts, so a server nobody looks at doesn't keep them.
 
 export interface RunnerEvent {
   type: string;
@@ -27,6 +28,8 @@ export interface RunnerJob {
   listeners: Set<Listener>;
   /** Clients currently following the stream (internal waiters don't count). */
   followers: number;
+  /** Started by the runner itself ("characters text first"), which sends its own notification. */
+  autonomous: boolean;
 }
 
 export const FINISHED_JOB_TTL_MS = 10 * 60 * 1000;
@@ -55,7 +58,13 @@ export class JobRegistry {
       .sort((a, b) => b.startedAt - a.startedAt);
   }
 
-  create(id: string, chatId: string, input: Record<string, unknown>): RunnerJob {
+  /** Jobs held in memory: running ones plus finished ones not yet freed. */
+  get size(): number {
+    return this.jobs.size;
+  }
+
+  create(id: string, chatId: string, input: Record<string, unknown>, autonomous = false): RunnerJob {
+    this.prune();
     const job: RunnerJob = {
       id,
       chatId,
@@ -67,6 +76,7 @@ export class JobRegistry {
       controller: new AbortController(),
       listeners: new Set(),
       followers: 0,
+      autonomous,
     };
     this.jobs.set(id, job);
     return job;
@@ -128,6 +138,16 @@ export class JobRegistry {
       job.followers -= 1;
       signal?.removeEventListener("abort", onAbort);
     }
+  }
+
+  /**
+   * Frees expired finished jobs every `intervalMs` until the returned stop function is called. The timer doesn't keep
+   * the process alive.
+   */
+  pruneEvery(intervalMs: number): () => void {
+    const timer = setInterval(() => this.prune(), intervalMs);
+    timer.unref();
+    return () => clearInterval(timer);
   }
 
   private prune(): void {

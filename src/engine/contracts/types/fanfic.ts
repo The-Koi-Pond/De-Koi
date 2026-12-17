@@ -126,7 +126,7 @@ export interface FanficModelRecord {
 export const FANFIC_VERSION_ORIGIN_KINDS = ["chapter", "extra", "regenerate", "revise"] as const;
 export type FanficVersionOriginKind = (typeof FANFIC_VERSION_ORIGIN_KINDS)[number];
 
-export const FANFIC_UNFINISHED_REASONS = ["provider_reset", "content_filter", "failure", "length"] as const;
+export const FANFIC_UNFINISHED_REASONS = ["provider_reset", "content_filter", "failure", "length", "stopped"] as const;
 export type FanficUnfinishedReason = (typeof FANFIC_UNFINISHED_REASONS)[number];
 
 /** Why a version stopped before the model finished it; `code` is the error code, kept for diagnosis. */

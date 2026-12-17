@@ -65,6 +65,7 @@ import {
   type EditableGenerationParameters,
 } from "../../../../shared/components/ui/generation-parameters";
 import { reasoningEffortSentAs } from "../../../../engine/generation/provider-visible-parameters";
+import { connectionUsesOwnSamplingSettings } from "../../../../engine/generation/recommended-generation-profile";
 import {
   IMAGE_DEFAULTS_STORAGE_KEY,
   COMFYUI_SAMPLER_OPTIONS,
@@ -226,6 +227,7 @@ export function ConnectionEditor() {
   const [localImageService, setLocalImageService] = useState<string | null>(null);
   const [localMaxTokensOverride, setLocalMaxTokensOverride] = useState<number | null>(null);
   const [localDefaultParametersEnabled, setLocalDefaultParametersEnabled] = useState(false);
+  const [localUseOwnSamplingSettings, setLocalUseOwnSamplingSettings] = useState(false);
   const [localDefaultParameters, setLocalDefaultParameters] =
     useState<EditableGenerationParameters>(ROLEPLAY_PARAMETER_DEFAULTS);
   const [localImageDefaults, setLocalImageDefaults] = useState<ImageGenerationDefaultsProfile | null>(null);
@@ -351,6 +353,7 @@ export function ConnectionEditor() {
     setLocalImageService(imageService);
     setLocalMaxTokensOverride(typeof c.maxTokensOverride === "number" ? (c.maxTokensOverride as number) : null);
     setLocalDefaultParametersEnabled(!!parseEditableGenerationParameters(c.defaultParameters));
+    setLocalUseOwnSamplingSettings(connectionUsesOwnSamplingSettings(c));
     setLocalDefaultParameters(getEditableGenerationParameters(ROLEPLAY_PARAMETER_DEFAULTS, c.defaultParameters));
     setLocalImageDefaults(
       defaultsService ? (storedImageDefaults ?? createDefaultImageGenerationProfile(defaultsService)) : null,
@@ -539,6 +542,7 @@ export function ConnectionEditor() {
       imageService:
         localProvider === "image_generation" ? localImageGenerationSource || localImageService || null : null,
       maxTokensOverride: localMaxTokensOverride ?? null,
+      useOwnSamplingSettings: localProvider !== "image_generation" ? localUseOwnSamplingSettings : false,
     };
     if (usesLocalAuthProvider) {
       payload.apiKey = "";
@@ -607,6 +611,7 @@ export function ConnectionEditor() {
     localImageEndpointId,
     localImageService,
     localMaxTokensOverride,
+    localUseOwnSamplingSettings,
     localDefaultParametersEnabled,
     localDefaultParameters,
     selectedImageDefaultsService,
@@ -1875,6 +1880,27 @@ export function ConnectionEditor() {
                   Recommended is automatic. De-Koi chooses stable settings for the chat mode and model.
                 </p>
               )}
+
+              <label className="mt-2 flex cursor-pointer items-center gap-3 rounded-xl p-2 transition-colors hover:bg-[var(--secondary)]/50">
+                <div className="relative">
+                  <input
+                    type="checkbox"
+                    checked={localUseOwnSamplingSettings}
+                    onChange={(e) => {
+                      setLocalUseOwnSamplingSettings(e.target.checked);
+                      markDirty();
+                    }}
+                    className="peer sr-only"
+                  />
+                  <div className="h-5 w-9 rounded-full bg-[var(--border)] transition-colors peer-checked:bg-purple-400/70" />
+                  <div className="absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4" />
+                </div>
+                <span className="text-sm">Use my own sampling settings</span>
+              </label>
+              <p className="px-2 text-[0.625rem] text-[var(--muted-foreground)]">
+                Off: De-Koi&apos;s recommended settings for this model replace the connection and preset values. On:
+                your connection and preset values are used.
+              </p>
             </FieldGroup>
           )}
 

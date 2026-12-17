@@ -276,6 +276,20 @@ export function createFanficState(request: FanficRequest): FanficState {
   };
 }
 
+/**
+ * A saved request for a fic that may already have a state. The outline and research were made from the old request,
+ * so they start over and planning runs again; the requester's voice sheets and banned phrases are kept.
+ */
+export function withSavedFanficRequest(previous: FanficState | null, request: FanficRequest): FanficState {
+  const fresh = createFanficState(request);
+  if (!previous) return fresh;
+  return {
+    ...fresh,
+    ...(previous.voices?.length ? { voices: previous.voices } : {}),
+    ...(previous.bannedPhrases ? { bannedPhrases: previous.bannedPhrases } : {}),
+  };
+}
+
 export type FanficStage = "request" | "outline" | "outline_review" | "writing";
 
 export function fanficStage(state: FanficState | null): FanficStage {

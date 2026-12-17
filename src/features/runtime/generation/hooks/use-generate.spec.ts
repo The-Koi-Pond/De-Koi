@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { chatKeys } from "../../../catalog/chats/index";
 import { chatCommandApi } from "../../../../shared/api/chat-command-api";
+import { generationRunnerApi } from "../../../../shared/api/generation-runner-api";
 import { storageApi } from "../../../../shared/api/storage-api";
 import { getRecentClientDiagnostics } from "../../../../shared/lib/client-diagnostics";
 import { CHAT_SCROLL_TO_BOTTOM_EVENT, type ChatScrollToBottomDetail } from "../../../../shared/lib/chat-scroll-events";
@@ -18,6 +19,7 @@ import {
   notifyOffChatAssistantMessage,
   isReportedGenerationFailure,
   runGenerationWithUi,
+  runReplyOnRunner,
   showAgentWarningToast,
   type GenerateArgs,
 } from "./use-generate";
@@ -599,6 +601,58 @@ describe("runGenerationWithUi", () => {
       // The follow-up answered u2, so nothing else runs.
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(calls).toHaveLength(2);
+    } finally {
+      listMessages.mockRestore();
+      queryClient.clear();
+    }
+  });
+
+  it("answers a message sent during a reattached reply with a new reply, not by following the old job again", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const chatId = "chat-sent-during-reattached-reply";
+    queryClient.setQueryData(chatKeys.detail(chatId), { id: chatId, mode: "conversation", metadata: {} } as Chat);
+    const message = (id: string, role: string, answers?: string) =>
+      ({
+        id,
+        chatId,
+        role,
+        characterId: role === "assistant" ? "char-1" : null,
+        content: id,
+        activeSwipeIndex: 0,
+        createdAt: "2026-12-17T10:00:00.000Z",
+        extra: answers ? { answersUserVersion: { messageId: answers, index: 0 } } : {},
+      }) as Message;
+    const stored = [message("u1", "user"), message("u2", "user"), message("r1", "assistant", "u1")];
+    const listMessages = vi.spyOn(storageApi, "listChatMessages").mockImplementation(async () => [...stored] as never);
+    let reattachCalls = 0;
+    const nextTurnCalls: GenerateArgs[] = [];
+    let followUpDone!: () => void;
+    const followUpFinished = new Promise<void>((resolve) => {
+      followUpDone = resolve;
+    });
+    // The job the tab reattached to: following it again would replay r1.
+    async function* reattached(): AsyncGenerator<StreamEvent> {
+      reattachCalls += 1;
+      markMessageSentDuringReply(chatId);
+      yield { type: "assistant_message", data: stored[2] } as StreamEvent;
+      yield { type: "done" } as StreamEvent;
+    }
+    async function* nextTurn(args: GenerateArgs): AsyncGenerator<StreamEvent> {
+      nextTurnCalls.push(args);
+      stored.push(message("r2", "assistant", "u2"));
+      yield { type: "assistant_message", data: stored[3] } as StreamEvent;
+      followUpDone();
+      yield { type: "done" } as StreamEvent;
+    }
+
+    try {
+      await runGenerationWithUi(queryClient, { chatId, connectionId: null }, reattached, {
+        nextTurnStreamFactory: nextTurn,
+      });
+      await followUpFinished;
+      await vi.waitFor(() => expect(useChatStore.getState().abortControllers.has(chatId)).toBe(false));
+      expect(reattachCalls).toBe(1);
+      expect(nextTurnCalls).toEqual([{ chatId, connectionId: null }]);
     } finally {
       listMessages.mockRestore();
       queryClient.clear();
@@ -1549,5 +1603,60 @@ describe("runGenerationWithUi", () => {
     releaseStream?.();
     await run;
     queryClient.clear();
+  });
+});
+
+describe("runReplyOnRunner", () => {
+  const event = (type: string, id: string) => ({ type, data: { id, chatId: "chat-busy" } }) as StreamEvent;
+  function mockRunner(starts: Array<{ jobId: string; alreadyRunning: boolean }>) {
+    const start = vi.spyOn(generationRunnerApi, "start");
+    for (const result of starts) start.mockResolvedValueOnce(result);
+    const followed: string[] = [];
+    vi.spyOn(generationRunnerApi, "follow").mockImplementation(async function* (jobId: string) {
+      followed.push(jobId);
+      yield event("user_message", `${jobId}-user`);
+      yield event("assistant_message", `${jobId}-reply`);
+    });
+    return { start, followed };
+  }
+  async function collect(input: Record<string, unknown>): Promise<string[]> {
+    const ids: string[] = [];
+    for await (const item of runReplyOnRunner(input, new AbortController().signal)) {
+      ids.push(`${item.type}:${(item.data as { id: string }).id}`);
+    }
+    return ids;
+  }
+
+  it("follows the reply already running for the chat, then sends the typed message", async () => {
+    const { start, followed } = mockRunner([
+      { jobId: "other", alreadyRunning: true },
+      { jobId: "mine", alreadyRunning: false },
+    ]);
+
+    const events = await collect({ chatId: "chat-busy", userMessage: "Hi" });
+
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(followed).toEqual(["other", "mine"]);
+    // The other reply's user message is not this send's: it must not count as accepting the typed message.
+    expect(events).toEqual(["assistant_message:other-reply", "user_message:mine-user", "assistant_message:mine-reply"]);
+  });
+
+  it("only follows the running reply when there is no typed message to send", async () => {
+    const { start, followed } = mockRunner([{ jobId: "other", alreadyRunning: true }]);
+
+    const events = await collect({ chatId: "chat-busy" });
+
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(followed).toEqual(["other"]);
+    expect(events).toEqual(["user_message:other-user", "assistant_message:other-reply"]);
+  });
+
+  it("fails without losing the message when the chat is still busy after the running reply", async () => {
+    mockRunner([
+      { jobId: "other", alreadyRunning: true },
+      { jobId: "another", alreadyRunning: true },
+    ]);
+
+    await expect(collect({ chatId: "chat-busy", userMessage: "Hi" })).rejects.toMatchObject({ status: 409 });
   });
 });

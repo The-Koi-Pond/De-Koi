@@ -1,6 +1,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import type { RunnerAccessRequest } from "./access";
 import { JobRegistry } from "./jobs";
 import { createRunnerServer } from "./server";
 
@@ -16,8 +17,10 @@ describe("following a job's stream", () => {
     const registry = new JobRegistry();
     const job = registry.create("job-1", "chat-1", { chatId: "chat-1" });
     server = createRunnerServer(
-      { runtimeUrl: "http://127.0.0.1:1/", addr: "127.0.0.1:0", basicAuth: null, trustedOrigins: new Set() },
+      { runtimeUrl: "http://127.0.0.1:1/", addr: "127.0.0.1:0", basicAuth: null },
       registry,
+      undefined,
+      async () => ({ allowed: true }),
     );
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
@@ -46,5 +49,88 @@ describe("following a job's stream", () => {
 
     expect(registry.followers(job)).toBe(0);
     expect(job.status).toBe("running");
+  });
+});
+
+async function listen(created: http.Server): Promise<number> {
+  server = created;
+  await new Promise<void>((resolve) => created.listen(0, "127.0.0.1", resolve));
+  return (created.address() as AddressInfo).port;
+}
+
+async function get(port: number, path: string, headers: Record<string, string> = {}) {
+  const response = await fetch(`http://127.0.0.1:${port}${path}`, { headers });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+// Finding 7: the runner admits exactly the callers de-koi-server admits, and lists no prompts or attachments.
+describe("who may use the runner", () => {
+  const config = { runtimeUrl: "http://127.0.0.1:1/", addr: "127.0.0.1:0", basicAuth: null };
+
+  it("asks de-koi-server about each request with the caller's address and access headers", async () => {
+    const asked: RunnerAccessRequest[] = [];
+    const port = await listen(
+      createRunnerServer(config, new JobRegistry(), undefined, async (access) => {
+        asked.push(access);
+        return { allowed: false, status: 403, message: "Client IP is not allowed to access this runtime" };
+      }),
+    );
+
+    const refused = await get(port, "/runner/jobs", {
+      authorization: "Basic dXNlcjpwYXNz",
+      "x-forwarded-for": "203.0.113.10",
+      cookie: "session=secret",
+    });
+
+    expect(refused).toEqual({ status: 403, body: { error: "Client IP is not allowed to access this runtime" } });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.peer).toMatch(/127\.0\.0\.1$/);
+    expect(asked[0]!.method).toBe("GET");
+    expect(asked[0]!.headers).toEqual([
+      ["authorization", "Basic dXNlcjpwYXNz"],
+      ["x-forwarded-for", "203.0.113.10"],
+    ]);
+    // Health stays open (the app checks it before anything else) and needs no verdict.
+    expect((await get(port, "/runner/health")).status).toBe(200);
+    expect(asked).toHaveLength(1);
+  });
+
+  it("refuses everything but health when de-koi-server can't be reached", async () => {
+    const port = await listen(createRunnerServer(config, new JobRegistry()));
+    const refused = await get(port, "/runner/jobs");
+    expect(refused.status).toBe(503);
+    expect((await get(port, "/runner/health")).status).toBe(200);
+  });
+
+  it("lists jobs without their prompts or attachments", async () => {
+    const registry = new JobRegistry();
+    registry.create("job-1", "chat-1", {
+      chatId: "chat-1",
+      fanficKind: "revise",
+      regenerateMessageId: "msg-1",
+      replacesVersion: 2,
+      parentChapter: 3,
+      fanficBatch: true,
+      notes: "Slower, please.",
+      forCharacterId: "char-1",
+      impersonate: false,
+      userMessage: "a private prompt",
+      attachments: [{ type: "image", data: "aGVsbG8=" }],
+      messages: [{ role: "user", content: "private" }],
+    });
+    const port = await listen(createRunnerServer(config, registry, undefined, async () => ({ allowed: true })));
+
+    const listed = await get(port, "/runner/jobs?chatId=chat-1");
+
+    expect((listed.body.jobs as Array<{ input: unknown }>)[0]!.input).toEqual({
+      fanficKind: "revise",
+      regenerateMessageId: "msg-1",
+      replacesVersion: 2,
+      parentChapter: 3,
+      fanficBatch: true,
+      notes: "Slower, please.",
+      forCharacterId: "char-1",
+      impersonate: false,
+    });
   });
 });

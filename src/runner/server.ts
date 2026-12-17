@@ -13,15 +13,18 @@
 //   POST /runner/jobs/{id}/cancel
 //   GET  /runner/jobs?chatId=...     running and recently finished jobs
 //
+// Every route but /runner/health admits exactly the callers de-koi-server admits: de-koi-server judges each request
+// (see access.ts), so IP_ALLOWLIST, TRUSTED_PROXIES, Basic Auth and the trusted-network opt-ins all apply here too.
+//
 // Env: DE_KOI_RUNTIME_URL (default http://de-koi-server:8787), DE_KOI_RUNNER_ADDR (default 0.0.0.0:8790),
-// BASIC_AUTH_USER / BASIC_AUTH_PASS (same as the server: required on incoming requests, sent on outgoing ones),
-// CSRF_TRUSTED_ORIGINS (browser Origins allowed to start or cancel replies).
+// BASIC_AUTH_USER / BASIC_AUTH_PASS (sent on the runner's own calls to de-koi-server).
 import http from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { checkRunnerAccess, runnerAccessRequest, type RunnerAccessCheck } from "./access";
 import { JobRegistry, type RunnerEvent, type RunnerJob } from "./jobs";
 import { runGenerationJob, configureRuntime, fanficStepRunners, isFanficJobInput, nextRunnerJobInput } from "./engine";
 import { FANFIC_STEPS_ON_SERVER_EVENT, fanficWriteSavedFinished } from "../engine/modes/fanfic/batch";
-import { FanficStepQueue, fanficStepsAfterJob } from "./fanfic-steps";
+import { FanficStepQueue, fanficStepsAfterJob, fanficStepsAfterStoppedJob } from "./fanfic-steps";
 import { sentMediaFromEvents, sentMediaTitle, type SentMediaKind } from "../engine/modes/chat/core/sent-media";
 import { startAutonomousScheduler, type PresenceStatus } from "./autonomous";
 import { PushStore } from "./push-store";
@@ -29,12 +32,14 @@ import { storageApi } from "../shared/api/storage-api";
 
 const VERSION = 1;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
+/** How often finished jobs past their TTL are freed, whether or not anyone lists them. */
+const PRUNE_INTERVAL_MS = 60_000;
 
 interface RunnerConfig {
   runtimeUrl: string;
   addr: string;
+  /** The runner's own Authorization header for its calls to de-koi-server. */
   basicAuth: string | null;
-  trustedOrigins: Set<string>;
 }
 
 function readConfig(env: NodeJS.ProcessEnv): RunnerConfig {
@@ -49,19 +54,7 @@ function readConfig(env: NodeJS.ProcessEnv): RunnerConfig {
     runtimeUrl: runtime.toString(),
     addr: env.DE_KOI_RUNNER_ADDR?.trim() || "0.0.0.0:8790",
     basicAuth: user ? `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}` : null,
-    trustedOrigins: new Set(
-      (env.CSRF_TRUSTED_ORIGINS ?? env.CORS_ORIGINS ?? "")
-        .split(",")
-        .map((origin) => origin.trim())
-        .filter(Boolean),
-    ),
   };
-}
-
-function sameSecret(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 class HttpError extends Error {
@@ -94,14 +87,35 @@ async function readJson(req: http.IncomingMessage): Promise<Record<string, unkno
   return parsed as Record<string, unknown>;
 }
 
+/**
+ * The input fields the app reads back from GET /runner/jobs (reattaching to a reply or a fanfic write, fanfic Retry).
+ * Prompts, messages and attachments stay on the server.
+ */
+const LISTED_INPUT_KEYS = [
+  "fanficKind",
+  "continueMessageId",
+  "regenerateMessageId",
+  "replacesVersion",
+  "parentChapter",
+  "fanficBatch",
+  "notes",
+  "forCharacterId",
+  "impersonate",
+] as const;
+
 function jobSummary(job: RunnerJob) {
+  const input: Record<string, string | number | boolean> = {};
+  for (const key of LISTED_INPUT_KEYS) {
+    const value = job.input[key];
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") input[key] = value;
+  }
   return {
     id: job.id,
     chatId: job.chatId,
     status: job.status,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
-    input: job.input,
+    input,
   };
 }
 
@@ -150,13 +164,13 @@ export function createRunnerServer(
   config: RunnerConfig,
   registry = new JobRegistry(),
   features: RunnerFeatures = { push: null, textingFirst: false },
+  checkAccess: RunnerAccessCheck = (access) => checkRunnerAccess(config.runtimeUrl, config.basicAuth, access),
 ): http.Server {
   configureRuntime(config.runtimeUrl);
   const presence = { status: "idle" as PresenceStatus, reportedAt: 0, visibleAt: 0 };
   const someoneWatching = () => Date.now() - presence.visibleAt < WATCHING_MS;
   const presenceStatus = (): PresenceStatus =>
     Date.now() - presence.reportedAt < PRESENCE_MS ? presence.status : "idle";
-  const autonomousJobs = new Set<string>();
   const fanficSteps = new FanficStepQueue(fanficStepRunners);
 
   const notify = (
@@ -185,26 +199,21 @@ export function createRunnerServer(
       });
   };
 
-  const authorize = (req: http.IncomingMessage) => {
-    if (config.basicAuth && !sameSecret(String(req.headers.authorization ?? ""), config.basicAuth)) {
-      throw new HttpError(401, "Unauthorized");
-    }
-    if (req.method === "POST") {
-      // Same guard as the runtime API: a custom header a plain cross-site form can't send, plus the Origin check.
-      if (req.headers["x-marinara-csrf"] !== "1") throw new HttpError(403, "Missing CSRF header");
-      const origin = req.headers.origin;
-      if (origin && config.trustedOrigins.size > 0 && !config.trustedOrigins.has(origin)) {
-        throw new HttpError(403, `Origin ${origin} is not trusted`);
-      }
+  const authorize = async (req: http.IncomingMessage) => {
+    const verdict = await checkAccess(runnerAccessRequest(req));
+    if (!verdict.allowed) throw new HttpError(verdict.status, verdict.message);
+    // Every POST here starts, stops or changes something: always ask for the header a cross-site form can't send.
+    if (req.method === "POST" && req.headers["x-marinara-csrf"] !== "1") {
+      throw new HttpError(403, "Missing CSRF header");
     }
   };
 
-  const startJob = (input: Record<string, unknown>): RunnerJob => {
+  const startJob = (input: Record<string, unknown>, autonomous = false): RunnerJob => {
     const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
     if (!chatId) throw new HttpError(400, "input.chatId is required");
     const running = registry.runningForChat(chatId);
     if (running) throw new HttpError(409, "A reply is already running for this chat", { jobId: running.id });
-    const job = registry.create(randomUUID(), chatId, input);
+    const job = registry.create(randomUUID(), chatId, input, autonomous);
     void (async () => {
       try {
         for await (const event of runGenerationJob(input, job.controller.signal)) registry.push(job, event);
@@ -229,7 +238,7 @@ export function createRunnerServer(
         }
         // A reply that finished with no screen following it: tell the phone (texting-first jobs notify themselves).
         const replyCharacter = savedReplyCharacterId(job);
-        if (job.status === "done" && !watched && replyCharacter !== undefined && !autonomousJobs.has(job.id)) {
+        if (job.status === "done" && !watched && replyCharacter !== undefined && !job.autonomous) {
           if (isFanficJobInput(input)) {
             // A run that ends on a finished chapter ran out of planned ones; one cut off just has a new chapter.
             const allWritten = input.fanficBatch === true && fanficWriteSavedFinished(job.events);
@@ -240,6 +249,11 @@ export function createRunnerServer(
         }
       } catch (error) {
         const cancelled = job.controller.signal.aborted;
+        const stoppedSteps = cancelled ? fanficStepsAfterStoppedJob(input, job.events) : null;
+        if (stoppedSteps) {
+          registry.push(job, { type: FANFIC_STEPS_ON_SERVER_EVENT });
+          void fanficSteps.run(stoppedSteps);
+        }
         if (!cancelled) {
           // The code lets the screen offer the right fix (for example Open Connections for a provider failure).
           const code = (error as { code?: unknown } | null)?.code;
@@ -282,11 +296,7 @@ export function createRunnerServer(
 
   if (features.textingFirst) {
     startAutonomousScheduler({
-      startJob: (input) => {
-        const job = startJob(input);
-        autonomousJobs.add(job.id);
-        return job;
-      },
+      startJob: (input) => startJob(input, true),
       runningForChat: (chatId) => registry.runningForChat(chatId),
       waitForJob: async (job) => (await registry.wait(job)) === "done" && savedReplyCharacterId(job) !== undefined,
       presence: presenceStatus,
@@ -294,7 +304,7 @@ export function createRunnerServer(
     });
   }
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     void (async () => {
       try {
         const url = new URL(req.url ?? "/", "http://runner");
@@ -309,7 +319,7 @@ export function createRunnerServer(
           });
           return;
         }
-        authorize(req);
+        await authorize(req);
         if (req.method === "POST" && path === "/runner/presence") {
           const body = await readJson(req);
           const status = body.status === "active" || body.status === "dnd" ? body.status : "idle";
@@ -402,6 +412,10 @@ export function createRunnerServer(
       }
     })();
   });
+  // Finished jobs are freed on a schedule, not only when someone lists them (texting-first and "write all" jobs can
+  // pile up with no tab open).
+  server.on("close", registry.pruneEvery(PRUNE_INTERVAL_MS));
+  return server;
 }
 
 export function startRunner(env: NodeJS.ProcessEnv = process.env): http.Server {

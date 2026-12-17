@@ -48,6 +48,16 @@ export interface RecommendedGenerationProfileInput {
   metadataStale?: boolean;
 }
 
+/**
+ * A connection with "Use my own sampling settings" on keeps its own and its preset's sampling
+ * values: the recommended profile's `parameters` are not layered over them. Suppressed parameters
+ * and prompt-budget guidance still apply.
+ */
+export function connectionUsesOwnSamplingSettings(connection: { useOwnSamplingSettings?: unknown } | null | undefined) {
+  const value = connection?.useOwnSamplingSettings;
+  return value === true || (typeof value === "string" && value.trim().toLowerCase() === "true");
+}
+
 type PromptBudgetRequest = Record<string, unknown>;
 
 function normalizedPromptBudget(key: keyof RecommendedPromptBudgetGuidance, value: unknown): number | undefined {

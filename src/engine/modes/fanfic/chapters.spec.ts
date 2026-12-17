@@ -12,7 +12,7 @@ import {
   startFanficGeneration,
   type StartFanficGenerationInput,
 } from "./chapters";
-import { fanficChapterLayout } from "./chapter-refs";
+import { fanficChapterLayout, fanficUnfinishedChapter } from "./chapter-refs";
 import { applyFanficContinuityFixesToChapter } from "./continuity";
 import { rewriteFanficFlaggedScenes, type FanficEditorReport } from "./editor";
 import { fanficChapterTextKey } from "./ledger";
@@ -773,7 +773,7 @@ describe("startFanficGeneration when a write is cut off", () => {
     expect(llm.requests[0]?.reportRestarts).toBe(true);
   });
 
-  it("keeps a stopped chapter as finished, with its model, and still ends as a Stop", async () => {
+  it("keeps a chapter stopped mid-write as unfinished, with its model, and still ends as a Stop", async () => {
     const { storage, messages, records } = fanficStorage();
     records["conn-1"] = { ...records["conn-1"], name: "Writer" };
     const controller = new AbortController();
@@ -802,8 +802,10 @@ describe("startFanficGeneration when a write is cut off", () => {
     expect(messages[0]!.extra.fanficVersion).toEqual({
       models: [{ connectionId: "conn-1", name: "Writer", model: "test-model" }],
       origin: { kind: "chapter", notes: "" },
-      unfinished: null,
+      unfinished: { reason: "stopped", code: null, message: null },
     });
+    // Continue is offered for it, and nothing else writes until it is resolved.
+    expect(fanficUnfinishedChapter(messages)?.messageId).toBe(messages[0]!.id);
   });
 
   it("leaves the version marked unfinished and says so when recording the outcome fails", async () => {
@@ -1505,6 +1507,21 @@ describe("settleFanficWrite", () => {
 
     expect(messages[0]!.extra.fanficVersion).toMatchObject({ unfinished: null });
     expect(shown[0]!.data).toMatchObject({ extra: { fanficVersion: { unfinished: null } } });
+  });
+
+  it("keeps a chapter saved whole finished when the Stop comes in the work after the save", async () => {
+    const { storage, messages, saved } = await savedChapter();
+    const controller = new AbortController();
+    const stop = new DOMException("The operation was aborted.", "AbortError");
+    async function* events(): AsyncGenerator<GenerationEvent> {
+      yield { type: "assistant_message", data: saved };
+      controller.abort();
+      throw stop;
+    }
+
+    await expect(drain(settleFanficWrite(storage, BORN, events(), controller.signal, null))).rejects.toBe(stop);
+
+    expect(messages[0]!.extra.fanficVersion).toMatchObject({ unfinished: null });
   });
 
   it("gives later events of a Reset the version count left after the replaced version is deleted", async () => {

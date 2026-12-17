@@ -631,6 +631,7 @@ const UNFINISHED_REASON_TEXT: Record<FanficUnfinishedReason, string> = {
   content_filter: "The provider's content filter stopped this chapter.",
   failure: "The write failed before this chapter was finished.",
   length: "This chapter hit the length limit before it was finished.",
+  stopped: "You stopped this chapter before it was finished.",
 };
 
 /** A chapter whose shown version stopped early: why, and the ways to resolve it (or a model change first). */

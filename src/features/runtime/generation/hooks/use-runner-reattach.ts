@@ -2,8 +2,19 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { generationRunnerApi, generationRunnerAvailable } from "../../../../shared/api/generation-runner-api";
 import { useChatStore } from "../../../../shared/stores/chat.store";
-import { followRunnerReply, runGenerationWithUi, type GenerateArgs } from "./use-generate";
+import { followRunnerReply, runGenerationWithUi, streamNewReply, type GenerateArgs } from "./use-generate";
 import { readString } from "../../../../engine/shared/value-readers";
+import type { StreamEvent } from "../../../../engine/contracts/types/chat";
+
+/**
+ * Follows the job only while it is still the chat's running reply: one that ended while this tab got ready would
+ * replay a reply that is already saved.
+ */
+async function* followIfStillRunning(chatId: string, jobId: string, signal: AbortSignal): AsyncGenerator<StreamEvent> {
+  const running = (await generationRunnerApi.list(chatId)).find((entry) => entry.status === "running");
+  if (running?.id !== jobId) return;
+  yield* followRunnerReply(jobId, signal);
+}
 
 /**
  * When the open chat has a reply still running on the hosted runner (started in a tab that was closed, on another
@@ -38,7 +49,10 @@ export function useRunnerReattach(chatId: string | null): void {
           ...(readString(job.input.forCharacterId) ? { forCharacterId: readString(job.input.forCharacterId) } : {}),
           ...(job.input.impersonate === true ? { impersonate: true } : {}),
         };
-        await runGenerationWithUi(queryClient, args, (_args, signal) => followRunnerReply(job.id, signal));
+        // Turns this one starts (an answer to messages sent meanwhile) write new replies, not this job again.
+        await runGenerationWithUi(queryClient, args, (_args, signal) => followIfStillRunning(chatId, job.id, signal), {
+          nextTurnStreamFactory: streamNewReply,
+        });
       } catch (error) {
         console.warn("[generation] could not reattach to the reply running on the server", error);
       } finally {

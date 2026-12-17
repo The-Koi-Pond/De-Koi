@@ -15,6 +15,7 @@ describe("focused storage ports", () => {
       "listChatMessages",
       "patchChatMessageExtra",
       "resolveImageAttachmentDataUrl",
+      "setChatMessageActiveSwipe",
       "updateChatMessage",
       "updateChatMessageContentIfUnchanged",
     ]);

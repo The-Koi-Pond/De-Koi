@@ -17,6 +17,19 @@ const RESTART_DELAY_MIN: Duration = Duration::from_secs(2);
 const RESTART_DELAY_MAX: Duration = Duration::from_secs(60);
 /// A runner that stayed up this long resets the restart backoff.
 const HEALTHY_UPTIME: Duration = Duration::from_secs(120);
+/// The runner's V8 heap cap in MiB. The Pi image runs the server and the runner in one container capped at 2 GB
+/// (docker-compose.pi.yml); the runner holds the engine bundle plus a few jobs' inputs and token events, so 512 MiB
+/// is plenty while leaving the rest for de-koi-server. A runner that hits it restarts instead of starving the
+/// server. `DE_KOI_RUNNER_MAX_OLD_SPACE_MB` overrides it.
+const DEFAULT_RUNNER_HEAP_MB: u32 = 512;
+
+/// The heap cap to start the runner with: a positive whole number of MiB from the env, else the default.
+fn runner_heap_mb(configured: Option<&str>) -> u32 {
+    configured
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|mb| *mb > 0)
+        .unwrap_or(DEFAULT_RUNNER_HEAP_MB)
+}
 
 /// The runtime URL the runner should call: this server over loopback, on the port it listens on.
 pub fn loopback_runtime_url(addr: SocketAddr) -> String {
@@ -38,16 +51,22 @@ pub fn spawn_if_configured(addr: SocketAddr) -> bool {
     let node = std::env::var("DE_KOI_NODE_BIN").unwrap_or_else(|_| "node".to_string());
     let runtime_url =
         std::env::var("DE_KOI_RUNTIME_URL").unwrap_or_else(|_| loopback_runtime_url(addr));
-    tokio::spawn(supervise(node, script, runtime_url));
+    let heap_mb = runner_heap_mb(
+        std::env::var("DE_KOI_RUNNER_MAX_OLD_SPACE_MB")
+            .ok()
+            .as_deref(),
+    );
+    tokio::spawn(supervise(node, script, runtime_url, heap_mb));
     true
 }
 
-async fn supervise(node: String, script: PathBuf, runtime_url: String) {
+async fn supervise(node: String, script: PathBuf, runtime_url: String, heap_mb: u32) {
     let mut delay = RESTART_DELAY_MIN;
     loop {
         let started = Instant::now();
         let mut command = Command::new(&node);
         command
+            .arg(format!("--max-old-space-size={heap_mb}"))
             .arg("--enable-source-maps")
             .arg(&script)
             .env("DE_KOI_RUNTIME_URL", &runtime_url)
@@ -94,5 +113,14 @@ mod tests {
     fn runner_calls_this_server_over_loopback_on_its_port() {
         let addr: SocketAddr = "0.0.0.0:8787".parse().unwrap();
         assert_eq!(loopback_runtime_url(addr), "http://127.0.0.1:8787");
+    }
+
+    #[test]
+    fn runner_heap_cap_defaults_for_a_small_pi_and_takes_a_valid_override() {
+        assert_eq!(runner_heap_mb(None), DEFAULT_RUNNER_HEAP_MB);
+        assert_eq!(runner_heap_mb(Some(" 768 ")), 768);
+        for invalid in ["", "0", "-5", "lots", "1.5"] {
+            assert_eq!(runner_heap_mb(Some(invalid)), DEFAULT_RUNNER_HEAP_MB);
+        }
     }
 }

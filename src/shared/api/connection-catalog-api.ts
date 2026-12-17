@@ -25,6 +25,7 @@ export type AvailableConnectionSummary = {
   useForRandom?: string | boolean | null;
   defaultForAgents?: string | boolean | null;
   defaultParameters?: Record<string, unknown> | null;
+  useOwnSamplingSettings?: string | boolean | null;
   promptPresetId?: string | null;
   embeddingModel?: string | null;
   embeddingConnectionId?: string | null;
@@ -53,6 +54,7 @@ const CONNECTION_SUMMARY_OPTIONS = {
     "useForRandom",
     "defaultForAgents",
     "defaultParameters",
+    "useOwnSamplingSettings",
     "promptPresetId",
     "embeddingModel",
     "embeddingConnectionId",

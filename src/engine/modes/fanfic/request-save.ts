@@ -1,7 +1,7 @@
 import type { StorageGateway } from "../../capabilities/storage";
 import type { FanficRequest, FanficState } from "../../contracts/types/fanfic";
-import { isRecord, readString } from "../../generation/runtime-records";
-import { createFanficState } from "./request";
+import { isRecord, parseRecord, readString } from "../../generation/runtime-records";
+import { readFanficState, withSavedFanficRequest } from "./request";
 
 export interface SaveFanficRequestInput {
   chatId: string;
@@ -32,8 +32,9 @@ function stringIds(value: unknown): string[] {
 }
 
 /**
- * Saves a submitted request as one unit: the chat's connection and linked cards, then a fresh
- * `metadata.fanfic` (no outline, so planning starts over) with the picked lorebooks in the same write. If that
+ * Saves a submitted request as one unit: the chat's connection and linked cards, then `metadata.fanfic` with no
+ * outline or research (so planning starts over; voice sheets and banned phrases stay, see withSavedFanficRequest)
+ * and the picked lorebooks in the same write. If that
  * write fails, the chat's previous connection and cards are put back, so a half-saved submit never reaches planning.
  */
 export async function saveFanficRequest(storage: StorageGateway, input: SaveFanficRequestInput): Promise<FanficState> {
@@ -44,7 +45,7 @@ export async function saveFanficRequest(storage: StorageGateway, input: SaveFanf
     connectionId: readString(chat.connectionId).trim() || null,
     characterIds: stringIds(chat.characterIds),
   };
-  const state = createFanficState(input.request);
+  const state = withSavedFanficRequest(readFanficState(parseRecord(chat.metadata)), input.request);
 
   await storage.update("chats", input.chatId, {
     connectionId: input.connectionId,

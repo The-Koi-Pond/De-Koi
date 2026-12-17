@@ -63,6 +63,7 @@ import {
   type FanficVoicesResult,
 } from "../../../../engine/modes/fanfic/voices";
 import { saveFanficRequest, type SaveFanficRequestInput } from "../../../../engine/modes/fanfic/request-save";
+import { updateFanficState } from "../../../../engine/modes/fanfic/state-update";
 import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { fanficResearchApi } from "../../../../shared/api/fanfic-research-api";
 import { integrationGateway } from "../../../../shared/api/integration-gateway";
@@ -154,6 +155,8 @@ function fanficWriteArgsFromRunnerJob(job: RunnerJobSummary): FanficWriteArgs | 
   return {
     kind,
     messageId: text(input.continueMessageId) ?? text(input.regenerateMessageId),
+    // Retry rebuilds the write from these, so a rewrite with notes keeps them.
+    ...(typeof input.notes === "string" && input.notes.trim() ? { notes: input.notes } : {}),
     ...(typeof input.replacesVersion === "number" ? { replacesVersion: input.replacesVersion } : {}),
     ...(typeof input.parentChapter === "number" ? { parentChapter: input.parentChapter } : {}),
     ...(input.fanficBatch === true ? { batch: true } : {}),
@@ -293,17 +296,26 @@ export function useFanficWriter(chatId: string, connectionId: string | null) {
         userTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       };
       let finished = (): FanficWrittenChapter | null => null;
-      const written = await runGenerationWithUi(queryClient, args, (streamArgs, signal) => {
-        const tracked = trackFanficWriteFinished(
-          fanficWriteEvents(
-            streamArgs as GenerateArgs & StartFanficGenerationInput,
-            { batch, runnerJobId: runnerJobId ?? null },
-            signal,
-          ),
-        );
-        finished = tracked.finished;
-        return tracked.events;
-      });
+      let written: boolean;
+      try {
+        written = await runGenerationWithUi(queryClient, args, (streamArgs, signal) => {
+          const tracked = trackFanficWriteFinished(
+            fanficWriteEvents(
+              streamArgs as GenerateArgs & StartFanficGenerationInput,
+              { batch, runnerJobId: runnerJobId ?? null },
+              signal,
+            ),
+          );
+          finished = tracked.finished;
+          return tracked.events;
+        });
+      } catch (error) {
+        // A stopped polish ends on the chapter as it was before it, which is finished, so the steps that waited for the
+        // polish still run on it. (On a hosted install the runner runs them: this screen stopped following the job.)
+        const kept = kind === "polish" && error instanceof Error && error.name === "AbortError" ? finished() : null;
+        if (kept) return kept;
+        throw error;
+      }
       return written ? finished() : null;
     },
     [chatId, connectionId, queryClient],
@@ -365,6 +377,16 @@ export function useFanficRequestSave(chatId: string) {
         queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
         queryClient.invalidateQueries({ queryKey: chatKeys.list() }),
       ]),
+  });
+}
+
+/** Saves one change to the fic's state on top of what storage holds now; see updateFanficState. */
+export function useFanficStateUpdate(chatId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    meta: { handlesOwnErrors: true },
+    mutationFn: (update: (latest: FanficState) => FanficState) => updateFanficState(storageApi, chatId, update),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
   });
 }
 
