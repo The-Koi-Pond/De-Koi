@@ -66,6 +66,8 @@ import { ContinuityDirectorReviewBadge, continuityDirectorReviewLabel } from "./
 import { RoleplaySceneSoundBar } from "./RoleplaySceneSoundBar";
 import { RoleplayCoachButton, RoleplayCoachCard } from "./RoleplayCoachCard";
 import { useRoleplayCoach } from "../hooks/use-roleplay-coach";
+import { useRoleplayFleshOut } from "../hooks/use-roleplay-flesh-out";
+import { RoleplayFleshOutButton } from "./RoleplayFleshOutButton";
 import { ConcludedSceneCard } from "../../shared/scene-ui/ConcludedSceneCard";
 import { EndSceneBar } from "../../shared/scene-ui/EndSceneBar";
 import { SceneInProgressCard } from "../../shared/scene-ui/SceneInProgressCard";
@@ -1075,6 +1077,7 @@ export function ChatRoleplaySurface({
     scrollContainerRef: scrollRef,
   });
   const coach = useRoleplayCoach(isRoleplay ? activeChatId : null);
+  const fleshOut = useRoleplayFleshOut(isRoleplay ? activeChatId : null);
   const newestMsgId = messages?.[messages.length - 1]?.id;
   useEffect(() => {
     const previousTail = previousTailRef.current;
@@ -1654,11 +1657,17 @@ export function ChatRoleplaySurface({
                     }
                     renderInputAction={
                       isRoleplay
-                        ? (getDraft) => (
-                            <RoleplayCoachButton
-                              onClick={() => coach.ask(getDraft())}
-                              busy={coach.state.status === "loading"}
-                            />
+                        ? (getDraft, setDraft) => (
+                            <>
+                              <RoleplayFleshOutButton
+                                onClick={() => fleshOut.fleshOut(getDraft, setDraft)}
+                                busy={fleshOut.busy}
+                              />
+                              <RoleplayCoachButton
+                                onClick={() => coach.ask(getDraft())}
+                                busy={coach.state.status === "loading"}
+                              />
+                            </>
                           )
                         : undefined
                     }
