@@ -487,6 +487,7 @@ export const storageApi: StorageGateway = {
       { timeoutMs: null },
     ),
   deleteChatMessageSwipe: (chatId, messageId, index) => chatCommandApi.deleteSwipe(chatId, messageId, index),
+  setChatMessageActiveSwipe: (chatId, messageId, index) => chatCommandApi.setActiveSwipe(chatId, messageId, index),
   evictPromptSnapshots: (chatId, keepLast) =>
     invokeTauri("chat_evict_prompt_snapshots", { chatId, keepLast }) as Promise<{ evicted: number }>,
   patchChatMetadata: (chatId, patch) => storageApi.update("chats", chatId, { metadata: patch }),
@@ -597,6 +598,7 @@ export const chatTranscriptStorageApi: ChatTranscriptPort = {
   evictPromptSnapshots: (...args) => storageApi.evictPromptSnapshots?.(...args) as never,
   addChatMessageSwipe: (...args) => storageApi.addChatMessageSwipe(...args),
   deleteChatMessageSwipe: (...args) => storageApi.deleteChatMessageSwipe?.(...args) as never,
+  setChatMessageActiveSwipe: (...args) => storageApi.setChatMessageActiveSwipe?.(...args) as never,
 };
 
 export const chatMetadataStorageApi: ChatMetadataPort = {

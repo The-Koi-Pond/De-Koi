@@ -21,7 +21,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { JobRegistry, type RunnerEvent, type RunnerJob } from "./jobs";
 import { runGenerationJob, configureRuntime, fanficStepRunners, isFanficJobInput, nextRunnerJobInput } from "./engine";
 import { FANFIC_STEPS_ON_SERVER_EVENT, fanficWriteSavedFinished } from "../engine/modes/fanfic/batch";
-import { FanficStepQueue, fanficStepsAfterJob } from "./fanfic-steps";
+import { FanficStepQueue, fanficStepsAfterJob, fanficStepsAfterStoppedJob } from "./fanfic-steps";
 import { sentMediaFromEvents, sentMediaTitle, type SentMediaKind } from "../engine/modes/chat/core/sent-media";
 import { startAutonomousScheduler, type PresenceStatus } from "./autonomous";
 import { PushStore } from "./push-store";
@@ -240,6 +240,11 @@ export function createRunnerServer(
         }
       } catch (error) {
         const cancelled = job.controller.signal.aborted;
+        const stoppedSteps = cancelled ? fanficStepsAfterStoppedJob(input, job.events) : null;
+        if (stoppedSteps) {
+          registry.push(job, { type: FANFIC_STEPS_ON_SERVER_EVENT });
+          void fanficSteps.run(stoppedSteps);
+        }
         if (!cancelled) {
           // The code lets the screen offer the right fix (for example Open Connections for a provider failure).
           const code = (error as { code?: unknown } | null)?.code;

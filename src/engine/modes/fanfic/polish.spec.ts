@@ -98,7 +98,14 @@ function storageWith(texts: string[], state = fic()) {
     deleteChatMessageSwipe: vi.fn(async (_chat: string, id: string, index: number) => {
       const row = find(id);
       row.swipes.splice(index, 1);
-      row.active = Math.min(row.active, row.swipes.length - 1);
+      // As the runtime does: removing a version before the shown one moves it down; removing the shown one shows the
+      // version now at its place, or the last one.
+      row.active = row.active > index ? row.active - 1 : Math.min(row.active, row.swipes.length - 1);
+      return view(row);
+    }),
+    setChatMessageActiveSwipe: vi.fn(async (_chat: string, id: string, index: number) => {
+      const row = find(id);
+      row.active = index;
       return view(row);
     }),
   };
@@ -261,6 +268,75 @@ describe("polishFanficChapter", () => {
 
     expect(store.rows[1]!.swipes.map((swipe) => swipe.content)).toEqual([TWO]);
     expect(checks.continuity).not.toHaveBeenCalled();
+    expect(store.view("m2").extra.fanficPolish).toBeUndefined();
+  });
+
+  // The chapter shows v2 of three (v2 was continued after a redo from v1 made v3).
+  const showingAnOlderVersion = (store: ReturnType<typeof storageWith>) => {
+    store.rows[1]!.swipes = [
+      { content: "First take.", extra: written() },
+      { content: TWO, extra: written() },
+      { content: "Third take.", extra: written("regenerate") },
+    ];
+    store.rows[1]!.active = 1;
+  };
+
+  it("on a Stop during the clean-up, shows the version the polish started from again", async () => {
+    const store = storageWith([ONE, TWO]);
+    showingAnOlderVersion(store);
+    checks.needsCleanup.mockReturnValue(true);
+
+    const events: GenerationEvent[] = [];
+    await expect(
+      (async () => {
+        for await (const event of polishFanficChapter(
+          deps(store.storage),
+          { chatId: "chat-1", messageId: "m2" },
+          rewriter(store, "Aziraphale lit", "stop").rewrite,
+        ))
+          events.push(event);
+      })(),
+    ).rejects.toThrow("aborted");
+
+    expect(store.rows[1]!.swipes.map((swipe) => swipe.content)).toEqual(["First take.", TWO, "Third take."]);
+    expect(store.rows[1]!.active).toBe(1);
+    // The reader is handed the chapter as it now shows, so the steps that waited for the polish run on that version.
+    expect(events.filter((event) => event.type === "assistant_message").at(-1)?.data).toMatchObject({
+      id: "m2",
+      content: TWO,
+      activeSwipeIndex: 1,
+    });
+  });
+
+  it("drops a cut-off clean-up and checks the version the polish started from, not the last one", async () => {
+    const store = storageWith([ONE, TWO]);
+    showingAnOlderVersion(store);
+    checks.needsCleanup.mockReturnValue(true);
+    checks.continuity.mockImplementation(async () => checkResult(TWO, [fixIssue("at once", "in a moment")]));
+
+    await run(store, rewriter(store, "Aziraphale lit the", "cut").rewrite);
+
+    const chapter = store.rows[1]!;
+    expect(chapter.swipes.map((swipe) => swipe.content)).toEqual([
+      "First take.",
+      TWO,
+      "Third take.",
+      TWO.replace("at once", "in a moment"),
+    ]);
+    expect(chapter.swipes[3]!.extra.fanficVersion).toMatchObject({ origin: { baseVersion: 1 } });
+  });
+
+  it("on a Stop during a check, discards the cleaned version too and shows the one it started from", async () => {
+    const store = storageWith([ONE, TWO], fic(true));
+    showingAnOlderVersion(store);
+    checks.needsCleanup.mockReturnValue(true);
+    checks.continuity.mockRejectedValue(new DOMException("The operation was aborted.", "AbortError"));
+
+    await expect(run(store, rewriter(store, "Aziraphale lit the lamp.").rewrite)).rejects.toThrow("aborted");
+
+    expect(store.rows[1]!.swipes.map((swipe) => swipe.content)).toEqual(["First take.", TWO, "Third take."]);
+    expect(store.rows[1]!.active).toBe(1);
+    expect(checks.voice).not.toHaveBeenCalled();
     expect(store.view("m2").extra.fanficPolish).toBeUndefined();
   });
 

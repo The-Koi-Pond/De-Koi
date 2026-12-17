@@ -163,6 +163,8 @@ export interface ChatTranscriptPort {
   ): Promise<T>;
   /** Removes one version; a later displayed version moves down one index, and the message's last version can't go. */
   deleteChatMessageSwipe?<T = unknown>(chatId: string, messageId: string, index: number): Promise<T>;
+  /** Shows the message's version at `index`. */
+  setChatMessageActiveSwipe?<T = unknown>(chatId: string, messageId: string, index: number): Promise<T>;
   listSiblingConversationContext?<T = SiblingConversationContextRecord>(
     query: SiblingConversationContextQuery,
   ): Promise<T[]>;

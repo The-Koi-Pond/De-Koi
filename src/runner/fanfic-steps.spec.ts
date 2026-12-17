@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FanficStepQueue, fanficStepsAfterJob } from "./fanfic-steps";
+import { FanficStepQueue, fanficStepsAfterJob, fanficStepsAfterStoppedJob } from "./fanfic-steps";
 import type { RunnerEvent } from "./jobs";
 
 const finished = (id = "m1", kind = "chapter", unfinished: unknown = null): RunnerEvent[] => [
@@ -56,6 +56,17 @@ describe("which after-chapter steps the runner takes for a write", () => {
     expect(fanficStepsAfterJob(write("chapter"), finished("m1", "chapter", { reason: "length" }), null)).toBeNull();
     expect(fanficStepsAfterJob(write("chapter"), [{ type: "done" }], null)).toBeNull();
     expect(fanficStepsAfterJob({ chatId: "chat-1" }, finished(), null)).toBeNull();
+  });
+
+  it("after a Stop, updates the ledger only for a polish, which ends on the chapter as it was", () => {
+    expect(fanficStepsAfterStoppedJob(write("polish"), finished())).toEqual({
+      chatId: "chat-1",
+      updateLedger: true,
+      proposePlan: false,
+    });
+    expect(fanficStepsAfterStoppedJob(write("polish"), [{ type: "done" }])).toBeNull();
+    expect(fanficStepsAfterStoppedJob(write("chapter"), finished("m1", "chapter", { reason: "stopped" }))).toBeNull();
+    expect(fanficStepsAfterStoppedJob(write("chapter"), finished())).toBeNull();
   });
 });
 
