@@ -182,8 +182,12 @@ tab, so closing the tab or locking the phone no longer cuts a reply off: it fini
 the chat shows it (still streaming if it isn't done). Stop still stops it.
 
 Nothing to configure. If the runner isn't running, De-Koi falls back to running replies in the tab as before. The
-runner uses the same `BASIC_AUTH_USER`/`BASIC_AUTH_PASS` and `CSRF_TRUSTED_ORIGINS` as the server. Replies keep
-running in the tab when "review image prompts before sending" or debug mode is on.
+runner lets in exactly who the server lets in: it asks `de-koi-server` about each request, so `BASIC_AUTH_USER`/
+`BASIC_AUTH_PASS`, `IP_ALLOWLIST`, `TRUSTED_PROXIES`, the trusted-LAN and Tailscale opt-ins and
+`CSRF_TRUSTED_ORIGINS` all apply to it too (only `/runner/health` is open). If the server can't answer, the runner
+refuses the request. The runner's memory is capped at 512 MB; set `DE_KOI_RUNNER_MAX_OLD_SPACE_MB` on the server
+container to change it. Replies keep running in the tab when "review image prompts before sending" or debug mode
+is on.
 
 ## Spotify In The Music Player
 

@@ -17,6 +17,10 @@ export interface RunnerJobSummary {
   status: "running" | "done" | "error" | "cancelled";
   startedAt: number;
   finishedAt: number | null;
+  /**
+   * Only the input fields readers need (fanficKind, continueMessageId, regenerateMessageId, replacesVersion,
+   * parentChapter, fanficBatch, notes, forCharacterId, impersonate); prompts and attachments stay on the server.
+   */
   input: Record<string, unknown>;
 }
 
