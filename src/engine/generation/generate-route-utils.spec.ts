@@ -107,6 +107,88 @@ describe("generationParameterSources", () => {
     expect(parameters?.customParameters).toEqual({ retained: "connection" });
     expect(parameters?.custom_params).toEqual({ retained_alias: "preset" });
   });
+
+  describe("when the connection uses its own sampling settings", () => {
+    const nano = (defaultParameters: Record<string, unknown>) => ({
+      provider: "nanogpt",
+      model: "zai-org/glm-5.2",
+      maxContext: 128_000,
+      useOwnSamplingSettings: true,
+      defaultParameters,
+    });
+
+    it("keeps a connection-only value instead of the recommended one", () => {
+      const parameters = mergeStoredGenerationParameters(
+        ...generationParameterSources(nano({ temperature: 0.6 }), {}, { mode: "roleplay", metadata: {} }),
+      );
+
+      expect(parameters?.temperature).toBe(0.6);
+      expect(parameters).not.toHaveProperty("topP");
+      expect(parameters).not.toHaveProperty("maxTokens");
+    });
+
+    it("keeps a preset-only value instead of the recommended one", () => {
+      const parameters = mergeStoredGenerationParameters(
+        ...generationParameterSources(nano({}), {}, { mode: "roleplay", metadata: {} }, { topP: 0.85 }),
+      );
+
+      expect(parameters).toMatchObject({ topP: 0.85 });
+      expect(parameters).not.toHaveProperty("temperature");
+    });
+
+    it("lets the preset win over the connection, as without recommended values", () => {
+      const parameters = mergeStoredGenerationParameters(
+        ...generationParameterSources(
+          nano({ temperature: 0.6, maxTokens: 8192 }),
+          {},
+          { mode: "roleplay", metadata: {} },
+          { maxTokens: 4096 },
+        ),
+      );
+
+      expect(parameters).toMatchObject({ temperature: 0.6, maxTokens: 4096 });
+    });
+
+    it("reads a stored string flag", () => {
+      const parameters = mergeStoredGenerationParameters(
+        ...generationParameterSources(
+          { ...nano({ temperature: 0.6 }), useOwnSamplingSettings: "true" },
+          {},
+          { mode: "roleplay", metadata: {} },
+        ),
+      );
+
+      expect(parameters?.temperature).toBe(0.6);
+    });
+
+    it("still removes parameters the model rejects", () => {
+      const parameters = mergeStoredGenerationParameters(
+        ...generationParameterSources(
+          nano({ temperature: 0.6, reasoningEffort: "maximum", verbosity: "high" }),
+          {},
+          { mode: "roleplay", metadata: {} },
+          { reasoningEffort: "low" },
+        ),
+      );
+
+      expect(parameters?.temperature).toBe(0.6);
+      expect(parameters).not.toHaveProperty("reasoningEffort");
+      expect(parameters).not.toHaveProperty("verbosity");
+    });
+
+    it("keeps chat and request parameters authoritative", () => {
+      const parameters = mergeStoredGenerationParameters(
+        ...generationParameterSources(
+          nano({ temperature: 0.6, topP: 0.9, maxTokens: 8192 }),
+          { parameters: { topP: 0.7 } },
+          { mode: "roleplay", metadata: { chatParameters: { temperature: 1.2, maxTokens: 3072 } } },
+          { temperature: 0.8, maxTokens: 4096 },
+        ),
+      );
+
+      expect(parameters).toMatchObject({ temperature: 1.2, topP: 0.7, maxTokens: 3072 });
+    });
+  });
 });
 
 describe("Claude Subscription effort defaults", () => {

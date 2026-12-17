@@ -20,7 +20,10 @@ import {
 } from "../../../../../catalog/connections/index";
 import { useUpdateChatMetadata } from "../../../../../catalog/chats/index";
 import { reasoningEffortSentAs } from "../../../../../../engine/generation/provider-visible-parameters";
-import { resolveRecommendedGenerationProfile } from "../../../../../../engine/generation/recommended-generation-profile";
+import {
+  connectionUsesOwnSamplingSettings,
+  resolveRecommendedGenerationProfile,
+} from "../../../../../../engine/generation/recommended-generation-profile";
 import { ChatSettingsSectionHeader } from "./ChatSettingsSections";
 
 const EDITABLE_GENERATION_PARAMETER_KEY_SET = new Set<string>(EDITABLE_GENERATION_PARAMETER_KEYS);
@@ -82,7 +85,10 @@ export function AdvancedParametersSection({
     reasoningEffort: null,
     verbosity: null,
   };
-  const recommendedDefaults = getEditableGenerationParameters(recommendedEditorFallback, recommendedProfile.parameters);
+  const recommendedSkipped = connectionUsesOwnSamplingSettings(conn);
+  const recommendedDefaults = recommendedSkipped
+    ? recommendedEditorFallback
+    : getEditableGenerationParameters(recommendedEditorFallback, recommendedProfile.parameters);
   const storedConnection = storedConnectionForDefaults(connectionId, connections);
   const connectionDefaults = getEditableGenerationParameters(recommendedDefaults, conn?.defaultParameters);
   const defaults = getEditableGenerationParameters(connectionDefaults, promptPresetParameters);
@@ -173,6 +179,9 @@ export function AdvancedParametersSection({
                 <span className="font-semibold text-[var(--foreground)]">{recommendedProfile.profileId}</span>
                 {" — "}
                 {recommendedProfile.rationale}
+                {recommendedSkipped
+                  ? " Its recommended values are skipped: this connection has Use my own sampling settings on."
+                  : ""}
                 {hasInheritedCustomParameters
                   ? " Custom values are inherited from the connection or prompt preset; remove them there to use the recommendation unchanged."
                   : ""}

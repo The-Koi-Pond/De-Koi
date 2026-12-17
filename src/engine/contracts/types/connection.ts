@@ -64,6 +64,8 @@ export interface APIConnection {
   imageEndpointId: string | null;
   /** Default generation parameters for new chats using this connection */
   defaultParameters: Record<string, unknown> | null;
+  /** Keep connection and preset sampling values instead of De-Koi's recommended ones for this model. */
+  useOwnSamplingSettings?: boolean;
   /** Prompt preset to use instead of a chat's selected preset when this connection is active */
   promptPresetId: string | null;
   /** Hard cap on max_tokens for the API response (for providers with lower limits, e.g. DeepSeek at 8192). */
