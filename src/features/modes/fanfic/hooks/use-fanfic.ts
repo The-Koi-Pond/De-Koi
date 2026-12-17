@@ -155,6 +155,8 @@ function fanficWriteArgsFromRunnerJob(job: RunnerJobSummary): FanficWriteArgs | 
   return {
     kind,
     messageId: text(input.continueMessageId) ?? text(input.regenerateMessageId),
+    // Retry rebuilds the write from these, so a rewrite with notes keeps them.
+    ...(typeof input.notes === "string" && input.notes.trim() ? { notes: input.notes } : {}),
     ...(typeof input.replacesVersion === "number" ? { replacesVersion: input.replacesVersion } : {}),
     ...(typeof input.parentChapter === "number" ? { parentChapter: input.parentChapter } : {}),
     ...(input.fanficBatch === true ? { batch: true } : {}),

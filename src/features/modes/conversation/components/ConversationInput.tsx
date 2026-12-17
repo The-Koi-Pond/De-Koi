@@ -845,16 +845,24 @@ export function ConversationInput({
         return;
       }
 
+      // Until the message is saved, a failed or refused send (the server unreachable, another reply running) gives
+      // the typed text and attachments back instead of losing them.
+      let userMessageAccepted = false;
       try {
-        await generate({
+        const generated = await generate({
           chatId: submittingChatId,
           connectionId: null,
           userMessage: message,
           ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}),
           ...(mentioned.length ? { mentionedCharacterNames: mentioned } : {}),
+          onUserMessageAccepted: () => {
+            userMessageAccepted = true;
+          },
         });
+        if (generated === false && !userMessageAccepted) restoreSubmittedDraft();
       } catch {
         // useGenerate owns provider-failure UI feedback; aborts are an expected Stop generating path.
+        if (!userMessageAccepted) restoreSubmittedDraft();
       } finally {
         if (pendingAttachments.length) invalidateGalleryImagesForChat(qc, submittingChatId);
       }

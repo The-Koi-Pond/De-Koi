@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { retryGenerationAgents, startGeneration } from "../../../../engine/generation/start-generation";
@@ -1341,22 +1341,55 @@ export async function* followRunnerReply(jobId: string, signal: AbortSignal): As
   }
 }
 
-/** Starts a reply (or a fanfic chapter write) on the hosted runner and follows it. */
+/**
+ * Starts a reply (or a fanfic chapter write) on the hosted runner and follows it. When the chat already has a reply
+ * running there (another tab or device), follows that one; a typed message is then sent once it ends.
+ */
 export async function* runReplyOnRunner(
   input: Record<string, unknown>,
   signal: AbortSignal,
 ): AsyncGenerator<StreamEvent> {
-  const jobId = await generationRunnerApi.start(input);
-  yield* followRunnerReply(jobId, signal);
+  const started = await generationRunnerApi.start(input);
+  if (!started.alreadyRunning) {
+    yield* followRunnerReply(started.jobId, signal);
+    return;
+  }
+  const sendsMessage =
+    readString(input.userMessage).trim() !== "" || (Array.isArray(input.attachments) && input.attachments.length > 0);
+  if (!sendsMessage) {
+    yield* followRunnerReply(started.jobId, signal);
+    return;
+  }
+  // The running reply's user message isn't this send's, so it must not count as this message being accepted.
+  for await (const event of followRunnerReply(started.jobId, signal)) {
+    if (event.type !== "user_message") yield event;
+  }
+  if (signal.aborted) return;
+  const next = await generationRunnerApi.start(input);
+  if (next.alreadyRunning) {
+    throw new ApiError(
+      "Another reply is still being written for this chat. Send your message again when it ends.",
+      409,
+    );
+  }
+  yield* followRunnerReply(next.jobId, signal);
 }
 
 export async function runGenerationWithUi(
   queryClient: QueryClient,
   args: GenerateArgs,
   streamFactory: GenerationStreamFactory,
-  options: { beforeStart?: (args: GenerateArgs, signal: AbortSignal) => Promise<void> } = {},
+  options: {
+    beforeStart?: (args: GenerateArgs, signal: AbortSignal) => Promise<void>;
+    /**
+     * Runs the turns this one starts (an answer to messages sent during it, a created scene's opening). Defaults to
+     * `streamFactory`; a factory that follows one existing job must pass one that writes a new reply.
+     */
+    nextTurnStreamFactory?: GenerationStreamFactory;
+  } = {},
 ): Promise<boolean> {
   const chatId = args.chatId;
+  const nextTurnStreamFactory = options.nextTurnStreamFactory ?? streamFactory;
   const { onUserMessageAccepted, ...streamArgs } = args;
   const regenerateMessageId = readString(args.regenerateMessageId).trim() || null;
   const requestedCharacterId = readString(args.forCharacterId).trim() || null;
@@ -1966,7 +1999,7 @@ export async function runGenerationWithUi(
         }
         case "scene_created":
           handleSceneCreatedGenerationEvent(queryClient, chatId, event.data);
-          await startCreatedSceneOpening(queryClient, event.data, streamFactory);
+          await startCreatedSceneOpening(queryClient, event.data, nextTurnStreamFactory);
           break;
         case "done":
           await flushLiveGenerationBuffers();
@@ -2008,7 +2041,7 @@ export async function runGenerationWithUi(
     }
     // A failed or stopped turn leaves the messages for the Retry button; a finished one answers them now.
     if (takeMessageSentDuringReply(chatId) && turnFinished && !wasAborted) {
-      setTimeout(() => void answerMessagesSentDuringReply(queryClient, chatId, streamFactory), 0);
+      setTimeout(() => void answerMessagesSentDuringReply(queryClient, chatId, nextTurnStreamFactory), 0);
     }
   }
 }
@@ -2029,93 +2062,92 @@ async function answerMessagesSentDuringReply(
   }
 }
 
-export function useGenerate() {
-  const queryClient = useQueryClient();
-  const reviewedIntegrationGateway = useMemo<IntegrationGateway>(
-    () => ({
-      ...integrationGateway,
-      image: {
-        generate: async (input: Record<string, unknown>) => {
-          const kind = readString(input.kind).trim();
-          const reviewKind = kind === "selfie" || kind === "illustration" ? kind : null;
-          if (!reviewKind || !useUIStore.getState().reviewImagePromptsBeforeSend) {
-            return integrationGateway.image.generate(input);
-          }
+const reviewedIntegrationGateway: IntegrationGateway = {
+  ...integrationGateway,
+  image: {
+    generate: async (input: Record<string, unknown>) => {
+      const kind = readString(input.kind).trim();
+      const reviewKind = kind === "selfie" || kind === "illustration" ? kind : null;
+      if (!reviewKind || !useUIStore.getState().reviewImagePromptsBeforeSend) {
+        return integrationGateway.image.generate(input);
+      }
 
-          const prompt = readString(input.prompt).trim();
-          if (!prompt) return integrationGateway.image.generate(input);
+      const prompt = readString(input.prompt).trim();
+      if (!prompt) return integrationGateway.image.generate(input);
 
-          const id = readString(input.reviewId).trim() || `${reviewKind}-${Date.now()}`;
-          const overrides = await requestImagePromptReview([
-            {
-              id,
-              kind: reviewKind,
-              title:
-                readString(input.reviewTitle).trim() ||
-                (reviewKind === "illustration" ? "Scene illustration" : "Conversation selfie"),
-              prompt,
-              negativePrompt: readString(input.negativePrompt).trim(),
-              width: readPositiveNumber(input.width, 512),
-              height: readPositiveNumber(input.height, 768),
-            },
-          ]);
-          if (!overrides) {
-            throw new Error(
-              reviewKind === "illustration" ? "Illustration generation cancelled." : "Selfie generation cancelled.",
-            );
-          }
-
-          const override = overrides.find((item) => item.id === id) ?? overrides[0];
-          return integrationGateway.image.generate({
-            ...input,
-            prompt: override?.prompt ?? prompt,
-            negativePrompt: override?.negativePrompt ?? input.negativePrompt,
-          });
+      const id = readString(input.reviewId).trim() || `${reviewKind}-${Date.now()}`;
+      const overrides = await requestImagePromptReview([
+        {
+          id,
+          kind: reviewKind,
+          title:
+            readString(input.reviewTitle).trim() ||
+            (reviewKind === "illustration" ? "Scene illustration" : "Conversation selfie"),
+          prompt,
+          negativePrompt: readString(input.negativePrompt).trim(),
+          width: readPositiveNumber(input.width, 512),
+          height: readPositiveNumber(input.height, 768),
         },
-      },
-    }),
-    [],
-  );
+      ]);
+      if (!overrides) {
+        throw new Error(
+          reviewKind === "illustration" ? "Illustration generation cancelled." : "Selfie generation cancelled.",
+        );
+      }
 
-  const generate = useCallback(
-    async (args: GenerateArgs): Promise<boolean> => {
-      return runGenerationWithUi(queryClient, args, async function* (streamArgs, signal) {
-        const ui = useUIStore.getState();
-        const input = {
-          ...streamArgs,
-          userStatus: ui.userStatus,
-          userActivity: ui.userActivity,
-          userTimeZone: resolveUserTimeZone(),
-          imagePromptSettings: {
-            includeAppearances: ui.imagePromptIncludeAppearances,
-            format: ui.imagePromptFormat,
-            styleProfileId: ui.imageStyleProfiles.defaultProfileId,
-            styleProfiles: ui.imageStyleProfiles,
-          },
-          hideAutomatedSummarySourceMessages: ui.summaryPopoverSettings.hideSummarizedMessages,
-          trimIncompleteModelOutput: ui.trimIncompleteModelOutput,
-          debugMode: ui.debugMode,
-        };
-        // Hosted installs run the reply on the server so it survives a closed tab. Image prompt review and the
-        // debug log need this tab, so those keep running here.
-        if (!ui.reviewImagePromptsBeforeSend && !ui.debugMode && (await generationRunnerAvailable())) {
-          yield* runReplyOnRunner(input, signal);
-          return;
-        }
-        yield* startGeneration(
-          {
-            storage: storageApi,
-            llm: llmApi,
-            integrations: reviewedIntegrationGateway,
-            visuals: visualAssetsApi,
-            onPerformanceTiming: reportPerformanceStageTiming,
-          },
-          { ...input, debugSink: enqueueAgentDebugEntry },
-          signal,
-        ) as AsyncGenerator<StreamEvent>;
+      const override = overrides.find((item) => item.id === id) ?? overrides[0];
+      return integrationGateway.image.generate({
+        ...input,
+        prompt: override?.prompt ?? prompt,
+        negativePrompt: override?.negativePrompt ?? input.negativePrompt,
       });
     },
-    [queryClient, reviewedIntegrationGateway],
+  },
+};
+
+/** A new reply: on the hosted runner when there is one, else in this tab. */
+export async function* streamNewReply(streamArgs: GenerateArgs, signal: AbortSignal): AsyncGenerator<StreamEvent> {
+  const ui = useUIStore.getState();
+  const input = {
+    ...streamArgs,
+    userStatus: ui.userStatus,
+    userActivity: ui.userActivity,
+    userTimeZone: resolveUserTimeZone(),
+    imagePromptSettings: {
+      includeAppearances: ui.imagePromptIncludeAppearances,
+      format: ui.imagePromptFormat,
+      styleProfileId: ui.imageStyleProfiles.defaultProfileId,
+      styleProfiles: ui.imageStyleProfiles,
+    },
+    hideAutomatedSummarySourceMessages: ui.summaryPopoverSettings.hideSummarizedMessages,
+    trimIncompleteModelOutput: ui.trimIncompleteModelOutput,
+    debugMode: ui.debugMode,
+  };
+  // Hosted installs run the reply on the server so it survives a closed tab. Image prompt review and the
+  // debug log need this tab, so those keep running here.
+  if (!ui.reviewImagePromptsBeforeSend && !ui.debugMode && (await generationRunnerAvailable())) {
+    yield* runReplyOnRunner(input, signal);
+    return;
+  }
+  yield* startGeneration(
+    {
+      storage: storageApi,
+      llm: llmApi,
+      integrations: reviewedIntegrationGateway,
+      visuals: visualAssetsApi,
+      onPerformanceTiming: reportPerformanceStageTiming,
+    },
+    { ...input, debugSink: enqueueAgentDebugEntry },
+    signal,
+  ) as AsyncGenerator<StreamEvent>;
+}
+
+export function useGenerate() {
+  const queryClient = useQueryClient();
+
+  const generate = useCallback(
+    async (args: GenerateArgs): Promise<boolean> => runGenerationWithUi(queryClient, args, streamNewReply),
+    [queryClient],
   );
 
   const retryAgents = useCallback(
