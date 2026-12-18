@@ -6,7 +6,11 @@
 // following it (the phone slept, the tab closed) gets them here instead, so they aren't skipped. Phrase bans stay with
 // the reader: they need the local model next to it.
 import { FANFIC_GENERATION_KINDS } from "../engine/modes/fanfic/chapters";
-import { fanficAfterChapterSteps, fanficWriteSavedFinishedChapter } from "../engine/modes/fanfic/batch";
+import {
+  FANFIC_PLAN_AFTER_POLISH_KEY,
+  fanficAfterChapterSteps,
+  fanficWriteSavedFinishedChapter,
+} from "../engine/modes/fanfic/batch";
 import type { RunnerEvent } from "./jobs";
 
 /** The after-chapter steps the runner takes for one write. */
@@ -35,9 +39,20 @@ export function fanficStepsAfterJob(
     polish: kind === "polish",
     polishNext: next?.fanficKind === "polish",
     batch: input.fanficBatch === true,
+    planAfterPolish: input[FANFIC_PLAN_AFTER_POLISH_KEY] === true,
   });
   if (!steps.updateLedger && !steps.proposePlan) return null;
   return { chatId, updateLedger: steps.updateLedger, proposePlan: steps.proposePlan };
+}
+
+/**
+ * The steps to run after fanfic write `input` failed with no screen following it: the re-plan of a new chapter that
+ * waited for its polish, made from the chapter as it was before the polish (which is unchanged). None otherwise.
+ */
+export function fanficStepsAfterFailedJob(input: Record<string, unknown>): FanficServerSteps | null {
+  const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+  if (input.fanficKind !== "polish" || input[FANFIC_PLAN_AFTER_POLISH_KEY] !== true || !chatId) return null;
+  return { chatId, updateLedger: false, proposePlan: true };
 }
 
 /**

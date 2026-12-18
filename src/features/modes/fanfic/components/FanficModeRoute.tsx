@@ -103,12 +103,19 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
   const afterChapterFinished = useCallback(
     (
       chapter: FanficFinishedChapter,
-      options: { batch?: boolean; polish?: boolean; polishNext?: boolean; stepsOnServer?: boolean } = {},
+      options: {
+        batch?: boolean;
+        polish?: boolean;
+        polishNext?: boolean;
+        planAfterPolish?: boolean;
+        stepsOnServer?: boolean;
+      } = {},
     ) => {
       const followUps = fanficAfterChapterSteps(chapter, {
         polish: options.polish === true,
         polishNext: options.polishNext === true,
         batch: options.batch === true,
+        planAfterPolish: options.planAfterPolish === true,
       });
       // Local models: keep the fic's banned phrases out of what was just written (backtrack and resample).
       if (bansSupported && followUps.phraseBansFor) {
@@ -150,7 +157,11 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
       setPolishing(args.kind === "polish" ? (args.messageId ?? null) : null);
       void write(args)
         .then(async (finished) => {
-          if (!finished) return null;
+          if (!finished) {
+            // A polish that saved no finished chapter still owes the new chapter its re-plan.
+            if (args.kind === "polish" && args.planAfterPolish) proposePlan({ quiet: true });
+            return null;
+          }
           let next: FanficWriteArgs | null = null;
           try {
             next = await nextFanficWrite(activeChatId, followUpsStopped.current, args, finished);
@@ -167,13 +178,17 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
             batch,
             polish: args.kind === "polish",
             polishNext: next?.kind === "polish",
+            planAfterPolish: args.planAfterPolish === true,
             stepsOnServer: finished.stepsOnServer,
           });
           return next;
         })
         .catch((error: unknown) => {
+          const stopped = error instanceof Error && error.name === "AbortError";
+          // A failed polish leaves the chapter as it was written, so the re-plan that waited for it runs on that text.
+          if (args.kind === "polish" && args.planAfterPolish && !stopped) proposePlan({ quiet: true });
           // The write's own failures are already on screen, and a Stop needs no message.
-          if (isReportedGenerationFailure(error) || (error instanceof Error && error.name === "AbortError")) {
+          if (isReportedGenerationFailure(error) || stopped) {
             return null;
           }
           toast.error(toUserMessage(error, { fallback: "That write didn't finish. Try again." }));
@@ -188,7 +203,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
           else setBatchRunning(false);
         });
     },
-    [activeChatId, afterChapterFinished, write],
+    [activeChatId, afterChapterFinished, proposePlan, write],
   );
   useEffect(() => {
     writeChapterRef.current = writeChapter;

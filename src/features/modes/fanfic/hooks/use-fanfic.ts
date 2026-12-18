@@ -14,7 +14,11 @@ import {
   generationRunnerAvailable,
   type RunnerJobSummary,
 } from "../../../../shared/api/generation-runner-api";
-import { fanficFollowUpWrite, type FanficFinishedChapter } from "../../../../engine/modes/fanfic/batch";
+import {
+  FANFIC_PLAN_AFTER_POLISH_KEY,
+  fanficFollowUpWrite,
+  type FanficFinishedChapter,
+} from "../../../../engine/modes/fanfic/batch";
 import type { Message, StreamEvent } from "../../../../engine/contracts/types/chat";
 import type { FanficModelRecord, FanficState } from "../../../../engine/contracts/types/fanfic";
 import {
@@ -142,6 +146,8 @@ export interface FanficWriteArgs {
   parentChapter?: number;
   /** "Write all": after this chapter, the remaining planned chapters are written one after another. */
   batch?: boolean;
+  /** An auto-polish of a chapter written as a new chapter: the re-plan that waited for it runs once it ends. */
+  planAfterPolish?: boolean;
   /** Follow this write, already running on the hosted runner, instead of starting one. */
   runnerJobId?: string;
 }
@@ -160,6 +166,7 @@ function fanficWriteArgsFromRunnerJob(job: RunnerJobSummary): FanficWriteArgs | 
     ...(typeof input.replacesVersion === "number" ? { replacesVersion: input.replacesVersion } : {}),
     ...(typeof input.parentChapter === "number" ? { parentChapter: input.parentChapter } : {}),
     ...(input.fanficBatch === true ? { batch: true } : {}),
+    ...(input[FANFIC_PLAN_AFTER_POLISH_KEY] === true ? { planAfterPolish: true } : {}),
     runnerJobId: job.id,
   };
 }
@@ -198,11 +205,16 @@ export async function nextFanficWrite(
     chatId,
     kind: write.kind,
     batch,
-    finishedId: finished?.messageId ?? null,
+    finished,
   });
   if (!followUp) return null;
   if (followUp.kind === "chapter") return { kind: "chapter", batch: true };
-  return { kind: "polish", messageId: followUp.messageId, ...(batch ? { batch: true } : {}) };
+  return {
+    kind: "polish",
+    messageId: followUp.messageId,
+    ...(batch ? { batch: true } : {}),
+    ...(followUp.planAfter ? { planAfterPolish: true } : {}),
+  };
 }
 
 /**
@@ -251,7 +263,7 @@ export function useFanficRunnerReattach(chatId: string, ready: boolean, attach: 
  */
 async function* fanficWriteEvents(
   input: GenerateArgs & StartFanficGenerationInput,
-  options: { batch: boolean; runnerJobId: string | null },
+  options: { batch: boolean; planAfterPolish: boolean; runnerJobId: string | null },
   signal: AbortSignal,
 ): AsyncGenerator<StreamEvent> {
   if (options.runnerJobId) {
@@ -259,7 +271,14 @@ async function* fanficWriteEvents(
     return;
   }
   if (await generationRunnerAvailable()) {
-    yield* runReplyOnRunner({ ...input, ...(options.batch ? { fanficBatch: true } : {}) }, signal);
+    yield* runReplyOnRunner(
+      {
+        ...input,
+        ...(options.batch ? { fanficBatch: true } : {}),
+        ...(options.planAfterPolish ? { [FANFIC_PLAN_AFTER_POLISH_KEY]: true } : {}),
+      },
+      signal,
+    );
     return;
   }
   yield* startFanficGeneration(
@@ -280,6 +299,7 @@ export function useFanficWriter(chatId: string, connectionId: string | null) {
       replacesVersion,
       parentChapter,
       batch = false,
+      planAfterPolish = false,
       runnerJobId,
     }: FanficWriteArgs): Promise<FanficWrittenChapter | null> => {
       // A Reset of a new chapter or extra rewrites that chapter's message, so it runs (and streams) like a redo.
@@ -302,7 +322,7 @@ export function useFanficWriter(chatId: string, connectionId: string | null) {
           const tracked = trackFanficWriteFinished(
             fanficWriteEvents(
               streamArgs as GenerateArgs & StartFanficGenerationInput,
-              { batch, runnerJobId: runnerJobId ?? null },
+              { batch, planAfterPolish: kind === "polish" && planAfterPolish, runnerJobId: runnerJobId ?? null },
               signal,
             ),
           );
@@ -313,7 +333,7 @@ export function useFanficWriter(chatId: string, connectionId: string | null) {
         // A stopped polish ends on the chapter as it was before it, which is finished, so the steps that waited for the
         // polish still run on it. (On a hosted install the runner runs them: this screen stopped following the job.)
         const kept = kind === "polish" && error instanceof Error && error.name === "AbortError" ? finished() : null;
-        if (kept) return kept;
+        if (kept) return runnerJobId || (await generationRunnerAvailable()) ? { ...kept, stepsOnServer: true } : kept;
         throw error;
       }
       return written ? finished() : null;

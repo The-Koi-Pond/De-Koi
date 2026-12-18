@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { FanficStepQueue, fanficStepsAfterJob, fanficStepsAfterStoppedJob } from "./fanfic-steps";
+import {
+  FanficStepQueue,
+  fanficStepsAfterFailedJob,
+  fanficStepsAfterJob,
+  fanficStepsAfterStoppedJob,
+} from "./fanfic-steps";
 import type { RunnerEvent } from "./jobs";
 
 const finished = (id = "m1", kind = "chapter", unfinished: unknown = null): RunnerEvent[] => [
@@ -21,16 +26,30 @@ describe("which after-chapter steps the runner takes for a write", () => {
     });
   });
 
-  it("re-plans now but leaves the ledger for the polished text when the polish comes next", () => {
-    const next = write("polish", { regenerateMessageId: "m1" });
-    expect(fanficStepsAfterJob(write("chapter"), finished(), next)).toEqual({
+  it("leaves the ledger and the re-plan for the polished text when the polish comes next", () => {
+    const next = write("polish", { regenerateMessageId: "m1", fanficPlanAfterPolish: true });
+    expect(fanficStepsAfterJob(write("chapter"), finished(), next)).toBeNull();
+  });
+
+  it("updates the ledger and re-plans after the polish of a new chapter", () => {
+    expect(fanficStepsAfterJob(write("polish", { fanficPlanAfterPolish: true }), finished(), null)).toEqual({
       chatId: "chat-1",
-      updateLedger: false,
+      updateLedger: true,
       proposePlan: true,
     });
   });
 
-  it("updates the ledger after the polish, without a second re-plan", () => {
+  it("re-plans from the unpolished text when the polish of a new chapter fails", () => {
+    expect(fanficStepsAfterFailedJob(write("polish", { fanficPlanAfterPolish: true }))).toEqual({
+      chatId: "chat-1",
+      updateLedger: false,
+      proposePlan: true,
+    });
+    expect(fanficStepsAfterFailedJob(write("polish"))).toBeNull();
+    expect(fanficStepsAfterFailedJob(write("chapter", { fanficPlanAfterPolish: true }))).toBeNull();
+  });
+
+  it("updates the ledger after any other polish, without a re-plan", () => {
     expect(fanficStepsAfterJob(write("polish"), finished(), null)).toEqual({
       chatId: "chat-1",
       updateLedger: true,
