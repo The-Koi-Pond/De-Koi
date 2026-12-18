@@ -73,8 +73,8 @@ export function useEditAndResend({
       if (!activeChatId || !userMessage || userMessage.role !== "user") return;
       const chatState = useChatStore.getState();
       if (chatState.isStreaming && chatState.streamingChatId === activeChatId) {
-        toast.error("Wait for the current reply to finish.");
-        return;
+        // Throw so the editor stays open with the typed text and shows this message.
+        throw new Error("Wait for the current reply to finish.");
       }
       const laterUserMessage = list.slice(userIndex + 1).some((message) => message.role === "user");
       const reply = singleReplyAfter(list, userIndex);
