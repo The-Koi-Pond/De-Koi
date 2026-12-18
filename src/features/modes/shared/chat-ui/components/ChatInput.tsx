@@ -322,7 +322,7 @@ export const ChatInput = memo(function ChatInput({
       syncInputState(draft);
       // Resize textarea to fit content
       textareaRef.current.style.height = "auto";
-      textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 200) + "px";
+      textareaRef.current.style.height = textareaRef.current.scrollHeight + "px";
       const restoredAttachments = ephemeralAttachmentDrafts.read(mode, activeChatId);
       replaceAttachments(restoredAttachments, activeChatId);
     } else if (!activeChatId) {
@@ -583,7 +583,7 @@ export const ChatInput = memo(function ChatInput({
           textareaRef.current.value = restored.text;
           textareaRef.current.style.height = current.text.length === 0 ? submitted.height : "auto";
           if (current.text.length > 0) {
-            textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 200) + "px";
+            textareaRef.current.style.height = textareaRef.current.scrollHeight + "px";
           }
           syncInputState(restored.text);
           if (current.text.length === 0) setCompletions([...submitted.completions]);
@@ -1253,7 +1253,7 @@ export const ChatInput = memo(function ChatInput({
     resizeRafRef.current = requestAnimationFrame(() => {
       if (!el) return;
       el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, 200) + "px";
+      el.style.height = el.scrollHeight + "px";
     });
 
     // Slash command autocomplete
@@ -1289,8 +1289,8 @@ export const ChatInput = memo(function ChatInput({
     if (hasInput && feedback) setFeedback(null);
   }, [hasInput, feedback]);
 
-  const _isRP = mode === "roleplay";
-  void _isRP;
+  // Roleplay replies run long: the box gets its own full-width row with the buttons below it, and grows taller.
+  const roomyInput = mode === "roleplay";
 
   const handleEmojiSelect = useCallback(
     (emoji: string) => {
@@ -1404,7 +1404,7 @@ export const ChatInput = memo(function ChatInput({
     const formatted = formatTextQuotes(translated, quoteFormat);
     textareaRef.current.value = formatted;
     textareaRef.current.style.height = "auto";
-    textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 200) + "px";
+    textareaRef.current.style.height = textareaRef.current.scrollHeight + "px";
     syncInputState(formatted);
     setInputDraft(activeChatId, formatted);
     textareaRef.current.focus();
@@ -1419,7 +1419,7 @@ export const ChatInput = memo(function ChatInput({
       const formatted = formatTextQuotes(text, quoteFormat);
       el.value = formatted;
       el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, 200) + "px";
+      el.style.height = el.scrollHeight + "px";
       syncInputState(formatted);
       if (activeChatId) setInputDraft(activeChatId, formatted);
       el.focus();
@@ -1443,7 +1443,7 @@ export const ChatInput = memo(function ChatInput({
       el.value = nextValue;
       el.setSelectionRange(nextCursor, nextCursor);
       el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, 200) + "px";
+      el.style.height = el.scrollHeight + "px";
       syncInputState(nextValue);
       if (activeChatId) setInputDraft(activeChatId, nextValue);
       el.focus();
@@ -1559,6 +1559,7 @@ export const ChatInput = memo(function ChatInput({
         className={cn(
           "mari-chat-input-box relative flex items-center gap-1.5 rounded-2xl border-2 px-2.5 py-2.5 transition-all duration-200 sm:gap-2 sm:px-4",
           "bg-[var(--card)]",
+          roomyInput && "flex-wrap",
           isDragging
             ? "border-blue-400/50 bg-blue-500/10 shadow-lg shadow-blue-500/10"
             : hasInput || attachments.length
@@ -1624,7 +1625,12 @@ export const ChatInput = memo(function ChatInput({
           spellCheck
           autoCorrect="on"
           autoCapitalize="sentences"
-          className="mari-chat-input-textarea max-h-[12.5rem] min-h-[2.5rem] min-w-0 flex-1 resize-none bg-transparent py-2 text-sm leading-normal text-foreground/90 placeholder:text-foreground/30 outline-none disabled:cursor-not-allowed disabled:opacity-40"
+          className={cn(
+            "mari-chat-input-textarea min-w-0 flex-1 resize-none bg-transparent py-2 text-sm leading-normal text-foreground/90 placeholder:text-foreground/30 outline-none disabled:cursor-not-allowed disabled:opacity-40",
+            roomyInput
+              ? "order-first max-h-[min(24rem,45dvh)] min-h-[4.5rem] basis-full"
+              : "max-h-[12.5rem] min-h-[2.5rem]",
+          )}
         />
 
         {/* Emoji picker */}
@@ -1722,6 +1728,7 @@ export const ChatInput = memo(function ChatInput({
           className={cn(
             "mari-chat-send-btn",
             CHAT_INPUT_ICON_BUTTON_CLASS,
+            roomyInput && "ml-auto",
             isStreaming
               ? CHAT_INPUT_ICON_BUTTON_READY_CLASS
               : (hasInput || attachments.length || canRetry || canContinue) && activeChatId && !isReadingAttachments
