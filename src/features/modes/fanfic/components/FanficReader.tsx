@@ -1310,6 +1310,7 @@ function StreamingChapter({
   onStop,
   waiting = false,
   statusFirst = false,
+  bottomNote = null,
 }: {
   chatId: string;
   heading: string;
@@ -1320,6 +1321,11 @@ function StreamingChapter({
   waiting?: boolean;
   /** The progress goes above the text (a polish: the whole chapter is shown and nothing streams after it). */
   statusFirst?: boolean;
+  /**
+   * With `statusFirst`, a line and a second Stop under the text, so a reader who reaches the end while it waits sees
+   * that it's still working.
+   */
+  bottomNote?: string | null;
 }) {
   const startedAt = useChatStore((s) => s.generationPhaseStartedAtByChatId.get(chatId) ?? null);
   const status = (
@@ -1343,6 +1349,18 @@ function StreamingChapter({
       {text.trim() && waiting && statusFirst && status}
       {text.trim() ? <Prose text={text} keyBase="fanfic-stream" /> : status}
       {text.trim() && waiting && !statusFirst && status}
+      {text.trim() && waiting && statusFirst && bottomNote && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
+          <p className="flex min-w-0 flex-1 items-center gap-2 text-sm text-[var(--muted-foreground)]">
+            <Loader2 size="1rem" className="shrink-0 animate-spin text-[var(--primary)]" aria-hidden="true" />
+            {bottomNote}
+          </p>
+          <FanficButton onClick={onStop}>
+            <Square size="0.8rem" aria-hidden="true" />
+            Stop
+          </FanficButton>
+        </div>
+      )}
     </article>
   );
 }
@@ -1961,6 +1979,11 @@ export function FanficReader({
               text={chapter.message.content}
               waiting
               statusFirst
+              bottomNote={
+                batchRunning
+                  ? "Polishing this chapter. The next one starts when it's done."
+                  : "Polishing this chapter. The next-chapter box comes back when it's done."
+              }
               phase={phase || "Polishing…"}
               onStop={onStop}
             />
