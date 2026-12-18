@@ -23,6 +23,11 @@ interface GenerationFailureState {
   failedAt: number;
   /** The model provider or connection failed, so Connections is where to fix it. */
   providerIssue?: boolean;
+  /**
+   * What Retry redoes: the failed request's own fields (a regenerate's message, character and guide, ...), to send
+   * again with the chat id. Null or missing when the user's message never got saved, so Retry sends the box again.
+   */
+  retryRequest?: Readonly<Record<string, unknown>> | null;
 }
 
 /** Read the last active chat so reloads reopen the selected transcript. */

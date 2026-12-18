@@ -30,6 +30,7 @@ import type {
   PeekPromptOptions,
   RegenerateOptions,
 } from "../types";
+import { dispatchGenerationGuideUsed } from "../lib/generation-guide-events";
 import { resolvePromptSnapshotFromExtra } from "../lib/prompt-snapshot";
 import type { SaveMomentSource } from "../lib/save-moment";
 
@@ -529,6 +530,8 @@ export function useChatTimelineActions({
                 ...regenerateArgs,
                 generationGuide: buildGuidedGenerationInstructionMessage(generationGuide),
                 generationGuideSource: "guide",
+                // The guide now belongs to this request (Retry replays it), so it leaves the box. A refused start keeps it.
+                onStarted: () => dispatchGenerationGuideUsed({ chatId: targetChatId, text: generationGuide }),
               }
             : regenerateArgs,
         );

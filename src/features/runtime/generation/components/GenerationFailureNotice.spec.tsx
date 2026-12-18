@@ -35,11 +35,22 @@ describe("GenerationFailureNotice", () => {
     expect(container.textContent).toContain("The model connection timed out.");
     const buttons = Array.from(container.querySelectorAll("button"));
     act(() => buttons.find((button) => button.textContent === "Retry")?.click());
-    expect(onRetry).toHaveBeenCalledOnce();
+    expect(onRetry).toHaveBeenCalledExactlyOnceWith(null);
 
     act(() => buttons.find((button) => button.getAttribute("aria-label") === "Dismiss generation error")?.click());
     expect(useChatStore.getState().generationFailures.has("chat-1")).toBe(false);
     expect(container.textContent).not.toContain("The model connection timed out.");
+  });
+
+  it("hands Retry the failed request to redo", () => {
+    const onRetry = vi.fn();
+    const retryRequest = { connectionId: null, regenerateMessageId: "assistant-1" };
+    useChatStore.getState().setGenerationFailure("chat-1", { message: "Timed out.", failedAt: 1, retryRequest });
+
+    act(() => root.render(<GenerationFailureNotice chatId="chat-1" onRetry={onRetry} />));
+    act(() => [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry")?.click());
+
+    expect(onRetry).toHaveBeenCalledExactlyOnceWith(retryRequest);
   });
 
   it("does not leak another chat's failure", () => {

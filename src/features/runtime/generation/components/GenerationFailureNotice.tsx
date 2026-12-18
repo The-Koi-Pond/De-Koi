@@ -5,7 +5,8 @@ import { openConnectionsPanel } from "../lib/generation-failure";
 
 interface GenerationFailureNoticeProps {
   chatId: string | null;
-  onRetry: () => void;
+  /** Gets the failed request to replay, or null when Retry should send the message box again. */
+  onRetry: (retryRequest: Readonly<Record<string, unknown>> | null) => void;
 }
 
 export function GenerationFailureNotice({ chatId, onRetry }: GenerationFailureNoticeProps) {
@@ -25,7 +26,7 @@ export function GenerationFailureNotice({ chatId, onRetry }: GenerationFailureNo
         <div className="mt-1.5 flex flex-wrap gap-1">
           <button
             type="button"
-            onClick={onRetry}
+            onClick={() => onRetry(failure.retryRequest ?? null)}
             className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-medium text-foreground hover:bg-foreground/10"
           >
             <RefreshCw size="0.75rem" aria-hidden="true" />
