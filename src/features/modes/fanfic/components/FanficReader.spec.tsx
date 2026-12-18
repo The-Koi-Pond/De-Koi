@@ -257,6 +257,48 @@ describe("FanficReader", () => {
     });
   });
 
+  describe("passage rewrite from a selection", () => {
+    async function selectInProse(messageId: string) {
+      const prose = container.querySelector(`[data-fanfic-prose="${messageId}"]`)!;
+      const range = document.createRange();
+      range.selectNodeContents(prose);
+      await act(async () => {
+        window.getSelection()!.removeAllRanges();
+        window.getSelection()!.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+    }
+    const bar = () => container.querySelector("[role='group'][aria-label='Selected passage']");
+
+    it("offers the rewrite in a bar kept in view, which opens that chapter's passage editor", async () => {
+      await render([chapterMessage("m1", "The lamp flickered and went out over the frozen pond.")]);
+      await selectInProse("m1");
+
+      expect(bar()?.className).toContain("sticky");
+      expect(bar()?.textContent).toContain("The lamp flickered");
+      const rewrite = [...bar()!.querySelectorAll("button")].find((button) =>
+        button.textContent?.includes("Rewrite this passage"),
+      )!;
+      await act(async () => rewrite.click());
+
+      expect(bar()).toBeNull();
+      const editor = container.querySelector("[data-fanfic-tools='m1'] [aria-label='Rewrite a passage']");
+      expect(editor?.textContent).toContain("The lamp flickered");
+    });
+
+    it("drops the offer once a write starts", async () => {
+      const messages = [chapterMessage("m1", "The lamp flickered and went out over the frozen pond.")];
+      await render(messages);
+      await selectInProse("m1");
+      expect(bar()).not.toBeNull();
+
+      await rerender(messages, { generating: true, regeneratingMessageId: "m2" });
+      await rerender(messages, { generating: false });
+
+      expect(bar()).toBeNull();
+    });
+  });
+
   describe("auto-polish", () => {
     const POLISHED = "Mira waited by the window. The snow kept on.";
 

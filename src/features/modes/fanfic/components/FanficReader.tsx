@@ -766,6 +766,59 @@ function ProseCheckNotice({
   );
 }
 
+/** A passage the requester picked to rewrite, from the selection bar. */
+interface FanficPassageRequest {
+  messageId: string;
+  text: string;
+}
+
+/**
+ * Shown while text is selected in a chapter: kept at the bottom of the screen (above a phone's safe area), so the
+ * offer is in view wherever the selection is, not below the whole chapter.
+ */
+function SelectionRewriteBar({
+  text,
+  blocked,
+  onRewrite,
+  onClear,
+}: {
+  text: string;
+  /** Why chapter writes wait (a chapter is unfinished); null when they can run. */
+  blocked: string | null;
+  onRewrite: () => void;
+  onClear: () => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Selected passage"
+      className="sticky bottom-[max(0.5rem,env(safe-area-inset-bottom))] z-20 flex items-center gap-2 rounded-xl border border-[var(--primary)]/40 bg-[var(--background)]/95 p-2 text-xs shadow-lg backdrop-blur"
+    >
+      <p className="min-w-0 flex-1 truncate text-[var(--muted-foreground)]">
+        <span className="font-semibold text-[var(--foreground)]">Selected:</span> “{text}”
+      </p>
+      <FanficButton
+        tone="primary"
+        className="min-h-11 shrink-0"
+        disabled={Boolean(blocked)}
+        title={blocked ?? undefined}
+        onClick={onRewrite}
+      >
+        <TextSelect size="0.85rem" aria-hidden="true" />
+        Rewrite this passage
+      </FanficButton>
+      <button
+        type="button"
+        onClick={onClear}
+        aria-label="Clear the selection"
+        className="flex size-11 shrink-0 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--secondary)] hover:text-[var(--foreground)]"
+      >
+        <X size="0.95rem" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 function ChapterTools({
   chatId,
   state,
@@ -790,8 +843,7 @@ function ChapterTools({
   continuity,
   voiceCheck,
   hasVoices,
-  selection,
-  onClearSelection,
+  passageRequest,
   bannedPhrases,
   phraseBans,
 }: {
@@ -827,14 +879,20 @@ function ChapterTools({
   continuity: FanficContinuityController;
   voiceCheck: FanficVoiceCheckController;
   hasVoices: boolean;
-  /** Text the requester selected in this chapter, if any. */
-  selection: string | null;
-  onClearSelection: () => void;
+  /** "Rewrite this passage" pressed on the reader's selection bar for this chapter: opens the passage editor. */
+  passageRequest: FanficPassageRequest | null;
   bannedPhrases: string[];
   phraseBans: FanficPhraseBanController;
 }) {
   const [mode, setMode] = useState<"idle" | "revise" | "reset" | "extra" | "edit" | "passage">("idle");
   const [passage, setPassage] = useState("");
+  // Each new request from the selection bar opens the passage editor once (a remount doesn't reopen it).
+  const [takenPassageRequest, setTakenPassageRequest] = useState(passageRequest);
+  if (passageRequest && passageRequest !== takenPassageRequest) {
+    setTakenPassageRequest(passageRequest);
+    setPassage(passageRequest.text);
+    setMode("passage");
+  }
   const [notes, setNotes] = useState("");
   const [editText, setEditText] = useState("");
   const setActiveSwipe = useSetActiveSwipe(chatId);
@@ -1062,38 +1120,6 @@ function ChapterTools({
           setNotes={setNotes}
           onCancel={() => setMode("idle")}
         />
-      )}
-      {mode === "idle" && selection && (
-        <div
-          role="group"
-          aria-label="Selected passage"
-          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--primary)]/40 bg-[var(--primary)]/8 p-2.5 text-xs"
-        >
-          <p className="min-w-0 flex-1 truncate text-[var(--muted-foreground)]">
-            <span className="font-semibold text-[var(--foreground)]">Selected:</span> “{selection}”
-          </p>
-          <FanficButton
-            tone="primary"
-            disabled={writeBusy}
-            title={blocked ?? undefined}
-            onClick={() => {
-              setPassage(selection);
-              setMode("passage");
-              onClearSelection();
-            }}
-          >
-            <TextSelect size="0.85rem" aria-hidden="true" />
-            Rewrite this passage
-          </FanficButton>
-          <button
-            type="button"
-            onClick={onClearSelection}
-            aria-label="Clear the selection"
-            className="rounded-md p-1 text-[var(--muted-foreground)] hover:bg-[var(--secondary)] hover:text-[var(--foreground)]"
-          >
-            <X size="0.85rem" aria-hidden="true" />
-          </button>
-        </div>
       )}
       {mode === "passage" && (
         <FanficPassageEditor
@@ -1620,6 +1646,26 @@ export function FanficReader({
   const [nextNotes, setNextNotes] = useState("");
   const bannedPhrases = useMemo(() => fanficBannedPhrases(state), [state]);
   const [selection, setSelection] = useState<{ messageId: string; text: string } | null>(null);
+  const [passageRequest, setPassageRequest] = useState<FanficPassageRequest | null>(null);
+  // A write that starts ends the offer: the chapter it was made from may change under it.
+  const [wasGenerating, setWasGenerating] = useState(generating);
+  if (generating !== wasGenerating) {
+    setWasGenerating(generating);
+    if (generating) setSelection(null);
+  }
+  // The selection bar's button: open that chapter's passage editor with the selection and bring it into view.
+  const rewriteSelection = (picked: { messageId: string; text: string }) => {
+    setPassageRequest({ messageId: picked.messageId, text: picked.text });
+    setSelection(null);
+    window.getSelection()?.removeAllRanges();
+    requestAnimationFrame(() => {
+      const tools = [...document.querySelectorAll("[data-fanfic-tools]")].find(
+        (element) => element.getAttribute("data-fanfic-tools") === picked.messageId,
+      );
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+      tools?.scrollIntoView({ block: "start", behavior: reduced ? "auto" : "smooth" });
+    });
+  };
   // A selection inside a chapter's prose offers a passage rewrite. It stays offered after the selection collapses
   // (tapping the button on a phone clears it) until it's used, dismissed, or replaced.
   useEffect(() => {
@@ -1803,6 +1849,9 @@ export function FanficReader({
       : viewed && isOrphan(viewed)
         ? "this extra chapter"
         : `chapter ${(viewed ?? lastMain)?.label ?? 1}`;
+  // An extra whose main chapter is gone takes no writes, so its selection offers none.
+  const selectedRef = selection ? refs.get(selection.messageId) : undefined;
+  const selectionBarFor = selection && !generating && selectedRef && !isOrphan(selectedRef) ? selection : null;
 
   return (
     <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-4 pb-10">
@@ -1995,7 +2044,7 @@ export function FanficReader({
               />
             </div>
             {polishReport && <FanficPolishNote report={polishReport} />}
-            <div className="border-t border-[var(--border)] pt-3">
+            <div className="border-t border-[var(--border)] pt-3" data-fanfic-tools={chapter.message.id}>
               <ChapterTools
                 chatId={chatId}
                 state={state}
@@ -2032,8 +2081,7 @@ export function FanficReader({
                 continuity={continuity}
                 voiceCheck={voiceCheck}
                 hasVoices={(state.voices?.length ?? 0) > 0}
-                selection={selection?.messageId === chapter.message.id ? selection.text : null}
-                onClearSelection={() => setSelection(null)}
+                passageRequest={passageRequest?.messageId === chapter.message.id ? passageRequest : null}
                 bannedPhrases={bannedPhrases}
                 phraseBans={phraseBans}
               />
@@ -2104,6 +2152,14 @@ export function FanficReader({
           onPlanAhead={() => plan.propose()}
           planning={plan.running}
           continuesFrom={continuesFrom}
+        />
+      )}
+      {selectionBarFor && (
+        <SelectionRewriteBar
+          text={selectionBarFor.text}
+          blocked={blocked}
+          onRewrite={() => rewriteSelection(selectionBarFor)}
+          onClear={() => setSelection(null)}
         />
       )}
     </div>
