@@ -1,7 +1,12 @@
 // Wires the app's own generation engine to the hosted runtime API for the runner process.
 import { startGeneration } from "../engine/generation/start-generation";
 import { startFanficGeneration, type StartFanficGenerationInput } from "../engine/modes/fanfic/chapters";
-import { fanficFollowUpInput, fanficFollowUpWrite, fanficWriteSavedFinishedId } from "../engine/modes/fanfic/batch";
+import {
+  FANFIC_PLAN_AFTER_POLISH_KEY,
+  fanficFollowUpInput,
+  fanficFollowUpWrite,
+  fanficWriteSavedFinishedChapter,
+} from "../engine/modes/fanfic/batch";
 import { FANFIC_GENERATION_KINDS } from "../engine/modes/fanfic/chapters";
 import { updateFanficLedger } from "../engine/modes/fanfic/ledger";
 import { proposeFanficPlan } from "../engine/modes/fanfic/plan";
@@ -33,7 +38,7 @@ export async function* runGenerationJob(
   signal: AbortSignal,
 ): AsyncGenerator<RunnerEvent> {
   const runInput = { ...input };
-  for (const key of [...TAB_ONLY_INPUT_KEYS, FANFIC_BATCH_KEY]) delete runInput[key];
+  for (const key of [...TAB_ONLY_INPUT_KEYS, FANFIC_BATCH_KEY, FANFIC_PLAN_AFTER_POLISH_KEY]) delete runInput[key];
   // No image-prompt review dialog on the server: it needs a person at the screen.
   const deps = { storage: storageApi, llm: llmApi, integrations: integrationGateway, visuals: visualAssetsApi };
   const events = isFanficJobInput(runInput)
@@ -59,7 +64,7 @@ export async function nextRunnerJobInput(
     chatId,
     kind,
     batch: input[FANFIC_BATCH_KEY] === true,
-    finishedId: fanficWriteSavedFinishedId(events),
+    finished: fanficWriteSavedFinishedChapter(events),
   });
   return followUp ? fanficFollowUpInput(input, followUp) : null;
 }

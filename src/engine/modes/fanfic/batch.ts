@@ -93,22 +93,30 @@ export interface FanficAfterChapterSteps {
 }
 
 /**
+ * Marks an auto-polish job that follows a chapter written as a new chapter, so the re-plan that waited for the polish
+ * runs once it ends (the polished version's own origin is "revise"). The job keeps it; the engine never sees it.
+ */
+export const FANFIC_PLAN_AFTER_POLISH_KEY = "fanficPlanAfterPolish";
+
+/**
  * What runs once a chapter is finished, whichever way it got there: the phrase bans for that chapter and the ledger
  * update, and for a chapter written as a new chapter a re-plan of the rest, as after any new one. While its auto-polish
- * comes next, the bans and the ledger wait for the polished text; the polish itself proposes no re-plan, since the
- * chapter it polished already did. A "write all" run follows the outline as it is, so it skips the re-plan nobody is
- * there to use. The reader runs these after a write it was showing; the hosted runner runs them after one no screen
- * was following, so a chapter written while the phone slept still gets them.
+ * comes next, all three wait for the polished text: a plan made from the text before the polish no longer matches the
+ * chapter once the polish lands, so the reader would drop it. The polish then re-plans when it follows a new chapter
+ * (`planAfterPolish`), whether it finished or was stopped. A "write all" run follows the outline as it is, so it skips
+ * the re-plan nobody is there to use. The reader runs these after a write it was showing; the hosted runner runs them
+ * after one no screen was following, so a chapter written while the phone slept still gets them.
  */
 export function fanficAfterChapterSteps(
   chapter: FanficFinishedChapter,
-  write: { polish: boolean; polishNext: boolean; batch: boolean },
+  write: { polish: boolean; polishNext: boolean; batch: boolean; planAfterPolish?: boolean },
 ): FanficAfterChapterSteps {
   const settled = !write.polishNext;
+  const newChapter = write.polish ? write.planAfterPolish === true : chapter.origin === "chapter";
   return {
     phraseBansFor: settled ? chapter.messageId : null,
     updateLedger: settled,
-    proposePlan: !write.polish && !write.batch && chapter.origin === "chapter",
+    proposePlan: settled && !write.batch && newChapter,
   };
 }
 
@@ -121,23 +129,30 @@ const POLISHED_KINDS: ReadonlySet<FanficGenerationKind> = new Set([
   "continue",
 ]);
 
-/** The write that follows another by itself: polishing the chapter it finished, or the next chapter of a run. */
-export type FanficFollowUp = { kind: "polish"; messageId: string } | { kind: "chapter" };
+/**
+ * The write that follows another by itself: polishing the chapter it finished (`planAfter`: the re-plan of a new
+ * chapter waits for it, see fanficAfterChapterSteps), or the next chapter of a run.
+ */
+export type FanficFollowUp = { kind: "polish"; messageId: string; planAfter: boolean } | { kind: "chapter" };
 
 /**
- * What runs after a write that finished chapter `finishedId` (null when it saved none, or a cut-off one): its polish
+ * What runs after a write that finished chapter `finished` (null when it saved none, or a cut-off one): its polish
  * when the fic's switch is on, else in a "write all" run the next planned chapter while the run goes on.
  */
 export async function fanficFollowUpWrite(
   storage: StorageGateway,
-  write: { chatId: string; kind: FanficGenerationKind; batch: boolean; finishedId: string | null },
+  write: { chatId: string; kind: FanficGenerationKind; batch: boolean; finished: FanficFinishedChapter | null },
 ): Promise<FanficFollowUp | null> {
-  if (!write.finishedId) return null;
+  if (!write.finished) return null;
   if (POLISHED_KINDS.has(write.kind)) {
     const chat = await storage.get("chats", write.chatId);
     const state = isRecord(chat) ? readFanficState(parseRecord(chat.metadata)) : null;
     if (state && fanficStage(state) === "writing" && fanficAutoPolishOn(state)) {
-      return { kind: "polish", messageId: write.finishedId };
+      return {
+        kind: "polish",
+        messageId: write.finished.messageId,
+        planAfter: !write.batch && write.finished.origin === "chapter",
+      };
     }
   }
   const runs = write.batch && (write.kind === "chapter" || write.kind === "polish");
@@ -167,6 +182,7 @@ export function fanficFollowUpInput<T extends Record<string, unknown>>(input: T,
     replacesVersion: _replaces,
     parentChapter: _parent,
     continueMessageId: _continues,
+    [FANFIC_PLAN_AFTER_POLISH_KEY]: _planAfter,
     ...rest
   } = input as Record<string, unknown>;
   return {
@@ -174,5 +190,6 @@ export function fanficFollowUpInput<T extends Record<string, unknown>>(input: T,
     fanficKind: followUp.kind,
     notes: null,
     regenerateMessageId: followUp.kind === "polish" ? followUp.messageId : null,
+    ...(followUp.kind === "polish" && followUp.planAfter ? { [FANFIC_PLAN_AFTER_POLISH_KEY]: true } : {}),
   } as unknown as T;
 }

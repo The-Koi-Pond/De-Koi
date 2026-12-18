@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { FanficState } from "../../contracts/types/fanfic";
 import type { StorageGateway } from "../../capabilities/storage";
 import {
+  FANFIC_PLAN_AFTER_POLISH_KEY,
   fanficAfterChapterSteps,
   fanficBatchContinues,
   fanficDurationLabel,
@@ -128,7 +129,7 @@ describe("what follows a write by itself", () => {
       chatId: "chat-1",
       kind: "chapter",
       batch: false,
-      finishedId: "m1",
+      finished: { messageId: "m1", origin: "chapter" },
       ...write,
     });
 
@@ -138,6 +139,7 @@ describe("what follows a write by itself", () => {
       await expect(follow(state(true, true), [chapter("m1")], { kind })).resolves.toEqual({
         kind: "polish",
         messageId: "m1",
+        planAfter: true,
       });
     },
   );
@@ -147,7 +149,7 @@ describe("what follows a write by itself", () => {
   });
 
   it("polishes nothing when the write saved no finished chapter", async () => {
-    await expect(follow(state(true, true), [chapter("m1")], { finishedId: null })).resolves.toBeNull();
+    await expect(follow(state(true, true), [chapter("m1")], { finished: null })).resolves.toBeNull();
   });
 
   it("with the switch off, a single write ends and a run goes straight to the next chapter", async () => {
@@ -159,6 +161,7 @@ describe("what follows a write by itself", () => {
     await expect(follow(state(true, true), [chapter("m1")], { batch: true })).resolves.toEqual({
       kind: "polish",
       messageId: "m1",
+      planAfter: false,
     });
     await expect(follow(state(true, true), [chapter("m1")], { batch: true, kind: "polish" })).resolves.toEqual({
       kind: "chapter",
@@ -168,7 +171,7 @@ describe("what follows a write by itself", () => {
   it("ends a run after the last chapter's polish", async () => {
     const rows = [chapter("m1"), chapter("m2"), chapter("m3")];
     await expect(
-      follow(state(true, true), rows, { batch: true, kind: "polish", finishedId: "m3" }),
+      follow(state(true, true), rows, { batch: true, kind: "polish", finished: { messageId: "m3", origin: "revise" } }),
     ).resolves.toBeNull();
   });
 
@@ -183,7 +186,7 @@ describe("what follows a write by itself", () => {
       fanficBatch: true,
       userTimeZone: "UTC",
     };
-    expect(fanficFollowUpInput(input, { kind: "polish", messageId: "m1" })).toEqual({
+    expect(fanficFollowUpInput(input, { kind: "polish", messageId: "m1", planAfter: false })).toEqual({
       chatId: "chat-1",
       fanficKind: "polish",
       regenerateMessageId: "m1",
@@ -191,6 +194,25 @@ describe("what follows a write by itself", () => {
       fanficBatch: true,
       userTimeZone: "UTC",
     });
+  });
+
+  it("marks the polish of a new chapter so it re-plans when it ends, and only that write", () => {
+    const polish = fanficFollowUpInput(
+      { chatId: "chat-1", fanficKind: "chapter" },
+      {
+        kind: "polish",
+        messageId: "m1",
+        planAfter: true,
+      },
+    );
+    expect(polish).toEqual({
+      chatId: "chat-1",
+      fanficKind: "polish",
+      regenerateMessageId: "m1",
+      notes: null,
+      [FANFIC_PLAN_AFTER_POLISH_KEY]: true,
+    });
+    expect(fanficFollowUpInput(polish, { kind: "chapter" })).not.toHaveProperty(FANFIC_PLAN_AFTER_POLISH_KEY);
   });
 
   it("reads which chapter a write finished from its events", () => {
@@ -215,15 +237,23 @@ describe("what runs once a chapter is finished", () => {
     expect(fanficAfterChapterSteps({ messageId: "m3", origin: null }, plain)).toEqual(settled(false));
   });
 
-  it("re-plans right away but leaves bans and the ledger for the polished text while a polish comes next", () => {
+  it("leaves bans, the ledger and the re-plan for the polished text while a polish comes next", () => {
+    // A plan made from the text before the polish no longer matches the chapter once the polish lands.
     expect(fanficAfterChapterSteps({ messageId: "m3", origin: "chapter" }, { ...plain, polishNext: true })).toEqual({
       phraseBansFor: null,
       updateLedger: false,
-      proposePlan: true,
+      proposePlan: false,
     });
   });
 
-  it("after the polish, cleans bans and updates the ledger without a second re-plan", () => {
+  it("after the polish of a new chapter, cleans bans, updates the ledger and re-plans", () => {
+    // The polished version's origin is "revise"; the polish write carries the new-chapter fact.
+    expect(
+      fanficAfterChapterSteps({ messageId: "m3", origin: "revise" }, { ...plain, polish: true, planAfterPolish: true }),
+    ).toEqual(settled(true));
+  });
+
+  it("after any other polish, cleans bans and updates the ledger without a re-plan", () => {
     // A polish that changed nothing still shows the version written as a new chapter.
     expect(fanficAfterChapterSteps({ messageId: "m3", origin: "chapter" }, { ...plain, polish: true })).toEqual(
       settled(false),

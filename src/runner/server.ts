@@ -24,7 +24,12 @@ import { checkRunnerAccess, runnerAccessRequest, type RunnerAccessCheck } from "
 import { JobRegistry, type RunnerEvent, type RunnerJob } from "./jobs";
 import { runGenerationJob, configureRuntime, fanficStepRunners, isFanficJobInput, nextRunnerJobInput } from "./engine";
 import { FANFIC_STEPS_ON_SERVER_EVENT, fanficWriteSavedFinished } from "../engine/modes/fanfic/batch";
-import { FanficStepQueue, fanficStepsAfterJob, fanficStepsAfterStoppedJob } from "./fanfic-steps";
+import {
+  FanficStepQueue,
+  fanficStepsAfterFailedJob,
+  fanficStepsAfterJob,
+  fanficStepsAfterStoppedJob,
+} from "./fanfic-steps";
 import { sentMediaFromEvents, sentMediaTitle, type SentMediaKind } from "../engine/modes/chat/core/sent-media";
 import { startAutonomousScheduler, type PresenceStatus } from "./autonomous";
 import { PushStore } from "./push-store";
@@ -98,6 +103,7 @@ const LISTED_INPUT_KEYS = [
   "replacesVersion",
   "parentChapter",
   "fanficBatch",
+  "fanficPlanAfterPolish",
   "notes",
   "forCharacterId",
   "impersonate",
@@ -249,10 +255,15 @@ export function createRunnerServer(
         }
       } catch (error) {
         const cancelled = job.controller.signal.aborted;
-        const stoppedSteps = cancelled ? fanficStepsAfterStoppedJob(input, job.events) : null;
-        if (stoppedSteps) {
+        // A failed write a screen follows leaves its steps to that screen.
+        const endSteps = cancelled
+          ? fanficStepsAfterStoppedJob(input, job.events)
+          : registry.followers(job) > 0
+            ? null
+            : fanficStepsAfterFailedJob(input);
+        if (endSteps) {
           registry.push(job, { type: FANFIC_STEPS_ON_SERVER_EVENT });
-          void fanficSteps.run(stoppedSteps);
+          void fanficSteps.run(endSteps);
         }
         if (!cancelled) {
           // The code lets the screen offer the right fix (for example Open Connections for a provider failure).
