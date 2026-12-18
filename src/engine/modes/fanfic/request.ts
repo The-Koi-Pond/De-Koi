@@ -82,6 +82,13 @@ export function defaultFanficRequest(): FanficRequest {
   };
 }
 
+/** True when a request holds nothing beyond the defaults a new form starts with. */
+export function fanficRequestIsBlank(request: FanficRequest): boolean {
+  return (
+    JSON.stringify(normalizeFanficRequest(request)) === JSON.stringify(normalizeFanficRequest(defaultFanficRequest()))
+  );
+}
+
 function text(value: unknown, max: number): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
