@@ -72,6 +72,7 @@ import { buildStoryContinuityContext } from "./story-continuity-context";
 import { memorySearchQuery } from "./memory-search-words";
 import { settleByDeadline } from "./semantic-recall-deadline";
 import { distinctiveMatch, distinctiveTermWeights, queryTermFocus } from "./distinctive-terms";
+import { trimRecalledMemory, type RecallTrimFocus } from "./recall-trim";
 import { epistemicSubjectsForGeneration } from "./epistemic-context";
 import {
   buildBehavioralExamplePool,
@@ -2089,7 +2090,6 @@ const MIN_MEMORY_RECALL_STRONG_LEXICAL_COVERAGE = 0.66;
 const MEMORY_RECALL_DISTINCTIVE_MATCH_WEIGHT = 0.8;
 const DEFAULT_MEMORY_RECALL_READ_BEHIND_MESSAGES = 1;
 const MAX_MEMORY_RECALL_READ_BEHIND_MESSAGES = 100;
-const RECALL_TRUNCATION_MARKER = "\n...[recalled memory truncated]...\n";
 const MEMORY_RECALL_QUERY_STOPWORDS = new Set([
   "about",
   "and",
@@ -2253,17 +2253,12 @@ function memoryVector(memory: JsonRecord, expectedDims?: number): number[] | nul
   return vector.length > 0 ? vector : null;
 }
 
-function truncateRecalledMemory(content: string, tokenBudget: number): string {
-  const maxChars = Math.max(32, tokenBudget * 4);
-  if (content.length <= maxChars) return content;
-  const availableChars = maxChars - RECALL_TRUNCATION_MARKER.length;
-  if (availableChars <= 0) return content.slice(0, maxChars);
-  const headChars = Math.max(16, Math.ceil(availableChars * 0.7));
-  const tailChars = Math.max(16, availableChars - headChars);
-  return `${content.slice(0, headChars).trimEnd()}${RECALL_TRUNCATION_MARKER}${content.slice(-tailChars).trimStart()}`;
-}
-
-function packRecalledMemories(recalled: Array<{ content: string }>, maxContext?: number, requestedBudget?: number) {
+function packRecalledMemories(
+  recalled: Array<{ content: string }>,
+  maxContext?: number,
+  requestedBudget?: number,
+  focus?: RecallTrimFocus,
+) {
   const targetBudget =
     requestedBudget && requestedBudget > 0
       ? Math.floor(requestedBudget)
@@ -2279,7 +2274,7 @@ function packRecalledMemories(recalled: Array<{ content: string }>, maxContext?:
   for (const memory of recalled) {
     const remainingTokens = budgetTokens - estimatedTokens;
     if (remainingTokens < MIN_RECALLED_MEMORY_TOKENS) break;
-    const packed = truncateRecalledMemory(memory.content, Math.min(MAX_RECALLED_MEMORY_TOKENS, remainingTokens));
+    const packed = trimRecalledMemory(memory.content, Math.min(MAX_RECALLED_MEMORY_TOKENS, remainingTokens), focus);
     const packedTokens = estimateTextTokens(packed);
     if (packedTokens <= 0 || packedTokens > remainingTokens) break;
     lines.push(packed);
@@ -2560,7 +2555,11 @@ async function buildMemoryRecallBlock(
 
   const prioritizedRecall = prioritizeMemoryRecallAgainstCharacterMemories(recalled, characterMemoryLines);
   const skippedAttributionItems = attributionForSkippedMemoryRecall(prioritizedRecall.skipped, memories.length);
-  const packed = packRecalledMemories(prioritizedRecall.retained, maxContext, requestedBudget);
+  const packed = packRecalledMemories(prioritizedRecall.retained, maxContext, requestedBudget, {
+    queryFocus,
+    weights: termWeights,
+    tokenize: memoryRecallTokenSet,
+  });
   if (packed.lines.length === 0) {
     return skippedAttributionItems.length > 0 ? { block: null, attributionItems: skippedAttributionItems } : null;
   }
