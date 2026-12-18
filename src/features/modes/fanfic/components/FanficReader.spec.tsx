@@ -271,6 +271,11 @@ describe("FanficReader", () => {
       const streaming = container.querySelector("article[aria-busy='true']")!;
       expect(streaming.textContent).toContain("The lamp flickered and went out.");
       expect(streaming.querySelector("[role='status']")?.textContent).toContain("Polishing: checking continuity…");
+      // A reader who reaches the end of the chapter still sees that it's working, with a Stop there too.
+      expect(streaming.lastElementChild?.textContent).toContain("Polishing this chapter.");
+      const stops = [...streaming.querySelectorAll("button")].filter((button) => button.textContent === "Stop");
+      expect(stops).toHaveLength(2);
+      expect(streaming.lastElementChild?.contains(stops[1]!)).toBe(true);
     });
 
     it("says under the chapter what the polish fixed and what it couldn't", async () => {
