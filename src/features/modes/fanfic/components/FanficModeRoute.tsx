@@ -29,6 +29,7 @@ import {
   nextFanficWrite,
   type FanficWriteArgs,
 } from "../hooks/use-fanfic";
+import { useFanficRequestDraft } from "../hooks/use-fanfic-request-draft";
 import { FanficOutlineReview, FanficPlanning } from "./FanficOutlineView";
 import { FanficVoicesPanel } from "./FanficVoicesPanel";
 import { FanficReader } from "./FanficReader";
@@ -68,6 +69,8 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
   const outlineAbort = useRef<AbortController | null>(null);
   const lastWrite = useRef<FanficWriteArgs>({ kind: "chapter" });
   const stage = fanficStage(state);
+  // A request typed on a new fic but not submitted yet is kept as a draft, so leaving or a reload doesn't lose it.
+  const requestDraft = useFanficRequestDraft(activeChatId);
 
   useEffect(() => {
     if (chat) useChatStore.getState().setActiveChat(chat);
@@ -83,7 +86,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
       chapters.length === 0 &&
       !saveRequest.isPending &&
       (chat.characterIds?.length ?? 0) === 0 &&
-      readFanficDraftRequest(chat.metadata) === null &&
+      !(requestDraft.typed ?? readFanficDraftRequest(chat.metadata) !== null) &&
       fanficPickedLorebookIds(chat.metadata).length === 0,
   );
 
@@ -245,6 +248,8 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
 
   // Planning starts from the effect above once the saved request is back in the chat cache.
   const submitRequest = (value: FanficRequestSubmit) => {
+    // Saving the request clears the draft; a draft save still waiting must not bring it back.
+    requestDraft.cancel();
     outlineAbort.current?.abort();
     outline.reset();
     saveRequest.mutate(value, {
@@ -370,6 +375,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
           submitError={errorText(saveRequest.error, "Couldn't save the request. Try again.")}
           onSubmit={submitRequest}
           onCancel={editingRequest && state?.outline ? () => setEditingRequest(false) : undefined}
+          onRequestChange={state?.request ? undefined : requestDraft.change}
         />
       ) : planning || !state ? (
         <FanficPlanning

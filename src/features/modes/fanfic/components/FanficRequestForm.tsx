@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { BookOpen, BookUser, Feather, Loader2, X } from "lucide-react";
 import { useCharacterSummaries } from "../../../catalog/characters/index";
 import { useConnections } from "../../../catalog/connections/index";
@@ -127,6 +127,8 @@ interface FanficRequestFormProps {
   onSubmit: (value: FanficRequestSubmit) => void;
   /** Shown when editing a request that already has an outline. */
   onCancel?: () => void;
+  /** Called with the request as it changes (not on the first render), so the route can keep a draft of it. */
+  onRequestChange?: (request: FanficRequest) => void;
 }
 
 function characterName(row: { data?: { name?: string } }): string {
@@ -148,8 +150,19 @@ export function FanficRequestForm({
   submitError = null,
   onSubmit,
   onCancel,
+  onRequestChange,
 }: FanficRequestFormProps) {
   const [request, setRequest] = useState<FanficRequest>(initialRequest);
+  const reportedRequest = useRef(request);
+  const onRequestChangeRef = useRef(onRequestChange);
+  useEffect(() => {
+    onRequestChangeRef.current = onRequestChange;
+  }, [onRequestChange]);
+  useEffect(() => {
+    if (reportedRequest.current === request) return;
+    reportedRequest.current = request;
+    onRequestChangeRef.current?.(request);
+  }, [request]);
   const [connectionId, setConnectionId] = useState<string | null>(initialConnectionId);
   const [characterIds, setCharacterIds] = useState<string[]>(initialCharacterIds);
   const [lorebookIds, setLorebookIds] = useState<string[]>(initialLorebookIds);
