@@ -80,8 +80,42 @@ export type GenerateArgs = GenerationReplayInput & {
   connectionId?: string | null;
   message?: string;
   onUserMessageAccepted?: () => void;
+  /** Called once the request is accepted and starts (not when it is refused because another one is running). */
+  onStarted?: () => void;
   [key: string]: unknown;
 };
+
+/** The request fields Retry may replay; the message, attachments and callbacks never go with it. */
+const RETRY_REQUEST_KEYS = [
+  "connectionId",
+  "regenerateMessageId",
+  "forCharacterId",
+  "generationGuide",
+  "generationGuideSource",
+  "impersonate",
+  "impersonatePresetId",
+  "impersonateConnectionId",
+  "impersonateBlockAgents",
+  "impersonatePromptTemplate",
+] as const;
+
+function argsHaveUserMessage(args: GenerateArgs): boolean {
+  return readString(args.message).trim().length > 0 || (Array.isArray(args.attachments) && args.attachments.length > 0);
+}
+
+/**
+ * What Retry should redo after `args` failed: its own request fields, once nothing of the user's is left to send (no
+ * message went with it, or the message was already saved). Null when the user's message never got saved: it is back
+ * in the message box and Retry sends it again.
+ */
+function generationRetryRequest(args: GenerateArgs, userMessageSaved: boolean): Record<string, unknown> | null {
+  if (argsHaveUserMessage(args) && !userMessageSaved) return null;
+  const request: Record<string, unknown> = {};
+  for (const key of RETRY_REQUEST_KEYS) {
+    if (args[key] !== undefined) request[key] = args[key];
+  }
+  return request;
+}
 
 type QueryClient = ReturnType<typeof useQueryClient>;
 type GenerationStreamFactory = (args: GenerateArgs, signal: AbortSignal) => AsyncGenerator<StreamEvent>;
@@ -138,9 +172,17 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-function showGenerationFailureToast(message: string, providerIssue: boolean): void {
+/** The toast's second line: what happened to the user's message, if one went with the request. */
+function generationFailureDescription(userMessage: boolean, userMessageSaved: boolean): string {
+  if (!userMessage) return "Use Retry to try again.";
+  return userMessageSaved
+    ? "Your message was saved. Use Retry to ask for the reply again."
+    : "Your message was kept. Use Retry to send it again.";
+}
+
+function showGenerationFailureToast(message: string, providerIssue: boolean, description: string): void {
   toast.error(message || "Generation failed", {
-    description: "Your message was kept. Use Retry to send it again.",
+    description,
     duration: 10_000,
     ...(providerIssue ? { action: { label: "Open Connections", onClick: openConnectionsPanel } } : {}),
   });
@@ -1390,7 +1432,7 @@ export async function runGenerationWithUi(
 ): Promise<boolean> {
   const chatId = args.chatId;
   const nextTurnStreamFactory = options.nextTurnStreamFactory ?? streamFactory;
-  const { onUserMessageAccepted, ...streamArgs } = args;
+  const { onUserMessageAccepted, onStarted, ...streamArgs } = args;
   const regenerateMessageId = readString(args.regenerateMessageId).trim() || null;
   const requestedCharacterId = readString(args.forCharacterId).trim() || null;
   if (activeGenerateLocks.has(chatId)) {
@@ -1432,10 +1474,12 @@ export async function runGenerationWithUi(
     activeGenerateLocks.delete(chatId);
   }
   if (!controller) return false;
+  onStarted?.();
 
   let received = "";
   let turnFinished = false;
   let receivedAnyContent = false;
+  let userMessageSaved = false;
   let receivedTurnContent = false;
   let receivedThinking = false;
   let visibleStreamText = "";
@@ -1797,7 +1841,10 @@ export async function runGenerationWithUi(
             if (event.type === "user_message") await flushLiveGenerationBuffers();
             upsertCachedMessage(queryClient, chatId, event.data);
             scheduleChatQueryRefresh(queryClient, chatId);
-            if (event.type === "user_message") onUserMessageAccepted?.();
+            if (event.type === "user_message") {
+              userMessageSaved = true;
+              onUserMessageAccepted?.();
+            }
             if (event.type !== "user_message") releaseForegroundGenerationUi();
             drainAgentResultEffects();
           }
@@ -2018,11 +2065,18 @@ export async function runGenerationWithUi(
       const message = errorMessage(error);
       const toastMessage = generationFailureToastMessage(args, message);
       const providerIssue = isProviderFailure(error);
-      useChatStore
-        .getState()
-        .setGenerationFailure(chatId, { message: toastMessage, failedAt: Date.now(), providerIssue });
+      useChatStore.getState().setGenerationFailure(chatId, {
+        message: toastMessage,
+        failedAt: Date.now(),
+        providerIssue,
+        retryRequest: generationRetryRequest(args, userMessageSaved),
+      });
       dispatchGenerationFailureEvent(chatId, toastMessage);
-      showGenerationFailureToast(toastMessage, providerIssue);
+      showGenerationFailureToast(
+        toastMessage,
+        providerIssue,
+        generationFailureDescription(argsHaveUserMessage(args), userMessageSaved),
+      );
       if (typeof error === "object" && error !== null) reportedGenerationFailures.add(error);
     }
     throw error;

@@ -114,4 +114,74 @@ describe("useGenerate regeneration", () => {
       expect.objectContaining({ message: "The model connection timed out." }),
     );
   });
+
+  describe("what Retry redoes after a failure", () => {
+    function failAfter(events: StreamEvent[]) {
+      queryClient.setQueryData(chatKeys.detail("chat-1"), { id: "chat-1", mode: "roleplay", metadata: {} } as Chat);
+      mocks.startGeneration.mockImplementation(async function* () {
+        yield* events;
+        throw new Error("No response.");
+      });
+      act(() => {
+        root?.render(
+          <QueryClientProvider client={queryClient}>
+            <Harness />
+          </QueryClientProvider>,
+        );
+      });
+    }
+    const failure = () => useChatStore.getState().generationFailures.get("chat-1");
+
+    it("records a failed guided regenerate's own request, and says it started", async () => {
+      failAfter([]);
+      const onStarted = vi.fn();
+      await act(async () => {
+        await generate?.({
+          chatId: "chat-1",
+          connectionId: null,
+          regenerateMessageId: "assistant-1",
+          forCharacterId: "char-1",
+          generationGuide: "Make it shorter.",
+          generationGuideSource: "guide",
+          onStarted,
+        }).catch(() => undefined);
+      });
+      expect(onStarted).toHaveBeenCalledOnce();
+      expect(failure()?.retryRequest).toEqual({
+        connectionId: null,
+        regenerateMessageId: "assistant-1",
+        forCharacterId: "char-1",
+        generationGuide: "Make it shorter.",
+        generationGuideSource: "guide",
+      });
+    });
+
+    it("sends the box again when the user's message never got saved", async () => {
+      failAfter([]);
+      await act(async () => {
+        await generate?.({ chatId: "chat-1", connectionId: null, message: "Hello there." }).catch(() => undefined);
+      });
+      expect(failure()?.retryRequest).toBeNull();
+    });
+
+    it("asks for the reply again once the user's message was saved", async () => {
+      failAfter([
+        { type: "user_message", data: { id: "user-1", chatId: "chat-1", role: "user", content: "Hello there." } },
+      ] as StreamEvent[]);
+      await act(async () => {
+        await generate?.({ chatId: "chat-1", connectionId: null, message: "Hello there." }).catch(() => undefined);
+      });
+      expect(failure()?.retryRequest).toEqual({ connectionId: null });
+    });
+
+    it("doesn't start, or say it started, while another reply runs", async () => {
+      const onStarted = vi.fn();
+      useChatStore.getState().abortControllers.set("chat-1", new AbortController());
+      failAfter([]);
+      await act(async () => {
+        await generate?.({ chatId: "chat-1", connectionId: null, onStarted });
+      });
+      expect(onStarted).not.toHaveBeenCalled();
+    });
+  });
 });

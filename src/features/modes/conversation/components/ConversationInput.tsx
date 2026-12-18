@@ -32,6 +32,8 @@ import {
   attachmentTooLargeMessage,
   attachmentUnreadableMessage,
   commandFailureMessage,
+  GENERATION_GUIDE_USED_EVENT,
+  type GenerationGuideUsedDetail,
   sendFailureMessage,
   translationFallbackMessage,
 } from "../../shared/chat-ui/index";
@@ -1622,6 +1624,39 @@ export function ConversationInput({
     [activeChatId, quoteFormat, setInputDraft, syncInputState],
   );
 
+  /** Retry on the failure notice: redo the request that failed, or send the box again when that message never saved. */
+  const handleRetryFailure = useCallback(
+    (retryRequest: Readonly<Record<string, unknown>> | null) => {
+      if (!activeChatId) return;
+      if (!retryRequest) {
+        void handleSend();
+        return;
+      }
+      void generate({ ...retryRequest, chatId: activeChatId }).catch((error: unknown) => {
+        // useGenerate already showed what went wrong; only report what it didn't.
+        if (!isReportedGenerationFailure(error) && !isAbortError(error)) {
+          toast.error(toUserMessage(error, { fallback: "Couldn't retry the reply. Try again." }));
+        }
+      });
+    },
+    [activeChatId, generate, handleSend],
+  );
+
+  // A guided regenerate that started used the box's text as its guide: clear it, unless it was edited since.
+  useEffect(() => {
+    const onGuideUsed = (event: Event) => {
+      const detail = (event as CustomEvent<GenerationGuideUsedDetail>).detail;
+      const el = textareaRef.current;
+      if (!el || !activeChatId || detail?.chatId !== activeChatId || el.value.trim() !== detail.text) return;
+      el.value = "";
+      el.style.height = "auto";
+      syncInputState("");
+      clearInputDraft(activeChatId);
+    };
+    window.addEventListener(GENERATION_GUIDE_USED_EVENT, onGuideUsed);
+    return () => window.removeEventListener(GENERATION_GUIDE_USED_EVENT, onGuideUsed);
+  }, [activeChatId, clearInputDraft, syncInputState]);
+
   const renderAttachButton = () => (
     <button
       onClick={() => fileInputRef.current?.click()}
@@ -1670,7 +1705,7 @@ export function ConversationInput({
         </div>
       )}
 
-      <GenerationFailureNotice chatId={activeChatId} onRetry={() => void handleSend()} />
+      <GenerationFailureNotice chatId={activeChatId} onRetry={handleRetryFailure} />
 
       {/* @mention autocomplete */}
       {mentionCompletions.length > 0 && (
