@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { storageApi } from "../../../../../shared/api/storage-api";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
 import { useAgentStore } from "../../../../../shared/stores/agent.store";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
@@ -50,6 +51,7 @@ describe("useChatTimelineActions", () => {
       ) => Promise<void>)
     | null;
   let branch: ((messageId: string) => void | Promise<void>) | null;
+  let edit: ((messageId: string, content: string) => Promise<void>) | null;
   let retryAgent:
     | ((
         agentType: string,
@@ -66,6 +68,7 @@ describe("useChatTimelineActions", () => {
     regenerate = null;
     branch = null;
     retryAgent = null;
+    edit = null;
     mocks.generate.mockResolvedValue(true);
     mocks.branchMutateAsync.mockResolvedValue({ id: "branched-chat" });
     useChatStore.getState().reset();
@@ -81,6 +84,7 @@ describe("useChatTimelineActions", () => {
       regenerate = actions.handleRegenerate;
       branch = actions.handleBranch;
       retryAgent = actions.handleRetryAgent;
+      edit = actions.handleEdit;
       return null;
     }
 
@@ -100,6 +104,19 @@ describe("useChatTimelineActions", () => {
     useChatStore.getState().reset();
     useAgentStore.getState().setProcessing(false);
     vi.clearAllMocks();
+  });
+
+  it("rejects a failed edit save so the editor keeps the typed text open", async () => {
+    const saveError = new Error("connection lost");
+    const updateSpy = vi.spyOn(storageApi, "updateChatMessage").mockRejectedValueOnce(saveError);
+
+    await act(async () => {
+      await expect(edit?.("message-1", "my edited text")).rejects.toBe(saveError);
+    });
+
+    expect(updateSpy).toHaveBeenCalledWith("message-1", { content: "my edited text" });
+    expect(mocks.toastError).toHaveBeenCalledTimes(1);
+    updateSpy.mockRestore();
   });
 
   it("regenerates the explicitly owning chat instead of stale ambient chat state", async () => {

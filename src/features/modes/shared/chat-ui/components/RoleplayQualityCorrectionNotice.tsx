@@ -68,6 +68,8 @@ export function RoleplayQualityCorrectionNotice({
               setRestoring(true);
               try {
                 await onEdit?.(messageId, original);
+              } catch {
+                // onEdit already told the user the save failed; the reply keeps its fixed text.
               } finally {
                 setRestoring(false);
               }

@@ -659,17 +659,15 @@ export function useChatTimelineActions({
   );
 
   const handleEdit = useCallback(
-    (messageId: string, content: string) => {
+    async (messageId: string, content: string) => {
       const formattedContent = formatTextQuotes(content, quoteFormat);
-      updateMessageRef.current.mutate(
-        { messageId, content: formattedContent },
-        {
-          onError: (error) => {
-            toast.error(toUserMessage(error, { fallback: "Couldn't save your edit. Try again." }));
-          },
-        },
-      );
-      return Promise.resolve();
+      try {
+        await updateMessageRef.current.mutateAsync({ messageId, content: formattedContent });
+      } catch (error) {
+        // Rethrow so the editor stays open with the typed text and shows its own error.
+        toast.error(toUserMessage(error, { fallback: "Couldn't save your edit. Try again." }));
+        throw error;
+      }
     },
     [quoteFormat, updateMessageRef],
   );
