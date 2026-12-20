@@ -149,8 +149,18 @@ pub(super) async fn update_memory(
 ) -> AppResult<Value> {
     match scope_type {
         "character" => {
-            let updated =
-                canonical_memory::update_memory(state, memory_id, json!({ "content": content }))?;
+            let mut patch = json!({ "content": content });
+            // An edited memory is the user's own wording, so it no longer expires.
+            let mut payload = canonical_memory::get_memory(state, memory_id)?["payload"].clone();
+            if let Some(fields) = payload.as_object_mut() {
+                if fields.contains_key("expiresAt") {
+                    fields.remove("expiresAt");
+                    fields.insert("lifespan".to_string(), json!("lasting"));
+                    fields.insert("lifespanSource".to_string(), json!("user"));
+                    patch["payload"] = payload;
+                }
+            }
+            let updated = canonical_memory::update_memory(state, memory_id, patch)?;
             canonical_memory::rebuild_memory_lexical_index(
                 state,
                 json!({

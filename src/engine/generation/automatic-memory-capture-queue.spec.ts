@@ -1943,4 +1943,135 @@ describe("automatic memory capture reasons on the reply", () => {
     );
     expect(captureExtra(harness)?.report).toEqual(expect.objectContaining({ skippedTotal: 1, skipped }));
   });
+
+  describe("memories that expire", () => {
+    const tired = {
+      kind: "scene_event",
+      content: "{{user}} said {{user}}'s cat Miso is asleep.",
+      confidence: 0.95,
+      evidence: "explicit_exchange",
+      sourceMessageIds: ["user-1", "assistant-1"],
+      lifespan: "passing",
+    };
+    const stored = (id: string, payload: JsonRecord, overrides: JsonRecord = {}): JsonRecord => ({
+      id,
+      kind: "fact",
+      status: "active",
+      scope: { kind: "character", id: "char-1" },
+      content: `${id} memory.`,
+      confidence: 0.9,
+      provenance: { sourceChatId: "chat-1", messageIds: ["old"] },
+      title: null,
+      tags: ["automatic"],
+      payload: { automatic: true, ...payload },
+      createdAt: "2025-12-01T00:00:00.000Z",
+      updatedAt: "2025-12-01T00:00:00.000Z",
+      ...overrides,
+    });
+    const over = { lifespan: "passing", expiresAt: "2025-12-31T00:00:00.000Z" };
+    const capture = async (
+      harness: ReturnType<typeof queueStorage>,
+      memories: unknown[],
+      now = "2026-01-01T00:04:00.000Z",
+    ) => {
+      const prompts: string[] = [];
+      const llm = passingValueReviewLlm(async (request) => {
+        prompts.push(request.messages.map((entry) => entry.content).join("\n"));
+        if (prompts.length > 1)
+          return JSON.stringify({ verdicts: memories.map((_m, index) => ({ index, faithful: true })) });
+        return JSON.stringify({ memories });
+      });
+      await processAutomaticMemoryCaptureQueue({ storage: harness.storage, llm }, { now });
+      return prompts[0] ?? "";
+    };
+
+    it("saves a passing memory with its expiry, counted from when it was said", async () => {
+      const harness = queueStorage();
+      await harness.enqueue();
+      const prompt = await capture(harness, [tired]);
+
+      expect([...harness.canonicalMemories.values()]).toEqual([
+        expect.objectContaining({
+          status: "active",
+          payload: expect.objectContaining({ lifespan: "passing", expiresAt: "2026-01-04T00:01:00.000Z" }),
+        }),
+      ]);
+      expect(prompt).toContain("Allowed lifespans: lasting, dated, passing.");
+    });
+
+    it("works out the day in the user's time zone", async () => {
+      const harness = queueStorage();
+      await enqueueAutomaticMemoryCaptureJob(harness.storage, {
+        chat: { id: "chat-1", mode: "conversation" },
+        characters: [{ id: "char-1" }],
+        savedUserMessage: harness.messages.get("user-1"),
+        savedAssistantMessage: harness.messages.get("assistant-1"),
+        timeZone: "America/New_York",
+      });
+      expect(await capture(harness, [], "2099-01-01T00:00:00.000Z")).toContain("written on Wednesday 2025-12-31");
+    });
+
+    it("offers no dates in a story", async () => {
+      const harness = queueStorage({ chat: { id: "chat-1", mode: "roleplay" } });
+      await harness.enqueue();
+      const prompt = await capture(harness, [{ ...tired, lifespan: "dated", expiresOn: "2026-01-02" }]);
+      expect(prompt).toContain("Allowed lifespans: lasting, passing.");
+      expect([...harness.canonicalMemories.values()][0]?.payload).toMatchObject({ lifespan: "lasting" });
+    });
+
+    it("saves a capture that ran too late as already expired", async () => {
+      const harness = queueStorage();
+      await harness.enqueue();
+      await capture(harness, [tired], "2026-02-01T00:00:00.000Z");
+      expect([...harness.canonicalMemories.values()]).toEqual([
+        expect.objectContaining({ status: "stale", payload: expect.objectContaining({ staleReason: "expired" }) }),
+      ]);
+    });
+
+    it("puts away expired memories and hides them from the extractor, leaving the rest alone", async () => {
+      const harness = queueStorage();
+      const rows = [
+        stored("over", over),
+        stored("lasting", {}),
+        stored("pinned", over, { status: "pinned" }),
+        stored("later", { ...over, expiresAt: "2026-06-01T00:00:00.000Z" }),
+      ];
+      for (const row of rows) harness.canonicalMemories.set(String(row.id), row);
+      await harness.enqueue();
+      const prompt = await capture(harness, []);
+
+      expect(harness.canonicalMemories.get("over")).toMatchObject({
+        status: "stale",
+        payload: { automatic: true, ...over, staleReason: "expired" },
+      });
+      for (const row of rows.slice(1)) expect(harness.canonicalMemories.get(String(row.id))).toBe(row);
+      expect(prompt).not.toContain("over memory.");
+      expect(prompt).toContain("lasting memory.");
+    });
+
+    it("leaves an open scene's moments until the scene ends", async () => {
+      const harness = queueStorage();
+      const baseGet = harness.storage.get.bind(harness.storage);
+      harness.storage.get = (async (entity: StorageEntity, id: string) =>
+        entity === "chats" ? { id, metadata: { sceneStatus: "active" } } : baseGet(entity, id)) as never;
+      harness.canonicalMemories.set("over", stored("over", over));
+      await harness.enqueue();
+      await capture(harness, []);
+      expect(harness.canonicalMemories.get("over")).toMatchObject({ status: "active" });
+    });
+
+    it("still saves new memories when putting old ones away fails", async () => {
+      const harness = queueStorage();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      harness.canonicalMemories.set("over", stored("over", over));
+      (harness.storage as { updateMemoryCaptureMemory: unknown }).updateMemoryCaptureMemory = async () => {
+        throw new Error("disk full");
+      };
+      await harness.enqueue();
+      await capture(harness, [tired]);
+      expect([...harness.canonicalMemories.values()].some((row) => String(row.content).includes("Miso"))).toBe(true);
+      expect(warn).toHaveBeenCalled();
+      warn.mockRestore();
+    });
+  });
 });

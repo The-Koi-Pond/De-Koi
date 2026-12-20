@@ -23,6 +23,12 @@ import { memorySearchQuery } from "./memory-search-words";
 import { settleByDeadline } from "./semantic-recall-deadline";
 import { isStoryProjectionMemory } from "./story-projections";
 import {
+  isMemoryExpired,
+  memoryBelongsInChats,
+  memoryLifespan,
+  memorySourceChatIds,
+} from "../entities/memory-lifespan";
+import {
   distinctiveMatch,
   distinctiveTermWeights,
   queryTermFocus,
@@ -526,6 +532,39 @@ function truncateForTokens(text: string, budgetTokens: number): string {
   return `${text.slice(0, Math.max(0, maxChars - 4)).trimEnd()}...`;
 }
 
+// Where this reply is being written, for memories that belong to one place: the chat, plus the scene it opened or
+// the chat its scene came from.
+function currentChatIds(chat: JsonRecord): Set<string> {
+  const meta = parseRecord(chat.metadata);
+  return new Set(
+    [chat.id, meta.sceneOriginChatId, meta.sceneChatId, meta.activeSceneChatId]
+      .map((id) => readString(id).trim())
+      .filter(Boolean),
+  );
+}
+
+function recallableNow(memory: CanonicalMemoryRecord, chat: JsonRecord, now: number): boolean {
+  if (!memoryBelongsInChats(memory, currentChatIds(chat))) return false;
+  if (!isMemoryExpired(memory, now)) return true;
+  // An open scene's moments last as long as the scene does, however slowly it is played.
+  return (
+    memoryLifespan(memory) === "passing" &&
+    readString(parseRecord(chat.metadata).sceneStatus).trim() === "active" &&
+    memorySourceChatIds(memory).includes(readString(chat.id).trim())
+  );
+}
+
+// A memory about one moment or one day says when, so the model can tell last night from last month.
+function memoryDateNote(memory: CanonicalMemoryRecord): string {
+  const lifespan = memoryLifespan(memory);
+  if (lifespan === "lasting") return "";
+  const payload = parseRecord(memory.payload);
+  const saidOn = readString(payload.saidOn).trim();
+  const expiresOn = readString(payload.expiresOn).trim();
+  const notes = [saidOn && `said ${saidOn}`, lifespan === "dated" && expiresOn && `for ${expiresOn}`].filter(Boolean);
+  return notes.length > 0 ? ` (${notes.join(", ")})` : "";
+}
+
 function formatMemoryLine(
   candidate: CanonicalMemoryCandidate,
   budgetTokens?: number,
@@ -538,8 +577,10 @@ function formatMemoryLine(
   const framedContent = candidate.epistemicAccess?.classified
     ? formatEpistemicMemory(promptContent, candidate.epistemicAccess.decisions)
     : promptContent;
-  const content = budgetTokens ? truncateForTokens(framedContent, Math.max(1, budgetTokens - 2)) : framedContent;
-  return `- ${prefix}${content}`;
+  const dateNote = memoryDateNote(candidate.memory);
+  const contentBudget = budgetTokens ? Math.max(1, budgetTokens - 2 - estimateTextTokens(dateNote)) : 0;
+  const content = contentBudget ? truncateForTokens(framedContent, contentBudget) : framedContent;
+  return `- ${prefix}${content}${dateNote}`;
 }
 
 function packCanonicalMemories(
@@ -740,7 +781,13 @@ export async function buildCanonicalMemoryContext(
   }
   // Episodes and arcs reach the prompt only through Story Continuity, which keeps them out of the raw
   // window and dedupes them; here they would also eat the atomic-memory budget.
-  const validRows = rows.filter((row) => validMemoryRecord(row.memory) && !isStoryProjectionMemory(row.memory));
+  const now = Date.now();
+  const validRows = rows.filter(
+    (row) =>
+      validMemoryRecord(row.memory) &&
+      !isStoryProjectionMemory(row.memory) &&
+      recallableNow(row.memory, input.chat, now),
+  );
   const termWeights = distinctiveTermWeights([
     ...new Map(validRows.map((row) => [row.memory.id, memoryTokens(row.memory)])).values(),
     ...chatWordSets(input.storedMessages, input.latestUserInput),

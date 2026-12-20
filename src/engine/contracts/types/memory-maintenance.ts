@@ -28,6 +28,8 @@ export interface MemoryCleanupSource {
   pinned: boolean;
   userEdited: boolean;
   automaticLineage: boolean;
+  /** Has an expiry date. Cleanup leaves it alone: merging it into a lasting memory would make it permanent. */
+  expires?: boolean;
   embedding?: number[];
 }
 

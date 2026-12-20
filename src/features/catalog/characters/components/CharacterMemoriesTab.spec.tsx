@@ -22,6 +22,11 @@ const hookMocks = vi.hoisted(() => ({
   },
   invalidateMemories: vi.fn(async () => undefined),
   recoveryProps: null as Record<string, unknown> | null,
+  proposals: [] as unknown[],
+}));
+
+vi.mock("../../../../engine/generation/memory-lifespan-review", () => ({
+  proposeMemoryLifespans: async () => hookMocks.proposals,
 }));
 
 vi.mock("../hooks/use-character-memories", () => ({
@@ -293,5 +298,93 @@ describe("CharacterMemoriesTab manual entry", () => {
     expect(hookMocks.recoveryProps?.targets).toEqual([
       { store: "canonical", scope: { kind: "character", id: "char-1" } },
     ]);
+  });
+
+  describe("memories that expire", () => {
+    const passing = (id: string, content: string, expiresAt: string, overrides: Record<string, unknown> = {}) => ({
+      ...hookMocks.memories[0],
+      id,
+      content,
+      payload: { automatic: true, lifespan: "passing", expiresAt },
+      ...overrides,
+    });
+    const article = (text: string) =>
+      Array.from(container!.querySelectorAll("article")).find((row) => row.textContent?.includes(text));
+    const choose = (value: string) =>
+      act(() => {
+        const select = container!.querySelector("select")!;
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+
+    it("shows expired memories only under Expired, and restores one for good", async () => {
+      hookMocks.memories = [
+        passing("unswept", "Rook is tired.", "2026-01-01T00:00:00.000Z"),
+        passing("swept", "Rook is cold.", "2026-01-01T00:00:00.000Z", {
+          status: "stale",
+          payload: {
+            automatic: true,
+            lifespan: "passing",
+            expiresAt: "2026-01-01T00:00:00.000Z",
+            staleReason: "expired",
+          },
+        }),
+        passing("edited", "Rook is loud.", "2026-01-01T00:00:00.000Z", {
+          status: "stale",
+          payload: { automatic: true, staleReason: "source_message_edited" },
+        }),
+      ];
+      renderTab();
+      expect(container!.querySelectorAll("article")).toHaveLength(0);
+      choose("expired");
+      expect(article("Rook is tired.")).toBeTruthy();
+      expect(article("Rook is cold.")).toBeTruthy();
+      expect(article("Rook is loud.")).toBeFalsy();
+
+      const restore = Array.from(article("Rook is cold.")!.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Restore",
+      );
+      await act(async () => restore?.click());
+      expect(hookMocks.updateMemory.mutateAsync).toHaveBeenCalledWith({
+        memoryId: "swept",
+        patch: { status: "active", payload: { automatic: true, lifespan: "lasting", lifespanSource: "user" } },
+      });
+    });
+
+    it("keeps a passing memory forever", async () => {
+      hookMocks.memories = [passing("soon", "Rook is tired.", "2999-01-01T00:00:00.000Z"), hookMocks.memories[0]!];
+      renderTab();
+      expect(article("Rook is tired.")?.textContent).toContain("Passing moment · expires");
+      expect(article("brass key")?.querySelector('[aria-label="Keep forever"]')).toBeNull();
+      const keep = article("Rook is tired.")!.querySelector<HTMLButtonElement>('[aria-label="Keep forever"]');
+      await act(async () => keep?.click());
+      expect(hookMocks.updateMemory.mutateAsync).toHaveBeenCalledWith({
+        memoryId: "soon",
+        patch: { status: "active", payload: { automatic: true, lifespan: "lasting", lifespanSource: "user" } },
+      });
+    });
+
+    it("changes only the older memories that are ticked", async () => {
+      const tired = { ...hookMocks.memories[0], id: "old-tired", content: "Rook is tired." };
+      const cold = { ...hookMocks.memories[0], id: "old-cold", content: "Rook is cold." };
+      hookMocks.memories = [tired, cold];
+      const payload = { automatic: true, lifespan: "passing", expiresAt: "2026-01-01T00:00:00.000Z" };
+      hookMocks.proposals = [tired, cold].map((memory) => ({ memory, lifespan: "passing", payload }));
+      renderTab();
+      const button = (label: string) =>
+        Array.from(container!.querySelectorAll("button")).find((entry) => entry.textContent?.trim() === label);
+      await act(async () => button("Look now")?.click());
+      expect(hookMocks.updateMemory.mutateAsync).not.toHaveBeenCalled();
+      const row = Array.from(container!.querySelectorAll("label")).find((entry) =>
+        entry.textContent?.includes("Rook is cold."),
+      );
+      act(() => row!.querySelector("input")!.click());
+      await act(async () => button("Let 1 expire")?.click());
+      expect(hookMocks.updateMemory.mutateAsync).toHaveBeenCalledTimes(1);
+      expect(hookMocks.updateMemory.mutateAsync).toHaveBeenCalledWith({
+        memoryId: "old-cold",
+        patch: { status: "stale", payload: { ...payload, staleReason: "expired" } },
+      });
+    });
   });
 });

@@ -656,8 +656,20 @@ pub(crate) fn update_memory_with_edges(
             Ok(updated)
         },
     )?;
-    enqueue_canonical_memory_maintenance(state, &updated)?;
+    if !put_away_as_expired(&updated) {
+        enqueue_canonical_memory_maintenance(state, &updated)?;
+    }
     Ok(updated)
+}
+
+/// An expired memory leaves recall and cleanup, so there is nothing new for cleanup's model to compare.
+fn put_away_as_expired(memory: &Value) -> bool {
+    read_string(memory.get("status")) == "stale"
+        && memory
+            .get("payload")
+            .and_then(|payload| payload.get("staleReason"))
+            .and_then(Value::as_str)
+            == Some("expired")
 }
 
 fn enqueue_canonical_memory_maintenance(state: &AppState, memory: &Value) -> AppResult<()> {
@@ -2278,6 +2290,52 @@ mod tests {
         assert!(
             ids(&query_memories(&state, json!({ "memoryIds": ["old-belief"] })).unwrap())
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn expiring_a_memory_keeps_its_edges_and_queues_no_cleanup() {
+        let state = test_state("expire");
+        seed_memory(&state, "memory-1", "chat", "chat-1", "active");
+        let edge = crate::storage_commands::knowledge_edges::upsert_edge(&state, json!({
+            "memoryId": "memory-1",
+            "holder": { "kind": "character", "id": "alice" },
+            "stance": "believes",
+            "status": "active",
+            "provenance": [{ "kind": "user_edit", "author": "user", "messageIds": [], "createdAt": "2026-08-30T12:00:00.000Z" }]
+        })).unwrap();
+        for job in state.storage.list("memory-maintenance-jobs").unwrap() {
+            state
+                .storage
+                .delete("memory-maintenance-jobs", job["id"].as_str().unwrap())
+                .unwrap();
+        }
+
+        let expired = update_memory(
+            &state,
+            "memory-1",
+            json!({ "status": "stale", "payload": { "staleReason": "expired" } }),
+        )
+        .unwrap();
+        assert_eq!(expired["status"], json!("stale"));
+        assert!(state
+            .storage
+            .list("memory-maintenance-jobs")
+            .unwrap()
+            .is_empty());
+        assert!(ids(&query_memory_index(&state, json!({})).unwrap()).is_empty());
+
+        update_memory(&state, "memory-1", json!({ "status": "active" })).unwrap();
+        assert_eq!(
+            state
+                .storage
+                .get(
+                    crate::storage_commands::knowledge_edges::COLLECTION,
+                    edge["id"].as_str().unwrap()
+                )
+                .unwrap()
+                .unwrap()["status"],
+            json!("active")
         );
     }
 

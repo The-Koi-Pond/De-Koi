@@ -8,6 +8,7 @@ import type {
   MemoryCleanupSource,
   MemoryCleanupTarget,
 } from "../contracts/types/memory-maintenance";
+import { isMemoryCleanupEligible } from "../entities/memory-maintenance";
 import {
   canonicalMemoryCleanupSource,
   chatMemoryCleanupSource,
@@ -234,10 +235,7 @@ function boundedClarityFingerprints(existing: string[], additions: string[]): st
 }
 
 function eligibleSources(sources: MemoryCleanupSource[]): MemoryCleanupSource[] {
-  return sources.filter(
-    (source) =>
-      Boolean(source.id && source.content.trim()) && (source.status === "active" || source.status === "pinned"),
-  );
+  return sources.filter((source) => Boolean(source.id && source.content.trim()) && isMemoryCleanupEligible(source));
 }
 
 function scopeKey(scope: MemoryCleanupTarget["scope"]): string {

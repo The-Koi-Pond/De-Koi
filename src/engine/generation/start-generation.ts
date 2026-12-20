@@ -2707,6 +2707,7 @@ async function enqueueAutomaticMemoryCaptureSafely(
   savedUserMessage: unknown,
   savedAssistantMessage: unknown,
   connection: JsonRecord,
+  input: StartGenerationInput,
 ): Promise<void> {
   if (
     !deps.storage.previewChatMemoryCapture ||
@@ -2721,6 +2722,7 @@ async function enqueueAutomaticMemoryCaptureSafely(
       characters,
       savedUserMessage,
       savedAssistantMessage,
+      timeZone: resolveGenerationPromptTimeZone(chat, input) ?? null,
       connectionId: readString(connection.id).trim() || null,
       model: readString(connection.model).trim() || null,
     });
@@ -6290,6 +6292,7 @@ async function* startGenerationImpl(
             internalOptions.memoryCaptureUserMessage ?? savedUserMessage,
             latestSaved,
             connection,
+            input,
           );
           await enqueueStoryConsolidationSafely(deps, chat, connection);
           if (!summaryQueued) scheduleConversationSummaryBackgroundAfterSavedAssistant(deps, chat, input, connection);
@@ -6618,6 +6621,7 @@ async function* startGenerationImpl(
           internalOptions.memoryCaptureUserMessage ?? savedUserMessage,
           saved,
           connection,
+          input,
         );
         await enqueueStoryConsolidationSafely(deps, chat, connection);
         if (!summaryQueued) scheduleConversationSummaryBackgroundAfterSavedAssistant(deps, chat, input, connection);

@@ -1,6 +1,7 @@
 import type { ChatMemoryChunk } from "../contracts/types/chat";
 import type { CanonicalMemoryInput, CanonicalMemoryRecord, MemoryScope } from "../contracts/types/memory";
 import type { MemoryCleanupScope, MemoryCleanupSource } from "../contracts/types/memory-maintenance";
+import { memoryLifespan } from "./memory-lifespan";
 
 function chatMemoryCleanupOrigin(memory: ChatMemoryChunk): MemoryCleanupSource["origin"] {
   if (memory.source === "memory_cleanup") return "cleanup";
@@ -127,6 +128,7 @@ export function canonicalMemoryCleanupSource(memory: CanonicalMemoryRecord): Mem
     pinned: memory.status === "pinned",
     userEdited: payload.userEdited === true || (origin === "manual" && !isCleanupReplacement(payload)),
     automaticLineage: canonicalAutomaticLineage(origin, payload),
+    ...(memoryLifespan(memory) === "lasting" ? {} : { expires: true }),
   };
 }
 
