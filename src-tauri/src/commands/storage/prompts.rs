@@ -782,6 +782,7 @@ pub(crate) async fn embed_text(connection: &Value, model: &str, text: &str) -> A
     match provider {
         "openai_chatgpt" => Err(openai_chatgpt_embedding_error()),
         "claude_subscription" => Err(claude_subscription_embedding_error()),
+        "google_ai_plan" => Err(google_ai_plan_embedding_error()),
         "google" | "google_vertex" => embed_google(connection, model, text).await,
         "ollama" => embed_ollama(connection, model, text).await,
         _ => embed_openai_compatible(connection, model, text).await,
@@ -811,6 +812,7 @@ pub(crate) async fn embed_texts(
     match provider {
         "openai_chatgpt" => Err(openai_chatgpt_embedding_error()),
         "claude_subscription" => Err(claude_subscription_embedding_error()),
+        "google_ai_plan" => Err(google_ai_plan_embedding_error()),
         "google" | "google_vertex" | "ollama" => {
             let mut out = Vec::with_capacity(texts.len());
             for text in texts {
@@ -825,6 +827,12 @@ pub(crate) async fn embed_texts(
 fn openai_chatgpt_embedding_error() -> AppError {
     AppError::invalid_input(
         "OpenAI (ChatGPT) does not support embeddings through Codex auth. Configure a separate embedding connection.",
+    )
+}
+
+fn google_ai_plan_embedding_error() -> AppError {
+    AppError::invalid_input(
+        "Google AI Ultra plan does not support embeddings. Configure a separate embedding connection.",
     )
 }
 

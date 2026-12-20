@@ -278,6 +278,15 @@ pub struct LlmCompletion {
     pub provider_metadata: Option<Value>,
 }
 
+use providers::google_ai_plan::{complete_google_ai_plan_rich, stream_google_ai_plan};
+pub use providers::google_ai_plan::{
+    generate_google_ai_plan_dpop_key, google_ai_plan_exchange_code, google_ai_plan_models,
+    google_ai_plan_oauth_client, google_ai_plan_random_b64url, google_ai_plan_refresh_token,
+    google_ai_plan_revoke_token, google_ai_plan_sha256_b64url, GoogleAiPlanCredential,
+    GoogleAiPlanDpopKey, GOOGLE_AI_PLAN_AUTH_URL, GOOGLE_AI_PLAN_MODELS, GOOGLE_AI_PLAN_NOTICE,
+    GOOGLE_AI_PLAN_QUOTA_SCOPE,
+};
+
 pub async fn complete(request: LlmRequest) -> AppResult<String> {
     Ok(complete_rich(request).await?.content)
 }
@@ -286,6 +295,7 @@ pub async fn complete_rich(request: LlmRequest) -> AppResult<LlmCompletion> {
     match request.connection.provider.as_str() {
         "anthropic" => complete_anthropic_rich(request).await,
         "google" | "google_vertex" => complete_google_rich(request).await,
+        "google_ai_plan" => complete_google_ai_plan_rich(request).await,
         "claude_subscription" => complete_claude_subscription_rich(request).await,
         "cohere" if should_use_cohere_compatibility(&request) => {
             complete_openai_compatible_rich(request).await
@@ -325,6 +335,8 @@ async fn stream_events_reporting(
         || request.connection.provider == "google_vertex"
     {
         stream_google(request, &mut emit).await?;
+    } else if request.connection.provider == "google_ai_plan" {
+        stream_google_ai_plan(request, &mut emit).await?;
     } else if request.connection.provider == "anthropic" {
         stream_anthropic(request, &mut emit).await?;
     } else if request.connection.provider == "cohere" && should_use_cohere_compatibility(&request) {
@@ -1472,6 +1484,9 @@ fn is_gemini_3_model(model: &str) -> bool {
     normalized.starts_with("gemini-3")
         || normalized.starts_with("google/gemini-3")
         || normalized.contains("/gemini-3")
+        || normalized.starts_with("gemini-4")
+        || normalized.starts_with("google/gemini-4")
+        || normalized.contains("/gemini-4")
 }
 
 fn is_gemini_3_pro_model(model: &str) -> bool {

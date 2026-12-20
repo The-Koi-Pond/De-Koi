@@ -16,6 +16,23 @@ export type OpenRouterLoginStatus =
   | { status: "done"; connectionId: string }
   | { status: "failed"; connectionId?: string; message: string };
 
+export type GoogleAiPlanAuthStatus = {
+  connected: boolean;
+  email?: string | null;
+  notice?: string;
+};
+
+export type GoogleAiPlanLoginStart = {
+  loginId: string;
+  authUrl: string;
+  mode: OpenRouterLoginMode;
+  redirectUri: string;
+  notice?: string;
+};
+
+export type GoogleAiPlanLoginStatus =
+  { status: "waiting" } | { status: "done"; email?: string | null } | { status: "failed"; error: string };
+
 export const connectionCommandApi = {
   test: <T = unknown>(id: string) => invokeTauri<T>("connection_test", { id }),
   testMessage: <T = unknown>(id: string) => invokeTauri<T>("connection_test_message", { id }),
@@ -37,6 +54,13 @@ export const connectionCommandApi = {
   /** Finishes a paste-a-code login with the code OpenRouter showed the user. */
   openRouterLoginFinish: (loginId: string, code: string) =>
     invokeTauri<{ status: "done"; connectionId: string }>("connection_openrouter_login_finish", { loginId, code }),
+  googleAiPlanAuthStatus: () => invokeTauri<GoogleAiPlanAuthStatus>("google_ai_plan_auth_status"),
+  googleAiPlanLoginStart: () => invokeTauri<GoogleAiPlanLoginStart>("google_ai_plan_login_start"),
+  googleAiPlanLoginStatus: (loginId: string) =>
+    invokeTauri<GoogleAiPlanLoginStatus>("google_ai_plan_login_status", { loginId }),
+  googleAiPlanLoginFinish: (loginId: string, code: string) =>
+    invokeTauri<{ status: "done"; email?: string | null }>("google_ai_plan_login_finish", { loginId, code }),
+  googleAiPlanDisconnect: () => invokeTauri<{ connected: boolean }>("google_ai_plan_disconnect"),
   reorderFolders: <T = unknown>(orderedIds: string[]) => invokeTauri<T>("connection_folder_reorder", { orderedIds }),
   move: <T = unknown>(connectionId: string, folderId: string | null) =>
     invokeTauri<T>("connection_move", { connectionId, folderId }),

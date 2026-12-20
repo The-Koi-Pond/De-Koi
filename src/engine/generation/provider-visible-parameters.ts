@@ -486,7 +486,12 @@ function shouldUseAnthropicAdaptiveThinking(model: string, parameters: JsonRecor
 function isGemini3Model(model: string): boolean {
   const normalized = model.toLowerCase();
   return (
-    normalized.startsWith("gemini-3") || normalized.startsWith("google/gemini-3") || normalized.includes("/gemini-3")
+    normalized.startsWith("gemini-3") ||
+    normalized.startsWith("google/gemini-3") ||
+    normalized.includes("/gemini-3") ||
+    normalized.startsWith("gemini-4") ||
+    normalized.startsWith("google/gemini-4") ||
+    normalized.includes("/gemini-4")
   );
 }
 
@@ -1110,7 +1115,7 @@ export function providerVisibleLlmParameters(
   const provider = readString(connection.provider).trim();
 
   if (provider === "anthropic") return visibleAnthropicParameters(connection, normalizedParameters, options);
-  if (provider === "google" || provider === "google_vertex")
+  if (provider === "google" || provider === "google_vertex" || provider === "google_ai_plan")
     return visibleGoogleParameters(connection, normalizedParameters);
   if (provider === "cohere") return visibleCohereParameters(connection, normalizedParameters, options);
   if (["openai", "openai_chatgpt", "openrouter", "xai", "mistral", "nanogpt", "custom"].includes(provider)) {

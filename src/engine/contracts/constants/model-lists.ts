@@ -587,12 +587,21 @@ export function inferImageSource(model: string, baseUrl: string): string {
 
 // ── Provider → Model map ──
 
+const GOOGLE_AI_PLAN_MODELS: KnownModel[] = [
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", context: 1048576, maxOutput: 65536 },
+  { id: "gemini-4-neon", name: "Gemini 4 Neon", context: 983040, maxOutput: 65536 },
+  { id: "gemini-4-carbon", name: "Gemini 4 Carbon", context: 1048576, maxOutput: 65536 },
+  { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", context: 1048576, maxOutput: 65536 },
+  { id: "gemini-flash-lite-latest", name: "Gemini Flash-Lite Latest", context: 1048576, maxOutput: 65536 },
+];
+
 export const MODEL_LISTS: Record<APIProvider, KnownModel[]> = {
   openai: OPENAI_MODELS,
   openai_chatgpt: OPENAI_CHATGPT_MODELS,
   anthropic: ANTHROPIC_MODELS,
   claude_subscription: CLAUDE_SUBSCRIPTION_MODELS,
   google: GOOGLE_MODELS,
+  google_ai_plan: GOOGLE_AI_PLAN_MODELS,
   google_vertex: GOOGLE_MODELS,
   mistral: MISTRAL_MODELS,
   cohere: COHERE_MODELS,

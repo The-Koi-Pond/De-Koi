@@ -1400,7 +1400,7 @@ fn connection_value_uses_sidecar_embedding_target(connection: &Value) -> bool {
 fn connection_value_has_embedding_model(connection: &Value) -> bool {
     !matches!(
         connection.get("provider").and_then(Value::as_str),
-        Some("openai_chatgpt" | "claude_subscription")
+        Some("openai_chatgpt" | "claude_subscription" | "google_ai_plan")
     ) && connection
         .get("embeddingModel")
         .and_then(Value::as_str)
@@ -1904,7 +1904,17 @@ fn http_status_for_app_error(error: &AppError) -> StatusCode {
         | "openrouter_login_expired"
         | "openrouter_login_wrong_mode"
         | "openrouter_login_wrong_provider"
-        | "openrouter_login_rejected" => StatusCode::BAD_REQUEST,
+        | "openrouter_login_rejected"
+        | "google_ai_plan_invalid_code"
+        | "google_ai_plan_login_expired"
+        | "google_ai_plan_login_rejected"
+        | "google_ai_plan_login_failed"
+        | "google_ai_plan_no_refresh_token"
+        | "google_ai_plan_missing_scope" => StatusCode::BAD_REQUEST,
+        "google_ai_plan_auth_missing"
+        | "google_ai_plan_auth_expired"
+        | "google_ai_plan_unauthorized" => StatusCode::UNAUTHORIZED,
+        "google_ai_plan_network" | "google_ai_plan_refresh_failed" => StatusCode::BAD_GATEWAY,
         "openrouter_login_missing_connection" => StatusCode::NOT_FOUND,
         "openrouter_login_network" | "openrouter_login_no_key" => StatusCode::BAD_GATEWAY,
         "request_body_too_large" => StatusCode::PAYLOAD_TOO_LARGE,

@@ -61,6 +61,15 @@ export const PROVIDERS: Record<APIProvider, ProviderDefinition> = {
     usesAuthHeader: false,
     apiKeyHeader: "x-goog-api-key",
   },
+  google_ai_plan: {
+    id: "google_ai_plan",
+    name: "Google AI Ultra Plan",
+    defaultBaseUrl: "",
+    modelsEndpoint: "",
+    supportsStreaming: true,
+    usesAuthHeader: false,
+    apiKeyHeader: null,
+  },
   google_vertex: {
     id: "google_vertex",
     name: "Google Vertex AI",
@@ -141,6 +150,7 @@ const TAURI_RUNTIME_PROVIDERS: readonly APIProvider[] = [
   "anthropic",
   "claude_subscription",
   "google",
+  "google_ai_plan",
   "google_vertex",
   "mistral",
   "cohere",

@@ -3,8 +3,8 @@ use crate::state::AppState;
 use crate::storage_commands::{
     admin, agents, avatars, background_jobs, backgrounds, backup, bot_browser, canonical_memory,
     characters, chat_memory, chats, connection_secrets, custom_tools, customization, deki,
-    entity_images, exports, fanfic_research, fonts, generation, http, images, imports,
-    integrations, knowledge, knowledge_edges, llm, lorebook_images, managed_thumbnails,
+    entity_images, exports, fanfic_research, fonts, generation, google_ai_plan_login, http, images,
+    imports, integrations, knowledge, knowledge_edges, llm, lorebook_images, managed_thumbnails,
     memory_capture, memory_maintenance, message_search, openrouter_login, personas, profile,
     prompts, shared, sidecar, sprites, translation, updates, web_research,
 };
@@ -1321,6 +1321,22 @@ pub(crate) async fn dispatch_for_runtime_owner(
         "connection_openrouter_login_finish" => {
             connection_openrouter_login_finish(state, &args).await
         }
+        "google_ai_plan_auth_status" => google_ai_plan_login::auth_status(state),
+        "google_ai_plan_login_start" => {
+            google_ai_plan_login::start(state, google_ai_plan_login::LoginMode::Code).await
+        }
+        "google_ai_plan_login_status" => {
+            google_ai_plan_login::status(required_string(&args, "loginId")?)
+        }
+        "google_ai_plan_login_finish" => {
+            google_ai_plan_login::finish(
+                state,
+                required_string(&args, "loginId")?,
+                required_string(&args, "code")?,
+            )
+            .await
+        }
+        "google_ai_plan_disconnect" => google_ai_plan_login::disconnect(state).await,
         "character_gallery_upload" => character_gallery_upload(state, &args),
         "persona_gallery_upload" => persona_gallery_upload(state, &args),
         "global_gallery_upload" => global_gallery_upload(state, &args),

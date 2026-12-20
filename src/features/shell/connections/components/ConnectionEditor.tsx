@@ -94,6 +94,7 @@ import type {
   ImageGenerationDefaultsProfile,
 } from "../../../../engine/contracts/types/image-generation-defaults";
 import { mergeConnectionModels, selectConnectionModel } from "../lib/connection-model-selection";
+import { GoogleAiPlanAuthCard } from "./GoogleAiPlanAuthCard";
 import { toUserMessage } from "../../../../shared/lib/error-message";
 import { hasEmbeddedTauriRuntime } from "../../../../shared/api/remote-runtime";
 
@@ -460,10 +461,12 @@ export function ConnectionEditor() {
   }, [localProvider]);
 
   const isClaudeSubscriptionProvider = localProvider === "claude_subscription";
+  const isGoogleAiPlanProvider = localProvider === "google_ai_plan";
   const usesLocalChatGptAuth = localProvider === "openai_chatgpt";
   const usesCodexSubscriptionImagegen =
     localProvider === "image_generation" && selectedImageService === "codex_subscription";
-  const usesLocalAuthProvider = usesLocalChatGptAuth || isClaudeSubscriptionProvider || usesCodexSubscriptionImagegen;
+  const usesLocalAuthProvider =
+    usesLocalChatGptAuth || isClaudeSubscriptionProvider || isGoogleAiPlanProvider || usesCodexSubscriptionImagegen;
   const hasSavedApiKey = (conn as { hasApiKey?: unknown } | undefined)?.hasApiKey === true;
   const apiKeyHint = connectionApiKeyHint({
     localAuth: isClaudeSubscriptionProvider
@@ -484,7 +487,8 @@ export function ConnectionEditor() {
           c.id !== LEGACY_LOCAL_SIDECAR_CONNECTION_ID &&
           c.provider !== "image_generation" &&
           c.provider !== "openai_chatgpt" &&
-          c.provider !== "claude_subscription",
+          c.provider !== "claude_subscription" &&
+          c.provider !== "google_ai_plan",
       ),
     [allConnections, connectionDetailId],
   );
@@ -1076,10 +1080,10 @@ export function ConnectionEditor() {
                       setLocalProvider(key);
                       // Auto-fill base URL
                       setLocalBaseUrl(info.defaultBaseUrl);
-                      if (key === "openai_chatgpt" || key === "claude_subscription") {
+                      if (key === "openai_chatgpt" || key === "claude_subscription" || key === "google_ai_plan") {
                         setLocalApiKey("");
                       }
-                      if (key === "openai_chatgpt") {
+                      if (key === "openai_chatgpt" || key === "google_ai_plan") {
                         setLocalEmbeddingModel("");
                         setLocalEmbeddingBaseUrl("");
                       }
@@ -1108,6 +1112,7 @@ export function ConnectionEditor() {
 
           {isClaudeSubscriptionProvider && <ClaudeSubscriptionAuthHelp />}
           {usesLocalChatGptAuth && <OpenAiChatGptAuthHelp />}
+          {isGoogleAiPlanProvider && <GoogleAiPlanAuthCard />}
           {usesCodexSubscriptionImagegen && <CodexImagegenAuthHelp />}
 
           {/* ── API Key ── */}

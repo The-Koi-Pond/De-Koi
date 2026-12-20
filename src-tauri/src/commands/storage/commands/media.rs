@@ -1,6 +1,7 @@
 use super::{
-    avatars, characters, connection_secrets, entity_images, exports, generation, images, llm,
-    lorebook_images, media_uploads, openrouter_login, personas, shared, sidecar, sprites,
+    avatars, characters, connection_secrets, entity_images, exports, generation,
+    google_ai_plan_login, images, llm, lorebook_images, media_uploads, openrouter_login, personas,
+    shared, sidecar, sprites,
 };
 use crate::state::AppState;
 use marinara_core::AppError;
@@ -224,6 +225,35 @@ pub async fn connection_openrouter_login_finish(
     code: String,
 ) -> Result<Value, AppError> {
     openrouter_login::finish(&state, &login_id, &code).await
+}
+
+#[tauri::command]
+pub fn google_ai_plan_auth_status(state: State<'_, AppState>) -> Result<Value, AppError> {
+    google_ai_plan_login::auth_status(&state)
+}
+
+#[tauri::command]
+pub async fn google_ai_plan_login_start(state: State<'_, AppState>) -> Result<Value, AppError> {
+    google_ai_plan_login::start(&state, google_ai_plan_login::LoginMode::Callback).await
+}
+
+#[tauri::command]
+pub fn google_ai_plan_login_status(login_id: String) -> Result<Value, AppError> {
+    google_ai_plan_login::status(&login_id)
+}
+
+#[tauri::command]
+pub async fn google_ai_plan_login_finish(
+    state: State<'_, AppState>,
+    login_id: String,
+    code: String,
+) -> Result<Value, AppError> {
+    google_ai_plan_login::finish(&state, &login_id, &code).await
+}
+
+#[tauri::command]
+pub async fn google_ai_plan_disconnect(state: State<'_, AppState>) -> Result<Value, AppError> {
+    google_ai_plan_login::disconnect(&state).await
 }
 
 #[tauri::command]

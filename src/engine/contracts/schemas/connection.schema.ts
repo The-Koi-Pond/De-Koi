@@ -10,6 +10,7 @@ const apiProviderSchema = z.enum([
   "anthropic",
   "claude_subscription",
   "google",
+  "google_ai_plan",
   "google_vertex",
   "mistral",
   "cohere",
