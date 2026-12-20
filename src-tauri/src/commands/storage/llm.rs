@@ -232,14 +232,35 @@ fn llm_complete_cancelled_error() -> AppError {
     AppError::new("llm_cancelled", "The model call was cancelled.")
 }
 
+async fn attach_google_ai_plan_token(
+    state: &AppState,
+    request: &mut marinara_llm::LlmRequest,
+    force_refresh: bool,
+) -> AppResult<()> {
+    if request.connection.provider == "google_ai_plan" {
+        request.connection.api_key =
+            google_ai_plan_login::fresh_access_token(state, force_refresh).await?;
+    }
+    Ok(())
+}
+
 async fn complete_llm_request(state: &AppState, body: Value) -> AppResult<Value> {
     let _sidecar_lease = if llm_body_uses_sidecar_connection(&body) {
         Some(sidecar::begin_inference_request(state, true).await?)
     } else {
         None
     };
-    let request = llm_request_from_body(state, body).await?;
-    let completion = marinara_llm::complete_rich(request).await;
+    let mut request = llm_request_from_body(state, body).await?;
+    attach_google_ai_plan_token(state, &mut request, false).await?;
+    let mut completion = marinara_llm::complete_rich(request.clone()).await;
+    if let Err(ref error) = completion {
+        if request.connection.provider == "google_ai_plan"
+            && error.code == "google_ai_plan_unauthorized"
+        {
+            attach_google_ai_plan_token(state, &mut request, true).await?;
+            completion = marinara_llm::complete_rich(request).await;
+        }
+    }
     release_unused_llm_request_memory();
     let completion = completion?;
     serde_json::to_value(completion)
@@ -426,25 +447,45 @@ pub(crate) async fn llm_stream_events(
         result = llm_request_from_body(state, body) => result.map(Some),
         _ = cancellation.changed() => Ok(None),
     };
-    let request = match request_result {
+    let mut request = match request_result {
         Ok(None) => return Ok(()),
         Err(error) => return Err(error),
         Ok(Some(request)) => request,
     };
+    attach_google_ai_plan_token(state, &mut request, false).await?;
     if *cancellation.borrow() {
         return Ok(());
     }
-    let result = if report_restarts {
+    let mut result = if report_restarts {
         tokio::select! {
-            result = marinara_llm::stream_events_with_restarts(request, &mut emit) => result,
+            result = marinara_llm::stream_events_with_restarts(request.clone(), &mut emit) => result,
             _ = cancellation.changed() => Ok(()),
         }
     } else {
         tokio::select! {
-            result = marinara_llm::stream_events(request, &mut emit) => result,
+            result = marinara_llm::stream_events(request.clone(), &mut emit) => result,
             _ = cancellation.changed() => Ok(()),
         }
     };
+    if let Err(ref error) = result {
+        if request.connection.provider == "google_ai_plan"
+            && error.code == "google_ai_plan_unauthorized"
+            && !*cancellation.borrow()
+        {
+            attach_google_ai_plan_token(state, &mut request, true).await?;
+            result = if report_restarts {
+                tokio::select! {
+                    result = marinara_llm::stream_events_with_restarts(request, &mut emit) => result,
+                    _ = cancellation.changed() => Ok(()),
+                }
+            } else {
+                tokio::select! {
+                    result = marinara_llm::stream_events(request, &mut emit) => result,
+                    _ = cancellation.changed() => Ok(()),
+                }
+            };
+        }
+    }
     release_unused_llm_request_memory();
     result
 }
@@ -708,7 +749,15 @@ pub(crate) async fn connection_auth_check(state: &AppState, id: &str) -> AppResu
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
-    match check_connection_without_generation(&connection).await {
+    let check_result =
+        if connection.get("provider").and_then(Value::as_str) == Some("google_ai_plan") {
+            google_ai_plan_login::check_auth(state)
+                .await
+                .map(ConnectionCheckOutcome::success)
+        } else {
+            check_connection_without_generation(&connection).await
+        };
+    match check_result {
         Ok(outcome) => Ok(json!({
             "success": !outcome.warning,
             "warning": outcome.warning,
@@ -1336,6 +1385,9 @@ async fn fetch_provider_models(connection: &Value) -> AppResult<Vec<Value>> {
     }
     if provider == "openai_chatgpt" {
         return marinara_llm::list_openai_chatgpt_models().await;
+    }
+    if provider == "google_ai_plan" {
+        return Ok(marinara_llm::google_ai_plan_models());
     }
     if provider == "claude_subscription" {
         return Ok(provider_model_catalog(provider));

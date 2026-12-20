@@ -7,6 +7,8 @@ export const PROVIDER_HINTS: Partial<Record<APIProvider, string>> = {
   anthropic: "Pay-as-you-go API key from console.anthropic.com.",
   claude_subscription: "Uses your Claude plan instead of an API key. Needs a Claude Code login on the De-Koi server.",
   google: "API key from Google AI Studio.",
+  google_ai_plan:
+    "Uses your Google AI Ultra subscription instead of an API key. Sign in with Google on the next screen.",
   google_vertex: "Google Cloud project credentials. For advanced setups.",
   mistral: "API key from console.mistral.ai.",
   cohere: "API key from dashboard.cohere.com.",
@@ -24,7 +26,7 @@ export function defaultConnectionName(providerName: string, typed: string): stri
 
 /** What the next screen asks for, so the hint never mentions a key for providers that don't use one. */
 export function nextScreenNote(provider: APIProvider): string {
-  if (provider === "claude_subscription" || provider === "openai_chatgpt")
+  if (provider === "claude_subscription" || provider === "openai_chatgpt" || provider === "google_ai_plan")
     return "You pick a model on the next screen.";
   if (provider === "custom") return "You add the server address and model on the next screen.";
   return "You add the key and pick a model on the next screen.";

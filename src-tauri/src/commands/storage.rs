@@ -57,6 +57,8 @@ pub(crate) mod game_mode_removal;
 pub(crate) mod game_state_snapshots;
 #[path = "storage/generation.rs"]
 pub(crate) mod generation;
+#[path = "storage/google_ai_plan_login.rs"]
+pub(crate) mod google_ai_plan_login;
 #[path = "storage/http.rs"]
 pub(crate) mod http;
 #[path = "storage/images.rs"]

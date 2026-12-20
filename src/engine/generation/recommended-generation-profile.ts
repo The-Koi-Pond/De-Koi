@@ -227,8 +227,8 @@ function reasoningCapable(input: RecommendedGenerationProfileInput): boolean {
   if (provider === "openai" || provider === "openai_chatgpt") {
     return /(?:^|[/:\s-])(?:gpt-5|o[1-9])/.test(model);
   }
-  if (provider === "google" || provider === "google_vertex") {
-    return /gemini-(?:2\.5|3)/.test(model);
+  if (provider === "google" || provider === "google_vertex" || provider === "google_ai_plan") {
+    return /gemini-(?:2\.5|3|4)/.test(model);
   }
   if (provider === "xai") return /(?:^|\/)grok-4/.test(model);
   return false;

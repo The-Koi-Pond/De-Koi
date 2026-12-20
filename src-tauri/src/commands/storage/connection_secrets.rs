@@ -187,7 +187,10 @@ fn normalize_connection_secret_object(
         .get("provider")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let local_auth_provider = matches!(provider, "openai_chatgpt" | "claude_subscription");
+    let local_auth_provider = matches!(
+        provider,
+        "openai_chatgpt" | "claude_subscription" | "google_ai_plan"
+    );
     let api_key = object
         .get("apiKey")
         .and_then(Value::as_str)
