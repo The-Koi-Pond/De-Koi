@@ -89,6 +89,16 @@ export function getZonedWeekdayName(date: Date, timeZone?: string): string {
   return getZonedDateParts(date, timeZone).weekday;
 }
 
+/** The instant a local calendar day (YYYY-MM-DD) starts. */
+export function startOfZonedDay(date: string, timeZone?: string): Date {
+  const utcMidnight = Date.parse(`${date}T00:00:00Z`);
+  const offsetAt = (instant: number) =>
+    timeZone ? zonedOffsetMinutes(new Date(instant), timeZone) : -new Date(instant).getTimezoneOffset();
+  // The offset at UTC midnight can differ from the one at local midnight when the clocks change between them.
+  const estimate = utcMidnight - offsetAt(utcMidnight) * 60_000;
+  return new Date(utcMidnight - offsetAt(estimate) * 60_000);
+}
+
 function zonedOffsetMinutes(date: Date, timeZone: string): number {
   const utcParts = new Intl.DateTimeFormat("en-US", {
     timeZone: "UTC",

@@ -12,6 +12,13 @@ import {
   type PersistedCanonicalConsequence,
 } from "./automatic-memory-capture";
 import { buildAutomaticMemoryCaptureContext, type AutomaticMemorySourceMessage } from "./automatic-memory-context";
+import {
+  expiredMemoryPayload,
+  isMemoryExpired,
+  memoryLifespan,
+  memorySourceChatIds,
+} from "../entities/memory-lifespan";
+import { normalizeUserTimeZone } from "../shared/time/timezone";
 import { resolveAutomaticMemoryScope, type CharacterMemoryScopeCharacter } from "./character-memory-scope";
 import { nowIso, parseArray, parseRecord, readNumber, readString, type JsonRecord } from "./runtime-records";
 import {
@@ -71,6 +78,7 @@ interface MemoryCaptureJob extends JsonRecord {
   sceneId?: string | null;
   personaId?: string | null;
   participantCharacterIds: string[];
+  timeZone?: string | null;
   connectionId?: string | null;
   model?: string | null;
   captureVersion: number;
@@ -87,6 +95,8 @@ export interface AutomaticMemoryCaptureScheduleInput {
   characters: CharacterMemoryScopeCharacter[];
   savedUserMessage?: unknown;
   savedAssistantMessage: unknown;
+  /** The user's IANA time zone when the reply was written; the worker may run on a machine in another one. */
+  timeZone?: string | null;
   connectionId?: string | null;
   model?: string | null;
 }
@@ -404,10 +414,51 @@ async function eligibleCanonicalMemories(
     // Knowledge edges unavailable: fall back to the memories without edges rather than reveal any.
     memories = await legacyQuery();
   }
+  return memories.filter(canonicalMemoryEligibleForConsequences);
+}
+
+// The extractor may correct what the characters still remember, newest first.
+function memoriesShownToExtractor(memories: CanonicalMemoryRecord[], now: string): CanonicalMemoryRecord[] {
+  const nowMs = Date.parse(now);
   return memories
-    .filter(canonicalMemoryEligibleForConsequences)
+    .filter((memory) => !isMemoryExpired(memory, nowMs))
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     .slice(0, 24);
+}
+
+/**
+ * Puts away the scope's expired memories. Recall already skips them; this keeps them out of every other reader and
+ * shows them as expired. It asks no model, and nothing is deleted.
+ */
+async function putAwayExpiredMemories(
+  storage: StorageGateway,
+  leaseId: string,
+  memories: CanonicalMemoryRecord[],
+  now: string,
+): Promise<void> {
+  const nowMs = Date.parse(now);
+  const openScenes = new Map<string, Promise<boolean>>();
+  const inOpenScene = async (chatId: string) => {
+    const known = openScenes.get(chatId);
+    if (known) return known;
+    const open = storage
+      .get<JsonRecord>("chats", chatId, { fields: ["metadata"] })
+      .then((chat) => readString(parseRecord(chat?.metadata).sceneStatus).trim() === "active");
+    openScenes.set(chatId, open);
+    return open;
+  };
+  for (const memory of memories) {
+    if (!isMemoryExpired(memory, nowMs)) continue;
+    // A scene can be left open for weeks; its moments stay until it ends.
+    if (memoryLifespan(memory) === "passing") {
+      const open = await Promise.all(memorySourceChatIds(memory).map(inOpenScene));
+      if (open.includes(true)) continue;
+    }
+    await storage.updateMemoryCaptureMemory!(leaseId, memory.id, {
+      status: "stale",
+      payload: expiredMemoryPayload(memory.payload),
+    });
+  }
 }
 
 async function extractConsequences(args: {
@@ -416,9 +467,11 @@ async function extractConsequences(args: {
   job: JsonRecord;
   connectionId: string;
   model: string | null;
+  now: string;
 }): Promise<{
   scope: MemoryScope;
   extraction: CanonicalConsequenceExtractionResult;
+  scopeMemories: CanonicalMemoryRecord[];
   eligibleMemories: CanonicalMemoryRecord[];
 }> {
   const scope = jobScope(args.job);
@@ -429,7 +482,8 @@ async function extractConsequences(args: {
   if (!scope || !jobId || !chatId || sourceMessages.length === 0) {
     throw new Error("Automatic memory capture job is incomplete");
   }
-  const eligibleMemories = await eligibleCanonicalMemories(args.storage, scope, args.job);
+  const scopeMemories = await eligibleCanonicalMemories(args.storage, scope, args.job);
+  const eligibleMemories = memoriesShownToExtractor(scopeMemories, args.now);
   const extraction = await extractCanonicalMemoryConsequences({
     llm: args.llm,
     request: {
@@ -444,11 +498,12 @@ async function extractConsequences(args: {
       sourceMessages,
       referenceMessages,
       eligibleMemories,
+      timeZone: normalizeUserTimeZone(args.job.timeZone),
       connectionId: args.connectionId,
       model: args.model,
     },
   });
-  return { scope, extraction, eligibleMemories };
+  return { scope, extraction, scopeMemories, eligibleMemories };
 }
 
 export async function enqueueAutomaticMemoryCaptureJob(
@@ -522,6 +577,7 @@ export async function enqueueAutomaticMemoryCaptureJob(
     participantCharacterIds: formalScene
       ? Array.from(new Set(input.characters.map((character) => character.id.trim()).filter(Boolean)))
       : [],
+    timeZone: input.timeZone ?? null,
     connectionId: input.connectionId ?? null,
     model: input.model ?? null,
     captureVersion: AUTOMATIC_MEMORY_CAPTURE_VERSION,
@@ -706,7 +762,7 @@ export async function processAutomaticMemoryCaptureQueue(
           throw new Error("Automatic memory capture requires a two-phase storage runtime");
         }
         const preview = await storage.previewChatMemoryCapture(chatId, sourceMessageIds);
-        const extracted = await extractConsequences({ storage, llm, job, connectionId, model });
+        const extracted = await extractConsequences({ storage, llm, job, connectionId, model, now });
         const valueGate = await reviewAutomaticMemoryCandidates({
           llm,
           connectionId,
@@ -716,6 +772,10 @@ export async function processAutomaticMemoryCaptureQueue(
           canonicalCandidates: extracted.extraction.candidates,
         });
         await requireLease();
+        // Before saving: a moment that came up again in this exchange is refreshed by the save.
+        await putAwayExpiredMemories(storage, leaseId, extracted.scopeMemories, now).catch((error: unknown) => {
+          console.warn("[memory] putting expired memories away failed; the next capture tries again", error);
+        });
         const persisted = await persistCanonicalMemoryConsequences({
           storage,
           candidates: valueGate.acceptedCanonicalCandidates,

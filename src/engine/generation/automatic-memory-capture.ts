@@ -19,6 +19,14 @@ import {
   chatMemoryCleanupSource,
   cleanupScope,
 } from "../entities/memory-maintenance-sources";
+import {
+  capturedLifespan,
+  isMemoryExpired,
+  mayRetireMemory,
+  mergeLifespanPayload,
+  expiredMemoryPayload,
+} from "../entities/memory-lifespan";
+import { formatZonedDate, getZonedWeekdayName } from "../shared/time/timezone";
 import { reviewMemoryValues } from "./memory-value-review";
 import { isRecord, parseRecord, readString } from "./runtime-records";
 import { sha256MemoryId } from "./deterministic-memory-id";
@@ -31,6 +39,8 @@ type AutomaticMemoryCandidate = {
   evidence?: unknown;
   sourceMessageIds?: unknown;
   referenceMessageIds?: unknown;
+  lifespan?: unknown;
+  expiresOn?: unknown;
 };
 
 type CanonicalConsequenceEvidence =
@@ -58,6 +68,8 @@ export interface CanonicalConsequenceExtractionRequest {
   sourceMessages: CanonicalConsequenceSourceMessage[];
   referenceMessages: CanonicalConsequenceSourceMessage[];
   eligibleMemories: CanonicalMemoryRecord[];
+  /** The user's IANA time zone, for working out "Thursday". */
+  timeZone?: string;
   connectionId?: string | null;
   model?: string | null;
 }
@@ -353,14 +365,22 @@ export async function persistCanonicalMemoryConsequences(input: {
         ].filter(Boolean),
       ),
     );
-    const payload = {
-      ...parseRecord(existing?.payload),
-      ...parseRecord(candidate.payload),
+    const mergedPayload = {
+      ...mergeLifespanPayload(existing, parseRecord(candidate.payload)),
       semanticIdentity,
       sourceChatIds,
     };
+    const status = existing?.status === "pinned" ? "pinned" : (candidate.status ?? "active");
+    const resulting = { status, tags: candidate.tags ?? [], payload: mergedPayload, provenance: candidate.provenance };
+    // A capture that ran late, or ran again, must not bring back a moment that is already over.
+    const expired = status === "active" && isMemoryExpired(resulting, Date.parse(input.now));
+    const payload = expired ? expiredMemoryPayload(mergedPayload) : mergedPayload;
     const requestedSupersedesMemoryId = readString(candidate.supersedesMemoryId).trim();
-    const supersedesMemoryId = eligibleById.has(requestedSupersedesMemoryId) ? requestedSupersedesMemoryId : null;
+    const requestedSuperseded = eligibleById.get(requestedSupersedesMemoryId);
+    const supersedesMemoryId =
+      requestedSuperseded && !expired && mayRetireMemory(resulting, requestedSuperseded)
+        ? requestedSupersedesMemoryId
+        : null;
     let memory: CanonicalMemoryRecord;
     let operation: PersistedCanonicalConsequence["operation"];
     if (existing) {
@@ -368,7 +388,7 @@ export async function persistCanonicalMemoryConsequences(input: {
         existing.id,
         {
           kind: candidate.kind,
-          status: existing.status === "pinned" ? "pinned" : candidate.status,
+          status: expired ? "stale" : status,
           scope: candidate.scope,
           content: candidate.content,
           confidence: Math.max(existing.confidence, candidate.confidence),
@@ -384,6 +404,7 @@ export async function persistCanonicalMemoryConsequences(input: {
     } else {
       const createBody = {
         ...candidate,
+        status: expired ? ("stale" as const) : status,
         id: memoryId,
         supersedesMemoryId,
         payload,
@@ -457,6 +478,36 @@ const MEMORY_FIDELITY_RULES = [
   "Older reference messages may resolve only a bare name or antecedent identity; they cannot prove descriptors, appositives, relative clauses, or a new claim.",
 ];
 
+// Only a Conversation happens on the user's own calendar. A story's "tomorrow" is not a real date.
+function usesRealDates(mode: string): boolean {
+  return mode === "conversation";
+}
+
+function exchangeTimestamp(request: CanonicalConsequenceExtractionRequest): string | undefined {
+  return request.sourceMessages
+    .map((message) => message.createdAt)
+    .filter((createdAt) => Number.isFinite(Date.parse(createdAt)))
+    .sort()
+    .at(-1);
+}
+
+function lifespanRules(request: CanonicalConsequenceExtractionRequest): string[] {
+  const timestamp = exchangeTimestamp(request);
+  const datable = usesRealDates(request.mode) && timestamp !== undefined;
+  return [
+    `Lifespan says how long the memory stays true. It is a separate field from kind. Allowed lifespans: lasting, ${datable ? "dated, " : ""}passing.`,
+    "Choose kind and write content exactly as you would without a lifespan. Keep time words in content as they were said; never put a worked-out date in content.",
+    "lasting: still true or still worth knowing months from now, until something changes it. Identity, likes, dislikes, limits, health, relationships, possessions, backstory, standing promises, and events either person would look back on. Choose lasting whenever you are unsure.",
+    ...(datable
+      ? [
+          "dated: about one real calendar day, such as an appointment, a plan, or a promise with a day. Include expiresOn, the last day it matters, as YYYY-MM-DD. A birthday, anniversary, or anything else that comes back is lasting.",
+          `This exchange was written on ${getZonedWeekdayName(new Date(timestamp), request.timeZone)} ${formatZonedDate(new Date(timestamp), request.timeZone)}. Work out tonight, tomorrow, or a weekday from that day. If no day can be worked out, a promise is lasting and anything else is passing.`,
+        ]
+      : ["Story time is not real time: never use a calendar date as a lifespan."]),
+    "passing: only true around this moment. A mood, tiredness, being sick or high, a request for right now, what someone is wearing, where someone is sitting, what someone is in the middle of, or one ordinary beat of a scene.",
+  ];
+}
+
 function consequenceExtractionPrompt(request: CanonicalConsequenceExtractionRequest): string {
   const eligibleMemories = request.eligibleMemories.filter(canonicalMemoryEligibleForConsequences);
   const eligible =
@@ -483,7 +534,8 @@ function consequenceExtractionPrompt(request: CanonicalConsequenceExtractionRequ
     "Replace context-dependent it, this, or that with the actual supported subject when the subject matters.",
     ...MEMORY_FIDELITY_RULES,
     ...addresseeRules(request),
-    "Each item must include kind, content, confidence, evidence, and sourceMessageIds.",
+    "Each item must include kind, content, confidence, evidence, sourceMessageIds, and lifespan.",
+    ...lifespanRules(request),
     "Each confidence must be a JSON number from 0 to 1, such as 0.9.",
     "Each item may include referenceMessageIds in addition to sourceMessageIds.",
     "Allowed kinds: fact, preference, promise, relationship_state, scene_event, plot_state, contradiction.",
@@ -1620,6 +1672,13 @@ function screenConsequenceCandidate(
           mode: request.mode,
           sourceMessageIds: evidenceIds,
           referenceMessageIds: referenceIds,
+          ...capturedLifespan({
+            lifespan: candidate.lifespan,
+            expiresOn: candidate.expiresOn,
+            saidAt: latestEvidence,
+            timeZone: request.timeZone,
+            realDates: usesRealDates(request.mode),
+          }),
         },
       },
     },
@@ -1643,7 +1702,7 @@ export async function extractCanonicalMemoryConsequences(input: {
         },
         { role: "user", content: consequenceExtractionPrompt(request) },
       ],
-      parameters: { temperature: 0, maxTokens: 900 },
+      parameters: { temperature: 0, maxTokens: 1_100 },
     },
     input.signal,
   );

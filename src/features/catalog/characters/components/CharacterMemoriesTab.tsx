@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   Eye,
+  Infinity as InfinityIcon,
   Pencil,
   Pin,
   Plus,
@@ -18,6 +19,12 @@ import { toast } from "sonner";
 
 import type { CharacterMemoryPersistence } from "../../../../engine/contracts/types/character";
 import type { CanonicalMemoryRecord, MemoryStatus } from "../../../../engine/contracts/types/memory";
+import {
+  isMemoryShownAsExpired,
+  keptMemoryPayload,
+  memoryExpiresAt,
+  memoryLifespan,
+} from "../../../../engine/entities/memory-lifespan";
 import { canonicalMemoryApi } from "../../../../shared/api/canonical-memory-api";
 import { triggerDownload } from "../../../../shared/api/download-payload";
 import { showAlertDialog, showConfirmDialog } from "../../../../shared/lib/app-dialogs";
@@ -34,6 +41,7 @@ import {
 } from "../hooks/use-character-memories";
 import { MemoryMaintenanceRecovery } from "../../memory-maintenance";
 import { KnowledgeEdgeEditor } from "../../knowledge";
+import { MemoryLifespanReview } from "./MemoryLifespanReview";
 import {
   characterMemoryStatusLabel,
   createCharacterMemoryExport,
@@ -42,7 +50,7 @@ import {
 } from "../lib/character-memory-model";
 import { toUserMessage } from "../../../../shared/lib/error-message";
 
-type MemoryFilter = "active" | "pinned" | "deleted" | "all";
+type MemoryFilter = "active" | "pinned" | "expired" | "deleted" | "all";
 
 type CharacterMemoriesTabProps = {
   characterId: string;
@@ -51,11 +59,22 @@ type CharacterMemoriesTabProps = {
   onMemoryPersistenceChange: (value: CharacterMemoryPersistence) => void;
 };
 
-function statusVisible(status: MemoryStatus, filter: MemoryFilter): boolean {
+function memoryVisible(memory: CanonicalMemoryRecord, filter: MemoryFilter, now: number): boolean {
   if (filter === "all") return true;
-  if (filter === "active") return status === "active" || status === "pinned";
-  return status === filter;
+  const expired = isMemoryShownAsExpired(memory, now);
+  if (filter === "expired") return expired;
+  if (filter === "active") return !expired && (memory.status === "active" || memory.status === "pinned");
+  return memory.status === filter;
 }
+
+function lifespanLabel(memory: CanonicalMemoryRecord, expired: boolean): string | null {
+  const expiresAt = memoryExpiresAt(memory);
+  if (memory.status === "deleted" || expiresAt === null) return null;
+  const day = new Date(expiresAt).toLocaleDateString();
+  const kind = memoryLifespan(memory) === "passing" ? "Passing moment" : "Dated";
+  return `${kind} · ${expired ? "expired" : "expires"} ${day}`;
+}
+
 function sourceLabel(memory: CanonicalMemoryRecord): string {
   const sourceChatId = memory.provenance.sourceChatId?.trim();
   return sourceChatId ? `Chat ${sourceChatId.slice(0, 8)}` : "Character record";
@@ -113,8 +132,9 @@ export function CharacterMemoriesTab({
 
   const memories = useMemo(() => {
     const query = search.trim().toLowerCase();
+    const now = Date.now();
     return (memoriesQuery.data ?? [])
-      .filter((memory) => statusVisible(memory.status, filter))
+      .filter((memory) => memoryVisible(memory, filter, now))
       .filter((memory) => {
         if (!query) return true;
         return [
@@ -192,6 +212,22 @@ export function CharacterMemoriesTab({
       return;
     }
     await updateMemory.mutateAsync({ memoryId: memory.id, patch: { status } });
+  };
+
+  // Keeping or restoring a memory that expires makes it lasting, so it can't slip away again.
+  const keepMemory = async (memory: CanonicalMemoryRecord, message: string) => {
+    try {
+      await updateMemory.mutateAsync({
+        memoryId: memory.id,
+        patch: {
+          status: memory.status === "pinned" ? "pinned" : "active",
+          ...(memoryLifespan(memory) === "lasting" ? {} : { payload: keptMemoryPayload(memory.payload) }),
+        },
+      });
+      toast.success(message);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't update memory. Try again." }));
+    }
   };
 
   const exportMemories = async () => {
@@ -328,6 +364,7 @@ export function CharacterMemoriesTab({
         >
           <option value="active">Active</option>
           <option value="pinned">Pinned</option>
+          <option value="expired">Expired</option>
           <option value="deleted">Deleted</option>
           <option value="all">All</option>
         </select>
@@ -437,117 +474,133 @@ export function CharacterMemoriesTab({
             </p>
           </div>
         )}
-        {memories.map((memory) => (
-          <article key={memory.id} className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                  <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[0.68rem] font-semibold uppercase tracking-wide">
-                    {characterMemoryStatusLabel(memory.status)}
-                  </span>
-                  <span className="text-[0.7rem] text-[var(--muted-foreground)]">
-                    {memory.kind.replaceAll("_", " ")}
-                  </span>
-                </div>
-                {editingId === memory.id ? (
-                  <textarea
-                    value={editingContent}
-                    onChange={(event) => setEditingContent(event.target.value)}
-                    rows={4}
-                    className="w-full rounded-xl border border-[var(--primary)]/50 bg-[var(--background)] p-3 text-sm outline-none"
-                  />
-                ) : (
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--foreground)]">
-                    {memory.content}
+        {memories.map((memory) => {
+          const expired = isMemoryShownAsExpired(memory, Date.now());
+          const lifespan = lifespanLabel(memory, expired);
+          return (
+            <article key={memory.id} className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                    <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[0.68rem] font-semibold uppercase tracking-wide">
+                      {expired ? "Expired" : characterMemoryStatusLabel(memory.status)}
+                    </span>
+                    <span className="text-[0.7rem] text-[var(--muted-foreground)]">
+                      {memory.kind.replaceAll("_", " ")}
+                    </span>
+                    {lifespan && <span className="text-[0.7rem] text-[var(--muted-foreground)]">· {lifespan}</span>}
+                  </div>
+                  {editingId === memory.id ? (
+                    <textarea
+                      value={editingContent}
+                      onChange={(event) => setEditingContent(event.target.value)}
+                      rows={4}
+                      className="w-full rounded-xl border border-[var(--primary)]/50 bg-[var(--background)] p-3 text-sm outline-none"
+                    />
+                  ) : (
+                    <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--foreground)]">
+                      {memory.content}
+                    </p>
+                  )}
+                  <p className="mt-2 text-xs text-[var(--muted-foreground)]">
+                    {sourceLabel(memory)}
+                    {memory.provenance.timestamp ? ` · ${new Date(memory.provenance.timestamp).toLocaleString()}` : ""}
                   </p>
-                )}
-                <p className="mt-2 text-xs text-[var(--muted-foreground)]">
-                  {sourceLabel(memory)}
-                  {memory.provenance.timestamp ? ` · ${new Date(memory.provenance.timestamp).toLocaleString()}` : ""}
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {editingId === memory.id ? (
-                  <>
-                    <button
-                      type="button"
-                      aria-label="Save memory"
-                      onClick={() => void saveEdit(memory)}
-                      className="rounded-lg p-2 hover:bg-[var(--accent)]"
-                    >
-                      <Check size="0.9rem" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Cancel editing"
-                      onClick={() => setEditingId(null)}
-                      className="rounded-lg p-2 hover:bg-[var(--accent)]"
-                    >
-                      <X size="0.9rem" />
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      aria-label="Who knows this?"
-                      aria-expanded={knowledgeEditingId === memory.id}
-                      onClick={() => setKnowledgeEditingId((current) => (current === memory.id ? null : memory.id))}
-                      className="rounded-lg p-2 hover:bg-[var(--accent)]"
-                    >
-                      <Eye size="0.9rem" />
-                    </button>
-                    {memory.status !== "deleted" && (
-                      <>
-                        <button
-                          type="button"
-                          aria-label="Edit memory"
-                          onClick={() => {
-                            setEditingId(memory.id);
-                            setEditingContent(memory.content);
-                          }}
-                          className="rounded-lg p-2 hover:bg-[var(--accent)]"
-                        >
-                          <Pencil size="0.9rem" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={memory.status === "pinned" ? "Unpin memory" : "Pin memory"}
-                          onClick={() => void changeStatus(memory, memory.status === "pinned" ? "active" : "pinned")}
-                          className="rounded-lg p-2 hover:bg-[var(--accent)]"
-                        >
-                          <Pin size="0.9rem" className={memory.status === "pinned" ? "fill-current" : ""} />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="Delete memory"
-                          onClick={() => void changeStatus(memory, "deleted")}
-                          className="rounded-lg p-2 text-red-400 hover:bg-red-500/10"
-                        >
-                          <Trash2 size="0.9rem" />
-                        </button>
-                      </>
-                    )}
-                    {memory.status === "deleted" && (
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {editingId === memory.id ? (
+                    <>
                       <button
                         type="button"
-                        onClick={() => void changeStatus(memory, "active")}
-                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs hover:bg-[var(--accent)]"
+                        aria-label="Save memory"
+                        onClick={() => void saveEdit(memory)}
+                        className="rounded-lg p-2 hover:bg-[var(--accent)]"
                       >
-                        <RotateCcw size="0.85rem" /> Restore
+                        <Check size="0.9rem" />
                       </button>
-                    )}
-                  </>
-                )}
+                      <button
+                        type="button"
+                        aria-label="Cancel editing"
+                        onClick={() => setEditingId(null)}
+                        className="rounded-lg p-2 hover:bg-[var(--accent)]"
+                      >
+                        <X size="0.9rem" />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="Who knows this?"
+                        aria-expanded={knowledgeEditingId === memory.id}
+                        onClick={() => setKnowledgeEditingId((current) => (current === memory.id ? null : memory.id))}
+                        className="rounded-lg p-2 hover:bg-[var(--accent)]"
+                      >
+                        <Eye size="0.9rem" />
+                      </button>
+                      {!expired && memory.status !== "deleted" && lifespan && (
+                        <button
+                          type="button"
+                          aria-label="Keep forever"
+                          title="Keep forever"
+                          onClick={() => void keepMemory(memory, "Memory kept")}
+                          className="rounded-lg p-2 hover:bg-[var(--accent)]"
+                        >
+                          <InfinityIcon size="0.9rem" />
+                        </button>
+                      )}
+                      {memory.status !== "deleted" && (
+                        <>
+                          <button
+                            type="button"
+                            aria-label="Edit memory"
+                            onClick={() => {
+                              setEditingId(memory.id);
+                              setEditingContent(memory.content);
+                            }}
+                            className="rounded-lg p-2 hover:bg-[var(--accent)]"
+                          >
+                            <Pencil size="0.9rem" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={memory.status === "pinned" ? "Unpin memory" : "Pin memory"}
+                            onClick={() => void changeStatus(memory, memory.status === "pinned" ? "active" : "pinned")}
+                            className="rounded-lg p-2 hover:bg-[var(--accent)]"
+                          >
+                            <Pin size="0.9rem" className={memory.status === "pinned" ? "fill-current" : ""} />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Delete memory"
+                            onClick={() => void changeStatus(memory, "deleted")}
+                            className="rounded-lg p-2 text-red-400 hover:bg-red-500/10"
+                          >
+                            <Trash2 size="0.9rem" />
+                          </button>
+                        </>
+                      )}
+                      {(memory.status === "deleted" || expired) && (
+                        <button
+                          type="button"
+                          onClick={() => void keepMemory(memory, "Memory restored")}
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs hover:bg-[var(--accent)]"
+                        >
+                          <RotateCcw size="0.85rem" /> Restore
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-            {knowledgeEditingId === memory.id && (
-              <div className="mt-3 border-t border-[var(--border)] pt-3">
-                <KnowledgeEdgeEditor memoryId={memory.id} />
-              </div>
-            )}
-          </article>
-        ))}
+              {knowledgeEditingId === memory.id && (
+                <div className="mt-3 border-t border-[var(--border)] pt-3">
+                  <KnowledgeEdgeEditor memoryId={memory.id} />
+                </div>
+              )}
+            </article>
+          );
+        })}
       </div>
 
       <div className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4">
@@ -626,6 +679,12 @@ export function CharacterMemoriesTab({
           </div>
         )}
       </div>
+      <MemoryLifespanReview
+        key={characterId}
+        characterId={characterId}
+        memories={memoriesQuery.data ?? []}
+        onFinished={invalidateCharacterMemories}
+      />
       <MemoryMaintenanceRecovery targets={maintenanceTargets} onChanged={invalidateCharacterMemories} />
     </section>
   );

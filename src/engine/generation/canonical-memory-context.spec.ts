@@ -1708,4 +1708,53 @@ describe("prompt assembly canonical memory integration", () => {
       }),
     );
   });
+
+  describe("memories that expire", () => {
+    const HOUR = 3_600_000;
+    const at = (hours: number) => new Date(Date.now() + hours * HOUR).toISOString();
+    const moment = (payload: Record<string, unknown>, sourceChatId = "chat-1") =>
+      memory({
+        id: "moment",
+        content: "Rook is tired after the brass key hunt.",
+        scope: { kind: "character", id: "char-1" },
+        provenance: { sourceChatId, messageIds: ["old"], timestamp: at(-2) },
+        payload: { automatic: true, saidOn: "2026-12-08", ...payload },
+      });
+    const recall = async (row: CanonicalMemoryRecord, metadata: JsonRecord = {}) =>
+      (
+        await buildCanonicalMemoryContext(storageWithMemories({ indexed: [row] }), {
+          chat: { id: "chat-1", mode: "conversation", metadata: { enableMemoryRecall: true, ...metadata } },
+          storedMessages: [],
+          latestUserInput: "brass key",
+          characters: [{ id: "char-1", name: "Mira", tags: [] }],
+        })
+      )?.block ?? "";
+
+    it("recalls a passing memory in its own chat, with the day it was said", async () => {
+      const block = await recall(moment({ lifespan: "passing", expiresAt: at(1) }));
+      expect(block).toContain("Rook is tired after the brass key hunt. (said 2026-12-08)");
+    });
+
+    it("leaves an expired memory out before anything has put it away", async () => {
+      expect(await recall(moment({ lifespan: "passing", expiresAt: at(-1) }))).toBe("");
+      expect(await recall(moment({ lifespan: "dated", expiresOn: "2026-12-10", expiresAt: at(-1) }))).toBe("");
+    });
+
+    it("keeps a passing memory out of other chats, but lets a dated one follow the character", async () => {
+      expect(await recall(moment({ lifespan: "passing", expiresAt: at(1) }, "chat-2"))).toBe("");
+      const dated = await recall(moment({ lifespan: "dated", expiresOn: "2026-12-10", expiresAt: at(1) }, "chat-2"));
+      expect(dated).toContain("(said 2026-12-08, for 2026-12-10)");
+    });
+
+    it("keeps an open scene's moments until the scene ends", async () => {
+      const old = moment({ lifespan: "passing", expiresAt: at(-500) });
+      expect(await recall(old, { sceneStatus: "active" })).toContain("Rook is tired");
+      expect(await recall(old, { sceneStatus: "concluded" })).toBe("");
+    });
+
+    it("recalls a lasting memory at any age, without a date", async () => {
+      const block = await recall(moment({ lifespan: "lasting", saidOn: undefined }, "chat-2"));
+      expect(block).toContain("- Rook is tired after the brass key hunt.\n");
+    });
+  });
 });

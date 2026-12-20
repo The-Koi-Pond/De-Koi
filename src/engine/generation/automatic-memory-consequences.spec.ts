@@ -678,4 +678,73 @@ describe("automatic canonical-memory consequence extraction", () => {
     expect(result.candidates).toEqual([]);
     expect(result.skippedCount).toBe(3);
   });
+
+  describe("lifespans", () => {
+    const NOW = "2026-12-08T12:00:00.000Z";
+    const candidate = (payload: Record<string, unknown>, overrides: Partial<CanonicalMemoryInput> = {}) =>
+      ({
+        kind: "fact",
+        status: "active",
+        scope: { kind: "character", id: "char-1" },
+        content: "Rook is resting today.",
+        confidence: 0.9,
+        provenance: { sourceChatId: "chat-1", messageIds: ["m-1"] },
+        tags: ["automatic"],
+        payload: { automatic: true, ...payload },
+        ...overrides,
+      }) as CanonicalMemoryInput;
+    const passing = { lifespan: "passing", expiresAt: "2026-12-11T12:00:00.000Z" };
+    const save = (
+      storage: StorageGateway,
+      input: CanonicalMemoryInput,
+      eligible: CanonicalMemoryRecord[] = [],
+      now = NOW,
+    ) => persistCanonicalMemoryConsequences({ storage, candidates: [input], eligibleMemories: eligible, now });
+    const older = (id: string, kind: CanonicalMemoryRecord["kind"]) =>
+      ({
+        ...candidate({}),
+        id,
+        kind,
+        content: "Rook runs every morning.",
+        createdAt: NOW,
+        updatedAt: NOW,
+      }) as CanonicalMemoryRecord;
+
+    it("does not duplicate or revive an expired memory when a job runs again", async () => {
+      const { memories, storage } = canonicalMemoryStorage();
+      await save(storage, candidate(passing));
+      await save(storage, candidate(passing), [], "2027-01-01T00:00:00.000Z");
+      expect([...memories.values()]).toHaveLength(1);
+      expect([...memories.values()][0]).toMatchObject({ status: "stale", payload: { staleReason: "expired" } });
+    });
+
+    it("brings an expired memory back when it comes up again later", async () => {
+      const { memories, storage } = canonicalMemoryStorage();
+      await save(storage, candidate(passing), [], "2027-01-01T00:00:00.000Z");
+      await save(
+        storage,
+        candidate({ ...passing, expiresAt: "2027-02-01T00:00:00.000Z" }),
+        [],
+        "2027-01-30T00:00:00.000Z",
+      );
+      const [only] = [...memories.values()];
+      expect(only).toMatchObject({ status: "active", payload: { expiresAt: "2027-02-01T00:00:00.000Z" } });
+      expect(only?.payload).not.toHaveProperty("staleReason");
+    });
+
+    it("never lets a passing memory retire a lasting one", async () => {
+      const lasting = older("lasting-1", "fact");
+      const { memories, storage } = canonicalMemoryStorage([lasting]);
+      await save(storage, candidate(passing, { supersedesMemoryId: "lasting-1" }), [lasting]);
+      expect(memories.get("lasting-1")?.status).toBe("active");
+      expect([...memories.values()].find((row) => row.id !== "lasting-1")?.supersedesMemoryId).toBeNull();
+    });
+
+    it("lets the outcome of a promise retire the promise", async () => {
+      const promise = older("promise-1", "promise");
+      const { memories, storage } = canonicalMemoryStorage([promise]);
+      await save(storage, candidate(passing, { supersedesMemoryId: "promise-1" }), [promise]);
+      expect(memories.get("promise-1")?.status).toBe("superseded");
+    });
+  });
 });

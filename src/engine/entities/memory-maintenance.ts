@@ -182,7 +182,7 @@ export function compareMemoryCleanupEvidence(
 }
 
 export function isMemoryCleanupEligible(source: MemoryCleanupSource): boolean {
-  return source.status === "active" || source.status === "pinned";
+  return source.expires !== true && (source.status === "active" || source.status === "pinned");
 }
 
 interface MemoryCleanupCandidateEdge {
