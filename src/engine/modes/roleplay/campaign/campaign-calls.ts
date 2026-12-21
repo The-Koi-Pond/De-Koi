@@ -27,13 +27,14 @@ interface CallSettings {
   cancelOnAbort: boolean;
 }
 
+// Thinking models (e.g. Gemini 4) spend maxTokens on thoughts + visible JSON combined.
 const SETTINGS: Record<CampaignCallKind, CallSettings> = {
-  bible: { temperature: 0.95, maxTokens: 6_000, cancelOnAbort: true },
-  situations: { temperature: 0.9, maxTokens: 12_000, cancelOnAbort: true },
-  review: { temperature: 0.7, maxTokens: 12_000, cancelOnAbort: true },
-  content: { temperature: 0.8, maxTokens: 9_000, cancelOnAbort: true },
-  tick: { temperature: 0.1, maxTokens: 1_500, reasoningEffort: "low", cancelOnAbort: false },
-  replan: { temperature: 0.8, maxTokens: 10_000, cancelOnAbort: false },
+  bible: { temperature: 0.95, maxTokens: 16_000, cancelOnAbort: true },
+  situations: { temperature: 0.9, maxTokens: 20_000, cancelOnAbort: true },
+  review: { temperature: 0.7, maxTokens: 20_000, cancelOnAbort: true },
+  content: { temperature: 0.8, maxTokens: 16_000, cancelOnAbort: true },
+  tick: { temperature: 0.1, maxTokens: 2_500, reasoningEffort: "low", cancelOnAbort: false },
+  replan: { temperature: 0.8, maxTokens: 16_000, cancelOnAbort: false },
 };
 
 const NO_CONNECTION = "There's no model connection to build the campaign with. Add one in Connections.";
