@@ -1063,10 +1063,12 @@ pub(crate) async fn complete_google_ai_plan_rich(request: LlmRequest) -> AppResu
     .await?;
 
     if content.trim().is_empty() && tool_calls.is_empty() {
-        return Err(AppError::new(
-            "llm_response_error",
-            provider_empty_reply_message("Provider response did not contain assistant text"),
-        ));
+        let message = if finish_reason.as_deref() == Some("length") {
+            "The model hit its output token limit while thinking and returned no reply text. Lower Reasoning Effort or raise Max Tokens, or try another model.".to_string()
+        } else {
+            provider_empty_reply_message("Provider response did not contain assistant text")
+        };
+        return Err(AppError::new("llm_response_error", message));
     }
 
     Ok(LlmCompletion {
