@@ -11,9 +11,9 @@ import {
   getWorldAmbienceStyle,
   getWorldDashboardGridClass,
   getWorldDateDisplay,
-} from "./tracker-world.helpers";
+} from "./world/world-helpers";
 import { WorldDateTile, WorldTimeTile } from "./WorldDateTimeTiles";
-import { WorldForecastTile } from "./WorldForecastTile";
+import { WorldForecastTile } from "./world/WorldForecastTile";
 import { WorldLocationPlate } from "./WorldLocationPlate";
 
 export function WorldStatePanel({

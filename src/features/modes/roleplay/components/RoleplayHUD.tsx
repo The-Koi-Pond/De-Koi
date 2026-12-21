@@ -46,7 +46,7 @@ import {
   QuestsWidget,
 } from "./RoleplayHUDTrackerWidgets";
 import { MOBILE_HUD_BTN, TrackerPanelToggleButton, WIDGET } from "./RoleplayHUDWidgetShell";
-import { CombinedWorldWidget } from "./RoleplayHUDWorldWidget";
+import { CombinedWorldWidget } from "./hud-world";
 import { useRestoreAgentFailures } from "../hooks/use-restore-agent-failures";
 
 interface RoleplayHUDProps {
