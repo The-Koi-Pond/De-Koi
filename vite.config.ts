@@ -129,16 +129,19 @@ export default defineConfig(async () => ({
   build: {
     manifest: true,
     minify: "terser" as const,
+    terserOptions: {
+      compress: {
+        passes: 2,
+      },
+    },
     // The largest remaining JS chunk is lazy Game mode route code; keep
     // startup/vendor leakage visible while allowing that intentional split.
     chunkSizeWarningLimit: 650,
     rollupOptions: {
       output: {
         manualChunks: manualVendorChunk,
-        // About 120 of 260 chunks were under 1 KiB gzip, each paying its own gzip and import overhead. Rollup merges
-        // chunks under 4 KB into a chunk they already load with, only where no entry's side effects change. Measured
-        // totalJs -20 KiB, homeJs +5.6 KiB; 8000 saved 7.6 KiB more in total but added 4.3 KiB more to the home load.
-        experimentalMinChunkSize: 4000,
+        // Merge small chunks under 8 KB into a chunk they already load with where no entry's side effects change.
+        experimentalMinChunkSize: 8000,
       },
     },
   },
