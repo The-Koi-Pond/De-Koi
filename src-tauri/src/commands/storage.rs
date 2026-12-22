@@ -19,7 +19,7 @@ pub(crate) mod background_jobs;
 pub(crate) mod backgrounds;
 #[path = "storage/backup.rs"]
 pub(crate) mod backup;
-#[path = "storage/bot_browser.rs"]
+#[path = "storage/bot_browser/mod.rs"]
 pub(crate) mod bot_browser;
 #[path = "storage/canonical_memory.rs"]
 pub(crate) mod canonical_memory;
