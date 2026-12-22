@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pencil } from "lucide-react";
 import { cn } from "../../../../shared/lib/utils";
 import { visibleText } from "./tracker-display.helpers";
-import "./WorldEditableTile.css";
+import "./world/world-editable-tile.css";
 
 export function WorldTileShell({
   label,

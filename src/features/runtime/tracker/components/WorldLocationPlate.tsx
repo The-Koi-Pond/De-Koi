@@ -1,7 +1,7 @@
 import { MapPin } from "lucide-react";
 import { cn } from "../../../../shared/lib/utils";
 import { visibleText } from "./tracker-display.helpers";
-import { getLocationPinColor } from "./tracker-world.helpers";
+import { getLocationPinColor } from "./world/world-helpers";
 import { WorldRenderedEdit, WorldTileShell } from "./WorldEditableTile";
 
 export function WorldLocationPlate({
