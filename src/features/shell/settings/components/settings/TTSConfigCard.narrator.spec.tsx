@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TTSConfig } from "../../../../../engine/contracts/types/tts";
-import { TTSConfigCard } from "./TTSConfigCard";
+import { TTSConfigCard } from "../tts-config/TTSConfigCard";
 
 const mocks = vi.hoisted(() => ({ config: null as unknown as TTSConfig, mutateAsync: vi.fn() }));
 
