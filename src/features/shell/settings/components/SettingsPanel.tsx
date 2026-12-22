@@ -276,7 +276,7 @@ export function SettingsPanel() {
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab.id}`}
         >
-          <div className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-6 sm:py-6">
+          <div className="mx-auto w-full max-w-4xl px-4 py-4 sm:px-6 sm:py-5">
             {setupIntent && !setupIntent.completed && (
               <div className="mb-4">
                 <SetupJourneyContextBanner
@@ -286,7 +286,7 @@ export function SettingsPanel() {
                 />
               </div>
             )}
-            <header className="mb-5 border-b border-[var(--border)] pb-4">
+            <header className="mb-4 border-b border-[var(--border)] pb-3">
               <h2 className="text-lg font-semibold leading-tight text-[var(--foreground)]">{activeTab.label}</h2>
               <p className="mt-1 max-w-[68ch] text-xs leading-relaxed text-[var(--muted-foreground)]">
                 {activeTab.description}

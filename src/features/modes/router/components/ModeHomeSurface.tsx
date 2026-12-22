@@ -284,6 +284,7 @@ export function ModeHomeSurface({
                 <QuickStartCard
                   icon={<MessageSquare size="1.125rem" />}
                   label="Conversation"
+                  subtitle="Spend time with a companion"
                   bg="linear-gradient(135deg, #ff9a66 0%, #ff7a4a 54%, #9c3c27 100%)"
                   iconColor="#fff4e8"
                   labelColor="#ff8957"
@@ -295,6 +296,7 @@ export function ModeHomeSurface({
                 <QuickStartCard
                   icon={<BookOpen size="1.125rem" />}
                   label="Roleplay"
+                  subtitle="Step into a scene together"
                   bg="linear-gradient(135deg, #5ce7df 0%, #22b8b5 52%, #086873 100%)"
                   iconColor="#f4eadb"
                   labelColor="#52e1da"
@@ -306,6 +308,7 @@ export function ModeHomeSurface({
                 <QuickStartCard
                   icon={<Feather size="1.125rem" />}
                   label="Fanfic"
+                  subtitle="Write and shape a story"
                   bg="linear-gradient(135deg, #ffb7c9 0%, #e0607e 55%, #7a2a40 100%)"
                   iconColor="#fff4f6"
                   labelColor="#f08aa6"
@@ -317,6 +320,7 @@ export function ModeHomeSurface({
                 <QuickStartCard
                   icon={<Orbit size="1.125rem" />}
                   label="Trance"
+                  subtitle="Settle into a guided session"
                   bg="linear-gradient(135deg, #c4b5ff 0%, #8065f0 55%, #33246e 100%)"
                   iconColor="#f3efff"
                   labelColor="#a993ff"
@@ -353,6 +357,7 @@ export function ModeHomeSurface({
                   // Nothing replies until a model is connected, so that step stands out from the optional ones.
                   const blocking =
                     suggestion.destination === "connect-model" || suggestion.destination === "server-setup";
+                  const isSingleDiscover = homeSuggestions.length === 1 && suggestion.destination === "discover";
                   return (
                     <button
                       key={suggestion.destination}
@@ -360,7 +365,10 @@ export function ModeHomeSurface({
                       data-home-suggestion={suggestion.destination}
                       onClick={() => runHomeSuggestion(suggestion.destination)}
                       className={cn(
-                        "group min-h-24 w-full rounded-xl border p-3 text-left shadow-sm transition-all hover:-translate-y-0.5 hover:border-[var(--primary)]/45 hover:bg-[var(--primary)]/7 @md:w-[calc(50%-0.25rem)] @xl:w-[calc(33.333%-0.34rem)]",
+                        "group rounded-xl border text-left shadow-sm transition-all hover:-translate-y-0.5 hover:border-[var(--primary)]/45 hover:bg-[var(--primary)]/7",
+                        isSingleDiscover
+                          ? "flex w-full max-w-[26rem] items-center gap-3 px-4 py-3"
+                          : "min-h-24 w-full p-3 @md:w-[calc(50%-0.25rem)] @xl:w-[calc(33.333%-0.34rem)]",
                         blocking
                           ? "border-[var(--primary)]/55 bg-[var(--primary)]/10"
                           : "border-[var(--border)] bg-[var(--card)]/70",
@@ -368,12 +376,17 @@ export function ModeHomeSurface({
                     >
                       <Icon
                         size="1rem"
-                        className="mb-2 text-[var(--primary)] transition-transform group-hover:scale-110"
+                        className={cn(
+                          "shrink-0 text-[var(--primary)] transition-transform group-hover:scale-110",
+                          !isSingleDiscover && "mb-2",
+                        )}
                         aria-hidden
                       />
-                      <span className="block text-xs font-semibold text-[var(--foreground)]">{suggestion.label}</span>
-                      <span className="mt-1 block text-[0.65rem] leading-snug text-[var(--muted-foreground)]">
-                        {suggestion.description}
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold text-[var(--foreground)]">{suggestion.label}</span>
+                        <span className="mt-0.5 block text-xs leading-snug text-[var(--muted-foreground)]">
+                          {suggestion.description}
+                        </span>
                       </span>
                     </button>
                   );
@@ -404,6 +417,7 @@ export function ModeHomeSurface({
 function QuickStartCard({
   icon,
   label,
+  subtitle,
   bg,
   iconColor = "#0a0a0a",
   labelColor,
@@ -415,6 +429,7 @@ function QuickStartCard({
 }: {
   icon: ReactNode;
   label: string;
+  subtitle?: string;
   bg: string;
   iconColor?: string;
   labelColor?: string;
@@ -468,7 +483,12 @@ function QuickStartCard({
       >
         {icon}
       </div>
-      <span className="koi-start-label text-[0.7rem] font-bold @xl:text-lg">{label}</span>
+      <span className="koi-start-label text-[0.7rem] font-bold @xl:text-base">{label}</span>
+      {subtitle && (
+        <span className="hidden max-w-[14ch] text-xs leading-snug text-[var(--muted-foreground)] @xl:block">
+          {subtitle}
+        </span>
+      )}
     </button>
   );
 }
