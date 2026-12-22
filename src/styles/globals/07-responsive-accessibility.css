@@ -32,7 +32,7 @@
     inset: 0 !important;
     z-index: 40;
     width: 100% !important;
-    max-width: min(18.75rem, 85vw);
+    max-width: min(22rem, calc(100vw - 2.75rem));
   }
 
   .app-sidebar-backdrop {
