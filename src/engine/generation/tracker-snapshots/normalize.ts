@@ -8,7 +8,6 @@ import { normalizeTrackerStateTrackerRows } from "../../shared/tracker-state/tra
 import { boolish, isRecord, nowIso, parseRecord, readNonNegativeInteger, readString } from "../runtime-records";
 
 export const WORLD_STATE_FIELDS = ["date", "time", "location", "weather", "temperature"] as const;
-export type WorldStateField = (typeof WORLD_STATE_FIELDS)[number];
 
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -16,7 +15,7 @@ function isUnsafeObjectKey(key: string): boolean {
   return FORBIDDEN_OBJECT_KEYS.has(key) || key in Object.prototype;
 }
 
-export function normalizeOptionalText(value: unknown): string | null {
+function normalizeOptionalText(value: unknown): string | null {
   if (typeof value === "string") {
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : null;
@@ -27,7 +26,7 @@ export function normalizeOptionalText(value: unknown): string | null {
   return null;
 }
 
-export function normalizeManualOverrides(value: unknown): Record<string, string> | null {
+function normalizeManualOverrides(value: unknown): Record<string, string> | null {
   const record = parseRecord(value);
   const overrides: Record<string, string> = {};
   for (const [rawKey, rawValue] of Object.entries(record)) {
@@ -59,7 +58,7 @@ function finiteNumberOrUndefined(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-export function parsePresentCharacter(value: unknown): PresentCharacter | null {
+function parsePresentCharacter(value: unknown): PresentCharacter | null {
   const record = parseRecord(value);
   const name = readString(record.name).trim();
   if (!name) return null;

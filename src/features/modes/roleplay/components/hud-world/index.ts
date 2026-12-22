@@ -1,1 +1,1 @@
-export { CombinedWorldWidget, type CombinedWorldWidgetProps } from "./CombinedWorldWidget";
+export { CombinedWorldWidget } from "./CombinedWorldWidget";
