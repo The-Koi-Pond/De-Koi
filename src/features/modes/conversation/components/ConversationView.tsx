@@ -1416,8 +1416,8 @@ export function ConversationView({
       <div ref={sheetContentRef} className="flex min-h-0 flex-1 flex-col">
         {/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Messages scroll area ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */}
         <div ref={scrollRef} className="mari-messages-scroll flex-1 overflow-y-auto overflow-x-hidden">
-          {/* Desktop floating header */}
-          <div className="sticky top-0 z-10 hidden min-w-0 items-center justify-between px-4 py-2 md:flex">
+          {/* Desktop sticky session header */}
+          <div className="sticky top-0 z-10 hidden min-w-0 items-center justify-between border-b border-[var(--border)]/60 bg-[var(--convo-background,var(--background))]/95 px-4 py-2 backdrop-blur-sm md:flex">
             {/* Character identity pill */}
             {(() => {
               const chars = chatCharIds
