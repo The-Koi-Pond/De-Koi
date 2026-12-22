@@ -874,22 +874,19 @@ export const ChatMessage = memo(function ChatMessage({
   );
 
   // Compute message bubble background with user-controlled opacity.
-  // Dark theme: neutral-900 (23,23,23) on dark bg → translucent dark bubble.
-  // Light theme: slightly grayer than --background (#faf8ff) so bubbles stay visible on light bg.
-  // A visual theme can replace the colours (not the opacity) by setting
-  // --rp-user-bubble-rgb / --rp-assistant-bubble-rgb to "r, g, b".
+  // Default RGBs live in 02-theme-tokens.css (--rp-user-bubble-rgb / --rp-assistant-bubble-rgb)
+  // so dark/light modes and imported themes stay coordinated with foreground ink.
   const { userBubbleBg, assistantBubbleBg } = useMemo(() => {
     const o = chatFontOpacity / 100;
     if (theme === "light") {
-      // Higher base opacity in light mode so the bubble actually contrasts the page
       return {
-        userBubbleBg: `rgba(var(--rp-user-bubble-rgb, 225, 220, 235), ${Math.min(1, 0.85 * o).toFixed(3)})`,
-        assistantBubbleBg: `rgba(var(--rp-assistant-bubble-rgb, 238, 234, 245), ${Math.min(1, 0.9 * o).toFixed(3)})`,
+        userBubbleBg: `rgba(var(--rp-user-bubble-rgb, 234, 240, 235), ${Math.min(1, 0.94 * o).toFixed(3)})`,
+        assistantBubbleBg: `rgba(var(--rp-assistant-bubble-rgb, 255, 253, 248), ${Math.min(1, 0.96 * o).toFixed(3)})`,
       };
     }
     return {
-      userBubbleBg: `rgba(var(--rp-user-bubble-rgb, 23, 23, 23), ${(0.7 * o).toFixed(3)})`,
-      assistantBubbleBg: `rgba(var(--rp-assistant-bubble-rgb, 23, 23, 23), ${(0.6 * o).toFixed(3)})`,
+      userBubbleBg: `rgba(var(--rp-user-bubble-rgb, 24, 44, 52), ${Math.min(1, 0.94 * o).toFixed(3)})`,
+      assistantBubbleBg: `rgba(var(--rp-assistant-bubble-rgb, 16, 33, 41), ${Math.min(1, 0.92 * o).toFixed(3)})`,
     };
   }, [chatFontOpacity, theme]);
 
