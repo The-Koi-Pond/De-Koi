@@ -3,7 +3,7 @@ use super::*;
 
 #[path = "images/codex_subscription.rs"]
 mod codex_subscription;
-#[path = "images/providers.rs"]
+#[path = "images/providers/mod.rs"]
 mod providers;
 
 pub(crate) use providers::{
