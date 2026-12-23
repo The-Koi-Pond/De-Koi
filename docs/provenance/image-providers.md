@@ -59,31 +59,33 @@ From `super::*` (re-exported by `src-tauri/src/commands/storage/images.rs` via `
 
 If `connection["baseUrl"]` is a non-empty string (after trim check), use it with trailing `/` stripped. Otherwise use the default for `source` (also no trailing `/`):
 
-| `source` | Default base URL |
-|---|---|
-| `"stability"` | `https://api.stability.ai/v2beta` |
-| `"togetherai"` | `https://api.together.xyz/v1` |
-| `"novelai"` | `https://image.novelai.net` |
-| `"openrouter"` \| `"gemini_image"` | `https://openrouter.ai/api/v1` |
-| `"google_image"` | `https://generativelanguage.googleapis.com/v1beta` |
-| `"xai"` | `https://api.x.ai/v1` |
-| `"pollinations"` | `https://image.pollinations.ai` |
-| `"horde"` | `https://stablehorde.net/api/v2` |
-| `"automatic1111"` \| `"drawthings"` | `http://localhost:7860` |
-| `"comfyui"` | `http://127.0.0.1:8188` |
-| `"runpod_comfyui"` | `https://api.runpod.ai/v2` |
-| `"nanogpt"` | `https://nano-gpt.com/api/v1` |
-| `"blockentropy"` | `https://api.blockentropy.ai` |
-| anything else | `https://api.openai.com/v1` |
+| `source`                            | Default base URL                                   |
+| ----------------------------------- | -------------------------------------------------- |
+| `"stability"`                       | `https://api.stability.ai/v2beta`                  |
+| `"togetherai"`                      | `https://api.together.xyz/v1`                      |
+| `"novelai"`                         | `https://image.novelai.net`                        |
+| `"openrouter"` \| `"gemini_image"`  | `https://openrouter.ai/api/v1`                     |
+| `"google_image"`                    | `https://generativelanguage.googleapis.com/v1beta` |
+| `"xai"`                             | `https://api.x.ai/v1`                              |
+| `"pollinations"`                    | `https://image.pollinations.ai`                    |
+| `"horde"`                           | `https://stablehorde.net/api/v2`                   |
+| `"automatic1111"` \| `"drawthings"` | `http://localhost:7860`                            |
+| `"comfyui"`                         | `http://127.0.0.1:8188`                            |
+| `"runpod_comfyui"`                  | `https://api.runpod.ai/v2`                         |
+| `"nanogpt"`                         | `https://nano-gpt.com/api/v1`                      |
+| `"blockentropy"`                    | `https://api.blockentropy.ai`                      |
+| anything else                       | `https://api.openai.com/v1`                        |
 
 ### Source Inference (`image_source` & `infer_image_source`)
 
 `image_source(connection)`:
+
 - Reads explicit source from `imageGenerationSource`, falling back to `imageService`, then `service` (trimmed).
 - Reads `model` (trimmed) and `baseUrl` (trimmed).
 - Passes `(if explicit.is_empty() { model } else { explicit }, base_url)` to `infer_image_source`.
 
 `infer_image_source(model_or_source, base_url)` (case-insensitive matching):
+
 1. Exact match on `model_or_source`:
    - `"openai"`, `"stability"`, `"togetherai"`, `"novelai"`, `"pollinations"`, `"horde"`, `"blockentropy"`, `"openrouter"`, `"xai"`, `"comfyui"`, `"automatic1111"`, `"runpod_comfyui"`, `"gemini_image"`, `"google_image"`, `"nanogpt"`, `"codex_subscription"` → return as-is.
    - `"drawthings"` → return `"automatic1111"`.
@@ -110,6 +112,7 @@ If `connection["baseUrl"]` is a non-empty string (after trim check), use it with
 ### Model Resolution (`image_model(connection, source)`)
 
 If `source` is empty, treat as `"openai"`. Filter out whitespace-only strings (`None`).
+
 - `"pollinations"` → `None`.
 - `"stability"` → if `is_stability_v1_base(&base)` then `Some(normalize_stability_v1_engine(raw_model))`, else `Some(connection_model(connection, "stable-image-core"))`.
 - `"automatic1111" | "drawthings" | "horde" | "comfyui" | "runpod_comfyui"` → configured trimmed non-empty `connection["model"]` or `None`.
