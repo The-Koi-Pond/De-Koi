@@ -2737,8 +2737,9 @@ function conversationTransitionLines(input: PromptAssemblyInput, timeZone?: stri
   const latestUserAt = new Date(latestUserAtMs);
   const previousDate = formatZonedDate(previousAt, timeZone);
   const latestUserDate = formatZonedDate(latestUserAt, timeZone);
+  const elapsedLabel = `${Math.floor(elapsedMinutes / 60)}h ${elapsedMinutes % 60}m`;
   return [
-    `Conversation resumed ${Math.floor(elapsedMinutes / 60)}h ${elapsedMinutes % 60}m after the previous visible message (${previousDate} ${formatZonedTime(previousAt, timeZone)} -> ${latestUserDate} ${formatZonedTime(latestUserAt, timeZone)}${previousDate !== latestUserDate ? "; local date changed" : ""}). Treat this as a later interaction; reflect elapsed time naturally without exposing this note.`,
+    `Conversation resumed ${elapsedLabel} after the previous visible message (${previousDate} ${formatZonedTime(previousAt, timeZone)} -> ${latestUserDate} ${formatZonedTime(latestUserAt, timeZone)}${previousDate !== latestUserDate ? "; local date changed" : ""}). Treat this as a later interaction; reflect elapsed time naturally without exposing this note. Only ${elapsedLabel} have passed since that previous message, so nothing in between could have taken longer than ${elapsedLabel} and any sleep, shift, or plan timing must stay consistent with both timestamps.`,
   ];
 }
 
