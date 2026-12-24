@@ -289,7 +289,7 @@ Every text colour reaches 4.5:1 on every layer, except jade on a light hover row
 
 ### Rules
 
-**The Solid Water Rule.** Surfaces are solid layers, not frosted glass. The shell panels (sidebars, right panel, top bar, tracker panel) are flat abyss with a single line between them: no blur, no shading, no big drop shadows. Conversations sit on the water; roleplay message boxes are pond night in dark and paper or jade tint in light, still under the chat's own background and opacity settings. Some toolbars and overlays with their own see-through backgrounds (`bg-[var(--card)]/80` and similar plus `backdrop-blur-*`) are not restyled yet.
+**The Solid Water Rule.** Surfaces are solid layers, not frosted glass. The shell panels (sidebars, right panel, top bar, tracker panel) are flat abyss with a single line between them: no blur, no shading, no big drop shadows. Toolbars, popovers and overlays carrying `backdrop-blur-*` or translucent card/popover/sidebar backgrounds also flatten to solid Pond layers (`pond.css`). Conversations sit on the water; roleplay message boxes are pond night in dark and paper or jade tint in light, still under the chat's own background and opacity settings.
 
 **The One Glow Rule.** Barely any glow. No Y2K stars, scanlines, noise or glowing title text; the body background and the home screen's koi silhouette give way to plain water. Roleplay drops the purple-pink glows around avatars, and the "writing" ring pulses jade.
 
