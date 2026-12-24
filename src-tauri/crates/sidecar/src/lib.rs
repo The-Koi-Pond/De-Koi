@@ -60,6 +60,7 @@ impl LocalSidecarState {
 pub enum SidecarQuantization {
     Q8_0,
     Q4KM,
+    EmbedBgeSmallQ8,
 }
 
 impl SidecarQuantization {
@@ -67,6 +68,7 @@ impl SidecarQuantization {
         match self {
             Self::Q8_0 => "q8_0",
             Self::Q4KM => "q4_k_m",
+            Self::EmbedBgeSmallQ8 => "embed_bge_small_q8",
         }
     }
 
@@ -79,6 +81,7 @@ impl SidecarQuantization {
         match raw {
             "q8_0" => Ok(Self::Q8_0),
             "q4_k_m" => Ok(Self::Q4KM),
+            "embed_bge_small_q8" => Ok(Self::EmbedBgeSmallQ8),
             _ => Err(AppError::invalid_input("Unsupported sidecar quantization")),
         }
     }
@@ -111,6 +114,14 @@ const CURATED_MODELS: &[CuratedSidecarModel] = &[
         size_bytes: 3_200_000_000,
         ram_bytes: 3_600_000_000,
         download_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+    },
+    CuratedSidecarModel {
+        quantization: SidecarQuantization::EmbedBgeSmallQ8,
+        label: "BGE Small EN v1.5 - Q8 (Memory Embeddings, ~36 MB)",
+        filename: "bge-small-en-v1.5-q8_0.gguf",
+        size_bytes: 36_000_000,
+        ram_bytes: 128_000_000,
+        download_url: "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf",
     },
 ];
 
@@ -1045,13 +1056,25 @@ fn llama_startup_plans_for(
     }
 }
 
+fn is_embedding_model_path(model_path: &str) -> bool {
+    let lower = Path::new(model_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(model_path)
+        .to_ascii_lowercase();
+    lower.contains("embed")
+        || lower.contains("bge-")
+        || lower.contains("gte-")
+        || lower.contains("e5-")
+}
+
 fn sidecar_args(
     config: &LocalSidecarConfig,
     model_path: &str,
     port: u16,
     plan: &LlamaStartupPlan,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-m".to_string(),
         model_path.to_string(),
         "--host".to_string(),
@@ -1067,7 +1090,13 @@ fn sidecar_args(
         port.to_string(),
         "-ngl".to_string(),
         plan.gpu_layers.to_string(),
-    ]
+        "--embeddings".to_string(),
+    ];
+    if is_embedding_model_path(model_path) {
+        args.push("--pooling".to_string());
+        args.push("mean".to_string());
+    }
+    args
 }
 
 fn open_sidecar_log(path: &Path) -> AppResult<(Stdio, Stdio)> {
@@ -4135,6 +4164,27 @@ mod tests {
 
         assert!(args.windows(2).any(|pair| pair == ["--parallel", "1"]));
         assert!(args.windows(2).any(|pair| pair == ["--ctx-size", "4096"]));
+        assert!(args.iter().any(|arg| arg == "--embeddings"));
+        assert!(!args.iter().any(|arg| arg == "--pooling"));
+    }
+
+    #[test]
+    fn embedding_model_args_enable_mean_pooling_and_curated_bge_small_entry() {
+        let config = LocalSidecarConfig::default();
+        let plan = LlamaStartupPlan {
+            label: "CPU fallback",
+            gpu_layers: 0,
+        };
+        let args = sidecar_args(&config, "/models/bge-small-en-v1.5-q8_0.gguf", 1234, &plan);
+        assert!(args.iter().any(|arg| arg == "--embeddings"));
+        assert!(args.windows(2).any(|pair| pair == ["--pooling", "mean"]));
+
+        let quant = SidecarQuantization::from_value(&json!({"quantization": "embed_bge_small_q8"}))
+            .expect("parse embed_bge_small_q8");
+        assert_eq!(quant, SidecarQuantization::EmbedBgeSmallQ8);
+        assert!(CURATED_MODELS.iter().any(|model| model.quantization
+            == SidecarQuantization::EmbedBgeSmallQ8
+            && model.filename == "bge-small-en-v1.5-q8_0.gguf"));
     }
 
     #[test]

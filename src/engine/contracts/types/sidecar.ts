@@ -18,7 +18,7 @@ type LocalSidecarStatus =
   | "ready"
   | "server_error";
 
-export type LocalSidecarQuantization = "q8_0" | "q4_k_m";
+export type LocalSidecarQuantization = "q8_0" | "q4_k_m" | "embed_bge_small_q8";
 export type LocalSidecarRuntimePreference = "auto" | "nvidia" | "amd" | "intel" | "vulkan" | "cpu" | "system";
 
 interface LocalSidecarDownloadProgress {
