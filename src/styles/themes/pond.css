@@ -1055,6 +1055,26 @@
   box-shadow: none;
 }
 
+/* Solid Water for remaining toolbars, popovers and overlays that carry
+   Tailwind backdrop-blur-* or translucent card/popover/sidebar utilities.
+   Roleplay message boxes keep their inline chat-opacity styles. */
+[data-visual-theme="pond"] [class*="backdrop-blur-"] {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+[data-visual-theme="pond"] [class*="bg-[var(--card)]/"] {
+  background-color: var(--card);
+}
+
+[data-visual-theme="pond"] [class*="bg-[var(--popover)]/"] {
+  background-color: var(--popover);
+}
+
+[data-visual-theme="pond"] [class*="bg-[var(--sidebar)]/"] {
+  background-color: var(--sidebar);
+}
+
 /* Settings: plain tabs on the panel colour; the open tab gets the vermilion tint. */
 [data-visual-theme="pond"] .de-koi-settings-tabs {
   background: var(--sidebar) !important;
