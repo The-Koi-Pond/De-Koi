@@ -113,6 +113,10 @@ Write chapter 2 now, about 1500 words.
 Chapter 2: Tea Without Time
 What happens: The trail leads to the Mad Hatter's table, where the map was used as a tablecloth and then traded for a riddle.
 
+Keep Chapter 3 (North Is Wherever You Point) for next time: do not jump ahead into its events or reveal what it holds back; end where this chapter's turn lands.
+
+Respect what each character knows at this point in the story: nobody acts on later reveals, and earlier costs, injuries, or discoveries stay in force.
+
 Keep the narration plain and specific: say what people do and let them talk. No stacks of "he did not" beats, no "Then... Then..." chains, no ", which was worse" asides, no ending on a symbolic object.
 
 Output only the chapter prose.
