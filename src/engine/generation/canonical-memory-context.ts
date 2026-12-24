@@ -101,6 +101,8 @@ const SEMANTIC_CANDIDATE_LIMIT = 24;
 // return the same name-heavy facts every turn of a long chat.
 const DISTINCTIVE_MATCH_WEIGHT = 1;
 const DISTINCTIVE_MATCH_REASON_THRESHOLD = 0.3;
+const RRF_K = 60;
+const RRF_HYBRID_WEIGHT = 12;
 // An explicit "do you remember..." turn admits its best moderate semantic matches,
 // which the cross-chat gate above would otherwise drop.
 const MAX_RECALL_REQUEST_MEMORIES = 3;
@@ -349,6 +351,37 @@ function scoreCandidate(
       : {}),
     ...(semanticFallback ? { semanticFallback } : {}),
   };
+}
+
+function applyHybridRrfBoost(candidates: CanonicalMemoryCandidate[]): CanonicalMemoryCandidate[] {
+  const semanticRanked = candidates
+    .filter((candidate) => candidate.semanticScore >= SEMANTIC_SIMILARITY_THRESHOLD)
+    .sort((a, b) => b.semanticScore - a.semanticScore);
+  const distinctiveRanked = candidates
+    .filter((candidate) => candidate.distinctiveScore > 0)
+    .sort((a, b) => b.distinctiveScore - a.distinctiveScore);
+  if (semanticRanked.length === 0 || distinctiveRanked.length === 0) return candidates;
+
+  const semanticRankById = new Map<string, number>();
+  semanticRanked.forEach((candidate, index) => {
+    if (!semanticRankById.has(candidate.memory.id)) semanticRankById.set(candidate.memory.id, index + 1);
+  });
+  const distinctiveRankById = new Map<string, number>();
+  distinctiveRanked.forEach((candidate, index) => {
+    if (!distinctiveRankById.has(candidate.memory.id)) distinctiveRankById.set(candidate.memory.id, index + 1);
+  });
+
+  return candidates.map((candidate) => {
+    const semRank = semanticRankById.get(candidate.memory.id);
+    const idfRank = distinctiveRankById.get(candidate.memory.id);
+    if (!semRank && !idfRank) return candidate;
+    const rrf = RRF_HYBRID_WEIGHT * ((semRank ? 1 / (RRF_K + semRank) : 0) + (idfRank ? 1 / (RRF_K + idfRank) : 0));
+    return {
+      ...candidate,
+      score: candidate.score + rrf,
+      reasons: semRank && idfRank ? [...candidate.reasons, "hybrid_rrf"] : candidate.reasons,
+    };
+  });
 }
 
 function activeMemory(memory: CanonicalMemoryRecord): boolean {
@@ -793,16 +826,18 @@ export async function buildCanonicalMemoryContext(
     ...chatWordSets(input.storedMessages, input.latestUserInput),
   ]);
   const queryFocus = queryTermFocus(searchText, lexicalTokens);
-  const candidates = validRows.map((row) =>
-    scoreCandidate(
-      row.memory,
-      input,
-      queryTokens,
-      row.source,
-      queryFocus,
-      termWeights,
-      semanticById.get(row.memory.id),
-      semanticResult.fallback,
+  const candidates = applyHybridRrfBoost(
+    validRows.map((row) =>
+      scoreCandidate(
+        row.memory,
+        input,
+        queryTokens,
+        row.source,
+        queryFocus,
+        termWeights,
+        semanticById.get(row.memory.id),
+        semanticResult.fallback,
+      ),
     ),
   );
   const consideredCount = candidates.length;

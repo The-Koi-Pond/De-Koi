@@ -1757,4 +1757,40 @@ describe("prompt assembly canonical memory integration", () => {
       expect(block).toContain("- Rook is tired after the brass key hunt.\n");
     });
   });
+
+  it("boosts hybrid semantic + distinctive consensus hits via reciprocal rank fusion", async () => {
+    const hybridHit = memory({
+      id: "mem-hybrid",
+      content: "Cass read the ninth notch on the gauge board at Marrow Lock.",
+    });
+    const semanticOnly = memory({
+      id: "mem-semantic-only",
+      content: "The canal lock water levels rose steadily after the autumn rain.",
+    });
+    const result = await buildCanonicalMemoryContext(
+      storageWithMemories({
+        indexed: [hybridHit, semanticOnly],
+        semantic: [
+          { memory: semanticOnly, similarity: 0.72, connectionId: "embed-1", provider: "local", model: "bge-small" },
+          { memory: hybridHit, similarity: 0.65, connectionId: "embed-1", provider: "local", model: "bge-small" },
+        ],
+      }),
+      {
+        chat: { id: "chat-1", mode: "roleplay", metadata: { enableMemoryRecall: true } },
+        storedMessages: [
+          { id: "m-bg-1", role: "assistant", content: "The canal water was calm all morning." },
+          { id: "m-bg-2", role: "user", content: "We checked the canal water again." },
+        ],
+        latestUserInput: "What did the gauge board say at Marrow Lock?",
+        characters: [{ id: "char-1", name: "Odile", tags: [] }],
+        connectionId: "embed-1",
+      },
+    );
+
+    expect(result).not.toBeNull();
+    expect(result!.block.indexOf("ninth notch")).toBeGreaterThan(-1);
+    expect(result!.block.indexOf("ninth notch")).toBeLessThan(result!.block.indexOf("canal lock water levels"));
+    const hybridAttr = result!.attributionItems.find((item) => item.sourceId === "mem-hybrid");
+    expect((hybridAttr?.metadata as { reasons?: string[] } | undefined)?.reasons).toContain("hybrid_rrf");
+  });
 });
