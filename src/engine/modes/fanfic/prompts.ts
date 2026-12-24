@@ -154,11 +154,24 @@ function finalChapterNote(state: FanficState, chapterNumber: number): string {
   return "";
 }
 
+function nextChapterGuard(state: FanficState, chapterNumber: number): string {
+  const next = state.outline?.chapters.find((chapter) => chapter.number === chapterNumber + 1);
+  if (!next) return "";
+  return `Keep Chapter ${next.number} (${next.title}) for next time: do not jump ahead into its events or reveal what it holds back; end where this chapter's turn lands.`;
+}
+
+function knowledgeBoundaryReminder(state: FanficState, chapterNumber: number): string {
+  if (chapterNumber <= 1 && !state.outline) return "";
+  return "Respect what each character knows at this point in the story: nobody acts on later reveals, and earlier costs, injuries, or discoveries stay in force.";
+}
+
 /** `overused` is the repetition guide for what earlier chapters already wore out (see repetition.ts). */
 export function buildFanficChapterGuide(state: FanficState, chapterNumber: number, notes = "", overused = ""): string {
   return [
     `Write chapter ${chapterNumber} now, about ${state.request.wordsPerChapter} words.`,
     chapterPlan(state, chapterNumber),
+    nextChapterGuard(state, chapterNumber),
+    knowledgeBoundaryReminder(state, chapterNumber),
     finalChapterNote(state, chapterNumber),
     notes.trim() ? `Requester's notes for this chapter:\n${notes.trim()}` : "",
     overused.trim(),
@@ -240,6 +253,8 @@ export const FANFIC_OUTLINE_PLOT_RULES = [
   "- Your first idea is the one every reader expects. Name it (the predictable field), then plan a route they won't guess. Keep every beat, pairing, and tone the requester asked for: surprise comes from how the story gets there, never from dropping or softening what they asked for.",
   "- Canon is the setting and the cast, not the plot. Unless the requester asked for a retelling, don't replay a canon story or episode beat for beat, and in a divergence fic, events after the divergence go differently.",
   "- Run a second thread that pulls against the main one, and let obstacles cost something before they give.",
+  "- Give every chapter an irreversible turn: something breaks, shifts, or costs enough that the next chapter cannot reset to status quo.",
+  "- Track who knows what across chapters: state what is learned in each chapter and what stays hidden until later so no character acts on future knowledge.",
   "- Every threat, promise, or clue you set up pays off on the page. In a mystery, the solution isn't a famous canon solution, and every clue it needs appears before the reveal.",
   "- No two chapters share a shape. Each one changes the situation in a different way.",
 ].join("\n");
@@ -254,7 +269,7 @@ export function buildFanficOutlineMessages(args: {
   const { request } = args;
   const system = [
     "You plan fanfiction. Read the request and write a story outline that delivers what the requester asked for: the ships, tropes, and beats they named, in the fandom's real canon unless the setting says otherwise.",
-    "Give the story a real arc: a hook, escalation, a turn, and a payoff. Each chapter summary is 2-3 sentences of concrete events: the situation, what changes, and where it ends up. Leave specific jokes, lines, and images for the chapter itself, and skip formula shapes like three failed attempts before the fix.",
+    "Give the story a real arc: a hook, escalation, a turn, and a payoff. Each chapter summary is 2-3 sentences of concrete events: the situation, the irreversible turn or cost, who learns what (and what stays hidden), and where it ends up. Leave specific jokes, lines, and images for the chapter itself, and skip formula shapes like three failed attempts before the fix.",
     FANFIC_OUTLINE_PLOT_RULES,
     "When you don't know a canon detail, plan around it instead of inventing a specific.",
     `## Content rules\n${fanficContentRules(request)}`,

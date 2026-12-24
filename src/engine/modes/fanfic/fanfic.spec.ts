@@ -129,13 +129,24 @@ describe("fanfic prompts", () => {
 
   it("guides each chapter from the outline and marks the last planned one", () => {
     const state = writingState();
-    expect(buildFanficChapterGuide(state, 1)).toContain("Chapter 1: First Flakes");
-    expect(buildFanficChapterGuide(state, 1)).not.toContain("final planned chapter");
-    expect(buildFanficChapterGuide(state, 2, "More banter.")).toContain("final planned chapter");
-    expect(buildFanficChapterGuide(state, 2, "More banter.")).toContain(
-      "Requester's notes for this chapter:\nMore banter.",
-    );
+    const ch1 = buildFanficChapterGuide(state, 1);
+    expect(ch1).toContain("Chapter 1: First Flakes");
+    expect(ch1).toContain("Keep Chapter 2 (Thaw) for next time");
+    expect(ch1).toContain("Respect what each character knows");
+    expect(ch1).not.toContain("final planned chapter");
+    const ch2 = buildFanficChapterGuide(state, 2, "More banter.");
+    expect(ch2).toContain("final planned chapter");
+    expect(ch2).not.toContain("for next time");
+    expect(ch2).toContain("Requester's notes for this chapter:\nMore banter.");
     expect(buildFanficChapterGuide(state, 3)).toContain("goes past the outline");
+  });
+
+  it("asks outlines for irreversible chapter turns and explicit knowledge boundaries", () => {
+    const messages = buildFanficOutlineMessages({ request: writingState().request, castCards: "" });
+    const system = messages[0]!.content;
+    expect(system).toContain("irreversible turn");
+    expect(system).toContain("who knows what");
+    expect(FANFIC_OUTLINE_PLOT_RULES).toContain("irreversible turn");
   });
 
   it("sends the previous draft and the notes for a rewrite", () => {
