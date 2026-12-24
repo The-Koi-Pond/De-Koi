@@ -733,6 +733,85 @@ describe("campaign prompt block", () => {
     expect(planned).toContain("bring the pressure in now");
   });
 
+  it("adds a crowded-room spotlight budget when three or more cast members are present", () => {
+    const base = campaign();
+    const ids = ["a", "b", "c"];
+    const cast = ids.map((id) => ({
+      ...base.plan.cast[0]!,
+      id,
+      name: id.toUpperCase(),
+      towardCast: [],
+    }));
+    const state = campaign({
+      plan: {
+        ...base.plan,
+        cast,
+        situations: base.plan.situations.map((s) => (s.id === "arrival" ? { ...s, present: ids } : s)),
+      },
+    });
+    const crowded = buildCampaignContext({
+      chatId: "c1",
+      chatMode: "roleplay",
+      metadata: { roleplayCampaign: state },
+      messages: [opening],
+      latestUserInput: "I look around the room.",
+    })!.block;
+    expect(crowded).toContain("This room is crowded: give the floor to one lead speaker");
+
+    const duo = buildCampaignContext({
+      chatId: "c1",
+      chatMode: "roleplay",
+      metadata: {
+        roleplayCampaign: campaign({
+          plan: {
+            ...state.plan,
+            situations: state.plan.situations.map((s) => (s.id === "arrival" ? { ...s, present: ["a", "b"] } : s)),
+          },
+        }),
+      },
+      messages: [opening],
+      latestUserInput: "I look around the room.",
+    })!.block;
+    expect(duo).not.toContain("This room is crowded");
+  });
+
+  it("suppresses pressure when lost, catches slow-down phrases, and carries calm pacing into the next turn", () => {
+    const base = campaign();
+    const pressed = {
+      ...base,
+      progress: [
+        { ...start(), pacing: "press" as const, debts: [{ id: "d", text: "Ivo owes a lamp.", due: "soon" as const }] },
+      ],
+    };
+    const slowed = buildCampaignContext({
+      chatId: "c1",
+      chatMode: "roleplay",
+      metadata: { roleplayCampaign: pressed },
+      messages: [opening],
+      latestUserInput: "Please go slow, that was too much at once.",
+    })!.block;
+    expect(slowed).toContain("sounds lost");
+    expect(slowed).toContain("Never scold, lecture, or argue");
+    expect(slowed).toContain("stay in the moment");
+    expect(slowed).not.toContain("bring the pressure in now");
+    expect(slowed).not.toContain("A storm rolls in.");
+    expect(slowed).not.toContain("Ivo owes a lamp.");
+
+    const followup = buildCampaignContext({
+      chatId: "c1",
+      chatMode: "roleplay",
+      metadata: { roleplayCampaign: base },
+      messages: [
+        opening,
+        { id: "u1", role: "user", content: "Please go slow, one thing at a time.", createdAt: NOW },
+        { id: "a1", role: "assistant", content: "Okay, just Ivo here.", createdAt: NOW },
+      ],
+      latestUserInput: "Okay, tell me about the lamp.",
+    })!.block;
+    expect(followup).toContain("asked to slow down on the previous turn");
+    expect(followup).not.toContain("sounds lost");
+  });
+
   it("adds nothing outside Roleplay or once the campaign has ended", () => {
     const metadata = { roleplayCampaign: campaign() };
     expect(buildCampaignContext({ chatId: "c1", chatMode: "conversation", metadata, messages: [] })).toBeNull();

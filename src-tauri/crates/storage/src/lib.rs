@@ -3,6 +3,7 @@ mod cache;
 mod change_feed;
 mod chat_summaries;
 mod journal;
+mod message_read_model;
 mod messages;
 mod projection;
 mod streaming;
@@ -17,6 +18,7 @@ use chat_summaries::*;
 use journal::*;
 use marinara_core::{ensure_object, new_id, now_iso, AppError, AppResult};
 use marinara_security::validate_collection_name;
+use message_read_model::*;
 use messages::*;
 use projection::*;
 use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
@@ -2899,6 +2901,74 @@ impl FileStorage {
         }
     }
 
+    fn ensure_messages_read_model_ready(
+        &self,
+        path: &Path,
+        recover_on_fallback: bool,
+    ) -> AppResult<bool> {
+        let source_stamp = message_source_stamp(path)?;
+        if source_stamp.is_none() {
+            clear_message_read_model(&self.root)?;
+            return Ok(false);
+        }
+        if !message_read_model_current(&self.root, source_stamp.as_deref())? {
+            let rows = if recover_on_fallback {
+                self.read_collection("messages")?
+            } else {
+                self.read_collection_no_recovery("messages")?
+            };
+            rebuild_message_read_model(&self.root, source_stamp.as_deref(), &rows)?;
+        }
+        Ok(true)
+    }
+
+    fn try_read_messages_for_chat_from_sqlite(
+        &self,
+        path: &Path,
+        chat_id: &str,
+        recover_on_fallback: bool,
+    ) -> AppResult<Option<Vec<Value>>> {
+        if !self.ensure_messages_read_model_ready(path, recover_on_fallback)? {
+            return Ok(None);
+        }
+        Ok(Some(list_messages_for_chat_from_read_model(
+            &self.root, chat_id,
+        )?))
+    }
+
+    fn try_read_messages_for_chat_projected_from_sqlite(
+        &self,
+        path: &Path,
+        chat_id: &str,
+        fields: &[String],
+        field_selections: &Map<String, Value>,
+        recover_on_fallback: bool,
+    ) -> AppResult<Option<Vec<Value>>> {
+        if !self.ensure_messages_read_model_ready(path, recover_on_fallback)? {
+            return Ok(None);
+        }
+        Ok(Some(list_messages_for_chat_projected_from_read_model(
+            &self.root,
+            chat_id,
+            fields,
+            field_selections,
+        )?))
+    }
+
+    fn try_read_message_ids_for_chat_from_sqlite(
+        &self,
+        path: &Path,
+        chat_id: &str,
+        recover_on_fallback: bool,
+    ) -> AppResult<Option<Vec<Value>>> {
+        if !self.ensure_messages_read_model_ready(path, recover_on_fallback)? {
+            return Ok(None);
+        }
+        Ok(Some(list_message_ids_for_chat_from_read_model(
+            &self.root, chat_id,
+        )?))
+    }
+
     fn read_messages_for_chat(&self, chat_id: &str) -> AppResult<Vec<Value>> {
         self.read_messages_for_chat_inner(chat_id, true)
     }
@@ -2937,18 +3007,36 @@ impl FileStorage {
         }
         let field_set: HashSet<String> = fields.iter().cloned().collect();
         let nested_field_sets = selected_nested_fields(field_selections);
+        let in_chat = |row: &Value| row.get("chatId").and_then(Value::as_str) == Some(chat_id);
         if let Some(rows) =
-            self.cached_or_pending_chat_message_rows(chat_id, recover_on_fallback)?
+            self.cached_rows_selected("messages", |row| in_chat(row).then(|| row.clone()))?
         {
             return Ok(rows
                 .into_iter()
                 .map(|row| project_row(row, &field_set, &nested_field_sets))
                 .collect());
         }
+        if let Some(rows) = self.pending_collection_rows("messages", recover_on_fallback)? {
+            return Ok(rows
+                .into_iter()
+                .filter(|row| in_chat(row))
+                .map(|row| project_row(row, &field_set, &nested_field_sets))
+                .collect());
+        }
 
         let path = self.collection_path("messages")?;
         if !path.exists() || fs::metadata(&path)?.len() == 0 {
+            let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
+        }
+        if let Ok(Some(rows)) = self.try_read_messages_for_chat_projected_from_sqlite(
+            &path,
+            chat_id,
+            fields,
+            field_selections,
+            recover_on_fallback,
+        ) {
+            return Ok(rows);
         }
 
         let file = fs::File::open(path)?;
@@ -2979,14 +3067,24 @@ impl FileStorage {
         chat_id: &str,
         recover_on_fallback: bool,
     ) -> AppResult<Vec<Value>> {
+        let in_chat = |row: &Value| row.get("chatId").and_then(Value::as_str) == Some(chat_id);
         if let Some(rows) =
-            self.cached_or_pending_chat_message_rows(chat_id, recover_on_fallback)?
+            self.cached_rows_selected("messages", |row| in_chat(row).then(|| row.clone()))?
         {
             return Ok(rows);
         }
+        if let Some(rows) = self.pending_collection_rows("messages", recover_on_fallback)? {
+            return Ok(rows.into_iter().filter(|row| in_chat(row)).collect());
+        }
         let path = self.collection_path("messages")?;
         if !path.exists() || fs::metadata(&path)?.len() == 0 {
+            let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
+        }
+        if let Ok(Some(rows)) =
+            self.try_read_messages_for_chat_from_sqlite(&path, chat_id, recover_on_fallback)
+        {
+            return Ok(rows);
         }
         let file = fs::File::open(path)?;
         let reader = BufReader::new(file);
@@ -3020,8 +3118,9 @@ impl FileStorage {
         chat_id: &str,
         recover_on_fallback: bool,
     ) -> AppResult<Vec<Value>> {
+        let in_chat = |row: &Value| row.get("chatId").and_then(Value::as_str) == Some(chat_id);
         if let Some(rows) =
-            self.cached_or_pending_chat_message_rows(chat_id, recover_on_fallback)?
+            self.cached_rows_selected("messages", |row| in_chat(row).then(|| row.clone()))?
         {
             return Ok(rows
                 .into_iter()
@@ -3033,9 +3132,27 @@ impl FileStorage {
                 })
                 .collect());
         }
+        if let Some(rows) = self.pending_collection_rows("messages", recover_on_fallback)? {
+            return Ok(rows
+                .into_iter()
+                .filter(|row| in_chat(row))
+                .filter_map(|row| {
+                    let id = row.get("id")?.clone();
+                    let mut object = Map::new();
+                    object.insert("id".to_string(), id);
+                    Some(Value::Object(object))
+                })
+                .collect());
+        }
         let path = self.collection_path("messages")?;
         if !path.exists() || fs::metadata(&path)?.len() == 0 {
+            let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
+        }
+        if let Ok(Some(rows)) =
+            self.try_read_message_ids_for_chat_from_sqlite(&path, chat_id, recover_on_fallback)
+        {
+            return Ok(rows);
         }
         let file = fs::File::open(path)?;
         let reader = BufReader::new(file);
