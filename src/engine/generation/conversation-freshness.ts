@@ -31,6 +31,8 @@ const QUESTION_REQUEST_PATTERN = /\b(ask me|questions?|interview me|walk me thro
 // note quotes what repeated, so the next reply knows exactly what to drop.
 const CLOSER_WINDOW = 6;
 const CLOSER_REPEAT_THRESHOLD = 3;
+const OPENER_REPEAT_THRESHOLD = 3;
+const CLIPPED_OPENER_MAX_WORDS = 3;
 const MOTIF_WINDOW = 6;
 const MOTIF_REPEAT_THRESHOLD = 4;
 const NAME_REPEAT_THRESHOLD = 4;
@@ -83,9 +85,32 @@ function replySentences(content: string): string[] {
     .filter(Boolean);
 }
 
+function openingSentence(content: string): string {
+  const sentences = replySentences(content);
+  return sentences[0] ?? "";
+}
+
 function closingSentence(content: string): string {
   const sentences = replySentences(content);
   return sentences[sentences.length - 1] ?? "";
+}
+
+/** A clipped one-to-three-word verdict or reaction opener: "Good.", "Pointless.", "Poor Olive.", "Wait what." */
+function isClippedOpener(reply: string): boolean {
+  const sentences = replySentences(reply);
+  if (sentences.length < 2) return false;
+  const opener = sentences[0] ?? "";
+  if (!opener || endsWithQuestion(opener)) return false;
+  const count = wordCount(opener);
+  return count >= 1 && count <= CLIPPED_OPENER_MAX_WORDS;
+}
+
+function repeatedOpenerNote(replies: string[]): string | null {
+  const recent = replies.slice(-CLOSER_WINDOW);
+  const clipped = recent.filter(isClippedOpener).map(openingSentence);
+  if (clipped.length < OPENER_REPEAT_THRESHOLD) return null;
+  const examples = [...new Set(clipped.slice(-2).reverse())].map((opener) => quote(opener, 40));
+  return `Recent texts keep opening on a clipped one-line verdict (${examples.join(", ")}); open the next one straight into a full thought instead.`;
 }
 
 /** A short order or send-off: "Go to sleep.", "Bed, Dev.", "Now ice the shin." */
@@ -278,6 +303,8 @@ export function buildConversationFreshnessGuidance(input: ConversationFreshnessI
   if (latestUserText && userTexts[userTexts.length - 1] !== latestUserText) userTexts.push(latestUserText);
   const currentTopic = contentStems(userTexts.slice(-MOTIF_USER_TOPIC_TEXTS).join("\n"), names);
   const motifs = runningMotifs(recentAssistantMessages, userTexts, currentTopic, names);
+  const openerNote = repeatedOpenerNote(recentAssistantMessages);
+  if (openerNote) lines.push(openerNote);
   // The caretaking note is the more specific one; when it fires, the closer note would quote the same lines.
   const careNote = repeatedCareOrderNote(recentAssistantMessages);
   const closerNote = careNote

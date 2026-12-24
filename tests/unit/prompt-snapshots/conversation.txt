@@ -127,7 +127,7 @@ Margaret sent the teacup chapter back again. Should I cut the ball scene?
     Current time of day: evening
     Current weekday: Saturday
     Time zone: Europe/London
-    Conversation resumed 1h 25m after the previous visible message (2026-03-14 17:05 -> 2026-03-14 18:30). Treat this as a later interaction; reflect elapsed time naturally without exposing this note.
+    Conversation resumed 1h 25m after the previous visible message (2026-03-14 17:05 -> 2026-03-14 18:30). Treat this as a later interaction; reflect elapsed time naturally without exposing this note. Only 1h 25m have passed since that previous message, so nothing in between could have taken longer than 1h 25m and any sleep, shift, or plan timing must stay consistent with both timestamps.
 </conversation_presence>
 
 [Style for this reply, do not mention it] Write like a person, not a model. These habits make text read as AI-generated; do not use them unless the user explicitly asks for that style:

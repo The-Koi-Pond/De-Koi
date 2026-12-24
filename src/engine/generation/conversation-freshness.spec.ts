@@ -331,4 +331,41 @@ describe("conversation freshness: repeated habits", () => {
 
     expect(promptText(result.messages)).toContain('Recent texts used "Dev" in 4 of the last 4 replies');
   });
+
+  it("flags repeated clipped verdict openers while leaving full-sentence or one-sentence texts alone", () => {
+    const flagged = notes(
+      chatOf([
+        ["car broke", "Poor Olive. She always picks a Tuesday."],
+        ["ebooks?", "Pointless. Half of them vanish when the store closes."],
+        ["long shift", "Good. Now put the kettle on."],
+      ]),
+    );
+    expect(flagged).toContain('Recent texts keep opening on a clipped one-line verdict ("Good.", "Pointless.")');
+
+    const singleLine = notes(
+      chatOf([
+        ["ok", "Fine."],
+        ["later", "Good."],
+        ["bye", "Night."],
+      ]),
+    );
+    expect(singleLine).not.toContain("clipped one-line verdict");
+  });
+
+  it("anchors elapsed conversation gaps with a hard upper bound on in-between duration", async () => {
+    const result = await assembleGenerationPrompt(conversationStorage(mira, { id: "sam", name: "Sam" }), {
+      chat: { id: "chat-1", mode: "conversation", characterIds: ["mira"], personaId: "sam", metadata: {} },
+      storedMessages: [
+        { id: "a1", role: "assistant", content: "still awake at 2pm", createdAt: "2026-11-16T14:00:00.000Z" },
+        { id: "u2", role: "user", content: "hey, slept?", createdAt: "2026-11-16T17:01:00.000Z" },
+      ],
+      connection: { provider: "openai", model: "qa-model" },
+      request: { userTimeZone: "UTC" },
+      latestUserInput: "hey, slept?",
+    });
+
+    const text = promptText(result.messages);
+    expect(text).toContain("Conversation resumed 3h 1m after the previous visible message");
+    expect(text).toContain("nothing in between could have taken longer than 3h 1m");
+  });
 });
