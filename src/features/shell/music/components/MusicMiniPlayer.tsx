@@ -209,6 +209,7 @@ function FloatingMusicShell({ children }: { children: ReactNode }) {
       <div
         ref={shellRef}
         aria-hidden={collapsed || undefined}
+        inert={collapsed || undefined}
         className={
           collapsed
             ? "pointer-events-none fixed -left-[9999px] top-0 h-px w-px overflow-hidden opacity-0"
@@ -337,13 +338,14 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
   ) {
     cancelSpotifyVolumeTimer();
     spotifyActionGenRef.current += 1;
-    if (track?.provider === "youtube") {
-      sendYouTubeIframeCommand(iframeRef.current, "stopVideo");
-      void musicApi.stop().catch(() => undefined);
-    }
+    const wasYouTube = track?.provider === "youtube";
     const result = await spotifyMusicApi.play(
       requestedVolume === null ? { track: next } : { track: next, volume: requestedVolume },
     );
+    if (wasYouTube) {
+      sendYouTubeIframeCommand(iframeRef.current, "stopVideo");
+      void musicApi.stop().catch(() => undefined);
+    }
     setTrack(next);
     if (nextChoiceExplanation) setChoiceExplanation(nextChoiceExplanation);
     setPlaying(true);
@@ -569,8 +571,10 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
 
   async function resumeOrPick() {
     if (track?.provider === "spotify") {
+      cancelSpotifyVolumeTimer();
+      spotifyActionGenRef.current += 1;
       await spotifyControl(async () => {
-        await spotifyMusicApi.resume(spotifyDeviceId);
+        await spotifyMusicApi.resume(spotifyDeviceIdRef.current);
         setPlaying(true);
       });
       return;

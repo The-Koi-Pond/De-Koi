@@ -248,9 +248,10 @@ function findDeclarationEnd(css: string, valueStart: number): { valueEnd: number
     if (quote) {
       if (escaped) {
         escaped = false;
+        if (ch === "\r" && css[cursor + 1] === "\n") cursor++;
       } else if (ch === "\\") {
         escaped = true;
-      } else if (ch === quote) {
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
         quote = null;
       }
       continue;
@@ -294,9 +295,13 @@ function sanitizeContentDeclarations(css: string): string {
     if (quote) {
       if (escaped) {
         escaped = false;
+        if (ch === "\r" && css[cursor + 1] === "\n") {
+          cursor += 2;
+          continue;
+        }
       } else if (ch === "\\") {
         escaped = true;
-      } else if (ch === quote) {
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
         quote = null;
       }
       cursor++;
@@ -551,8 +556,13 @@ export function sanitizeCssUrlFunctions(
           out += isAllowedUri(uri) ? css.slice(i, consumedEnd) : blockedUrlReplacement;
         } else {
           const sanitizedInner = sanitizeCssUrlFunctions(inner, isAllowedUri, blockedUrlReplacement).replace(
-            /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'/g,
+            /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*(?:"|$)|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*(?:'|$)/g,
             (literal) => {
+              const closed =
+                literal.length >= 2 &&
+                ((literal.startsWith('"') && literal.endsWith('"')) ||
+                  (literal.startsWith("'") && literal.endsWith("'")));
+              if (!closed) return '"about:invalid"';
               const uri = unquoteCssUri(literal);
               return isAllowedUri(uri) ? literal : '"about:invalid"';
             },
@@ -728,10 +738,9 @@ export function canonicalizeKeywordEscapes(css: string): string {
  * THIS function rather than sanitizeChatCss, which additionally applies card-only
  * scope/theme-protection passes that would neuter a legitimate theme.
  */
-export function stripDangerousCss(css: string): string {
-  let out = stripComments(css);
+function stripDangerousCssOnce(css: string): string {
+  let out = css;
 
-  // ── Escape normalization ──
   // Canonicalize escaped keyword characters up front so every literal-text guard below sees the
   // tokens a browser would actually parse (e.g. `\75rl(` → `url(`, `po\73ition` → `position`).
   // Benign escapes in selectors (digits/punctuation) and string contents are preserved (#1989).
@@ -756,19 +765,33 @@ export function stripDangerousCss(css: string): string {
       urls.length > 0 &&
       urls.every((u) => /url\s*\(\s*(['"]?)\s*data:(?:font\/|application\/(?:font|x-font))/i.test(u));
     const hasLocalSource = /\blocal\s*\(/i.test(block);
-    return allFontData && !hasLocalSource ? block : "";
+    return allFontData && !hasLocalSource ? block : " ";
   });
 
   // ── Script/expression injection ──
-  out = out.replace(/expression\s*\([^)]*\)/gi, "");
-  out = out.replace(/javascript\s*:/gi, "");
-  out = out.replace(/vbscript\s*:/gi, "");
-  out = out.replace(/behavior\s*:[^;]*/gi, "");
-  out = out.replace(/-moz-binding\s*:[^;]*/gi, "");
+  out = out.replace(/expression\s*\([^)]*\)/gi, " ");
+  out = out.replace(/javascript\s*:/gi, " ");
+  out = out.replace(/vbscript\s*:/gi, " ");
+  out = out.replace(/behavior\s*:[^;]*/gi, " ");
+  out = out.replace(/-moz-binding\s*:[^;]*/gi, " ");
 
   // ── History probing ──
   // Strip :visited — can detect browsing history via style differences
   out = out.replace(/:visited/gi, ":link");
+
+  return out;
+}
+
+export function stripDangerousCss(css: string): string {
+  let out = stripComments(css);
+
+  // Run to a fixed point so stripped tokens can never splice surrounding characters back into
+  // blocked directives (e.g. `ujavascript:rl(...)` or `@impjavascript:ort ...`).
+  for (let pass = 0; pass < 5; pass++) {
+    const next = stripDangerousCssOnce(out);
+    if (next === out) break;
+    out = next;
+  }
 
   return out;
 }
@@ -786,34 +809,41 @@ export function stripDangerousCss(css: string): string {
  * - Cause denial-of-service via resource-heavy rules
  */
 function sanitizeChatCss(css: string): string {
-  let out = stripDangerousCss(css);
-
-  // ── Scope escape prevention ──
-  // Strip :has() — can probe elements outside the scoped container
-  out = out.replace(/:has\s*\([^)]*\)/gi, "");
-  // Convert position:fixed to position:absolute (prevent viewport overlays)
-  out = out.replace(/position\s*:\s*fixed/gi, "position:absolute");
-
-  // ── Content injection prevention ──
-  // Allow content property with sanitized text (for decorative labels in card CSS).
-  // Strip HTML-like characters and cap length to prevent phishing/UI spoofing.
-  out = sanitizeContentDeclarations(out);
-  // Strip </style (prevent injection breakout)
-  out = out.replace(/<\/style/gi, "");
-
-  // ── Theme protection ──
-  // Strip theme token declarations
-  out = out.replace(
-    new RegExp(
-      `(${THEME_TOKEN_BLOCKLIST.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*:[^;]*;?`,
-      "gi",
-    ),
-    "",
+  const themeTokenRe = new RegExp(
+    `(${THEME_TOKEN_BLOCKLIST.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*:[^;]*;?`,
+    "gi",
   );
-  // Strip !important (prevent overriding app styles, including nested !im!importantportant)
-  out = stripCssImportant(out);
-  // Strip </style after all passes (prevent injection breakout)
-  out = out.replace(/<\/style/gi, "");
+  let out = css;
+
+  // Iterate to a fixed point so post-guard stripping (`!important`, `:has()`, theme tokens)
+  // cannot reconstruct `url(...)`, `@import`, `position: fixed`, or blocked theme tokens.
+  for (let pass = 0; pass < 5; pass++) {
+    let next = stripDangerousCss(out);
+
+    // ── Scope escape prevention ──
+    // Strip :has() — can probe elements outside the scoped container
+    next = next.replace(/:has\s*\([^)]*\)/gi, " ");
+    // Convert position:fixed to position:absolute (prevent viewport overlays)
+    next = next.replace(/position\s*:\s*fixed/gi, "position:absolute");
+
+    // ── Content injection prevention ──
+    // Allow content property with sanitized text (for decorative labels in card CSS).
+    // Strip HTML-like characters and cap length to prevent phishing/UI spoofing.
+    next = sanitizeContentDeclarations(next);
+    // Strip </style (prevent injection breakout)
+    next = next.replace(/<\/style/gi, " ");
+
+    // ── Theme protection ──
+    // Strip theme token declarations
+    next = next.replace(themeTokenRe, " ");
+    // Strip !important (prevent overriding app styles, including nested !im!importantportant)
+    next = stripCssImportant(next);
+    // Strip </style after all passes (prevent injection breakout)
+    next = next.replace(/<\/style/gi, " ");
+
+    if (next === out) break;
+    out = next;
+  }
 
   return out;
 }

@@ -202,7 +202,11 @@ function readablePreviewValue(value: unknown): string {
  * A readable summary of what a delete removes: user-facing fields only (no ids
  * or storage timestamps), lists as plain text, long text clipped.
  */
-export function createDekiDeletePreviewFields(change: DekiWorkspaceRowChange): DekiDeletePreviewField[] {
+export function createDekiDeletePreviewFields(
+  change: DekiWorkspaceRowChange,
+  options?: { unclipped?: boolean },
+): DekiDeletePreviewField[] {
+  const unclipped = options?.unclipped === true;
   return flattenProposedValue(change.before ?? {})
     .filter((entry) => {
       const field = entry.path.split(".").at(-1) ?? entry.path;
@@ -213,7 +217,7 @@ export function createDekiDeletePreviewFields(change: DekiWorkspaceRowChange): D
     .map((entry) => ({
       label: entry.path,
       value:
-        entry.value.length > DEKI_DELETE_PREVIEW_MAX_CHARS
+        !unclipped && entry.value.length > DEKI_DELETE_PREVIEW_MAX_CHARS
           ? `${entry.value.slice(0, DEKI_DELETE_PREVIEW_MAX_CHARS - 3)}...`
           : entry.value,
     }));

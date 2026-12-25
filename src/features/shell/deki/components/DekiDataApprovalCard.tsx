@@ -183,16 +183,20 @@ export function DekiDataApprovalCard({
   const command = parseDekiDataCommand(entry.command);
   const preview = showFullDiff && hasFullDiff ? (pending?.fullDiffPreview ?? []) : (pending?.diffPreview ?? []);
   const primary = preview[0];
-  const alsoDeleted = preview.slice(1).filter((row) => row.action === "delete");
-  const alsoChanged = preview.slice(1).filter((row) => row.action !== "delete");
+  const sideEffects = preview.length > 1 ? preview.slice(1) : (pending?.diffPreview ?? []).slice(1);
+  const alsoDeleted = sideEffects.filter((row) => row.action === "delete");
+  const alsoChanged = sideEffects.filter((row) => row.action !== "delete");
   const primaryRows = useMemo(
     () =>
       primary && primary.action !== "delete" ? orderDekiDiffRowsForReading(createDekiRowChangeDiffRows(primary)) : [],
     [primary],
   );
   const deletedFields = useMemo(
-    () => (primary && primary.action === "delete" ? createDekiDeletePreviewFields(primary) : []),
-    [primary],
+    () =>
+      primary && primary.action === "delete"
+        ? createDekiDeletePreviewFields(primary, { unclipped: showFullDiff && hasFullDiff })
+        : [],
+    [hasFullDiff, primary, showFullDiff],
   );
   const outcome = dekiApprovalOutcome(entry.status, !!pending, availability);
   const destructive = command.action === "delete";

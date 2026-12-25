@@ -90,11 +90,17 @@ function isPrivateOrReservedIpv6(ip: string): boolean {
     const v4 = `${h[6]! >> 8}.${h[6]! & 0xff}.${h[7]! >> 8}.${h[7]! & 0xff}`;
     return isPrivateOrReservedIpv4(v4);
   }
-  // NAT64 well-known prefix 64:ff9b::/96
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
   if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
     const v4 = `${h[6]! >> 8}.${h[6]! & 0xff}.${h[7]! >> 8}.${h[7]! & 0xff}`;
     return isPrivateOrReservedIpv4(v4);
   }
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+  // 6to4 (2002::/16), Teredo (2001:0::/32), discard-only (100::/64), deprecated site-local (fec0::/10)
+  if (h[0] === 0x2002) return true;
+  if (h[0] === 0x2001 && h[1] === 0x0000) return true;
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+  if ((h[0]! & 0xffc0) === 0xfec0) return true;
   // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8, documentation 2001:db8::/32
   if ((h[0]! & 0xfe00) === 0xfc00) return true;
   if ((h[0]! & 0xffc0) === 0xfe80) return true;
@@ -136,17 +142,29 @@ export function isAllowedPushEndpointUrl(endpoint: string): boolean {
 
 export type PushDnsLookup = (hostname: string) => Promise<Array<{ address: string }>>;
 
-async function assertPublicPushEndpoint(endpoint: string, lookupImpl?: PushDnsLookup): Promise<void> {
+async function assertPublicPushEndpoint(
+  endpoint: string,
+  lookupImpl?: PushDnsLookup,
+): Promise<{ address: string; family: 4 | 6 } | null> {
   if (!isAllowedPushEndpointUrl(endpoint)) {
     throw new Error("Push subscription endpoint must be a public HTTPS URL");
   }
-  if (!lookupImpl) return;
   const host = new URL(endpoint).hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host) !== 0) return;
+  const ipVersion = isIP(host);
+  if (ipVersion === 4 || ipVersion === 6) {
+    return { address: host, family: ipVersion };
+  }
+  if (!lookupImpl) return null;
   const addresses = await lookupImpl(host);
   if (!addresses.length || addresses.some((entry) => isPrivateOrReservedIp(entry.address))) {
     throw new Error("Push subscription endpoint resolves to a private or reserved address");
   }
+  const pinned = addresses[0]!.address.trim().replace(/^\[|\]$/g, "");
+  const family = isIP(pinned);
+  if (family !== 4 && family !== 6) {
+    throw new Error("Push subscription endpoint resolved to an invalid address");
+  }
+  return { address: pinned, family };
 }
 
 export function b64url(bytes: Uint8Array): string {
@@ -237,6 +255,54 @@ export type PushResult = "sent" | "gone" | "failed";
  * Sends one notification. "gone" means the subscription expired (404/410) and should be forgotten. `status` is the
  * push service's HTTP answer, kept so a refusal can be logged with its reason.
  */
+async function sendPinnedHttpsPush(
+  endpoint: string,
+  headers: Record<string, string>,
+  body: Buffer,
+  pinned: { address: string; family: 4 | 6 },
+): Promise<{ status: number; ok: boolean }> {
+  const { request } = await import("node:https");
+  const url = new URL(endpoint);
+  return await new Promise((resolve, reject) => {
+    const req = request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : 443,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          ...headers,
+          "Content-Length": String(body.byteLength),
+        },
+        servername: url.hostname.replace(/^\[|\]$/g, ""),
+        lookup: (_hostname, options, cb) => {
+          if (options?.all) {
+            cb(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            cb(null, pinned.address, pinned.family);
+          }
+        },
+        timeout: PUSH_REQUEST_TIMEOUT_MS,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        res.resume();
+        if (status >= 300 && status < 400) {
+          reject(new Error("Push subscription endpoint redirects are not allowed"));
+          return;
+        }
+        resolve({ status, ok: status >= 200 && status < 300 });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Push request timed out"));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 export async function sendPush(
   subscription: PushSubscription,
   payload: Record<string, unknown>,
@@ -246,21 +312,25 @@ export async function sendPush(
     ? (hostname) => lookup(hostname, { all: true })
     : undefined,
 ): Promise<{ result: PushResult; status: number }> {
-  await assertPublicPushEndpoint(subscription.endpoint, lookupImpl);
+  const pinned = await assertPublicPushEndpoint(subscription.endpoint, lookupImpl);
   const body = encryptPushPayload(Buffer.from(JSON.stringify(payload)), subscription);
-  const response = await fetchImpl(subscription.endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: vapidAuthorization(subscription.endpoint, keys),
-      "Content-Encoding": "aes128gcm",
-      "Content-Type": "application/octet-stream",
-      TTL: String(24 * 60 * 60),
-      Urgency: "high",
-    },
-    body: new Uint8Array(body),
-    redirect: "error",
-    signal: AbortSignal.timeout(PUSH_REQUEST_TIMEOUT_MS),
-  });
+  const headers = {
+    Authorization: vapidAuthorization(subscription.endpoint, keys),
+    "Content-Encoding": "aes128gcm",
+    "Content-Type": "application/octet-stream",
+    TTL: String(24 * 60 * 60),
+    Urgency: "high",
+  };
+  const response =
+    fetchImpl === fetch && pinned
+      ? await sendPinnedHttpsPush(subscription.endpoint, headers, body, pinned)
+      : await fetchImpl(subscription.endpoint, {
+          method: "POST",
+          headers,
+          body: new Uint8Array(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(PUSH_REQUEST_TIMEOUT_MS),
+        });
   const result: PushResult =
     response.status === 404 || response.status === 410 ? "gone" : response.ok ? "sent" : "failed";
   return { result, status: response.status };

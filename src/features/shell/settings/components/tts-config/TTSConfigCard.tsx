@@ -680,9 +680,11 @@ export function TTSConfigCard() {
               onBlur={() => {
                 const parsed = requestTimeoutInput.trim() === "" ? Number.NaN : Number(requestTimeoutInput);
                 const normalized = normalizeRequestTimeoutMs(parsed);
-                setRequestTimeoutMs(normalized);
                 setRequestTimeoutInput(String(normalized));
-                scheduleSave({ requestTimeoutMs: normalized });
+                if (normalized !== requestTimeoutMs) {
+                  setRequestTimeoutMs(normalized);
+                  scheduleSave({ requestTimeoutMs: normalized });
+                }
               }}
               className={TTS_INPUT_CLASS}
             />

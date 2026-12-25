@@ -227,13 +227,13 @@ export function useCharacterEditorAvatar({
     latestAvatarUploadRef.current = { token: uploadToken, characterId: uploadCharacterId };
     const fallbackAvatarPreview = avatarPreview;
     const fallbackAvatarCrop = currentAvatarCrop;
-    const shouldClearAvatarCrop = fallbackAvatarCrop !== undefined;
+    const shouldClearAvatarCrop = fallbackAvatarCrop != null;
     const fallbackDirty = dirtyRef.current;
     const editRevisionAtRemoveStart = editRevisionRef.current;
 
     setAvatarPreview(null);
     if (shouldClearAvatarCrop) {
-      setExtensionValue("avatarCrop", undefined);
+      setExtensionValue("avatarCrop", null);
     }
     setDirtyState(true);
     try {

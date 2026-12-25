@@ -62,3 +62,22 @@ export function runWithRunnerCallerContext<T>(context: RunnerCallerContext, fn: 
   installRunnerCallerFetchBridge();
   return callerStorage.run(context, fn);
 }
+
+/**
+ * Snapshots the current caller privilege tier for deferred background callbacks without
+ * retaining any user-supplied `adminSecret`, preventing cross-job privilege bleed when
+ * another foreground job finishes last.
+ */
+export function bindDeferredRunnerCallerContext(callback: () => void): () => void {
+  const captured = callerStorage.getStore();
+  if (!captured) return callback;
+  const scoped: RunnerCallerContext = {
+    runtimeOrigin: captured.runtimeOrigin,
+    callerIsAdmin: captured.callerIsAdmin,
+    adminSecret: null,
+  };
+  return () => {
+    installRunnerCallerFetchBridge();
+    callerStorage.run(scoped, callback);
+  };
+}

@@ -1,7 +1,9 @@
 // Browser globals the shared app code expects, for the Node runner process. Settings stores persist themselves to
 // localStorage; on the runner that is an in-memory map (the runner has no per-user settings to keep).
 import vm from "node:vm";
+import { registerDeferredWorkerContextWrapper } from "../engine/generation/background-generation-coordinator";
 import { registerHostRegexRunner } from "../engine/generation-core/lorebooks/regex-timeout";
+import { bindDeferredRunnerCallerContext } from "./caller-context";
 
 class MemoryStorage {
   private readonly items = new Map<string, string>();
@@ -34,3 +36,5 @@ for (const name of ["localStorage", "sessionStorage"]) {
 registerHostRegexRunner((source, flags, text, timeoutMs) =>
   Boolean(vm.runInNewContext("new RegExp(source, flags).test(text)", { source, flags, text }, { timeout: timeoutMs })),
 );
+
+registerDeferredWorkerContextWrapper(bindDeferredRunnerCallerContext);
