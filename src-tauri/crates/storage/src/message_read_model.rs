@@ -1,14 +1,16 @@
 use crate::cache::{collection_fast_stamp, CollectionFastStamp};
-use crate::chat_summaries::sqlite_storage_path;
+use crate::chat_summaries::{
+    open_sqlite_connection_locked, sqlite_lock, sqlite_schema_version_matches, sqlite_storage_path,
+};
 use crate::projection::{project_row, selected_nested_fields};
 use marinara_core::{AppError, AppResult};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
+use std::sync::PoisonError;
 
-const MESSAGES_READ_MODEL_SCHEMA_VERSION: i64 = 1;
+const MESSAGES_READ_MODEL_SCHEMA_VERSION: i64 = 2;
 const MESSAGES_SOURCE_KEY: &str = "messages_read_model.source_stamp";
 const MESSAGES_SCHEMA_KEY: &str = "messages_read_model.schema_version";
 
@@ -16,10 +18,17 @@ pub(crate) fn message_source_stamp(path: &Path) -> AppResult<Option<String>> {
     Ok(collection_fast_stamp(path)?.map(format_fast_stamp))
 }
 
+#[cfg(test)]
 pub(crate) fn message_read_model_current(
     root: &Path,
     source_stamp: Option<&str>,
 ) -> AppResult<bool> {
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    message_read_model_current_locked(root, source_stamp)
+}
+
+fn message_read_model_current_locked(root: &Path, source_stamp: Option<&str>) -> AppResult<bool> {
     let Some(source_stamp) = source_stamp else {
         return Ok(false);
     };
@@ -27,44 +36,53 @@ pub(crate) fn message_read_model_current(
     if !path.exists() {
         return Ok(false);
     }
-    let conn = open_message_read_model_connection(root)?;
+    let conn = open_message_read_model_connection_locked(root)?;
     let stored_stamp = storage_meta_value(&conn, MESSAGES_SOURCE_KEY)?;
     Ok(stored_stamp.as_deref() == Some(source_stamp))
 }
 
+#[cfg(test)]
 pub(crate) fn rebuild_message_read_model(
     root: &Path,
     source_stamp: Option<&str>,
     rows: &[Value],
 ) -> AppResult<()> {
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    rebuild_message_read_model_locked(root, source_stamp, rows)
+}
+
+fn rebuild_message_read_model_locked(
+    root: &Path,
+    source_stamp: Option<&str>,
+    rows: &[Value],
+) -> AppResult<()> {
     let Some(source_stamp) = source_stamp else {
-        return clear_message_read_model(root);
+        return clear_message_read_model_locked(root);
     };
-    let mut conn = open_message_read_model_connection(root)?;
+    let mut conn = open_message_read_model_connection_locked(root)?;
     let tx = conn.transaction().map_err(sqlite_error)?;
     tx.execute("DELETE FROM messages_read_model", [])
         .map_err(sqlite_error)?;
     {
         let mut insert = tx
             .prepare(
-                "INSERT OR REPLACE INTO messages_read_model \
-                 (id, chat_id, created_at, row_order, payload) \
+                "INSERT INTO messages_read_model \
+                 (row_order, id_json, chat_id, created_at, payload) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(sqlite_error)?;
         for (index, row) in rows.iter().enumerate() {
-            let Some(id) = row.get("id").and_then(Value::as_str) else {
-                continue;
-            };
             let Some(chat_id) = row.get("chatId").and_then(Value::as_str) else {
                 continue;
             };
+            let id_json = row.get("id").map(serde_json::to_string).transpose()?;
             insert
                 .execute(params![
-                    id,
+                    index as i64,
+                    id_json,
                     chat_id,
                     row.get("createdAt").and_then(Value::as_str).unwrap_or(""),
-                    index as i64,
                     serde_json::to_string(row)?,
                 ])
                 .map_err(sqlite_error)?;
@@ -79,11 +97,27 @@ pub(crate) fn rebuild_message_read_model(
     tx.commit().map_err(sqlite_error)
 }
 
-pub(crate) fn list_messages_for_chat_from_read_model(
+pub(crate) fn read_or_rebuild_messages_for_chat<F, R>(
     root: &Path,
-    chat_id: &str,
-) -> AppResult<Vec<Value>> {
-    let conn = open_message_read_model_connection(root)?;
+    source_stamp: &str,
+    load_rows: F,
+    query: impl FnOnce(&Connection) -> AppResult<R>,
+) -> AppResult<R>
+where
+    F: FnOnce() -> AppResult<(Vec<Value>, Option<String>)>,
+{
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !message_read_model_current_locked(root, Some(source_stamp))? {
+        let (rows, refreshed_stamp) = load_rows()?;
+        let effective_stamp = refreshed_stamp.as_deref().or(Some(source_stamp));
+        rebuild_message_read_model_locked(root, effective_stamp, &rows)?;
+    }
+    let conn = open_message_read_model_connection_locked(root)?;
+    query(&conn)
+}
+
+pub(crate) fn query_messages_for_chat(conn: &Connection, chat_id: &str) -> AppResult<Vec<Value>> {
     let mut statement = conn
         .prepare(
             "SELECT payload FROM messages_read_model \
@@ -101,53 +135,94 @@ pub(crate) fn list_messages_for_chat_from_read_model(
         .collect()
 }
 
-pub(crate) fn list_messages_for_chat_projected_from_read_model(
-    root: &Path,
+pub(crate) fn query_messages_for_chat_projected(
+    conn: &Connection,
     chat_id: &str,
     fields: &[String],
     field_selections: &Map<String, Value>,
 ) -> AppResult<Vec<Value>> {
     let field_set = fields.iter().cloned().collect::<HashSet<_>>();
     let nested_field_sets = selected_nested_fields(field_selections);
-    let rows = list_messages_for_chat_from_read_model(root, chat_id)?;
+    let rows = query_messages_for_chat(conn, chat_id)?;
     Ok(rows
         .into_iter()
         .map(|row| project_row(row, &field_set, &nested_field_sets))
         .collect())
 }
 
-pub(crate) fn list_message_ids_for_chat_from_read_model(
-    root: &Path,
+pub(crate) fn query_message_ids_for_chat(
+    conn: &Connection,
     chat_id: &str,
 ) -> AppResult<Vec<Value>> {
-    let conn = open_message_read_model_connection(root)?;
     let mut statement = conn
         .prepare(
-            "SELECT id FROM messages_read_model \
-             WHERE chat_id = ?1 ORDER BY row_order ASC",
+            "SELECT id_json FROM messages_read_model \
+             WHERE chat_id = ?1 AND id_json IS NOT NULL ORDER BY row_order ASC",
         )
         .map_err(sqlite_error)?;
-    let ids = statement
+    let raw_ids = statement
         .query_map(params![chat_id], |row| row.get::<_, String>(0))
         .map_err(sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
-    Ok(ids
+    raw_ids
         .into_iter()
-        .map(|id| {
+        .map(|raw_id| {
+            let id: Value = serde_json::from_str(&raw_id)?;
             let mut object = Map::new();
-            object.insert("id".to_string(), Value::String(id));
-            Value::Object(object)
+            object.insert("id".to_string(), id);
+            Ok(Value::Object(object))
         })
-        .collect())
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn list_messages_for_chat_from_read_model(
+    root: &Path,
+    chat_id: &str,
+) -> AppResult<Vec<Value>> {
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let conn = open_message_read_model_connection_locked(root)?;
+    query_messages_for_chat(&conn, chat_id)
+}
+
+#[cfg(test)]
+pub(crate) fn list_messages_for_chat_projected_from_read_model(
+    root: &Path,
+    chat_id: &str,
+    fields: &[String],
+    field_selections: &Map<String, Value>,
+) -> AppResult<Vec<Value>> {
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let conn = open_message_read_model_connection_locked(root)?;
+    query_messages_for_chat_projected(&conn, chat_id, fields, field_selections)
+}
+
+#[cfg(test)]
+pub(crate) fn list_message_ids_for_chat_from_read_model(
+    root: &Path,
+    chat_id: &str,
+) -> AppResult<Vec<Value>> {
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let conn = open_message_read_model_connection_locked(root)?;
+    query_message_ids_for_chat(&conn, chat_id)
 }
 
 pub(crate) fn clear_message_read_model(root: &Path) -> AppResult<()> {
+    let lock = sqlite_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    clear_message_read_model_locked(root)
+}
+
+fn clear_message_read_model_locked(root: &Path) -> AppResult<()> {
     let path = sqlite_storage_path(root);
     if !path.exists() {
         return Ok(());
     }
-    let conn = open_message_read_model_connection(root)?;
+    let conn = open_message_read_model_connection_locked(root)?;
     conn.execute("DELETE FROM messages_read_model", [])
         .map_err(sqlite_error)?;
     conn.execute(
@@ -158,60 +233,47 @@ pub(crate) fn clear_message_read_model(root: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn open_message_read_model_connection(root: &Path) -> AppResult<Connection> {
-    let path = sqlite_storage_path(root);
-    match open_message_read_model_connection_once(&path) {
-        Ok(conn) => Ok(conn),
-        Err(first_error) => {
-            let _ = fs::remove_file(&path);
-            open_message_read_model_connection_once(&path).map_err(|second_error| {
-                AppError::new(
-                    "storage_sqlite_error",
-                    format!(
-                        "Could not open message read model: {}; retry after rebuild failed: {}",
-                        first_error.message, second_error.message
-                    ),
-                )
-            })
-        }
-    }
+fn open_message_read_model_connection_locked(root: &Path) -> AppResult<Connection> {
+    open_sqlite_connection_locked(root, "message read model", ensure_message_read_model_schema)
 }
 
-fn open_message_read_model_connection_once(path: &Path) -> AppResult<Connection> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn ensure_message_read_model_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if sqlite_schema_version_matches(
+        conn,
+        MESSAGES_SCHEMA_KEY,
+        MESSAGES_READ_MODEL_SCHEMA_VERSION,
+    )? {
+        return Ok(());
     }
-    let conn = Connection::open(path).map_err(sqlite_error)?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(sqlite_error)?;
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(sqlite_error)?;
-    ensure_message_read_model_schema(&conn)?;
-    Ok(conn)
-}
-
-fn ensure_message_read_model_schema(conn: &Connection) -> AppResult<()> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS storage_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS messages_read_model (
-            id TEXT PRIMARY KEY,
+        DROP TABLE IF EXISTS messages_read_model;
+        CREATE TABLE messages_read_model (
+            row_order INTEGER PRIMARY KEY,
+            id_json TEXT,
             chat_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            row_order INTEGER NOT NULL,
             payload TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_messages_read_model_chat_order
+        CREATE INDEX idx_messages_read_model_chat_order
             ON messages_read_model(chat_id, row_order);",
-    )
-    .map_err(sqlite_error)?;
-    set_storage_meta_value(
-        conn,
-        MESSAGES_SCHEMA_KEY,
-        &MESSAGES_READ_MODEL_SCHEMA_VERSION.to_string(),
-    )
+    )?;
+    conn.execute(
+        "DELETE FROM storage_meta WHERE key = ?1",
+        params![MESSAGES_SOURCE_KEY],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO storage_meta (key, value) VALUES (?1, ?2)",
+        params![
+            MESSAGES_SCHEMA_KEY,
+            MESSAGES_READ_MODEL_SCHEMA_VERSION.to_string(),
+        ],
+    )?;
+    Ok(())
 }
 
 fn storage_meta_value(conn: &Connection, key: &str) -> AppResult<Option<String>> {
@@ -249,6 +311,7 @@ mod tests {
     use super::*;
     use crate::FileStorage;
     use serde_json::json;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -354,6 +417,89 @@ mod tests {
             .expect("cold list after update");
         assert_eq!(after_update[1]["content"], "second-edited");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn message_read_model_preserves_missing_and_duplicate_ids_and_clears_on_wipe() {
+        let root = temp_root("dupes-and-wipe");
+        let rows = vec![
+            json!({"chatId": "c1", "content": "no-id"}),
+            json!({"id": "dup", "chatId": "c1", "content": "first-dup"}),
+            json!({"id": "dup", "chatId": "c1", "content": "second-dup"}),
+        ];
+        rebuild_message_read_model(&root, Some("stamp-dup"), &rows).expect("rebuild");
+        let listed = list_messages_for_chat_from_read_model(&root, "c1").expect("list");
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0]["content"], "no-id");
+        assert_eq!(listed[1]["content"], "first-dup");
+        assert_eq!(listed[2]["content"], "second-dup");
+
+        let ids = list_message_ids_for_chat_from_read_model(&root, "c1").expect("ids");
+        assert_eq!(ids, vec![json!({"id": "dup"}), json!({"id": "dup"})]);
+
+        let storage = FileStorage::new(root.clone()).expect("open");
+        storage
+            .create(
+                "messages",
+                json!({"id": "m1", "chatId": "c1", "content": "secret"}),
+            )
+            .expect("create");
+        storage.flush().expect("flush");
+        let _ = FileStorage::new(root.clone())
+            .expect("reopen")
+            .list_messages_for_chat("c1")
+            .expect("populate sqlite");
+        assert!(sqlite_storage_path(&root).exists());
+
+        storage.clear_all().expect("clear_all");
+        assert!(
+            !sqlite_storage_path(&root).exists(),
+            "clear_all must remove storage.sqlite3 so wiped messages do not remain on disk"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_chat_summary_and_message_read_model_reads_stay_consistent() {
+        let root = temp_root("concurrent-sqlite");
+        let storage = FileStorage::new(root.clone()).expect("open");
+        storage
+            .create(
+                "chats",
+                json!({"id": "c1", "name": "Chat 1", "updatedAt": "2026-12-25T00:00:00Z"}),
+            )
+            .expect("create chat");
+        storage
+            .create(
+                "messages",
+                json!({"id": "m1", "chatId": "c1", "content": "hello"}),
+            )
+            .expect("create msg");
+        storage.flush().expect("flush");
+        drop(storage);
+
+        let shared = std::sync::Arc::new(FileStorage::new(root.clone()).expect("reopen"));
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let s = std::sync::Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    if idx % 2 == 0 {
+                        let chats = s
+                            .list_chat_summaries(&["id".to_string()], &Map::new(), true, None)
+                            .expect("list_chat_summaries");
+                        assert_eq!(chats.len(), 1);
+                    } else {
+                        let msgs = s.list_messages_for_chat("c1").expect("list_messages");
+                        assert_eq!(msgs.len(), 1);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread should not panic");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

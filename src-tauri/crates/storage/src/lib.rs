@@ -365,7 +365,7 @@ fn spawn_deferred_flush(storage: FileStorage) {
             eprintln!("[storage] delayed flush failed: {}", error.message);
         }
         storage.flush_scheduled.store(false, Ordering::SeqCst);
-        if storage.dirty_collection_count() > 0 {
+        if storage.deferred_flush_eligible_dirty_count() > 0 {
             storage.schedule_dirty_flush();
         }
     });
@@ -1701,6 +1701,7 @@ impl FileStorage {
             fs::remove_dir_all(&collections)?;
         }
         fs::create_dir_all(collections)?;
+        remove_all_sqlite_read_models(&self.root)?;
         self.clear_collection_cache()?;
         Ok(())
     }
@@ -2013,7 +2014,25 @@ impl FileStorage {
             .unwrap_or(0)
     }
 
+    fn deferred_flush_eligible_dirty_count(&self) -> usize {
+        self.cache
+            .read()
+            .map(|cache| {
+                cache
+                    .collections
+                    .iter()
+                    .filter(|(name, collection)| {
+                        collection.dirty && !matches!(name.as_str(), "messages" | "message-swipes")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     fn schedule_dirty_flush(&self) {
+        if self.deferred_flush_eligible_dirty_count() == 0 {
+            return;
+        }
         if self.flush_scheduled.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -2114,6 +2133,8 @@ impl FileStorage {
                     source_stamp.as_deref(),
                     rows.as_ref(),
                 )?;
+            } else if collection == "messages" {
+                clear_message_read_model(&self.root)?;
             }
             let mut cache = self
                 .cache
@@ -2714,19 +2735,36 @@ impl FileStorage {
         }
         let path = self.collection_path("chats")?;
         let source_stamp = chat_summary_source_stamp(&path)?;
-        if source_stamp.is_none() {
+        let Some(source_stamp) = source_stamp else {
+            if let Some(rows) = self.pending_collection_rows("chats", recover_on_fallback)? {
+                return Ok(project_chat_summary_rows(
+                    rows,
+                    fields,
+                    field_selections,
+                    descending,
+                    limit,
+                ));
+            }
             remove_chat_summary_read_model(&self.root)?;
             return Ok(Vec::new());
-        }
-        if !chat_summary_read_model_current(&self.root, source_stamp.as_deref())? {
-            let rows = if recover_on_fallback {
-                self.read_collection_from_disk("chats")?
-            } else {
-                self.read_collection_from_disk_no_recovery("chats")?
-            };
-            rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), &rows)?;
-        }
-        list_chat_summaries_from_read_model(&self.root, fields, field_selections, descending, limit)
+        };
+        read_or_rebuild_chat_summaries(
+            &self.root,
+            &source_stamp,
+            fields,
+            field_selections,
+            descending,
+            limit,
+            || {
+                let rows = if recover_on_fallback {
+                    self.read_collection_from_disk("chats")?
+                } else {
+                    self.read_collection_from_disk_no_recovery("chats")?
+                };
+                let refreshed = chat_summary_source_stamp(&path)?;
+                Ok((rows, refreshed))
+            },
+        )
     }
 
     fn read_collection_find_by_id(&self, collection: &str, id: &str) -> AppResult<Option<Value>> {
@@ -2901,39 +2939,31 @@ impl FileStorage {
         }
     }
 
-    fn ensure_messages_read_model_ready(
-        &self,
-        path: &Path,
-        recover_on_fallback: bool,
-    ) -> AppResult<bool> {
-        let source_stamp = message_source_stamp(path)?;
-        if source_stamp.is_none() {
-            clear_message_read_model(&self.root)?;
-            return Ok(false);
-        }
-        if !message_read_model_current(&self.root, source_stamp.as_deref())? {
-            let rows = if recover_on_fallback {
-                self.read_collection("messages")?
-            } else {
-                self.read_collection_no_recovery("messages")?
-            };
-            rebuild_message_read_model(&self.root, source_stamp.as_deref(), &rows)?;
-        }
-        Ok(true)
-    }
-
     fn try_read_messages_for_chat_from_sqlite(
         &self,
         path: &Path,
         chat_id: &str,
         recover_on_fallback: bool,
     ) -> AppResult<Option<Vec<Value>>> {
-        if !self.ensure_messages_read_model_ready(path, recover_on_fallback)? {
+        let Some(source_stamp) = message_source_stamp(path)? else {
+            clear_message_read_model(&self.root)?;
             return Ok(None);
-        }
-        Ok(Some(list_messages_for_chat_from_read_model(
-            &self.root, chat_id,
-        )?))
+        };
+        let rows = read_or_rebuild_messages_for_chat(
+            &self.root,
+            &source_stamp,
+            || {
+                let rows = if recover_on_fallback {
+                    self.read_collection("messages")?
+                } else {
+                    self.read_collection_no_recovery("messages")?
+                };
+                let refreshed = message_source_stamp(path)?;
+                Ok((rows, refreshed))
+            },
+            |conn| query_messages_for_chat(conn, chat_id),
+        )?;
+        Ok(Some(rows))
     }
 
     fn try_read_messages_for_chat_projected_from_sqlite(
@@ -2944,15 +2974,25 @@ impl FileStorage {
         field_selections: &Map<String, Value>,
         recover_on_fallback: bool,
     ) -> AppResult<Option<Vec<Value>>> {
-        if !self.ensure_messages_read_model_ready(path, recover_on_fallback)? {
+        let Some(source_stamp) = message_source_stamp(path)? else {
+            clear_message_read_model(&self.root)?;
             return Ok(None);
-        }
-        Ok(Some(list_messages_for_chat_projected_from_read_model(
+        };
+        let rows = read_or_rebuild_messages_for_chat(
             &self.root,
-            chat_id,
-            fields,
-            field_selections,
-        )?))
+            &source_stamp,
+            || {
+                let rows = if recover_on_fallback {
+                    self.read_collection("messages")?
+                } else {
+                    self.read_collection_no_recovery("messages")?
+                };
+                let refreshed = message_source_stamp(path)?;
+                Ok((rows, refreshed))
+            },
+            |conn| query_messages_for_chat_projected(conn, chat_id, fields, field_selections),
+        )?;
+        Ok(Some(rows))
     }
 
     fn try_read_message_ids_for_chat_from_sqlite(
@@ -2961,12 +3001,25 @@ impl FileStorage {
         chat_id: &str,
         recover_on_fallback: bool,
     ) -> AppResult<Option<Vec<Value>>> {
-        if !self.ensure_messages_read_model_ready(path, recover_on_fallback)? {
+        let Some(source_stamp) = message_source_stamp(path)? else {
+            clear_message_read_model(&self.root)?;
             return Ok(None);
-        }
-        Ok(Some(list_message_ids_for_chat_from_read_model(
-            &self.root, chat_id,
-        )?))
+        };
+        let rows = read_or_rebuild_messages_for_chat(
+            &self.root,
+            &source_stamp,
+            || {
+                let rows = if recover_on_fallback {
+                    self.read_collection("messages")?
+                } else {
+                    self.read_collection_no_recovery("messages")?
+                };
+                let refreshed = message_source_stamp(path)?;
+                Ok((rows, refreshed))
+            },
+            |conn| query_message_ids_for_chat(conn, chat_id),
+        )?;
+        Ok(Some(rows))
     }
 
     fn read_messages_for_chat(&self, chat_id: &str) -> AppResult<Vec<Value>> {
@@ -3029,14 +3082,24 @@ impl FileStorage {
             let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
         }
-        if let Ok(Some(rows)) = self.try_read_messages_for_chat_projected_from_sqlite(
+        match self.try_read_messages_for_chat_projected_from_sqlite(
             &path,
             chat_id,
             fields,
             field_selections,
             recover_on_fallback,
         ) {
-            return Ok(rows);
+            Ok(Some(rows)) => return Ok(rows),
+            Ok(None) => {}
+            Err(error) if error.code == "storage_collection_recovery_required" => {
+                return Err(error);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[storage] projected message read model failed; falling back to JSON scan: {}",
+                    error.message
+                );
+            }
         }
 
         let file = fs::File::open(path)?;
@@ -3081,10 +3144,18 @@ impl FileStorage {
             let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
         }
-        if let Ok(Some(rows)) =
-            self.try_read_messages_for_chat_from_sqlite(&path, chat_id, recover_on_fallback)
-        {
-            return Ok(rows);
+        match self.try_read_messages_for_chat_from_sqlite(&path, chat_id, recover_on_fallback) {
+            Ok(Some(rows)) => return Ok(rows),
+            Ok(None) => {}
+            Err(error) if error.code == "storage_collection_recovery_required" => {
+                return Err(error);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[storage] message read model failed; falling back to JSON scan: {}",
+                    error.message
+                );
+            }
         }
         let file = fs::File::open(path)?;
         let reader = BufReader::new(file);
@@ -3149,10 +3220,18 @@ impl FileStorage {
             let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
         }
-        if let Ok(Some(rows)) =
-            self.try_read_message_ids_for_chat_from_sqlite(&path, chat_id, recover_on_fallback)
-        {
-            return Ok(rows);
+        match self.try_read_message_ids_for_chat_from_sqlite(&path, chat_id, recover_on_fallback) {
+            Ok(Some(rows)) => return Ok(rows),
+            Ok(None) => {}
+            Err(error) if error.code == "storage_collection_recovery_required" => {
+                return Err(error);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[storage] message id read model failed; falling back to JSON scan: {}",
+                    error.message
+                );
+            }
         }
         let file = fs::File::open(path)?;
         let reader = BufReader::new(file);
@@ -3587,6 +3666,8 @@ impl FileStorage {
         );
         if collection == "chats" {
             remove_chat_summary_read_model(&self.root)?;
+        } else if collection == "messages" {
+            clear_message_read_model(&self.root)?;
         }
         append_collection_mutation(&self.root.join("collections"), collection, &mutation)?;
         if matches!(collection, "messages" | "message-swipes") {
@@ -3606,6 +3687,8 @@ impl FileStorage {
             let path = self.collection_path(collection)?;
             let source_stamp = chat_summary_source_stamp(&path)?;
             rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), rows)?;
+        } else if collection == "messages" {
+            clear_message_read_model(&self.root)?;
         }
         remove_collection_journal(&collections_dir, collection)?;
         if append_journal::checkpoint_tracks(collection) {
@@ -3706,6 +3789,8 @@ impl FileStorage {
             let rows = self.read_collection_from_disk_no_recovery(collection)?;
             let source_stamp = chat_summary_source_stamp(&path)?;
             rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), &rows)?;
+        } else if collection == "messages" {
+            clear_message_read_model(&self.root)?;
         }
         Ok(())
     }
@@ -3767,6 +3852,12 @@ impl FileStorage {
             return Ok(true);
         }
         sync_directory(&collections_dir)?;
+        if appends
+            .iter()
+            .any(|(collection, _)| *collection == "messages")
+        {
+            let _ = clear_message_read_model(&self.root);
+        }
         self.append_cached_collection_rows(&appends)?;
         Ok(true)
     }
@@ -3835,6 +3926,10 @@ impl FileStorage {
         Self::upsert_cached_collection_rows(&mut cache, &upserts, &deletes);
         drop(cache);
         for (collection, rows) in &upserts {
+            if *collection == "messages" {
+                let _ = clear_message_read_model(&self.root);
+                continue;
+            }
             if *collection != "chats" {
                 continue;
             }
@@ -3854,6 +3949,30 @@ impl FileStorage {
                         );
                     }
                     break;
+                }
+            }
+        }
+        for (collection, ids) in &deletes {
+            if *collection == "messages" {
+                let _ = clear_message_read_model(&self.root);
+                continue;
+            }
+            if *collection != "chats" {
+                continue;
+            }
+            let source_stamp = chat_summary_source_stamp(&self.collection_path(collection)?)?;
+            if let Err(error) =
+                delete_chat_summaries_if_current(&self.root, source_stamp.as_deref(), ids)
+            {
+                eprintln!(
+                    "[storage] chat summary delete failed after durable grouped delete; invalidating read model: {}",
+                    error.message
+                );
+                if let Err(invalidation_error) = remove_chat_summary_read_model(&self.root) {
+                    eprintln!(
+                        "[storage] chat summary read model invalidation failed after durable grouped delete: {}",
+                        invalidation_error.message
+                    );
                 }
             }
         }
@@ -4104,10 +4223,13 @@ impl FileStorage {
             remove_collection_transaction_manifest(&manifest_path)?;
         }
         for (collection, rows) in replacements {
+            remove_collection_journal(&collections_dir, &collection)?;
             if collection == "chats" {
                 let path = self.collection_path(&collection)?;
                 let source_stamp = chat_summary_source_stamp(&path)?;
                 rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), &rows)?;
+            } else if collection == "messages" {
+                clear_message_read_model(&self.root)?;
             }
             self.invalidate_read_indexes_for_collection(&collection)?;
             self.cache_collection(&collection, &rows, false)?;
