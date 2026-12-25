@@ -420,6 +420,9 @@ function normalizeDekiWorkspacePendingApproval(value: unknown): DekiWorkspacePen
   const validationStatus =
     object.validationStatus === "passed" || object.validationStatus === "blocked" ? object.validationStatus : null;
   if (!id || !sessionId || !command || !operationHash || !requestedAt || !expiresAt || !validationStatus) return null;
+  const fullDiffPreview = Array.isArray(object.fullDiffPreview)
+    ? object.fullDiffPreview.map(normalizeDekiWorkspaceRowChange).filter((row): row is DekiWorkspaceRowChange => !!row)
+    : [];
   return {
     id,
     sessionId,
@@ -434,6 +437,7 @@ function normalizeDekiWorkspacePendingApproval(value: unknown): DekiWorkspacePen
     diffPreview: Array.isArray(object.diffPreview)
       ? object.diffPreview.map(normalizeDekiWorkspaceRowChange).filter((row): row is DekiWorkspaceRowChange => !!row)
       : [],
+    ...(fullDiffPreview.length > 0 ? { fullDiffPreview } : {}),
     diffTruncated: object.diffTruncated === true,
   };
 }

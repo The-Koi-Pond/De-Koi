@@ -20,13 +20,14 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
-import type {
-  LocalSidecarConfigPatch,
-  LocalSidecarCustomModelEntry,
-  LocalSidecarQuantization,
-  LocalSidecarRuntimePreference,
-  LocalSidecarStatusResponse,
-  LocalSidecarTestMessageResult,
+import {
+  isLocalSidecarEmbeddingModel,
+  type LocalSidecarConfigPatch,
+  type LocalSidecarCustomModelEntry,
+  type LocalSidecarQuantization,
+  type LocalSidecarRuntimePreference,
+  type LocalSidecarStatusResponse,
+  type LocalSidecarTestMessageResult,
 } from "../../../../engine/contracts/types/sidecar";
 import { localSidecarApi } from "../../../../shared/api/local-sidecar-api";
 import { Modal } from "../../../../shared/components/ui/Modal";
@@ -206,6 +207,7 @@ export function LocalSidecarSetupModal({
   const isDownloading = progress?.status === "downloading";
   const isRuntimeDownloading = status?.status === "downloading_runtime";
   const hasModel = !!status?.modelDownloaded;
+  const isEmbeddingOnly = isLocalSidecarEmbeddingModel(status);
   const hasRuntime = !!runtime?.installed || !!config?.executablePath?.trim();
   const canRun = hasModel && hasRuntime && !isDownloading && !isRuntimeDownloading;
   const isReady = !!status?.ready;
@@ -556,8 +558,10 @@ export function LocalSidecarSetupModal({
                 </div>
                 <div className="truncate text-xs text-[var(--muted-foreground)]/75">
                   {config?.customModelRepo
-                    ? `Custom GGUF from ${config.customModelRepo}`
-                    : `${config?.quantization?.toUpperCase() ?? "Curated"} Gemma GGUF preset`}
+                    ? `Custom GGUF from ${config.customModelRepo}${isEmbeddingOnly ? " (embeddings only)" : ""}`
+                    : config?.quantization === "embed_bge_small_q8"
+                      ? "BGE embeddings GGUF preset (semantic search only)"
+                      : `${config?.quantization?.toUpperCase() ?? "Curated"} Gemma GGUF preset`}
                   {status?.modelSize ? ` - ${formatBytes(status.modelSize)}` : ""}
                 </div>
               </div>
@@ -682,7 +686,7 @@ export function LocalSidecarSetupModal({
               ) : (
                 <MessageSquare size="0.875rem" />
               )}
-              Send Test Message
+              {isEmbeddingOnly ? "Test Embeddings" : "Send Test Message"}
             </button>
           </div>
 
@@ -994,7 +998,13 @@ export function LocalSidecarSetupModal({
             )}
           >
             <div className={cn("text-sm font-medium", testResult.success ? "text-emerald-300" : "text-red-200")}>
-              {testResult.success ? "Local test message succeeded" : "Local test message failed"}
+              {testResult.success
+                ? isEmbeddingOnly
+                  ? "Local embeddings test succeeded"
+                  : "Local test message succeeded"
+                : isEmbeddingOnly
+                  ? "Local embeddings test failed"
+                  : "Local test message failed"}
             </div>
             <div className="mt-1 text-xs text-[var(--muted-foreground)]/75">
               {testResult.latencyMs}ms
@@ -1058,7 +1068,7 @@ export function LocalSidecarSetupModal({
 
         <section className="flex min-w-0 flex-col gap-3">
           <span className="text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]/60">
-            Curated Gemma 4 Presets
+            Curated Presets
           </span>
           <div className="flex min-w-0 flex-col gap-2">
             {curatedModels.map((model) => (

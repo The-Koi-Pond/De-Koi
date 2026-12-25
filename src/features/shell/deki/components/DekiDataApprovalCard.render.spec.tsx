@@ -127,4 +127,59 @@ describe("DekiDataApprovalCard", () => {
     expect(text).toContain("memory: Brass key · memory moved to deleted");
     expect(text).toContain("1 character, 1 character gallery image, 1 memory");
   });
+
+  it("lets humans expand clipped previews to inspect the full unclipped change", () => {
+    const patchEntry: DekiWorkspaceHistoryEntry = {
+      ...entry,
+      command: "deki data patch lorebook-entries/entry-1",
+      affectedEntities: { "lorebook-entries": 1 },
+      affectedRows: 1,
+    };
+    const truncatedApproval: DekiWorkspacePendingApproval = {
+      ...pending("2026-09-30T12:30:00.000Z"),
+      command: patchEntry.command,
+      diffPreview: [
+        {
+          entity: "lorebook-entries",
+          id: "entry-1",
+          action: "update",
+          before: { content: "Short intro..." },
+          after: { content: "Short intro... [clipped]" },
+        },
+      ],
+      fullDiffPreview: [
+        {
+          entity: "lorebook-entries",
+          id: "entry-1",
+          action: "update",
+          before: { content: "Short intro full original body" },
+          after: { content: "Short intro full body with hidden payload at the end" },
+        },
+      ],
+      diffTruncated: true,
+    };
+
+    act(() => {
+      root!.render(
+        <DekiDataApprovalCard
+          entry={patchEntry}
+          pending={truncatedApproval}
+          availability="ready"
+          deciding={false}
+          onDecide={() => {}}
+        />,
+      );
+    });
+
+    expect(container!.textContent).toContain("Preview clipped");
+    expect(container!.textContent).not.toContain("hidden payload at the end");
+    const toggle = Array.from(container!.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Show full unclipped change"),
+    );
+    expect(toggle).toBeDefined();
+
+    act(() => toggle!.click());
+    expect(container!.textContent).toContain("hidden payload at the end");
+    expect(container!.textContent).toContain("Show compact preview");
+  });
 });

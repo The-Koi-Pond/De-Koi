@@ -83,10 +83,9 @@ function isDirectYouTubeTarget(raw: string): boolean {
   return youtubeVideoIdFromText(text) !== null && /^(https?:\/\/|www\.|youtube:|[a-zA-Z0-9_-]{11}$)/.test(text);
 }
 
-function embedUrl(videoId: string | null, playing: boolean): string | null {
+function embedUrl(videoId: string | null): string | null {
   if (!videoId) return null;
-  const autoplay = playing ? "1" : "0";
-  return `https://www.youtube.com/embed/${videoId}?autoplay=${autoplay}&loop=1&playlist=${videoId}&enablejsapi=1`;
+  return `https://www.youtube.com/embed/${videoId}?autoplay=1&loop=1&playlist=${videoId}&enablejsapi=1`;
 }
 
 function musicChoiceExplanation({
@@ -155,21 +154,6 @@ function FloatingMusicShell({ children }: { children: ReactNode }) {
     startPosition: MusicWidgetPosition;
   } | null>(null);
 
-  if (collapsed) {
-    return (
-      <button
-        type="button"
-        onClick={() => setCollapsed(false)}
-        className="fixed bottom-28 right-4 z-[60] inline-flex h-11 items-center gap-2 rounded-full border border-[color-mix(in_srgb,var(--border)_70%,transparent)] bg-[color-mix(in_srgb,var(--surface)_88%,transparent)] px-3 text-[var(--foreground)] shadow-[0_12px_36px_rgba(0,0,0,0.32)] backdrop-blur-xl transition-transform hover:-translate-y-0.5 hover:border-[var(--primary)]/45 md:h-10 md:rounded-xl"
-        aria-label="Open Music Player"
-        title="Open Music Player"
-      >
-        <Volume2 className="h-4 w-4" />
-        <span className="hidden text-xs font-medium md:inline">Music Player</span>
-      </button>
-    );
-  }
-
   const widgetSize = measuredWidgetSize(shellRef.current);
   const currentPosition = resolvedWidgetPosition(position, widgetSize);
   const floatingStyle = {
@@ -209,36 +193,57 @@ function FloatingMusicShell({ children }: { children: ReactNode }) {
   }
 
   return (
-    <div
-      ref={shellRef}
-      className="fixed left-[var(--music-widget-left)] bottom-[var(--music-widget-bottom)] z-[60] w-[min(22rem,calc(100vw-1.5rem))]"
-      style={floatingStyle}
-    >
-      <div className="mb-1 flex justify-end gap-1">
+    <>
+      {collapsed && (
         <button
           type="button"
-          className="inline-flex h-7 w-9 cursor-grab items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)]/90 text-[var(--muted-foreground)] shadow-sm backdrop-blur transition-colors hover:text-[var(--foreground)] active:cursor-grabbing"
-          onPointerDown={onDragStart}
-          onPointerMove={onDragMove}
-          onPointerUp={onDragEnd}
-          onPointerCancel={onDragEnd}
-          aria-label="Drag Music Player"
-          title="Drag Music Player"
+          onClick={() => setCollapsed(false)}
+          className="fixed bottom-28 right-4 z-[60] inline-flex h-11 items-center gap-2 rounded-full border border-[color-mix(in_srgb,var(--border)_70%,transparent)] bg-[color-mix(in_srgb,var(--surface)_88%,transparent)] px-3 text-[var(--foreground)] shadow-[0_12px_36px_rgba(0,0,0,0.32)] backdrop-blur-xl transition-transform hover:-translate-y-0.5 hover:border-[var(--primary)]/45 md:h-10 md:rounded-xl"
+          aria-label="Open Music Player"
+          title="Open Music Player"
         >
-          <GripHorizontal className="h-4 w-4" />
+          <Volume2 className="h-4 w-4" />
+          <span className="hidden text-xs font-medium md:inline">Music Player</span>
         </button>
-        <button
-          type="button"
-          className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)]/90 text-[var(--muted-foreground)] shadow-sm backdrop-blur transition-colors hover:text-[var(--foreground)]"
-          onClick={() => setCollapsed(true)}
-          aria-label="Hide Music Player"
-          title="Hide Music Player"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+      )}
+      <div
+        ref={shellRef}
+        aria-hidden={collapsed || undefined}
+        className={
+          collapsed
+            ? "pointer-events-none fixed -left-[9999px] top-0 h-px w-px overflow-hidden opacity-0"
+            : "fixed left-[var(--music-widget-left)] bottom-[var(--music-widget-bottom)] z-[60] w-[min(22rem,calc(100vw-1.5rem))]"
+        }
+        style={collapsed ? undefined : floatingStyle}
+      >
+        {!collapsed && (
+          <div className="mb-1 flex justify-end gap-1">
+            <button
+              type="button"
+              className="inline-flex h-7 w-9 cursor-grab items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)]/90 text-[var(--muted-foreground)] shadow-sm backdrop-blur transition-colors hover:text-[var(--foreground)] active:cursor-grabbing"
+              onPointerDown={onDragStart}
+              onPointerMove={onDragMove}
+              onPointerUp={onDragEnd}
+              onPointerCancel={onDragEnd}
+              aria-label="Drag Music Player"
+              title="Drag Music Player"
+            >
+              <GripHorizontal className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)]/90 text-[var(--muted-foreground)] shadow-sm backdrop-blur transition-colors hover:text-[var(--foreground)]"
+              onClick={() => setCollapsed(true)}
+              aria-label="Hide Music Player"
+              title="Hide Music Player"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+        {children}
       </div>
-      {children}
-    </div>
+    </>
   );
 }
 
@@ -291,7 +296,7 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
   const shown = visible && !(resolvedVariant === "floating" && floatingCollapsed);
 
   const videoId = youtubeVideoId(track);
-  const src = useMemo(() => embedUrl(videoId, playing), [videoId, playing]);
+  const src = useMemo(() => embedUrl(videoId), [videoId]);
   const display = getMusicPlayerDisplay(track);
   const displaySubtitle = message ?? display.subtitle;
   const albumArt = track?.provider === "spotify" ? track.thumbnail?.trim() || null : null;
@@ -588,6 +593,7 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
       return;
     }
     sendYouTubeIframeCommand(iframeRef.current, "stopVideo");
+    setTrack(null);
     await musicApi.stop().catch(() => undefined);
   }
 

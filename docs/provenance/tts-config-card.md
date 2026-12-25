@@ -87,8 +87,8 @@ Lines not yet team-owned at `33a5234b03` (`--fast`):
 
 1. **Source** (`<select>`): `OpenAI-compatible` (`openai`), `ElevenLabs` (`elevenlabs`), `PocketTTS` (`pockettts`).
    - Changing source resets draft state and schedules save with:
-     - `source: nextSource`, `baseUrl: defaults.baseUrl`, `voicesPath: ""`, `apiKey: apiKey === TTS_API_KEY_MASK ? "" : apiKey`, `model: defaults.model`, `voice: defaults.voice`, `audioFormat: "mp3"`, `narratorVoiceEnabled: false`, `narratorVoice: defaults.voice`, `voiceMode: "single"`, `voiceAssignments: []`, `npcDefaultVoicesEnabled: false`, `npcDefaultMaleVoices: []`, `npcDefaultFemaleVoices: []`, `elevenLabsLanguageCode: ""`.
-2. **Base URL** (text input with `Globe` icon, monospace, provider-specific help text and placeholder).
+     - `source: nextSource`, `baseUrl: defaults.baseUrl`, `voicesPath: ""`, `apiKey: ""`, `model: defaults.model`, `voice: defaults.voice`, `audioFormat: "mp3"`, `narratorVoiceEnabled: false`, `narratorVoice: defaults.voice`, `voiceMode: "single"`, `voiceAssignments: []`, `npcDefaultVoicesEnabled: false`, `npcDefaultMaleVoices: []`, `npcDefaultFemaleVoices: []`, `elevenLabsLanguageCode: ""`.
+2. **Base URL** (text input with `Globe` icon, monospace, provider-specific help text and placeholder). Changing the Base URL origin while `apiKey` is the masked placeholder clears `apiKey` to `""`.
 3. **Voice Lookup Path** (`source === "openai"` only): monospace text input, placeholder `"/audio/voices"`.
 4. **API Key** (`type="password"` input with `Key` icon): preserves `TTS_API_KEY_MASK` if unchanged; helper note explaining encryption at rest and how to keep or clear the key.
 5. **Model** (text input, placeholder `selectedSource.model`):
@@ -157,7 +157,7 @@ Lines not yet team-owned at `33a5234b03` (`--fast`):
 20. **Actions footer & error banner**:
     - **Preview** button (`type="button"`):
       - `previewVoice` is `voiceAssignments.find(a => a.voice)?.voice ?? voice` in `per-character` mode, else `voice`.
-      - Disabled when `!enabled || ttsState === "loading" || (source === "elevenlabs" && !previewVoice)`.
+      - Disabled when `!enabled || (!isStoppingPreview && source === "elevenlabs" && !previewVoice)` (remains clickable while `loading` or `playing` so users can cancel).
       - Title: `"Select an ElevenLabs voice first"` / `"Enable TTS first"` / `"Stop preview"` / `"Preview voice"`.
       - Label & icon: `Loading…` (`Loader2` spinning), `Stop` (`Square`), or `Preview` (`Play`).
       - Clicking when `playing` or `loading` calls `ttsService.stop()`.

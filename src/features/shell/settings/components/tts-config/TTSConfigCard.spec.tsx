@@ -396,4 +396,46 @@ describe("TTSConfigCard", () => {
     expect(voiceInputToggle.checked).toBe(false);
     expect(container.textContent).toContain("PocketTTS can only speak");
   });
+
+  it("clears raw API keys on provider switch, clears masked keys on Base URL origin change, hides stale provider voices, and allows stopping a loading preview", () => {
+    vi.useFakeTimers();
+    try {
+      mocks.config = makeConfig({
+        source: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: TTS_API_KEY_MASK,
+      });
+      renderExpanded();
+
+      // Changing Base URL to a different origin clears masked API key immediately.
+      const baseUrlInput = container.querySelector<HTMLInputElement>("#tts-base-url")!;
+      act(() => setControlValue(baseUrlInput, "https://other.example/v1"));
+      const apiKeyInput = container.querySelector<HTMLInputElement>("#tts-api-key")!;
+      expect(apiKeyInput.value).toBe("");
+
+      // Typing a fresh API key then switching providers clears it and hides stale OpenAI voices.
+      act(() => setControlValue(apiKeyInput, "sk-raw-openai-key"));
+      const sourceSelect = container.querySelector<HTMLSelectElement>("#tts-source")!;
+      act(() => setControlValue(sourceSelect, "elevenlabs"));
+      expect(apiKeyInput.value).toBe("");
+      const voiceSelect = container.querySelector<HTMLSelectElement>("#tts-voice")!;
+      expect(Array.from(voiceSelect.options).map((option) => option.value)).not.toContain("alloy");
+
+      act(() => vi.advanceTimersByTime(600));
+      const saved = mocks.mutateAsync.mock.calls.at(-1)?.[0] as TTSConfig | undefined;
+      expect(saved?.apiKey).toBe("");
+
+      // Preview stays enabled while loading so users can stop it.
+      act(() => {
+        mocks.ttsState = "loading";
+        mocks.ttsListeners.forEach((listener) => listener("loading", "tts-preview"));
+      });
+      const stopLoadingBtn = container.querySelector<HTMLButtonElement>('button[title="Stop preview"]')!;
+      expect(stopLoadingBtn.disabled).toBe(false);
+      act(() => stopLoadingBtn.click());
+      expect(mocks.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -141,4 +141,30 @@ describe("settings discovery actions", () => {
     });
     expect(mocks.toastError).toHaveBeenCalledWith("Couldn't open the bug report. Allow pop-ups and try again.");
   });
+
+  it("blocks chat-surface destinations in Fanfic and Trance modes and blocks show-active-chat on Home", () => {
+    expect(resolveDiscoveryAction({ type: "show-active-chat" })).toEqual({
+      status: "blocked",
+      message: "Open a chat first to jump back to it.",
+      fallback: { type: "open-chat-list", label: "Choose a chat" },
+    });
+
+    useChatStore.setState({
+      activeChatId: "fanfic-chat",
+      activeChat: { id: "fanfic-chat", mode: "fanfic" } as never,
+    });
+    for (const destination of [
+      "chat-settings",
+      "chat-settings-prompt-preset",
+      "chat-settings-continuity",
+      "chat-settings-agents",
+      "prompt-inspector",
+      "message-actions",
+    ] as const) {
+      expect(resolveDiscoveryAction({ type: "open-chat-destination", destination })).toMatchObject({
+        status: "blocked",
+        fallback: { type: "open-chat-list", label: "Choose a chat" },
+      });
+    }
+  });
 });

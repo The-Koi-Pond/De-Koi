@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Chat } from "../../../../engine/contracts/types/chat";
 import { dispatchMusicPlaybackEvent, MUSIC_AI_PICK_REQUEST_EVENT } from "../../../../shared/lib/music-playback-events";
 import { useChatStore } from "../../../../shared/stores/chat.store";
+import { useUIStore } from "../../../../shared/stores/ui.store";
 import { MusicMiniPlayer } from "./MusicMiniPlayer";
 
 const { musicApiMock, spotifyApiMock, updateChatMetadataMock, sendYouTubeIframeCommandMock } = vi.hoisted(() => ({
@@ -486,5 +487,73 @@ describe("MusicMiniPlayer", () => {
     expect(player?.getAttribute("title")).toBe(
       "Nothing played: Music Player needs a current mood, scene cue, or YouTube URL before it can pick music.",
     );
+  });
+
+  it("pauses and resumes YouTube without changing iframe src, and unmounts the iframe on Stop", async () => {
+    dispatchMusicPlaybackEvent({ type: "cue", query: "Disciple Throbbing Gristle" });
+
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(withQueryClient(<MusicMiniPlayer variant="toolbar" />));
+    });
+    await flushAsyncWork();
+
+    const iframeBefore = container!.querySelector("iframe");
+    expect(iframeBefore).not.toBeNull();
+    const initialSrc = iframeBefore!.getAttribute("src");
+    expect(initialSrc).toContain("abc123def45");
+
+    const pauseBtn = container!.querySelector<HTMLButtonElement>('button[aria-label="Pause Music Player"]')!;
+    await act(async () => pauseBtn.click());
+    await flushAsyncWork();
+
+    expect(sendYouTubeIframeCommandMock).toHaveBeenCalledWith(expect.anything(), "pauseVideo");
+    expect(container!.querySelector("iframe")?.getAttribute("src")).toBe(initialSrc);
+
+    const playBtn = container!.querySelector<HTMLButtonElement>('button[aria-label="Play Music Player"]')!;
+    await act(async () => playBtn.click());
+    await flushAsyncWork();
+
+    expect(sendYouTubeIframeCommandMock).toHaveBeenCalledWith(expect.anything(), "playVideo");
+    expect(container!.querySelector("iframe")?.getAttribute("src")).toBe(initialSrc);
+
+    const stopBtn = container!.querySelector<HTMLButtonElement>('button[aria-label="Stop Music Player"]')!;
+    await act(async () => stopBtn.click());
+    await flushAsyncWork();
+
+    expect(sendYouTubeIframeCommandMock).toHaveBeenCalledWith(expect.anything(), "stopVideo");
+    expect(container!.querySelector("iframe")).toBeNull();
+  });
+
+  it("keeps the YouTube iframe mounted when collapsing the floating mobile player", async () => {
+    useUIStore.setState({ musicPlayerMobileWidgetCollapsed: false });
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        matches: query.includes("max-width"),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    dispatchMusicPlaybackEvent({ type: "cue", query: "Disciple Throbbing Gristle" });
+
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(withQueryClient(<MusicMiniPlayer variant="floating" />));
+    });
+    await flushAsyncWork();
+
+    expect(container!.querySelector("iframe")).not.toBeNull();
+    const hideBtn = container!.querySelector<HTMLButtonElement>('button[aria-label="Hide Music Player"]')!;
+    act(() => hideBtn.click());
+
+    expect(container!.querySelector('button[aria-label="Open Music Player"]')).not.toBeNull();
+    expect(container!.querySelector("iframe")).not.toBeNull();
+    useUIStore.setState({ musicPlayerMobileWidgetCollapsed: false });
   });
 });

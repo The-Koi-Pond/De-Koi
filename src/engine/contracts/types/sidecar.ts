@@ -21,6 +21,31 @@ type LocalSidecarStatus =
 export type LocalSidecarQuantization = "q8_0" | "q4_k_m" | "embed_bge_small_q8";
 export type LocalSidecarRuntimePreference = "auto" | "nvidia" | "amd" | "intel" | "vulkan" | "cpu" | "system";
 
+const EMBEDDING_MODEL_HINT_PATTERNS = [
+  "bge-small",
+  "bge-base",
+  "bge-large",
+  "bge-m3",
+  "nomic-embed",
+  "mxbai-embed",
+  "snowflake-arctic-embed",
+  "all-minilm",
+  "embedding",
+  "-embed-",
+  "_embed_",
+];
+
+/** Returns true when the configured local sidecar model is an embeddings-only GGUF (not a chat/tracker LLM). */
+export function isLocalSidecarEmbeddingModel(
+  status: Pick<LocalSidecarStatusResponse, "config" | "modelDisplayName"> | null | undefined,
+): boolean {
+  if (!status) return false;
+  if (status.config.quantization === "embed_bge_small_q8") return true;
+  const candidate =
+    `${status.config.modelPath ?? ""} ${status.modelDisplayName ?? ""} ${status.config.model ?? ""}`.toLowerCase();
+  return EMBEDDING_MODEL_HINT_PATTERNS.some((hint) => candidate.includes(hint));
+}
+
 interface LocalSidecarDownloadProgress {
   phase: "runtime" | "model";
   status: "downloading" | "complete" | "error";
