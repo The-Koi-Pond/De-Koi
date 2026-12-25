@@ -16,6 +16,7 @@ export interface LlmMessage {
   contextSegments?: Array<{
     role?: "system" | "user" | "assistant" | "tool";
     content: string;
+    images?: string[];
     contextKind?: string;
     contextPriority?: number;
     displayName?: string;

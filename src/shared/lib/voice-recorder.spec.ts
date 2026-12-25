@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { createSpeechStartDetector } from "./voice-recorder";
+import { describe, expect, it, vi } from "vitest";
+import { createSpeechStartDetector, recordUtterance } from "./voice-recorder";
 
 const LEVEL = 0.035;
 
@@ -32,5 +32,22 @@ describe("createSpeechStartDetector", () => {
         true,
       ),
     ).toBeNull();
+  });
+});
+
+describe("recordUtterance", () => {
+  it("rejects immediately with AbortError when passed an already-aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const audioContextCtor = vi.fn();
+    vi.stubGlobal("AudioContext", audioContextCtor);
+    try {
+      await expect(recordUtterance({} as MediaStream, controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(audioContextCtor).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

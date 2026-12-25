@@ -112,10 +112,10 @@ function evaluateConditions(conditions: ActivationCondition[], gameState: Tracke
         if (fieldValue.toLowerCase().includes(condition.value.toLowerCase())) return false;
         break;
       case "gt":
-        if (parseFloat(fieldValue) <= parseFloat(condition.value)) return false;
+        if (!(parseFloat(fieldValue) > parseFloat(condition.value))) return false;
         break;
       case "lt":
-        if (parseFloat(fieldValue) >= parseFloat(condition.value)) return false;
+        if (!(parseFloat(fieldValue) < parseFloat(condition.value))) return false;
         break;
     }
   }

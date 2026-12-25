@@ -288,10 +288,18 @@ function expandPackingMessages(messages: LlmMessage[]): {
       origins.set(container, { container, containerIndex, segmentIndex: null });
       return;
     }
+    const segmentsCarryImages = container.contextSegments.some((segment) => (segment.images?.length ?? 0) > 0);
+    const lastSegmentIndex = container.contextSegments.length - 1;
     container.contextSegments.forEach((segment, segmentIndex) => {
+      const segmentImages = segment.images?.length
+        ? [...segment.images]
+        : !segmentsCarryImages && segmentIndex === lastSegmentIndex && container.images?.length
+          ? [...container.images]
+          : undefined;
       const message: ContextMessage = {
         role: segment.role ?? container.role,
         content: segment.content,
+        ...(segmentImages ? { images: segmentImages } : {}),
         ...(segment.contextKind ? { contextKind: segment.contextKind } : {}),
         ...(segment.contextPriority != null ? { contextPriority: segment.contextPriority } : {}),
         ...(segment.displayName ? { displayName: segment.displayName } : {}),
@@ -336,15 +344,23 @@ function rebuildPackedMessages(
     const segments = selected.map((message) => ({
       role: message.role,
       content: message.content,
+      ...(message.images?.length ? { images: [...message.images] } : {}),
       ...(message.contextKind ? { contextKind: message.contextKind } : {}),
       ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
       ...(message.displayName ? { displayName: message.displayName } : {}),
     }));
-    result.push({
+    const rebuiltImages = segments.flatMap((segment) => segment.images ?? []);
+    const rebuilt: ContextMessage = {
       ...container,
       content: segments.map((segment) => segment.content).join("\n\n"),
       contextSegments: segments,
-    });
+    };
+    if (rebuiltImages.length > 0) {
+      rebuilt.images = rebuiltImages;
+    } else {
+      delete rebuilt.images;
+    }
+    result.push(rebuilt);
   });
   return result;
 }

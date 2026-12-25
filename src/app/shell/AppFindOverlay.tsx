@@ -1,12 +1,6 @@
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-function isEditableTarget(target: EventTarget | null) {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName.toLowerCase();
-  return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
-}
-
 function isVisibleElement(element: HTMLElement) {
   if (element.closest("[data-app-find-overlay]")) return false;
   if (element.closest("[inert]")) return false;
@@ -129,10 +123,11 @@ export function AppFindOverlay() {
       if (!open) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         close();
         return;
       }
-      if (event.key === "Enter" && isEditableTarget(event.target)) {
+      if (event.key === "Enter" && event.target === inputRef.current) {
         event.preventDefault();
         step(event.shiftKey ? -1 : 1);
       }

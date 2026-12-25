@@ -259,6 +259,7 @@ export interface ChatMLMessage {
   contextSegments?: Array<{
     role?: PromptRole;
     content: string;
+    images?: string[];
     contextKind?: ChatMLMessage["contextKind"];
     contextPriority?: number;
     displayName?: string;

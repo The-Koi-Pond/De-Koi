@@ -91,6 +91,23 @@ async function runnerFetch(path: string, init: RequestInit): Promise<Response> {
   }
 }
 
+function waitForBackoff(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export const generationRunnerApi = {
   /**
    * Starts a reply on the runner. When the chat already has one running (409), returns that job instead, marked
@@ -131,6 +148,7 @@ export const generationRunnerApi = {
           yield event;
         }
         // The stream closed without runner_end (a proxy or network cut): resume below.
+        if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
       } catch (error) {
         // HTTP errors and the job's own error come back as ApiError: those are final. Network failures are not,
         // including a server that can't be reached for a moment (phone asleep, wifi blip).
@@ -142,7 +160,7 @@ export const generationRunnerApi = {
           "Lost the connection to the reply on the De-Koi server. It may still finish there: reopen this chat in a minute to see it.",
           503,
         );
-      await new Promise((resolve) => setTimeout(resolve, Math.min(15_000, 1_000 * 2 ** (failures - 1))));
+      await waitForBackoff(Math.min(15_000, 1_000 * 2 ** (failures - 1)), signal);
     }
   },
 

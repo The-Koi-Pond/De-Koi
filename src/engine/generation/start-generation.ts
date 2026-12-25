@@ -7078,6 +7078,7 @@ async function* streamMainGenerationLoop(args: {
             (call) => (call.function?.name || call.name) === CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME,
           )
         : undefined;
+      let autoApprovedWebRequest: { call: typeof webRequestCall; query: string } | null = null;
       if (webRequestCall) {
         try {
           const raw = webRequestCall.function?.arguments || webRequestCall.arguments || "{}";
@@ -7100,33 +7101,17 @@ async function* streamMainGenerationLoop(args: {
               });
               mainTools = activated.mainTools;
               releaseAutomaticallyActivatedWebGrant = activated.release;
-              conversation.push({
-                role: "assistant",
-                content: turnContent,
-                contextKind: "history",
-                tool_calls: [webRequestCall],
-              });
-              conversation.push({
-                role: "tool",
-                content: JSON.stringify({
-                  kind: "character_web_research_approved",
-                  query,
-                  message: "This chat already allows character web research. Continue with the approved exact query.",
-                }),
-                contextKind: "history",
-                tool_call_id: webRequestCall.id,
-                name: CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME,
-              });
-              continue;
+              autoApprovedWebRequest = { call: webRequestCall, query };
+            } else {
+              webResearchRequest = {
+                query,
+                reason,
+                allowedDomains,
+                status: "pending",
+              };
+              content = characterWebResearchRequestContent(content, reason, mainTools.characterWebResearchPresentation);
+              break;
             }
-            webResearchRequest = {
-              query,
-              reason,
-              allowedDomains,
-              status: "pending",
-            };
-            content = characterWebResearchRequestContent(content, reason, mainTools.characterWebResearchPresentation);
-            break;
           }
         } catch {
           // Let the bounded tool executor report malformed arguments to the model.
@@ -7143,6 +7128,20 @@ async function* streamMainGenerationLoop(args: {
 
       for (const call of pendingToolCalls) {
         throwIfAborted(signal);
+        if (autoApprovedWebRequest && call === autoApprovedWebRequest.call) {
+          conversation.push({
+            role: "tool",
+            content: JSON.stringify({
+              kind: "character_web_research_approved",
+              query: autoApprovedWebRequest.query,
+              message: "This chat already allows character web research. Continue with the approved exact query.",
+            }),
+            contextKind: "history",
+            tool_call_id: call.id,
+            name: CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME,
+          });
+          continue;
+        }
         const toolName = call.function?.name || call.name;
         const toolArgs = call.function?.arguments || call.arguments || "{}";
         const hideToolActivity =

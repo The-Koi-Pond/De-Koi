@@ -728,6 +728,9 @@ export const useChatStore = create<ChatState>()(
       }),
 
     reset: () => {
+      for (const controller of get().abortControllers.values()) {
+        controller.abort();
+      }
       set({
         activeChatId: null,
         activeChat: null,

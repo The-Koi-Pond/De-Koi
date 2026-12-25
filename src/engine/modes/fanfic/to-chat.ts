@@ -25,7 +25,7 @@ import {
   FanficReplyParseError,
   parseFanficJsonReply,
 } from "./llm-json";
-import { linkFanficChat } from "./links";
+import { FANFIC_MAX_LINKED_CHATS, linkFanficChat, listFanficLinkedChats } from "./links";
 import { fanficStorySoFar } from "./plan";
 import {
   fanficContentRules,
@@ -264,6 +264,12 @@ export async function startChatFromFanfic(
   if (cut < 0) throw userFacingError(`Chapter ${wanted} isn't in the fic any more. Pick another chapter.`);
   const story = line.slice(0, cut + 1);
   const branchAfter = cut < line.length - 1 ? story.at(-1)!.label : null;
+  if (!branchAfter) {
+    const linked = await listFanficLinkedChats(deps.storage, fic);
+    if (linked.length >= FANFIC_MAX_LINKED_CHATS) {
+      throw userFacingError(`A fic can be linked to ${FANFIC_MAX_LINKED_CHATS} chats at most. Unlink one first.`);
+    }
+  }
 
   const connectionId = readString(fic.connectionId).trim();
   if (!connectionId) throw userFacingError(FANFIC_NO_CONNECTION);
@@ -307,67 +313,83 @@ export async function startChatFromFanfic(
 
   // Nothing is saved until the setup is in hand, so a failed or stopped setup leaves no stray cards behind.
   const castIds: string[] = [];
-  for (const name of cast) {
-    const existing = cardFor(name);
-    if (existing) {
-      castIds.push(existing.id);
-      continue;
+  const createdCharacterIds: string[] = [];
+  let createdPersonaId: string | null = null;
+  let createdChatId: string | null = null;
+  try {
+    for (const name of cast) {
+      const existing = cardFor(name);
+      if (existing) {
+        castIds.push(existing.id);
+        continue;
+      }
+      const card = setup.cards.find((entry) => sameName(entry.name, name))!;
+      const created = await deps.storage.create<JsonRecord>("characters", { name, data: cardData(name, card, title) });
+      const createdId = readString(created.id);
+      if (createdId) createdCharacterIds.push(createdId);
+      castIds.push(createdId);
     }
-    const card = setup.cards.find((entry) => sameName(entry.name, name))!;
-    const created = await deps.storage.create<JsonRecord>("characters", { name, data: cardData(name, card, title) });
-    castIds.push(readString(created.id));
-  }
-  let personaId = own?.id || null;
-  if (input.playAs.kind === "character") {
-    const persona = await deps.storage.create<JsonRecord>("personas", {
-      name: playName,
-      description: playCard?.description || setup.persona?.description || "",
-    });
-    personaId = readString(persona.id) || null;
-  }
+    let personaId = own?.id || null;
+    if (input.playAs.kind === "character") {
+      const persona = await deps.storage.create<JsonRecord>("personas", {
+        name: playName,
+        description: playCard?.description || setup.persona?.description || "",
+      });
+      createdPersonaId = readString(persona.id) || null;
+      personaId = createdPersonaId;
+    }
 
-  const summary = appendChatSummaryEntryToMetadata(
-    {},
-    {
-      title: `The story so far: ${title}${branchAfter ? `, through chapter ${branchAfter}` : ""}`,
-      content: setup.storySoFar,
-    },
-  );
-  const origin: FanficOrigin = {
-    version: 1,
-    ficChatId: input.ficChatId,
-    title,
-    ...(branchAfter ? { afterChapter: branchAfter } : {}),
-  };
-  const lorebooks = parseRecord(fic.metadata).activeLorebookIds;
-  const chat = await deps.storage.create<JsonRecord>("chats", {
-    name: `${title}${branchAfter ? `, after chapter ${branchAfter}` : ""} (${input.mode === "roleplay" ? "roleplay" : "chat"})`,
-    mode: input.mode,
-    characterIds: castIds,
-    groupId: null,
-    folderId: null,
-    personaId,
-    promptPresetId: null,
-    connectionId,
-    connectedChatId: null,
-    metadata: {
-      summaryEntries: summary.entries,
-      summary: summary.summary,
-      activeLorebookIds: Array.isArray(lorebooks) ? lorebooks : [],
-      fanficOrigin: origin,
-    },
-  });
-  const chatId = readString(chat.id);
-  await deps.storage.createChatMessage(chatId, {
-    chatId,
-    role: "assistant",
-    characterId: castIds[0] ?? null,
-    content: setup.opening,
-    activeSwipeIndex: 0,
-    extra: {},
-    swipes: [{ content: setup.opening }],
-  });
-  // Linked both ways, so each knows what happens in the other from here on. A branch goes its own way, unlinked.
-  if (!branchAfter) await linkFanficChat(deps.storage, { ficChatId: input.ficChatId, chatId });
-  return chat;
+    const summary = appendChatSummaryEntryToMetadata(
+      {},
+      {
+        title: `The story so far: ${title}${branchAfter ? `, through chapter ${branchAfter}` : ""}`,
+        content: setup.storySoFar,
+      },
+    );
+    const origin: FanficOrigin = {
+      version: 1,
+      ficChatId: input.ficChatId,
+      title,
+      ...(branchAfter ? { afterChapter: branchAfter } : {}),
+    };
+    const lorebooks = parseRecord(fic.metadata).activeLorebookIds;
+    const chat = await deps.storage.create<JsonRecord>("chats", {
+      name: `${title}${branchAfter ? `, after chapter ${branchAfter}` : ""} (${input.mode === "roleplay" ? "roleplay" : "chat"})`,
+      mode: input.mode,
+      characterIds: castIds,
+      groupId: null,
+      folderId: null,
+      personaId,
+      promptPresetId: null,
+      connectionId,
+      connectedChatId: null,
+      metadata: {
+        summaryEntries: summary.entries,
+        summary: summary.summary,
+        activeLorebookIds: Array.isArray(lorebooks) ? lorebooks : [],
+        fanficOrigin: origin,
+      },
+    });
+    const chatId = readString(chat.id);
+    createdChatId = chatId || null;
+    await deps.storage.createChatMessage(chatId, {
+      chatId,
+      role: "assistant",
+      characterId: castIds[0] ?? null,
+      content: setup.opening,
+      activeSwipeIndex: 0,
+      extra: {},
+      swipes: [{ content: setup.opening }],
+    });
+    // Linked both ways, so each knows what happens in the other from here on. A branch goes its own way, unlinked.
+    if (!branchAfter) await linkFanficChat(deps.storage, { ficChatId: input.ficChatId, chatId });
+    return chat;
+  } catch (error) {
+    if (createdChatId) await deps.storage.delete("chats", createdChatId).catch(() => undefined);
+    if (createdPersonaId) await deps.storage.delete("personas", createdPersonaId).catch(() => undefined);
+    for (const id of createdCharacterIds) {
+      await deps.storage.delete("characters", id).catch(() => undefined);
+    }
+    throw error;
+  }
 }

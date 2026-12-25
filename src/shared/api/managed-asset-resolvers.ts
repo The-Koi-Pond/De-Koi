@@ -37,9 +37,13 @@ export function avatarFileUrlFromPath(
   filename: string | null | undefined,
   absolutePath?: string | null,
 ): string | null {
-  const remoteUrl = remoteManagedAssetUrl("avatar", avatarRemoteManagedPath(filename, absolutePath));
+  const managedPath = avatarRemoteManagedPath(filename, absolutePath);
+  const remoteUrl = remoteManagedAssetUrl("avatar", managedPath);
   if (remoteUrl) return remoteUrl;
-  return absolutePath ? filePathToAssetUrl(absolutePath) : null;
+  if (absolutePath && !remoteManagedAssetRequiresAuthorizedFetch("avatar", managedPath)) {
+    return filePathToAssetUrl(absolutePath);
+  }
+  return null;
 }
 
 function galleryRemoteManagedPath(

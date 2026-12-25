@@ -3612,12 +3612,20 @@ function shouldMergeSameRolePromptMessage(
 
 function promptContextSegments(message: ChatMLMessage, renderedContent = message.content) {
   if (message.contextSegments?.length && renderedContent === message.content) {
-    return message.contextSegments.map((segment) => ({ ...segment }));
+    const cloned = message.contextSegments.map((segment) => ({
+      ...segment,
+      ...(segment.images?.length ? { images: [...segment.images] } : {}),
+    }));
+    if (message.images?.length && !cloned.some((segment) => segment.images?.length)) {
+      cloned[cloned.length - 1] = { ...cloned[cloned.length - 1]!, images: [...message.images] };
+    }
+    return cloned;
   }
   return [
     {
       role: message.role,
       content: renderedContent,
+      ...(message.images?.length ? { images: [...message.images] } : {}),
       ...(message.contextKind ? { contextKind: message.contextKind } : {}),
       ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
       ...(message.displayName ? { displayName: message.displayName } : {}),
@@ -4063,7 +4071,18 @@ export function collapseToSingleUserMessage(messages: ChatMLMessage[]): ChatMLMe
     .map((segment) => segment.content)
     .filter((part) => part.trim())
     .join("\n\n");
-  return content ? [{ role: "user", content, contextKind: "prompt", contextSegments: segments }] : [];
+  const images = segments.flatMap((segment) => segment.images ?? []);
+  return content || images.length > 0
+    ? [
+        {
+          role: "user",
+          content,
+          contextKind: "prompt",
+          contextSegments: segments,
+          ...(images.length > 0 ? { images } : {}),
+        },
+      ]
+    : [];
 }
 
 function previewMessagesForPrompt(messages: ChatMLMessage[]): ChatMLMessage[] {

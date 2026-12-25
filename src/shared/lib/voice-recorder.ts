@@ -137,13 +137,26 @@ export function recordUtterance(
   const maxWaitMs = options.maxWaitMs ?? 60_000;
   const maxUtteranceMs = options.maxUtteranceMs ?? 45_000;
   return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("Voice capture stopped", "AbortError"));
+      return;
+    }
     const context = new AudioContext();
-    const source = context.createMediaStreamSource(stream);
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 1024;
-    source.connect(analyser);
+    let source: MediaStreamAudioSourceNode;
+    let analyser: AnalyserNode;
+    let recording: ReturnType<typeof startRecording>;
+    try {
+      source = context.createMediaStreamSource(stream);
+      analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      recording = startRecording(stream);
+    } catch (error) {
+      void context.close();
+      reject(error);
+      return;
+    }
     const samples = new Float32Array(analyser.fftSize);
-    const recording = startRecording(stream);
     const startedAt = performance.now();
     let speechStartedAt: number | null = null;
     let lastSpeechAt = 0;
@@ -155,10 +168,18 @@ export function recordUtterance(
       settled = true;
       clearInterval(timer);
       signal.removeEventListener("abort", onAbort);
-      const audio = await recording.stop();
-      source.disconnect();
-      void context.close();
+      let audio: Blob | null = null;
+      let stopError: unknown = null;
+      try {
+        audio = await recording.stop();
+      } catch (error) {
+        stopError = error;
+      } finally {
+        source.disconnect();
+        void context.close();
+      }
       if (result === "abort") reject(new DOMException("Voice capture stopped", "AbortError"));
+      else if (stopError !== null) reject(stopError);
       else resolve(result === "speech" ? audio : null);
     };
     const onAbort = () => void finish("abort");

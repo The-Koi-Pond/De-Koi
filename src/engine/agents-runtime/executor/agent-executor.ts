@@ -2058,13 +2058,24 @@ function coerceMalformedJsonAgentResponse(agentType: string, responseText: strin
 
 /** Extract JSON from a response that may contain markdown fences. */
 function extractJson(text: string): string {
-  // Try markdown code fences
-  const fenceMatch = text.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
-  if (fenceMatch) text = fenceMatch[1]!.trim();
-  else {
+  const trimmed = text.trim();
+  try {
+    JSON.parse(trimmed);
+    return trimmed;
+  } catch {
+    // Not raw JSON — fall through to fence/substring extraction.
+  }
+
+  // Prefer an outer wrapping markdown code fence before an inner fence match.
+  const outerFenceMatch = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/);
+  const fenceMatch = outerFenceMatch ?? trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
+  if (fenceMatch) {
+    text = fenceMatch[1]!.trim();
+  } else {
     // Try to find a bare JSON object or array
-    const jsonMatch = text.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+    const jsonMatch = trimmed.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
     if (jsonMatch) text = jsonMatch[1]!;
+    else text = trimmed;
   }
 
   try {

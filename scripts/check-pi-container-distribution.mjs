@@ -10,9 +10,11 @@ function assertContains(label, text, expected) {
   }
 }
 
-function assertNotContains(label, text, unexpected) {
-  if (text.includes(unexpected)) {
-    throw new Error(`${label} must not contain ${JSON.stringify(unexpected)}`);
+function assertNotContains(label, text, ...unexpectedValues) {
+  for (const unexpected of unexpectedValues) {
+    if (text.includes(unexpected)) {
+      throw new Error(`${label} must not contain ${JSON.stringify(unexpected)}`);
+    }
   }
 }
 

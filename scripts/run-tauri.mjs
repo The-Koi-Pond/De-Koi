@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
-const cargoHome = process.env.CARGO_HOME || (process.env.HOME ? join(process.env.HOME, ".cargo") : "");
+const home = homedir();
+const cargoHome = process.env.CARGO_HOME || (home ? join(home, ".cargo") : "");
 const cargoBin = cargoHome ? join(cargoHome, "bin") : "";
 const localTauriCli = join(process.cwd(), "node_modules", "@tauri-apps", "cli", "tauri.js");
 

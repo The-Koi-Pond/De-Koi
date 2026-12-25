@@ -826,18 +826,16 @@ export async function buildCanonicalMemoryContext(
     ...chatWordSets(input.storedMessages, input.latestUserInput),
   ]);
   const queryFocus = queryTermFocus(searchText, lexicalTokens);
-  const candidates = applyHybridRrfBoost(
-    validRows.map((row) =>
-      scoreCandidate(
-        row.memory,
-        input,
-        queryTokens,
-        row.source,
-        queryFocus,
-        termWeights,
-        semanticById.get(row.memory.id),
-        semanticResult.fallback,
-      ),
+  const candidates = validRows.map((row) =>
+    scoreCandidate(
+      row.memory,
+      input,
+      queryTokens,
+      row.source,
+      queryFocus,
+      termWeights,
+      semanticById.get(row.memory.id),
+      semanticResult.fallback,
     ),
   );
   const consideredCount = candidates.length;
@@ -862,12 +860,13 @@ export async function buildCanonicalMemoryContext(
           .map((candidate) => candidate.memory.id),
       )
     : new Set<string>();
-  let ranked = Array.from(rankedById.values())
+  const admitted = Array.from(rankedById.values())
     .filter(
       (candidate) =>
         recallRequestIds.has(candidate.memory.id) || relevantEnoughForPrompt(candidate, input, queryTokens.length),
     )
-    .filter((candidate) => candidate.score >= MIN_CANONICAL_MEMORY_SCORE || candidate.memory.status === "pinned")
+    .filter((candidate) => candidate.score >= MIN_CANONICAL_MEMORY_SCORE || candidate.memory.status === "pinned");
+  let ranked = applyHybridRrfBoost(admitted)
     .sort((a, b) => b.score - a.score)
     .slice(0, MAX_CANDIDATE_MEMORIES);
   if (ranked.length === 0) return null;

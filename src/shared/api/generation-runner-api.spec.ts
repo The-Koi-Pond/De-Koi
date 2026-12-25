@@ -37,6 +37,26 @@ describe("generationRunnerApi.follow", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(events).toEqual([{ type: "token", data: "Hi" }]);
   });
+
+  it("aborts immediately during retry backoff when signal is aborted", async () => {
+    vi.useFakeTimers();
+    useUIStore.setState({ remoteRuntimeUrl: "http://runtime.test" });
+    const fetchMock = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const controller = new AbortController();
+    const followPromise = (async () => {
+      for await (const _event of generationRunnerApi.follow("job-1", controller.signal)) {
+        // wait for abort
+      }
+    })();
+
+    await vi.advanceTimersByTimeAsync(10);
+    controller.abort();
+
+    await expect(followPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("generationRunnerApi.start", () => {

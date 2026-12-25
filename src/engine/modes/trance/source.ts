@@ -4,7 +4,7 @@
 import type { StorageGateway } from "../../capabilities/storage";
 import { loadCharacters, loadPersona } from "../../generation/prompt-assembly";
 import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
-import { chatTranscriptLines, fitTranscript } from "../../shared/text/chat-transcript";
+import { chatTranscriptLines, fanficCanonChapterLines, fitTranscript } from "../../shared/text/chat-transcript";
 import { userFacingError } from "../../shared/user-facing-error";
 
 /** The modes a trance can be made from, and how a prompt names each. */
@@ -68,14 +68,15 @@ export async function loadTranceSourceContext(
     loadPersona(storage, chat),
   ]);
   const listener = persona?.name.trim() || (kind === "fic" ? "The reader" : "The user's character");
-  let lines = chatTranscriptLines(messages.filter(isRecord), {
-    characters: new Map(characters.map((character) => [character.id, character.name])),
-    only: characters.length === 1 ? characters[0]!.name : null,
-    persona: listener,
-  });
-  if (kind === "fic") {
-    lines = lines.filter((line) => line.role === "assistant").map((line) => ({ ...line, name: "Chapter" }));
-  }
+  const validMessages = messages.filter(isRecord);
+  const lines =
+    kind === "fic"
+      ? fanficCanonChapterLines(validMessages)
+      : chatTranscriptLines(validMessages, {
+          characters: new Map(characters.map((character) => [character.id, character.name])),
+          only: characters.length === 1 ? characters[0]!.name : null,
+          persona: listener,
+        });
   if (!lines.some((line) => !line.note)) {
     throw userFacingError(
       kind === "fic"

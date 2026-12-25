@@ -109,13 +109,18 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
           if (stopped) return;
           const chat = { id: row.id as string, name: typeof row.name === "string" ? row.name : "" };
           if (pending.has(chat.id) || deps.runningForChat(chat.id)) continue;
-          const result = await checkConversationAutonomous(storageApi, { chatId: chat.id, userStatus });
-          const characterId = result.shouldTrigger ? result.characterIds[0] : undefined;
-          if (!characterId) continue;
-          const lockedAt = markGenerationInProgress(chat.id);
-          pending.add(chat.id);
-          const delay = await getConversationBusyDelay(storageApi, { chatId: chat.id, characterId });
-          setTimeout(() => void runFor(chat, characterId, lockedAt), Math.max(0, delay.delayMs));
+          try {
+            const result = await checkConversationAutonomous(storageApi, { chatId: chat.id, userStatus });
+            const characterId = result.shouldTrigger ? result.characterIds[0] : undefined;
+            if (!characterId) continue;
+            const delay = await getConversationBusyDelay(storageApi, { chatId: chat.id, characterId });
+            if (stopped || pending.has(chat.id) || deps.runningForChat(chat.id)) continue;
+            const lockedAt = markGenerationInProgress(chat.id);
+            pending.add(chat.id);
+            setTimeout(() => void runFor(chat, characterId, lockedAt), Math.max(0, delay.delayMs));
+          } catch (chatError) {
+            console.warn(`[runner] texting-first check failed for chat ${chat.id}; will retry`, chatError);
+          }
         }
       }
     } catch (error) {

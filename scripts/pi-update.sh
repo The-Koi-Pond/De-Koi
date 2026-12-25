@@ -3,6 +3,7 @@ set -eu
 
 compose_file="${DE_KOI_PI_COMPOSE_FILE:-docker-compose.pi.yml}"
 trusted_lan_file="${DE_KOI_PI_TRUSTED_LAN_COMPOSE_FILE:-docker-compose.pi.trusted-lan.yml}"
+env_file="${DE_KOI_PI_ENV_FILE:-}"
 url="${DE_KOI_PI_HEALTH_URL:-http://127.0.0.1:7860/}"
 extra_compose_files="${DE_KOI_PI_EXTRA_COMPOSE_FILES:-}"
 trusted_lan=false
@@ -37,7 +38,11 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-set -- -f "$compose_file"
+set --
+if [ -n "$env_file" ]; then
+  set -- "$@" --env-file "$env_file"
+fi
+set -- "$@" -f "$compose_file"
 if [ "$trusted_lan" = true ]; then
   set -- "$@" -f "$trusted_lan_file"
 fi

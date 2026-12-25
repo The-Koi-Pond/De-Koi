@@ -72,6 +72,7 @@ function startCrossfadeLoop(context: AudioContext, buffer: AudioBuffer, destinat
     nextStart = start + period;
   };
   const pump = () => {
+    if (nextStart < context.currentTime) nextStart = context.currentTime + 0.05;
     while (nextStart - context.currentTime < LOOP_LOOKAHEAD_SECONDS) scheduleRepeat();
   };
   pump();
@@ -105,6 +106,7 @@ class SceneSoundPlayer {
   private volumes = { ambient: 0.35, effects: 0.6 };
   private wantedAmbient: SceneSoundRequest | null = null;
   private ambientLoad: AbortController | null = null;
+  private effectsSession = new AbortController();
   private bed: PlayingBed | null = null;
   private decoded = new Map<string, AudioBuffer>();
   private state: SceneSoundPlayerState = { locked: false, ambientId: null, error: null };
@@ -153,16 +155,19 @@ class SceneSoundPlayer {
     if (this.state.error) return;
     const context = this.ensureContext();
     if (!context || context.state !== "running") return;
-    void this.load(request)
+    const session = this.effectsSession;
+    void this.load(request, session.signal)
       .then((buffer) => {
-        if (!this.effectsBus || context.state !== "running") return;
+        if (session.signal.aborted || !this.effectsBus || context.state !== "running") return;
         const source = context.createBufferSource();
         source.buffer = buffer;
         source.connect(this.effectsBus);
         source.onended = () => source.disconnect();
         source.start();
       })
-      .catch((error: unknown) => this.fail(error));
+      .catch((error: unknown) => {
+        if (!session.signal.aborted && !isAbortError(error)) this.fail(error);
+      });
   }
 
   /** Starts sound after the browser blocked it. Call from a tap or click. */
@@ -185,6 +190,8 @@ class SceneSoundPlayer {
     this.wantedAmbient = null;
     this.ambientLoad?.abort();
     this.ambientLoad = null;
+    this.effectsSession.abort();
+    this.effectsSession = new AbortController();
     this.fadeOutBed();
     this.update({ ambientId: null, error: null });
   }

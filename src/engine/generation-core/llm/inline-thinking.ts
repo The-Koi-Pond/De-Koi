@@ -73,6 +73,11 @@ function possibleTagPrefix(buffer: string, closing: boolean): boolean {
 function possiblePipeTagPrefix(buffer: string): boolean {
   if (!buffer.startsWith("<")) return false;
   const body = buffer.slice(1).toLowerCase();
+
+  // <channel|> close tag (asymmetric, starts with "<c" rather than "<|")
+  const CHANNEL_CLOSE = "channel|>";
+  if (body.length > 0 && CHANNEL_CLOSE.startsWith(body) && body.length < CHANNEL_CLOSE.length) return true;
+
   if (!body.startsWith("|")) return false;
 
   // <|channel>thought — allow > mid-tag for this asymmetric form
@@ -83,14 +88,23 @@ function possiblePipeTagPrefix(buffer: string): boolean {
   if (buffer.includes(">")) return false;
   if (body.length <= 1) return true; // bare <|
 
+  const matchesPipeTagBody = (tagBody: string): boolean => {
+    if (!tagBody) return false;
+    if (tagBody.endsWith("|")) {
+      const name = tagBody.slice(0, -1);
+      return THINKING_TAG_NAMES.some((tag) => tag === name);
+    }
+    return THINKING_TAG_NAMES.some((tag) => tag.startsWith(tagBody));
+  };
+
   if (body.startsWith("|/")) {
     if (body.length <= 2) return true; // bare <|/
     const tagBody = body.slice(2).replace(/^\s*/, "");
-    return tagBody.length > 0 && THINKING_TAG_NAMES.some((tag) => tag.startsWith(tagBody));
+    return matchesPipeTagBody(tagBody);
   }
 
   const tagBody = body.slice(1).replace(/^\s*/, "");
-  return tagBody.length > 0 && THINKING_TAG_NAMES.some((tag) => tag.startsWith(tagBody));
+  return matchesPipeTagBody(tagBody);
 }
 
 function possibleBracketThinkingPrefix(buffer: string): boolean {
@@ -123,25 +137,19 @@ function findOpeningCustomTag(buffer: string, tags: readonly CustomThinkingTagPa
   return tags.find((tag) => buffer.startsWith(tag.open)) ?? null;
 }
 
-function firstInlineThinkingControlIndex(buffer: string): number {
-  const tagIndex = buffer.indexOf("<");
-  const bracketIndex = buffer.indexOf("[");
-  if (tagIndex < 0) return bracketIndex;
-  if (bracketIndex < 0) return tagIndex;
-  return Math.min(tagIndex, bracketIndex);
-}
-
-function firstControlIndexInThinking(buffer: string): number {
-  const ltIndex = buffer.indexOf("<");
-  const brIndex = buffer.indexOf("[");
-  if (ltIndex < 0) return brIndex;
-  if (brIndex < 0) return ltIndex;
-  return Math.min(ltIndex, brIndex);
+function firstControlCharIndex(buffer: string, controlChars: readonly string[]): number {
+  let earliest = -1;
+  for (const ch of controlChars) {
+    const idx = buffer.indexOf(ch);
+    if (idx >= 0 && (earliest < 0 || idx < earliest)) earliest = idx;
+  }
+  return earliest;
 }
 
 export function createInlineThinkingStreamParser(options: InlineThinkingStreamParserOptions = {}) {
   const customThinkingTags = normalizeCustomThinkingTags(options.customThinkingTags);
   const customOpeningTags = customThinkingTags.map((tag) => tag.open);
+  const outerControlChars = Array.from(new Set(["<", "[", ...customOpeningTags.map((tag) => tag[0]!).filter(Boolean)]));
   let buffer = "";
   let inThinking = false;
   let activeCustomCloseTag: string | null = null;
@@ -161,7 +169,7 @@ export function createInlineThinkingStreamParser(options: InlineThinkingStreamPa
 
     while (buffer.length > 0) {
       if (!inThinking) {
-        const tagIndex = firstInlineThinkingControlIndex(buffer);
+        const tagIndex = firstControlCharIndex(buffer, outerControlChars);
         if (tagIndex < 0) {
           pushContent(buffer);
           buffer = "";
@@ -170,6 +178,14 @@ export function createInlineThinkingStreamParser(options: InlineThinkingStreamPa
         if (tagIndex > 0) {
           pushContent(buffer.slice(0, tagIndex));
           buffer = buffer.slice(tagIndex);
+          continue;
+        }
+
+        const customOpening = findOpeningCustomTag(buffer, customThinkingTags);
+        if (customOpening) {
+          inThinking = true;
+          activeCustomCloseTag = customOpening.close;
+          buffer = buffer.slice(customOpening.open.length);
           continue;
         }
 
@@ -202,17 +218,11 @@ export function createInlineThinkingStreamParser(options: InlineThinkingStreamPa
             }
           }
 
-          if (!final && possibleBracketThinkingPrefix(buffer)) break;
+          if (!final && (possibleBracketThinkingPrefix(buffer) || possibleExactPrefix(buffer, customOpeningTags))) {
+            break;
+          }
           pushContent(buffer[0]!);
           buffer = buffer.slice(1);
-          continue;
-        }
-
-        const customOpening = findOpeningCustomTag(buffer, customThinkingTags);
-        if (customOpening) {
-          inThinking = true;
-          activeCustomCloseTag = customOpening.close;
-          buffer = buffer.slice(customOpening.open.length);
           continue;
         }
 
@@ -269,7 +279,9 @@ export function createInlineThinkingStreamParser(options: InlineThinkingStreamPa
       }
 
       // ——— In thinking mode ———
-      const controlIdx = firstControlIndexInThinking(buffer);
+      const controlIdx = activeCustomCloseTag
+        ? buffer.indexOf(activeCustomCloseTag[0]!)
+        : firstControlCharIndex(buffer, ["<", "["]);
       if (controlIdx < 0) {
         parts.push({ type: "thinking", text: buffer });
         buffer = "";
