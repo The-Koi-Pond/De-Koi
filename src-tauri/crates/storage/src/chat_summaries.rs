@@ -169,12 +169,19 @@ where
     F: FnOnce() -> AppResult<(Vec<Value>, Option<String>)>,
 {
     let lock = sqlite_lock(root);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if !chat_summary_read_model_current_locked(root, Some(source_stamp))? {
+    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = if !chat_summary_read_model_current_locked(root, Some(source_stamp))? {
+        drop(guard);
         let (rows, refreshed_stamp) = load_rows()?;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let effective_stamp = refreshed_stamp.as_deref().or(Some(source_stamp));
-        rebuild_chat_summary_read_model_locked(root, effective_stamp, &rows)?;
-    }
+        if !chat_summary_read_model_current_locked(root, effective_stamp)? {
+            rebuild_chat_summary_read_model_locked(root, effective_stamp, &rows)?;
+        }
+        guard
+    } else {
+        guard
+    };
     list_chat_summaries_from_read_model_locked(root, fields, field_selections, descending, limit)
 }
 
@@ -361,14 +368,16 @@ fn remove_chat_summary_read_model_locked(root: &Path) -> AppResult<()> {
     if !path.exists() {
         return Ok(());
     }
-    let conn = open_chat_summary_connection_locked(root)?;
-    conn.execute("DELETE FROM chat_summaries", [])
-        .map_err(sqlite_error)?;
-    conn.execute(
+    let mut conn = open_chat_summary_connection_locked(root)?;
+    let tx = conn.transaction().map_err(sqlite_error)?;
+    tx.execute(
         "DELETE FROM storage_meta WHERE key = ?1",
         params![CHAT_SUMMARIES_SOURCE_KEY],
     )
     .map_err(sqlite_error)?;
+    tx.execute("DELETE FROM chat_summaries", [])
+        .map_err(sqlite_error)?;
+    tx.commit().map_err(sqlite_error)?;
     Ok(())
 }
 

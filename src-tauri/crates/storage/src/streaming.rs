@@ -253,10 +253,24 @@ impl FileStorage {
     fn materialize_collection_for_streaming_locked(&self, collection: &str) -> AppResult<()> {
         self.flush_dirty_collections(FlushKind::Shutdown)?;
         let collections_dir = self.root.join("collections");
-        if crate::append_journal::checkpoint_tracks(collection) {
+        let tracked = crate::append_journal::checkpoint_tracks(collection);
+        if tracked {
             crate::append_journal::recover(&collections_dir)?;
         }
-        crate::journal::recover_collection_journal_if_present(&collections_dir, collection)?;
+        if crate::journal::collection_journal_exists(&collections_dir, collection)? {
+            if tracked {
+                crate::append_journal::invalidate_checkpoint(&collections_dir)?;
+            }
+            crate::journal::recover_collection_journal_if_present(&collections_dir, collection)?;
+            if tracked {
+                crate::append_journal::prepare_known_checkpoint(&collections_dir)?;
+            }
+            if collection == "chats" {
+                crate::chat_summaries::remove_chat_summary_read_model(&self.root)?;
+            } else if collection == "messages" {
+                crate::message_read_model::clear_message_read_model(&self.root)?;
+            }
+        }
         Ok(())
     }
 

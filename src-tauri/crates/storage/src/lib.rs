@@ -1683,10 +1683,29 @@ impl FileStorage {
             .write()
             .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
         self.flush_dirty_collections(FlushKind::Shutdown)?;
-        let replacements = replacements
+        let collections_dir = self.root.join("collections");
+        let replacements: Vec<(String, Vec<Value>)> = replacements
             .into_iter()
             .map(|(collection, rows)| (collection.to_string(), rows))
             .collect();
+        let mut journaled_targets = Vec::new();
+        for (collection, _) in &replacements {
+            if collection_journal_exists(&collections_dir, collection)? {
+                journaled_targets.push(collection.as_str());
+            }
+        }
+        if !journaled_targets.is_empty() {
+            let tracked = journaled_targets
+                .iter()
+                .any(|collection| append_journal::checkpoint_tracks(collection));
+            if tracked {
+                append_journal::recover(&collections_dir)?;
+                append_journal::invalidate_checkpoint(&collections_dir)?;
+            }
+            for collection in journaled_targets {
+                recover_collection_journal_if_present(&collections_dir, collection)?;
+            }
+        }
         self.replace_all_many_locked(replacements, after_install)
     }
 
@@ -1701,8 +1720,8 @@ impl FileStorage {
             fs::remove_dir_all(&collections)?;
         }
         fs::create_dir_all(collections)?;
-        remove_all_sqlite_read_models(&self.root)?;
         self.clear_collection_cache()?;
+        remove_all_sqlite_read_models(&self.root)?;
         Ok(())
     }
 
@@ -3683,13 +3702,6 @@ impl FileStorage {
         let collections_dir = self.root.join("collections");
         validate_collection_journal_before_replacement(&collections_dir, collection)?;
         self.write_collection_file(collection, rows)?;
-        if collection == "chats" {
-            let path = self.collection_path(collection)?;
-            let source_stamp = chat_summary_source_stamp(&path)?;
-            rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), rows)?;
-        } else if collection == "messages" {
-            clear_message_read_model(&self.root)?;
-        }
         remove_collection_journal(&collections_dir, collection)?;
         if append_journal::checkpoint_tracks(collection) {
             append_journal::prepare_known_checkpoint(&collections_dir)?;
@@ -3697,6 +3709,13 @@ impl FileStorage {
         self.invalidate_read_indexes_for_collection(collection)?;
         self.cache_collection(collection, rows, false)?;
         change_feed::collection_changed(collection);
+        if collection == "chats" {
+            let path = self.collection_path(collection)?;
+            let source_stamp = chat_summary_source_stamp(&path)?;
+            rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), rows)?;
+        } else if collection == "messages" {
+            clear_message_read_model(&self.root)?;
+        }
         Ok(())
     }
 
@@ -4222,8 +4241,16 @@ impl FileStorage {
         } else {
             remove_collection_transaction_manifest(&manifest_path)?;
         }
+        for (collection, rows) in &replacements {
+            remove_collection_journal(&collections_dir, collection)?;
+            self.invalidate_read_indexes_for_collection(collection)?;
+            self.cache_collection(collection, rows, false)?;
+            change_feed::collection_changed(collection);
+        }
+        if replaces_append_checkpoint {
+            append_journal::prepare_known_checkpoint(&collections_dir)?;
+        }
         for (collection, rows) in replacements {
-            remove_collection_journal(&collections_dir, &collection)?;
             if collection == "chats" {
                 let path = self.collection_path(&collection)?;
                 let source_stamp = chat_summary_source_stamp(&path)?;
@@ -4231,12 +4258,6 @@ impl FileStorage {
             } else if collection == "messages" {
                 clear_message_read_model(&self.root)?;
             }
-            self.invalidate_read_indexes_for_collection(&collection)?;
-            self.cache_collection(&collection, &rows, false)?;
-            change_feed::collection_changed(&collection);
-        }
-        if replaces_append_checkpoint {
-            append_journal::prepare_known_checkpoint(&collections_dir)?;
         }
         Ok(())
     }

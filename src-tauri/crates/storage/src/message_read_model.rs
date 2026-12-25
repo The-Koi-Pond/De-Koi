@@ -107,12 +107,19 @@ where
     F: FnOnce() -> AppResult<(Vec<Value>, Option<String>)>,
 {
     let lock = sqlite_lock(root);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if !message_read_model_current_locked(root, Some(source_stamp))? {
+    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = if !message_read_model_current_locked(root, Some(source_stamp))? {
+        drop(guard);
         let (rows, refreshed_stamp) = load_rows()?;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let effective_stamp = refreshed_stamp.as_deref().or(Some(source_stamp));
-        rebuild_message_read_model_locked(root, effective_stamp, &rows)?;
-    }
+        if !message_read_model_current_locked(root, effective_stamp)? {
+            rebuild_message_read_model_locked(root, effective_stamp, &rows)?;
+        }
+        guard
+    } else {
+        guard
+    };
     let conn = open_message_read_model_connection_locked(root)?;
     query(&conn)
 }
@@ -222,14 +229,16 @@ fn clear_message_read_model_locked(root: &Path) -> AppResult<()> {
     if !path.exists() {
         return Ok(());
     }
-    let conn = open_message_read_model_connection_locked(root)?;
-    conn.execute("DELETE FROM messages_read_model", [])
-        .map_err(sqlite_error)?;
-    conn.execute(
+    let mut conn = open_message_read_model_connection_locked(root)?;
+    let tx = conn.transaction().map_err(sqlite_error)?;
+    tx.execute(
         "DELETE FROM storage_meta WHERE key = ?1",
         params![MESSAGES_SOURCE_KEY],
     )
     .map_err(sqlite_error)?;
+    tx.execute("DELETE FROM messages_read_model", [])
+        .map_err(sqlite_error)?;
+    tx.commit().map_err(sqlite_error)?;
     Ok(())
 }
 
