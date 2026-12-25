@@ -1180,6 +1180,12 @@ function parsePresentCharacters(
     .filter((character): character is PresentCharacter => !!character);
 }
 
+function resolveBasePlayerStats(chatId: string, previousWorldState?: TrackerState | null): PlayerStats {
+  const current = useTrackerStateStore.getState().current;
+  const existing = previousWorldState?.playerStats ?? (current?.chatId === chatId ? current.playerStats : null);
+  return { ...(existing ?? createEmptyPlayerStats()) };
+}
+
 function gameStatePatchFromAgentResult(
   result: AgentResult,
   chatId: string,
@@ -1202,10 +1208,7 @@ function gameStatePatchFromAgentResult(
   }
 
   if (result.agentType === "persona-stats" || result.type === "persona_stats_update") {
-    const current = useTrackerStateStore.getState().current;
-    const existingPlayerStats =
-      previousWorldState?.playerStats ?? (current?.chatId === chatId ? current.playerStats : null);
-    const playerStats: PlayerStats = { ...(existingPlayerStats ?? createEmptyPlayerStats()) };
+    const playerStats = resolveBasePlayerStats(chatId, previousWorldState);
     if (Object.prototype.hasOwnProperty.call(data, "status")) playerStats.status = readString(data.status).trim();
     if (Array.isArray(data.inventory)) {
       playerStats.inventory = data.inventory.map(parseInventoryItem).filter((item): item is InventoryItem => !!item);
@@ -1218,10 +1221,7 @@ function gameStatePatchFromAgentResult(
   }
 
   if (result.agentType === "custom-tracker" || result.type === "custom_tracker_update") {
-    const current = useTrackerStateStore.getState().current;
-    const existingPlayerStats =
-      previousWorldState?.playerStats ?? (current?.chatId === chatId ? current.playerStats : null);
-    const playerStats: PlayerStats = { ...(existingPlayerStats ?? createEmptyPlayerStats()) };
+    const playerStats = resolveBasePlayerStats(chatId, previousWorldState);
     if (Array.isArray(data.fields)) {
       const agentFields = data.fields
         .map(parseCustomTrackerField)

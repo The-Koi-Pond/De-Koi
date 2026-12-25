@@ -1,7 +1,7 @@
 import type { ChatMLMessage } from "../../contracts/types/prompt";
 
-function logicalSegments(message: ChatMLMessage) {
-  if (message.contextSegments?.length) {
+export function promptContextSegments(message: ChatMLMessage, renderedContent = message.content) {
+  if (message.contextSegments?.length && renderedContent === message.content) {
     const cloned = message.contextSegments.map((segment) => ({
       ...segment,
       ...(segment.images?.length ? { images: [...segment.images] } : {}),
@@ -14,7 +14,7 @@ function logicalSegments(message: ChatMLMessage) {
   return [
     {
       role: message.role,
-      content: message.content,
+      content: renderedContent,
       ...(message.images?.length ? { images: [...message.images] } : {}),
       ...(message.contextKind ? { contextKind: message.contextKind } : {}),
       ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
@@ -78,7 +78,7 @@ export function mergeAdjacentMessages(messages: ChatMLMessage[]): ChatMLMessage[
         ...(current.characterId ? { characterId: current.characterId } : {}),
         ...(mergedImages ? { images: mergedImages } : {}),
         ...(mergedMeta ? { providerMetadata: mergedMeta } : {}),
-        contextSegments: [...logicalSegments(current), ...logicalSegments(msg)],
+        contextSegments: [...promptContextSegments(current), ...promptContextSegments(msg)],
       };
     } else {
       // Different role — push current and start new accumulator
@@ -117,7 +117,7 @@ export function squashLeadingSystemMessages(messages: ChatMLMessage[]): ChatMLMe
       .map((m) => m.contextKind)
       .filter(Boolean),
   );
-  const contextSegments = messages.slice(0, systemEnd).flatMap(logicalSegments);
+  const contextSegments = messages.slice(0, systemEnd).flatMap((message) => promptContextSegments(message));
 
   return [
     {

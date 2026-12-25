@@ -19,6 +19,7 @@ import {
   canMergePromptMessages,
   mergeAdjacentMessages,
   mergePromptContextKind,
+  promptContextSegments,
   squashLeadingSystemMessages,
 } from "../generation-core/prompt/merger";
 import { applyRegexScriptsToPromptMessages } from "../generation-core/regex/regex-application";
@@ -3608,29 +3609,6 @@ function shouldMergeSameRolePromptMessage(
 ): previous is ChatMLMessage {
   if (!previous || previous.role !== effectiveRole) return false;
   return canMergePromptMessages(previous, { ...message, role: effectiveRole });
-}
-
-function promptContextSegments(message: ChatMLMessage, renderedContent = message.content) {
-  if (message.contextSegments?.length && renderedContent === message.content) {
-    const cloned = message.contextSegments.map((segment) => ({
-      ...segment,
-      ...(segment.images?.length ? { images: [...segment.images] } : {}),
-    }));
-    if (message.images?.length && !cloned.some((segment) => segment.images?.length)) {
-      cloned[cloned.length - 1] = { ...cloned[cloned.length - 1]!, images: [...message.images] };
-    }
-    return cloned;
-  }
-  return [
-    {
-      role: message.role,
-      content: renderedContent,
-      ...(message.images?.length ? { images: [...message.images] } : {}),
-      ...(message.contextKind ? { contextKind: message.contextKind } : {}),
-      ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
-      ...(message.displayName ? { displayName: message.displayName } : {}),
-    },
-  ];
 }
 
 function mergeIntoPreviousPromptMessage(previous: ChatMLMessage, message: ChatMLMessage): void {

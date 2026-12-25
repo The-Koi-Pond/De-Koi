@@ -33,6 +33,13 @@ function findLastAssistantMessage(messages: MessageWithSwipes[] | undefined): Me
   return undefined;
 }
 
+function lastAssistantSnapshot(
+  messages: MessageWithSwipes[] | undefined,
+): { id: string; content: string; activeSwipeIndex: number } | null {
+  const last = findLastAssistantMessage(messages);
+  return last ? { id: last.id, content: last.content, activeSwipeIndex: last.activeSwipeIndex ?? 0 } : null;
+}
+
 export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStreaming }: UseChatTtsAutoplayOptions) {
   const { data: ttsConfig } = useTTSConfig();
   const streamingCharacterId = useChatStore((state) => state.streamingCharacterId);
@@ -102,10 +109,7 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
     if (prevChatIdRef.current !== chatId) {
       prevChatIdRef.current = chatId;
       prevIsStreamingRef.current = isStreaming;
-      const last = findLastAssistantMessage(messagesRef.current);
-      preStreamMessageRef.current = last
-        ? { id: last.id, content: last.content, activeSwipeIndex: last.activeSwipeIndex ?? 0 }
-        : null;
+      preStreamMessageRef.current = lastAssistantSnapshot(messagesRef.current);
       return;
     }
 
@@ -113,14 +117,7 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
     prevIsStreamingRef.current = isStreaming;
 
     if (!wasStreaming && isStreaming) {
-      if (isInitialMount) {
-        preStreamMessageRef.current = null;
-      } else {
-        const last = findLastAssistantMessage(messagesRef.current);
-        preStreamMessageRef.current = last
-          ? { id: last.id, content: last.content, activeSwipeIndex: last.activeSwipeIndex ?? 0 }
-          : null;
-      }
+      preStreamMessageRef.current = isInitialMount ? null : lastAssistantSnapshot(messagesRef.current);
       return;
     }
     if (!wasStreaming || isStreaming) return;

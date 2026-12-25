@@ -104,7 +104,7 @@ function isPrivateOrReservedIpv6(ip: string): boolean {
   return false;
 }
 
-export function isPrivateOrReservedIp(address: string): boolean {
+function isPrivateOrReservedIp(address: string): boolean {
   const cleaned = address.trim().replace(/^\[|\]$/g, "");
   const version = isIP(cleaned);
   if (version === 4) return isPrivateOrReservedIpv4(cleaned);
