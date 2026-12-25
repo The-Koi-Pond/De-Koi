@@ -1,0 +1,55 @@
+name: Prepare Release PR
+
+# Maintains one rolling "Bump De-Koi to X.Y.Z" pull request whenever user-facing
+# changes have merged to main since the latest published release.
+#
+# Merging that PR to main automatically triggers Release (.github/workflows/release.yml)
+# to build signed installers + latest.json and create the draft GitHub release.
+
+on:
+  push:
+    branches:
+      - main
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (auto picks minor for feat commits, otherwise patch)"
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  prepare-release-pr:
+    name: Sync rolling release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Sync rolling release PR
+        run: node scripts/release-pr.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+          RELEASE_BUMP: ${{ inputs.bump || 'auto' }}
