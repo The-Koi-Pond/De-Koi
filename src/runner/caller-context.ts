@@ -45,7 +45,7 @@ function applyCallerContextHeaders(
   return [input, { ...init, headers }];
 }
 
-export function installRunnerCallerFetchBridge(): void {
+function installRunnerCallerFetchBridge(): void {
   const current = globalThis.fetch as (typeof fetch & { [WRAPPED_FETCH]?: boolean }) | undefined;
   if (!current || current[WRAPPED_FETCH]) return;
   const wrapped = (async (input: RequestInfo | URL, init?: RequestInit) => {

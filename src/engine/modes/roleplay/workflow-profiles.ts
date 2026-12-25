@@ -105,7 +105,7 @@ export interface RoleplayWorkflowProfileResolution {
   };
 }
 
-export type RoleplayWorkflowProfileMetadataPatch = {
+type RoleplayWorkflowProfileMetadataPatch = {
   [K in keyof ChatMetadata]?: K extends "enableMemoryRecall" | "enableAgents"
     ? ChatMetadata[K] | null
     : ChatMetadata[K];
