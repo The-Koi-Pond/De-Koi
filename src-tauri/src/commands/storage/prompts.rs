@@ -880,10 +880,12 @@ async fn embed_openai_compatible_batch(
     {
         request = request.bearer_auth(api_key.trim());
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| AppError::new("embedding_network_error", error.to_string()))?;
+    let response = request.send().await.map_err(|error| {
+        AppError::new(
+            "embedding_network_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     let expected = texts.len();
     parse_embedding_batch_response(response, expected).await
 }
@@ -892,7 +894,8 @@ async fn embed_google(connection: &Value, model: &str, text: &str) -> AppResult<
     let api_key = connection
         .get("apiKey")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim();
     let provider = connection
         .get("provider")
         .and_then(Value::as_str)
@@ -909,7 +912,7 @@ async fn embed_google(connection: &Value, model: &str, text: &str) -> AppResult<
         let base = base.trim_end_matches("/publishers/google/models");
         format!("{base}/publishers/google/models/{model}:embedContent")
     } else {
-        format!("{base}/v1beta/models/{model}:embedContent?key={api_key}")
+        format!("{base}/v1beta/models/{model}:embedContent")
     };
     let mut request = embedding_http_client(&url)
         .await?
@@ -921,11 +924,15 @@ async fn embed_google(connection: &Value, model: &str, text: &str) -> AppResult<
         {
             request = request.header(name, value);
         }
+    } else if !api_key.is_empty() {
+        request = request.header("x-goog-api-key", api_key);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| AppError::new("embedding_network_error", error.to_string()))?;
+    let response = request.send().await.map_err(|error| {
+        AppError::new(
+            "embedding_network_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     parse_embedding_response(response, |json| {
         json.get("embedding")
             .and_then(|embedding| embedding.get("values"))
@@ -943,7 +950,12 @@ async fn embed_ollama(connection: &Value, model: &str, text: &str) -> AppResult<
         .json(&json!({ "model": model, "prompt": text }))
         .send()
         .await
-        .map_err(|error| AppError::new("embedding_network_error", error.to_string()))?;
+        .map_err(|error| {
+            AppError::new(
+                "embedding_network_error",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
     parse_embedding_response(response, |json| {
         json.get("embedding").and_then(json_embedding_array)
     })
@@ -958,15 +970,17 @@ where
     F: Fn(&Value) -> Option<Vec<f64>>,
 {
     let status = response.status();
-    let json: Value = response
-        .json()
-        .await
-        .map_err(|error| AppError::new("embedding_response_error", error.to_string()))?;
+    let json: Value = response.json().await.map_err(|error| {
+        AppError::new(
+            "embedding_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     if !status.is_success() {
         return Err(AppError::with_details(
             "embedding_provider_error",
             format!("Embedding provider returned HTTP {status}"),
-            json,
+            marinara_security::redact_sensitive_json(json),
         ));
     }
     extractor(&json)
@@ -975,7 +989,7 @@ where
             AppError::with_details(
                 "embedding_response_error",
                 "Embedding response did not contain a numeric embedding",
-                json,
+                marinara_security::redact_sensitive_json(json),
             )
         })
 }
@@ -987,15 +1001,17 @@ async fn parse_embedding_batch_response(
     expected: usize,
 ) -> AppResult<Vec<Vec<f64>>> {
     let status = response.status();
-    let json: Value = response
-        .json()
-        .await
-        .map_err(|error| AppError::new("embedding_response_error", error.to_string()))?;
+    let json: Value = response.json().await.map_err(|error| {
+        AppError::new(
+            "embedding_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     if !status.is_success() {
         return Err(AppError::with_details(
             "embedding_provider_error",
             format!("Embedding provider returned HTTP {status}"),
-            json,
+            marinara_security::redact_sensitive_json(json),
         ));
     }
     order_embeddings_by_index(&json, expected)
@@ -1142,9 +1158,12 @@ async fn embedding_http_client(url: &str) -> AppResult<reqwest::Client> {
     if let (Some(host), Some(addresses)) = (parsed.host_str(), resolved.as_deref()) {
         builder = builder.resolve_to_addrs(host, addresses);
     }
-    builder
-        .build()
-        .map_err(|error| AppError::new("embedding_client_error", error.to_string()))
+    builder.build().map_err(|error| {
+        AppError::new(
+            "embedding_client_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })
 }
 
 #[cfg(test)]

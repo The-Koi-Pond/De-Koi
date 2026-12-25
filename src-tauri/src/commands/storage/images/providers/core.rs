@@ -8,8 +8,9 @@ use serde_json::Value;
 use marinara_core::{AppError, AppResult};
 
 use super::super::{
-    codex_subscription::generate_codex_subscription_image, now_millis, provider_local_urls_enabled,
-    validate_provider_url_for_request,
+    build_pinned_http_client, codex_subscription::generate_codex_subscription_image, now_millis,
+    provider_local_urls_enabled, validate_outbound_url_with_resolution,
+    validate_provider_url_for_request, validate_provider_url_with_resolution,
 };
 use super::{comfyui, google, local_and_community, novelai, openai_compat, stability};
 
@@ -406,8 +407,45 @@ pub(super) fn sanitize_error(text: &str) -> String {
 pub(super) fn http_client(timeout_secs: u64) -> AppResult<Client> {
     Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| AppError::new("image_client_error", sanitize_error(&err.to_string())))
+}
+
+pub(super) async fn pinned_http_client(
+    url: &str,
+    allow_local: bool,
+    timeout_secs: u64,
+) -> AppResult<Client> {
+    let allow = allow_local || provider_local_urls_enabled(IMAGE_PROVIDER_LOCAL_URLS_ENV);
+    let (parsed, resolved) =
+        validate_provider_url_with_resolution(url, allow, IMAGE_PROVIDER_LOCAL_URLS_ENV).await?;
+    build_pinned_http_client(
+        &parsed,
+        resolved.as_deref(),
+        Duration::from_secs(timeout_secs),
+        "image_client_error",
+    )
+}
+
+pub(super) fn validate_url_path_segment<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
+    let trimmed = value.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains("..")
+        && !trimmed.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        });
+    if valid {
+        Ok(trimmed)
+    } else {
+        Err(AppError::invalid_input(format!(
+            "Invalid {label} path segment"
+        )))
+    }
 }
 
 pub(super) fn bearer(req: RequestBuilder, api_key: &str) -> RequestBuilder {
@@ -684,6 +722,15 @@ pub(super) fn decode_reference_image(reference: &str) -> AppResult<(Vec<u8>, Str
     }
 
     let (declared_mime, payload) = strip_data_url(trimmed);
+    let estimated = estimated_base64_decoded_len(payload);
+    if estimated == 0 {
+        return Err(AppError::invalid_input("Reference image data is empty"));
+    }
+    if estimated > IMAGE_PROVIDER_RAW_IMAGE_MAX_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Reference image exceeds {IMAGE_PROVIDER_RAW_IMAGE_MAX_BYTES} bytes"
+        )));
+    }
     let cleaned: String = payload.chars().filter(|ch| !ch.is_whitespace()).collect();
     if cleaned.is_empty() {
         return Err(AppError::invalid_input("Reference image data is empty"));
@@ -694,6 +741,11 @@ pub(super) fn decode_reference_image(reference: &str) -> AppResult<(Vec<u8>, Str
         .map_err(|_| AppError::invalid_input("Reference image is not valid base64"))?;
     if bytes.is_empty() {
         return Err(AppError::invalid_input("Reference image data is empty"));
+    }
+    if bytes.len() > IMAGE_PROVIDER_RAW_IMAGE_MAX_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Reference image exceeds {IMAGE_PROVIDER_RAW_IMAGE_MAX_BYTES} bytes"
+        )));
     }
 
     let mime = declared_mime
@@ -740,19 +792,77 @@ pub(super) fn image_data_url(value: &str) -> String {
 }
 
 pub(super) async fn fetch_image_url(
-    client: &Client,
+    _client: &Client,
     url: &str,
     allow_private_or_reserved: bool,
 ) -> AppResult<(String, String)> {
+    const MAX_REDIRECT_HOPS: usize = 3;
     let allow_local =
         allow_private_or_reserved || provider_local_urls_enabled(IMAGE_PROVIDER_LOCAL_URLS_ENV);
-    validate_provider_url_for_request(url, allow_local, IMAGE_PROVIDER_LOCAL_URLS_ENV).await?;
+    let mut current_url = url.to_string();
 
-    let response =
-        client.get(url).send().await.map_err(|err| {
-            AppError::new("image_network_error", sanitize_error(&err.to_string()))
-        })?;
-    image_response_base64(response, "image URL").await
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let (parsed, resolved) = validate_outbound_url_with_resolution(
+            &current_url,
+            allow_local,
+            IMAGE_PROVIDER_LOCAL_URLS_ENV,
+        )
+        .await?;
+        let pinned_client = build_pinned_http_client(
+            &parsed,
+            resolved.as_deref(),
+            Duration::from_secs(120),
+            "image_client_error",
+        )?;
+        let response = pinned_client
+            .get(parsed.clone())
+            .send()
+            .await
+            .map_err(|err| {
+                AppError::new("image_network_error", sanitize_error(&err.to_string()))
+            })?;
+        if response.status().is_redirection() {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(AppError::new(
+                    "image_network_error",
+                    "Image URL exceeded maximum redirect hops",
+                ));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        "image_network_error",
+                        "Image URL redirect was missing Location header",
+                    )
+                })?;
+            let next_url = parsed.join(location).map_err(|err| {
+                AppError::invalid_input(format!(
+                    "Image redirect URL is invalid: {}",
+                    sanitize_error(&err.to_string())
+                ))
+            })?;
+            current_url = next_url.to_string();
+            continue;
+        }
+        let (bytes, content_type) = response_bytes(response, "image URL").await?;
+        if detect_image_mime_type(&bytes).is_none() {
+            return Err(AppError::new(
+                "image_response_error",
+                "Image URL did not return a supported image payload",
+            ));
+        }
+        return normalized_image_bytes(&bytes, content_type.as_deref());
+    }
+
+    Err(AppError::new(
+        "image_network_error",
+        "Image URL exceeded maximum redirect hops",
+    ))
 }
 
 pub(super) async fn parse_image_json(

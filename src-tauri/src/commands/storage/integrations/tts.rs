@@ -298,13 +298,18 @@ async fn voices(state: &AppState) -> AppResult<Value> {
         config.get("model").and_then(Value::as_str),
         config.get("voicesPath").and_then(Value::as_str),
     );
-    if let Err(error) = validate_tts_provider_url(&voices_url, source).await {
-        return Ok(fallback_voices_with_error(source, &error));
-    }
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?
+    let client = match tts_http_client_for_url(
+        &voices_url,
+        source,
+        Duration::from_secs(10),
+        "tts_client_error",
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(error) => return Ok(fallback_voices_with_error(source, &error)),
+    };
+    let response = client
         .get(voices_url)
         .headers(openai_headers(api_key)?)
         .send()
@@ -316,7 +321,10 @@ async fn voices(state: &AppState) -> AppResult<Value> {
                 Err(error) => {
                     return Ok(fallback_voices_with_error(
                         source,
-                        &AppError::new("tts_response_error", error.to_string()),
+                        &AppError::new(
+                            "tts_response_error",
+                            marinara_security::redact_sensitive_text(&error.to_string()),
+                        ),
                     ));
                 }
             };
@@ -347,7 +355,10 @@ async fn voices(state: &AppState) -> AppResult<Value> {
         }
         Err(error) => Ok(fallback_voices_with_error(
             source,
-            &AppError::new("tts_provider_unreachable", error.to_string()),
+            &AppError::new(
+                "tts_provider_unreachable",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            ),
         )),
     }
 }
@@ -427,12 +438,13 @@ async fn speak(state: &AppState, body: Value) -> AppResult<Value> {
     } else {
         format!("{base}/audio/speech")
     };
-    validate_tts_provider_url(&url, source).await?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(tts_request_timeout_ms(&config)))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?;
+    let client = tts_http_client_for_url(
+        &url,
+        source,
+        Duration::from_millis(tts_request_timeout_ms(&config)),
+        "tts_client_error",
+    )
+    .await?;
     let provider_text = if source == "elevenlabs" {
         let card_for = |id: &str| state.storage.get("characters", id).ok().flatten();
         match delivery_tag::delivery_tag_for_voice(&config, voice, card_for) {
@@ -541,11 +553,13 @@ async fn sound_effect(
         "{}/v1/sound-generation?output_format=mp3_44100_128",
         elevenlabs_api_root(base)
     );
-    validate_tts_provider_url(&url, source).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(tts_request_timeout_ms(config)))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?;
+    let client = tts_http_client_for_url(
+        &url,
+        source,
+        Duration::from_millis(tts_request_timeout_ms(config)),
+        "tts_client_error",
+    )
+    .await?;
     let request = client
         .post(url)
         .headers(elevenlabs_headers(api_key)?)
@@ -570,10 +584,12 @@ async fn audio_response(
     request: reqwest::RequestBuilder,
     fallback_content_type: &str,
 ) -> AppResult<Value> {
-    let response = request
-        .send()
-        .await
-        .map_err(|error| AppError::new("tts_provider_unreachable", error.to_string()))?;
+    let response = request.send().await.map_err(|error| {
+        AppError::new(
+            "tts_provider_unreachable",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     let status = response.status();
     let content_type = response
         .headers()
@@ -619,11 +635,12 @@ async fn read_capped_audio_bytes(mut response: reqwest::Response) -> AppResult<V
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| AppError::new("tts_response_error", error.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        AppError::new(
+            "tts_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_TTS_AUDIO_BYTES {
             return Err(AppError::invalid_input("TTS audio response is too large"));
         }
@@ -678,14 +695,19 @@ fn tts_provider_local_urls_allowed(source: &str) -> bool {
     provider_local_urls_enabled(TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG) || source == "pockettts"
 }
 
-async fn validate_tts_provider_url(url: &str, source: &str) -> AppResult<()> {
-    validate_provider_url_for_request(
+async fn tts_http_client_for_url(
+    url: &str,
+    source: &str,
+    timeout: Duration,
+    error_code: &'static str,
+) -> AppResult<reqwest::Client> {
+    let (parsed, resolved) = validate_provider_url_with_resolution(
         url,
         tts_provider_local_urls_allowed(source),
         TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
     )
     .await?;
-    Ok(())
+    build_pinned_http_client(&parsed, resolved.as_deref(), timeout, error_code)
 }
 
 /// Builds the OpenAI-compatible voice discovery endpoint.
@@ -794,14 +816,10 @@ async fn elevenlabs_voices(config: &Value, base: &str) -> AppResult<Value> {
         return Ok(fallback_voices("elevenlabs"));
     }
     let root = elevenlabs_api_root(base);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?;
     let mut parsed = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for voice_type in ELEVENLABS_VOICE_TYPES {
-        for data in elevenlabs_voice_pages(&client, &root, api_key, Some(*voice_type)).await? {
+        for data in elevenlabs_voice_pages(&root, api_key, Some(*voice_type)).await? {
             for voice in parse_voice_options(&data) {
                 push_unique_voice_option(&mut parsed, &mut seen, voice);
             }
@@ -820,7 +838,6 @@ async fn elevenlabs_voices(config: &Value, base: &str) -> AppResult<Value> {
 }
 
 async fn elevenlabs_voice_pages(
-    client: &reqwest::Client,
     root: &str,
     api_key: &str,
     voice_type: Option<&str>,
@@ -829,14 +846,8 @@ async fn elevenlabs_voice_pages(
     let mut next_page_token: Option<String> = None;
     let mut seen_page_tokens = std::collections::HashSet::new();
     for _ in 0..ELEVENLABS_VOICE_PAGE_LIMIT {
-        let data = elevenlabs_voice_page(
-            client,
-            root,
-            api_key,
-            voice_type,
-            next_page_token.as_deref(),
-        )
-        .await?;
+        let data =
+            elevenlabs_voice_page(root, api_key, voice_type, next_page_token.as_deref()).await?;
         let has_more = data
             .get("has_more")
             .and_then(Value::as_bool)
@@ -863,20 +874,30 @@ async fn elevenlabs_voice_pages(
 }
 
 async fn elevenlabs_voice_page(
-    client: &reqwest::Client,
     root: &str,
     api_key: &str,
     voice_type: Option<&str>,
     next_page_token: Option<&str>,
 ) -> AppResult<Value> {
     let url = elevenlabs_voice_page_url(root, voice_type, next_page_token)?;
-    validate_tts_provider_url(&url, "elevenlabs").await?;
+    let client = tts_http_client_for_url(
+        &url,
+        "elevenlabs",
+        Duration::from_secs(10),
+        "tts_client_error",
+    )
+    .await?;
     let response = client
         .get(url)
         .headers(elevenlabs_headers(api_key)?)
         .send()
         .await
-        .map_err(|error| AppError::new("tts_provider_unreachable", error.to_string()))?;
+        .map_err(|error| {
+            AppError::new(
+                "tts_provider_unreachable",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
     if !response.status().is_success() {
         let status = response.status();
         let raw_detail = response.text().await.unwrap_or_default();
@@ -887,10 +908,12 @@ async fn elevenlabs_voice_page(
             json!({ "detail": detail }),
         ));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| AppError::new("tts_response_error", error.to_string()))
+    response.json::<Value>().await.map_err(|error| {
+        AppError::new(
+            "tts_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })
 }
 
 fn elevenlabs_voice_page_url(

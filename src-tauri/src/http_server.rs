@@ -17,6 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose, Engine as _};
 use marinara_core::{AppError, AppResult};
+use marinara_security::redact_sensitive_text;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -135,12 +136,26 @@ impl HealthQuery {
 pub async fn serve(state: AppState, addr: SocketAddr) -> Result<(), std::io::Error> {
     // Before any client loads, so a moved Spotify sign-in finds the Music Player switched on.
     integrations::migrate_legacy_spotify_sign_in(&state);
+    cleanup_stale_profile_uploads(&state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
+}
+
+fn cleanup_stale_profile_uploads(state: &AppState) {
+    let dir = state.data_dir.join(".profile-upload-imports");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -187,11 +202,12 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(
             CorsLayer::new()
-                .allow_origin(AllowOrigin::predicate(move |origin, _parts| {
-                    origin
-                        .to_str()
-                        .ok()
-                        .is_some_and(|value| cors_security.is_cors_origin_allowed(value))
+                .allow_origin(AllowOrigin::predicate(move |origin, parts| {
+                    !parts.uri.path().starts_with("/internal/")
+                        && origin
+                            .to_str()
+                            .ok()
+                            .is_some_and(|value| cors_security.is_cors_origin_allowed(value))
                 }))
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
                 .allow_headers([
@@ -401,6 +417,10 @@ fn apply_managed_asset_headers(
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type_for_path(path)),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
     );
     headers.insert(
         header::CACHE_CONTROL,
@@ -784,7 +804,7 @@ async fn invoke(
             request_log(format!(
                 "invoke {command} error code={} message={} in {}ms{entity_note}",
                 error.code,
-                error.message,
+                redact_sensitive_text(&error.message),
                 started.elapsed().as_millis()
             ));
             let mut response = app_error_response(error);
@@ -854,16 +874,8 @@ async fn profile_import_upload(
     request_log("profile_import_upload started");
     let result = async {
         require_admin_access_for_command("profile_import_upload", &headers, addr.ip())?;
-        let upload_path = profile_upload_temp_file(&state.app, &mut multipart).await?;
-        let import_result = profile::import_profile_file(&state.app, &upload_path);
-        let cleanup_result = tokio::fs::remove_file(&upload_path).await;
-        if let Err(error) = cleanup_result {
-            log::warn!(
-                "failed to remove temporary profile upload {}: {error}",
-                upload_path.display()
-            );
-        }
-        import_result
+        let upload_guard = profile_upload_temp_file(&state.app, &mut multipart).await?;
+        profile::import_profile_file(&state.app, upload_guard.path())
     }
     .await;
 
@@ -879,7 +891,7 @@ async fn profile_import_upload(
             request_log(format!(
                 "profile_import_upload error code={} message={} in {}ms",
                 error.code,
-                error.message,
+                redact_sensitive_text(&error.message),
                 started.elapsed().as_millis()
             ));
             app_error_response(error)
@@ -894,13 +906,13 @@ async fn profile_import_upload_stream(
     mut multipart: Multipart,
 ) -> Result<Sse<KeepAliveStream<ReceiverStream<Result<Event, Infallible>>>>, HttpError> {
     require_admin_access_for_command("profile_import_upload_stream", &headers, addr.ip())?;
-    let upload_path = profile_upload_temp_file(&state.app, &mut multipart).await?;
+    let upload_guard = profile_upload_temp_file(&state.app, &mut multipart).await?;
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_EVENT_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         let started = Instant::now();
         request_log("profile_import_upload_stream started");
         let import_state = state.app.clone();
-        let import_path = upload_path.clone();
+        let import_path = upload_guard.path().to_path_buf();
         let progress_tx = tx.clone();
         let result = match tokio::task::spawn_blocking(move || {
             profile::import_profile_file_with_preview_fingerprint_and_progress(
@@ -922,13 +934,7 @@ async fn profile_import_upload_stream(
                 error.to_string(),
             )),
         };
-        let cleanup_result = tokio::fs::remove_file(&upload_path).await;
-        if let Err(error) = cleanup_result {
-            log::warn!(
-                "failed to remove temporary profile upload {}: {error}",
-                upload_path.display()
-            );
-        }
+        drop(upload_guard);
         match result {
             Ok(value) => {
                 request_log(format!(
@@ -944,7 +950,7 @@ async fn profile_import_upload_stream(
                 request_log(format!(
                     "profile_import_upload_stream error code={} message={} in {}ms",
                     error.code,
-                    error.message,
+                    redact_sensitive_text(&error.message),
                     started.elapsed().as_millis()
                 ));
                 let payload = profile_import_error_payload(&error);
@@ -963,7 +969,7 @@ fn profile_import_error_payload(error: &AppError) -> Value {
         "type": "error",
         "data": {
             "code": error.code.clone(),
-            "message": error.message.clone(),
+            "message": redact_sensitive_text(&error.message),
             "details": error.details.clone(),
         },
     })
@@ -979,16 +985,8 @@ async fn profile_import_preview_upload(
     request_log("profile_import_preview_upload started");
     let result = async {
         require_admin_access_for_command("profile_import_preview_upload", &headers, addr.ip())?;
-        let upload_path = profile_upload_temp_file(&state.app, &mut multipart).await?;
-        let preview_result = profile::preview_profile_file(&state.app, &upload_path);
-        let cleanup_result = tokio::fs::remove_file(&upload_path).await;
-        if let Err(error) = cleanup_result {
-            log::warn!(
-                "failed to remove temporary profile preview upload {}: {error}",
-                upload_path.display()
-            );
-        }
-        preview_result
+        let upload_guard = profile_upload_temp_file(&state.app, &mut multipart).await?;
+        profile::preview_profile_file(&state.app, upload_guard.path())
     }
     .await;
 
@@ -1004,7 +1002,7 @@ async fn profile_import_preview_upload(
             request_log(format!(
                 "profile_import_preview_upload error code={} message={} in {}ms",
                 error.code,
-                error.message,
+                redact_sensitive_text(&error.message),
                 started.elapsed().as_millis()
             ));
             app_error_response(error)
@@ -1012,61 +1010,81 @@ async fn profile_import_preview_upload(
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &FsPath {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != ErrorKind::NotFound {
+                log::warn!(
+                    "failed to remove temporary profile upload {}: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
 async fn profile_upload_temp_file(
     state: &AppState,
     multipart: &mut Multipart,
-) -> Result<PathBuf, AppError> {
-    let mut upload_path = None;
+) -> Result<TempFileGuard, AppError> {
+    let mut upload_guard: Option<TempFileGuard> = None;
     while let Some(field) = multipart.next_field().await.map_err(|error| {
         AppError::invalid_input(format!("Could not read profile upload: {error}"))
     })? {
-        if upload_path.is_some() {
-            if let Some(path) = upload_path {
-                let _ = tokio::fs::remove_file(path).await;
-            }
+        if upload_guard.is_some() {
             return Err(AppError::invalid_input(
                 "Profile upload must contain a single file",
             ));
         }
-        upload_path = Some(write_profile_upload_field(state, field).await?);
+        upload_guard = Some(write_profile_upload_field(state, field).await?);
     }
-    upload_path.ok_or_else(|| AppError::invalid_input("Profile upload file is required"))
+    upload_guard.ok_or_else(|| AppError::invalid_input("Profile upload file is required"))
 }
 
-async fn write_profile_upload_field(state: &AppState, mut field: Field<'_>) -> AppResult<PathBuf> {
+async fn write_profile_upload_field(
+    state: &AppState,
+    mut field: Field<'_>,
+) -> AppResult<TempFileGuard> {
     let filename = field.file_name().map(ToOwned::to_owned);
     let content_type = field.content_type().map(ToOwned::to_owned);
     let extension = profile_upload_extension(filename.as_deref(), content_type.as_deref())?;
     let upload_dir = state.data_dir.join(".profile-upload-imports");
     tokio::fs::create_dir_all(&upload_dir).await?;
     let (path, mut output) = open_unique_profile_upload_file(&upload_dir, &extension).await?;
+    let guard = TempFileGuard::new(path);
     let mut written = 0usize;
 
-    let write_result: AppResult<()> = async {
-        while let Some(chunk) = field.chunk().await.map_err(|error| {
-            AppError::invalid_input(format!("Could not read profile upload: {error}"))
-        })? {
-            written = written
-                .checked_add(chunk.len())
-                .ok_or_else(profile_upload_too_large_error)?;
-            if written > MAX_PROFILE_UPLOAD_BYTES {
-                return Err(profile_upload_too_large_error());
-            }
-            output.write_all(&chunk).await?;
+    while let Some(chunk) = field.chunk().await.map_err(|error| {
+        AppError::invalid_input(format!("Could not read profile upload: {error}"))
+    })? {
+        written = written
+            .checked_add(chunk.len())
+            .ok_or_else(profile_upload_too_large_error)?;
+        if written > MAX_PROFILE_UPLOAD_BYTES {
+            return Err(profile_upload_too_large_error());
         }
-        output.flush().await?;
-        Ok(())
+        output.write_all(&chunk).await?;
     }
-    .await;
-    if let Err(error) = write_result {
-        let _ = tokio::fs::remove_file(&path).await;
-        return Err(error);
-    }
+    output.flush().await?;
+    drop(output);
     if written == 0 {
-        let _ = tokio::fs::remove_file(&path).await;
         return Err(AppError::invalid_input("Profile upload file is empty"));
     }
-    Ok(path)
+    Ok(guard)
 }
 
 async fn open_unique_profile_upload_file(
@@ -1273,17 +1291,18 @@ async fn deki_prompt_stream(
                 return;
             }
             Err(error) => {
+                let redacted_message = redact_sensitive_text(&error.message);
                 request_log(format!(
                     "deki_prompt_stream error code={} message={} in {}ms",
                     error.code,
-                    error.message,
+                    redacted_message,
                     started.elapsed().as_millis()
                 ));
                 json!({
                     "type": "error",
                     "data": {
                         "code": error.code,
-                        "message": error.message,
+                        "message": redacted_message,
                         "details": error.details,
                     },
                 })
@@ -1316,6 +1335,7 @@ fn is_privileged_remote_command(command: &str) -> bool {
             | "admin_clear_all_command"
             | "update_apply"
             | "local_sidecar_status"
+            | "local_sidecar_log_tail"
             | "local_sidecar_update_config"
             | "local_sidecar_runtime_install"
             | "local_sidecar_download_curated"
@@ -1381,11 +1401,19 @@ fn request_connection_id(body: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+fn value_uses_sidecar_provider(value: &Value) -> bool {
+    value
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_some_and(|provider| provider.trim() == "sidecar")
+}
+
 fn connection_value_uses_sidecar_id(connection: &Value) -> bool {
     connection
         .get("id")
         .and_then(Value::as_str)
         .is_some_and(sidecar::is_sidecar_connection_id)
+        || value_uses_sidecar_provider(connection)
 }
 
 fn connection_value_uses_sidecar_embedding_target(connection: &Value) -> bool {
@@ -1487,8 +1515,8 @@ fn llm_request_uses_sidecar_connection(state: &AppState, body: &Value) -> AppRes
     if let Some(connection_id) = request_connection_id(body) {
         return Ok(sidecar::is_sidecar_connection_id(connection_id));
     }
-    if body.get("provider").is_some() && body.get("model").is_some() {
-        return Ok(false);
+    if body.get("provider").is_some() {
+        return Ok(value_uses_sidecar_provider(body));
     }
     default_llm_request_uses_sidecar_connection(state)
 }
@@ -1501,12 +1529,27 @@ fn embedding_request_uses_sidecar_connection(state: &AppState, body: &Value) -> 
         return embedding_connection_id_uses_sidecar(state, connection_id);
     }
     if body.get("provider").is_some() {
-        return Ok(false);
+        return Ok(value_uses_sidecar_provider(body));
     }
     default_embedding_request_uses_sidecar_connection(
         state,
         body.get("model").and_then(Value::as_str),
     )
+}
+
+fn sidecar_embeddings_endpoint_uses_sidecar(state: &AppState, body: &Value) -> AppResult<bool> {
+    if let Some(connection) = request_connection_object(body) {
+        return Ok(connection_value_uses_sidecar_embedding_target(connection));
+    }
+    if body.get("provider").is_some() {
+        return Ok(value_uses_sidecar_provider(body));
+    }
+    if let Some(connection_id) = request_connection_id(body) {
+        return embedding_connection_id_uses_sidecar(state, connection_id);
+    }
+    // `sidecar_embeddings_inner` falls back unconditionally to `sidecar::SIDECAR_CONNECTION_ID`
+    // whenever no explicit connection, provider, or connectionId is provided.
+    Ok(true)
 }
 
 fn invoke_request_uses_sidecar_llm(state: &AppState, request: &InvokeRequest) -> AppResult<bool> {
@@ -1519,6 +1562,26 @@ fn invoke_request_uses_sidecar_llm(state: &AppState, request: &InvokeRequest) ->
             .map(|body| llm_request_uses_sidecar_connection(state, body))
             .unwrap_or(Ok(false)),
         "llm_embed" => args
+            .get("body")
+            .map(|body| embedding_request_uses_sidecar_connection(state, body))
+            .unwrap_or(Ok(false)),
+        "connection_test" | "connection_test_message" | "connection_models" => Ok(args
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(sidecar::is_sidecar_connection_id)),
+        "llm_list_models" => {
+            if let Some(connection_id) = args
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Ok(sidecar::is_sidecar_connection_id(connection_id))
+            } else {
+                default_llm_request_uses_sidecar_connection(state)
+            }
+        }
+        "lorebook_vectorize" => args
             .get("body")
             .map(|body| embedding_request_uses_sidecar_connection(state, body))
             .unwrap_or(Ok(false)),
@@ -1545,7 +1608,7 @@ fn require_admin_access_for_sidecar_embedding_request(
     headers: &HeaderMap,
     ip: IpAddr,
 ) -> Result<(), AppError> {
-    if embedding_request_uses_sidecar_connection(state, body)? {
+    if sidecar_embeddings_endpoint_uses_sidecar(state, body)? {
         require_admin_access_for_command("local_sidecar_start", headers, ip)
     } else {
         Ok(())
@@ -1587,7 +1650,7 @@ async fn sidecar_embeddings(
             request_log(format!(
                 "sidecar_embeddings error code={} message={} in {}ms",
                 error.code,
-                error.message,
+                redact_sensitive_text(&error.message),
                 started.elapsed().as_millis()
             ));
             Err(error.into())
@@ -1723,22 +1786,23 @@ async fn llm_stream(
                     request_log(format!(
                         "llm_stream {stream_id} error code={} message={} in {}ms",
                         error.code,
-                        error.message,
+                        redact_sensitive_text(&error.message),
                         started.elapsed().as_millis()
                     ));
                 }
             },
             Err(error) => {
+                let redacted_message = redact_sensitive_text(&error.message);
                 request_log(format!(
                     "llm_stream {stream_id} error code={} message={} in {}ms",
                     error.code,
-                    error.message,
+                    redacted_message,
                     started.elapsed().as_millis()
                 ));
                 let payload = json!({
                     "type": "error",
                     "code": error.code,
-                    "message": error.message,
+                    "message": redacted_message,
                     "data": error.details,
                 });
                 if backlog.flush().await.is_ok() {
@@ -1863,7 +1927,7 @@ async fn llm_stream_cancel(
             request_log(format!(
                 "llm_stream_cancel {stream_id} error code={} message={} in {}ms",
                 error.code,
-                error.message,
+                redact_sensitive_text(&error.message),
                 started.elapsed().as_millis()
             ));
             Err(error.into())
@@ -1888,7 +1952,7 @@ impl IntoResponse for HttpError {
         let status = http_status_for_app_error(&self.0);
         let payload = json!({
             "code": self.0.code,
-            "message": self.0.message,
+            "message": redact_sensitive_text(&self.0.message),
             "details": self.0.details,
         });
         (status, Json(payload)).into_response()
@@ -2465,6 +2529,7 @@ impl SecurityConfig {
     /// allowlisted or private-network forwarded client is NOT machinery and must
     /// be preserved for the downstream allowlist/private-network gates to admit.
     fn ip_is_proxy_machinery(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         is_loopback(ip) || ip.is_unspecified() || self.is_trusted_interface_ip(ip)
     }
 
@@ -2602,7 +2667,9 @@ impl SecurityConfig {
         path: &str,
         headers: &HeaderMap,
     ) -> Result<(), SecurityRejection> {
-        if !is_unsafe_method(method) || !path.starts_with("/api/") {
+        if !is_unsafe_method(method)
+            || (!path.starts_with("/api/") && !path.starts_with("/internal/"))
+        {
             return Ok(());
         }
 
@@ -2809,7 +2876,7 @@ fn remote_ip(request: &Request<Body>) -> IpAddr {
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip())
+        .map(|ConnectInfo(addr)| addr.ip().to_canonical())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
@@ -2847,6 +2914,7 @@ fn forwarded_client_ip(headers: &HeaderMap, trusted_proxies: &[CidrEntry]) -> Op
     };
     // A proxy-resolved client must never inherit loopback or unspecified-IP
     // privileges, even from an all-trusted chain.
+    let selected = selected.to_canonical();
     if is_loopback(selected) || selected.is_unspecified() {
         return None;
     }
@@ -2867,14 +2935,15 @@ fn x_real_ip_client(headers: &HeaderMap, trusted_proxies: &[CidrEntry]) -> Optio
 
 fn parse_forwarded_hop(raw: &str) -> Option<IpAddr> {
     if let Ok(ip) = raw.parse::<IpAddr>() {
-        return Some(ip);
+        return Some(ip.to_canonical());
     }
     if let Ok(addr) = raw.parse::<SocketAddr>() {
-        return Some(addr.ip());
+        return Some(addr.ip().to_canonical());
     }
     raw.strip_prefix('[')
         .and_then(|rest| rest.split(']').next())
         .and_then(|inner| inner.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
 }
 
 fn env_value(key: &str) -> Option<String> {
@@ -2961,14 +3030,26 @@ fn parse_cidr(raw: &str) -> Option<CidrEntry> {
     if prefix > max_prefix {
         return None;
     }
+    if let IpAddr::V6(v6) = network {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            if prefix >= 96 {
+                return Some(CidrEntry {
+                    network: IpAddr::V4(v4),
+                    prefix: prefix - 96,
+                });
+            }
+        }
+    }
     Some(CidrEntry { network, prefix })
 }
 
 fn cidr_list_contains(entries: &[CidrEntry], ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
     entries.iter().any(|entry| cidr_contains(entry, ip))
 }
 
 fn cidr_contains(entry: &CidrEntry, ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
     match (entry.network, ip) {
         (IpAddr::V4(network), IpAddr::V4(candidate)) => {
             masked_v4(network, entry.prefix) == masked_v4(candidate, entry.prefix)
@@ -2999,7 +3080,7 @@ fn masked_v6(ip: Ipv6Addr, prefix: u8) -> u128 {
 }
 
 fn is_loopback(ip: IpAddr) -> bool {
-    ip.is_loopback()
+    ip.to_canonical().is_loopback()
 }
 
 fn is_unsafe_method(method: &Method) -> bool {
@@ -5098,15 +5179,41 @@ mod tests {
             .is_ok(),
             "ordinary default LLM requests should not become admin-only"
         );
+        let omitted_sidecar_endpoint_error = require_admin_access_for_sidecar_embedding_request(
+            &ordinary_state,
+            &json!({ "input": "hi", "model": "regular-embedding" }),
+            &headers,
+            remote_ip,
+        )
+        .expect_err("omitted connection on /api/sidecar/v1/embeddings targets sidecar:local and must require Admin Access");
+        assert_eq!(omitted_sidecar_endpoint_error.code, "admin_access_required");
         assert!(
-            require_admin_access_for_sidecar_embedding_request(
+            require_admin_access_for_command("local_sidecar_log_tail", &headers, remote_ip)
+                .is_err(),
+            "local_sidecar_log_tail must require Admin Access remotely"
+        );
+        assert!(
+            require_admin_access_for_sidecar_llm_request(
                 &ordinary_state,
-                &json!({ "input": "hi", "model": "regular-embedding" }),
+                &json!({ "provider": "sidecar", "model": "local-sidecar" }),
                 &headers,
                 remote_ip,
             )
-            .is_ok(),
-            "ordinary default embedding requests should not become admin-only"
+            .is_err(),
+            "provider: sidecar without id must require Admin Access remotely"
+        );
+        assert!(
+            require_admin_access_for_invoke_request(
+                &ordinary_state,
+                &InvokeRequest {
+                    command: "connection_test_message".to_string(),
+                    args: Some(json!({ "id": sidecar::SIDECAR_CONNECTION_ID })),
+                },
+                &headers,
+                remote_ip,
+            )
+            .is_err(),
+            "connection_test_message targeting sidecar:local must require Admin Access remotely"
         );
         let ordinary_embedding_connection = json!({
             "id": "regular-connection",
@@ -5535,5 +5642,64 @@ mod tests {
         );
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
         assert!(headers.get("permissions-policy").is_some());
+    }
+
+    #[test]
+    fn managed_asset_headers_include_restrictive_sandbox_csp() {
+        let dir =
+            std::env::temp_dir().join(format!("de-koi-managed-headers-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let svg_path = dir.join("test.svg");
+        std::fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            .expect("write svg fixture");
+        let metadata = std::fs::metadata(&svg_path).expect("svg metadata");
+
+        let mut headers = HeaderMap::new();
+        apply_managed_asset_headers(&mut headers, "avatar", &svg_path, &metadata);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/svg+xml");
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("managed assets should carry CSP");
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("sandbox"));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalizes_for_loopback_and_cidrs() {
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(is_loopback(mapped_loopback));
+        assert_eq!(
+            parse_forwarded_hop("[::ffff:127.0.0.1]"),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+
+        let v4_cidr = parse_cidr("10.0.0.0/8").expect("v4 cidr");
+        let mapped_private: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
+        assert!(cidr_contains(&v4_cidr, mapped_private));
+
+        let mapped_cidr = parse_cidr("::ffff:192.168.1.0/120").expect("mapped v6 cidr");
+        assert!(cidr_contains(
+            &mapped_cidr,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))
+        ));
+    }
+
+    #[test]
+    fn internal_routes_enforce_csrf_and_reject_untrusted_browser_origins() {
+        let security = test_security();
+        let req = request(
+            Method::POST,
+            "/internal/runner/authorize",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[("origin", "https://evil.example")],
+        );
+        let err = security
+            .evaluate_request(&req)
+            .expect_err("untrusted origin to /internal/ must be rejected");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "csrf_origin_not_trusted");
     }
 }

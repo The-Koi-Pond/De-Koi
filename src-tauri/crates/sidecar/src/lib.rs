@@ -5,7 +5,7 @@ use reqwest::header::{ACCEPT, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, USER
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -359,6 +359,8 @@ fn log_path(state: &LocalSidecarState) -> AppResult<PathBuf> {
     Ok(sidecar_root(state)?.join("sidecar.log"))
 }
 
+const SIDECAR_LOG_TAIL_MAX_BYTES: u64 = 512 * 1024;
+
 pub fn log_tail(state: &LocalSidecarState, max_lines: usize) -> AppResult<Value> {
     let path = log_path(state)?;
     if !path.exists() {
@@ -372,10 +374,25 @@ pub fn log_tail(state: &LocalSidecarState, max_lines: usize) -> AppResult<Value>
     }
 
     let max_lines = max_lines.clamp(1, 1000);
-    let contents = fs::read_to_string(&path)?;
+    let mut file = fs::File::open(&path)?;
+    let file_len = file.metadata()?.len();
+    let byte_truncated = file_len > SIDECAR_LOG_TAIL_MAX_BYTES;
+    if byte_truncated {
+        file.seek(std::io::SeekFrom::Start(
+            file_len - SIDECAR_LOG_TAIL_MAX_BYTES,
+        ))?;
+    }
+    let mut raw = Vec::new();
+    file.take(SIDECAR_LOG_TAIL_MAX_BYTES)
+        .read_to_end(&mut raw)?;
+    let contents = String::from_utf8_lossy(&raw);
     let mut lines: Vec<&str> = contents.lines().collect();
-    let truncated = lines.len() > max_lines;
-    if truncated {
+    if byte_truncated && !lines.is_empty() {
+        // Drop potentially partial first line after seeking into the middle of the log.
+        lines.remove(0);
+    }
+    let truncated = byte_truncated || lines.len() > max_lines;
+    if lines.len() > max_lines {
         lines = lines.split_off(lines.len() - max_lines);
     }
 

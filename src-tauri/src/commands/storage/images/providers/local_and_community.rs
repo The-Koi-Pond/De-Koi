@@ -8,9 +8,9 @@ use marinara_core::{AppError, AppResult};
 use super::super::{now_millis, percent_encode_component};
 use super::core::{
     bearer, configured_model, connection_api_key, connection_base_url, fetch_image_url,
-    http_client, image_generation_profile, merge_prompt, reference_base64, resolve_seed,
-    response_json, sanitize_error, strip_data_url, validated_base64_image, ImageGenerationOptions,
-    DEFAULT_IMAGE_TIMEOUT_SECS,
+    http_client, image_generation_profile, merge_prompt, pinned_http_client, reference_base64,
+    resolve_seed, response_json, sanitize_error, strip_data_url, validate_url_path_segment,
+    validated_base64_image, ImageGenerationOptions, DEFAULT_IMAGE_TIMEOUT_SECS,
 };
 
 #[derive(Clone, Debug)]
@@ -138,7 +138,7 @@ pub(super) async fn generate_automatic1111_image(
     let base = connection_base_url(connection, "automatic1111");
     let api_key = connection_api_key(connection);
     let defaults = automatic1111_defaults(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, true, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let final_prompt = if options.apply_prompt_defaults {
         merge_prompt(&defaults.prompt_prefix, prompt)
@@ -235,7 +235,7 @@ pub(super) async fn generate_horde_image(
     } else {
         raw_key
     };
-    let client = http_client(240)?;
+    let client = pinned_http_client(&base, false, 240).await?;
 
     let full_prompt = match options
         .negative_prompt
@@ -282,7 +282,8 @@ pub(super) async fn generate_horde_image(
                 "image_response_error",
                 "Stable Horde did not return a job id",
             )
-        })?
+        })
+        .and_then(|id| validate_url_path_segment(id, "Stable Horde job id"))?
         .to_string();
 
     for _ in 0..120 {

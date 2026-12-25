@@ -442,6 +442,13 @@ fn base_url(provider: &str, configured: &str) -> String {
     }
     let configured = configured.trim().trim_end_matches('/');
     if !configured.is_empty() {
+        if let Ok(mut parsed) = reqwest::Url::parse(configured) {
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                return parsed.to_string().trim_end_matches('/').to_string();
+            }
+        }
         return configured.to_string();
     }
     match provider {

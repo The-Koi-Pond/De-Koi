@@ -477,7 +477,10 @@ function adminSecretHeader(): HeadersInit {
 
 function requestUsesLocalSidecar(value: unknown): boolean {
   if (!isRecord(value)) return false;
+  if (readString(value.provider) === "sidecar") return true;
+  if (isRecord(value.connection) && requestUsesLocalSidecar(value.connection)) return true;
   return (
+    readString(value.id) === LOCAL_SIDECAR_CONNECTION_ID ||
     readString(value.connectionId) === LOCAL_SIDECAR_CONNECTION_ID ||
     readString(value.connection_id) === LOCAL_SIDECAR_CONNECTION_ID
   );
@@ -486,7 +489,11 @@ function requestUsesLocalSidecar(value: unknown): boolean {
 function remoteInvokeRequiresAdmin(command: string, args?: Record<string, unknown>): boolean {
   if (PRIVILEGED_REMOTE_COMMANDS.has(command)) return true;
   if (command === "llm_complete") return requestUsesLocalSidecar(args?.request);
-  if (command === "llm_embed") return requestUsesLocalSidecar(args?.body);
+  if (command === "llm_embed" || command === "lorebook_vectorize") return requestUsesLocalSidecar(args?.body);
+  if (command === "connection_test" || command === "connection_test_message" || command === "connection_models") {
+    return readString(args?.id) === LOCAL_SIDECAR_CONNECTION_ID;
+  }
+  if (command === "llm_list_models") return readString(args?.connectionId) === LOCAL_SIDECAR_CONNECTION_ID;
   return false;
 }
 

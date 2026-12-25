@@ -925,3 +925,51 @@ fn stability_xai_nanogpt_openrouter_pollinations_and_reference_helpers() {
         assert_eq!(parsed.1, "image/png");
     });
 }
+
+#[test]
+fn comfyui_placeholder_replacement_is_single_pass_and_does_not_reexpand() {
+    let mut replacements = BTreeMap::new();
+    replacements.insert(
+        "%prompt%".to_string(),
+        Value::String("hello %negative_prompt%".to_string()),
+    );
+    replacements.insert(
+        "%negative_prompt%".to_string(),
+        Value::String("EXPANDED".to_string()),
+    );
+
+    let out = replace_workflow_placeholders(
+        json!({ "text": "%prompt% / %negative_prompt%" }),
+        &replacements,
+    );
+    assert_eq!(
+        out["text"].as_str(),
+        Some("hello %negative_prompt% / EXPANDED")
+    );
+}
+
+#[test]
+fn novelai_itxt_metadata_redacts_embedded_reference_images() {
+    let png_bytes = general_purpose::STANDARD
+        .decode(tiny_png_base64(2, 2))
+        .expect("png bytes");
+    let secret_ref = "SUPER_SECRET_REF_IMAGE_PAYLOAD_BASE64";
+    let request = json!({
+        "input": "a fox",
+        "model": "nai-diffusion-4-5-full",
+        "parameters": {
+            "width": 512,
+            "height": 512,
+            "director_reference_images": [secret_ref, secret_ref],
+            "reference_image_multiple": [secret_ref]
+        }
+    });
+    let injected = inject_png_itxt_metadata(&png_bytes, &request);
+    let as_text = String::from_utf8_lossy(&injected);
+    assert!(
+        !as_text.contains(secret_ref),
+        "raw reference base64 must not be embedded in iTXt chunk"
+    );
+    assert!(as_text.contains("\"director_reference_image_count\":2"));
+    assert!(as_text.contains("\"reference_image_count\":1"));
+}

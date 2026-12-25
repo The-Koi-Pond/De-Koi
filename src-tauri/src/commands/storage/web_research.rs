@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use marinara_core::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
@@ -94,19 +94,30 @@ pub(crate) async fn read_page(state: &AppState, body: Value) -> AppResult<Value>
     let grant =
         validated_character_web_grant(&chat, &request.grant_id, &request.query, Utc::now())?;
     let url = web_page_url_for_grant(&request.url, &grant)?;
-    validate_resolved_public_host(&url).await?;
-    let bytes = web_client(reqwest::redirect::Policy::none())?
+    let resolved = validate_resolved_public_host(&url).await?;
+    let mut response = web_client(&url, &resolved, reqwest::redirect::Policy::none())?
         .get(url.clone())
         .send()
         .await
         .map_err(|error| AppError::new("character_web_page_request_failed", error.to_string()))?
         .error_for_status()
-        .map_err(|error| AppError::new("character_web_page_status_failed", error.to_string()))?
-        .bytes()
+        .map_err(|error| AppError::new("character_web_page_status_failed", error.to_string()))?;
+    let mut bytes = Vec::with_capacity(PAGE_MAX_BYTES.min(64 * 1024));
+    let mut truncated = false;
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| AppError::new("character_web_page_body_failed", error.to_string()))?;
-    let truncated = bytes.len() > PAGE_MAX_BYTES;
-    let body = String::from_utf8_lossy(&bytes[..bytes.len().min(PAGE_MAX_BYTES)]);
+        .map_err(|error| AppError::new("character_web_page_body_failed", error.to_string()))?
+    {
+        let remaining = PAGE_MAX_BYTES.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&bytes);
     let text = extract_page_text(&body, PAGE_MAX_CHARS);
     if text.is_empty() {
         return Err(AppError::new(
@@ -202,26 +213,34 @@ pub(crate) fn web_page_url_for_grant(
     Ok(parsed)
 }
 
-async fn validate_resolved_public_host(url: &reqwest::Url) -> AppResult<()> {
+async fn validate_resolved_public_host(url: &reqwest::Url) -> AppResult<Vec<SocketAddr>> {
     let host = url
         .host_str()
         .ok_or_else(|| AppError::invalid_input("Web page URL has no host."))?;
+    let normalized_host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
     let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = match tokio::net::lookup_host((host, port)).await {
-        Ok(addresses) => addresses.collect::<Vec<_>>(),
-        Err(first_error) => {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            tokio::net::lookup_host((host, port))
-                .await
-                .map(|addresses| addresses.collect::<Vec<_>>())
-                .map_err(|retry_error| {
-                    AppError::new(
-                        "character_web_dns_lookup_failed",
-                        format!(
-                            "Could not resolve the approved web page host after retry: {first_error}; {retry_error}"
-                        ),
-                    )
-                })?
+    let addresses = if let Ok(ip) = normalized_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        match tokio::net::lookup_host((normalized_host, port)).await {
+            Ok(addresses) => addresses.collect::<Vec<_>>(),
+            Err(first_error) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::net::lookup_host((normalized_host, port))
+                    .await
+                    .map(|addresses| addresses.collect::<Vec<_>>())
+                    .map_err(|retry_error| {
+                        AppError::new(
+                            "character_web_dns_lookup_failed",
+                            format!(
+                                "Could not resolve the approved web page host after retry: {first_error}; {retry_error}"
+                            ),
+                        )
+                    })?
+            }
         }
     };
     if addresses.is_empty() {
@@ -230,21 +249,35 @@ async fn validate_resolved_public_host(url: &reqwest::Url) -> AppResult<()> {
             "The approved web page host resolved without any addresses.",
         ));
     }
-    for address in addresses {
+    for address in &addresses {
         if !ip_is_public(address.ip()) {
             return Err(AppError::invalid_input(
                 "The web page host resolves to a private network address.",
             ));
         }
     }
-    Ok(())
+    Ok(addresses)
 }
 
-fn web_client(redirect: reqwest::redirect::Policy) -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
+fn web_client(
+    url: &reqwest::Url,
+    resolved: &[SocketAddr],
+    redirect: reqwest::redirect::Policy,
+) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .user_agent("De-Koi character web research/1.0")
-        .redirect(redirect)
+        .redirect(redirect);
+    if let Some(host) = url.host_str() {
+        let normalized_host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        if normalized_host.parse::<IpAddr>().is_err() && !resolved.is_empty() {
+            builder = builder.resolve_to_addrs(normalized_host, resolved);
+        }
+    }
+    builder
         .build()
         .map_err(|error| AppError::new("character_web_client_failed", error.to_string()))
 }
@@ -314,31 +347,7 @@ pub(crate) fn host_is_public(host: &str) -> bool {
 }
 
 pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [first, second, ..] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || first == 0
-                // 100.64.0.0/10: carrier-grade NAT, which also carries Tailscale tailnets.
-                || (first == 100 && (second & 0xC0) == 64))
-        }
-        IpAddr::V6(ip) => {
-            // ::ffff:a.b.c.d reaches the IPv4 address, so it gets the IPv4 rules.
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return ip_is_public(IpAddr::V4(mapped));
-            }
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local())
-        }
-    }
+    !marinara_security::is_local_or_reserved_ip(ip)
 }
 
 fn filter_search_results(results: Vec<Value>, grant: &CharacterWebResearchGrant) -> Vec<Value> {
