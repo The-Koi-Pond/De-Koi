@@ -162,7 +162,7 @@ export function TTSConfigCard() {
         const pending = pendingSavePayloadRef.current;
         pendingSavePayloadRef.current = null;
         if (pending) {
-          void updateConfigRef.current.mutateAsync(pending).catch(() => undefined);
+          void Promise.resolve(updateConfigRef.current.mutateAsync(pending)).catch(() => undefined);
         }
       }
       if (savedResetTimerRef.current) {
