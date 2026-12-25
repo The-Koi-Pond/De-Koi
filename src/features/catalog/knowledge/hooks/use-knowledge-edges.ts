@@ -28,7 +28,10 @@ export function useKnowledgeHolders(enabled = true) {
     queryKey: knowledgeEdgeKeys.holders,
     queryFn: async () => {
       const [characters, personas, groups] = await Promise.all([
-        storageApi.list<Record<string, unknown>>("characters", { fields: ["id", "name"] }),
+        storageApi.list<Record<string, unknown>>("characters", {
+          fields: ["id", "data", "name"],
+          fieldSelections: { data: ["name"] },
+        }),
         storageApi.list<Record<string, unknown>>("personas", { fields: ["id", "name"] }),
         storageApi.list<Record<string, unknown>>("character-groups", { fields: ["id", "name"] }),
       ]);
@@ -36,7 +39,14 @@ export function useKnowledgeHolders(enabled = true) {
         values.flatMap((value) => {
           const id = typeof value.id === "string" ? value.id.trim() : "";
           if (!id) return [];
-          const name = typeof value.name === "string" && value.name.trim() ? value.name.trim() : id;
+          const dataName =
+            kind === "character" && value.data && typeof value.data === "object"
+              ? (value.data as Record<string, unknown>).name
+              : undefined;
+          const name =
+            (typeof dataName === "string" && dataName.trim()) ||
+            (typeof value.name === "string" && value.name.trim()) ||
+            id;
           return [{ kind, id, name }];
         });
       return [

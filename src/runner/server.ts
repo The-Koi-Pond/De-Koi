@@ -21,8 +21,10 @@
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { checkRunnerAccess, runnerAccessRequest, type RunnerAccessCheck } from "./access";
+import { runWithRunnerCallerContext, type RunnerCallerContext } from "./caller-context";
 import { JobRegistry, type RunnerEvent, type RunnerJob } from "./jobs";
 import { runGenerationJob, configureRuntime, fanficStepRunners, isFanficJobInput, nextRunnerJobInput } from "./engine";
+import { LOCAL_SIDECAR_CONNECTION_ID } from "../engine/contracts/types/sidecar";
 import { FANFIC_STEPS_ON_SERVER_EVENT, fanficWriteSavedFinished } from "../engine/modes/fanfic/batch";
 import {
   FanficStepQueue,
@@ -205,22 +207,61 @@ export function createRunnerServer(
       });
   };
 
-  const authorize = async (req: http.IncomingMessage) => {
+  const runtimeOrigin = new URL(config.runtimeUrl).origin;
+
+  const requestAdminSecret = (req: http.IncomingMessage): string | null => {
+    const raw = req.headers["x-admin-secret"];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    const trimmed = value?.trim() ?? "";
+    return trimmed ? trimmed : null;
+  };
+
+  const inputTargetsLocalSidecar = (input: Record<string, unknown>): boolean => {
+    if (input.connectionId === LOCAL_SIDECAR_CONNECTION_ID) return true;
+    const overrides = input.agentConnectionOverrides;
+    if (overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
+      for (const value of Object.values(overrides as Record<string, unknown>)) {
+        if (value === LOCAL_SIDECAR_CONNECTION_ID) return true;
+      }
+    }
+    return false;
+  };
+
+  const authorize = async (req: http.IncomingMessage): Promise<RunnerCallerContext> => {
     const verdict = await checkAccess(runnerAccessRequest(req));
     if (!verdict.allowed) throw new HttpError(verdict.status, verdict.message);
     // Every POST here starts, stops or changes something: always ask for the header a cross-site form can't send.
     if (req.method === "POST" && req.headers["x-marinara-csrf"] !== "1") {
       throw new HttpError(403, "Missing CSRF header");
     }
+    const callerIsAdmin = verdict.isAdmin === true;
+    return {
+      runtimeOrigin,
+      callerIsAdmin,
+      adminSecret: callerIsAdmin ? requestAdminSecret(req) : null,
+    };
   };
 
-  const startJob = (input: Record<string, unknown>, autonomous = false): RunnerJob => {
+  const serverOwnedCallerContext: RunnerCallerContext = {
+    runtimeOrigin,
+    callerIsAdmin: true,
+    adminSecret: null,
+  };
+
+  const startJob = (
+    input: Record<string, unknown>,
+    autonomous = false,
+    callerContext: RunnerCallerContext = serverOwnedCallerContext,
+  ): RunnerJob => {
     const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
     if (!chatId) throw new HttpError(400, "input.chatId is required");
+    if (!callerContext.callerIsAdmin && inputTargetsLocalSidecar(input)) {
+      throw new HttpError(403, "Local AI sidecar requires Admin Access on this server.");
+    }
     const running = registry.runningForChat(chatId);
     if (running) throw new HttpError(409, "A reply is already running for this chat", { jobId: running.id });
     const job = registry.create(randomUUID(), chatId, input, autonomous);
-    void (async () => {
+    void runWithRunnerCallerContext(callerContext, async () => {
       try {
         for await (const event of runGenerationJob(input, job.controller.signal)) registry.push(job, event);
         // Decided before this job ends, so a screen that sees it end finds the next chapter already running.
@@ -236,7 +277,7 @@ export function createRunnerServer(
         registry.finish(job, job.controller.signal.aborted ? "cancelled" : "done");
         if (next && job.status === "done") {
           try {
-            startJob(next);
+            startJob(next, false, callerContext);
             return;
           } catch (error) {
             console.error(`[runner] couldn't start the next chapter for chat ${chatId}:`, error);
@@ -279,7 +320,7 @@ export function createRunnerServer(
         }
         registry.finish(job, cancelled ? "cancelled" : "error");
       }
-    })();
+    });
     return job;
   };
 
@@ -330,7 +371,7 @@ export function createRunnerServer(
           });
           return;
         }
-        await authorize(req);
+        const callerContext = await authorize(req);
         if (req.method === "POST" && path === "/runner/presence") {
           const body = await readJson(req);
           const status = body.status === "active" || body.status === "dnd" ? body.status : "idle";
@@ -382,7 +423,7 @@ export function createRunnerServer(
           const body = await readJson(req);
           const input = body.input && typeof body.input === "object" ? (body.input as Record<string, unknown>) : null;
           if (!input) throw new HttpError(400, "Expected { input }");
-          sendJson(res, 202, { jobId: startJob(input).id });
+          sendJson(res, 202, { jobId: startJob(input, false, callerContext).id });
           return;
         }
         if (req.method === "GET" && path === "/runner/jobs") {

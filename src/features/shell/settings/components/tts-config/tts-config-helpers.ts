@@ -147,6 +147,17 @@ export function normalizeRequestTimeoutMs(value: number): number {
   return Math.min(MAX_REQUEST_TIMEOUT_MS, Math.max(MIN_REQUEST_TIMEOUT_MS, Math.round(value)));
 }
 
+/** Canonical scheme+host+port origin string for detecting TTS endpoint origin changes. */
+export function urlOriginKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export function haveSameStringSet(left: readonly string[], right: readonly string[]): boolean {
   const leftSet = new Set(left);
   const rightSet = new Set(right);

@@ -105,9 +105,15 @@ export interface RoleplayWorkflowProfileResolution {
   };
 }
 
+type RoleplayWorkflowProfileMetadataPatch = {
+  [K in keyof ChatMetadata]?: K extends "enableMemoryRecall" | "enableAgents"
+    ? ChatMetadata[K] | null
+    : ChatMetadata[K];
+};
+
 export interface RoleplayWorkflowProfilePatch {
   promptPresetId?: string | null;
-  metadata: Partial<ChatMetadata>;
+  metadata: RoleplayWorkflowProfileMetadataPatch;
 }
 
 export interface RoleplayWorkflowProfileRevertResult {
@@ -676,9 +682,9 @@ function currentValueForReceiptField(
     case "metadata.agentRunIntervalOverrides":
       return current.metadata.agentRunIntervalOverrides ?? {};
     case "metadata.enableMemoryRecall":
-      return current.metadata.enableMemoryRecall;
+      return current.metadata.enableMemoryRecall ?? undefined;
     case "metadata.enableAgents":
-      return current.metadata.enableAgents;
+      return current.metadata.enableAgents ?? undefined;
     case "metadata.activeAgentIds":
       return current.metadata.activeAgentIds ?? [];
     case "metadata.roleplayContinuityDirector.enabled":
@@ -697,10 +703,10 @@ function applyReceiptBeforeValue(patch: RoleplayWorkflowProfilePatch, change: Ro
       patch.promptPresetId = change.before as string | null;
       return;
     case "metadata.enableMemoryRecall":
-      patch.metadata.enableMemoryRecall = change.before as boolean | undefined;
+      patch.metadata.enableMemoryRecall = change.before === undefined ? null : (change.before as boolean | null);
       return;
     case "metadata.enableAgents":
-      patch.metadata.enableAgents = change.before as boolean | undefined;
+      patch.metadata.enableAgents = change.before === undefined ? null : (change.before as boolean | null);
       return;
     case "metadata.activeAgentIds":
       patch.metadata.activeAgentIds = change.before as string[];

@@ -226,15 +226,15 @@ function TypingIndicatorRow({
     >
       <span className="mari-typing-dots flex gap-0.5">
         <span
-          className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-secondary)]"
+          className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-secondary)]"
           style={{ animationDelay: "0ms" }}
         />
         <span
-          className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-secondary)]"
+          className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-secondary)]"
           style={{ animationDelay: "150ms" }}
         />
         <span
-          className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-secondary)]"
+          className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-secondary)]"
           style={{ animationDelay: "300ms" }}
         />
       </span>

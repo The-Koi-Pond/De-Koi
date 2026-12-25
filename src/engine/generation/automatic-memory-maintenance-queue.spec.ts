@@ -822,4 +822,61 @@ describe("automatic memory maintenance queue", () => {
     expect(test.maintenance.apply).not.toHaveBeenCalled();
     expect(test.jobs.get("job-1")?.status).toBe("retryable");
   });
+
+  it("loads canonical memories with epistemicPolicyVersion 1 and partitions cleanup by knowledge holder", async () => {
+    const canonicalTarget: MemoryCleanupTarget = {
+      store: "canonical",
+      scope: { kind: "chat", id: "chat-1" },
+    };
+    const makeRow = (id: string, content: string) => ({
+      id,
+      kind: "fact",
+      status: "active",
+      scope: canonicalTarget.scope,
+      content,
+      confidence: 0.9,
+      provenance: { sourceChatId: "chat-1", messageIds: ["message-1"] },
+      tags: ["automatic"],
+      payload: { automatic: true },
+      createdAt: "2026-07-30T10:00:00.000Z",
+      updatedAt: "2026-07-30T10:00:00.000Z",
+    });
+    const rows = [
+      makeRow("alice-secret", "Alice hid the key in the cellar."),
+      makeRow("bob-secret", "Bob stole the crown."),
+      makeRow("public-fact", "The festival begins at dusk."),
+    ];
+    const test = harness({ target: canonicalTarget, canonicalSources: [rows, []] });
+    test.storage.queryKnowledgeEdges = vi.fn(async () => [
+      {
+        id: "edge-alice",
+        memoryId: "alice-secret",
+        holder: { kind: "character" as const, id: "alice" },
+        stance: "knows" as const,
+        status: "active" as const,
+        provenance: [],
+        createdAt: "2026-07-30T10:00:00.000Z",
+        updatedAt: "2026-07-30T10:00:00.000Z",
+      },
+      {
+        id: "edge-bob",
+        memoryId: "bob-secret",
+        holder: { kind: "character" as const, id: "bob" },
+        stance: "knows" as const,
+        status: "active" as const,
+        provenance: [],
+        createdAt: "2026-07-30T10:00:00.000Z",
+        updatedAt: "2026-07-30T10:00:00.000Z",
+      },
+    ]);
+    analyzeMemoryCleanup.mockResolvedValue(preview([]));
+
+    await processAutomaticMemoryMaintenanceQueue(test.dependencies);
+
+    expect(test.storage.queryMemories).toHaveBeenCalledWith(expect.objectContaining({ epistemicPolicyVersion: 1 }));
+    const analyzedIdGroups = analyzeMemoryCleanup.mock.calls.map((call) =>
+      (call[0].sources as MemoryCleanupSource[]).map((entry) => entry.id),
+    );
+    expect(analyzedIdGroups).toEqual([["alice-secret"], ["bob-secret"], ["public-fact"]]);
+  });
 });

@@ -2,7 +2,23 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { readStorageEvents, storageEventsAvailable } from "../../shared/api/storage-events-api";
 import { useChatStore } from "../../shared/stores/chat.store";
+import { useUIStore } from "../../shared/stores/ui.store";
 import { isTranscriptCollection, queryPrefixesForCollections, reconnectDelayMs } from "./live-storage-sync";
+
+function waitForReconnectDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
  * Keeps this screen in step with other devices on the same hosted runtime: when anything writes a chat,
@@ -11,9 +27,16 @@ import { isTranscriptCollection, queryPrefixesForCollections, reconnectDelayMs }
  */
 export function LiveStorageSync() {
   const queryClient = useQueryClient();
+  const remoteRuntimeUrl = useUIStore((state) => state.remoteRuntimeUrl);
 
   useEffect(() => {
-    if (!storageEventsAvailable()) return;
+    let available = false;
+    try {
+      available = storageEventsAvailable();
+    } catch {
+      return;
+    }
+    if (!available) return;
     const controller = new AbortController();
     const deferred = new Set<string>();
     let failures = 0;
@@ -64,7 +87,7 @@ export function LiveStorageSync() {
           failures += 1;
           console.warn("[live-sync] storage event stream dropped; reconnecting", error);
         }
-        await new Promise((resolve) => window.setTimeout(resolve, reconnectDelayMs(failures)));
+        await waitForReconnectDelay(reconnectDelayMs(failures), controller.signal);
       }
     })();
 
@@ -72,7 +95,7 @@ export function LiveStorageSync() {
       controller.abort();
       unsubscribeStreaming();
     };
-  }, [queryClient]);
+  }, [queryClient, remoteRuntimeUrl]);
 
   return null;
 }

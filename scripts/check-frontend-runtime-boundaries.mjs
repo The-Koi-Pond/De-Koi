@@ -70,7 +70,7 @@ function resolveImport(root, importerPath, importSource) {
 function importNames(importDeclaration) {
   const namedBindings = importDeclaration.importClause?.namedBindings;
   if (!namedBindings || !ts.isNamedImports(namedBindings)) return [];
-  return namedBindings.elements.map((element) => element.name.text);
+  return namedBindings.elements.map((element) => (element.propertyName ?? element.name).text);
 }
 
 function sourceFileKind(path) {
@@ -119,6 +119,17 @@ export function findFrontendRuntimeBoundaryViolations(root = process.cwd()) {
       }
 
       if (normalizedImport === remoteRuntimePath) {
+        const namedBindings = statement.importClause?.namedBindings;
+        if (namedBindings && ts.isNamespaceImport(namedBindings)) {
+          violations.push({
+            rule: "no-feature-remote-runtime-transport-import",
+            location,
+            importSource,
+            importName: "*",
+            message: "App and feature code must not namespace-import src/shared/api/remote-runtime.",
+          });
+          continue;
+        }
         for (const importName of importNames(statement)) {
           if (!TRANSPORT_ONLY_REMOTE_RUNTIME_IMPORTS.has(importName)) continue;
           violations.push({

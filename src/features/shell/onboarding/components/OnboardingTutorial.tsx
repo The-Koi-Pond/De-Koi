@@ -3,7 +3,6 @@
 // ──────────────────────────────────────────────
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useUIStore } from "../../../../shared/stores/ui.store";
-import { useChatStore } from "../../../../shared/stores/chat.store";
 import { ChevronRight, ArrowRightLeft, X } from "lucide-react";
 
 // ─── Step definitions ─────────────────────────
@@ -46,7 +45,7 @@ export const ONBOARDING_TUTORIAL_STEPS: TourStep[] = [
   {
     target: "chat-area",
     title: "Main Workspace",
-    body: "This is where your current Conversation, Roleplay, Game, or setup task appears. Home will guide you to the next useful action.",
+    body: "This is where your current Conversation, Roleplay, Fanfic, Trance, or setup task appears. Home will guide you to the next useful action.",
     side: "left",
   },
   {
@@ -401,15 +400,6 @@ function OnboardingTutorialInner({ onShellInertResync }: OnboardingTutorialProps
   const currentStep = STEPS[step];
   const isLast = step === STEPS.length - 1;
 
-  // Set activeChatId without persisting to localStorage (demo-only)
-  const setDemoChatActive = useCallback((id: string | null) => {
-    useChatStore.setState({
-      activeChatId: id,
-      swipeIndex: new Map(),
-      ...(!id && { activeChat: null }),
-    });
-  }, []);
-
   // ── Side-effects when step changes ──
   useEffect(() => {
     const prev = prevStepRef.current;
@@ -423,19 +413,7 @@ function OnboardingTutorialInner({ onShellInertResync }: OnboardingTutorialProps
     if (prev === 1 && step !== 1) {
       setSidebarOpen(false);
     }
-
-    // Leaving step 3: deselect any demo chat.
-    if (prev === 3 && step !== 3) {
-      setDemoChatActive(null);
-    }
-  }, [step, setSidebarOpen, setDemoChatActive]);
-
-  // Cleanup on unmount: deselect any demo chat.
-  useEffect(() => {
-    return () => {
-      useChatStore.setState({ activeChatId: null, activeChat: null, swipeIndex: new Map() });
-    };
-  }, []);
+  }, [step, setSidebarOpen]);
 
   // Track the target element position (handles resize/scroll)
   const lastRectRef = useRef<Rect | null>(null);

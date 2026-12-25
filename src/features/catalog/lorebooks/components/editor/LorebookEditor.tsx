@@ -417,7 +417,7 @@ export function LorebookEditor() {
     showFolderGrouping,
     reorderEntriesPending: reorderEntries.isPending,
     reorderFoldersPending: reorderFolders.isPending,
-    onReorderEntries: reorderEntries.mutateAsync,
+    onReorderEntries: reorderEntries.mutate,
     onReorderFolders: reorderFolders.mutate,
   });
 
@@ -495,21 +495,29 @@ export function LorebookEditor() {
 
   const handleAddFolder = useCallback(async () => {
     if (!lorebookId) return;
-    await createFolder.mutateAsync({ lorebookId, name: "New Folder", enabled: true });
+    try {
+      await createFolder.mutateAsync({ lorebookId, name: "New Folder", enabled: true });
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't create folder. Try again." }));
+    }
   }, [lorebookId, createFolder]);
 
   const handleAddEntry = useCallback(async () => {
     if (!lorebookId) return;
-    const result = await createEntry.mutateAsync({
-      lorebookId,
-      name: "New Entry",
-      content: "",
-      keys: [],
-    });
-    if (result && typeof result === "object" && "id" in result) {
-      // Auto-expand the new entry's drawer so the user can fill it in.
-      setExpandedEntryId((result as LorebookEntry).id);
-      setActiveTab("entries");
+    try {
+      const result = await createEntry.mutateAsync({
+        lorebookId,
+        name: "New Entry",
+        content: "",
+        keys: [],
+      });
+      if (result && typeof result === "object" && "id" in result) {
+        // Auto-expand the new entry's drawer so the user can fill it in.
+        setExpandedEntryId((result as LorebookEntry).id);
+        setActiveTab("entries");
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't create entry. Try again." }));
     }
   }, [lorebookId, createEntry]);
 
@@ -599,9 +607,10 @@ export function LorebookEditor() {
           }}
           onSaveAndClose={() => {
             void (async () => {
-              await handleSaveLorebook();
-              setShowUnsavedWarning(false);
-              closeDetail();
+              if (await handleSaveLorebook()) {
+                setShowUnsavedWarning(false);
+                closeDetail();
+              }
             })();
           }}
         />

@@ -76,8 +76,14 @@ function cargoTree({ features, target }) {
     { cwd: repoRoot, encoding: "utf8" },
   );
 
+  if (result.error) {
+    throw new Error(`cargo tree failed for ${features}: ${result.error.message}`);
+  }
   if (result.status !== 0) {
-    throw new Error(`cargo tree failed for ${features}: ${result.stderr.trim()}`);
+    const detail =
+      (result.stderr ?? "").trim() ||
+      (result.signal ? `terminated by signal ${result.signal}` : `exit status ${result.status}`);
+    throw new Error(`cargo tree failed for ${features}: ${detail}`);
   }
   return result.stdout;
 }

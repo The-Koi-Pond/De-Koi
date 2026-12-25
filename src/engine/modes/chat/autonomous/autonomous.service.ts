@@ -73,6 +73,8 @@ type UserStatus = "active" | "idle" | "dnd";
 
 const AUTONOMOUS_ACTIVITY_MESSAGE_LIMIT = 80;
 const AUTONOMOUS_ACTIVITY_MESSAGE_FIELDS = ["role", "createdAt", "characterId", "extra"];
+/** Minimum inactivity after an unanswered user message before the fallback trigger may fire. */
+const UNANSWERED_USER_FALLBACK_MIN_INACTIVITY_MS = 2 * 60 * 1000;
 
 function metadataRecord(value: unknown): Record<string, unknown> {
   if (typeof value === "string") {
@@ -352,6 +354,51 @@ async function loadFreshConversationSchedules(
   return schedules;
 }
 
+async function buildConversationAutonomyProfiles(
+  storage: StorageGateway,
+  chat: StoredChat,
+  meta: Record<string, unknown>,
+  userStatus: UserStatus,
+): Promise<{
+  ids: string[];
+  schedules: Record<string, WeekSchedule>;
+  routines: Record<string, ConversationRoutine>;
+  sceneBusyIds: Set<string>;
+  autonomyProfiles: Record<string, WeekSchedule | ConversationRoutine>;
+}> {
+  const ids = chatCharacterIds(chat);
+  const schedules = characterSchedules(meta);
+  const routines = characterRoutines(meta);
+  const autonomyProfiles: Record<string, WeekSchedule | ConversationRoutine> = { ...schedules, ...routines };
+  await Promise.all(
+    ids
+      .filter((characterId) => !autonomyProfiles[characterId])
+      .map(async (characterId) => {
+        const character = await storage.get("characters", characterId);
+        autonomyProfiles[characterId] = createSchedulelessAutonomySchedule(
+          characterTalkativeness(character),
+          userStatus,
+        );
+      }),
+  );
+
+  const sceneBusyIds = stringSet(meta.sceneBusyCharIds);
+  for (const busyId of sceneBusyIds) {
+    delete autonomyProfiles[busyId];
+  }
+  return { ids, schedules, routines, sceneBusyIds, autonomyProfiles };
+}
+
+function isGenerationActiveForChat(chatId: string, now: number): boolean {
+  const state = getChatActivityState(chatId);
+  if (!state?.generationInProgressSince) return false;
+  if (now - state.generationInProgressSince > GENERATION_TIMEOUT_MS) {
+    state.generationInProgressSince = null;
+    return false;
+  }
+  return true;
+}
+
 export async function checkConversationAutonomous(
   storage: StorageGateway,
   input: { chatId: string; userStatus?: string; maxFollowups?: number },
@@ -377,26 +424,12 @@ export async function checkConversationAutonomous(
     })),
   );
 
-  const ids = chatCharacterIds(chat);
-  const schedules = characterSchedules(meta);
-  const routines = characterRoutines(meta);
-  const autonomyProfiles: Record<string, WeekSchedule | ConversationRoutine> = { ...schedules, ...routines };
-  await Promise.all(
-    ids
-      .filter((characterId) => !autonomyProfiles[characterId])
-      .map(async (characterId) => {
-        const character = await storage.get("characters", characterId);
-        autonomyProfiles[characterId] = createSchedulelessAutonomySchedule(
-          characterTalkativeness(character),
-          userStatus,
-        );
-      }),
+  const { ids, schedules, routines, sceneBusyIds, autonomyProfiles } = await buildConversationAutonomyProfiles(
+    storage,
+    chat,
+    meta,
+    userStatus,
   );
-
-  const sceneBusyIds = stringSet(meta.sceneBusyCharIds);
-  for (const busyId of sceneBusyIds) {
-    delete autonomyProfiles[busyId];
-  }
 
   const scheduled = checkAutonomousMessaging(input.chatId, autonomyProfiles, ids.length > 1, {
     maxFollowups: input.maxFollowups,
@@ -404,8 +437,15 @@ export async function checkConversationAutonomous(
   if (scheduled.shouldTrigger) return scheduled;
 
   if (Object.keys(schedules).length > 0 || Object.keys(routines).length > 0) {
+    const now = Date.now();
+    const state = getChatActivityState(input.chatId);
     const last = messages[messages.length - 1];
-    if (last?.role === "user") {
+    const inactivityMs = state && state.lastUserMessageAt > 0 ? Math.max(0, now - state.lastUserMessageAt) : 0;
+    if (
+      last?.role === "user" &&
+      !isGenerationActiveForChat(input.chatId, now) &&
+      inactivityMs >= UNANSWERED_USER_FALLBACK_MIN_INACTIVITY_MS
+    ) {
       const onlineIds = ids.filter((characterId) => {
         if (sceneBusyIds.has(characterId)) return false;
         const decision = getAvailabilityDecision(
@@ -418,7 +458,7 @@ export async function checkConversationAutonomous(
           shouldTrigger: true,
           characterIds: [onlineIds[0]!],
           reason: "user_inactivity",
-          inactivityMs: 0,
+          inactivityMs,
         };
       }
     }
@@ -451,10 +491,23 @@ export async function checkConversationCharacterExchange(
   if (meta.characterExchanges !== true) {
     return { shouldTrigger: false, characterIds: [], reason: "disabled", inactivityMs: 0 };
   }
-  return checkCharacterExchange(input.chatId, input.lastSpeakerCharId, {
-    ...characterSchedules(meta),
-    ...characterRoutines(meta),
-  });
+  if (meta.sceneStatus === "active") {
+    return { shouldTrigger: false, characterIds: [], reason: "scene_active", inactivityMs: 0 };
+  }
+  if (!getChatActivityState(input.chatId)) {
+    const messages = await chatMessages(storage, input.chatId);
+    syncActivityFromMessages(
+      input.chatId,
+      messages.map((message) => ({
+        role: typeof message.role === "string" ? message.role : "message",
+        createdAt: typeof message.createdAt === "string" ? message.createdAt : undefined,
+        characterId: typeof message.characterId === "string" ? message.characterId : null,
+        answersUser: answersUser(message.extra),
+      })),
+    );
+  }
+  const { autonomyProfiles } = await buildConversationAutonomyProfiles(storage, chat, meta, "active");
+  return checkCharacterExchange(input.chatId, input.lastSpeakerCharId, autonomyProfiles);
 }
 
 /** Auto-reset generationInProgress after this many ms (5 minutes) */

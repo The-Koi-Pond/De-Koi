@@ -46,7 +46,15 @@ import { useShallow } from "zustand/react/shallow";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
 import { StreamingPendingIndicator } from "./StreamingPendingIndicator";
 import { createMessageMacroResolver } from "../../../../../shared/lib/chat-macros";
-import { canonicalizeKeywordEscapes } from "../../../../../shared/lib/chat-css";
+import {
+  canonicalizeKeywordEscapes,
+  parseTopLevelCssRules,
+  sanitizeCssUrlFunctions,
+  splitCssDeclarations,
+  stripCssAtRuleStatements,
+  stripCssComments,
+  stripCssImportant,
+} from "../../../../../shared/lib/chat-css";
 import { useApplyRegex } from "../../../../catalog/regex-scripts/regex-application";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import { playTextBlip } from "../../../../../shared/lib/text-blip-sound";
@@ -524,8 +532,8 @@ const CHAT_HTML_ALLOWED_ATTR = [
 ] as const;
 
 const CHAT_STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
-const CSS_SELECTOR_RE = /(^|[{}])\s*([^@{}][^{]*)\{/g;
-const STYLE_ATTR_RE = /\sstyle=(["'])([\s\S]*?)\1/gi;
+const CHAT_MESSAGE_ALLOWED_URL_RE = /^(?:data:image\/|https?:\/\/)/i;
+const BLOCKED_CSS_URL_SENTINEL = "__de_koi_blocked_css_url__";
 
 const CHAT_CSS_LAYOUT_ESCAPE_PROPERTIES = new Set([
   "all",
@@ -581,49 +589,45 @@ function isRunawaySizeValue(value: string): boolean {
 }
 
 function sanitizeChatStyleDeclarations(style: string): string {
-  return canonicalizeKeywordEscapes(style)
-    .split(";")
+  const normalized = canonicalizeKeywordEscapes(stripCssComments(style));
+  return splitCssDeclarations(normalized)
     .map((declaration) => {
       const separatorIndex = declaration.indexOf(":");
       if (separatorIndex <= 0) return "";
       const property = declaration.slice(0, separatorIndex).trim();
       const normalizedProperty = normalizeCssProperty(property);
       if (!normalizedProperty || CHAT_CSS_LAYOUT_ESCAPE_PROPERTIES.has(normalizedProperty)) return "";
-      const value = declaration
-        .slice(separatorIndex + 1)
-        .replace(/!important/gi, "")
-        .trim();
-      if (!value) return "";
-      if (CHAT_CSS_SIZE_PROPERTIES.has(normalizedProperty) && isRunawaySizeValue(value)) return "";
-      if (/url\s*\(\s*(['"]?)(?!data:image\/|https?:\/\/)[^)]+\)/i.test(value)) return "";
-      return `${property}: ${value}`;
+      if (normalizedProperty === "behavior" || normalizedProperty === "binding") return "";
+      const rawValue = stripCssImportant(declaration.slice(separatorIndex + 1)).trim();
+      if (!rawValue) return "";
+      if (/expression\s*\(|(?:java|vb)script\s*:/i.test(rawValue)) return "";
+      if (CHAT_CSS_SIZE_PROPERTIES.has(normalizedProperty) && isRunawaySizeValue(rawValue)) return "";
+      const urlChecked = sanitizeCssUrlFunctions(
+        rawValue,
+        (uri) => CHAT_MESSAGE_ALLOWED_URL_RE.test(uri),
+        BLOCKED_CSS_URL_SENTINEL,
+      );
+      if (urlChecked.includes(BLOCKED_CSS_URL_SENTINEL) || urlChecked.includes('"about:invalid"')) return "";
+      return `${property}: ${urlChecked}`;
     })
     .filter(Boolean)
     .join("; ");
 }
 
-function sanitizeChatCssDeclarationBlocks(css: string): string {
-  return css.replace(/\{([^{}]*)\}/g, (_match, declarations: string) => {
-    const sanitized = sanitizeChatStyleDeclarations(declarations);
-    return sanitized ? `{${sanitized}}` : "{}";
-  });
-}
-
-function sanitizeInlineStyleAttributes(html: string): string {
-  return html.replace(STYLE_ATTR_RE, (_match, quote: string, style: string) => {
-    const sanitized = sanitizeChatStyleDeclarations(style);
-    return sanitized ? ` style=${quote}${sanitized}${quote}` : "";
-  });
-}
-
-// Reverse-tabnabbing guard: any anchor that survives sanitization with a `target`
-// (e.g. target="_blank") must carry rel="noopener noreferrer", mirroring the
-// markdown render path in src/shared/lib/markdown.tsx. DOMPurify hooks are
-// instance-global, but every other sanitize config in this app strips <a> tags
-// entirely, so this hook only ever fires for chat HTML.
+// Reverse-tabnabbing and inline-style guards: run inside DOMPurify's DOM pass so
+// style sanitization operates strictly on real element `style` attributes and never
+// mutates serialized HTML strings after DOMPurify.
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "A" && node.hasAttribute("target")) {
     node.setAttribute("rel", "noopener noreferrer");
+  }
+  if (node.hasAttribute("style")) {
+    const sanitizedStyle = sanitizeChatStyleDeclarations(node.getAttribute("style") ?? "");
+    if (sanitizedStyle) {
+      node.setAttribute("style", sanitizedStyle);
+    } else {
+      node.removeAttribute("style");
+    }
   }
 });
 
@@ -651,40 +655,74 @@ function extractChatStyleBlocks(html: string): { html: string; css: string } {
 }
 
 function sanitizeChatCss(css: string): string {
-  return sanitizeChatCssDeclarationBlocks(
-    canonicalizeKeywordEscapes(css)
-      .replace(/<\/?style\b[^>]*>/gi, "")
-      .replace(/@import\s+[^;]+;?/gi, "")
-      .replace(/@namespace\s+[^;]+;?/gi, "")
-      .replace(/expression\s*\([^)]*\)/gi, "")
-      .replace(/javascript\s*:/gi, "")
-      .replace(/vbscript\s*:/gi, "")
-      .replace(/behavior\s*:/gi, "x-behavior:")
-      .replace(/-moz-binding\s*:/gi, "x-moz-binding:")
-      .replace(/url\s*\(\s*(['"]?)(?!data:image\/|https?:\/\/)[^)]+\)/gi, "none")
-      .replace(/!important/gi, "")
-      .replace(/<\/style/gi, "<\\/style"),
-  ).trim();
+  let out = canonicalizeKeywordEscapes(stripCssComments(css));
+  out = out.replace(/<\/?style\b[^>]*>/gi, "");
+  out = stripCssAtRuleStatements(out, ["import", "namespace"]);
+  out = out
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/javascript\s*:/gi, "")
+    .replace(/vbscript\s*:/gi, "")
+    .replace(/behavior\s*:/gi, "x-behavior:")
+    .replace(/-moz-binding\s*:/gi, "x-moz-binding:");
+  out = sanitizeCssUrlFunctions(out, (uri) => CHAT_MESSAGE_ALLOWED_URL_RE.test(uri), "none");
+  out = stripCssImportant(out);
+  return out.trim();
+}
+
+function scopeChatCssRules(css: string, scopeSelector: string): string {
+  const result: string[] = [];
+  for (const { selector, body } of parseTopLevelCssRules(css)) {
+    if (/^@keyframes\s/i.test(selector)) {
+      const frames = parseTopLevelCssRules(body)
+        .map((frame) => {
+          const sanitizedDecls = sanitizeChatStyleDeclarations(frame.body);
+          return sanitizedDecls ? `${frame.selector} {${sanitizedDecls}}` : "";
+        })
+        .filter(Boolean)
+        .join(" ");
+      if (frames) result.push(`${selector} {${frames}}`);
+      continue;
+    }
+
+    if (/^@(?:media|supports|container|layer)\b/i.test(selector)) {
+      const inner = scopeChatCssRules(body, scopeSelector);
+      if (inner) result.push(`${selector} {${inner}}`);
+      continue;
+    }
+
+    if (selector.startsWith("@")) {
+      continue;
+    }
+
+    const scopedSelectors = selector
+      .split(",")
+      .map((part) => {
+        const trimmed = part.trim();
+        if (!trimmed) return "";
+        if (/^(from|to|\d+(?:\.\d+)?%)$/i.test(trimmed)) return trimmed;
+        if (trimmed.startsWith(scopeSelector)) return trimmed;
+        if (/^(:root|html|body)$/i.test(trimmed)) return scopeSelector;
+        if (/^(:root|html|body)[\s:.[]/i.test(trimmed)) return trimmed.replace(/^(:root|html|body)/i, scopeSelector);
+        return `${scopeSelector} ${trimmed}`;
+      })
+      .filter(Boolean)
+      .join(", ");
+    if (!scopedSelectors) continue;
+
+    const sanitizedDecls = sanitizeChatStyleDeclarations(body);
+    if (sanitizedDecls) {
+      result.push(`${scopedSelectors} {${sanitizedDecls}}`);
+    }
+  }
+  return result.join("\n");
 }
 
 function scopeChatCss(css: string, scopeSelector: string): string {
   const sanitized = sanitizeChatCss(css);
   if (!sanitized) return "";
-  return sanitized.replace(CSS_SELECTOR_RE, (_match, boundary: string, selectors: string) => {
-    const scopedSelectors = selectors
-      .split(",")
-      .map((selector) => {
-        const trimmed = selector.trim();
-        if (!trimmed) return "";
-        if (/^(from|to|\d+(?:\.\d+)?%)$/i.test(trimmed)) return trimmed;
-        if (trimmed.startsWith(scopeSelector)) return trimmed;
-        if (trimmed === ":root" || trimmed === "html" || trimmed === "body") return scopeSelector;
-        return `${scopeSelector} ${trimmed}`;
-      })
-      .filter(Boolean)
-      .join(", ");
-    return `${boundary} ${scopedSelectors}{`;
-  });
+  return scopeChatCssRules(sanitized, scopeSelector)
+    .replace(/<\/style/gi, "")
+    .replace(/</g, "\\3c ");
 }
 
 /** Render ordinary markdown text or scoped HTML blocks. */
@@ -738,16 +776,18 @@ function renderContent(
 
   // Apply markdown-style bold/italic in HTML path
   const withMarkdown = applyInlineMarkdownHTML(withHr);
-  const finalHtml = sanitizeInlineStyleAttributes(sanitizeChatHtml(withMarkdown, { allowStyle: true }));
+  const finalHtml = sanitizeChatHtml(withMarkdown, { allowStyle: true });
   const scopedCss = scopeChatCss(rawStyleBlocks, `.${htmlScopeClass}`);
-  const html = scopedCss ? `<style>${scopedCss}</style>${finalHtml}` : finalHtml;
 
   return (
-    <div
-      className={cn("max-w-full overflow-hidden", htmlScopeClass)}
-      style={{ contain: "layout paint" }}
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <>
+      {scopedCss && <style>{scopedCss}</style>}
+      <div
+        className={cn("max-w-full overflow-hidden", htmlScopeClass)}
+        style={{ contain: "layout paint" }}
+        dangerouslySetInnerHTML={{ __html: finalHtml }}
+      />
+    </>
   );
 }
 

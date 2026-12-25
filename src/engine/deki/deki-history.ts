@@ -243,6 +243,10 @@ export async function compactDekiHistory({
     }),
   );
 
+  if (!summary) {
+    return { compacted: false, compaction };
+  }
+
   return {
     compacted: true,
     compaction: {

@@ -29,9 +29,13 @@ function findCssBlockEnd(css: string, bodyStart: number): { end: number; closed:
     if (quote) {
       if (escaped) {
         escaped = false;
+        if (ch === "\r" && next === "\n") {
+          i += 2;
+          continue;
+        }
       } else if (ch === "\\") {
         escaped = true;
-      } else if (ch === quote) {
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
         quote = null;
       }
       i++;
@@ -155,14 +159,59 @@ const THEME_TOKEN_BLOCKLIST = [
   "--color-ring",
 ];
 
-/** Strip CSS comments */
+/** Strip CSS comments outside string literals (respecting CSS newline bad-string termination). */
+export function stripCssComments(css: string): string {
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  while (i < css.length) {
+    const ch = css[i]!;
+    const next = css[i + 1];
+    if (quote) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+        if (ch === "\r" && next === "\n") {
+          out += next;
+          i += 2;
+          continue;
+        }
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const close = css.indexOf("*/", i + 2);
+      if (close === -1) break;
+      i = close + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
 function stripComments(css: string): string {
-  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+  return stripCssComments(css);
 }
 
 /** Replace quoted CSS strings with empty quotes so heuristic scanners ignore decorative text. */
 function stripQuotedStrings(css: string): string {
-  return css.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (match) => match[0]! + match[0]!);
+  return css.replace(
+    /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'/g,
+    (match) => match[0]! + match[0]!,
+  );
 }
 
 function sanitizeContentText(text: string): string {
@@ -199,9 +248,10 @@ function findDeclarationEnd(css: string, valueStart: number): { valueEnd: number
     if (quote) {
       if (escaped) {
         escaped = false;
+        if (ch === "\r" && css[cursor + 1] === "\n") cursor++;
       } else if (ch === "\\") {
         escaped = true;
-      } else if (ch === quote) {
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
         quote = null;
       }
       continue;
@@ -245,9 +295,13 @@ function sanitizeContentDeclarations(css: string): string {
     if (quote) {
       if (escaped) {
         escaped = false;
+        if (ch === "\r" && css[cursor + 1] === "\n") {
+          cursor += 2;
+          continue;
+        }
       } else if (ch === "\\") {
         escaped = true;
-      } else if (ch === quote) {
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
         quote = null;
       }
       cursor++;
@@ -289,9 +343,362 @@ function decodeCssEscapes(input: string): string {
   );
 }
 
-// Match a quoted string (group 1) OR a single CSS escape sequence. Strings come first so the
-// scanner steps over them, leaving their contents untouched.
-const STRING_OR_ESCAPE = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\\(?:[0-9a-fA-F]{1,6}\s?|[\s\S])/g;
+// Match a single-line (or backslash-continued) quoted string (group 1) OR a single CSS escape
+// sequence. Per CSS Syntax Level 3 §4.3.5, an unescaped newline ends an unclosed string
+// (<bad-string-token>), so the string branch never swallows subsequent lines containing escapes.
+const STRING_OR_ESCAPE =
+  /("(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*')|\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|[\s\S])/g;
+
+function isIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[-_A-Za-z0-9]/.test(ch);
+}
+
+function findMatchingParenEnd(css: string, start: number): number {
+  let depth = 1;
+  let i = start;
+  let quote: string | null = null;
+  let escaped = false;
+
+  while (i < css.length && depth > 0) {
+    const ch = css[i]!;
+    const next = css[i + 1];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        if (ch === "\r" && next === "\n") {
+          i += 2;
+          continue;
+        }
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return css.length;
+}
+
+/**
+ * Strip `@import` / `@namespace` statements outside strings, even when whitespace is omitted
+ * (`@import"..."`) or the statement ends at EOF without a trailing semicolon.
+ */
+export function stripCssAtRuleStatements(css: string, ruleNames: readonly string[]): string {
+  const loweredNames = ruleNames.map((name) => name.toLowerCase());
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  while (i < css.length) {
+    const ch = css[i]!;
+    const next = css[i + 1];
+    if (quote) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+        if (ch === "\r" && next === "\n") {
+          out += next;
+          i += 2;
+          continue;
+        }
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "@") {
+      const matchedName = loweredNames.find((name) => {
+        const end = i + 1 + name.length;
+        return css.slice(i + 1, end).toLowerCase() === name && !isIdentChar(css[end]);
+      });
+      if (matchedName) {
+        i += 1 + matchedName.length;
+        let innerQuote: string | null = null;
+        let innerEscaped = false;
+        let parenDepth = 0;
+        while (i < css.length) {
+          const cur = css[i]!;
+          const curNext = css[i + 1];
+          if (innerQuote) {
+            if (innerEscaped) {
+              innerEscaped = false;
+              if (cur === "\r" && curNext === "\n") {
+                i += 2;
+                continue;
+              }
+            } else if (cur === "\\") {
+              innerEscaped = true;
+            } else if (cur === innerQuote || cur === "\n" || cur === "\r" || cur === "\f") {
+              innerQuote = null;
+            }
+            i++;
+            continue;
+          }
+          if (cur === '"' || cur === "'") {
+            innerQuote = cur;
+            i++;
+            continue;
+          }
+          if (cur === "(") {
+            parenDepth++;
+            i++;
+            continue;
+          }
+          if (cur === ")" && parenDepth > 0) {
+            parenDepth--;
+            i++;
+            continue;
+          }
+          if (parenDepth === 0 && cur === ";") {
+            i++;
+            break;
+          }
+          if (parenDepth === 0 && cur === "{") {
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+function unquoteCssUri(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return decodeCssEscapes(trimmed.slice(1, -1)).trim();
+  }
+  return decodeCssEscapes(trimmed).trim();
+}
+
+/**
+ * Neutralize `url(...)`, `src(...)`, `image-set(...)`, and `-webkit-image-set(...)` references
+ * whose URI fails `isAllowedUri`. Operates with quote- and parenthesis-aware scanning.
+ */
+export function sanitizeCssUrlFunctions(
+  css: string,
+  isAllowedUri: (uri: string) => boolean,
+  blockedUrlReplacement: string,
+): string {
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  while (i < css.length) {
+    const ch = css[i]!;
+    const next = css[i + 1];
+    if (quote) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+        if (ch === "\r" && next === "\n") {
+          out += next;
+          i += 2;
+          continue;
+        }
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (!isIdentChar(css[i - 1])) {
+      const rest = css.slice(i);
+      const fnMatch = rest.match(/^(url|src|-webkit-image-set|image-set)\s*\(/i);
+      if (fnMatch) {
+        const fnName = fnMatch[1]!.toLowerCase();
+        const openLen = fnMatch[0]!.length;
+        const closeIdx = findMatchingParenEnd(css, i + openLen);
+        const inner = css.slice(i + openLen, closeIdx);
+        const consumedEnd = closeIdx < css.length ? closeIdx + 1 : closeIdx;
+
+        if (fnName === "url" || fnName === "src") {
+          const uri = unquoteCssUri(inner);
+          out += isAllowedUri(uri) ? css.slice(i, consumedEnd) : blockedUrlReplacement;
+        } else {
+          const sanitizedInner = sanitizeCssUrlFunctions(inner, isAllowedUri, blockedUrlReplacement).replace(
+            /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*(?:"|$)|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*(?:'|$)/g,
+            (literal) => {
+              const closed =
+                literal.length >= 2 &&
+                ((literal.startsWith('"') && literal.endsWith('"')) ||
+                  (literal.startsWith("'") && literal.endsWith("'")));
+              if (!closed) return '"about:invalid"';
+              const uri = unquoteCssUri(literal);
+              return isAllowedUri(uri) ? literal : '"about:invalid"';
+            },
+          );
+          out += `${fnMatch[1]}(${sanitizedInner})`;
+        }
+
+        i = consumedEnd;
+        continue;
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+export interface ParsedCssRule {
+  selector: string;
+  body: string;
+}
+
+/**
+ * Split top-level CSS rules using a quote-, newline-, and brace-aware walker.
+ * Bare `;`-terminated statements (such as `@layer x;`) and stray `}` tokens reset
+ * the prelude so subsequent rules are still scoped cleanly.
+ */
+export function parseTopLevelCssRules(css: string): ParsedCssRule[] {
+  const rules: ParsedCssRule[] = [];
+  let i = 0;
+  let preludeStart = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  while (i < css.length) {
+    const ch = css[i]!;
+    const next = css[i + 1];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        if (ch === "\r" && next === "\n") {
+          i += 2;
+          continue;
+        }
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === ";" || ch === "}") {
+      preludeStart = i + 1;
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      const selector = css.slice(preludeStart, i).trim();
+      const block = findCssBlockEnd(css, i + 1);
+      const body = css.slice(i + 1, block.closed ? block.end - 1 : block.end);
+      if (selector) {
+        rules.push({ selector, body });
+      }
+      i = block.end;
+      preludeStart = block.end;
+      continue;
+    }
+    i++;
+  }
+
+  return rules;
+}
+
+/** Split a CSS declaration list on top-level `;` tokens (ignoring `;` inside strings or parentheses). */
+export function splitCssDeclarations(declarations: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < declarations.length; i++) {
+    const ch = declarations[i]!;
+    const next = declarations[i + 1];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        if (ch === "\r" && next === "\n") {
+          i++;
+        }
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === ";" && parenDepth === 0) {
+      parts.push(declarations.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < declarations.length) {
+    parts.push(declarations.slice(start));
+  }
+  return parts;
+}
+
+/** Iteratively strip `!important` (including nested constructions like `!im!importantportant`). */
+export function stripCssImportant(css: string): string {
+  let out = css;
+  let prev: string;
+  do {
+    prev = out;
+    out = out.replace(/!\s*important\b/gi, "");
+  } while (out !== prev);
+  return out;
+}
+
+const ALLOWED_DATA_URI_RE = /^data:(?:image\/|font\/|application\/(?:font|x-font))/i;
 
 /**
  * Canonicalize CSS escapes that spell a token character, so the literal-text guards in
@@ -331,27 +738,21 @@ export function canonicalizeKeywordEscapes(css: string): string {
  * THIS function rather than sanitizeChatCss, which additionally applies card-only
  * scope/theme-protection passes that would neuter a legitimate theme.
  */
-export function stripDangerousCss(css: string): string {
-  let out = stripComments(css);
+function stripDangerousCssOnce(css: string): string {
+  let out = css;
 
-  // ── Escape normalization ──
   // Canonicalize escaped keyword characters up front so every literal-text guard below sees the
   // tokens a browser would actually parse (e.g. `\75rl(` → `url(`, `po\73ition` → `position`).
   // Benign escapes in selectors (digits/punctuation) and string contents are preserved (#1989).
   out = canonicalizeKeywordEscapes(out);
 
   // ── Network exfiltration prevention ──
-  // Strip ALL url() except data: URIs for images and fonts (no external network requests).
+  // Strip ALL url()/src()/image-set() except data: URIs for images and fonts (no external network requests).
   // Allowed MIME prefixes are intentionally narrow: image/*, font/*, and the font-specific
   // application/font* and application/x-font* (no generic application/octet-stream).
-  out = out.replace(
-    /url\s*\(\s*(['"]?)\s*(?!['"]?\s*data:(?:image\/|font\/|application\/(?:font|x-font)))[^)]*\)/gi,
-    "url(about:invalid)",
-  );
-  // Strip @import (network request + CSS injection)
-  out = out.replace(/@import\b[^;]*;/gi, "");
-  // Strip @namespace
-  out = out.replace(/@namespace\b[^;]*;/gi, "");
+  out = sanitizeCssUrlFunctions(out, (uri) => ALLOWED_DATA_URI_RE.test(uri), "url(about:invalid)");
+  // Strip @import (network request + CSS injection) and @namespace, even without spaces or trailing ';'
+  out = stripCssAtRuleStatements(out, ["import", "namespace"]);
   // Keep an @font-face block only if every source is a FONT data: URI. The block must carry
   // at least one url() (an empty url() set would otherwise pass vacuously), every url() must
   // be a font data: URI, and local() sources are rejected — they reference installed fonts
@@ -364,19 +765,33 @@ export function stripDangerousCss(css: string): string {
       urls.length > 0 &&
       urls.every((u) => /url\s*\(\s*(['"]?)\s*data:(?:font\/|application\/(?:font|x-font))/i.test(u));
     const hasLocalSource = /\blocal\s*\(/i.test(block);
-    return allFontData && !hasLocalSource ? block : "";
+    return allFontData && !hasLocalSource ? block : " ";
   });
 
   // ── Script/expression injection ──
-  out = out.replace(/expression\s*\([^)]*\)/gi, "");
-  out = out.replace(/javascript\s*:/gi, "");
-  out = out.replace(/vbscript\s*:/gi, "");
-  out = out.replace(/behavior\s*:[^;]*/gi, "");
-  out = out.replace(/-moz-binding\s*:[^;]*/gi, "");
+  out = out.replace(/expression\s*\([^)]*\)/gi, " ");
+  out = out.replace(/javascript\s*:/gi, " ");
+  out = out.replace(/vbscript\s*:/gi, " ");
+  out = out.replace(/behavior\s*:[^;]*/gi, " ");
+  out = out.replace(/-moz-binding\s*:[^;]*/gi, " ");
 
   // ── History probing ──
   // Strip :visited — can detect browsing history via style differences
   out = out.replace(/:visited/gi, ":link");
+
+  return out;
+}
+
+export function stripDangerousCss(css: string): string {
+  let out = stripComments(css);
+
+  // Run to a fixed point so stripped tokens can never splice surrounding characters back into
+  // blocked directives (e.g. `ujavascript:rl(...)` or `@impjavascript:ort ...`).
+  for (let pass = 0; pass < 5; pass++) {
+    const next = stripDangerousCssOnce(out);
+    if (next === out) break;
+    out = next;
+  }
 
   return out;
 }
@@ -394,32 +809,41 @@ export function stripDangerousCss(css: string): string {
  * - Cause denial-of-service via resource-heavy rules
  */
 function sanitizeChatCss(css: string): string {
-  let out = stripDangerousCss(css);
-
-  // ── Scope escape prevention ──
-  // Strip :has() — can probe elements outside the scoped container
-  out = out.replace(/:has\s*\([^)]*\)/gi, "");
-  // Convert position:fixed to position:absolute (prevent viewport overlays)
-  out = out.replace(/position\s*:\s*fixed/gi, "position:absolute");
-
-  // ── Content injection prevention ──
-  // Allow content property with sanitized text (for decorative labels in card CSS).
-  // Strip HTML-like characters and cap length to prevent phishing/UI spoofing.
-  out = sanitizeContentDeclarations(out);
-  // Strip </style (prevent injection breakout)
-  out = out.replace(/<\/style/gi, "");
-
-  // ── Theme protection ──
-  // Strip theme token declarations
-  out = out.replace(
-    new RegExp(
-      `(${THEME_TOKEN_BLOCKLIST.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*:[^;]*;?`,
-      "gi",
-    ),
-    "",
+  const themeTokenRe = new RegExp(
+    `(${THEME_TOKEN_BLOCKLIST.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*:[^;]*;?`,
+    "gi",
   );
-  // Strip !important (prevent overriding app styles)
-  out = out.replace(/!important/gi, "");
+  let out = css;
+
+  // Iterate to a fixed point so post-guard stripping (`!important`, `:has()`, theme tokens)
+  // cannot reconstruct `url(...)`, `@import`, `position: fixed`, or blocked theme tokens.
+  for (let pass = 0; pass < 5; pass++) {
+    let next = stripDangerousCss(out);
+
+    // ── Scope escape prevention ──
+    // Strip :has() — can probe elements outside the scoped container
+    next = next.replace(/:has\s*\([^)]*\)/gi, " ");
+    // Convert position:fixed to position:absolute (prevent viewport overlays)
+    next = next.replace(/position\s*:\s*fixed/gi, "position:absolute");
+
+    // ── Content injection prevention ──
+    // Allow content property with sanitized text (for decorative labels in card CSS).
+    // Strip HTML-like characters and cap length to prevent phishing/UI spoofing.
+    next = sanitizeContentDeclarations(next);
+    // Strip </style (prevent injection breakout)
+    next = next.replace(/<\/style/gi, " ");
+
+    // ── Theme protection ──
+    // Strip theme token declarations
+    next = next.replace(themeTokenRe, " ");
+    // Strip !important (prevent overriding app styles, including nested !im!importantportant)
+    next = stripCssImportant(next);
+    // Strip </style after all passes (prevent injection breakout)
+    next = next.replace(/<\/style/gi, " ");
+
+    if (next === out) break;
+    out = next;
+  }
 
   return out;
 }
@@ -531,16 +955,9 @@ export function scopeChatCss(css: string, scopeSelector: string): string {
     });
   }
 
-  // Split into rules and scope selectors
+  // Split into rules using quote- and brace-aware parser and scope selectors
   const result: string[] = [];
-  // Simple rule-level split: find selector { ... } blocks
-  const ruleRe = /([^{}]+)\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
-  let ruleMatch: RegExpExecArray | null;
-
-  while ((ruleMatch = ruleRe.exec(sanitized)) !== null) {
-    const selector = ruleMatch[1].trim();
-    const body = ruleMatch[2];
-
+  for (const { selector, body } of parseTopLevelCssRules(sanitized)) {
     // Skip @keyframes — already namespaced, don't prefix their contents
     if (/^@keyframes\s/i.test(selector)) {
       result.push(`${selector} {${body}}`);

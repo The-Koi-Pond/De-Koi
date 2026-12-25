@@ -158,6 +158,51 @@ describe("making a trance from a chat", () => {
     expect(prompt).not.toContain("Write chapter 1");
   });
 
+  it("orders canon fanfic extras after their parent chapter and excludes side stories and orphans", async () => {
+    const { storage } = setup({
+      mode: "fanfic",
+      messages: [
+        { id: "1", chatId: "rp", role: "assistant", content: "Main chapter one.", createdAt: "2026-01-01T00:00:01Z" },
+        { id: "2", chatId: "rp", role: "assistant", content: "Main chapter two.", createdAt: "2026-01-01T00:00:02Z" },
+        {
+          id: "3",
+          chatId: "rp",
+          role: "assistant",
+          content: "Canon extra after one.",
+          extra: { fanficExtra: { parentChapter: 1, canon: true } },
+          createdAt: "2026-01-01T00:00:03Z",
+        },
+        {
+          id: "4",
+          chatId: "rp",
+          role: "assistant",
+          content: "Non-canon side story.",
+          extra: { fanficExtra: { parentChapter: 1, canon: false } },
+          createdAt: "2026-01-01T00:00:04Z",
+        },
+        {
+          id: "5",
+          chatId: "rp",
+          role: "assistant",
+          content: "Orphaned extra.",
+          extra: { fanficExtra: { parentChapter: 9, canon: true } },
+          createdAt: "2026-01-01T00:00:05Z",
+        },
+      ],
+    });
+    const { llm, requests } = llmReplying(ideasReply);
+    await startTranceFromChat({ storage, llm }, { chatId: "rp" });
+    const prompt = requests[0]!.messages.map((message) => message.content).join("\n");
+    const idxOne = prompt.indexOf("Main chapter one.");
+    const idxExtra = prompt.indexOf("Canon extra after one.");
+    const idxTwo = prompt.indexOf("Main chapter two.");
+    expect(idxOne).toBeGreaterThan(-1);
+    expect(idxExtra).toBeGreaterThan(idxOne);
+    expect(idxTwo).toBeGreaterThan(idxExtra);
+    expect(prompt).not.toContain("Non-canon side story.");
+    expect(prompt).not.toContain("Orphaned extra.");
+  });
+
   it("creates nothing when the ideas can't be drafted, and refuses chats it can't use", async () => {
     const failing = setup();
     await expect(

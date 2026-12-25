@@ -182,4 +182,49 @@ describe("CustomThemeInjector", () => {
 
     expect(executeCustomExtensionJavaScript).toHaveBeenCalledTimes(1);
   });
+
+  it("does not execute unconsented updated extension JS or CSS before async fingerprint verification completes", async () => {
+    const extension = {
+      id: "mutated-ext",
+      name: "Mutated extension",
+      description: "",
+      css: ".v1 { color: teal; }",
+      js: "console.log('v1')",
+      enabled: true,
+      installedAt: "2026-01-01T00:00:00Z",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    };
+    settingsData.extensions = [extension];
+    extensionDeviceConsentStore.grant(
+      currentRuntimeConsentScope(),
+      extension.id,
+      await extensionConsentFingerprint(extension as never),
+      { css: true, javascript: true },
+    );
+
+    await act(async () => {
+      root.render(<CustomThemeInjector />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => expect(executeCustomExtensionJavaScript).toHaveBeenCalledTimes(1));
+    expect(document.getElementById("marinara-ext-mutated-ext")?.textContent).toContain("color: teal");
+
+    const updatedExtension = {
+      ...extension,
+      css: ".v2 { color: red; }",
+      js: "console.log('unconsented-v2')",
+    };
+    settingsData.extensions = [updatedExtension];
+
+    await act(async () => {
+      root.render(<CustomThemeInjector />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(executeCustomExtensionJavaScript).toHaveBeenCalledTimes(1);
+    expect(document.getElementById("marinara-ext-mutated-ext")).toBeNull();
+  });
 });

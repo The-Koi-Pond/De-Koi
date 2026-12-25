@@ -101,6 +101,8 @@ export type DekiWorkspacePendingApproval = {
   affectedRows: number;
   validationStatus: "passed" | "blocked";
   diffPreview: DekiWorkspaceRowChange[];
+  /** Unclipped diff rows returned when `diffTruncated` is true so humans can inspect before approving. */
+  fullDiffPreview?: DekiWorkspaceRowChange[];
   diffTruncated: boolean;
 };
 

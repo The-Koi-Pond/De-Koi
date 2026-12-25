@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { getDefaultAgentPrompt } from "../../../../engine/contracts/constants/agent-prompts";
 import { BUILT_IN_AGENTS } from "../../../../engine/contracts/types/agent";
 import {
+  isLocalSidecarEmbeddingModel,
   LOCAL_SIDECAR_CONNECTION_ID,
   type LocalSidecarStatusResponse,
 } from "../../../../engine/contracts/types/sidecar";
@@ -128,14 +129,21 @@ export function LocalSidecarCard() {
   }, [agentConfigs, trackerAgents]);
 
   const hasModel = !!status?.modelDownloaded;
+  const isEmbeddingOnly = isLocalSidecarEmbeddingModel(status);
   const hasRuntime = !!status?.runtime?.installed || !!status?.config.executablePath?.trim();
   const isDownloading = status?.download?.status === "downloading";
   const isRuntimeBusy = status?.status === "downloading_runtime" || status?.status === "starting";
   const canAssignTrackers =
-    !!status && hasModel && hasRuntime && !isDownloading && !isRuntimeBusy && status.status !== "server_error";
+    !!status &&
+    hasModel &&
+    !isEmbeddingOnly &&
+    hasRuntime &&
+    !isDownloading &&
+    !isRuntimeBusy &&
+    status.status !== "server_error";
   const downloadPercent = progressPercent(status?.download?.downloaded ?? 0, status?.download?.total ?? 0);
   const modelSummary = hasModel
-    ? `${status?.modelDisplayName ?? "Model"} - GGUF${status?.modelSize ? ` - ${formatBytes(status.modelSize)}` : ""}`
+    ? `${status?.modelDisplayName ?? "Model"} - ${isEmbeddingOnly ? "Embeddings GGUF" : "GGUF"}${status?.modelSize ? ` - ${formatBytes(status.modelSize)}` : ""}`
     : statusLoadError
       ? statusLoadError
       : "Not downloaded";
@@ -195,6 +203,12 @@ export function LocalSidecarCard() {
 
   const handleAssignTrackersToLocal = async () => {
     if (assigningTrackers) return;
+    if (isEmbeddingOnly) {
+      toast.error(
+        "The active local model is embeddings-only. Switch to a chat GGUF model (such as Gemma 4) before assigning tracker agents.",
+      );
+      return;
+    }
     if (!canAssignTrackers) {
       toast.error("Finish Local Model setup and make sure the sidecar can start before assigning trackers");
       return;
@@ -401,8 +415,9 @@ export function LocalSidecarCard() {
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-sky-200">Assign local model to tracker agents</div>
                     <div className="mt-0.5 text-[0.625rem] text-[var(--muted-foreground)]">
-                      {trackerLocalCount}/{trackerAgents.length} built-in tracker agents currently point here. Partial
-                      failures are reported by agent.
+                      {isEmbeddingOnly
+                        ? "Current local model is embeddings-only (for semantic memory & lorebook search). Switch to a chat model like Gemma 4 to run tracker agents."
+                        : `${trackerLocalCount}/${trackerAgents.length} built-in tracker agents currently point here. Partial failures are reported by agent.`}
                     </div>
                   </div>
                   {assigningTrackers ? (

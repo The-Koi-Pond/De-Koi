@@ -3,7 +3,19 @@ import { isPatternSafe } from "../../shared/regex/regex-safety.js";
 const DEFAULT_REGEX_TIMEOUT_MS = 50;
 const DEFAULT_WORKER_STARTUP_TIMEOUT_MS = 250;
 const MAX_REGEX_SCAN_TEXT_LENGTH = 100_000;
-const MAX_UNTIMED_FALLBACK_TEXT_LENGTH = 10_000;
+const MAX_UNTIMED_FALLBACK_TEXT_LENGTH = 4_000;
+
+export type InterruptibleRegexRunner = (source: string, flags: string, text: string, timeoutMs: number) => boolean;
+
+let hostRegexRunner: InterruptibleRegexRunner | null = null;
+
+/**
+ * Registers a host-provided interruptible regex executor (for example, a timed
+ * Node `vm` isolate on the hosted runner where Web Workers are unavailable).
+ */
+export function registerHostRegexRunner(runner: InterruptibleRegexRunner | null): void {
+  hostRegexRunner = runner;
+}
 
 const WORKER_SOURCE = `
 self.onmessage = (event) => {
@@ -41,15 +53,22 @@ function canRunInterruptibleWorker(): boolean {
   return typeof Worker !== "undefined" && getRegexWorkerUrl() !== null;
 }
 
-function testWithBoundedUntimedFallback(regex: RegExp, text: string): boolean {
-  if (text.length > MAX_UNTIMED_FALLBACK_TEXT_LENGTH) return false;
+function testWithBoundedUntimedFallback(regex: RegExp, text: string, timeoutMs: number): boolean {
   const flags = regex.flags.replace(/[gy]/g, "");
+  if (hostRegexRunner) {
+    try {
+      return hostRegexRunner(regex.source, flags, text, timeoutMs);
+    } catch {
+      return false;
+    }
+  }
+  if (text.length > MAX_UNTIMED_FALLBACK_TEXT_LENGTH) return false;
   return new RegExp(regex.source, flags).test(text);
 }
 
 function testInWorker(regex: RegExp, text: string, timeoutMs: number, startupTimeoutMs: number): Promise<boolean> {
   const url = getRegexWorkerUrl();
-  if (!url) return Promise.resolve(testWithBoundedUntimedFallback(regex, text));
+  if (!url) return Promise.resolve(testWithBoundedUntimedFallback(regex, text, timeoutMs));
 
   return new Promise((resolve) => {
     let worker: Worker;
@@ -59,7 +78,7 @@ function testInWorker(regex: RegExp, text: string, timeoutMs: number, startupTim
     try {
       worker = new Worker(url);
     } catch {
-      resolve(testWithBoundedUntimedFallback(regex, text));
+      resolve(testWithBoundedUntimedFallback(regex, text, timeoutMs));
       return;
     }
 
@@ -73,7 +92,7 @@ function testInWorker(regex: RegExp, text: string, timeoutMs: number, startupTim
     };
 
     const fallbackAndFinish = () => {
-      finish(testWithBoundedUntimedFallback(regex, text));
+      finish(testWithBoundedUntimedFallback(regex, text, timeoutMs));
     };
 
     const startRegexTest = () => {
@@ -144,7 +163,7 @@ function createTimeoutRegexExecutor(
       return false;
     }
     if (!canRunInterruptibleWorker()) {
-      return testWithBoundedUntimedFallback(regex, text);
+      return testWithBoundedUntimedFallback(regex, text, timeoutMs);
     }
     return testInWorker(regex, text, timeoutMs, startupTimeoutMs);
   };

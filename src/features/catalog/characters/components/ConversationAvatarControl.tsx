@@ -74,7 +74,7 @@ export function ConversationAvatarControl({
       onChange(undefined);
       return;
     }
-    onChange({ mode: next, value: undefined });
+    onChange({ mode: next, value: null });
   };
 
   // Only fetch the asset list for the active mode (passing null disables the query).

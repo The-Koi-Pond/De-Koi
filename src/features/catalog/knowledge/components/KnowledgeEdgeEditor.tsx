@@ -38,7 +38,10 @@ export function KnowledgeEdgeEditor({ memoryId }: { memoryId: string }) {
   }
 
   const save = async () => {
-    const [kind, id] = holderKey.split(":", 2) as [KnowledgeHolderKind, string];
+    const colonIdx = holderKey.indexOf(":");
+    if (colonIdx <= 0) return;
+    const kind = holderKey.slice(0, colonIdx) as KnowledgeHolderKind;
+    const id = holderKey.slice(colonIdx + 1);
     if (!id) return;
     try {
       const normalizedConfidence = normalizeConfidencePercent(confidence);
@@ -153,7 +156,13 @@ export function KnowledgeEdgeEditor({ memoryId }: { memoryId: string }) {
                     <button
                       type="button"
                       aria-label="Approve proposed knowledge edge"
-                      onClick={() => void actions.approve.mutateAsync(edge.id)}
+                      onClick={() =>
+                        void actions.approve
+                          .mutateAsync(edge.id)
+                          .catch((error) =>
+                            toast.error(toUserMessage(error, { fallback: "Couldn't approve knowledge access." })),
+                          )
+                      }
                       className="rounded p-1 hover:bg-[var(--accent)]"
                     >
                       <Check size="0.8rem" />
@@ -166,10 +175,14 @@ export function KnowledgeEdgeEditor({ memoryId }: { memoryId: string }) {
                         edge.status === "proposed" ? "Reject proposed knowledge edge" : "Invalidate knowledge edge"
                       }
                       onClick={() =>
-                        void actions.invalidate.mutateAsync({
-                          edgeId: edge.id,
-                          reason: edge.status === "proposed" ? "proposal_rejected" : "user_invalidated",
-                        })
+                        void actions.invalidate
+                          .mutateAsync({
+                            edgeId: edge.id,
+                            reason: edge.status === "proposed" ? "proposal_rejected" : "user_invalidated",
+                          })
+                          .catch((error) =>
+                            toast.error(toUserMessage(error, { fallback: "Couldn't update knowledge access." })),
+                          )
                       }
                       className="rounded p-1 text-red-500 hover:bg-red-500/10"
                     >

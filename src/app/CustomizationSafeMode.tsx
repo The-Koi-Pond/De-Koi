@@ -56,7 +56,7 @@ export function CustomizationSafeMode() {
           type="button"
           onClick={() => void disableCustomizations()}
           disabled={status === "working"}
-          className="rounded-lg bg-sky-300 px-4 py-2.5 text-sm font-semibold text-slate-950 disabled:opacity-60"
+          className="rounded-lg bg-sky-300 px-4 py-2.5 text-sm font-semibold text-sky-950 disabled:opacity-60"
         >
           {status === "working" ? "Disabling customizations…" : "Disable customizations"}
         </button>

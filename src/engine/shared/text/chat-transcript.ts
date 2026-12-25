@@ -1,7 +1,7 @@
 // ──────────────────────────────────────────────
 // A chat as a plain transcript, for helpers that turn one mode's chat into another
 // ──────────────────────────────────────────────
-import { parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
+import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
 
 export interface TranscriptLine {
   role: string;
@@ -92,4 +92,52 @@ export function tranceSessionLines(metadata: unknown, names: { guide: string; li
     ...parts.map((part) => say("assistant", `${names.guide} (${part.phase})`, part.text.join(" "))),
     ...(after.length > 0 ? [say("user", names.listener, `(After the session) I ${after.join("; ")}.`)] : []),
   ];
+}
+
+const FANFIC_LEADING_HEADING = /^\s*(?:#{1,6}\s*)?(?:chapter\s+\d+[^\n]*|#{1,6}\s+[^\n]+)\n+/i;
+
+/**
+ * A fanfic's canon chapters in reading order (main chapters followed by their prefix-normalized canon extras,
+ * excluding non-canon side stories and orphaned extras). Lives in shared transcript helpers so other modes never
+ * import fanfic internals directly.
+ */
+export function fanficCanonChapterLines(messages: readonly JsonRecord[]): TranscriptLine[] {
+  const mains: Array<{ mainNumber: number; content: string }> = [];
+  const linked: Array<{ parentChapter: number; canon: boolean; content: string }> = [];
+
+  for (const message of messages) {
+    if (readString(message.role) !== "assistant") continue;
+    const content = readString(message.content).replace(FANFIC_LEADING_HEADING, "").trim();
+    const rawExtra = parseRecord(message.extra).fanficExtra;
+    if (isRecord(rawExtra)) {
+      const parent = rawExtra.parentChapter;
+      if (typeof parent === "number" && Number.isInteger(parent) && parent > 0) {
+        linked.push({ parentChapter: parent, canon: rawExtra.canon === true, content });
+        continue;
+      }
+    }
+    mains.push({ mainNumber: mains.length + 1, content });
+  }
+
+  const canonChains = new Map<number, Array<{ canon: boolean; content: string }>>();
+  for (const entry of linked) {
+    if (entry.parentChapter > mains.length) continue;
+    const chain = canonChains.get(entry.parentChapter) ?? [];
+    const canon = entry.canon && (chain.at(-1)?.canon ?? true);
+    chain.push({ canon, content: entry.content });
+    canonChains.set(entry.parentChapter, chain);
+  }
+
+  const lines: TranscriptLine[] = [];
+  for (const main of mains) {
+    if (main.content) {
+      lines.push({ role: "assistant", name: "Chapter", content: main.content, note: false });
+    }
+    for (const extra of canonChains.get(main.mainNumber) ?? []) {
+      if (extra.canon && extra.content) {
+        lines.push({ role: "assistant", name: "Chapter", content: extra.content, note: false });
+      }
+    }
+  }
+  return lines;
 }

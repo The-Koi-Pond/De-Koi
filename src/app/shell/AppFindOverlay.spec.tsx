@@ -61,4 +61,28 @@ describe("AppFindOverlay", () => {
 
     expect(treeWalkerSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("does not hijack Enter pressed in another textarea while Find is open and stops Escape propagation", async () => {
+    const textarea = document.createElement("textarea");
+    document.body.appendChild(textarea);
+
+    await renderOverlay();
+    await openFind();
+
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    textarea.dispatchEvent(enterEvent);
+    expect(enterEvent.defaultPrevented).toBe(false);
+
+    const documentEscape = vi.fn();
+    document.addEventListener("keydown", documentEscape);
+    try {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(documentEscape).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", documentEscape);
+      textarea.remove();
+    }
+  });
 });

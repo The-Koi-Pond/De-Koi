@@ -49,6 +49,11 @@ function cspPolicyErrors(csp, label) {
     return [`${label} must be an enforced directive map, not null or a free-form value`];
   }
   const errors = [];
+  for (const directive of Object.keys(csp)) {
+    if (!(directive in REQUIRED_CSP_SOURCES)) {
+      errors.push(`${label} contains unreviewed directive ${directive}`);
+    }
+  }
   for (const [directive, required] of Object.entries(REQUIRED_CSP_SOURCES)) {
     const sources = directiveSources(csp, directive);
     if (sources.includes("*")) errors.push(`${label}.${directive} must not allow wildcard sources`);
@@ -165,6 +170,14 @@ function selfTest() {
     "app.security.csp",
   );
   if (!wildcardErrors.some((error) => error.includes("wildcard sources"))) throw new Error("missing wildcard check");
+
+  const extraDirectiveErrors = cspPolicyErrors(
+    { ...REQUIRED_CSP_SOURCES, "script-src-elem": ["'self'", "'unsafe-inline'"] },
+    "app.security.csp",
+  );
+  if (!extraDirectiveErrors.some((error) => error.includes("unreviewed directive script-src-elem"))) {
+    throw new Error("missing unreviewed directive check");
+  }
 
   if (noUpdaterErrors({ plugins: { updater: {} }, bundle: { createUpdaterArtifacts: true } }).length !== 2) {
     throw new Error("missing base/pre-alpha updater check");

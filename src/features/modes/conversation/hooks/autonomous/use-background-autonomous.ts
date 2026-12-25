@@ -147,6 +147,14 @@ export function useBackgroundAutonomousPolling() {
                 // Only notify if the generation actually produced a message
                 if (!receivedTokens) return;
 
+                if (useChatStore.getState().activeChatId === chat.id) {
+                  qc.invalidateQueries({ queryKey: chatKeys.messages(chat.id) });
+                  qc.invalidateQueries({ queryKey: chatKeys.detail(chat.id) });
+                  qc.invalidateQueries({ queryKey: chatKeys.list() });
+                  invalidateCharacterCollectionQueries(qc);
+                  return;
+                }
+
                 // Reset + refetch messages so the cache has fresh data when the
                 // user navigates to this chat. Without this, TanStack Query
                 // would show stale cached data (missing the new message) until
@@ -206,6 +214,9 @@ export function useBackgroundAutonomousPolling() {
                   recordAssistantActivity(chat.id);
                 }
                 if (controller) releaseChatGenerationController(chat.id, controller);
+                if (useChatStore.getState().streamingChatId === chat.id) {
+                  useChatStore.getState().setStreaming(false, chat.id);
+                }
                 clearGenerationInProgress(chat.id, lockedAt);
                 generatingForRef.current.delete(chat.id);
               }

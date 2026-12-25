@@ -272,4 +272,18 @@ describe("recursion flags", () => {
 
     expect(result).toEqual([]);
   });
+
+  it("fails closed when numeric gt/lt activation conditions compare non-numeric values", async () => {
+    const guarded = entry({
+      id: "numeric-cond",
+      keys: ["ancient gate"],
+      activationConditions: [{ field: "temperature", operator: "gt", value: "20" }],
+    });
+
+    const result = await scanForActivatedEntries(chat, [guarded], {
+      gameState: { temperature: "cold" },
+    });
+
+    expect(result).toEqual([]);
+  });
 });

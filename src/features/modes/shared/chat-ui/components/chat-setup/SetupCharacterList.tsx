@@ -67,7 +67,10 @@ export function SetupCharacterList({
     [results.data, selectedSet, terms],
   );
 
-  const libraryRows = (searching ? library.data : results.data) ?? [];
+  const libraryRows = useMemo(
+    () => (searching ? library.data : results.data) ?? [],
+    [searching, library.data, results.data],
+  );
   // A starter already in the library (added earlier, maybe renamed back) isn't offered again.
   const remainingStarters = useMemo(() => {
     if (!starters) return undefined;

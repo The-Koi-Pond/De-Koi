@@ -87,4 +87,68 @@ describe("LocalSidecarCard", () => {
     expect(localSidecarApi.status).toHaveBeenCalledTimes(1);
     expect(toast.error).not.toHaveBeenCalled();
   });
+
+  it("disables tracker assignment and labels embeddings-only presets clearly", async () => {
+    vi.mocked(localSidecarApi.status).mockResolvedValue({
+      id: "sidecar:local",
+      status: "ready",
+      configured: true,
+      enabled: true,
+      ready: true,
+      baseUrl: "http://127.0.0.1:8080/v1",
+      logPath: null,
+      startupError: null,
+      modelDownloaded: true,
+      modelDisplayName: "BGE Small Embeddings (Q8_0)",
+      modelSize: 36_000_000,
+      platform: "win32",
+      arch: "x64",
+      curatedModels: [],
+      download: null,
+      runtime: {
+        installed: true,
+        build: "b5000",
+        variant: "vulkan",
+        backend: "llama_cpp",
+        source: "bundled",
+        systemPath: null,
+        serverPath: "/tmp/llama-server",
+      },
+      config: {
+        enabled: true,
+        executablePath: null,
+        modelPath: "/models/bge-small-en-v1.5-q8_0.gguf",
+        model: "local-sidecar",
+        contextSize: 8192,
+        maxTokens: 4096,
+        temperature: 0.3,
+        topP: 0.95,
+        topK: 64,
+        gpuLayers: -1,
+        quantization: "embed_bge_small_q8",
+        customModelRepo: null,
+        runtimePreference: "auto",
+      },
+    });
+
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(
+        <QueryClientProvider client={queryClient!}>
+          <LocalSidecarCard />
+        </QueryClientProvider>,
+      );
+    });
+    await flushAsyncWork();
+
+    expect(container!.textContent).toContain("Embeddings GGUF");
+    const expandButton = container!.querySelector<HTMLButtonElement>('button[title="Expand"]')!;
+    act(() => expandButton.click());
+
+    const assignButton = Array.from(container!.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Assign local model to tracker agents"),
+    );
+    expect(assignButton?.disabled).toBe(true);
+    expect(container!.textContent).toContain("embeddings-only");
+  });
 });

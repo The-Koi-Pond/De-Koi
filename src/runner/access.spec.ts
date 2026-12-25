@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { checkRunnerAccess, RUNNER_AUTHORIZE_PATH, type RunnerAccessRequest } from "./access";
+import type http from "node:http";
+import { checkRunnerAccess, RUNNER_AUTHORIZE_PATH, runnerAccessRequest, type RunnerAccessRequest } from "./access";
 
 const access: RunnerAccessRequest = {
   peer: "172.18.0.3",
@@ -32,6 +33,30 @@ describe("asking de-koi-server who may use the runner", () => {
     expect(String(url)).toBe(`http://127.0.0.1:8787${RUNNER_AUTHORIZE_PATH}`);
     expect(init?.headers).toMatchObject({ authorization: "Basic cnVubmVy" });
     expect(JSON.parse(String(init?.body))).toEqual(access);
+  });
+
+  it("forwards x-admin-secret and preserves the isAdmin verdict from de-koi-server", async () => {
+    const req = {
+      method: "POST",
+      socket: { remoteAddress: "172.18.0.3" },
+      rawHeaders: ["X-Admin-Secret", "top-secret", "Cookie", "ignored=1", "X-Marinara-CSRF", "1"],
+    } as unknown as http.IncomingMessage;
+
+    expect(runnerAccessRequest(req)).toEqual({
+      peer: "172.18.0.3",
+      method: "POST",
+      headers: [
+        ["x-admin-secret", "top-secret"],
+        ["x-marinara-csrf", "1"],
+      ],
+    });
+
+    await expect(
+      checkRunnerAccess("http://127.0.0.1:8787", null, access, answering(200, { allowed: true, isAdmin: false })),
+    ).resolves.toEqual({ allowed: true, isAdmin: false });
+    await expect(
+      checkRunnerAccess("http://127.0.0.1:8787", null, access, answering(200, { allowed: true, isAdmin: true })),
+    ).resolves.toEqual({ allowed: true, isAdmin: true });
   });
 
   it("passes on de-koi-server's refusal", async () => {

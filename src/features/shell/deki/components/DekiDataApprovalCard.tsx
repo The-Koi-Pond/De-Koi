@@ -175,19 +175,28 @@ export function DekiDataApprovalCard({
   const expiryLabel = pendingApproval ? dekiApprovalExpiryLabel(pendingApproval.expiresAt, now) : null;
   // A pending approval past its expiry is shown as expired, never as actionable.
   const pending = pendingApproval && expiryLabel !== null ? pendingApproval : null;
+  const [showFullDiff, setShowFullDiff] = useState(false);
+  useEffect(() => {
+    setShowFullDiff(false);
+  }, [pending?.id]);
+  const hasFullDiff = Boolean(pending?.diffTruncated && pending.fullDiffPreview && pending.fullDiffPreview.length > 0);
   const command = parseDekiDataCommand(entry.command);
-  const preview = pending?.diffPreview ?? [];
+  const preview = showFullDiff && hasFullDiff ? (pending?.fullDiffPreview ?? []) : (pending?.diffPreview ?? []);
   const primary = preview[0];
-  const alsoDeleted = preview.slice(1).filter((row) => row.action === "delete");
-  const alsoChanged = preview.slice(1).filter((row) => row.action !== "delete");
+  const sideEffects = preview.length > 1 ? preview.slice(1) : (pending?.diffPreview ?? []).slice(1);
+  const alsoDeleted = sideEffects.filter((row) => row.action === "delete");
+  const alsoChanged = sideEffects.filter((row) => row.action !== "delete");
   const primaryRows = useMemo(
     () =>
       primary && primary.action !== "delete" ? orderDekiDiffRowsForReading(createDekiRowChangeDiffRows(primary)) : [],
     [primary],
   );
   const deletedFields = useMemo(
-    () => (primary && primary.action === "delete" ? createDekiDeletePreviewFields(primary) : []),
-    [primary],
+    () =>
+      primary && primary.action === "delete"
+        ? createDekiDeletePreviewFields(primary, { unclipped: showFullDiff && hasFullDiff })
+        : [],
+    [hasFullDiff, primary, showFullDiff],
   );
   const outcome = dekiApprovalOutcome(entry.status, !!pending, availability);
   const destructive = command.action === "delete";
@@ -258,7 +267,12 @@ export function DekiDataApprovalCard({
           </div>
           {destructive ? (
             deletedFields.length > 0 ? (
-              <dl className="grid max-h-80 gap-2 overflow-auto border-l-2 border-red-400/60 px-2.5 py-2.5">
+              <dl
+                className={cn(
+                  "grid gap-2 overflow-auto border-l-2 border-red-400/60 px-2.5 py-2.5",
+                  showFullDiff ? "max-h-[32rem]" : "max-h-80",
+                )}
+              >
                 {deletedFields.map((field) => (
                   <div key={field.label} className="grid gap-0.5">
                     <dt className="text-[0.6875rem] font-semibold text-[var(--muted-foreground)]">
@@ -274,7 +288,7 @@ export function DekiDataApprovalCard({
               <div className="px-2.5 py-3 text-[0.6875rem] text-[var(--muted-foreground)]">No field preview.</div>
             )
           ) : primaryRows.length > 0 ? (
-            <div className="max-h-80 overflow-auto">
+            <div className={cn("overflow-auto", showFullDiff ? "max-h-[32rem]" : "max-h-80")}>
               {primaryRows.map((row) => (
                 <DekiActionDiffRowView key={row.path} row={row} />
               ))}
@@ -285,8 +299,23 @@ export function DekiDataApprovalCard({
           <SideEffectRows title="Also deleted" tone="text-red-400" rows={alsoDeleted} />
           <SideEffectRows title="Also changed" tone="text-amber-500" rows={alsoChanged} />
           {pending.diffTruncated && (
-            <div className="border-t border-[var(--border)]/70 px-2.5 py-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
-              …and more rows; the counts above include every row.
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)]/70 px-2.5 py-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+              <span>
+                {hasFullDiff
+                  ? showFullDiff
+                    ? "Showing full unclipped change."
+                    : "Preview clipped — inspect the full change before approving."
+                  : "…and more rows; the counts above include every row."}
+              </span>
+              {hasFullDiff && (
+                <button
+                  type="button"
+                  onClick={() => setShowFullDiff((current) => !current)}
+                  className="font-semibold text-[var(--primary)] hover:underline"
+                >
+                  {showFullDiff ? "Show compact preview" : "Show full unclipped change"}
+                </button>
+              )}
             </div>
           )}
         </div>

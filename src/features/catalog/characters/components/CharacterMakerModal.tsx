@@ -3,6 +3,7 @@
 // Streams character generation and lets user review/edit before saving.
 // ──────────────────────────────────────────────
 import { useState, useRef, useCallback } from "react";
+import { toast } from "sonner";
 import { Modal } from "../../../../shared/components/ui/Modal";
 import { useConnections } from "../../connections/index";
 import { useCharacterGroups, useCreateCharacter, useUpdateGroup } from "../hooks/use-characters";
@@ -163,27 +164,36 @@ export function CharacterMakerModal({ open, onClose }: Props) {
       const result = await createCharacter.mutateAsync(characterData);
       const charId = (result as { id: string })?.id;
 
+      const followUpErrors: string[] = [];
       if (charId && targetGroupId) {
-        const group = groups.find((entry) => entry.id === targetGroupId);
-        const characterIds = Array.from(new Set([...(group?.characterIds ?? []), charId]));
-        await updateGroup.mutateAsync({ id: targetGroupId, characterIds });
+        try {
+          const group = groups.find((entry) => entry.id === targetGroupId);
+          const characterIds = Array.from(new Set([...(group?.characterIds ?? []), charId]));
+          await updateGroup.mutateAsync({ id: targetGroupId, characterIds });
+        } catch (err) {
+          followUpErrors.push(toUserMessage(err, { fallback: "couldn't add to group" }));
+        }
       }
 
       if (charId && targetLorebookId) {
-        await createLorebookEntry.mutateAsync({
-          lorebookId: targetLorebookId,
-          name: finalName,
-          content: characterLorebookContent(generated, finalName),
-          description: generated.description ?? generated.personality ?? "",
-          keys: nameKeywords(finalName),
-          secondaryKeys: savedTags,
-          enabled: true,
-          tag: "character",
-          characterFilterMode: "include",
-          characterFilterIds: [charId],
-          additionalMatchingSources: ["character_name", "character_description", "character_tags"],
-          order: 100,
-        });
+        try {
+          await createLorebookEntry.mutateAsync({
+            lorebookId: targetLorebookId,
+            name: finalName,
+            content: characterLorebookContent(generated, finalName),
+            description: generated.description ?? generated.personality ?? "",
+            keys: nameKeywords(finalName),
+            secondaryKeys: savedTags,
+            enabled: true,
+            tag: "character",
+            characterFilterMode: "include",
+            characterFilterIds: [charId],
+            additionalMatchingSources: ["character_name", "character_description", "character_tags"],
+            order: 100,
+          });
+        } catch (err) {
+          followUpErrors.push(toUserMessage(err, { fallback: "couldn't add lorebook entry" }));
+        }
       }
 
       onClose();
@@ -204,6 +214,11 @@ export function CharacterMakerModal({ open, onClose }: Props) {
       if (charId) {
         openCharacterDetail(charId);
       }
+      if (followUpErrors.length > 0) {
+        toast.warning(`Character created, but ${followUpErrors.join("; ")}.`);
+      }
+    } catch (err) {
+      setError(toUserMessage(err, { fallback: "Couldn't save character. Try again." }));
     } finally {
       setSaving(false);
     }

@@ -32,6 +32,7 @@ import {
   normalizeRequestTimeoutMs,
   TTS_SOURCE_DEFAULTS,
   TTS_SOURCE_OPTIONS,
+  urlOriginKey,
   type TTSSaveStatus,
   type TTSVoiceOption,
 } from "./tts-config-helpers";
@@ -78,6 +79,7 @@ export function TTSConfigCard() {
   const [npcDefaultMaleVoices, setNpcDefaultMaleVoices] = useState<string[]>([]);
   const [npcDefaultFemaleVoices, setNpcDefaultFemaleVoices] = useState<string[]>([]);
   const [requestTimeoutMs, setRequestTimeoutMs] = useState(DEFAULT_REQUEST_TIMEOUT_MS);
+  const [requestTimeoutInput, setRequestTimeoutInput] = useState(String(DEFAULT_REQUEST_TIMEOUT_MS));
   const [speed, setSpeed] = useState(1);
   const [elevenLabsStability, setElevenLabsStability] = useState(0.5);
   const [elevenLabsLanguageCode, setElevenLabsLanguageCode] = useState("");
@@ -97,9 +99,16 @@ export function TTSConfigCard() {
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSavePayloadRef = useRef<TTSConfig | null>(null);
+  const inFlightSaveCountRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const updateConfigRef = useRef(updateConfig);
+  updateConfigRef.current = updateConfig;
 
   useEffect(() => {
     if (!savedConfig) return;
+    if (saveTimerRef.current !== null || inFlightSaveCountRef.current > 0) return;
     const nextSource: TTSSource = savedConfig.source ?? "openai";
     const defaults = TTS_SOURCE_DEFAULTS[nextSource];
 
@@ -118,7 +127,9 @@ export function TTSConfigCard() {
     setNpcDefaultVoicesEnabled(savedConfig.npcDefaultVoicesEnabled ?? false);
     setNpcDefaultMaleVoices(savedConfig.npcDefaultMaleVoices ?? []);
     setNpcDefaultFemaleVoices(savedConfig.npcDefaultFemaleVoices ?? []);
-    setRequestTimeoutMs(normalizeRequestTimeoutMs(savedConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+    const normalizedTimeout = normalizeRequestTimeoutMs(savedConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    setRequestTimeoutMs(normalizedTimeout);
+    setRequestTimeoutInput(String(normalizedTimeout));
     setSpeed(savedConfig.speed ?? 1);
     setElevenLabsStability(savedConfig.elevenLabsStability ?? 0.5);
     setElevenLabsLanguageCode(savedConfig.elevenLabsLanguageCode ?? "");
@@ -131,7 +142,9 @@ export function TTSConfigCard() {
     setSpeechInputProvider(savedConfig.speechInputProvider ?? false);
     setVoiceCallThinkingSounds(savedConfig.voiceCallThinkingSounds ?? true);
     setSttModel(savedConfig.sttModel ?? "");
-    setSaveStatus("idle");
+    if (savedResetTimerRef.current === null) {
+      setSaveStatus("idle");
+    }
   }, [savedConfig]);
 
   useEffect(() => {
@@ -144,19 +157,34 @@ export function TTSConfigCard() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      if (savedResetTimerRef.current) clearTimeout(savedResetTimerRef.current);
+      mountedRef.current = false;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        const pending = pendingSavePayloadRef.current;
+        pendingSavePayloadRef.current = null;
+        if (pending) {
+          void Promise.resolve(updateConfigRef.current.mutateAsync(pending)).catch(() => undefined);
+        }
+      }
+      if (savedResetTimerRef.current) {
+        clearTimeout(savedResetTimerRef.current);
+        savedResetTimerRef.current = null;
+      }
     };
   }, []);
 
-  const voices = useMemo(() => voicesData?.voices ?? [], [voicesData]);
+  // Ignore cached voices from a previous provider while a source switch is still saving.
+  const activeVoicesData = source === savedSource ? voicesData : undefined;
+  const voices = useMemo(() => activeVoicesData?.voices ?? [], [activeVoicesData]);
   const voiceOptions: TTSVoiceOption[] = useMemo(
-    () => voicesData?.voiceOptions ?? voices.map((id) => ({ id, name: id })),
-    [voicesData, voices],
+    () => activeVoicesData?.voiceOptions ?? voices.map((id) => ({ id, name: id })),
+    [activeVoicesData, voices],
   );
-  const voicesFromProvider = voicesData?.fromProvider ?? false;
-  const voicesProviderError = voicesData?.providerError;
+  const voicesFromProvider = activeVoicesData?.fromProvider ?? false;
+  const voicesProviderError = activeVoicesData?.providerError;
 
   const characterOptions = useMemo(() => buildCharacterOptions(characterSummaries), [characterSummaries]);
 
@@ -214,16 +242,27 @@ export function TTSConfigCard() {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    pendingSavePayloadRef.current = null;
     if (savedResetTimerRef.current) {
       clearTimeout(savedResetTimerRef.current);
       savedResetTimerRef.current = null;
     }
 
+    const seq = ++saveSeqRef.current;
+    inFlightSaveCountRef.current += 1;
     setSaveStatus("saving");
-    await updateConfig.mutateAsync(payload);
+    try {
+      await updateConfig.mutateAsync(payload);
+    } finally {
+      inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+    }
+    if (!mountedRef.current || seq !== saveSeqRef.current) return;
     setSaveStatus("saved");
     savedResetTimerRef.current = setTimeout(() => {
-      setSaveStatus((current) => (current === "saved" ? "idle" : current));
+      savedResetTimerRef.current = null;
+      if (mountedRef.current) {
+        setSaveStatus((current) => (current === "saved" ? "idle" : current));
+      }
     }, 2_000);
   };
 
@@ -232,12 +271,19 @@ export function TTSConfigCard() {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    if (savedResetTimerRef.current) {
+      clearTimeout(savedResetTimerRef.current);
+      savedResetTimerRef.current = null;
+    }
     setSaveStatus("idle");
     setPreviewError(null);
     const payload = buildPayload(overrides);
+    pendingSavePayloadRef.current = payload;
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
+      pendingSavePayloadRef.current = null;
       void saveNow(payload).catch(() => {
+        if (!mountedRef.current) return;
         setSaveStatus("error");
         toast.error("Couldn't save the voice settings. Try again.");
       });
@@ -246,7 +292,7 @@ export function TTSConfigCard() {
 
   const handleSourceChange = (nextSource: TTSSource) => {
     const defaults = TTS_SOURCE_DEFAULTS[nextSource];
-    const nextApiKey = apiKey === TTS_API_KEY_MASK ? "" : apiKey;
+    const nextApiKey = "";
 
     setSource(nextSource);
     setBaseUrl(defaults.baseUrl);
@@ -343,15 +389,15 @@ export function TTSConfigCard() {
 
   const previewVoice =
     voiceMode === "per-character" ? (voiceAssignments.find((item) => item.voice)?.voice ?? voice) : voice;
-  const previewDisabled = !enabled || ttsState === "loading" || (source === "elevenlabs" && !previewVoice);
-  const previewTitle =
-    source === "elevenlabs" && !previewVoice
+  const isStoppingPreview = ttsState === "playing" || ttsState === "loading";
+  const previewDisabled = !enabled || (!isStoppingPreview && source === "elevenlabs" && !previewVoice);
+  const previewTitle = isStoppingPreview
+    ? "Stop preview"
+    : source === "elevenlabs" && !previewVoice
       ? "Select an ElevenLabs voice first"
       : !enabled
         ? "Enable TTS first"
-        : ttsState === "playing" || ttsState === "loading"
-          ? "Stop preview"
-          : "Preview voice";
+        : "Preview voice";
 
   const handlePreview = async () => {
     if (ttsState === "playing" || ttsState === "loading") {
@@ -473,8 +519,17 @@ export function TTSConfigCard() {
                 placeholder={selectedSource.baseUrl}
                 onChange={(event) => {
                   const nextValue = event.target.value;
+                  const savedOrigin = urlOriginKey(savedConfig?.baseUrl ?? selectedSource.baseUrl);
+                  const nextOrigin = urlOriginKey(nextValue);
+                  const clearMaskedKey =
+                    apiKey === TTS_API_KEY_MASK && savedOrigin !== null && nextOrigin !== savedOrigin;
                   setBaseUrl(nextValue);
-                  scheduleSave({ baseUrl: nextValue });
+                  if (clearMaskedKey) {
+                    setApiKey("");
+                    scheduleSave({ baseUrl: nextValue, apiKey: "" });
+                  } else {
+                    scheduleSave({ baseUrl: nextValue });
+                  }
                 }}
                 className={cn(TTS_INPUT_CLASS, "pl-8 font-mono")}
               />
@@ -611,11 +666,25 @@ export function TTSConfigCard() {
               min={MIN_REQUEST_TIMEOUT_MS}
               max={MAX_REQUEST_TIMEOUT_MS}
               step={1000}
-              value={requestTimeoutMs}
+              value={requestTimeoutInput}
               onChange={(event) => {
-                const normalized = normalizeRequestTimeoutMs(event.target.valueAsNumber);
+                const raw = event.target.value;
+                setRequestTimeoutInput(raw);
+                if (raw.trim() === "") return;
+                const parsed = Number(raw);
+                if (!Number.isFinite(parsed)) return;
+                const normalized = normalizeRequestTimeoutMs(parsed);
                 setRequestTimeoutMs(normalized);
                 scheduleSave({ requestTimeoutMs: normalized });
+              }}
+              onBlur={() => {
+                const parsed = requestTimeoutInput.trim() === "" ? Number.NaN : Number(requestTimeoutInput);
+                const normalized = normalizeRequestTimeoutMs(parsed);
+                setRequestTimeoutInput(String(normalized));
+                if (normalized !== requestTimeoutMs) {
+                  setRequestTimeoutMs(normalized);
+                  scheduleSave({ requestTimeoutMs: normalized });
+                }
               }}
               className={TTS_INPUT_CLASS}
             />
@@ -826,9 +895,9 @@ export function TTSConfigCard() {
                     value={narratorVoice}
                     placeholder="alba or a voice URL/path"
                     onChange={(event) => {
-                      const nextVoice = event.target.value.trim();
+                      const nextVoice = event.target.value;
                       setNarratorVoice(nextVoice);
-                      scheduleSave({ narratorVoice: nextVoice });
+                      scheduleSave({ narratorVoice: nextVoice.trim() });
                     }}
                     className={TTS_INPUT_CLASS}
                   />
@@ -838,9 +907,9 @@ export function TTSConfigCard() {
                     value={narratorVoice}
                     disabled={fetchingVoices || voiceOptions.length === 0}
                     onChange={(event) => {
-                      const nextVoice = event.target.value.trim();
+                      const nextVoice = event.target.value;
                       setNarratorVoice(nextVoice);
-                      scheduleSave({ narratorVoice: nextVoice });
+                      scheduleSave({ narratorVoice: nextVoice.trim() });
                     }}
                     className={TTS_INPUT_CLASS}
                   >

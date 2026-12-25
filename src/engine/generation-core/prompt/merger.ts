@@ -1,17 +1,26 @@
 import type { ChatMLMessage } from "../../contracts/types/prompt";
 
-function logicalSegments(message: ChatMLMessage) {
-  return message.contextSegments?.length
-    ? message.contextSegments.map((segment) => ({ ...segment }))
-    : [
-        {
-          role: message.role,
-          content: message.content,
-          ...(message.contextKind ? { contextKind: message.contextKind } : {}),
-          ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
-          ...(message.displayName ? { displayName: message.displayName } : {}),
-        },
-      ];
+export function promptContextSegments(message: ChatMLMessage, renderedContent = message.content) {
+  if (message.contextSegments?.length && renderedContent === message.content) {
+    const cloned = message.contextSegments.map((segment) => ({
+      ...segment,
+      ...(segment.images?.length ? { images: [...segment.images] } : {}),
+    }));
+    if (message.images?.length && !cloned.some((segment) => segment.images?.length)) {
+      cloned[cloned.length - 1] = { ...cloned[cloned.length - 1]!, images: [...message.images] };
+    }
+    return cloned;
+  }
+  return [
+    {
+      role: message.role,
+      content: renderedContent,
+      ...(message.images?.length ? { images: [...message.images] } : {}),
+      ...(message.contextKind ? { contextKind: message.contextKind } : {}),
+      ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
+      ...(message.displayName ? { displayName: message.displayName } : {}),
+    },
+  ];
 }
 
 export function mergePromptContextKind(
@@ -49,8 +58,8 @@ export function mergeAdjacentMessages(messages: ChatMLMessage[]): ChatMLMessage[
   let current: ChatMLMessage | null = null;
 
   for (const msg of messages) {
-    // Skip empty messages
-    if (!msg.content.trim()) continue;
+    // Skip messages with neither text nor images
+    if (!msg.content.trim() && !msg.images?.length) continue;
 
     if (current && canMergePromptMessages(current, msg)) {
       // Same role — merge
@@ -59,15 +68,17 @@ export function mergeAdjacentMessages(messages: ChatMLMessage[]): ChatMLMessage[
       // Prefer the later message's providerMetadata (most recent thought signature)
       const mergedMeta: Record<string, unknown> | undefined = msg.providerMetadata ?? current.providerMetadata;
       const mergedContextKind = mergePromptContextKind(current.contextKind, msg.contextKind);
+      const mergedContent: string =
+        current.content && msg.content ? current.content + "\n\n" + msg.content : current.content || msg.content;
       current = {
         role: current.role,
-        content: current.content + "\n\n" + msg.content,
+        content: mergedContent,
         ...(mergedContextKind ? { contextKind: mergedContextKind } : {}),
         name: current.name,
         ...(current.characterId ? { characterId: current.characterId } : {}),
         ...(mergedImages ? { images: mergedImages } : {}),
         ...(mergedMeta ? { providerMetadata: mergedMeta } : {}),
-        contextSegments: [...logicalSegments(current), ...logicalSegments(msg)],
+        contextSegments: [...promptContextSegments(current), ...promptContextSegments(msg)],
       };
     } else {
       // Different role — push current and start new accumulator
@@ -106,7 +117,7 @@ export function squashLeadingSystemMessages(messages: ChatMLMessage[]): ChatMLMe
       .map((m) => m.contextKind)
       .filter(Boolean),
   );
-  const contextSegments = messages.slice(0, systemEnd).flatMap(logicalSegments);
+  const contextSegments = messages.slice(0, systemEnd).flatMap((message) => promptContextSegments(message));
 
   return [
     {

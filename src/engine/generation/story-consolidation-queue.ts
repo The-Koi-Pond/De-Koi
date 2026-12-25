@@ -117,9 +117,13 @@ function storyPayload(memory: CanonicalMemoryRecord): StoryProjectionPayload | n
 
 async function storyMemories(storage: StorageGateway, chatId: string): Promise<CanonicalMemoryRecord[]> {
   if (!storage.queryMemories) return [];
-  return (await storage.queryMemories({ scope: { kind: "chat", id: chatId }, includeInactive: true })).filter(
-    isStoryProjection,
-  );
+  return (
+    await storage.queryMemories({
+      scope: { kind: "chat", id: chatId },
+      includeInactive: true,
+      epistemicPolicyVersion: 1,
+    })
+  ).filter(isStoryProjection);
 }
 
 function coveredMessageIds(memories: CanonicalMemoryRecord[]): Set<string> {

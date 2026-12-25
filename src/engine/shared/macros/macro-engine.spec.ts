@@ -75,4 +75,18 @@ describe("SillyTavern macros", () => {
   it("formats {{isodate}} as a calendar date", () => {
     expect(resolveMacros("{{isodate}}", { ...ctx, timeZone: "UTC" })).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   });
+
+  it("preserves regex replacement metacharacters like $& and $' in substituted values", () => {
+    const dollarCtx: MacroContext = {
+      ...ctx,
+      user: "Alice $& Co",
+      char: "Bob $' Jr",
+      lastMessage: "Costs $& per $` item",
+      variables: { price: "$&100" },
+    };
+
+    expect(resolveMacros("{{user}} / {{char}} / {{lastMessage}} / {{getvar::price}}", dollarCtx)).toBe(
+      "Alice $& Co / Bob $' Jr / Costs $& per $` item / $&100",
+    );
+  });
 });

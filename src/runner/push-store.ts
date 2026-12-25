@@ -6,7 +6,14 @@
 // so a crash never leaves half a file.
 import fs from "node:fs";
 import path from "node:path";
-import { generateVapidKeys, sendPush, type PushResult, type PushSubscription, type VapidKeys } from "./web-push";
+import {
+  generateVapidKeys,
+  isAllowedPushEndpointUrl,
+  sendPush,
+  type PushResult,
+  type PushSubscription,
+  type VapidKeys,
+} from "./web-push";
 
 export interface StoredSubscription extends PushSubscription {
   label: string;
@@ -24,7 +31,7 @@ const MAX_SUBSCRIPTIONS = 20;
 function isSubscription(value: unknown): value is PushSubscription {
   if (!value || typeof value !== "object") return false;
   const record = value as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
-  if (typeof record.endpoint !== "string" || !/^https:\/\//.test(record.endpoint)) return false;
+  if (typeof record.endpoint !== "string" || !isAllowedPushEndpointUrl(record.endpoint)) return false;
   return typeof record.keys?.p256dh === "string" && typeof record.keys?.auth === "string";
 }
 

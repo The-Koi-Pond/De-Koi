@@ -145,7 +145,7 @@ export function CharacterDetailView({
               <button
                 type="button"
                 onClick={onDownloadPng}
-                disabled={downloading || !card.picture}
+                disabled={downloading || open.status === "loading" || !card.picture}
                 aria-describedby={card.picture ? undefined : noPictureId}
                 className={`${actionClass} border border-[var(--border)] text-[var(--foreground)] hover:bg-[var(--accent)]`}
               >

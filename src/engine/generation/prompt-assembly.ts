@@ -19,6 +19,7 @@ import {
   canMergePromptMessages,
   mergeAdjacentMessages,
   mergePromptContextKind,
+  promptContextSegments,
   squashLeadingSystemMessages,
 } from "../generation-core/prompt/merger";
 import { applyRegexScriptsToPromptMessages } from "../generation-core/regex/regex-application";
@@ -3610,21 +3611,6 @@ function shouldMergeSameRolePromptMessage(
   return canMergePromptMessages(previous, { ...message, role: effectiveRole });
 }
 
-function promptContextSegments(message: ChatMLMessage, renderedContent = message.content) {
-  if (message.contextSegments?.length && renderedContent === message.content) {
-    return message.contextSegments.map((segment) => ({ ...segment }));
-  }
-  return [
-    {
-      role: message.role,
-      content: renderedContent,
-      ...(message.contextKind ? { contextKind: message.contextKind } : {}),
-      ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
-      ...(message.displayName ? { displayName: message.displayName } : {}),
-    },
-  ];
-}
-
 function mergeIntoPreviousPromptMessage(previous: ChatMLMessage, message: ChatMLMessage): void {
   const mergedSegments = [...promptContextSegments(previous), ...promptContextSegments(message)];
   previous.content += "\n\n" + message.content;
@@ -4063,7 +4049,18 @@ export function collapseToSingleUserMessage(messages: ChatMLMessage[]): ChatMLMe
     .map((segment) => segment.content)
     .filter((part) => part.trim())
     .join("\n\n");
-  return content ? [{ role: "user", content, contextKind: "prompt", contextSegments: segments }] : [];
+  const images = segments.flatMap((segment) => segment.images ?? []);
+  return content || images.length > 0
+    ? [
+        {
+          role: "user",
+          content,
+          contextKind: "prompt",
+          contextSegments: segments,
+          ...(images.length > 0 ? { images } : {}),
+        },
+      ]
+    : [];
 }
 
 function previewMessagesForPrompt(messages: ChatMLMessage[]): ChatMLMessage[] {

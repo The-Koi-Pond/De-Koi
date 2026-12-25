@@ -63,9 +63,15 @@ function Invoke-External {
   }
 
   if ($Capture) {
-    $output = & $FilePath @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $text = ($output | Out-String).Trim()
+    $previousErrorAction = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      $output = & $FilePath @Arguments 2>&1
+      $exitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousErrorAction
+    }
+    $text = (($output | ForEach-Object { "$_" }) -join [Environment]::NewLine).Trim()
 
     if ($exitCode -ne 0 -and -not $AllowFailure) {
       if ($text) {

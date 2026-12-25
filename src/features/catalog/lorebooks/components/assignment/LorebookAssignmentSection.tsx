@@ -138,11 +138,15 @@ export function LorebookAssignmentSection({ ownerType, ownerId, ownerName }: Lor
   const saveAssignment = async () => {
     if (!draft || !selectedLorebook || !ownerId) return;
 
+    if (draft.mode === "specific" && draftEligibleChatIds.length === 0) return;
+    const eligibleChatIdSet = new Set(eligibleChats.map((chat) => chat.id));
+    const untouchedOtherOwnerChatIds = normalizeLorebookScope(selectedLorebook.scope).chatIds.filter(
+      (chatId) => !eligibleChatIdSet.has(chatId),
+    );
     const nextScope: LorebookScope = {
       mode: draft.mode,
-      chatIds: draft.mode === "specific" ? draftEligibleChatIds : [],
+      chatIds: draft.mode === "specific" ? uniqueIds([...untouchedOtherOwnerChatIds, ...draftEligibleChatIds]) : [],
     };
-    if (nextScope.mode === "specific" && nextScope.chatIds.length === 0) return;
     const nextOwnerIds = uniqueIds([...getOwnerIds(selectedLorebook, ownerType), ownerId]);
 
     try {

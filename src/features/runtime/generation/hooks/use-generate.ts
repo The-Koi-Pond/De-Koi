@@ -986,7 +986,8 @@ function shouldCacheLiveAgentResult(result: AgentResult, options: AgentResultEff
 }
 
 // The engine already saved it as the chat's background (only if the chat had none); show it here too.
-function showBackgroundChoice(_chatId: string, chosen: string) {
+function showBackgroundChoice(chatId: string, chosen: string) {
+  if (useChatStore.getState().activeChatId !== chatId) return;
   const url = chatBackgroundMetadataToUrl(chosen);
   if (url) useUIStore.getState().setChatBackground(url);
 }
@@ -1018,19 +1019,21 @@ export async function generateAndApplyBackgroundRequest(
   });
 }
 
-function applyQuestUpdates(rawData: unknown, autoRemoveFullyCompleted: boolean) {
+function applyQuestUpdates(chatId: string, rawData: unknown, autoRemoveFullyCompleted: boolean) {
+  if (useChatStore.getState().activeChatId !== chatId) return;
   const current = useTrackerStateStore.getState().current;
+  if (!current || current.chatId !== chatId) return;
   const { playerStats, changed } = applyQuestUpdatesToPlayerStats(
-    current?.playerStats,
+    current.playerStats,
     parseMaybeRecord(rawData).updates,
     { autoRemoveFullyCompleted },
   );
   if (!changed) return;
 
   useTrackerStateStore.getState().setTrackerState({
-    ...(current ?? ({} as never)),
+    ...current,
     playerStats,
-  } as never);
+  });
 }
 
 function createEmptyPlayerStats(): PlayerStats {
@@ -1177,6 +1180,12 @@ function parsePresentCharacters(
     .filter((character): character is PresentCharacter => !!character);
 }
 
+function resolveBasePlayerStats(chatId: string, previousWorldState?: TrackerState | null): PlayerStats {
+  const current = useTrackerStateStore.getState().current;
+  const existing = previousWorldState?.playerStats ?? (current?.chatId === chatId ? current.playerStats : null);
+  return { ...(existing ?? createEmptyPlayerStats()) };
+}
+
 function gameStatePatchFromAgentResult(
   result: AgentResult,
   chatId: string,
@@ -1199,9 +1208,7 @@ function gameStatePatchFromAgentResult(
   }
 
   if (result.agentType === "persona-stats" || result.type === "persona_stats_update") {
-    const current = useTrackerStateStore.getState().current;
-    const existingPlayerStats = current?.chatId === chatId ? current.playerStats : null;
-    const playerStats: PlayerStats = { ...(existingPlayerStats ?? createEmptyPlayerStats()) };
+    const playerStats = resolveBasePlayerStats(chatId, previousWorldState);
     if (Object.prototype.hasOwnProperty.call(data, "status")) playerStats.status = readString(data.status).trim();
     if (Array.isArray(data.inventory)) {
       playerStats.inventory = data.inventory.map(parseInventoryItem).filter((item): item is InventoryItem => !!item);
@@ -1214,9 +1221,7 @@ function gameStatePatchFromAgentResult(
   }
 
   if (result.agentType === "custom-tracker" || result.type === "custom_tracker_update") {
-    const current = useTrackerStateStore.getState().current;
-    const existingPlayerStats = current?.chatId === chatId ? current.playerStats : null;
-    const playerStats: PlayerStats = { ...(existingPlayerStats ?? createEmptyPlayerStats()) };
+    const playerStats = resolveBasePlayerStats(chatId, previousWorldState);
     if (Array.isArray(data.fields)) {
       const agentFields = data.fields
         .map(parseCustomTrackerField)
@@ -1231,16 +1236,30 @@ function gameStatePatchFromAgentResult(
 
 async function applyTrackerResultToTrackerState(queryClient: QueryClient, chatId: string, result: AgentResult) {
   const store = useTrackerStateStore.getState();
-  const previous = store.current?.chatId === chatId ? store.current : createEmptyTrackerState(chatId);
+  const needsExistingPlayerStats =
+    result.agentType === "persona-stats" ||
+    result.type === "persona_stats_update" ||
+    result.agentType === "custom-tracker" ||
+    result.type === "custom_tracker_update";
+  let previous: TrackerState;
+  if (store.current?.chatId === chatId) {
+    previous = store.current;
+  } else if (needsExistingPlayerStats) {
+    previous = (await worldStateApi.get(chatId).catch(() => null)) ?? createEmptyTrackerState(chatId);
+  } else {
+    previous = createEmptyTrackerState(chatId);
+  }
   const patch = gameStatePatchFromAgentResult(result, chatId, cachedPersonaSnapshot(queryClient, chatId), previous);
   if (!patch) return;
 
-  const visiblePatch = preserveManualWorldStatePatch(previous, patch);
-  store.setTrackerState({ ...previous, ...visiblePatch } as TrackerState);
+  if (useChatStore.getState().activeChatId === chatId) {
+    const visiblePatch = preserveManualWorldStatePatch(previous, patch);
+    useTrackerStateStore.getState().setTrackerState({ ...previous, ...visiblePatch } as TrackerState);
+  }
 
   try {
     const saved = await worldStateApi.patch(chatId, { ...patch, targetVisible: false });
-    if (useTrackerStateStore.getState().current?.chatId === chatId) {
+    if (useChatStore.getState().activeChatId === chatId) {
       useTrackerStateStore.getState().setTrackerState(saved);
     }
   } catch (error) {
@@ -1357,7 +1376,8 @@ async function applyAgentResultEffects(
       toast.error(errorMessage(error));
     });
   }
-  if (result.agentType === "quest") applyQuestUpdates(result.data, options.autoRemoveFullyCompletedQuests === true);
+  if (result.agentType === "quest")
+    applyQuestUpdates(chatId, result.data, options.autoRemoveFullyCompletedQuests === true);
   if (!options.skipTrackerSync) await applyTrackerResultToTrackerState(queryClient, chatId, result);
 }
 

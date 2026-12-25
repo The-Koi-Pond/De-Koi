@@ -84,7 +84,8 @@ function areConversationMessagePropsEqual(prev: ConversationMessageProps, next: 
     prev.bubbleGroupPosition === next.bubbleGroupPosition &&
     prev.originalContent === next.originalContent &&
     prev.typingLabel === next.typingLabel &&
-    prev.showInlineReasoning === next.showInlineReasoning
+    prev.showInlineReasoning === next.showInlineReasoning &&
+    prev.blockExternalImages === next.blockExternalImages
   );
 }
 
@@ -130,6 +131,7 @@ export const ConversationMessage = memo(function ConversationMessage({
   originalContent,
   typingLabel,
   showInlineReasoning = false,
+  blockExternalImages = false,
 }: ConversationMessageProps) {
   const [editing, setEditing] = useState(false);
   const cardCssId = editing || suppressCardCss ? undefined : (message.characterId ?? undefined);
@@ -656,6 +658,7 @@ export const ConversationMessage = memo(function ConversationMessage({
     regenerateGuidedClass,
     thinking,
     showInlineReasoning,
+    blockExternalImages,
     generationReplay,
     memoryCapture,
     generationInterrupted: extra.generationInterrupted ?? null,

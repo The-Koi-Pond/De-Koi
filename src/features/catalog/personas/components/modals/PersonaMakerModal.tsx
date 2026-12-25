@@ -118,6 +118,8 @@ export function PersonaMakerModal({ open, onClose }: Props) {
       if (personaId) {
         openPersonaDetail(personaId);
       }
+    } catch (err) {
+      setError(toUserMessage(err, { fallback: "Couldn't save persona. Try again." }));
     } finally {
       setSaving(false);
     }

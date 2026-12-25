@@ -310,6 +310,8 @@ export async function generateConversationSchedules(
     };
     if (Object.keys(newSchedules).length > 0) {
       nextMeta.characterSchedules = newSchedules;
+    } else if ("characterSchedules" in freshMeta) {
+      nextMeta.characterSchedules = null;
     } else {
       delete nextMeta.characterSchedules;
     }
@@ -529,6 +531,9 @@ function normalizeConversationRoutine(
     !!sleep || busy.length > 0 || freeish.length > 0 || !!replyStyle || !!checkInStyle || !!socialEnergy.reason;
   if (!hasReadableRoutine) return null;
 
+  const idleResponseDelayMinutes = numberOrNull(record.idleResponseDelayMinutes);
+  const dndResponseDelayMinutes = numberOrNull(record.dndResponseDelayMinutes);
+
   return {
     weekStart,
     generatedAt,
@@ -539,6 +544,12 @@ function normalizeConversationRoutine(
     checkInStyle,
     socialEnergy,
     inactivityThresholdMinutes: Math.max(15, Math.min(360, numberOrNull(record.inactivityThresholdMinutes) ?? 120)),
+    ...(idleResponseDelayMinutes !== null
+      ? { idleResponseDelayMinutes: Math.max(0, Math.min(120, idleResponseDelayMinutes)) }
+      : {}),
+    ...(dndResponseDelayMinutes !== null
+      ? { dndResponseDelayMinutes: Math.max(0, Math.min(120, dndResponseDelayMinutes)) }
+      : {}),
     talkativeness: Math.max(0, Math.min(100, numberOrNull(record.talkativeness) ?? 50)),
   };
 }
@@ -1439,7 +1450,13 @@ async function syncGeneratedAvailabilityToOtherChats(
         characterRoutines: chatRoutines,
         scheduleWeekStart: getMonday().toISOString(),
       };
-      if (Object.keys(chatSchedules).length > 0) nextMeta.characterSchedules = chatSchedules;
+      if (Object.keys(chatSchedules).length > 0) {
+        nextMeta.characterSchedules = chatSchedules;
+      } else if ("characterSchedules" in meta) {
+        nextMeta.characterSchedules = null;
+      } else {
+        delete nextMeta.characterSchedules;
+      }
       await storage.patchChatMetadata(chatId, nextMeta);
     }
   }

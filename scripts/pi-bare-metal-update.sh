@@ -87,12 +87,16 @@ trap cleanup EXIT
 
 package_file="$tmp_dir/de-koi-pi-bare-metal.tar.gz"
 case "$package_source" in
-  http://*|https://*)
+  http://*)
+    echo "Plaintext http:// package URLs are not allowed; use an https:// URL or a local file path." >&2
+    exit 1
+    ;;
+  https://*)
     if ! command -v curl >/dev/null 2>&1; then
       echo "curl is required to download $package_source" >&2
       exit 1
     fi
-    curl -fL "$package_source" -o "$package_file"
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 "$package_source" -o "$package_file"
     ;;
   *)
     if [ ! -f "$package_source" ]; then
@@ -175,7 +179,7 @@ done
 
 extract_dir="$tmp_dir/extract"
 mkdir -p "$extract_dir"
-tar -xzf "$package_file" -C "$extract_dir"
+tar --no-same-owner --no-same-permissions -xzf "$package_file" -C "$extract_dir"
 extracted_top_levels="$(find "$extract_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
 extracted_top_level_count="$(printf '%s\n' "$extracted_top_levels" | sed '/^$/d' | wc -l | tr -d ' ')"
 if [ "$extracted_top_level_count" != "1" ] || [ "$extracted_top_levels" != "$package_name" ]; then
@@ -234,7 +238,11 @@ if [ -f "$env_file" ] && [ "$refresh_env" != true ]; then
   existing_cors="$(awk -F= '$1 == "CORS_ORIGINS" { print substr($0, index($0, "=") + 1) }' "$env_file")"
   existing_csrf="$(awk -F= '$1 == "CSRF_TRUSTED_ORIGINS" { print substr($0, index($0, "=") + 1) }' "$env_file")"
   existing_managed_origin="$(awk -F= '$1 == "DE_KOI_MANAGED_PUBLIC_ORIGIN" { print substr($0, index($0, "=") + 1) }' "$env_file")"
-  if [ -z "$existing_managed_origin" ] && { [ -n "$existing_cors" ] || [ -n "$existing_csrf" ]; }; then
+  has_managed_origin_key=false
+  if grep -q '^DE_KOI_MANAGED_PUBLIC_ORIGIN=' "$env_file"; then
+    has_managed_origin_key=true
+  fi
+  if [ "$has_managed_origin_key" != true ] && { [ -n "$existing_cors" ] || [ -n "$existing_csrf" ]; }; then
     if [ -n "$public_origin" ] && [ "$existing_cors" = "$cors_origin" ] && [ "$existing_csrf" = "$csrf_origin" ]; then
       refresh_env=true
     else
@@ -242,13 +250,11 @@ if [ -f "$env_file" ] && [ "$refresh_env" != true ]; then
       echo "Rerun with --refresh-env and DE_KOI_PUBLIC_ORIGIN set to the current browser URL to backfill the managed origin contract while preserving secrets." >&2
       exit 1
     fi
-  fi
-  if [ -z "$public_origin" ] && [ -n "$existing_managed_origin" ]; then
+  elif [ -z "$public_origin" ] && [ -n "$existing_managed_origin" ]; then
     echo "Existing runtime env was configured with DE_KOI_PUBLIC_ORIGIN=$existing_managed_origin." >&2
     echo "Set DE_KOI_PUBLIC_ORIGIN on this run, or run with --refresh-env to intentionally update managed origin settings." >&2
     exit 1
-  fi
-  if [ -n "$public_origin" ] && { [ "$existing_cors" != "$cors_origin" ] || [ "$existing_csrf" != "$csrf_origin" ] || [ "$existing_managed_origin" != "$public_origin" ]; }; then
+  elif [ -n "$public_origin" ] && { [ "$existing_cors" != "$cors_origin" ] || [ "$existing_csrf" != "$csrf_origin" ] || [ "$existing_managed_origin" != "$public_origin" ]; }; then
     echo "Existing runtime env origin differs from DE_KOI_PUBLIC_ORIGIN." >&2
     echo "Run again with --refresh-env to update CORS_ORIGINS and CSRF_TRUSTED_ORIGINS while preserving secrets." >&2
     exit 1

@@ -808,6 +808,75 @@ describe("DekiSurface message retry actions", () => {
       { onEvent: expect.any(Function) },
     );
   });
+
+  it("does not restore declined chat access requests as active grants from history", async () => {
+    const declinedActionMessage = {
+      ...assistantMessage,
+      id: "deki-assistant-chat-declined",
+      action: {
+        type: "request_chat_access" as const,
+        scope: {
+          type: "character" as const,
+          characterId: "char-makima",
+          characterName: "Makima",
+        },
+        window: {
+          messageCount: 50,
+        },
+        label: "Read Makima chats",
+      },
+      actionApplication: {
+        status: "applied" as const,
+        appliedAt: "2026-06-25T12:00:02.000Z",
+        resultId: "chat-access-declined",
+      },
+    };
+    const followUpMessage = {
+      ...assistantMessage,
+      id: "deki-assistant-follow-up-declined",
+      content: "Okay, skipping chat history.",
+      createdAt: "2026-06-25T12:00:03.000Z",
+    };
+    vi.mocked(dekiApi.history.get).mockResolvedValue({
+      session: {
+        id: "session-1",
+        title: "Help",
+        messages: [userMessage, declinedActionMessage, followUpMessage],
+        compaction: EMPTY_DEKI_COMPACTION,
+        createdAt: "2026-06-25T12:00:00.000Z",
+        updatedAt: "2026-06-25T12:00:03.000Z",
+      },
+      messages: [userMessage, declinedActionMessage, followUpMessage],
+      compaction: EMPTY_DEKI_COMPACTION,
+    });
+
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(
+        <QueryClientProvider client={queryClient!}>
+          <DekiSurface sessionId="session-1" />
+        </QueryClientProvider>,
+      );
+    });
+    await tick();
+
+    const regenerateButton = container!.querySelector<HTMLButtonElement>('button[title="Regenerate"]');
+    expect(regenerateButton).not.toBeNull();
+
+    await act(async () => {
+      regenerateButton!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(runDekiEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        chatAccessGrants: [],
+      }),
+      dekiApi,
+      { onEvent: expect.any(Function) },
+    );
+  });
 });
 
 describe("DekiSurface concurrent sessions", () => {

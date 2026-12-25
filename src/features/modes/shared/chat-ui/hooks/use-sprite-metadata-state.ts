@@ -86,10 +86,16 @@ export function useSpriteMetadataState({ chat, chatMeta, messages }: UseSpriteMe
 
   useEffect(() => {
     return () => {
-      if (expressionSaveTimer.current) clearTimeout(expressionSaveTimer.current);
-      if (spritePlacementSaveTimer.current) clearTimeout(spritePlacementSaveTimer.current);
+      if (expressionSaveTimer.current) {
+        clearTimeout(expressionSaveTimer.current);
+        expressionSaveTimer.current = null;
+      }
+      if (spritePlacementSaveTimer.current) {
+        clearTimeout(spritePlacementSaveTimer.current);
+        spritePlacementSaveTimer.current = null;
+      }
     };
-  }, []);
+  }, [chat?.id]);
 
   const persistSpriteExpressions = useCallback(
     (expressions: Record<string, string>) => {
@@ -109,14 +115,16 @@ export function useSpriteMetadataState({ chat, chatMeta, messages }: UseSpriteMe
   const handleExpressionChange = useCallback(
     (characterId: string, expression: string, options?: { immediate?: boolean }) => {
       if (!chat?.id) return;
-      pendingExpressions.current = { ...pendingExpressions.current, [characterId]: expression };
+      const snapshot = { ...pendingExpressions.current, [characterId]: expression };
+      pendingExpressions.current = snapshot;
       if (expressionSaveTimer.current) clearTimeout(expressionSaveTimer.current);
       if (options?.immediate) {
-        persistSpriteExpressions(pendingExpressions.current);
+        persistSpriteExpressions(snapshot);
         return;
       }
       expressionSaveTimer.current = setTimeout(() => {
-        persistSpriteExpressions(pendingExpressions.current);
+        expressionSaveTimer.current = null;
+        persistSpriteExpressions(snapshot);
       }, 1000);
     },
     [chat?.id, persistSpriteExpressions],
@@ -125,10 +133,13 @@ export function useSpriteMetadataState({ chat, chatMeta, messages }: UseSpriteMe
   const handleSpritePlacementChange = useCallback(
     (characterId: string, placement: SpritePlacement) => {
       if (!chat?.id) return;
-      pendingSpritePlacements.current = { ...pendingSpritePlacements.current, [characterId]: placement };
+      const targetChatId = chat.id;
+      const snapshot = { ...pendingSpritePlacements.current, [characterId]: placement };
+      pendingSpritePlacements.current = snapshot;
       if (spritePlacementSaveTimer.current) clearTimeout(spritePlacementSaveTimer.current);
       spritePlacementSaveTimer.current = setTimeout(() => {
-        updateMeta.mutate({ id: chat.id, spritePlacements: pendingSpritePlacements.current });
+        spritePlacementSaveTimer.current = null;
+        updateMeta.mutate({ id: targetChatId, spritePlacements: snapshot });
       }, 250);
     },
     [chat?.id, updateMeta],

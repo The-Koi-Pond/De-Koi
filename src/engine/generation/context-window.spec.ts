@@ -191,4 +191,21 @@ describe("fitLlmRequestToContextWindow", () => {
       "Generation context exceeds the selected model window; reduce required prompt sections or choose a larger-context model.",
     );
   });
+
+  it("accounts for segment images during packing and does not re-attach dropped segment images", () => {
+    const mergedUser = message("user", "old photo\n\ncurrent text", "history", {
+      images: ["data:image/png;base64,OLD_IMAGE"],
+      contextSegments: [
+        { role: "user", content: "old photo", contextKind: "optional", images: ["data:image/png;base64,OLD_IMAGE"] },
+        { role: "user", content: "current text", contextKind: "prompt" },
+      ],
+    });
+    const messages = [message("system", "Core ".repeat(40), "prompt"), mergedUser];
+
+    const result = fitLlmRequestToContextWindow(messages, { maxTokens: 400 }, { maxContext: 1_000 });
+    const rebuiltUser = result.messages.find((entry) => entry.role === "user");
+
+    expect(rebuiltUser?.content).toBe("current text");
+    expect(rebuiltUser?.images).toBeUndefined();
+  });
 });

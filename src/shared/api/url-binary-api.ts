@@ -84,6 +84,14 @@ async function loadRemoteRuntimeAsset(
 
 export const urlBinaryApi = {
   load: async (url: string, fallbackMimeType = "application/octet-stream"): Promise<Blob> => {
+    if (url.startsWith("blob:")) {
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`Blob URL returned ${response.status}`);
+      }
+      const blob = await response.blob();
+      return blob.type ? blob : new Blob([blob], { type: fallbackMimeType });
+    }
     const runtimeAsset = remoteRuntimeAssetRequest(url);
     if (runtimeAsset) return loadRemoteRuntimeAsset(runtimeAsset, fallbackMimeType);
     const response = await invokeTauri<unknown>("load_url_binary", {

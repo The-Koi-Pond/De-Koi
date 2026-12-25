@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
 set -eu
+umask 077
 
 # One-command HTTPS for a VDS: Caddy in front of de-koi-web with a real certificate and a login on the whole
 # site. Phone notifications and voice input need an https:// page.
@@ -47,7 +48,11 @@ origin="https://$domain"
 [ "$https_port" = "443" ] || origin="$origin:$https_port"
 
 [ -f "$env_file" ] || : >"$env_file"
-[ -f "$env_file.bak-before-https" ] || cp "$env_file" "$env_file.bak-before-https"
+chmod 600 "$env_file" 2>/dev/null || true
+if [ ! -f "$env_file.bak-before-https" ]; then
+  cp "$env_file" "$env_file.bak-before-https"
+  chmod 600 "$env_file.bak-before-https" 2>/dev/null || true
+fi
 
 # Prints a .env value with surrounding quotes removed (empty when missing).
 get_env() {
@@ -59,10 +64,12 @@ get_env() {
     }' "$env_file"
 }
 
-# Sets KEY to VALUE in .env (replacing an existing line, or appending one). VALUE is written as-is.
+# Sets KEY to VALUE in .env (replacing an existing line, or appending one). VALUE is passed via env so secrets
+# do not show up in awk's process argv.
 set_env() {
   tmp="$env_file.tmp.$$"
-  awk -v key="$1" -v line="$1=$2" '
+  DE_KOI_SET_ENV_KEY="$1" DE_KOI_SET_ENV_VAL="$2" awk '
+    BEGIN { key = ENVIRON["DE_KOI_SET_ENV_KEY"]; line = key "=" ENVIRON["DE_KOI_SET_ENV_VAL"] }
     index($0, key "=") == 1 { if (!done) print line; done = 1; next }
     { print }
     END { if (!done) print line }' "$env_file" >"$tmp"
@@ -115,7 +122,7 @@ set_env DE_KOI_CADDY_PASSWORD_HASH "'$hash'"
 chmod 600 "$env_file" 2>/dev/null || true
 
 echo "Starting De-Koi with HTTPS at $origin/ ..."
-set -- -f docker-compose.vds.yml -f docker-compose.vds.https.yml
+set -- --env-file "$env_file" -f docker-compose.vds.yml -f docker-compose.vds.https.yml
 docker compose "$@" pull
 docker compose "$@" up -d
 docker compose "$@" ps
@@ -131,18 +138,25 @@ check() {
     --resolve "$domain:$https_port:127.0.0.1" "$@")" || true
   echo "${code:-000}"
 }
+check_auth() {
+  # Pass credentials via stdin (-K -) so BASIC_AUTH_PASS never appears in process argv.
+  escaped_pass="$(printf '%s' "$pass" | sed 's/\\/\\\\/g')"
+  code="$(printf 'user = "%s:%s"\n' "$user" "$escaped_pass" | curl -s $insecure -K - -o /dev/null -w "%{http_code}" --max-time 20 \
+    --resolve "$domain:$https_port:127.0.0.1" "$@")" || true
+  echo "${code:-000}"
+}
 if ! command -v curl >/dev/null 2>&1; then
   echo "curl is not installed; open $origin/ to check it."
   exit 0
 fi
 attempt=0
-until [ "$(check -u "$user:$pass" "$origin/")" = "200" ]; do
+until [ "$(check_auth "$origin/")" = "200" ]; do
   attempt=$((attempt + 1))
   [ "$attempt" -lt 30 ] || fail "$origin/ is not answering yet. Check that DNS points here, ports 80/443 are open, and 'docker logs de-koi-caddy'."
   sleep 4
 done
 [ "$(check "$origin/")" = "401" ] || fail "$origin/ answered without the login. Check deploy/vds/Caddyfile."
-api="$(check -u "$user:$pass" "$origin/api/characters")"
+api="$(check_auth "$origin/api/characters")"
 case "$api" in
   401|403) fail "$origin/api/ refused the login ($api). BASIC_AUTH_USER/BASIC_AUTH_PASS must match on both Caddy and the server." ;;
   000|5*) fail "$origin/api/ did not answer properly ($api)." ;;

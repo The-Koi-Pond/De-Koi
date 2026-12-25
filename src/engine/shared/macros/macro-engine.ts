@@ -243,7 +243,7 @@ function resolveTerminalCharacterFieldValue(
   if (CHARACTER_FIELD_MACRO_PATTERN.test(value)) return "";
   return resolveConditionalBlocks(value, macroContextForCharacterProfile(profile, baseContext)).replace(
     /\{\{char(?:Name)?\}\}/gi,
-    profile.name,
+    () => profile.name,
   );
 }
 
@@ -341,7 +341,7 @@ function resolveCharacterScopedMacros(
     { characterFieldDepth: depth },
   );
   return scoped
-    .replace(/\{\{char(?:Name)?\}\}/gi, profile.name)
+    .replace(/\{\{char(?:Name)?\}\}/gi, () => profile.name)
     .replace(/\{\{description\}\}/gi, () => resolveCharacterFieldValue(profile, "description", depth, baseContext))
     .replace(/\{\{personality\}\}/gi, () => resolveCharacterFieldValue(profile, "personality", depth, baseContext))
     .replace(/\{\{backstory\}\}/gi, () => resolveCharacterFieldValue(profile, "backstory", depth, baseContext))
@@ -1021,13 +1021,13 @@ function resolveMacrosWithState(
   );
 
   // ── Static substitutions ──
-  result = result.replace(/\{\{user(?:Name)?\}\}/gi, ctx.user);
-  result = result.replace(/\{\{persona\}\}/gi, personaText);
+  result = result.replace(/\{\{user(?:Name)?\}\}/gi, () => ctx.user);
+  result = result.replace(/\{\{persona\}\}/gi, () => personaText);
   result = result.replace(/\{\{char(?:Name)?\}\}/gi, () => deferredCharacterReplacement("char", ctx, options, state));
-  result = result.replace(/\{\{characters\}\}/gi, ctx.characters.join(", "));
-  result = result.replace(/\{\{input\}\}/gi, ctx.lastInput ?? "");
-  result = result.replace(/\{\{model\}\}/gi, ctx.model ?? "");
-  result = result.replace(/\{\{chatId\}\}/gi, ctx.chatId ?? "");
+  result = result.replace(/\{\{characters\}\}/gi, () => ctx.characters.join(", "));
+  result = result.replace(/\{\{input\}\}/gi, () => ctx.lastInput ?? "");
+  result = result.replace(/\{\{model\}\}/gi, () => ctx.model ?? "");
+  result = result.replace(/\{\{chatId\}\}/gi, () => ctx.chatId ?? "");
 
   // ── SillyTavern chat and card macros ──
   result = result.replace(/\{\{lastMessage\}\}/gi, () => ctx.lastMessage ?? "");

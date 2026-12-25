@@ -11,8 +11,14 @@ function emitDiscoveryEvent(detail: DiscoveryAppEventDetail) {
 }
 
 const DESTINATION_MODES: Partial<Record<DiscoveryChatDestination, readonly DiscoveryMode[]>> = {
+  "chat-settings": ["conversation", "roleplay"],
+  "chat-settings-prompt-preset": ["conversation", "roleplay"],
+  "chat-settings-continuity": ["conversation", "roleplay"],
+  "chat-settings-agents": ["conversation", "roleplay"],
   "chat-settings-workflow-profile": ["roleplay"],
   "slash-commands": ["conversation", "roleplay"],
+  "prompt-inspector": ["conversation", "roleplay"],
+  "message-actions": ["conversation", "roleplay"],
   "roleplay-context": ["roleplay"],
 };
 
@@ -69,6 +75,18 @@ export type DiscoveryActionOutcome =
   { status: "handled" } | { status: "blocked"; message: string; fallback: DiscoveryAction };
 
 export function resolveDiscoveryAction(action: DiscoveryAction): DiscoveryActionOutcome {
+  if (action.type === "show-active-chat") {
+    const { activeChatId, activeChat } = useChatStore.getState();
+    if (!activeChatId || !activeChat) {
+      return {
+        status: "blocked",
+        message: "Open a chat first to jump back to it.",
+        fallback: { type: "open-chat-list", label: "Choose a chat" },
+      };
+    }
+    return { status: "handled" };
+  }
+
   if (action.type !== "open-chat-destination") return { status: "handled" };
 
   const { activeChatId, activeChat } = useChatStore.getState();

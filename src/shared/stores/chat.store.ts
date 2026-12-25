@@ -333,9 +333,17 @@ export const useChatStore = create<ChatState>()(
       }),
 
     setStreaming: (streaming, chatId) =>
-      set({
-        isStreaming: streaming,
-        streamingChatId: streaming ? (chatId ?? null) : null,
+      set((state) => {
+        if (streaming) {
+          if (chatId && state.activeChatId && state.activeChatId !== chatId) {
+            return state;
+          }
+          return { isStreaming: true, streamingChatId: chatId ?? state.activeChatId ?? null };
+        }
+        if (chatId && state.streamingChatId && state.streamingChatId !== chatId) {
+          return state;
+        }
+        return { isStreaming: false, streamingChatId: null };
       }),
     setAssistantPhase: (chatId, phase) =>
       set((state) => {
@@ -360,9 +368,9 @@ export const useChatStore = create<ChatState>()(
       }),
     stopGeneration: () => {
       const { activeChatId, streamingChatId, abortControllers } = useChatStore.getState();
-      const targetChatId = streamingChatId ?? activeChatId;
-      if (targetChatId) {
-        const ctrl = abortControllers.get(targetChatId);
+      for (const candidate of [activeChatId, streamingChatId]) {
+        if (!candidate) continue;
+        const ctrl = abortControllers.get(candidate);
         if (ctrl) {
           ctrl.abort();
           return;
@@ -728,6 +736,9 @@ export const useChatStore = create<ChatState>()(
       }),
 
     reset: () => {
+      for (const controller of get().abortControllers.values()) {
+        controller.abort();
+      }
       set({
         activeChatId: null,
         activeChat: null,

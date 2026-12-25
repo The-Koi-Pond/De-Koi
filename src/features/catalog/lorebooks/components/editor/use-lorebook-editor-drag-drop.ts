@@ -190,20 +190,14 @@ export function useLorebookEditorDragDrop({
         const ids = sourceList.map((entry) => entry.id);
         ids.splice(sourceIdx, 1);
         ids.splice(insertAt, 0, moved.id);
-        void Promise.resolve(onReorderEntries({ lorebookId, entryIds: ids, folderId: sourceContainer })).catch(() => {
-          /* mutation errors surface through React Query */
-        });
+        onReorderEntries({ lorebookId, entryIds: ids, folderId: sourceContainer });
         return;
       }
 
       const targetIds = (entriesByContainer.get(targetContainer) ?? []).map((entry) => entry.id);
       const insertAt = Math.max(0, Math.min(targetIdx, targetIds.length));
       targetIds.splice(insertAt, 0, moved.id);
-      void Promise.resolve(onReorderEntries({ lorebookId, entryIds: targetIds, folderId: targetContainer })).catch(
-        () => {
-          /* mutation errors surface through React Query */
-        },
-      );
+      onReorderEntries({ lorebookId, entryIds: targetIds, folderId: targetContainer });
     },
     [
       canReorderEntries,

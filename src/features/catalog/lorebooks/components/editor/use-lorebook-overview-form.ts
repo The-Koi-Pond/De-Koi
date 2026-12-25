@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import type { Lorebook, LorebookCategory } from "../../../../../engine/contracts/types/lorebook";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { readBoolFlag } from "./lorebook-editor-utils";
 
 type UpdateLorebook = (input: { id: string } & Record<string, unknown>) => Promise<unknown>;
@@ -188,6 +190,10 @@ export function useLorebookOverviewForm({
       if (dirtyVersionRef.current === saveVersion && snapshotsEqual(formSnapshotRef.current, saveSnapshot)) {
         setLorebookDirty(false);
       }
+      return true;
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't save lorebook. Try again." }));
+      return false;
     } finally {
       setSaving(false);
     }

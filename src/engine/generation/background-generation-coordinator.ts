@@ -1,11 +1,22 @@
 import type { StorageGateway } from "../capabilities/storage";
 
+type DeferredWorkerContextWrapper = (callback: () => void) => () => void;
+
 const foregroundGenerationCounts = new WeakMap<StorageGateway, number>();
 const deferredWorkers = new WeakMap<StorageGateway, Map<object, () => void>>();
 const foregroundStartInterruptions = new WeakMap<
   StorageGateway,
   Map<object, { controller: AbortController; reason: unknown }>
 >();
+let deferredWorkerContextWrapper: DeferredWorkerContextWrapper | null = null;
+
+/**
+ * Allows the Node runner to capture the enqueueing job's caller privilege context
+ * so deferred singleton workers never inherit a different foreground job's context.
+ */
+export function registerDeferredWorkerContextWrapper(wrapper: DeferredWorkerContextWrapper | null): void {
+  deferredWorkerContextWrapper = wrapper;
+}
 
 export function foregroundGenerationActive(storage: StorageGateway): boolean {
   return (foregroundGenerationCounts.get(storage) ?? 0) > 0;
@@ -17,7 +28,8 @@ export function deferUntilForegroundGenerationCompletes(
   callback: () => void,
 ): void {
   const workers = deferredWorkers.get(storage) ?? new Map<object, () => void>();
-  workers.set(key, callback);
+  const bound = deferredWorkerContextWrapper ? deferredWorkerContextWrapper(callback) : callback;
+  workers.set(key, bound);
   deferredWorkers.set(storage, workers);
 }
 

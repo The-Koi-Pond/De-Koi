@@ -268,4 +268,23 @@ describe("extractLeadingThinkingBlocks", () => {
     expect(result.cleanText).toBe("Start <think>middle</think> End");
     expect(result.leadingThinking).toBe("");
   });
+
+  it("handles chunk-split pipe thinking tags and custom non-angle delimiters", () => {
+    expect(parseStream(["<|", "thought", "|>plan<", "|/thought|>Answer"])).toEqual([
+      { type: "thinking", text: "plan" },
+      { type: "content", text: "Answer" },
+    ]);
+    expect(parseStream(["<|", "channel>", "thought\nhidden<c", "hannel|>Visible"])).toEqual([
+      { type: "thinking", text: "\nhidden" },
+      { type: "content", text: "Visible" },
+    ]);
+    expect(
+      parseStream(["[[plan]]hidden", "[[/plan]]Visible"], {
+        customThinkingTags: [{ open: "[[plan]]", close: "[[/plan]]" }],
+      }),
+    ).toEqual([
+      { type: "thinking", text: "hidden" },
+      { type: "content", text: "Visible" },
+    ]);
+  });
 });
