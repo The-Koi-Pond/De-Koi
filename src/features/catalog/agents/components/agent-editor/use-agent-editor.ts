@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
 import { toast } from "sonner";
 import { BUILT_IN_AGENTS } from "../../../../../engine/contracts/types/agent";
 import { saveTextFileToUserSelectedLocation } from "../../../../../shared/api/file-save-api";
@@ -109,9 +109,6 @@ export function useAgentEditor() {
 
   const [form, setForm] = useState<AgentForm>(() => formForNewAgent(undefined));
   const [dirty, setDirty] = useState(false);
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
-  const loadedAgentIdRef = useRef<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [leaving, setLeaving] = useState(false);
@@ -119,12 +116,9 @@ export function useAgentEditor() {
   /** Whether the custom cadence box has focus; kept here so it survives switching agents. */
   const [cadenceFocused, setCadenceFocused] = useState(false);
 
-  // Fill the form when opening/switching agents or when stored data refreshes while clean.
-  // Never discard unsaved edits on a background refetch for the same agent.
+  // Fill the form whenever the agent, its stored row, the built-in, the connections or the custom cadence
+  // default changes. A refetch that returns equal data keeps the same objects, so it doesn't refill.
   useEffect(() => {
-    const isSameAgent = loadedAgentIdRef.current === agentDetailId;
-    if (isSameAgent && dirtyRef.current) return;
-    loadedAgentIdRef.current = agentDetailId;
     if (row) setForm(formFromRow(row, builtIn, defaultsType));
     else if (builtIn) setForm(formFromBuiltIn(builtIn));
     else setForm(formForNewAgent(customCadenceDefault));
@@ -132,7 +126,7 @@ export function useAgentEditor() {
     setSaveError(null);
     // `defaultsType` follows from the id, the row and the built-in.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentDetailId, row, builtIn, customCadenceDefault]);
+  }, [agentDetailId, row, builtIn, connections, customCadenceDefault]);
 
   useEffect(() => {
     setEditorDirty(dirty);
