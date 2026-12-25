@@ -43,7 +43,10 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
   messagesRef.current = messages;
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const hasMountedRef = useRef(false);
   const prevIsStreamingRef = useRef(false);
+  const prevChatIdRef = useRef<string | null>(chatId);
+  const preStreamMessageRef = useRef<{ id: string; content: string; activeSwipeIndex: number } | null>(null);
   // A voice call in this chat speaks the replies itself.
   const heldByCall = useSyncExternalStore(subscribeChatAutoplayHolds, () => chatAutoplayHeld(chatId));
   const heldByCallRef = useRef(heldByCall);
@@ -93,8 +96,33 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
   });
 
   useEffect(() => {
+    const isInitialMount = !hasMountedRef.current;
+    hasMountedRef.current = true;
+
+    if (prevChatIdRef.current !== chatId) {
+      prevChatIdRef.current = chatId;
+      prevIsStreamingRef.current = isStreaming;
+      const last = findLastAssistantMessage(messagesRef.current);
+      preStreamMessageRef.current = last
+        ? { id: last.id, content: last.content, activeSwipeIndex: last.activeSwipeIndex ?? 0 }
+        : null;
+      return;
+    }
+
     const wasStreaming = prevIsStreamingRef.current;
     prevIsStreamingRef.current = isStreaming;
+
+    if (!wasStreaming && isStreaming) {
+      if (isInitialMount) {
+        preStreamMessageRef.current = null;
+      } else {
+        const last = findLastAssistantMessage(messagesRef.current);
+        preStreamMessageRef.current = last
+          ? { id: last.id, content: last.content, activeSwipeIndex: last.activeSwipeIndex ?? 0 }
+          : null;
+      }
+      return;
+    }
     if (!wasStreaming || isStreaming) return;
 
     const config = ttsConfigRef.current;
@@ -108,6 +136,15 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
     const messageList = messagesRef.current ?? [];
     const lastMessage = findLastAssistantMessage(messageList);
     if (!lastMessage?.content) return;
+    const baseline = preStreamMessageRef.current;
+    if (
+      baseline &&
+      baseline.id === lastMessage.id &&
+      baseline.content === lastMessage.content &&
+      baseline.activeSwipeIndex === (lastMessage.activeSwipeIndex ?? 0)
+    ) {
+      return;
+    }
 
     const fallbackSpeaker =
       lastMessage.role === "narrator"
@@ -127,5 +164,5 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
     void ttsService.speakSequence(requests, lastMessage.id, {
       playbackRate: clientSidePlaybackRate(config),
     });
-  }, [characterMap, isStreaming]);
+  }, [characterMap, chatId, isStreaming]);
 }

@@ -108,9 +108,19 @@ export function BotBrowserView() {
   const { open, openCharacter, close: closeCharacter } = useOpenCharacter();
   const { importing, runImport } = useBrowserImport();
   // The session checks run before the first search, so they are declared first.
-  const logins = useBrowserLogins({ onAccountChanged: () => setPage(1) });
+  const logins = useBrowserLogins({
+    onAccountChanged: () => {
+      setPage(1);
+      setRefreshKey((current) => current + 1);
+    },
+  });
   const loggedIn = logins.isLoggedIn(provider);
-  const nsfw = provider.nsfwMode === "locked" ? true : logins.settings.nsfw[provider.id] === true;
+  const nsfw =
+    provider.nsfwMode === "locked"
+      ? true
+      : provider.nsfwMode === "login"
+        ? loggedIn
+        : logins.settings.nsfw[provider.id] === true;
 
   const criteria = useMemo<SearchCriteria>(
     () => ({
@@ -213,7 +223,7 @@ export function BotBrowserView() {
     if (!open) return;
     setDownloading(true);
     try {
-      const detail = open.status === "ready" ? open.detail : null;
+      const detail = open.status === "ready" ? open.detail : await open.provider.fetchDetail(card);
       const blob = await buildCharacterPng(buildCardFields(open.provider.id, card, detail), card.picture);
       const saved = await saveFileToUserSelectedLocation({
         filename: pngFileName(card.name),

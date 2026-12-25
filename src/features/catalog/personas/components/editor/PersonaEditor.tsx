@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { usePersona, useUpdatePersona, useUploadPersonaAvatar, useDeletePersona } from "../../hooks/use-personas";
 import { useConnections } from "../../../connections/index";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import {
   ArrowLeft,
   Save,
@@ -102,7 +103,8 @@ export function PersonaEditor() {
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [avatarGeneratorOpen, setAvatarGeneratorOpen] = useState(false);
   const loadedPersonaIdRef = useRef<string | null>(null);
-  const latestAvatarUploadTokenRef = useRef<string | null>(null);
+  const latestAvatarUploadRef = useRef<{ token: string; personaId: string } | null>(null);
+  const editRevisionRef = useRef(0);
   const cardLengthWarningPersonaIdRef = useRef<string | null>(null);
   const setEditorDirty = useUIStore((s) => s.setEditorDirty);
   useEffect(() => {
@@ -124,6 +126,10 @@ export function PersonaEditor() {
     if (!isSwitchingPersona && dirty) return;
 
     loadedPersonaIdRef.current = persona.id;
+    if (isSwitchingPersona) {
+      latestAvatarUploadRef.current = null;
+      editRevisionRef.current += 1;
+    }
 
     setFormData(buildPersonaFormData(persona));
     setAvatarPreview(persona.avatarPath);
@@ -159,6 +165,7 @@ export function PersonaEditor() {
 
   useEffect(() => {
     return () => {
+      latestAvatarUploadRef.current = null;
       if (cardLengthWarningPersonaIdRef.current) {
         toast.dismiss(cardLengthWarningPersonaIdRef.current);
         cardLengthWarningPersonaIdRef.current = null;
@@ -167,19 +174,27 @@ export function PersonaEditor() {
   }, []);
 
   const updateField = useCallback(<K extends keyof PersonaFormData>(key: K, value: PersonaFormData[K]) => {
+    editRevisionRef.current += 1;
     setFormData((prev) => (prev ? { ...prev, [key]: value } : prev));
     setDirty(true);
   }, []);
 
-  const handleSave = async () => {
-    if (!personaId || !formData) return;
+  const handleSave = async (): Promise<boolean> => {
+    if (!personaId || !formData) return false;
+    const saveRevision = editRevisionRef.current;
     setSaving(true);
     try {
       await updatePersona.mutateAsync({
         id: personaId,
         ...buildPersonaSavePayload(formData, quoteFormat),
       });
-      setDirty(false);
+      if (editRevisionRef.current === saveRevision) {
+        setDirty(false);
+      }
+      return true;
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't save persona. Try again." }));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -189,32 +204,49 @@ export function PersonaEditor() {
     const file = e.target.files?.[0];
     if (!file || !personaId) return;
 
+    const uploadPersonaId = personaId;
     const uploadToken = generateClientId();
-    latestAvatarUploadTokenRef.current = uploadToken;
+    latestAvatarUploadRef.current = { token: uploadToken, personaId: uploadPersonaId };
+    const isCurrentUpload = () =>
+      latestAvatarUploadRef.current?.token === uploadToken &&
+      latestAvatarUploadRef.current?.personaId === uploadPersonaId &&
+      loadedPersonaIdRef.current === uploadPersonaId;
     const fallbackAvatarPath = persona?.avatarPath ?? null;
     // Capture the saved crop so we can revert if the upload fails. The new image
     // almost certainly has different framing/dimensions, so the old normalized
     // crop coords are meaningless for it — clear immediately on upload start
     // and let the cropper re-init from default centered max-square.
     const fallbackAvatarCrop = formData?.avatarCrop ?? null;
+    const fallbackDirty = dirty;
+    const editRevisionAtStart = editRevisionRef.current;
 
     const reader = new FileReader();
     reader.onload = async () => {
-      if (latestAvatarUploadTokenRef.current !== uploadToken) return;
+      if (!isCurrentUpload()) return;
       const dataUrl = reader.result as string;
       setAvatarPreview(dataUrl);
-      updateField("avatarCrop", null);
+      if (fallbackAvatarCrop != null) {
+        updateField("avatarCrop", null);
+      }
       try {
         await uploadAvatar.mutateAsync({
-          id: personaId,
+          id: uploadPersonaId,
           avatar: dataUrl,
-          filename: `persona-${personaId}-${Date.now()}.${file.name.split(".").pop()}`,
+          filename: `persona-${uploadPersonaId}-${Date.now()}.${file.name.split(".").pop()}`,
         });
-      } catch {
-        if (latestAvatarUploadTokenRef.current !== uploadToken) return;
+      } catch (error) {
+        if (!isCurrentUpload()) return;
+        toast.error(toUserMessage(error, { fallback: "Couldn't upload avatar. Try again." }));
         setAvatarPreview(fallbackAvatarPath);
-        updateField("avatarCrop", fallbackAvatarCrop);
+        setFormData((prev) => (prev ? { ...prev, avatarCrop: fallbackAvatarCrop } : prev));
+        if (editRevisionRef.current <= editRevisionAtStart + (fallbackAvatarCrop != null ? 1 : 0)) {
+          setDirty(fallbackDirty);
+        }
       }
+    };
+    reader.onerror = () => {
+      if (!isCurrentUpload()) return;
+      toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
     };
     reader.readAsDataURL(file);
     e.target.value = "";
@@ -223,18 +255,21 @@ export function PersonaEditor() {
   const handleGeneratedAvatar = useCallback(
     async (avatarDataUrl: string) => {
       if (!personaId) return;
+      const uploadPersonaId = personaId;
       const uploadToken = generateClientId();
-      latestAvatarUploadTokenRef.current = uploadToken;
+      latestAvatarUploadRef.current = { token: uploadToken, personaId: uploadPersonaId };
       setAvatarPreview(avatarDataUrl);
       // Same rationale as handleAvatarUpload — a freshly generated avatar
       // shouldn't inherit the prior image's crop coords.
       updateField("avatarCrop", null);
       await uploadAvatar.mutateAsync({
-        id: personaId,
+        id: uploadPersonaId,
         avatar: avatarDataUrl,
-        filename: `persona-${personaId}-${Date.now()}.png`,
+        filename: `persona-${uploadPersonaId}-${Date.now()}.png`,
       });
-      toast.success("Persona avatar generated.");
+      if (latestAvatarUploadRef.current?.token === uploadToken && loadedPersonaIdRef.current === uploadPersonaId) {
+        toast.success("Persona avatar generated.");
+      }
     },
     [personaId, updateField, uploadAvatar],
   );
@@ -251,8 +286,12 @@ export function PersonaEditor() {
     ) {
       return;
     }
-    await deletePersona.mutateAsync(personaId);
-    closeDetail();
+    try {
+      await deletePersona.mutateAsync(personaId);
+      closeDetail();
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't delete persona. Try again." }));
+    }
   };
 
   const handleClose = useCallback(() => {
@@ -435,8 +474,9 @@ export function PersonaEditor() {
           <button
             type="button"
             onClick={async () => {
-              await handleSave();
-              closeDetail();
+              if (await handleSave()) {
+                closeDetail();
+              }
             }}
             className="rounded-lg bg-gradient-to-r from-emerald-400 to-teal-500 px-3 py-1 text-xs font-medium text-white shadow-sm transition-all hover:shadow-md"
           >

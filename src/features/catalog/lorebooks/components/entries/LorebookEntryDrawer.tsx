@@ -63,7 +63,7 @@ function toggleStringValue(values: string[] | undefined, value: string) {
 }
 
 function buildEntrySavePayload(form: Partial<LorebookEntry>) {
-  const payload: Partial<LorebookEntry> = {
+  return {
     content: form.content,
     description: form.description,
     keys: form.keys,
@@ -71,7 +71,6 @@ function buildEntrySavePayload(form: Partial<LorebookEntry>) {
     selectiveLogic: form.selectiveLogic,
     matchWholeWords: form.matchWholeWords,
     caseSensitive: form.caseSensitive,
-    useRegex: form.useRegex,
     characterFilterMode: form.characterFilterMode,
     characterFilterIds: form.characterFilterIds,
     characterTagFilterMode: form.characterTagFilterMode,
@@ -95,9 +94,6 @@ function buildEntrySavePayload(form: Partial<LorebookEntry>) {
     delayUntilRecursion: form.delayUntilRecursion,
     excludeFromVectorization: form.excludeFromVectorization,
   };
-  const name = typeof form.name === "string" ? form.name.trim() : "";
-  if (name) payload.name = name;
-  return payload;
 }
 
 function FilterModeSelect({

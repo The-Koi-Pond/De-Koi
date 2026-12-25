@@ -147,7 +147,7 @@ export function CharacterColorsTab({
       <ConversationAvatarControl
         characterId={characterId}
         value={parseConversationAvatarOverride(formData.extensions.conversationAvatar)}
-        onChange={(next) => updateExtension("conversationAvatar", next)}
+        onChange={(next) => updateExtension("conversationAvatar", next ?? null)}
       />
     </div>
   );

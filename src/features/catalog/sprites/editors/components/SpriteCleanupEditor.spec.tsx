@@ -216,7 +216,9 @@ describe("the wand", () => {
   it("removes the clicked background, says how much, and saves exactly that picture", async () => {
     await open();
     await pressPixel(6, 6);
-    expect(statusText()).toBe("6,082 px removed with wand (55% softness, 12% feather) from rgba(240, 240, 240, 255)");
+    expect(statusText()).toBe(
+      `${(6082).toLocaleString()} px removed with wand (55% softness, 12% feather) from rgba(240, 240, 240, 255)`,
+    );
     expect(readout()).toBe("x 6, y 6 · rgba(240, 240, 240, 255)");
     const expected = removeWandArea(A, 6, 6, DEFAULT_WAND_SETTINGS).picture;
     expect(samePixels(lastDrawn(), expected)).toBe(true);
@@ -234,7 +236,7 @@ describe("the wand", () => {
     await changeValue(slider("Feather"), "0");
     await pressPixel(6, 6);
     expect(statusText()).toBe(
-      "6,251 px removed with strong wand (0% softness, 0% feather) from rgba(240, 240, 240, 255)",
+      `${(6251).toLocaleString()} px removed with strong wand (0% softness, 0% feather) from rgba(240, 240, 240, 255)`,
     );
     await click(button("Defaults"));
     expect(statusText()).toBe("Wand settings reset");
@@ -434,7 +436,7 @@ describe("saving and closing", () => {
     expect(slider("Tolerance").disabled).toBe(true);
     expect((await pressKey("z", { ctrlKey: true })).defaultPrevented).toBe(false);
     await pressPixel(40, 40);
-    expect(statusText()).toContain("6,082 px removed");
+    expect(statusText()).toContain(`${(6082).toLocaleString()} px removed`);
   });
 
   it("shows its own error when the save itself fails", async () => {

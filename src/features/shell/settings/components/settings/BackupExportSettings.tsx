@@ -14,7 +14,7 @@ import {
   saveDownloadPayloadToUserSelectedLocation,
   saveTextFileToUserSelectedLocation,
 } from "../../../../../shared/api/file-save-api";
-import { readAdminSecretStorage } from "../../../../../shared/api/remote-runtime";
+import { readAdminSecretStorage, sameOriginRemoteRuntimeUrl } from "../../../../../shared/api/remote-runtime";
 import { ExportFormatDialog, type ExportFormatChoice } from "../../../../../shared/components/ui/ExportFormatDialog";
 import { HelpTooltip } from "../../../../../shared/components/ui/HelpTooltip";
 import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
@@ -49,8 +49,9 @@ function readBrowserStorageEntries(storage: Storage) {
   return entries;
 }
 
-function remoteAdminAccessRequiredNow() {
-  return useUIStore.getState().remoteRuntimeUrl.trim().length > 0 && readAdminSecretStorage().trim().length === 0;
+function remoteAdminAccessRequiredNow(configuredUrl = useUIStore.getState().remoteRuntimeUrl) {
+  const effectiveUrl = configuredUrl.trim() || sameOriginRemoteRuntimeUrl();
+  return effectiveUrl.length > 0 && readAdminSecretStorage().trim().length === 0;
 }
 
 export function BackupExportSettings() {
@@ -62,7 +63,7 @@ export function BackupExportSettings() {
   const [exportProfileDialogOpen, setExportProfileDialogOpen] = useState(false);
   const [downloadingBackupName, setDownloadingBackupName] = useState<string | null>(null);
   const queryClient = useQueryClient();
-  const remoteAdminRequired = remoteAdminAccessRequiredNow();
+  const remoteAdminRequired = remoteAdminAccessRequiredNow(remoteRuntimeUrl);
 
   const allowPrivilegedBackupOperation = () => {
     if (!remoteAdminAccessRequiredNow()) return true;

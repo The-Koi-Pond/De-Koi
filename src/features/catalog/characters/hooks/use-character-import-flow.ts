@@ -104,15 +104,32 @@ export function useCharacterImportFlow(open: boolean) {
   };
 
   const updateImportedCharacterInPlace = async (imported: unknown, importedName: string) => {
-    if (!targetCharacterId) throw new Error("Choose a character to update.");
-    const target = await storageApi.get<CharacterImportRow>("characters", targetCharacterId, {
-      fields: ["id", "data", "comment", "avatarPath", "avatarFilePath", "avatarFilename"],
-    });
-    const plan = buildCharacterImportUpdatePlan(target, imported, importedName);
+    const importedId =
+      imported && typeof imported === "object" && typeof (imported as { id?: unknown }).id === "string"
+        ? (imported as { id: string }).id.trim()
+        : "";
+    try {
+      if (!targetCharacterId) throw new Error("Choose a character to update.");
+      const target = await storageApi.get<CharacterImportRow>("characters", targetCharacterId, {
+        fields: ["id", "data", "comment", "avatarPath", "avatarFilePath", "avatarFilename"],
+      });
+      const plan = buildCharacterImportUpdatePlan(target, imported, importedName);
 
-    await updateCharacterFromImportPlan(plan, importedName);
+      await updateCharacterFromImportPlan(plan, importedName);
 
-    return plan;
+      return plan;
+    } catch (error) {
+      if (!(error instanceof CharacterImportPartialSuccessError) && importedId && importedId !== targetCharacterId) {
+        try {
+          await deleteCharacter.mutateAsync(importedId);
+        } catch (cleanupError) {
+          const updateMessage = error instanceof Error ? error.message : "Character update failed.";
+          const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : "Cleanup failed.";
+          throw new Error(`${updateMessage} Also failed to remove temporary imported character: ${cleanupMessage}`);
+        }
+      }
+      throw error;
+    }
   };
 
   const pushUpdateExistingResult = async ({
@@ -235,20 +252,28 @@ export function useCharacterImportFlow(open: boolean) {
           if (result.lorebook?.lorebookId) importedLorebook = true;
           if (result.success) {
             if (importMode === "update") {
-              const beforeUpdateResults = nextResults.length;
-              await pushUpdateExistingResult({
-                filename: result.filename,
-                imported: result.character,
-                importedName: result.name ?? result.filename,
-                nextResults,
-              });
-              const updateResult = nextResults[beforeUpdateResults];
-              if (updateResult?.success && result.character && targetCharacterId) {
-                const regexImport = await importRegexScriptsSafely({
-                  characterId: targetCharacterId,
-                  character: result.character as { data?: Record<string, unknown> },
+              try {
+                const beforeUpdateResults = nextResults.length;
+                await pushUpdateExistingResult({
+                  filename: result.filename,
+                  imported: result.character,
+                  importedName: result.name ?? result.filename,
+                  nextResults,
                 });
-                updateResult.message = `${updateResult.message}${formatRegexImportSuffix(regexImport)}`;
+                const updateResult = nextResults[beforeUpdateResults];
+                if (updateResult?.success && result.character && targetCharacterId) {
+                  const regexImport = await importRegexScriptsSafely({
+                    characterId: targetCharacterId,
+                    character: result.character as { data?: Record<string, unknown> },
+                  });
+                  updateResult.message = `${updateResult.message}${formatRegexImportSuffix(regexImport)}`;
+                }
+              } catch (error) {
+                nextResults.push({
+                  filename: result.filename,
+                  success: false,
+                  message: error instanceof Error ? error.message : "Import failed",
+                });
               }
               continue;
             } else {

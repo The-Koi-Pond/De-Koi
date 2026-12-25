@@ -450,6 +450,9 @@ export function useChatTimelineActions({
     setMultiSelectMode(false);
     setSelectedMessageIds(new Set());
     setSelectionAnchorIndex(null);
+    peekPromptActionSeq.current += 1;
+    setPeekPromptData(null);
+    setDeleteDialogMessageId(null);
   }, [activeChatId]);
 
   const handleUnselectAllMessages = useCallback(() => {
@@ -602,6 +605,8 @@ export function useChatTimelineActions({
       const actionId = ++swipeActionSeq.current;
       const requestId = ++swipeRequestSeqCounterRef.current;
       const destructiveTimelineActionId = destructiveTimelineActionSeq.current;
+      const initialStoreChatId = useChatStore.getState().activeChatId;
+      const mutateSwipe = setActiveSwipeRef.current.mutateAsync;
       const previousMutation = pendingSwipeMutationsRef.current.get(messageId);
       let resolvePendingTransition: () => void = () => undefined;
       const pendingTransition = new Promise<void>((resolve) => {
@@ -610,9 +615,14 @@ export function useChatTimelineActions({
       swipeRequestSeqRef.current.set(messageId, requestId);
       pendingSwipeMutationsRef.current.set(messageId, pendingTransition);
       const isLatestSwipeRequest = () => swipeRequestSeqRef.current.get(messageId) === requestId;
+      const stillOnTargetChat = () =>
+        !initialStoreChatId || useChatStore.getState().activeChatId === initialStoreChatId;
       const canPersistSwipeRequest = () =>
-        destructiveTimelineActionSeq.current === destructiveTimelineActionId && isLatestSwipeRequest();
-      const ownsTimelineSideEffects = () => swipeActionSeq.current === actionId && isLatestSwipeRequest();
+        destructiveTimelineActionSeq.current === destructiveTimelineActionId &&
+        isLatestSwipeRequest() &&
+        stillOnTargetChat();
+      const ownsTimelineSideEffects = () =>
+        swipeActionSeq.current === actionId && isLatestSwipeRequest() && stillOnTargetChat();
       void (async () => {
         try {
           if (
@@ -634,7 +644,7 @@ export function useChatTimelineActions({
             }
           }
           if (!canPersistSwipeRequest()) return;
-          const mutation = setActiveSwipeRef.current.mutateAsync({ messageId, index });
+          const mutation = mutateSwipe({ messageId, index });
           await mutation;
           if (!ownsTimelineSideEffects()) return;
           scheduleVisibleWorldStateRefresh(actionId);

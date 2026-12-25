@@ -6,6 +6,7 @@ import {
   checkRemoteRuntimeHealth,
   hasEmbeddedTauriRuntime,
   REMOTE_RUNTIME_NOT_CONFIGURED_MESSAGE,
+  sameOriginRemoteRuntimeUrl,
 } from "../../../../shared/api/remote-runtime";
 import { localSidecarApi } from "../../../../shared/api/local-sidecar-api";
 import { storageApi } from "../../../../shared/api/storage-api";
@@ -60,9 +61,13 @@ function section(id: string, title: string, items: DiagnosticItem[]): Diagnostic
   };
 }
 
+function effectiveRemoteRuntimeUrl(remoteRuntimeUrl: string): string {
+  return remoteRuntimeUrl.trim() || sameOriginRemoteRuntimeUrl();
+}
+
 function runtimeMode(remoteRuntimeUrl: string): DiagnosticsRuntimeMode {
   if (hasEmbeddedTauriRuntime()) return "embedded";
-  return remoteRuntimeUrl.trim() ? "remote" : "web-shell";
+  return effectiveRemoteRuntimeUrl(remoteRuntimeUrl) ? "remote" : "web-shell";
 }
 
 async function runtimeSection(remoteRuntimeUrl: string): Promise<DiagnosticsSection> {
@@ -78,7 +83,7 @@ async function runtimeSection(remoteRuntimeUrl: string): Promise<DiagnosticsSect
     ]);
   }
 
-  const url = remoteRuntimeUrl.trim();
+  const url = effectiveRemoteRuntimeUrl(remoteRuntimeUrl);
   if (!url) {
     return section("runtime", "Runtime", [
       {

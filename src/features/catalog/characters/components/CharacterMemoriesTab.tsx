@@ -152,15 +152,19 @@ export function CharacterMemoriesTab({
   const saveEdit = async (memory: CanonicalMemoryRecord) => {
     const content = editingContent.trim();
     if (!content) return;
-    await updateMemory.mutateAsync({
-      memoryId: memory.id,
-      patch: {
-        content,
-        payload: { ...memory.payload, userEdited: true },
-      },
-    });
-    setEditingId(null);
-    toast.success("Memory updated");
+    try {
+      await updateMemory.mutateAsync({
+        memoryId: memory.id,
+        patch: {
+          content,
+          payload: { ...memory.payload, userEdited: true },
+        },
+      });
+      setEditingId(null);
+      toast.success("Memory updated");
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't update memory. Try again." }));
+    }
   };
 
   const saveNewMemory = async () => {
@@ -211,7 +215,11 @@ export function CharacterMemoriesTab({
     ) {
       return;
     }
-    await updateMemory.mutateAsync({ memoryId: memory.id, patch: { status } });
+    try {
+      await updateMemory.mutateAsync({ memoryId: memory.id, patch: { status } });
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't update memory. Try again." }));
+    }
   };
 
   // Keeping or restoring a memory that expires makes it lasting, so it can't slip away again.
@@ -289,10 +297,14 @@ export function CharacterMemoriesTab({
       return;
     }
     const inputs = normalizeChatMemoriesForCharacter(selected, { characterId });
-    await importMemories.mutateAsync(inputs);
-    setSelectedChatMemoryIds(new Set());
-    setCopyOpen(false);
-    toast.success(`Copied ${inputs.length} ${inputs.length === 1 ? "memory" : "memories"}`);
+    try {
+      await importMemories.mutateAsync(inputs);
+      setSelectedChatMemoryIds(new Set());
+      setCopyOpen(false);
+      toast.success(`Copied ${inputs.length} ${inputs.length === 1 ? "memory" : "memories"}`);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't copy memories. Try again." }));
+    }
   };
 
   return (

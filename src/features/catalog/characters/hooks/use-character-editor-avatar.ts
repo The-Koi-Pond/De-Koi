@@ -90,7 +90,7 @@ export function useCharacterEditorAvatar({
       latestAvatarUploadRef.current = { token: uploadToken, characterId: uploadCharacterId };
       const fallbackAvatarPreview = avatarPreview;
       const fallbackAvatarCrop = currentAvatarCrop;
-      const shouldClearAvatarCrop = fallbackAvatarCrop !== undefined;
+      const shouldClearAvatarCrop = fallbackAvatarCrop != null;
       const fallbackDirty = dirtyRef.current;
       const editRevisionAtUploadStart = editRevisionRef.current;
 
@@ -101,7 +101,7 @@ export function useCharacterEditorAvatar({
         setAvatarPreview(dataUrl);
         // Clear saved crop because the replacement image almost certainly has different framing.
         if (shouldClearAvatarCrop) {
-          setExtensionValue("avatarCrop", undefined);
+          setExtensionValue("avatarCrop", null);
         }
         if (fallbackDirty || shouldClearAvatarCrop) {
           setDirtyState(true);
@@ -165,13 +165,13 @@ export function useCharacterEditorAvatar({
       latestAvatarUploadRef.current = { token: uploadToken, characterId: uploadCharacterId };
       const fallbackAvatarPreview = avatarPreview;
       const fallbackAvatarCrop = currentAvatarCrop;
-      const shouldClearAvatarCrop = fallbackAvatarCrop !== undefined;
+      const shouldClearAvatarCrop = fallbackAvatarCrop != null;
       const fallbackDirty = dirtyRef.current;
       const editRevisionAtUploadStart = editRevisionRef.current;
 
       setAvatarPreview(avatarDataUrl);
       if (shouldClearAvatarCrop) {
-        setExtensionValue("avatarCrop", undefined);
+        setExtensionValue("avatarCrop", null);
       }
       if (fallbackDirty || shouldClearAvatarCrop) {
         setDirtyState(true);

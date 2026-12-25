@@ -118,15 +118,22 @@ export function useEditAndResend({
     [activeChatId, branchChat, generate, queryClient],
   );
 
+  const pairSeqRef = useRef<Map<string, number>>(new Map());
+
   /** After you switch a version of your message, show the reply version that answered it (if there is one). */
   const pairReplyWithUserVersion = useCallback(
     async (messageId: string, index: number) => {
+      const targetChatId = activeChatId;
       const list = messagesRef.current ?? [];
       const userIndex = list.findIndex((message) => message.id === messageId);
       if (userIndex < 0 || list[userIndex]!.role !== "user") return;
       const reply = singleReplyAfter(list, userIndex);
       if (!reply) return;
-      const swipes = await chatCommandApi.swipes<Array<{ extra?: unknown }>>(activeChatId, reply.id);
+      const seq = (pairSeqRef.current.get(messageId) ?? 0) + 1;
+      pairSeqRef.current.set(messageId, seq);
+      const swipes = await chatCommandApi.swipes<Array<{ extra?: unknown }>>(targetChatId, reply.id);
+      if (pairSeqRef.current.get(messageId) !== seq) return;
+      if (useChatStore.getState().activeChatId !== targetChatId) return;
       let match = -1;
       (Array.isArray(swipes) ? swipes : []).forEach((swipe, swipeIndex) => {
         const marker = answersUserVersion(swipe.extra);

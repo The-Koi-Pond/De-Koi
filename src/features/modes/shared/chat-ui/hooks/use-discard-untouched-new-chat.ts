@@ -26,6 +26,7 @@ export function useDiscardUntouchedNewChat(activeChatId: string, untouched: bool
   useEffect(
     () => () => {
       const leaving = leavingRef.current;
+      if (useChatStore.getState().activeChatId === leaving.chatId) return;
       if (!leaving.untouched || !startedHereRef.current.delete(leaving.chatId)) return;
       deleteRef.current(leaving.chatId);
     },

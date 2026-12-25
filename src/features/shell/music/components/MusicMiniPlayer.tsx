@@ -310,6 +310,17 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
         ? "Play a Spotify pick from the current mood"
         : "Play a YouTube pick from the current mood";
 
+  const spotifyDeviceIdRef = useRef<string | null>(spotifyDeviceId);
+  spotifyDeviceIdRef.current = spotifyDeviceId;
+  const spotifyActionGenRef = useRef(0);
+
+  const cancelSpotifyVolumeTimer = () => {
+    if (spotifyVolumeTimerRef.current !== null) {
+      window.clearTimeout(spotifyVolumeTimerRef.current);
+      spotifyVolumeTimerRef.current = null;
+    }
+  };
+
   /**
    * Starts a Spotify track on the user's device; returns Spotify's note about it, if any. Throws on failure.
    * A volume goes along only when one was asked for, so a pick leaves the device's own volume alone.
@@ -319,11 +330,17 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
     requestedVolume: number | null,
     nextChoiceExplanation?: string,
   ) {
-    setTrack(next);
-    if (nextChoiceExplanation) setChoiceExplanation(nextChoiceExplanation);
+    cancelSpotifyVolumeTimer();
+    spotifyActionGenRef.current += 1;
+    if (track?.provider === "youtube") {
+      sendYouTubeIframeCommand(iframeRef.current, "stopVideo");
+      void musicApi.stop().catch(() => undefined);
+    }
     const result = await spotifyMusicApi.play(
       requestedVolume === null ? { track: next } : { track: next, volume: requestedVolume },
     );
+    setTrack(next);
+    if (nextChoiceExplanation) setChoiceExplanation(nextChoiceExplanation);
     setPlaying(true);
     setSpotifyDeviceId(result.device?.id ?? null);
     history.record({ provider: "spotify", id: next.id });
@@ -331,8 +348,10 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
   }
 
   async function refreshSpotifyPlayback() {
+    const gen = spotifyActionGenRef.current;
     try {
       const state = await spotifyMusicApi.playbackState();
+      if (gen !== spotifyActionGenRef.current) return;
       setPlaying(state.state === "playing");
       // Follow the device only while it plays, so a track changed in the Spotify app shows here
       // and a stopped widget stays cleared.
@@ -340,6 +359,7 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
       if (typeof state.volume === "number") setVolume(Math.max(0, Math.min(100, Math.trunc(state.volume))));
       if (state.device?.id) setSpotifyDeviceId(state.device.id);
     } catch (error) {
+      if (gen !== spotifyActionGenRef.current) return;
       setMessage(toUserMessage(error, { fallback: SPOTIFY_CONTROL_FAILED_MESSAGE }));
     }
   }
@@ -358,6 +378,11 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
         setMessage(toUserMessage(error, { fallback: SPOTIFY_CONTROL_FAILED_MESSAGE }));
       }
       return;
+    }
+    if (track?.provider === "spotify") {
+      cancelSpotifyVolumeTimer();
+      spotifyActionGenRef.current += 1;
+      void spotifyMusicApi.stop(spotifyDeviceIdRef.current).catch(() => undefined);
     }
     setTrack(next);
     if (nextChoiceExplanation) setChoiceExplanation(nextChoiceExplanation);
@@ -553,11 +578,13 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
   }
 
   async function stop() {
+    cancelSpotifyVolumeTimer();
     setPlaying(false);
     if (spotifyControls) {
+      spotifyActionGenRef.current += 1;
       // Stop pauses the device and clears the now-playing track; reading the state back would show it again.
       setTrack(null);
-      await spotifyControl(() => spotifyMusicApi.stop(spotifyDeviceId), { refresh: false });
+      await spotifyControl(() => spotifyMusicApi.stop(spotifyDeviceIdRef.current), { refresh: false });
       return;
     }
     sendYouTubeIframeCommand(iframeRef.current, "stopVideo");
@@ -565,9 +592,11 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
   }
 
   async function pause() {
+    cancelSpotifyVolumeTimer();
     setPlaying(false);
     if (spotifyControls) {
-      await spotifyControl(() => spotifyMusicApi.pause(spotifyDeviceId));
+      spotifyActionGenRef.current += 1;
+      await spotifyControl(() => spotifyMusicApi.pause(spotifyDeviceIdRef.current));
       return;
     }
     sendYouTubeIframeCommand(iframeRef.current, "pauseVideo");
@@ -578,10 +607,10 @@ export function MusicMiniPlayer({ mobile = false, variant }: { mobile?: boolean;
     setVolume(next);
     if (spotifyControls) {
       // The slider fires on every step; send the last value once it settles.
-      if (spotifyVolumeTimerRef.current !== null) window.clearTimeout(spotifyVolumeTimerRef.current);
+      cancelSpotifyVolumeTimer();
       spotifyVolumeTimerRef.current = window.setTimeout(() => {
         spotifyVolumeTimerRef.current = null;
-        void spotifyControl(() => spotifyMusicApi.setVolume(next, spotifyDeviceId));
+        void spotifyControl(() => spotifyMusicApi.setVolume(next, spotifyDeviceIdRef.current));
       }, SPOTIFY_VOLUME_DELAY_MS);
       return;
     }

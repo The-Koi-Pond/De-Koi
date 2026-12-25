@@ -4,7 +4,7 @@ import { AlertTriangle, Check, Download, FileSearch, Loader2 } from "lucide-reac
 import { type ChangeEvent, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { profileApi, type ProfileImportProgressEvent } from "../../../../shared/api/profile-api";
-import { remoteRuntimeTarget } from "../../../../shared/api/remote-runtime";
+import { remoteRuntimeTarget, sameOriginRemoteRuntimeUrl } from "../../../../shared/api/remote-runtime";
 import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
 import { cn } from "../../../../shared/lib/utils";
 import { useUIStore } from "../../../../shared/stores/ui.store";
@@ -349,7 +349,7 @@ export function ProfileImportSection() {
     profileImportProgress?.status === "preview" ||
     profileImportProgress?.status === "starting" ||
     profileImportProgress?.status === "running";
-  const isRemoteRuntime = remoteRuntimeUrl.trim().length > 0;
+  const isRemoteRuntime = Boolean(remoteRuntimeUrl.trim() || sameOriginRemoteRuntimeUrl());
 
   useEffect(() => {
     if (!profileImportBusy) return;

@@ -42,12 +42,16 @@ export function SaveMomentLoreDraftModal({ open, onClose, source }: SaveMomentLo
 
   useEffect(() => {
     if (!open || !draft) return;
-    setTargetLorebookId((current) => current || lorebooks[0]?.id || "");
     setName(draft.name);
     setDescription(draft.description);
     setContent(draft.content);
     setKeys(draft.keys.join(", "));
-  }, [draft, lorebooks, open]);
+  }, [draft, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    setTargetLorebookId((current) => current || lorebooks[0]?.id || "");
+  }, [lorebooks, open]);
 
   const canCreate = !!draft && !!targetLorebookId && !!name.trim() && !!content.trim() && !createEntry.isPending;
 

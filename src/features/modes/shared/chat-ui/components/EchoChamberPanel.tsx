@@ -113,12 +113,13 @@ export function EchoChamberPanel({ hiddenOnMobile = false }: EchoChamberPanelPro
     if (echoLoadedChatId === activeChatId) return;
 
     const previousChatId = echoLoadedChatId;
-    setEchoLoadedChatId(activeChatId);
 
-    // Only clear + reset when switching to a *different* chat
+    // Only clear + reset when switching to a *different* chat; clear BEFORE setting
+    // echoLoadedChatId because clearEchoMessages resets echoLoadedChatId to null.
     if (previousChatId !== null && previousChatId !== activeChatId) {
       clearEchoMessages();
     }
+    setEchoLoadedChatId(activeChatId);
 
     agentApi
       .listRunsForChat<Record<string, unknown>>(activeChatId)
@@ -285,7 +286,7 @@ export function EchoChamberPanel({ hiddenOnMobile = false }: EchoChamberPanelPro
             <button
               onClick={async () => {
                 if (!activeChatId) return;
-                clearEchoMessages();
+                setEchoMessages([]);
                 setEchoVisibleCount(0);
                 setEchoBaseline(0);
                 try {

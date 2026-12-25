@@ -97,9 +97,16 @@ export function TTSConfigCard() {
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSavePayloadRef = useRef<TTSConfig | null>(null);
+  const inFlightSaveCountRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const updateConfigRef = useRef(updateConfig);
+  updateConfigRef.current = updateConfig;
 
   useEffect(() => {
     if (!savedConfig) return;
+    if (saveTimerRef.current !== null || inFlightSaveCountRef.current > 0) return;
     const nextSource: TTSSource = savedConfig.source ?? "openai";
     const defaults = TTS_SOURCE_DEFAULTS[nextSource];
 
@@ -131,7 +138,9 @@ export function TTSConfigCard() {
     setSpeechInputProvider(savedConfig.speechInputProvider ?? false);
     setVoiceCallThinkingSounds(savedConfig.voiceCallThinkingSounds ?? true);
     setSttModel(savedConfig.sttModel ?? "");
-    setSaveStatus("idle");
+    if (savedResetTimerRef.current === null) {
+      setSaveStatus("idle");
+    }
   }, [savedConfig]);
 
   useEffect(() => {
@@ -144,9 +153,22 @@ export function TTSConfigCard() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      if (savedResetTimerRef.current) clearTimeout(savedResetTimerRef.current);
+      mountedRef.current = false;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        const pending = pendingSavePayloadRef.current;
+        pendingSavePayloadRef.current = null;
+        if (pending) {
+          void updateConfigRef.current.mutateAsync(pending).catch(() => undefined);
+        }
+      }
+      if (savedResetTimerRef.current) {
+        clearTimeout(savedResetTimerRef.current);
+        savedResetTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -214,16 +236,27 @@ export function TTSConfigCard() {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    pendingSavePayloadRef.current = null;
     if (savedResetTimerRef.current) {
       clearTimeout(savedResetTimerRef.current);
       savedResetTimerRef.current = null;
     }
 
+    const seq = ++saveSeqRef.current;
+    inFlightSaveCountRef.current += 1;
     setSaveStatus("saving");
-    await updateConfig.mutateAsync(payload);
+    try {
+      await updateConfig.mutateAsync(payload);
+    } finally {
+      inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+    }
+    if (!mountedRef.current || seq !== saveSeqRef.current) return;
     setSaveStatus("saved");
     savedResetTimerRef.current = setTimeout(() => {
-      setSaveStatus((current) => (current === "saved" ? "idle" : current));
+      savedResetTimerRef.current = null;
+      if (mountedRef.current) {
+        setSaveStatus((current) => (current === "saved" ? "idle" : current));
+      }
     }, 2_000);
   };
 
@@ -232,12 +265,19 @@ export function TTSConfigCard() {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    if (savedResetTimerRef.current) {
+      clearTimeout(savedResetTimerRef.current);
+      savedResetTimerRef.current = null;
+    }
     setSaveStatus("idle");
     setPreviewError(null);
     const payload = buildPayload(overrides);
+    pendingSavePayloadRef.current = payload;
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
+      pendingSavePayloadRef.current = null;
       void saveNow(payload).catch(() => {
+        if (!mountedRef.current) return;
         setSaveStatus("error");
         toast.error("Couldn't save the voice settings. Try again.");
       });

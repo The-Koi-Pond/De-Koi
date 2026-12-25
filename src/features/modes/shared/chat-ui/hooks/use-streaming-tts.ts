@@ -202,7 +202,9 @@ export function useStreamingTTS({
       }
     };
 
-    const unsubscribe = useChatStore.subscribe((state) => {
+    isStreamingRef.current = false;
+
+    const syncFromStore = (state: ReturnType<typeof useChatStore.getState>) => {
       const streamingThisChat = state.isStreaming && state.streamingChatId === chatId;
       const wasStreaming = isStreamingRef.current;
       isStreamingRef.current = streamingThisChat;
@@ -262,10 +264,14 @@ export function useStreamingTTS({
         const newSentences = extractNewSentences(buffer, session.chunker);
         if (newSentences) pushText(newSentences);
       }
-    });
+    };
+
+    const unsubscribe = useChatStore.subscribe(syncFromStore);
+    syncFromStore(useChatStore.getState());
 
     return () => {
       unsubscribe();
+      isStreamingRef.current = false;
       stopSession();
     };
   }, [chatId]);

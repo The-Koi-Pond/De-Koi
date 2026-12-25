@@ -325,8 +325,12 @@ export function CharacterEditor() {
     ) {
       return;
     }
-    await deleteCharacter.mutateAsync(characterId);
-    closeDetail();
+    try {
+      await deleteCharacter.mutateAsync(characterId);
+      closeDetail();
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't delete this character. Try again."));
+    }
   };
 
   const handleRemoveAvatar = async () => {

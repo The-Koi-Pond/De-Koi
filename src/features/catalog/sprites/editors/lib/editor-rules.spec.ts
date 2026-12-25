@@ -198,14 +198,14 @@ describe("status texts", () => {
   it("words wand results, strokes and the readout like the recordings", () => {
     const settings = { tolerance: 36, strong: false, softness: 55, feather: 12 };
     expect(wandRemovedText(6082, settings, [240, 240, 240, 255])).toBe(
-      "6,082 px removed with wand (55% softness, 12% feather) from rgba(240, 240, 240, 255)",
+      `${(6082).toLocaleString()} px removed with wand (55% softness, 12% feather) from rgba(240, 240, 240, 255)`,
     );
     expect(wandRemovedText(6251, { ...settings, strong: true, softness: 0, feather: 0 }, [240, 240, 240, 255])).toBe(
-      "6,251 px removed with strong wand (0% softness, 0% feather) from rgba(240, 240, 240, 255)",
+      `${(6251).toLocaleString()} px removed with strong wand (0% softness, 0% feather) from rgba(240, 240, 240, 255)`,
     );
     expect(strokeChangedText("clean", 36)).toBe("36 px target-cleaned");
     expect(strokeChangedText("blur", 373)).toBe("373 px edge-blurred");
-    expect(strokeChangedText("paint", 2085)).toBe("2,085 px painted");
+    expect(strokeChangedText("paint", 2085)).toBe(`${(2085).toLocaleString()} px painted`);
     expect(readoutText(null)).toBe("Move over the sprite to sample pixels");
     expect(readoutText({ x: 46, y: 44, rgba: [200, 60, 90, 253] })).toBe("x 46, y 44 · rgba(200, 60, 90, 253)");
   });

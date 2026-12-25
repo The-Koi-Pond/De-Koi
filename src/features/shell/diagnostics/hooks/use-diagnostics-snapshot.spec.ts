@@ -7,12 +7,15 @@ import { createDiagnosticsSnapshot } from "./use-diagnostics-snapshot";
 
 const remoteRuntimeMock = vi.hoisted(() => ({
   embedded: false,
+  sameOriginUrl: "",
   health: vi.fn(),
 }));
 
 vi.mock("../../../../shared/api/remote-runtime", () => ({
   hasEmbeddedTauriRuntime: () => remoteRuntimeMock.embedded,
+  sameOriginRemoteRuntimeUrl: () => remoteRuntimeMock.sameOriginUrl,
   checkRemoteRuntimeHealth: remoteRuntimeMock.health,
+  REMOTE_RUNTIME_NOT_CONFIGURED_MESSAGE: "No De-Koi server address is set.",
 }));
 
 vi.mock("../../../../shared/api/local-sidecar-api", () => ({
@@ -72,6 +75,7 @@ function optionalUnconfiguredSidecarStatus() {
 describe("createDiagnosticsSnapshot", () => {
   beforeEach(() => {
     remoteRuntimeMock.embedded = false;
+    remoteRuntimeMock.sameOriginUrl = "";
     remoteRuntimeMock.health.mockReset();
     vi.mocked(localSidecarApi.status).mockResolvedValue(readySidecarStatus());
     vi.mocked(localSidecarApi.logTail).mockResolvedValue({
@@ -172,5 +176,20 @@ describe("createDiagnosticsSnapshot", () => {
     expect(providers?.items[0]?.summary).toContain("Run a probe");
     expect(sidecar?.status).toBe("unknown");
     expect(sidecar?.items[0]?.summary).toBe("Local Model is not configured (optional).");
+  });
+
+  it("uses the same-origin remote runtime URL when remoteRuntimeUrl is blank on hosted web shells", async () => {
+    remoteRuntimeMock.sameOriginUrl = "https://de-koi.example";
+    vi.mocked(checkRemoteRuntimeHealth).mockResolvedValue({
+      status: "ok",
+      message: "Runtime ready.",
+      health: { ok: true },
+    });
+
+    const snapshot = await createDiagnosticsSnapshot("");
+
+    expect(snapshot.runtimeMode).toBe("remote");
+    expect(checkRemoteRuntimeHealth).toHaveBeenCalledWith("https://de-koi.example");
+    expect(snapshot.sections.find((section) => section.id === "runtime")?.status).toBe("ok");
   });
 });

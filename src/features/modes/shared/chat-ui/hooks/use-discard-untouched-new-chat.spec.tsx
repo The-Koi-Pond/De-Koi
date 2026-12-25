@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -29,7 +29,7 @@ describe("useDiscardUntouchedNewChat", () => {
 
   beforeEach(() => {
     mutate.mockClear();
-    useChatStore.getState().setNewChatSetupIntent(null);
+    useChatStore.setState({ activeChatId: null, newChatSetupIntent: null });
     root = createRoot(document.createElement("div"));
   });
 
@@ -73,5 +73,29 @@ describe("useDiscardUntouchedNewChat", () => {
     act(() => root.unmount());
     root = createRoot(document.createElement("div"));
     expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("does not delete a brand-new untouched chat during React.StrictMode double mount", () => {
+    useChatStore.setState({ activeChatId: "new-trance" });
+    startedWithNew("new-trance");
+    act(() =>
+      root.render(
+        <StrictMode>
+          <Harness chatId="new-trance" untouched={true} />
+        </StrictMode>,
+      ),
+    );
+    expect(mutate).not.toHaveBeenCalled();
+
+    useChatStore.setState({ activeChatId: "other-chat" });
+    act(() =>
+      root.render(
+        <StrictMode>
+          <Harness chatId="other-chat" untouched={false} />
+        </StrictMode>,
+      ),
+    );
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutate).toHaveBeenCalledWith("new-trance");
   });
 });

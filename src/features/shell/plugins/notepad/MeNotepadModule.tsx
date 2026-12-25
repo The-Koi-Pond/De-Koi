@@ -111,6 +111,7 @@ export function MeNotepadModule() {
       .then((memory) => {
         if (cancelled) return;
         setState((current) => ({ ...current, ...memory }));
+        setMemoryReady(true);
       })
       .catch((error) => {
         if (cancelled) return;
@@ -118,9 +119,6 @@ export function MeNotepadModule() {
           message: toUserMessage(error, { fallback: "Couldn't load synced notes. Try again." }),
           tone: "error",
         });
-      })
-      .finally(() => {
-        if (!cancelled) setMemoryReady(true);
       });
     return () => {
       cancelled = true;

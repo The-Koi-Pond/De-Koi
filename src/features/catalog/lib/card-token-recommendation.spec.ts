@@ -12,7 +12,7 @@ import {
 describe("card token recommendation", () => {
   it("estimates tokens from text with the shared character approximation", () => {
     expect(estimateTextTokens("12345678")).toBe(2);
-    expect(formatEstimatedTokens(1234)).toBe("~1,234 tokens");
+    expect(formatEstimatedTokens(1234)).toBe(`~${(1234).toLocaleString()} tokens`);
   });
 
   it("warns only after the recommended whole-card token limit is exceeded", () => {
@@ -24,7 +24,7 @@ describe("card token recommendation", () => {
     expect(getInlineCardTokenWarning(CARD_TOKEN_RECOMMENDED_LIMIT)).toBeNull();
     expect(getInlineCardTokenWarning(CARD_TOKEN_RECOMMENDED_LIMIT + 125)).toEqual({
       label: "Long card",
-      description: "~3,325 tokens; recommended maximum is ~3,200 tokens. Open this character and shorten the card.",
+      description: `~${(3325).toLocaleString()} tokens; recommended maximum is ~${(3200).toLocaleString()} tokens. Open this character and shorten the card.`,
     });
   });
 
@@ -43,7 +43,7 @@ describe("card token recommendation", () => {
         action: "show",
         toastId,
         title: "Character card is longer than recommended.",
-        description: `~3,201 tokens used. Recommendation: ~3,200 tokens. It will still save.`,
+        description: `~${(3201).toLocaleString()} tokens used. Recommendation: ~${(3200).toLocaleString()} tokens. It will still save.`,
         duration: Infinity,
         closeButton: true,
       },
@@ -60,7 +60,7 @@ describe("card token recommendation", () => {
       expect.objectContaining({
         action: "show",
         toastId,
-        description: `~3,225 tokens used. Recommendation: ~3,200 tokens. It will still save.`,
+        description: `~${(3225).toLocaleString()} tokens used. Recommendation: ~${(3200).toLocaleString()} tokens. It will still save.`,
       }),
     ]);
 

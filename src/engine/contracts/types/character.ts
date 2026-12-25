@@ -59,7 +59,7 @@ export interface CharacterExtensions {
   /** De-Koi: Conversation-mode availability status */
   conversationStatus?: "online" | "idle" | "dnd" | "offline";
   /** De-Koi: Conversation-mode avatar override (Default / Hide / Emoji / Sprite / Gallery) */
-  conversationAvatar?: ConversationAvatarOverride;
+  conversationAvatar?: ConversationAvatarOverride | null;
   [key: string]: unknown;
 }
 
@@ -109,7 +109,7 @@ export interface ConversationAvatarOverride {
    * - "gallery": the character-gallery image id (resolved to an image at render time)
    * Unused for "default" and "hide".
    */
-  value?: string;
+  value?: string | null;
 }
 
 /** RPG stats configuration attached to a character card. */
