@@ -297,20 +297,59 @@ pub(crate) fn url_origin_key(raw: &str) -> Option<(String, String, Option<u16>)>
     ))
 }
 
-fn connection_endpoint_changed(existing: &Map<String, Value>, patch: &Map<String, Value>) -> bool {
-    let provider_changed = patch
+fn default_provider_origin_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some("https://api.openai.com/v1"),
+        "anthropic" => Some("https://api.anthropic.com"),
+        "google" | "gemini" => Some("https://generativelanguage.googleapis.com"),
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "deepseek" => Some("https://api.deepseek.com/v1"),
+        "xai" => Some("https://api.x.ai/v1"),
+        "groq" => Some("https://api.groq.com/openai/v1"),
+        "mistral" => Some("https://api.mistral.ai/v1"),
+        "together" => Some("https://api.together.xyz/v1"),
+        "fireworks" => Some("https://api.fireworks.ai/inference/v1"),
+        "perplexity" => Some("https://api.perplexity.ai"),
+        "cohere" => Some("https://api.cohere.com"),
+        "novelai" => Some("https://api.novelai.net"),
+        _ => None,
+    }
+}
+
+fn normalized_provider_name(object: &Map<String, Value>) -> String {
+    object
         .get("provider")
         .and_then(Value::as_str)
         .map(|value| value.trim().to_ascii_lowercase())
-        .is_some_and(|next| {
-            let previous = existing
-                .get("provider")
-                .and_then(Value::as_str)
-                .map(|value| value.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            !next.is_empty() && next != previous
-        });
-    if provider_changed {
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "openai".to_string())
+}
+
+fn normalized_image_subprovider(object: &Map<String, Value>) -> String {
+    ["imageGenerationSource", "imageService", "service", "model"]
+        .into_iter()
+        .filter_map(|key| object.get(key).and_then(Value::as_str))
+        .map(|value| value.trim().to_ascii_lowercase())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+fn connection_endpoint_changed(existing: &Map<String, Value>, patch: &Map<String, Value>) -> bool {
+    let prev_provider = normalized_provider_name(existing);
+    let mut merged = existing.clone();
+    for (key, value) in patch {
+        merged.insert(key.clone(), value.clone());
+    }
+    let next_provider = normalized_provider_name(&merged);
+    if patch.contains_key("provider") && next_provider != prev_provider {
+        return true;
+    }
+    if next_provider == "image_generation"
+        && ["imageGenerationSource", "imageService", "service", "model"]
+            .into_iter()
+            .any(|key| patch.contains_key(key))
+        && normalized_image_subprovider(&merged) != normalized_image_subprovider(existing)
+    {
         return true;
     }
     patch.get("baseUrl").is_some_and(|next_value| {
@@ -323,39 +362,68 @@ fn connection_endpoint_changed(existing: &Map<String, Value>, patch: &Map<String
         if next_raw == prev_raw {
             return false;
         }
-        if next_raw.is_empty() {
-            return !prev_raw.is_empty();
+        let prev_effective = if prev_raw.is_empty() {
+            default_provider_origin_url(&prev_provider).unwrap_or("")
+        } else {
+            prev_raw
+        };
+        let next_effective = if next_raw.is_empty() {
+            default_provider_origin_url(&next_provider).unwrap_or("")
+        } else {
+            next_raw
+        };
+        if prev_effective.is_empty() || next_effective.is_empty() {
+            return prev_effective != next_effective;
         }
-        if prev_raw.is_empty() {
-            return true;
+        match (
+            url_origin_key(next_effective),
+            url_origin_key(prev_effective),
+        ) {
+            (Some(next_origin), Some(prev_origin)) => next_origin != prev_origin,
+            _ => true,
         }
-        url_origin_key(next_raw) != url_origin_key(prev_raw)
     })
 }
 
 pub(crate) fn patch_connection(state: &AppState, id: &str, patch: Value) -> AppResult<Value> {
     let mut patch = ensure_object(patch)?;
     patch.remove("apiKeyEncrypted");
-    let existing = state.storage.get("connections", id)?;
-    let existing_object = existing.as_ref().and_then(Value::as_object);
     let fresh_api_key_supplied = patch
         .get("apiKey")
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|value| !value.is_empty() && !is_masked_api_key(value));
-    let clear_secret_for_endpoint_change = existing_object
-        .is_some_and(|existing_obj| connection_endpoint_changed(existing_obj, &patch))
-        && !fresh_api_key_supplied;
+    let explicit_api_key = patch.contains_key("apiKey");
+    let id_owned = id.to_string();
     let updated =
         state
             .storage
-            .patch_with("connections", id, Value::Object(patch), |object, patch| {
+            .update_collections_atomically(vec!["connections"], move |collections| {
+                let rows = collections[0].rows_mut();
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(id_owned.as_str()))
+                    .ok_or_else(|| {
+                        AppError::not_found(format!("connections/{id_owned} was not found"))
+                    })?;
+                let object = row
+                    .as_object_mut()
+                    .ok_or_else(|| AppError::invalid_input("Stored record is not an object"))?;
+                let clear_secret_for_endpoint_change =
+                    connection_endpoint_changed(object, &patch) && !fresh_api_key_supplied;
+                for (key, value) in &patch {
+                    object.insert(key.clone(), value.clone());
+                }
                 if clear_secret_for_endpoint_change {
                     object.remove("apiKeyEncrypted");
                     object.remove("apiKey");
                 }
-                let explicit_api_key = patch.contains_key("apiKey");
-                normalize_connection_secret_object(state, object, explicit_api_key)
+                normalize_connection_secret_object(state, object, explicit_api_key)?;
+                object.insert(
+                    "updatedAt".to_string(),
+                    Value::String(marinara_core::now_iso()),
+                );
+                Ok(Value::Object(object.clone()))
             })?;
     let mut masked = updated;
     mask_connection_for_read(&mut masked);

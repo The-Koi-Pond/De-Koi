@@ -325,71 +325,73 @@ pub(crate) fn evict_prompt_snapshots(
     chat_id: &str,
     keep_last: usize,
 ) -> AppResult<Value> {
-    let mut messages = state.storage.list_messages_for_chat(chat_id)?;
-    let embedded_swipe_messages = messages
-        .iter()
-        .filter(|message| message.get("swipes").and_then(Value::as_array).is_some())
-        .filter_map(|message| {
-            message
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .collect::<HashSet<_>>();
-    message_swipe_storage::materialize_messages(state, &mut messages, true)?;
-    messages.sort_by(|a, b| {
-        let a_time = a.get("createdAt").and_then(Value::as_str).unwrap_or("");
-        let b_time = b.get("createdAt").and_then(Value::as_str).unwrap_or("");
-        a_time.cmp(b_time).then_with(|| {
-            let a_id = a.get("id").and_then(Value::as_str).unwrap_or("");
-            let b_id = b.get("id").and_then(Value::as_str).unwrap_or("");
-            a_id.cmp(b_id)
-        })
-    });
-    let assistant_ids: Vec<String> = messages
-        .iter()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
-        .filter_map(|message| {
-            message
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .collect();
-    let stale_cutoff = assistant_ids.len().saturating_sub(keep_last);
-    let stale: HashSet<&str> = assistant_ids[..stale_cutoff]
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let mut message_patches = Vec::new();
-    let mut sidecar_patches = Vec::new();
-    let mut evicted: u64 = 0;
-    for message in &messages {
-        let Some(id) = message.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if !stale.contains(id) {
-            continue;
+    state.with_message_mutations_lock(|| {
+        let mut messages = state.storage.list_messages_for_chat(chat_id)?;
+        let embedded_swipe_messages = messages
+            .iter()
+            .filter(|message| message.get("swipes").and_then(Value::as_array).is_some())
+            .filter_map(|message| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect::<HashSet<_>>();
+        message_swipe_storage::materialize_messages(state, &mut messages, true)?;
+        messages.sort_by(|a, b| {
+            let a_time = a.get("createdAt").and_then(Value::as_str).unwrap_or("");
+            let b_time = b.get("createdAt").and_then(Value::as_str).unwrap_or("");
+            a_time.cmp(b_time).then_with(|| {
+                let a_id = a.get("id").and_then(Value::as_str).unwrap_or("");
+                let b_id = b.get("id").and_then(Value::as_str).unwrap_or("");
+                a_id.cmp(b_id)
+            })
+        });
+        let assistant_ids: Vec<String> = messages
+            .iter()
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+            .filter_map(|message| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        let stale_cutoff = assistant_ids.len().saturating_sub(keep_last);
+        let stale: HashSet<&str> = assistant_ids[..stale_cutoff]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut message_patches = Vec::new();
+        let mut sidecar_patches = Vec::new();
+        let mut evicted: u64 = 0;
+        for message in &messages {
+            let Some(id) = message.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !stale.contains(id) {
+                continue;
+            }
+            let (message_patch, mut message_sidecar_patches) =
+                strip_prompt_snapshot_patches(message, embedded_swipe_messages.contains(id));
+            if message_patch.is_some() || !message_sidecar_patches.is_empty() {
+                evicted += 1;
+            }
+            if let Some(patch) = message_patch {
+                message_patches.push((id.to_string(), patch));
+            }
+            sidecar_patches.append(&mut message_sidecar_patches);
         }
-        let (message_patch, mut message_sidecar_patches) =
-            strip_prompt_snapshot_patches(message, embedded_swipe_messages.contains(id));
-        if message_patch.is_some() || !message_sidecar_patches.is_empty() {
-            evicted += 1;
+        if !sidecar_patches.is_empty() {
+            state
+                .storage
+                .patch_many(message_swipe_storage::COLLECTION, sidecar_patches)?;
         }
-        if let Some(patch) = message_patch {
-            message_patches.push((id.to_string(), patch));
+        if !message_patches.is_empty() {
+            state.storage.patch_many("messages", message_patches)?;
         }
-        sidecar_patches.append(&mut message_sidecar_patches);
-    }
-    if !sidecar_patches.is_empty() {
-        state
-            .storage
-            .patch_many(message_swipe_storage::COLLECTION, sidecar_patches)?;
-    }
-    if !message_patches.is_empty() {
-        state.storage.patch_many("messages", message_patches)?;
-    }
-    Ok(json!({ "evicted": evicted }))
+        Ok(json!({ "evicted": evicted }))
+    })
 }
 
 fn active_swipe_index(message: &Value) -> i64 {
@@ -2155,7 +2157,9 @@ pub(crate) fn delete_chats_with_messages(
     // tracked records, so they have no managed-file cleanup hook. Best-effort prefix scan
     // of avatars/npc by deleted chat id (mirrors delete_gallery_for_chats) to avoid orphans.
     super::avatars::remove_npc_avatar_files_for_chats(state, &delete_id_set);
-    message_swipe_storage::delete_message_rows_for_chats_with_swipes(state, &delete_id_set)?;
+    state.with_message_mutations_lock(|| {
+        message_swipe_storage::delete_message_rows_for_chats_with_swipes(state, &delete_id_set)
+    })?;
     for delete_id in &delete_ids {
         agents::delete_agent_bookkeeping_for_chat(state, delete_id)?;
     }

@@ -418,7 +418,10 @@ fn import_marinara_lorebook(
         .cloned()
         .unwrap_or_else(|| data.clone());
     inherit_wrapper_timestamps(&mut lorebook_data, &data);
-    remove_fields(&mut lorebook_data, &["id", "entries", "folders"]);
+    remove_fields(
+        &mut lorebook_data,
+        &["id", "entries", "folders", "imageFilePath", "imageFilename"],
+    );
     // Pre-refactor stored `tags`/`characterIds`/`personaIds` as JSON-stringified TEXT columns.
     // Refactor expects real arrays; otherwise the lorebook editor crashes on `formTags.map is not a function`.
     normalize_legacy_text_array_fields(&mut lorebook_data, &["tags", "characterIds", "personaIds"]);

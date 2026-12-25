@@ -411,13 +411,39 @@ pub(crate) fn export_sprite_archive(
         return Err(AppError::invalid_input("No sprites selected"));
     }
 
+    if matches!(owner_kind, SpriteExportOwnerKind::Character) && id.eq_ignore_ascii_case("personas")
+    {
+        return Err(AppError::invalid_input("Invalid character id"));
+    }
+    let sprites_root = state.data_dir.join("sprites");
+    let canonical_sprites_root = if sprites_root.exists() {
+        Some(fs::canonicalize(&sprites_root)?)
+    } else {
+        None
+    };
+
     for dir in sprite_dirs_for_owner(state, id, owner_kind) {
-        if !dir.is_dir() {
+        let Some(ref root) = canonical_sprites_root else {
+            continue;
+        };
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             continue;
         }
-        for entry in fs::read_dir(&dir)? {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_dir.starts_with(root) || canonical_dir == *root {
+            continue;
+        }
+        for entry in fs::read_dir(&canonical_dir)? {
             let path = entry?.path();
-            if !path.is_file() || !is_export_image_file(&path) {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || !is_export_image_file(&path) {
                 continue;
             }
             let Some(filename) = path.file_name().and_then(|value| value.to_str()) else {
@@ -1207,7 +1233,7 @@ fn sprite_dirs_for_owner(
         SpriteExportOwnerKind::Character => vec![state.data_dir.join("sprites").join(id)],
         SpriteExportOwnerKind::Persona => {
             let mut dirs = vec![state.data_dir.join("sprites").join("personas").join(id)];
-            if id != "personas" {
+            if !id.eq_ignore_ascii_case("personas") {
                 dirs.push(state.data_dir.join("sprites").join(id));
             }
             dirs
@@ -1232,11 +1258,17 @@ fn sprite_archive_name(state: &AppState, id: &str, owner_kind: SpriteExportOwner
 }
 
 fn read_export_file_bytes(state: &AppState, path: &Path) -> AppResult<Vec<u8>> {
-    let canonical_data_dir = fs::canonicalize(&state.data_dir)?;
-    let canonical_path = fs::canonicalize(path)?;
-    if !canonical_path.starts_with(canonical_data_dir) {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(AppError::invalid_input(
-            "Sprite path is outside the data directory",
+            "Sprite path must be a regular file",
+        ));
+    }
+    let canonical_sprites_root = fs::canonicalize(state.data_dir.join("sprites"))?;
+    let canonical_path = fs::canonicalize(path)?;
+    if !canonical_path.starts_with(&canonical_sprites_root) {
+        return Err(AppError::invalid_input(
+            "Sprite path is outside the sprites directory",
         ));
     }
     Ok(fs::read(canonical_path)?)

@@ -1075,6 +1075,26 @@ fn profile_collections_import_plan(
         if collection == "connections" {
             rows = normalize_profile_connection_rows(state, rows, mode)?;
         }
+        if collection == "app-settings" {
+            rows.retain(|row| {
+                !row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(connection_secrets::is_reserved_app_settings_id)
+            });
+            if mode == ProfileImportMode::Commit {
+                let existing_reserved =
+                    state
+                        .storage
+                        .list("app-settings")?
+                        .into_iter()
+                        .filter(|row| {
+                            row.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(connection_secrets::is_reserved_app_settings_id)
+                        });
+                rows.extend(existing_reserved);
+            }
+        }
         if collection == "extensions" {
             disable_imported_extension_rows(&mut rows);
         }
@@ -1141,7 +1161,7 @@ fn normalize_profile_connection_rows(
     match mode {
         ProfileImportMode::Commit => rows
             .into_iter()
-            .map(|row| connection_secrets::prepare_connection_for_create(state, row))
+            .map(|row| connection_secrets::prepare_connection_for_external_create(state, row))
             .collect(),
         ProfileImportMode::Preview => {
             for row in &rows {

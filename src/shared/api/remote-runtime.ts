@@ -488,6 +488,10 @@ function requestUsesLocalSidecar(value: unknown): boolean {
 
 function remoteInvokeRequiresAdmin(command: string, args?: Record<string, unknown>): boolean {
   if (PRIVILEGED_REMOTE_COMMANDS.has(command)) return true;
+  if (command === "tts_update_config") return true;
+  if ((command === "storage_create" || command === "storage_update") && readString(args?.entity) === "connections") {
+    return true;
+  }
   if (command === "llm_complete") return requestUsesLocalSidecar(args?.request);
   if (command === "llm_embed" || command === "lorebook_vectorize") return requestUsesLocalSidecar(args?.body);
   if (command === "connection_test" || command === "connection_test_message" || command === "connection_models") {

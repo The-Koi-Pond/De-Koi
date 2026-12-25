@@ -490,6 +490,39 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
                                 .to_string(),
                         )
                     };
+                    let replacement_source_edges: Vec<Value> = if replacement.is_some() {
+                        let mut seen_holders = std::collections::HashSet::new();
+                        let mut collected = Vec::new();
+                        for source_id in &proposal.source_ids {
+                            for edge in edges.iter().filter(|edge| {
+                                value_string(edge, "memoryId").as_deref()
+                                    == Some(source_id.as_str())
+                                    && matches!(
+                                        value_string(edge, "status").as_deref(),
+                                        Some("active" | "invalidated")
+                                    )
+                            }) {
+                                let holder_kind = edge
+                                    .get("holder")
+                                    .and_then(|h| h.get("kind"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let holder_id = edge
+                                    .get("holder")
+                                    .and_then(|h| h.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if seen_holders.insert((holder_kind, holder_id)) {
+                                    collected.push(edge.clone());
+                                }
+                            }
+                        }
+                        collected
+                    } else {
+                        Vec::new()
+                    };
                     for source_id in &proposal.source_ids {
                         let source = memory_by_id_mut(memories, source_id)?;
                         let previous_status =
@@ -574,6 +607,26 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
                         canonical_memory::replace_memory_lexical_index(index_rows, &changed)?;
                     }
                     if let Some(replacement) = replacement {
+                        if let Some(replacement_id) = value_string(&replacement, "id") {
+                            for mut edge in replacement_source_edges {
+                                if let Some(edge_obj) = edge.as_object_mut() {
+                                    edge_obj.insert("id".to_string(), Value::String(new_id()));
+                                    edge_obj.insert(
+                                        "memoryId".to_string(),
+                                        Value::String(replacement_id.clone()),
+                                    );
+                                    edge_obj.insert(
+                                        "createdAt".to_string(),
+                                        json!(applied_at_for_write),
+                                    );
+                                    edge_obj.insert(
+                                        "updatedAt".to_string(),
+                                        json!(applied_at_for_write),
+                                    );
+                                }
+                                edges.push(edge);
+                            }
+                        }
                         canonical_memory::replace_memory_lexical_index(index_rows, &replacement)?;
                         memories.push(replacement);
                         created += 1;
@@ -1765,18 +1818,27 @@ mod tests {
             .iter()
             .find(|e| e["memoryId"] == json!("memory-discard"))
             .unwrap();
-        let replacement_edge = restored_edges
+        let replacement_world_edge = restored_edges
             .iter()
-            .find(|e| e["memoryId"] == json!(replacement_id))
+            .find(|e| {
+                e["memoryId"] == json!(replacement_id) && e["holder"]["kind"] == json!("world")
+            })
+            .unwrap();
+        let replacement_mira_edge = restored_edges
+            .iter()
+            .find(|e| {
+                e["memoryId"] == json!(replacement_id) && e["holder"]["kind"] == json!("character")
+            })
             .unwrap();
         assert_eq!(mira_a["stance"], json!("knows"));
         assert_eq!(mira_a["status"], json!("active"));
         assert_eq!(world_a["status"], json!("active"));
         assert_eq!(mira_discard["status"], json!("active"));
-        assert_eq!(replacement_edge["status"], json!("invalidated"));
+        assert_eq!(replacement_world_edge["status"], json!("invalidated"));
         assert_eq!(
-            replacement_edge["invalidatedReason"],
+            replacement_world_edge["invalidatedReason"],
             json!("memory_superseded")
         );
+        assert_eq!(replacement_mira_edge["stance"], json!("believes"));
     }
 }

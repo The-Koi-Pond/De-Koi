@@ -1017,6 +1017,17 @@ fn storage_update_inner_impl(
             "Reserved app settings cannot be modified through generic storage commands",
         ));
     }
+    if let Some(patch_id) = patch.get("id").and_then(Value::as_str) {
+        if patch_id != id {
+            return Err(AppError::invalid_input(
+                "Entity id cannot be changed through storage_update",
+            ));
+        }
+    } else if patch.get("id").is_some() {
+        return Err(AppError::invalid_input(
+            "Entity id cannot be changed through storage_update",
+        ));
+    }
     if entity == "character-versions" {
         character_version_media::reject_inline_character_version_media(&patch)?;
         validate_character_version_write(&patch, false)?;

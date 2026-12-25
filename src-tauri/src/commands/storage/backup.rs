@@ -146,11 +146,23 @@ fn is_named_data_collection_file(path: &Path, filename: &str) -> bool {
 }
 
 fn is_sensitive_collection_sidecar_file(path: &Path) -> bool {
-    let collections = path.parent();
-    let is_data_collections = collections
+    let parent_name = path
+        .parent()
         .and_then(Path::file_name)
-        .and_then(|value| value.to_str())
-        == Some("collections")
+        .and_then(|value| value.to_str());
+    let file_name = path.file_name().and_then(|value| value.to_str());
+    // Exclude the rebuildable SQLite read-model cache (whose `chat_summaries.payload`
+    // stores raw chat JSON including webhook URLs) from portable backups and zips.
+    if parent_name == Some("data")
+        && matches!(
+            file_name,
+            Some("storage.sqlite3" | "storage.sqlite3-wal" | "storage.sqlite3-shm")
+        )
+    {
+        return true;
+    }
+    let collections = path.parent();
+    let is_data_collections = parent_name == Some("collections")
         // Scope strictly to the real `data/collections` store; an unrelated
         // managed file like `knowledge-sources/collections/connections.json.notes`
         // must not be dropped from the backup or zip.
@@ -162,15 +174,16 @@ fn is_sensitive_collection_sidecar_file(path: &Path) -> bool {
     if !is_data_collections {
         return false;
     }
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .is_some_and(|name| {
-            name.starts_with("connections.json.")
-                || name.starts_with("custom-tools.json.")
-                || name.starts_with("app-settings.json.")
-                || name.starts_with("chats.json.")
-                || name.starts_with("agents.json.")
-        })
+    file_name.is_some_and(|name| {
+        name.starts_with("connections.json.")
+            || name.starts_with("custom-tools.json.")
+            || name.starts_with("app-settings.json.")
+            || name.starts_with("chats.json.")
+            || name.starts_with("agents.json.")
+            || name.ends_with(".pending.jsonl")
+            || name == ".collection-upsert-transaction.json"
+            || name.starts_with(".collection-transaction-")
+    })
 }
 
 fn is_connections_collection_file(path: &Path) -> bool {

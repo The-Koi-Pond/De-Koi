@@ -356,18 +356,7 @@ fn search_deki_code(args: SearchDekiCodeArgs) -> AppResult<Value> {
         .context_lines
         .unwrap_or(0)
         .min(SEARCH_MAX_CONTEXT_LINES);
-    let (root, start, display_root) = match args
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) => resolve_repo_file(path)?,
-        None => {
-            let root = super::super::deki_repo_root()?;
-            (root.clone(), root, ".".to_string())
-        }
-    };
+    let (root, start, display_root) = resolve_runtime_repo_path(args.path.as_deref())?;
     if !start.exists() {
         return Err(AppError::not_found(format!("{display_root} was not found")));
     }

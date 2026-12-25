@@ -346,6 +346,7 @@ fn clear_full_wipe_only_data(state: &AppState) -> AppResult<()> {
         "backups",
         ".backup-downloads",
         ".profile-export-downloads",
+        ".profile-v2-exports",
         ".profile-upload-imports",
         "secrets",
         ".avatar-thumbnails",

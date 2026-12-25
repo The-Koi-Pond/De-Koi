@@ -612,7 +612,14 @@ pub(super) fn plan_mutation(
         "preview": preview,
         "truncated": preview_truncated,
     });
-    let full_preview = full_preview_row.map(|row| vec![row]);
+    let full_preview = full_preview_row.map(|row| {
+        let mut rows = Vec::with_capacity(preview.len().max(1));
+        rows.push(row);
+        if preview.len() > 1 {
+            rows.extend(preview[1..].iter().cloned());
+        }
+        rows
+    });
     Ok(DekiDataPlan {
         mutation: DekiDataMutation {
             payload,

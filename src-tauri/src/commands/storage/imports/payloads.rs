@@ -464,6 +464,10 @@ fn extract_charx(bytes: &[u8]) -> AppResult<Value> {
             }
         }
     }
+    if let Some(object) = card.as_object_mut() {
+        object.remove(CHARX_SPRITES_FIELD);
+        object.remove("_avatarDataUrl");
+    }
     resolve_charx_public_profile_banner(bytes, &mut card, &mut remaining_total)?;
     let sprites = resolve_charx_emotion_sprites(bytes, &card, &mut remaining_total)?;
     if !sprites.is_empty() {

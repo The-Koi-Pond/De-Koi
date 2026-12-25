@@ -1023,11 +1023,12 @@ async fn parse_embedding_batch_response(
 /// or truncated provider response can never silently write the wrong vector to
 /// an entry.
 fn order_embeddings_by_index(json: &Value, expected: usize) -> AppResult<Vec<Vec<f64>>> {
+    let redacted_details = || marinara_security::redact_sensitive_json(json.clone());
     let items = json.get("data").and_then(Value::as_array).ok_or_else(|| {
         AppError::with_details(
             "embedding_response_error",
             "Embedding response did not contain a data array",
-            json.clone(),
+            redacted_details(),
         )
     })?;
     let mut ordered: Vec<Option<Vec<f64>>> = vec![None; expected];
@@ -1041,7 +1042,7 @@ fn order_embeddings_by_index(json: &Value, expected: usize) -> AppResult<Vec<Vec
                 AppError::with_details(
                     "embedding_response_error",
                     "Embedding response did not contain a numeric embedding",
-                    json.clone(),
+                    redacted_details(),
                 )
             })?;
         let index = item
@@ -1057,14 +1058,14 @@ fn order_embeddings_by_index(json: &Value, expected: usize) -> AppResult<Vec<Vec
                 return Err(AppError::with_details(
                     "embedding_response_error",
                     format!("Embedding response returned an out-of-range index {index} for {expected} inputs"),
-                    json.clone(),
+                    redacted_details(),
                 ));
             }
             Some(index) if ordered[index].is_some() => {
                 return Err(AppError::with_details(
                     "embedding_response_error",
                     format!("Embedding response returned a duplicate index {index}"),
-                    json.clone(),
+                    redacted_details(),
                 ));
             }
             Some(index) => ordered[index] = Some(embedding),
@@ -1087,7 +1088,7 @@ fn order_embeddings_by_index(json: &Value, expected: usize) -> AppResult<Vec<Vec
                 format!(
                     "Embedding response returned fewer embeddings than the {expected} requested inputs"
                 ),
-                json.clone(),
+                redacted_details(),
             )
         })
 }

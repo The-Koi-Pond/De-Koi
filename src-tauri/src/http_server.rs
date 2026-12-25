@@ -1552,11 +1552,26 @@ fn llm_request_uses_sidecar_connection(state: &AppState, body: &Value) -> AppRes
     if let Some(connection) = request_connection_object(body) {
         return Ok(connection_value_uses_sidecar_id(connection));
     }
-    if let Some(connection_id) = request_connection_id(body) {
+    if body
+        .get("connection_id")
+        .and_then(Value::as_str)
+        .is_some_and(sidecar::is_sidecar_connection_id)
+    {
+        return Ok(true);
+    }
+    if let Some(connection_id) = body
+        .get("connectionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         return Ok(sidecar::is_sidecar_connection_id(connection_id));
     }
-    if body.get("provider").is_some() {
-        return Ok(value_uses_sidecar_provider(body));
+    if value_uses_sidecar_provider(body) {
+        return Ok(true);
+    }
+    if body.get("provider").is_some() && body.get("model").is_some() {
+        return Ok(false);
     }
     default_llm_request_uses_sidecar_connection(state)
 }
@@ -1565,11 +1580,11 @@ fn embedding_request_uses_sidecar_connection(state: &AppState, body: &Value) -> 
     if let Some(connection) = request_connection_object(body) {
         return Ok(connection_value_uses_sidecar_embedding_target(connection));
     }
-    if let Some(connection_id) = request_connection_id(body) {
-        return embedding_connection_id_uses_sidecar(state, connection_id);
-    }
     if body.get("provider").is_some() {
         return Ok(value_uses_sidecar_provider(body));
+    }
+    if let Some(connection_id) = request_connection_id(body) {
+        return embedding_connection_id_uses_sidecar(state, connection_id);
     }
     default_embedding_request_uses_sidecar_connection(
         state,
@@ -1621,10 +1636,19 @@ fn invoke_request_uses_sidecar_llm(state: &AppState, request: &InvokeRequest) ->
                 default_llm_request_uses_sidecar_connection(state)
             }
         }
-        "lorebook_vectorize" => args
-            .get("body")
-            .map(|body| embedding_request_uses_sidecar_connection(state, body))
-            .unwrap_or(Ok(false)),
+        "lorebook_vectorize" => {
+            if let Some(connection_id) = args
+                .get("body")
+                .and_then(|body| body.get("connectionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                embedding_connection_id_uses_sidecar(state, connection_id)
+            } else {
+                default_embedding_request_uses_sidecar_connection(state, None)
+            }
+        }
         _ => Ok(false),
     }
 }
@@ -1677,11 +1701,21 @@ fn value_targets_local_or_private_url(value: Option<&Value>) -> bool {
         .is_some_and(|url| !marinara_security::is_allowed_outbound_url(url, false))
 }
 
-fn invoke_request_targets_local_provider(request: &InvokeRequest) -> bool {
+fn payload_targets_local_image_source(payload: &Value) -> bool {
+    ["imageGenerationSource", "imageService", "service", "model"]
+        .into_iter()
+        .filter_map(|key| payload.get(key).and_then(Value::as_str))
+        .any(is_local_image_source_name)
+}
+
+fn invoke_request_targets_local_provider(state: &AppState, request: &InvokeRequest) -> bool {
     let args = request.args.as_ref().unwrap_or(&Value::Null);
     match request.command.as_str() {
         "tts_update_config" => {
-            let body = args.get("body").unwrap_or(&Value::Null);
+            let body = args
+                .get("config")
+                .or_else(|| args.get("body"))
+                .unwrap_or(&Value::Null);
             let is_pockettts = body
                 .get("source")
                 .and_then(Value::as_str)
@@ -1693,22 +1727,25 @@ fn invoke_request_targets_local_provider(request: &InvokeRequest) -> bool {
                 return false;
             }
             let payload = args
-                .get("payload")
+                .get("value")
                 .or_else(|| args.get("patch"))
+                .or_else(|| args.get("payload"))
                 .unwrap_or(&Value::Null);
-            let local_base = value_targets_local_or_private_url(payload.get("baseUrl"));
-            let local_image_source = ["imageGenerationSource", "imageService", "service"]
-                .into_iter()
-                .filter_map(|key| payload.get(key).and_then(Value::as_str))
-                .any(is_local_image_source_name)
-                && payload
-                    .get("baseUrl")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .is_none_or(|url| {
-                        url.is_empty() || !marinara_security::is_allowed_outbound_url(url, false)
-                    });
-            local_base || local_image_source
+            let local_base = value_targets_local_or_private_url(payload.get("baseUrl"))
+                || value_targets_local_or_private_url(payload.get("embeddingBaseUrl"));
+            if local_base || payload_targets_local_image_source(payload) {
+                return true;
+            }
+            if request.command == "storage_update" {
+                if let Some(id) = args.get("id").and_then(Value::as_str) {
+                    if let Ok(Some(existing)) = state.storage.get("connections", id) {
+                        if payload_targets_local_image_source(&existing) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
         _ => false,
     }
@@ -1723,7 +1760,8 @@ fn require_admin_access_for_invoke_request(
     if invoke_request_uses_sidecar_llm(state, request)? {
         return require_admin_access_for_command("local_sidecar_start", headers, ip);
     }
-    if invoke_request_targets_local_provider(request) && env_value("ADMIN_SECRET").is_some() {
+    if invoke_request_targets_local_provider(state, request) && env_value("ADMIN_SECRET").is_some()
+    {
         return require_admin_access_for_command("local_sidecar_start", headers, ip);
     }
     Ok(())
@@ -5882,21 +5920,41 @@ mod tests {
 
     #[test]
     fn invoke_local_provider_detector_catches_pockettts_and_private_connection_urls() {
+        let state = test_state("local-provider-detector");
+
         let pocket = InvokeRequest {
             command: "tts_update_config".to_string(),
             args: Some(
-                json!({ "body": { "source": "pockettts", "baseUrl": "http://localhost:8000" } }),
+                json!({ "config": { "source": "pockettts", "baseUrl": "http://localhost:8000" } }),
             ),
         };
-        assert!(invoke_request_targets_local_provider(&pocket));
+        assert!(invoke_request_targets_local_provider(&state, &pocket));
 
         let cloud_tts = InvokeRequest {
             command: "tts_update_config".to_string(),
             args: Some(
-                json!({ "body": { "source": "openai", "baseUrl": "https://api.openai.com/v1" } }),
+                json!({ "config": { "source": "openai", "baseUrl": "https://api.openai.com/v1" } }),
             ),
         };
-        assert!(!invoke_request_targets_local_provider(&cloud_tts));
+        assert!(!invoke_request_targets_local_provider(&state, &cloud_tts));
+
+        let local_create = InvokeRequest {
+            command: "storage_create".to_string(),
+            args: Some(json!({
+                "entity": "connections",
+                "value": { "provider": "image_generation", "service": "comfyui", "baseUrl": "https://example.com" }
+            })),
+        };
+        assert!(invoke_request_targets_local_provider(&state, &local_create));
+
+        let model_comfy = InvokeRequest {
+            command: "storage_create".to_string(),
+            args: Some(json!({
+                "entity": "connections",
+                "value": { "provider": "image_generation", "model": "comfyui" }
+            })),
+        };
+        assert!(invoke_request_targets_local_provider(&state, &model_comfy));
 
         let local_conn = InvokeRequest {
             command: "storage_update".to_string(),
@@ -5906,6 +5964,6 @@ mod tests {
                 "patch": { "baseUrl": "http://127.0.0.1:11434/v1" }
             })),
         };
-        assert!(invoke_request_targets_local_provider(&local_conn));
+        assert!(invoke_request_targets_local_provider(&state, &local_conn));
     }
 }
