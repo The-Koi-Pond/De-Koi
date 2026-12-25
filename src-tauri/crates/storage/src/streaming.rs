@@ -250,6 +250,30 @@ impl FileStorage {
         Ok(())
     }
 
+    fn materialize_collection_for_streaming_locked(&self, collection: &str) -> AppResult<()> {
+        self.flush_dirty_collections(FlushKind::Shutdown)?;
+        let collections_dir = self.root.join("collections");
+        let tracked = crate::append_journal::checkpoint_tracks(collection);
+        if tracked {
+            crate::append_journal::recover(&collections_dir)?;
+        }
+        if crate::journal::collection_journal_exists(&collections_dir, collection)? {
+            if tracked {
+                crate::append_journal::invalidate_checkpoint(&collections_dir)?;
+            }
+            crate::journal::recover_collection_journal_if_present(&collections_dir, collection)?;
+            if tracked {
+                crate::append_journal::prepare_known_checkpoint(&collections_dir)?;
+            }
+            if collection == "chats" {
+                crate::chat_summaries::remove_chat_summary_read_model(&self.root)?;
+            } else if collection == "messages" {
+                crate::message_read_model::clear_message_read_model(&self.root)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn visit_collection_streaming<V>(&self, collection: &str, mut visit: V) -> AppResult<usize>
     where
         V: FnMut(usize, &Value) -> AppResult<()>,
@@ -259,7 +283,7 @@ impl FileStorage {
             .lock
             .write()
             .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
-        self.flush_dirty_collections(FlushKind::Shutdown)?;
+        self.materialize_collection_for_streaming_locked(collection)?;
         let path = self.collection_path(collection)?;
         if !path.exists() {
             return Ok(0);
@@ -280,7 +304,7 @@ impl FileStorage {
             .lock
             .write()
             .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
-        self.flush_dirty_collections(FlushKind::Shutdown)?;
+        self.materialize_collection_for_streaming_locked(collection)?;
         let path = self.collection_path(collection)?;
         if !path.exists() {
             return Ok((0, None));
@@ -344,7 +368,7 @@ impl FileStorage {
             .lock
             .write()
             .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
-        self.flush_dirty_collections(FlushKind::Shutdown)?;
+        self.materialize_collection_for_streaming_locked(collection)?;
 
         let path = self.collection_path(collection)?;
         if !path.exists() {
@@ -419,6 +443,10 @@ impl FileStorage {
             return Ok(report);
         }
 
+        let tracks_append_checkpoint = crate::append_journal::checkpoint_tracks(collection);
+        if tracks_append_checkpoint {
+            crate::append_journal::invalidate_checkpoint(collections_dir)?;
+        }
         let pending = vec![PendingCollectionReplacement {
             path: path.clone(),
             tmp,
@@ -469,6 +497,14 @@ impl FileStorage {
         if cleanup_pending_collection_transaction_files_checked(&pending).is_ok() {
             remove_collection_transaction_manifest(&manifest_path)?;
         }
+        if tracks_append_checkpoint {
+            crate::append_journal::prepare_known_checkpoint(collections_dir)?;
+        }
+        if collection == "messages" {
+            let _ = crate::message_read_model::clear_message_read_model(&self.root);
+        } else if collection == "chats" {
+            let _ = crate::chat_summaries::remove_chat_summary_read_model(&self.root);
+        }
         self.invalidate_collection_caches(collection)?;
         if report.deleted_records > 0 {
             crate::change_feed::collection_changed(collection);
@@ -500,7 +536,7 @@ impl FileStorage {
             .lock
             .write()
             .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
-        self.flush_dirty_collections(FlushKind::Shutdown)?;
+        self.materialize_collection_for_streaming_locked(collection)?;
 
         let path = self.collection_path(collection)?;
         if !path.exists() {
@@ -565,6 +601,10 @@ impl FileStorage {
             return Ok(report);
         }
 
+        let tracks_append_checkpoint = crate::append_journal::checkpoint_tracks(collection);
+        if tracks_append_checkpoint {
+            crate::append_journal::invalidate_checkpoint(collections_dir)?;
+        }
         let pending = vec![PendingCollectionReplacement {
             path: path.clone(),
             tmp,
@@ -614,6 +654,14 @@ impl FileStorage {
         }
         if cleanup_pending_collection_transaction_files_checked(&pending).is_ok() {
             remove_collection_transaction_manifest(&manifest_path)?;
+        }
+        if tracks_append_checkpoint {
+            crate::append_journal::prepare_known_checkpoint(collections_dir)?;
+        }
+        if collection == "messages" {
+            let _ = crate::message_read_model::clear_message_read_model(&self.root);
+        } else if collection == "chats" {
+            let _ = crate::chat_summaries::remove_chat_summary_read_model(&self.root);
         }
 
         let mut cache = self
@@ -943,6 +991,74 @@ mod tests {
             storage.list("character-versions").unwrap()[0]["id"],
             "external"
         );
+        fs::remove_dir_all(root).expect("temporary storage root should clean up");
+    }
+
+    #[test]
+    fn visit_collection_streaming_includes_cold_journaled_chats_and_replace_all_many_removes_journal(
+    ) {
+        let root = temp_storage_root("stream-cold-journal");
+        let storage = FileStorage::new(&root).expect("storage should initialize");
+        storage
+            .replace_all(
+                "chats",
+                vec![json!({"id": "c1", "name": "Original", "updatedAt": "2026-12-25T00:00:00Z"})],
+            )
+            .expect("seed chats");
+        drop(storage);
+
+        let cold = FileStorage::new(&root).expect("reopen cold");
+        let created = cold
+            .create(
+                "chats",
+                json!({"name": "Cold Journaled", "updatedAt": "2026-12-25T01:00:00Z"}),
+            )
+            .expect("cold journaled create");
+        let created_id = created["id"].as_str().expect("id").to_string();
+        assert!(root.join("collections/chats.pending.jsonl").exists());
+
+        let mut seen = Vec::new();
+        cold.visit_collection_streaming("chats", |_idx, row| {
+            if let Some(id) = row.get("id").and_then(serde_json::Value::as_str) {
+                seen.push(id.to_string());
+            }
+            Ok(())
+        })
+        .expect("visit streaming");
+        assert!(
+            seen.contains(&created_id),
+            "visit_collection_streaming must include cold journaled rows"
+        );
+
+        // Journaled delete on chats must be reflected in list_chat_summaries
+        cold.upsert_and_delete_journaled("chats", Vec::new(), vec![created_id.clone()])
+            .expect("journaled delete");
+        let summaries = cold
+            .list_chat_summaries(&["id".to_string()], &serde_json::Map::new(), true, None)
+            .expect("summaries");
+        assert!(
+            !summaries.iter().any(|row| row["id"] == created_id),
+            "journaled chat delete must not remain in list_chat_summaries"
+        );
+
+        // replace_all_many must remove cold chats.pending.jsonl so stale mutations do not replay
+        assert!(root.join("collections/chats.pending.jsonl").exists());
+        cold.replace_all_many(vec![(
+            "chats",
+            vec![json!({"id": "fresh", "name": "Fresh"})],
+        )])
+        .expect("replace_all_many");
+        assert!(
+            !root.join("collections/chats.pending.jsonl").exists(),
+            "replace_all_many must remove replaced collection pending journal"
+        );
+        drop(cold);
+
+        let reopened = FileStorage::new(&root).expect("reopen after replace");
+        let rows = reopened.list("chats").expect("list chats");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "fresh");
+        drop(reopened);
         fs::remove_dir_all(root).expect("temporary storage root should clean up");
     }
 }
