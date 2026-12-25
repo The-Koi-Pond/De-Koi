@@ -255,10 +255,10 @@ flowchart TB
               </td>
             </tr>
             <tr>
-              <td><code>features/modes/shared/scene-ui/index.ts</code></td>
+              <td><code>features/modes/shared/scene-ui/</code></td>
               <td>
-                Shared scene UI components (scene bars, concluded-scene card, origin banner) used by conversation and
-                roleplay.
+                Shared scene UI components (scene bars, concluded-scene card, origin banner) imported directly by
+                conversation and roleplay.
               </td>
             </tr>
           </tbody>
@@ -626,14 +626,15 @@ flowchart TB
             <tr>
               <td>Frontend adapters</td>
               <td>
-                <code>avatar-api.ts</code>, <code>backgrounds-api.ts</code>, <code>bot-browser-command-api.ts</code>,
+                <code>avatar-api.ts</code>, <code>bot-browser-command-api.ts</code>,
                 <code>canonical-memory-api.ts</code>, <code>deki-api.ts</code>, <code>export-api.ts</code>,
                 <code>generation-runner-api.ts</code>, <code>image-generation-api.ts</code>, <code>import-api.ts</code>,
                 <code>integration-gateway.ts</code>, <code>llm-api.ts</code>, <code>local-file-api.ts</code>,
                 <code>local-sidecar-api.ts</code>, <code>music-api.ts</code>, <code>profile-api.ts</code>,
                 <code>settings-assets-api.ts</code>, <code>storage-api.ts</code>,
                 <code>tracker-snapshot-api/index.ts</code>, <code>translation-api.ts</code>, <code>tts-api.ts</code>,
-                <code>remote-runtime.ts</code>, <code>tauri-client.ts</code>, and helpers.
+                <code>visual-assets-api.ts</code>, <code>remote-runtime.ts</code>, <code>tauri-client.ts</code>, and
+                helpers.
               </td>
               <td>
                 Keep them typed and narrow. Product decisions belong in features or engine services. New feature code

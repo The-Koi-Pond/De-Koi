@@ -107,7 +107,7 @@ flowchart LR
   RoleplayMode[engine/modes/roleplay]
   Generation[engine/generation]
   Capabilities[engine/capabilities<br/>storage and llm ports]
-  Assets[shared/api/backgrounds-api]
+  Assets[shared/api/visual-assets-api]
   Storage[shared/api/storage-api]
   LLM[shared/api/llm-api]
   RustAssets[src-tauri crates/assets]
@@ -158,19 +158,28 @@ flowchart LR
   FanficEngine[engine/modes/fanfic]
   TranceEngine[engine/modes/trance]
   Generation[engine/generation]
+  Capabilities[engine/capabilities<br/>storage and llm ports]
   Runner[src/runner]
   StorageApi[shared/api/storage-api]
   LlmApi[shared/api/llm-api]
   RustStorage[src-tauri crates/storage]
+  RustLLM[src-tauri crates/llm]
 
   FanficUI --> FanficEngine
+  FanficUI --> StorageApi
   TranceUI --> TranceEngine
+  TranceUI --> StorageApi
+  TranceUI --> LlmApi
   FanficEngine --> Generation
-  FanficEngine --> StorageApi
-  TranceEngine --> StorageApi
-  TranceEngine --> LlmApi
+  FanficEngine --> Capabilities
+  TranceEngine --> Capabilities
+  Capabilities -. implemented by mode feature or runner adapter .-> StorageApi
+  Capabilities -. implemented by mode feature or runner adapter .-> LlmApi
   Runner --> Generation
+  Runner --> StorageApi
+  Runner --> LlmApi
   StorageApi --> RustStorage
+  LlmApi --> RustLLM
         </pre>
         <table>
           <tbody>
