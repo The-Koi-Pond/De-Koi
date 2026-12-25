@@ -403,7 +403,14 @@ function approvedDekiChatAccessGrants(messages: DekiMessage[]): DekiChatAccessGr
   return messages.flatMap((message) => {
     const action = message.action;
     const application = message.actionApplication;
-    if (!action || action.type !== "request_chat_access" || application?.status !== "applied") return [];
+    if (
+      !action ||
+      action.type !== "request_chat_access" ||
+      application?.status !== "applied" ||
+      application.resultId === "chat-access-declined"
+    ) {
+      return [];
+    }
     const normalizedAction = normalizeDekiChatAccessRequestAction(action);
     return [
       {

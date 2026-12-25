@@ -87,12 +87,16 @@ trap cleanup EXIT
 
 package_file="$tmp_dir/de-koi-pi-bare-metal.tar.gz"
 case "$package_source" in
-  http://*|https://*)
+  http://*)
+    echo "Plaintext http:// package URLs are not allowed; use an https:// URL or a local file path." >&2
+    exit 1
+    ;;
+  https://*)
     if ! command -v curl >/dev/null 2>&1; then
       echo "curl is required to download $package_source" >&2
       exit 1
     fi
-    curl -fL "$package_source" -o "$package_file"
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 "$package_source" -o "$package_file"
     ;;
   *)
     if [ ! -f "$package_source" ]; then
@@ -175,7 +179,7 @@ done
 
 extract_dir="$tmp_dir/extract"
 mkdir -p "$extract_dir"
-tar -xzf "$package_file" -C "$extract_dir"
+tar --no-same-owner --no-same-permissions -xzf "$package_file" -C "$extract_dir"
 extracted_top_levels="$(find "$extract_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
 extracted_top_level_count="$(printf '%s\n' "$extracted_top_levels" | sed '/^$/d' | wc -l | tr -d ' ')"
 if [ "$extracted_top_level_count" != "1" ] || [ "$extracted_top_levels" != "$package_name" ]; then

@@ -37,7 +37,15 @@ export function CustomThemeInjector() {
   const customThemes = customThemeRows ?? EMPTY_THEMES;
   const activeTheme = customThemes.find((theme) => theme && typeof theme === "object" && theme.isActive) ?? null;
   const [consentRevision, setConsentRevision] = useState(0);
-  const [deviceActivation, setDeviceActivation] = useState<Record<string, { css: boolean; javascript: boolean }>>({});
+  const [verifiedActivation, setVerifiedActivation] = useState<{
+    extensions: InstalledExtension[];
+    runtimeScope: string;
+    activation: Record<string, { css: boolean; javascript: boolean }>;
+  }>({
+    extensions: EMPTY_EXTENSIONS,
+    runtimeScope: "",
+    activation: {},
+  });
 
   useEffect(() => {
     const refresh = (event: Event) => {
@@ -55,8 +63,8 @@ export function CustomThemeInjector() {
     let cancelled = false;
     void (async () => {
       const next: Record<string, { css: boolean; javascript: boolean }> = {};
+      const runtimeScope = currentRuntimeConsentScope();
       try {
-        const runtimeScope = currentRuntimeConsentScope();
         for (const extension of installedExtensions) {
           if (!extension?.enabled) continue;
           if (!extensionCanRun(extension)) continue;
@@ -67,7 +75,13 @@ export function CustomThemeInjector() {
       } catch (error) {
         console.error("[Extensions] Device activation could not be verified:", error);
       }
-      if (!cancelled) setDeviceActivation(next);
+      if (!cancelled) {
+        setVerifiedActivation({
+          extensions: installedExtensions,
+          runtimeScope,
+          activation: next,
+        });
+      }
     })();
     return () => {
       cancelled = true;
@@ -106,10 +120,20 @@ export function CustomThemeInjector() {
     // Remove old extension styles
     document.querySelectorAll(`style[id^="${prefix}"]`).forEach((el) => el.remove());
 
+    const runtimeScope = currentRuntimeConsentScope();
+    if (verifiedActivation.extensions !== installedExtensions || verifiedActivation.runtimeScope !== runtimeScope) {
+      return;
+    }
+
     // Inject enabled ones
     for (const ext of installedExtensions) {
       if (!ext) continue;
-      if (!ext.enabled || !extensionCanRun(ext) || !deviceActivation[ext.id]?.css || !isInjectableExtensionCss(ext.css))
+      if (
+        !ext.enabled ||
+        !extensionCanRun(ext) ||
+        !verifiedActivation.activation[ext.id]?.css ||
+        !isInjectableExtensionCss(ext.css)
+      )
         continue;
       const style = document.createElement("style");
       style.id = `${prefix}${ext.id}`;
@@ -120,7 +144,7 @@ export function CustomThemeInjector() {
     return () => {
       document.querySelectorAll(`style[id^="${prefix}"]`).forEach((el) => el.remove());
     };
-  }, [installedExtensions, deviceActivation]);
+  }, [installedExtensions, verifiedActivation]);
 
   // Execute enabled extension JS
   useEffect(() => {
@@ -130,12 +154,17 @@ export function CustomThemeInjector() {
     // Remove old extension scripts
     document.querySelectorAll(`[id^="${prefix}"]`).forEach((el) => el.remove());
 
+    const runtimeScope = currentRuntimeConsentScope();
+    if (verifiedActivation.extensions !== installedExtensions || verifiedActivation.runtimeScope !== runtimeScope) {
+      return;
+    }
+
     for (const ext of installedExtensions) {
       if (!ext) continue;
       if (
         !ext.enabled ||
         !extensionCanRun(ext) ||
-        !deviceActivation[ext.id]?.javascript ||
+        !verifiedActivation.activation[ext.id]?.javascript ||
         !extensionHasRunnableJavaScript(ext)
       )
         continue;
@@ -151,7 +180,7 @@ export function CustomThemeInjector() {
     return () => {
       cleanupFns.forEach((fn) => fn());
     };
-  }, [installedExtensions, deviceActivation]);
+  }, [installedExtensions, verifiedActivation]);
 
   return null;
 }

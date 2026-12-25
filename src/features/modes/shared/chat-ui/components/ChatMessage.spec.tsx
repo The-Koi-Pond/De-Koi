@@ -1186,4 +1186,39 @@ describe("ChatMessage", () => {
     });
     expect(container!.textContent).not.toContain("Model reasoning");
   });
+
+  it("blocks post-DOMPurify style-regex XSS, style tag breakout XSS, and CSS scoping/comment bypasses", () => {
+    const payloads = [
+      `<p> style='position:fixed</p><div title="'><img src=x onerror=alert(1)>"></div>`,
+      `<style>a{color:</st!im!importantportantyle><img src=x onerror=alert(1)>}</style><p>hi</p>`,
+      `<style>a[x="]{color:</\\73tyle><img src=x onerror=alert(1)>"}</style><p>hi</p>`,
+      `<style>@import"https://attacker.example/evil.css"; @layer x; body { position/**/: fixed; inset/**/: 0; z-index/**/: 999999; }</style><p>hi</p>`,
+    ];
+
+    root = createRoot(container!);
+    for (const content of payloads) {
+      act(() => {
+        root!.render(
+          <QueryClientProvider client={queryClient!}>
+            <ChatMessage
+              message={{ ...message, id: "msg-xss", content }}
+              characterMap={characterMap}
+              chatMode="roleplay"
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(container!.querySelector("img")).toBeNull();
+      const styles = Array.from(container!.querySelectorAll("style"))
+        .map((node) => node.textContent ?? "")
+        .join("\n");
+      expect(styles).not.toContain("@import");
+      expect(styles).not.toContain("attacker.example");
+      expect(styles).not.toMatch(/position\s*:\s*fixed/i);
+      expect(styles).not.toMatch(/z-index/i);
+      expect(styles).not.toMatch(/(?:^|\n)\s*body\s*\{/);
+      expect(styles).not.toContain("</style");
+    }
+  });
 });
