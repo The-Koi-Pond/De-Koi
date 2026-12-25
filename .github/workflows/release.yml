@@ -2,6 +2,10 @@ name: Release
 
 # Builds a De-Koi release with signed updater bundles and a verified latest.json.
 #
+# - Push to main that bumps version in package.json / tauri.conf.json / Cargo.toml
+#   (e.g. merging the rolling "Bump De-Koi to X.Y.Z" PR): builds everything,
+#   auto-fills What's new notes, and creates a DRAFT GitHub release. If tag vX.Y.Z
+#   already exists (normal package.json edit), exits cleanly without building.
 # - Manual dispatch from main: builds everything, then creates a DRAFT GitHub
 #   release (tag vX.Y.Z from package.json). A maintainer reviews and publishes it;
 #   publishing marks it Latest, which is what the in-app updater reads.
@@ -9,6 +13,13 @@ name: Release
 #   with a throwaway key. No release is created and no real secrets are used.
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
+      - src-tauri/tauri.conf.json
+      - src-tauri/Cargo.toml
   workflow_dispatch:
     inputs:
       channel:
@@ -52,6 +63,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
+      should_release: ${{ steps.version.outputs.should_release }}
     steps:
       - uses: actions/checkout@v7
 
@@ -90,9 +102,17 @@ jobs:
           fi
           tag="v${version}"
           if [ "${DRY_RUN}" = "false" ] && git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
+            if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+              echo "Tag ${tag} already exists; skipping automatic release build for non-release push."
+              echo "should_release=false" >> "${GITHUB_OUTPUT}"
+              echo "version=${version}" >> "${GITHUB_OUTPUT}"
+              echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
             echo "::error::Tag ${tag} already exists. Bump the version before releasing."
             exit 1
           fi
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "Release ${tag} from ${GITHUB_SHA}"
@@ -130,6 +150,7 @@ jobs:
     name: Desktop ${{ matrix.slug }}
     runs-on: ${{ matrix.platform }}
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     permissions:
       contents: read
     strategy:
@@ -201,9 +222,9 @@ jobs:
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
           DE_KOI_SOURCE_COMMIT: ${{ github.sha }}
-          # Real keys only ever reach manual runs from main, never pull requests.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          # Real keys only ever reach runs on main (manual dispatch or main push), never pull requests.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
           config_args=(--config "${RELEASE_OVERLAY}")
@@ -265,6 +286,7 @@ jobs:
     name: Android arm64 APK
     runs-on: ubuntu-22.04
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     permissions:
       contents: read
     env:
@@ -317,11 +339,11 @@ jobs:
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-          # Real keys only ever reach manual runs from main, never pull requests.
-          KEYSTORE_BASE64: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
-          KEYSTORE_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          KEY_ALIAS: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEY_ALIAS || '' }}
-          KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEY_PASSWORD || '' }}
+          # Real keys only ever reach runs on main (manual dispatch or main push), never pull requests.
+          KEYSTORE_BASE64: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          KEYSTORE_PASSWORD: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          KEY_ALIAS: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.ANDROID_KEY_ALIAS || '' }}
+          KEY_PASSWORD: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
           keystore="${RUNNER_TEMP}/release-signing.jks"
@@ -409,6 +431,7 @@ jobs:
       - prepare
       - build-desktop
       - build-android
+    if: needs.prepare.outputs.should_release == 'true'
     permissions:
       contents: read
     steps:
@@ -465,8 +488,14 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           CHANNEL: ${{ inputs.channel || 'Beta' }}
           OPERATOR_NOTES: ${{ inputs.release_notes }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_BASE_REF: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if [ -z "${OPERATOR_NOTES}" ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            OPERATOR_NOTES="$(node scripts/release-pr.mjs --notes-only || true)"
+            export OPERATOR_NOTES
+          fi
           node - <<'EOF'
           const fs = require("node:fs");
           const values = {
@@ -505,7 +534,7 @@ jobs:
     needs:
       - prepare
       - manifest
-    if: needs.prepare.outputs.dry_run == 'false'
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.dry_run == 'false'
     permissions:
       contents: write
     steps:
@@ -521,7 +550,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          CHANNEL: ${{ inputs.channel }}
+          CHANNEL: ${{ inputs.channel || 'Beta' }}
         run: |
           set -euo pipefail
           title="De-Koi ${VERSION}"

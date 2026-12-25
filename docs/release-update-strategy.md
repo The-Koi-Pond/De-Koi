@@ -75,15 +75,18 @@ To preview the decision locally without writing anything:
 
 ## Cutting a release
 
-1. Bump the version to `X.Y.Z` in `package.json`, `src-tauri/Cargo.toml` (and `Cargo.lock`) and
-   `src-tauri/tauri.conf.json`. The workflow fails if they disagree, if the version isn't plain `x.y.z`, or if tag
-   `vX.Y.Z` already exists.
-2. Merge that to `main`.
-3. Run **Actions > Release > Run workflow** on `main`. Pick the channel (Beta or Stable) and paste the "what's new"
-   notes.
-4. The workflow builds Windows, Linux and Android, signs and verifies everything, and creates a **draft** release with
-   the files, `latest.json`, `SHA256SUMS.txt` and notes from `.github/release/notes-template.md`.
-5. Review the draft against [`release-readiness-checklist.md`](release-readiness-checklist.md), then **Publish**.
+The `Prepare Release PR` workflow (`.github/workflows/release-pr.yml`) automatically maintains one rolling
+`Bump De-Koi to X.Y.Z` pull request on branch `release/next` whenever user-facing changes merge to `main`. It updates
+`package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`, and drafts the "What's
+new" notes.
+
+1. Merge the rolling `Bump De-Koi to X.Y.Z` PR to `main` (or bump those four files manually and merge).
+2. Merging a version bump to `main` automatically runs **Release** (`.github/workflows/release.yml`), which builds
+   Windows, Linux and Android, signs and verifies everything, auto-fills the "What's new" notes, and creates a **draft**
+   release with the files, `latest.json`, `SHA256SUMS.txt` and notes from `.github/release/notes-template.md`. (Normal
+   `package.json` edits that don't bump the version skip cleanly.) You can still run **Actions > Release > Run
+   workflow** manually to pick `Stable` or supply custom notes.
+3. Review the draft against [`release-readiness-checklist.md`](release-readiness-checklist.md), then **Publish**.
    Publishing creates the tag and marks the release Latest. Installed release builds see it on their next start.
 
 To pull a bad release, mark an older release as Latest (or delete the bad one) so `latest.json` points back. Apps that
