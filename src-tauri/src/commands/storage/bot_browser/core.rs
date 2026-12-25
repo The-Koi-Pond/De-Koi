@@ -372,6 +372,7 @@ pub(crate) fn provider_secret(state: &AppState, key: &str) -> AppResult<String> 
     Ok(String::new())
 }
 
+#[cfg(test)]
 pub(crate) fn store_setting_value(state: &AppState, key: &str, value: &str) -> AppResult<()> {
     state
         .storage

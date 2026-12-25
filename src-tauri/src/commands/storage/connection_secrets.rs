@@ -137,8 +137,10 @@ pub(crate) fn redact_chat_row_for_export(row: &mut Value) {
                 if let Some(metadata) = parsed.as_object_mut() {
                     let removed_camel = metadata.remove("discordWebhookUrl").is_some();
                     let removed_snake = metadata.remove("discord_webhook_url").is_some();
-                    if (removed_camel || removed_snake) && serde_json::to_string(&parsed).is_ok() {
-                        *raw = serde_json::to_string(&parsed).unwrap_or_default();
+                    if removed_camel || removed_snake {
+                        if let Ok(serialized) = serde_json::to_string(&parsed) {
+                            *raw = serialized;
+                        }
                     }
                 }
             }
@@ -554,6 +556,7 @@ pub(crate) fn decrypt_secret_with_aad(
     String::from_utf8(plaintext).map_err(|_| decrypt_error())
 }
 
+#[cfg(test)]
 pub(crate) fn encrypt_secret(state: &AppState, value: &str) -> AppResult<String> {
     let key = master_key(state)?;
     let cipher = Aes256Gcm::new_from_slice(&key)

@@ -1279,13 +1279,6 @@ pub(super) fn normalize_profile_path(value: &str) -> String {
     value.replace('\\', "/")
 }
 
-pub(super) fn should_skip_profile_asset_path(value: &str) -> bool {
-    let normalized = normalize_profile_path(value);
-    normalized
-        .split('/')
-        .any(|segment| segment.is_empty() || segment.starts_with('.'))
-}
-
 fn is_legacy_cleanup_backup_asset_path(value: &str) -> bool {
     let normalized = normalize_profile_path(value);
     let parts = normalized.split('/').collect::<Vec<_>>();

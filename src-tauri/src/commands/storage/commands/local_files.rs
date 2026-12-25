@@ -32,28 +32,24 @@ pub struct SaveDialogFilter {
     pub extensions: Vec<String>,
 }
 
-fn ensure_save_token(token: &str) -> Result<&str, AppError> {
-    let trimmed = token.trim();
+fn ensure_safe_identifier<'a>(value: &'a str, error_message: &str) -> Result<&'a str, AppError> {
+    let trimmed = value.trim();
     if trimmed.is_empty()
         || !trimmed
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(AppError::invalid_input("Save token is invalid"));
+        return Err(AppError::invalid_input(error_message));
     }
     Ok(trimmed)
 }
 
+fn ensure_save_token(token: &str) -> Result<&str, AppError> {
+    ensure_safe_identifier(token, "Save token is invalid")
+}
+
 fn ensure_session_id(session_id: &str) -> Result<&str, AppError> {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(AppError::invalid_input("Save session id is invalid"));
-    }
-    Ok(trimmed)
+    ensure_safe_identifier(session_id, "Save session id is invalid")
 }
 
 fn reject_symlink_path(path: &Path, label: &str) -> Result<(), AppError> {
