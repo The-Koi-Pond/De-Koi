@@ -174,7 +174,20 @@ fn list_fonts(state: &AppState) -> AppResult<Value> {
 }
 
 pub(crate) fn font_file_path(state: &AppState, filename: &str) -> AppResult<std::path::PathBuf> {
-    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+    let mut components = std::path::Path::new(filename).components();
+    let is_single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains(':')
+        || filename.contains('\0')
+        || !is_single_normal
+    {
         return Err(AppError::invalid_input("Invalid font filename"));
     }
     let root = fonts_root(state)?;
@@ -190,7 +203,12 @@ pub(crate) fn font_file_path(state: &AppState, filename: &str) -> AppResult<std:
     if !path.exists() {
         return Err(AppError::not_found("Font file not found"));
     }
-    Ok(path)
+    let canonical_root = fs::canonicalize(&root)?;
+    let canonical_path = fs::canonicalize(&path)?;
+    if !canonical_path.starts_with(&canonical_root) || !canonical_path.is_file() {
+        return Err(AppError::invalid_input("Invalid font filename"));
+    }
+    Ok(canonical_path)
 }
 
 fn font_file(state: &AppState, filename: &str) -> AppResult<Value> {

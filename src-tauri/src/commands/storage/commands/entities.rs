@@ -333,6 +333,13 @@ fn storage_list_inner_impl(
         }
         _ => state.storage.list(&entity)?,
     };
+    if entity == "app-settings" {
+        rows.retain(|row| {
+            !row.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(connection_secrets::is_reserved_app_settings_id)
+        });
+    }
     let message_materialization = message_swipes::MessageSwipeMaterialization::for_message_output(
         options.as_ref(),
         has_search,
@@ -547,6 +554,11 @@ fn storage_get_inner_impl(
     options: Option<Value>,
 ) -> Result<Value, AppError> {
     validate_storage_entity(&entity)?;
+    if entity == "app-settings" && connection_secrets::is_reserved_app_settings_id(&id) {
+        return Err(AppError::invalid_input(
+            "Reserved app settings cannot be accessed through generic storage commands",
+        ));
+    }
     let projection_fields = shared::projection_fields(options.as_ref());
     let mut value = if let Some(fields) = projection_fields
         .as_ref()
@@ -614,6 +626,16 @@ fn storage_create_inner_impl(
 ) -> Result<Value, AppError> {
     validate_storage_entity(&entity)?;
     reject_message_swipe_mutation(&entity)?;
+    if entity == "app-settings"
+        && value
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(connection_secrets::is_reserved_app_settings_id)
+    {
+        return Err(AppError::invalid_input(
+            "Reserved app settings cannot be created through generic storage commands",
+        ));
+    }
     if entity == "character-versions" {
         character_version_media::reject_inline_character_version_media(&value)?;
         validate_character_version_write(&value, true)?;
@@ -739,6 +761,11 @@ pub(crate) fn app_settings_update_if_unchanged_inner(
     expected_value: Value,
     value: Value,
 ) -> Result<Value, AppError> {
+    if connection_secrets::is_reserved_app_settings_id(&id) {
+        return Err(AppError::invalid_input(
+            "Reserved app settings cannot be modified through generic storage commands",
+        ));
+    }
     let patch = shared::normalize_update_patch("app-settings", json!({ "value": value }))?;
     let next_value = patch.get("value").cloned().unwrap_or(Value::Null);
     let updated = state.storage.patch_if("app-settings", &id, |row| {
@@ -985,6 +1012,11 @@ fn storage_update_inner_impl(
 ) -> Result<Value, AppError> {
     validate_storage_entity(&entity)?;
     reject_message_swipe_mutation(&entity)?;
+    if entity == "app-settings" && connection_secrets::is_reserved_app_settings_id(&id) {
+        return Err(AppError::invalid_input(
+            "Reserved app settings cannot be modified through generic storage commands",
+        ));
+    }
     if entity == "character-versions" {
         character_version_media::reject_inline_character_version_media(&patch)?;
         validate_character_version_write(&patch, false)?;
@@ -1176,7 +1208,7 @@ pub(crate) fn prepare_entity_for_create(
     }
     let value = shared::with_entity_defaults(entity, value)?;
     match entity {
-        "connections" => connection_secrets::prepare_connection_for_create(state, value),
+        "connections" => connection_secrets::prepare_connection_for_external_create(state, value),
         "chats" => normalize_chat_for_create(value),
         "lorebook-entries" => normalize_lorebook_entry_for_create(value),
         "chat-folders" => chat_folder_defaults_for_create(value),

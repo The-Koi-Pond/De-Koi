@@ -3,6 +3,7 @@ use crate::state::AppState;
 use marinara_core::AppError;
 use serde_json::{json, Value};
 use tauri::State;
+use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
 pub fn knowledge_sources_list(state: State<'_, AppState>) -> Result<Value, AppError> {
@@ -79,16 +80,31 @@ pub fn import_st_lorebook(state: State<'_, AppState>, payload: Value) -> Result<
 }
 
 #[tauri::command]
-pub fn import_list_directory(
-    state: State<'_, AppState>,
-    path: String,
-    picker_selected: Option<bool>,
-) -> Result<Value, AppError> {
-    imports::import_call(
-        &state,
-        &["list-directory"],
-        json!({ "path": path, "pickerSelected": picker_selected.unwrap_or(false) }),
-    )
+pub fn import_list_directory(state: State<'_, AppState>, path: String) -> Result<Value, AppError> {
+    imports::import_call(&state, &["list-directory"], json!({ "path": path }))
+}
+
+#[tauri::command]
+pub async fn import_pick_directory(app: tauri::AppHandle) -> Result<Value, AppError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder_path| {
+        let _ = tx.send(folder_path);
+    });
+    let Some(selected) = rx.await.ok().flatten() else {
+        return Ok(json!({ "cancelled": true }));
+    };
+    let path = selected
+        .into_path()
+        .map_err(|error| AppError::invalid_input(format!("Selected folder is invalid: {error}")))?;
+    let mut listing = tauri::async_runtime::spawn_blocking(move || {
+        imports::directory_listing_for_picked_path(path)
+    })
+    .await
+    .map_err(|error| AppError::new("task_join_error", error.to_string()))??;
+    if let Some(object) = listing.as_object_mut() {
+        object.insert("cancelled".to_string(), Value::Bool(false));
+    }
+    Ok(listing)
 }
 
 #[tauri::command]

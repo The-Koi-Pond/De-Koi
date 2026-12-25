@@ -478,7 +478,11 @@ pub(crate) fn giphy_update_config(state: &AppState, body: Value) -> AppResult<Va
         "app-settings",
         GIPHY_SETTINGS_KEY,
         json!({
-            GIPHY_API_KEY_ENCRYPTED_FIELD: connection_secrets::encrypt_secret(state, api_key)?,
+            GIPHY_API_KEY_ENCRYPTED_FIELD: connection_secrets::encrypt_secret_with_aad(
+                state,
+                api_key,
+                connection_secrets::SECRET_DOMAIN_GIPHY,
+            )?,
         }),
     )?;
     giphy_config(state)
@@ -505,9 +509,13 @@ fn stored_giphy_api_key(state: &AppState) -> AppResult<Option<String>> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return Ok(connection_secrets::decrypt_secret(state, encrypted)
-            .ok()
-            .filter(|value| validate_giphy_api_key(value).is_ok()));
+        return Ok(connection_secrets::decrypt_secret_with_aad(
+            state,
+            encrypted,
+            connection_secrets::SECRET_DOMAIN_GIPHY,
+        )
+        .ok()
+        .filter(|value| validate_giphy_api_key(value).is_ok()));
     }
     let Some(plain) = record
         .get(GIPHY_API_KEY_FIELD)

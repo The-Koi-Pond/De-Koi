@@ -155,8 +155,12 @@ fn take_pending(state: &AppState, sign_in_id: &str, now: u64) -> AppResult<Taken
         finish_pending_locked(state, &key, Err(EXPIRED_MESSAGE))?;
         return Err(expired_error());
     }
-    let verifier = connection_secrets::decrypt_secret(state, verifier_encrypted)
-        .map_err(|_| expired_error())?;
+    let verifier = connection_secrets::decrypt_secret_with_aad(
+        state,
+        verifier_encrypted,
+        connection_secrets::SECRET_DOMAIN_SPOTIFY_SIGN_IN,
+    )
+    .map_err(|_| expired_error())?;
     let client_id = record
         .get("clientId")
         .and_then(Value::as_str)
@@ -271,7 +275,11 @@ pub(super) async fn start(state: &AppState, client_id: &str) -> AppResult<Value>
             "app-settings",
             &pending_key(&sign_in_id),
             json!({
-                "verifierEncrypted": connection_secrets::encrypt_secret(state, &verifier)?,
+                "verifierEncrypted": connection_secrets::encrypt_secret_with_aad(
+                    state,
+                    &verifier,
+                    connection_secrets::SECRET_DOMAIN_SPOTIFY_SIGN_IN,
+                )?,
                 "clientId": client_id,
                 "redirectUri": redirect_uri,
                 "createdAtMs": now_ms(),

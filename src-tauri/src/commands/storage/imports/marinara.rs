@@ -255,7 +255,15 @@ fn import_marinara_character(state: &AppState, data: Value) -> AppResult<Value> 
     let mut source = data.clone();
     remove_fields(
         &mut source,
-        &["id", "sprites", "gallery", "metadata", "avatar"],
+        &[
+            "id",
+            "sprites",
+            "gallery",
+            "metadata",
+            "avatar",
+            "avatarFilePath",
+            "avatarFilename",
+        ],
     );
     if let Some(object) = source.as_object_mut() {
         if let Some(Value::String(raw)) = object.get("data") {
@@ -334,7 +342,17 @@ fn import_marinara_character(state: &AppState, data: Value) -> AppResult<Value> 
 
 fn import_marinara_persona(state: &AppState, data: Value) -> AppResult<Value> {
     let mut source = data.clone();
-    remove_fields(&mut source, &["id", "metadata", "avatar", "sprites"]);
+    remove_fields(
+        &mut source,
+        &[
+            "id",
+            "metadata",
+            "avatar",
+            "sprites",
+            "avatarFilePath",
+            "avatarFilename",
+        ],
+    );
     let mut record_value = with_entity_defaults("personas", source)?;
     let avatar_absolute_path = data_image_string(data.get("avatar"))
         .map(|avatar| {

@@ -213,7 +213,7 @@ pub(super) fn outline_repo_file(args: OutlineArgs) -> AppResult<Value> {
     if !target.is_file() {
         return Err(AppError::not_found(format!("{display_path} was not found")));
     }
-    if !is_code_text_path(Path::new(&display_path)) {
+    if !is_code_text_path(&target) {
         return Err(AppError::invalid_input(format!(
             "{display_path} is not a readable source or guidance file"
         )));
@@ -417,7 +417,7 @@ fn read_code_file(
     if !target.is_file() {
         return Err(AppError::not_found(format!("{display_path} was not found")));
     }
-    if !is_code_text_path(Path::new(&display_path)) {
+    if !is_code_text_path(&target) {
         return Err(AppError::invalid_input(format!(
             "{display_path} is not a readable source or guidance file"
         )));
@@ -518,25 +518,35 @@ pub(in crate::storage_commands::deki) fn resolve_repo_file_in(
             "Repository-relative path is required",
         ));
     }
+    let canonical_root = fs::canonicalize(&root).unwrap_or(root);
     let relative = assert_relative_safe_path(trimmed)?;
     if relative.as_os_str().is_empty() || is_skipped_relative_path(&relative) {
         return Err(AppError::invalid_input(
             "That path is not available to Deki-senpai",
         ));
     }
-    let resolved = assert_inside_dir(&root, &relative)?;
-    let display_path = relative.to_string_lossy().replace('\\', "/");
-    Ok((root, resolved, display_path))
+    let resolved = assert_inside_dir(&canonical_root, &relative)?;
+    let canonical_rel = resolved
+        .strip_prefix(&canonical_root)
+        .map_err(|_| AppError::invalid_input("That path is not available to Deki-senpai"))?;
+    if canonical_rel.as_os_str().is_empty() || is_skipped_relative_path(canonical_rel) {
+        return Err(AppError::invalid_input(
+            "That path is not available to Deki-senpai",
+        ));
+    }
+    let display_path = canonical_rel.to_string_lossy().replace('\\', "/");
+    Ok((canonical_root, resolved, display_path))
 }
 
 fn resolve_runtime_repo_path(path: Option<&str>) -> AppResult<(PathBuf, PathBuf, String)> {
     let root = super::super::deki_repo_root()?;
+    let canonical_root = fs::canonicalize(&root).unwrap_or(root);
     let path = path
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .unwrap_or(".");
     if path == "." {
-        return Ok((root.clone(), root, ".".to_string()));
+        return Ok((canonical_root.clone(), canonical_root, ".".to_string()));
     }
     let relative = assert_relative_safe_path(path)?;
     if relative.as_os_str().is_empty() || is_skipped_relative_path(&relative) {
@@ -544,9 +554,17 @@ fn resolve_runtime_repo_path(path: Option<&str>) -> AppResult<(PathBuf, PathBuf,
             "That path is not available to Deki-senpai",
         ));
     }
-    let resolved = assert_inside_dir(&root, &relative)?;
-    let display_path = relative.to_string_lossy().replace('\\', "/");
-    Ok((root, resolved, display_path))
+    let resolved = assert_inside_dir(&canonical_root, &relative)?;
+    let canonical_rel = resolved
+        .strip_prefix(&canonical_root)
+        .map_err(|_| AppError::invalid_input("That path is not available to Deki-senpai"))?;
+    if canonical_rel.as_os_str().is_empty() || is_skipped_relative_path(canonical_rel) {
+        return Err(AppError::invalid_input(
+            "That path is not available to Deki-senpai",
+        ));
+    }
+    let display_path = canonical_rel.to_string_lossy().replace('\\', "/");
+    Ok((canonical_root, resolved, display_path))
 }
 
 fn search_code_dir(
@@ -751,8 +769,14 @@ fn display_child_path(parent_display: &str, child: &Path) -> String {
 
 pub(in crate::storage_commands::deki) fn is_code_text_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|value| value.to_str());
-    if name.is_some_and(|name| CODE_TEXT_FILE_NAMES.contains(&name)) {
-        return true;
+    if let Some(name) = name {
+        let lower = name.to_ascii_lowercase();
+        if lower == ".env" || lower.starts_with(".env.") {
+            return false;
+        }
+        if CODE_TEXT_FILE_NAMES.contains(&name) {
+            return true;
+        }
     }
     // Dotfiles such as `.env` have no extension here and stay unreadable.
     path.extension()
@@ -764,16 +788,30 @@ pub(in crate::storage_commands::deki) fn is_code_text_path(path: &Path) -> bool 
 }
 
 fn is_skipped_relative_path(path: &Path) -> bool {
-    let normalized = path.to_string_lossy().replace('\\', "/");
-    if CODE_SEARCH_SKIP_PATH_PREFIXES
-        .iter()
-        .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
-    {
+    let normalized_segments: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(segment) => {
+                Some(segment.to_string_lossy().to_ascii_lowercase())
+            }
+            std::path::Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().to_ascii_lowercase()),
+        })
+        .collect();
+    if normalized_segments.is_empty() {
+        return false;
+    }
+    let normalized = normalized_segments.join("/");
+    if CODE_SEARCH_SKIP_PATH_PREFIXES.iter().any(|prefix| {
+        let prefix = prefix.to_ascii_lowercase();
+        normalized == prefix || normalized.starts_with(&format!("{prefix}/"))
+    }) {
         return true;
     }
-    path.components().any(|component| {
-        let value = component.as_os_str().to_string_lossy();
-        CODE_SEARCH_SKIP_DIRS.contains(&value.as_ref())
+    normalized_segments.iter().any(|segment| {
+        CODE_SEARCH_SKIP_DIRS
+            .iter()
+            .any(|skip| segment.eq_ignore_ascii_case(skip))
     })
 }
 

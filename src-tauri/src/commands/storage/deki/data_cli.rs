@@ -454,6 +454,7 @@ pub(super) fn plan_mutation(
     }
     super::automation::validate(state, mutation, &payload, current.as_ref(), &mut validation)?;
 
+    let mut preview_truncated = false;
     match mutation.kind {
         DekiDataMutationKind::Insert => {
             if current.is_some() {
@@ -465,13 +466,15 @@ pub(super) fn plan_mutation(
             }
             let mut record = payload.as_object().cloned().unwrap_or_default();
             record.insert("id".to_string(), json!(id));
-            preview.push(row_change(
+            let (row, truncated) = row_change_with_truncation(
                 entity,
                 id,
                 "insert",
                 None,
                 Some(&Value::Object(record)),
-            ));
+            );
+            preview_truncated |= truncated;
+            preview.push(row);
         }
         DekiDataMutationKind::Patch => match current.as_ref() {
             None => validation.error(entity, id, format!("{entity}/{id} was not found.")),
@@ -490,13 +493,15 @@ pub(super) fn plan_mutation(
                         "De-Koi may save a character version snapshot before applying this edit.",
                     );
                 }
-                preview.push(row_change(
+                let (row, truncated) = row_change_with_truncation(
                     entity,
                     id,
                     "update",
                     Some(&before_subset),
                     Some(&after_subset),
-                ));
+                );
+                preview_truncated |= truncated;
+                preview.push(row);
             }
         },
         DekiDataMutationKind::Delete => match current.as_ref() {
@@ -518,7 +523,10 @@ pub(super) fn plan_mutation(
                 if let Some(note) = delete_file_note(entity) {
                     validation.notice(entity, id, note);
                 }
-                preview.push(row_change(entity, id, "delete", Some(current), None));
+                let (row, truncated) =
+                    row_change_with_truncation(entity, id, "delete", Some(current), None);
+                preview_truncated |= truncated;
+                preview.push(row);
             }
         },
     }
@@ -526,7 +534,6 @@ pub(super) fn plan_mutation(
     // A blocked plan cannot apply, so it affects nothing. Its preview stays as
     // evidence for the validation messages.
     let can_apply = !validation.blocked();
-    let mut preview_truncated = false;
     let mut affected_entities = Map::new();
     let primary_rows = usize::from(
         can_apply
@@ -1050,14 +1057,29 @@ pub(super) fn row_change(
     before: Option<&Value>,
     after: Option<&Value>,
 ) -> Value {
+    row_change_with_truncation(entity, id, action, before, after).0
+}
+
+pub(super) fn row_change_with_truncation(
+    entity: &str,
+    id: &str,
+    action: &str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> (Value, bool) {
     let mut row = json!({ "entity": entity, "id": id, "action": action });
+    let mut truncated = false;
     if let Some(before) = before {
-        row["before"] = compact_preview(before, 0);
+        let (compacted, before_truncated) = compact_preview_with_flag(before, 0);
+        truncated |= before_truncated;
+        row["before"] = compacted;
     }
     if let Some(after) = after {
-        row["after"] = compact_preview(after, 0);
+        let (compacted, after_truncated) = compact_preview_with_flag(after, 0);
+        truncated |= after_truncated;
+        row["after"] = compacted;
     }
-    row
+    (row, truncated)
 }
 
 fn row_label(row: &Value) -> Value {
@@ -1082,7 +1104,7 @@ fn row_label(row: &Value) -> Value {
 
 /// Bounds preview values so a delete of a large card or lorebook cannot flood
 /// the model context or the approval card.
-fn compact_preview(value: &Value, depth: usize) -> Value {
+fn compact_preview_with_flag(value: &Value, depth: usize) -> (Value, bool) {
     match value {
         Value::String(text) => {
             let count = text.chars().count();
@@ -1091,43 +1113,51 @@ fn compact_preview(value: &Value, depth: usize) -> Value {
                     .chars()
                     .take(PREVIEW_STRING_MAX_CHARS)
                     .collect::<String>();
-                json!(format!(
-                    "{kept}… [+{} chars]",
-                    count - PREVIEW_STRING_MAX_CHARS
-                ))
+                (
+                    json!(format!(
+                        "{kept}… [+{} chars]",
+                        count - PREVIEW_STRING_MAX_CHARS
+                    )),
+                    true,
+                )
             } else {
-                value.clone()
+                (value.clone(), false)
             }
         }
         Value::Array(items) => {
             if depth >= PREVIEW_MAX_DEPTH {
-                return json!(format!("[{} item(s) omitted]", items.len()));
+                return (json!(format!("[{} item(s) omitted]", items.len())), true);
             }
-            let mut compacted = items
-                .iter()
-                .take(PREVIEW_ARRAY_MAX_ITEMS)
-                .map(|item| compact_preview(item, depth + 1))
-                .collect::<Vec<_>>();
+            let mut truncated = items.len() > PREVIEW_ARRAY_MAX_ITEMS;
+            let mut compacted = Vec::with_capacity(items.len().min(PREVIEW_ARRAY_MAX_ITEMS) + 1);
+            for item in items.iter().take(PREVIEW_ARRAY_MAX_ITEMS) {
+                let (compacted_item, item_truncated) = compact_preview_with_flag(item, depth + 1);
+                truncated |= item_truncated;
+                compacted.push(compacted_item);
+            }
             if items.len() > PREVIEW_ARRAY_MAX_ITEMS {
                 compacted.push(json!(format!(
                     "[+{} more item(s)]",
                     items.len() - PREVIEW_ARRAY_MAX_ITEMS
                 )));
             }
-            Value::Array(compacted)
+            (Value::Array(compacted), truncated)
         }
         Value::Object(object) => {
             if depth >= PREVIEW_MAX_DEPTH {
-                return json!(format!("[{} field(s) omitted]", object.len()));
+                return (json!(format!("[{} field(s) omitted]", object.len())), true);
             }
-            Value::Object(
-                object
-                    .iter()
-                    .map(|(key, value)| (key.clone(), compact_preview(value, depth + 1)))
-                    .collect(),
-            )
+            let mut truncated = false;
+            let mut map = Map::new();
+            for (key, value) in object {
+                let (compacted_value, value_truncated) =
+                    compact_preview_with_flag(value, depth + 1);
+                truncated |= value_truncated;
+                map.insert(key.clone(), compacted_value);
+            }
+            (Value::Object(map), truncated)
         }
-        _ => value.clone(),
+        _ => (value.clone(), false),
     }
 }
 

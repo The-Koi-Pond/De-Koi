@@ -1577,12 +1577,13 @@ fn insert_profile_import_aliases(imported: &mut Map<String, Value>) {
 fn profile_collections(state: &AppState) -> AppResult<Map<String, Value>> {
     let mut collections = Map::new();
     for collection in contracts::profile_collections() {
-        let rows = if collection == "connections" {
-            connection_secrets::connections_for_export(state)?
-        } else if collection == "custom-tools" {
-            custom_tools::custom_tools_for_export(state)?
-        } else {
-            state.storage.list(collection)?
+        let rows = match collection {
+            "connections" => connection_secrets::connections_for_export(state)?,
+            "custom-tools" => custom_tools::custom_tools_for_export(state)?,
+            "app-settings" => connection_secrets::app_settings_for_export(state)?,
+            "chats" => connection_secrets::chats_for_export(state)?,
+            "agents" => connection_secrets::agents_for_export(state)?,
+            _ => state.storage.list(collection)?,
         };
         collections.insert(collection.to_string(), Value::Array(rows));
     }

@@ -1093,16 +1093,35 @@ fn avatar_data_url(state: &AppState, record: &Value) -> Option<String> {
 }
 
 fn data_url_from_current_file(state: &AppState, path: &str) -> Option<String> {
+    const MAX_EXPORT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
     let path = PathBuf::from(path);
-    let canonical_data_dir = fs::canonicalize(&state.data_dir).ok()?;
-    let canonical_path = fs::canonicalize(path).ok()?;
-    if !canonical_path.starts_with(canonical_data_dir) {
+    let symlink_meta = fs::symlink_metadata(&path).ok()?;
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+        return None;
+    }
+    if symlink_meta.len() == 0 || symlink_meta.len() > MAX_EXPORT_IMAGE_BYTES {
+        return None;
+    }
+    let canonical_path = fs::canonicalize(&path).ok()?;
+    let allowed_roots = [
+        state.data_dir.join("avatars"),
+        state.data_dir.join("gallery"),
+    ];
+    let inside_allowed_media_dir = allowed_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canonical_root| canonical_path.starts_with(canonical_root))
+    });
+    if !inside_allowed_media_dir || !is_export_image_file(&canonical_path) {
         return None;
     }
     let bytes = fs::read(&canonical_path).ok()?;
+    let mime = image_mime_from_path(&canonical_path);
+    if media_uploads::validate_image_bytes_for_mime(Some(mime), &bytes).is_err() {
+        return None;
+    }
     Some(format!(
-        "data:{};base64,{}",
-        image_mime_from_path(&canonical_path),
+        "data:{mime};base64,{}",
         general_purpose::STANDARD.encode(bytes)
     ))
 }
@@ -1112,9 +1131,17 @@ fn sprites_for_owner(
     id: &str,
     owner_kind: SpriteExportOwnerKind,
 ) -> AppResult<Vec<Value>> {
-    if id.contains('/') || id.contains('\\') {
+    if validate_export_path_segment(id, "sprite owner id").is_err() {
         return Ok(Vec::new());
     }
+    if matches!(owner_kind, SpriteExportOwnerKind::Character) && id.eq_ignore_ascii_case("personas")
+    {
+        return Ok(Vec::new());
+    }
+    let sprites_root = state.data_dir.join("sprites");
+    let Ok(canonical_sprites_root) = fs::canonicalize(&sprites_root) else {
+        return Ok(Vec::new());
+    };
     let dirs = sprite_dirs_for_owner(state, id, owner_kind);
     let mut sprites = Vec::new();
     let mut seen_filenames = std::collections::HashSet::new();
@@ -1122,9 +1149,29 @@ fn sprites_for_owner(
         if !dir.is_dir() {
             continue;
         }
-        for entry in fs::read_dir(&dir)? {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_dir.starts_with(&canonical_sprites_root)
+            || canonical_dir == canonical_sprites_root
+        {
+            continue;
+        }
+        for entry in fs::read_dir(&canonical_dir)? {
             let path = entry?.path();
+            if fs::symlink_metadata(&path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
             if !path.is_file() || !is_export_image_file(&path) {
+                continue;
+            }
+            let Ok(canonical_file) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canonical_file.starts_with(&canonical_sprites_root) {
                 continue;
             }
             let Some(filename) = path.file_name().and_then(|value| value.to_str()) else {
@@ -1133,7 +1180,7 @@ fn sprites_for_owner(
             if !seen_filenames.insert(filename.to_ascii_lowercase()) {
                 continue;
             }
-            let Some(data) = data_url_from_file(&path) else {
+            let Some(data) = data_url_from_file(&canonical_file) else {
                 continue;
             };
             sprites.push(json!({
@@ -1196,7 +1243,20 @@ fn read_export_file_bytes(state: &AppState, path: &Path) -> AppResult<Vec<u8>> {
 }
 
 fn validate_export_path_segment(value: &str, label: &str) -> AppResult<()> {
-    if value.is_empty() || value.contains("..") || value.contains('/') || value.contains('\\') {
+    let mut components = Path::new(value).components();
+    let is_single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains(':')
+        || value.contains('\0')
+        || !is_single_normal
+    {
         Err(AppError::invalid_input(format!("Invalid {label}")))
     } else {
         Ok(())

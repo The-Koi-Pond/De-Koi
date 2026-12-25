@@ -112,9 +112,10 @@ pub(in crate::storage_commands::deki) async fn search_deki_web(
     }))
 }
 
-pub(in crate::storage_commands::deki) async fn read_deki_web_page(
+pub(in crate::storage_commands::deki) async fn read_deki_web_page<'a>(
     args: ReadDekiWebPageArgs,
     grants: &[DekiWebResearchGrant],
+    allowed_result_urls: impl FnOnce(&str) -> Option<&'a std::collections::HashSet<String>>,
 ) -> AppResult<Value> {
     let query = args.query.trim();
     if query.is_empty() {
@@ -126,6 +127,14 @@ pub(in crate::storage_commands::deki) async fn read_deki_web_page(
         )
     })?;
     let url = deki_web_page_url_for_grant(&args.url, grant)?;
+    let url_allowed_by_search =
+        allowed_result_urls(&grant.id).is_some_and(|urls| urls.contains(url.as_str()));
+    if !url_allowed_by_search {
+        return Err(AppError::new(
+            "deki_web_page_url_not_in_search_results",
+            "Deki-senpai can only read URLs returned by search_deki_web for this approved query in the current turn.",
+        ));
+    }
     let client = deki_web_page_client(&url).await?;
     let (text, truncated) = if let Some(api_url) = deki_fandom_api_url_for_page(&url) {
         match fetch_deki_web_page_body(&client, &api_url).await {
@@ -249,10 +258,14 @@ async fn deki_web_page_client(url: &reqwest::Url) -> AppResult<reqwest::Client> 
             "The web page URL does not have a supported network port.",
         )
     })?;
-    let resolved = if let Ok(ip) = host.parse::<IpAddr>() {
+    let host_unbracketed = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    let resolved = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        tokio::net::lookup_host((host, port))
+        tokio::net::lookup_host((host_unbracketed, port))
             .await
             .map_err(|error| AppError::new("deki_web_page_dns_failed", error.to_string()))?
             .collect::<Vec<_>>()
@@ -402,7 +415,12 @@ pub(in crate::storage_commands::deki) fn deki_web_page_url_for_grant(
 }
 
 fn deki_web_host_is_public(host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
         return false;
     }
@@ -413,38 +431,7 @@ fn deki_web_host_is_public(host: &str) -> bool {
 }
 
 fn deki_web_ip_is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || octets[0] == 0
-                || octets[0] >= 240
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113))
-        }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4() {
-                return deki_web_ip_is_public(IpAddr::V4(mapped));
-            }
-            let segments = ip.segments();
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_multicast()
-                || segments[0] & 0xffc0 == 0xfec0
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
-        }
-    }
+    !marinara_security::is_local_or_reserved_ip(ip)
 }
 
 fn deki_web_domain_matches(host: &str, approved_domain: &str) -> bool {

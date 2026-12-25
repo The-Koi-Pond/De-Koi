@@ -7,6 +7,11 @@ pub(crate) fn duplicate_entity(
 ) -> Result<Value, AppError> {
     validate_storage_entity(entity)?;
     reject_message_swipe_mutation(entity)?;
+    if entity == "app-settings" && connection_secrets::is_reserved_app_settings_id(id) {
+        return Err(AppError::invalid_input(
+            "Reserved app settings cannot be duplicated through generic storage commands",
+        ));
+    }
     if entity == "characters" {
         return characters::duplicate_character(state, id);
     }

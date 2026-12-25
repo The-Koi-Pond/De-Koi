@@ -10,6 +10,11 @@ pub(crate) fn import_call(state: &AppState, rest: &[&str], body: Value) -> AppRe
 }
 
 #[cfg(feature = "desktop")]
+pub(crate) fn directory_listing_for_picked_path(path: std::path::PathBuf) -> AppResult<Value> {
+    service::directory_listing_for_picked_path(path)
+}
+
+#[cfg(feature = "desktop")]
 pub(crate) fn import_stream_channel(
     state: &AppState,
     rest: &[&str],

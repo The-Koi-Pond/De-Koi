@@ -208,14 +208,20 @@ fn is_local_or_reserved_ipv6(address: Ipv6Addr) -> bool {
         || address.is_loopback()
         || (segments[0] & 0xfe00) == 0xfc00
         || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
         || (segments[0] & 0xff00) == 0xff00
         || (segments[0] == 0x2001 && segments[1] == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || segments[0] == 0x2002
         || (segments[0] == 0x0064
             && segments[1] == 0xff9b
+            && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+                || segments[2] == 1))
+        || (segments[0] == 0
+            && segments[1] == 0
             && segments[2] == 0
             && segments[3] == 0
-            && segments[4] == 0
+            && segments[4] == 0xffff
             && segments[5] == 0)
 }
 

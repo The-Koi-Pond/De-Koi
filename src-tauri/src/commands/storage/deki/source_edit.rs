@@ -106,13 +106,15 @@ fn plan_in(root: &Path, mutation: &DekiDataMutation) -> AppResult<DekiDataPlan> 
     if can_apply {
         affected_entities.insert(SOURCE_COLLECTION.to_string(), json!(1));
     }
-    let preview = vec![data_cli::row_change(
+    let (hunk_line, hunk_old, hunk_new) = trim_unchanged_hunk(line, edit.old_text, edit.new_text);
+    let (preview_row, preview_truncated) = data_cli::row_change_with_truncation(
         SOURCE_COLLECTION,
         path,
         "update",
-        Some(&json!({ "line": line, "text": edit.old_text })),
-        Some(&json!({ "line": line, "text": edit.new_text })),
-    )];
+        Some(&json!({ "line": hunk_line, "text": hunk_old })),
+        Some(&json!({ "line": hunk_line, "text": hunk_new })),
+    );
+    let preview = vec![preview_row];
     let operation_hash = operation_hash(path, current.as_deref(), &edit);
     let affected_rows = usize::from(can_apply);
     let summary = json!({
@@ -124,7 +126,7 @@ fn plan_in(root: &Path, mutation: &DekiDataMutation) -> AppResult<DekiDataPlan> 
         "deletedRows": 0,
         "affectedEntities": affected_entities,
         "preview": preview,
-        "truncated": false,
+        "truncated": preview_truncated,
     });
     Ok(DekiDataPlan {
         mutation: mutation.clone(),
@@ -135,8 +137,38 @@ fn plan_in(root: &Path, mutation: &DekiDataMutation) -> AppResult<DekiDataPlan> 
         affected_entities,
         affected_rows,
         preview,
-        preview_truncated: false,
+        preview_truncated,
     })
+}
+
+/// Trims shared unchanged leading and trailing lines so the approval preview
+/// centers on the actual changed hunk rather than leading context lines.
+fn trim_unchanged_hunk(
+    base_line: Option<usize>,
+    old_text: &str,
+    new_text: &str,
+) -> (Option<usize>, String, String) {
+    let old_lines: Vec<&str> = old_text.split('\n').collect();
+    let new_lines: Vec<&str> = new_text.split('\n').collect();
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let adjusted_line = base_line.map(|l| l.saturating_add(prefix));
+    (
+        adjusted_line,
+        old_lines[prefix..old_end].join("\n"),
+        new_lines[prefix..new_end].join("\n"),
+    )
 }
 
 /// Writes the approved edit. The approval resolver has already re-planned and
@@ -190,7 +222,7 @@ fn read_current(
         );
         return Ok(None);
     }
-    if !code::is_code_text_path(Path::new(&display_path)) {
+    if !code::is_code_text_path(&target) {
         validation.error(
             SOURCE_COLLECTION,
             path,

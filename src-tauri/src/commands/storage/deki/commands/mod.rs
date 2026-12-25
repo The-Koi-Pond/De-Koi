@@ -60,6 +60,8 @@ pub(super) struct DekiCommandTurnState {
     data_mutations: usize,
     max_data_mutations_per_turn: usize,
     pending_approvals: Vec<Value>,
+    search_result_urls_by_grant:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl DekiCommandTurnState {
@@ -70,7 +72,32 @@ impl DekiCommandTurnState {
             data_mutations: 0,
             max_data_mutations_per_turn,
             pending_approvals: Vec::new(),
+            search_result_urls_by_grant: std::collections::HashMap::new(),
         }
+    }
+
+    fn record_search_results(&mut self, output: &Value) {
+        let Some(grant_id) = output.get("grantId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(results) = output.get("results").and_then(Value::as_array) else {
+            return;
+        };
+        let entry = self
+            .search_result_urls_by_grant
+            .entry(grant_id.to_string())
+            .or_default();
+        for result in results {
+            if let Some(url) = result.get("url").and_then(Value::as_str) {
+                if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+                    entry.insert(parsed.as_str().to_string());
+                }
+            }
+        }
+    }
+
+    fn allowed_urls_for_grant(&self, grant_id: &str) -> Option<&std::collections::HashSet<String>> {
+        self.search_result_urls_by_grant.get(grant_id)
     }
 
     pub(super) fn pending_approval_count(&self) -> usize {
@@ -290,7 +317,11 @@ async fn run_command(
         DekiCommand::ReadMemories(args) => {
             super::memory_access::read(state, chat_access_grants, args)
         }
-        DekiCommand::SearchWeb(args) => search_deki_web(web_research_grants, args).await,
+        DekiCommand::SearchWeb(args) => {
+            let output = search_deki_web(web_research_grants, args).await?;
+            turn_state.record_search_results(&output);
+            Ok(output)
+        }
         DekiCommand::EditFile(args) => {
             turn_state.reserve_data_mutation()?;
             data_cli::execute(
@@ -315,7 +346,7 @@ async fn run_command(
         }
         DekiCommand::ReadWebPage(args) => {
             turn_state.reserve_web_page_read()?;
-            read_deki_web_page(web_research_grants, args).await
+            read_deki_web_page(web_research_grants, turn_state, args).await
         }
     }
 }
@@ -394,9 +425,13 @@ async fn search_deki_web(
 
 async fn read_deki_web_page(
     grants: &[web::DekiWebResearchGrant],
+    turn_state: &DekiCommandTurnState,
     args: web::ReadDekiWebPageArgs,
 ) -> AppResult<Value> {
-    web::read_deki_web_page(args, grants).await
+    web::read_deki_web_page(args, grants, |grant_id| {
+        turn_state.allowed_urls_for_grant(grant_id)
+    })
+    .await
 }
 
 fn normalized_command_name(name: &str) -> String {

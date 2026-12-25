@@ -2375,6 +2375,9 @@ fn sprites_dir(
     owner_id: &str,
 ) -> AppResult<PathBuf> {
     validate_safe_segment(owner_id, owner_kind.owner_label())?;
+    if owner_kind == SpriteOwnerKind::Character && owner_id.eq_ignore_ascii_case("personas") {
+        return Err(AppError::invalid_input("Invalid character id"));
+    }
     match owner_kind {
         SpriteOwnerKind::Character => Ok(state.data_dir.join("sprites").join(owner_id)),
         SpriteOwnerKind::Persona => {
@@ -2409,18 +2412,40 @@ pub(crate) fn remove_owned_sprite_dir(
     if validate_safe_segment(owner_id, owner_kind.owner_label()).is_err() {
         return;
     }
+    if owner_kind == SpriteOwnerKind::Character && owner_id.eq_ignore_ascii_case("personas") {
+        return;
+    }
+    let sprites_root = state.data_dir.join("sprites");
+    let Ok(canonical_sprites_root) = fs::canonicalize(&sprites_root) else {
+        return;
+    };
     let dir = match owner_kind {
-        SpriteOwnerKind::Character => state.data_dir.join("sprites").join(owner_id),
+        SpriteOwnerKind::Character => sprites_root.join(owner_id),
         SpriteOwnerKind::Persona => persona_sprites_dir(state, owner_id),
     };
-    if dir.exists() {
-        if let Err(error) = fs::remove_dir_all(&dir) {
-            log::warn!(
-                "could not remove {} sprite directory at {}: {error}",
-                owner_kind.as_str(),
-                dir.display()
-            );
-        }
+    if !dir.exists() {
+        return;
+    }
+    if fs::symlink_metadata(&dir)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+        return;
+    };
+    if !canonical_dir.starts_with(&canonical_sprites_root)
+        || canonical_dir == canonical_sprites_root
+    {
+        return;
+    }
+    if let Err(error) = fs::remove_dir_all(&canonical_dir) {
+        log::warn!(
+            "could not remove {} sprite directory at {}: {error}",
+            owner_kind.as_str(),
+            canonical_dir.display()
+        );
     }
 }
 
@@ -3366,7 +3391,20 @@ fn try_remove_background_with_backgroundremover(
 }
 
 fn validate_safe_segment(value: &str, label: &str) -> AppResult<()> {
-    if value.is_empty() || value.contains("..") || value.contains('/') || value.contains('\\') {
+    let mut components = Path::new(value).components();
+    let is_single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains(':')
+        || value.contains('\0')
+        || !is_single_normal
+    {
         Err(AppError::invalid_input(format!("Invalid {label}")))
     } else {
         Ok(())

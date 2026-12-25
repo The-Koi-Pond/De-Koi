@@ -69,6 +69,9 @@ pub(super) fn storage_list_projection_fields_for_read(
         fields.to_vec()
     };
     append_connection_secret_projection_fields(entity, fields, &mut projection);
+    if entity == "app-settings" && !projection.iter().any(|existing| existing == "id") {
+        projection.push("id".to_string());
+    }
     append_storage_list_sort_projection_fields(&mut projection, options);
     projection
 }

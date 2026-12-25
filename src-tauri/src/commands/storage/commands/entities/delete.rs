@@ -32,6 +32,11 @@ pub(crate) fn delete_entity_with_options(
 ) -> Result<Value, AppError> {
     validate_storage_entity(entity)?;
     reject_message_swipe_mutation(entity)?;
+    if entity == "app-settings" && connection_secrets::is_reserved_app_settings_id(id) {
+        return Err(AppError::invalid_input(
+            "Reserved app settings cannot be deleted through generic storage commands",
+        ));
+    }
     if entity == "connections" {
         let existing = state.storage.get("connections", id)?;
         let result = crate::connection_refs::delete_connection(state, id, force)?;

@@ -420,16 +420,12 @@ pub(crate) fn import_call(state: &AppState, rest: &[&str], body: Value) -> AppRe
         }
         ["list-directory"] => {
             let path = body.get("path").and_then(Value::as_str).unwrap_or("");
-            let picker_selected = body
-                .get("pickerSelected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let base = if path.trim().is_empty() {
                 home_dir()
             } else {
                 PathBuf::from(path)
             };
-            directory_listing(base, picker_selected).or_else(|error| {
+            directory_listing(base, false).or_else(|error| {
                 Ok(json!({
                     "success": false,
                     "error": error.message
@@ -443,6 +439,16 @@ pub(crate) fn import_call(state: &AppState, rest: &[&str], body: Value) -> AppRe
             format!("Unknown import route: /{}", rest.join("/")),
         )),
     }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn directory_listing_for_picked_path(path: PathBuf) -> AppResult<Value> {
+    directory_listing(path, true).or_else(|error| {
+        Ok(json!({
+            "success": false,
+            "error": error.message
+        }))
+    })
 }
 
 #[cfg(feature = "desktop")]

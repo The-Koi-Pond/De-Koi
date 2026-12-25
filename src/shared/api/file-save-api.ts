@@ -1,4 +1,3 @@
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { triggerDownload, type DownloadPayload } from "./download-payload";
 import { hasEmbeddedTauriIpc, invokeTauri } from "./tauri-client";
 import { errorMessage } from "../../engine/shared/error-text";
@@ -86,15 +85,15 @@ function nativeSaveSessionId(): string {
 }
 
 type NativeSaveSession = {
-  path: string;
+  saveToken: string;
   sessionId: string;
-  tempPath?: string;
   tempMayExist: boolean;
   committed: boolean;
 };
 
-type NativeSaveResponse = {
-  tempPath?: unknown;
+type NativeSavePickResponse = {
+  cancelled?: unknown;
+  saveToken?: unknown;
 };
 
 async function writeNativeSaveChunk(
@@ -104,14 +103,13 @@ async function writeNativeSaveChunk(
   complete: boolean,
 ): Promise<void> {
   session.tempMayExist = true;
-  const result = await invokeTauri<NativeSaveResponse>("local_file_save", {
-    path: session.path,
+  await invokeTauri("local_file_save", {
+    saveToken: session.saveToken,
     base64,
     sessionId: session.sessionId,
     append,
     complete,
   });
-  if (typeof result?.tempPath === "string") session.tempPath = result.tempPath;
   if (complete) session.committed = true;
 }
 
@@ -120,9 +118,8 @@ async function failNativeSave(session: NativeSaveSession, error: unknown): Promi
 
   try {
     await invokeTauri("local_file_save_cleanup", {
-      path: session.path,
+      saveToken: session.saveToken,
       sessionId: session.sessionId,
-      ...(session.tempPath ? { tempPath: session.tempPath } : {}),
     });
   } catch (cleanupError) {
     throw new AggregateError(
@@ -133,9 +130,9 @@ async function failNativeSave(session: NativeSaveSession, error: unknown): Promi
   throw error;
 }
 
-async function saveBlobToNativePath(path: string, blob: Blob): Promise<void> {
+async function saveBlobToNativeToken(saveToken: string, blob: Blob): Promise<void> {
   const session: NativeSaveSession = {
-    path,
+    saveToken,
     sessionId: nativeSaveSessionId(),
     tempMayExist: false,
     committed: false,
@@ -174,13 +171,15 @@ async function saveFileWithEmbeddedNativeDialog({
     throw new Error("Native file save is only available in the embedded Tauri shell.");
   }
 
-  const path = await saveDialog({
+  const picked = await invokeTauri<NativeSavePickResponse>("local_file_save_pick", {
     title,
     defaultPath: filename,
-    filters,
+    filters: filters.map(({ name, extensions }) => ({ name, extensions })),
   });
-  if (!path) return "cancelled";
-  await saveBlobToNativePath(path, blob);
+  if (picked?.cancelled || typeof picked?.saveToken !== "string" || !picked.saveToken) {
+    return "cancelled";
+  }
+  await saveBlobToNativeToken(picked.saveToken, blob);
   return "saved";
 }
 

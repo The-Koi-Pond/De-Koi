@@ -1,6 +1,5 @@
 import { useCallback, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ApiError } from "../../../../shared/api/api-errors";
 import { importApi } from "../../../../shared/api/import-api";
 import { remoteRuntimeTarget } from "../../../../shared/api/remote-runtime";
@@ -196,11 +195,10 @@ export function useSTBulkImportController() {
       return;
     }
     try {
-      const selected = await openDialog({ directory: true, multiple: false });
-      if (typeof selected === "string" && selected.trim()) {
-        const data = await importApi.listDirectory<DirectoryListResult>(selected, { pickerSelected: true });
-        if (!data?.success || !data.path) {
-          setError(`Unable to list directories${data?.error ? `: ${data.error}` : ""}`);
+      const data = await importApi.pickDirectory<DirectoryListResult & { cancelled?: boolean }>();
+      if (data && !data.cancelled) {
+        if (!data.success || !data.path) {
+          setError(`Unable to list directories${data.error ? `: ${data.error}` : ""}`);
           setShowFolderBrowser(true);
           setPicking(false);
           void loadDirectory(folderPath || undefined);

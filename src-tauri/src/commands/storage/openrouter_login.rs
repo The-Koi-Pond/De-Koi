@@ -839,7 +839,7 @@ mod tests {
         assert!(stored.get("apiKey").is_none());
         assert!(stored["apiKeyEncrypted"]
             .as_str()
-            .is_some_and(|value| value.starts_with("v1:")));
+            .is_some_and(|value| value.starts_with("v2:")));
 
         let _ = std::fs::remove_dir_all(root);
     }

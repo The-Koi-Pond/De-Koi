@@ -184,7 +184,15 @@ fn load_config(state: &AppState) -> AppResult<Value> {
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
     {
-        config["apiKey"] = Value::String(decrypt_tts_api_key(state, encrypted)?);
+        match decrypt_tts_api_key(state, encrypted) {
+            Ok(key) => {
+                config["apiKey"] = Value::String(key);
+            }
+            Err(_) => {
+                log::warn!("[tts] stored TTS API key could not be decrypted");
+                config["apiKey"] = Value::String(String::new());
+            }
+        }
     }
     Ok(config)
 }
@@ -247,11 +255,19 @@ fn config_for_storage(state: &AppState, mut config: Value) -> AppResult<Value> {
 }
 
 fn encrypt_tts_api_key(state: &AppState, api_key: &str) -> AppResult<String> {
-    connection_secrets::encrypt_secret(state, api_key)
+    connection_secrets::encrypt_secret_with_aad(
+        state,
+        api_key,
+        connection_secrets::SECRET_DOMAIN_TTS,
+    )
 }
 
 fn decrypt_tts_api_key(state: &AppState, encrypted: &str) -> AppResult<String> {
-    connection_secrets::decrypt_secret(state, encrypted)
+    connection_secrets::decrypt_secret_with_aad(
+        state,
+        encrypted,
+        connection_secrets::SECRET_DOMAIN_TTS,
+    )
 }
 
 fn tts_request_timeout_ms(config: &Value) -> u64 {
