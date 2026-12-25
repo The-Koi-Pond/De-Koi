@@ -412,6 +412,7 @@ pub(super) struct DekiDataPlan {
     pub(super) affected_rows: usize,
     pub(super) preview: Vec<Value>,
     pub(super) preview_truncated: bool,
+    pub(super) full_preview: Option<Vec<Value>>,
 }
 
 /// Computes the dry-run plan for a mutation against current storage without
@@ -455,6 +456,7 @@ pub(super) fn plan_mutation(
     super::automation::validate(state, mutation, &payload, current.as_ref(), &mut validation)?;
 
     let mut preview_truncated = false;
+    let mut full_preview_row: Option<Value> = None;
     match mutation.kind {
         DekiDataMutationKind::Insert => {
             if current.is_some() {
@@ -466,14 +468,19 @@ pub(super) fn plan_mutation(
             }
             let mut record = payload.as_object().cloned().unwrap_or_default();
             record.insert("id".to_string(), json!(id));
-            let (row, truncated) = row_change_with_truncation(
-                entity,
-                id,
-                "insert",
-                None,
-                Some(&Value::Object(record)),
-            );
+            let record_value = Value::Object(record);
+            let (row, truncated) =
+                row_change_with_truncation(entity, id, "insert", None, Some(&record_value));
             preview_truncated |= truncated;
+            if truncated {
+                full_preview_row = Some(row_change_full_preview(
+                    entity,
+                    id,
+                    "insert",
+                    None,
+                    Some(&record_value),
+                ));
+            }
             preview.push(row);
         }
         DekiDataMutationKind::Patch => match current.as_ref() {
@@ -501,6 +508,15 @@ pub(super) fn plan_mutation(
                     Some(&after_subset),
                 );
                 preview_truncated |= truncated;
+                if truncated {
+                    full_preview_row = Some(row_change_full_preview(
+                        entity,
+                        id,
+                        "update",
+                        Some(&before_subset),
+                        Some(&after_subset),
+                    ));
+                }
                 preview.push(row);
             }
         },
@@ -526,6 +542,15 @@ pub(super) fn plan_mutation(
                 let (row, truncated) =
                     row_change_with_truncation(entity, id, "delete", Some(current), None);
                 preview_truncated |= truncated;
+                if truncated {
+                    full_preview_row = Some(row_change_full_preview(
+                        entity,
+                        id,
+                        "delete",
+                        Some(current),
+                        None,
+                    ));
+                }
                 preview.push(row);
             }
         },
@@ -587,6 +612,7 @@ pub(super) fn plan_mutation(
         "preview": preview,
         "truncated": preview_truncated,
     });
+    let full_preview = full_preview_row.map(|row| vec![row]);
     Ok(DekiDataPlan {
         mutation: DekiDataMutation {
             payload,
@@ -600,6 +626,7 @@ pub(super) fn plan_mutation(
         affected_rows,
         preview,
         preview_truncated,
+        full_preview,
     })
 }
 
@@ -1060,6 +1087,41 @@ pub(super) fn row_change(
     row_change_with_truncation(entity, id, action, before, after).0
 }
 
+const FULL_PREVIEW_STRING_MAX_CHARS: usize = 65_536;
+const FULL_PREVIEW_ARRAY_MAX_ITEMS: usize = 64;
+const FULL_PREVIEW_MAX_DEPTH: usize = 8;
+
+pub(super) fn row_change_full_preview(
+    entity: &str,
+    id: &str,
+    action: &str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Value {
+    let mut row = json!({ "entity": entity, "id": id, "action": action });
+    if let Some(before) = before {
+        row["before"] = compact_preview_with_limits(
+            before,
+            0,
+            FULL_PREVIEW_STRING_MAX_CHARS,
+            FULL_PREVIEW_ARRAY_MAX_ITEMS,
+            FULL_PREVIEW_MAX_DEPTH,
+        )
+        .0;
+    }
+    if let Some(after) = after {
+        row["after"] = compact_preview_with_limits(
+            after,
+            0,
+            FULL_PREVIEW_STRING_MAX_CHARS,
+            FULL_PREVIEW_ARRAY_MAX_ITEMS,
+            FULL_PREVIEW_MAX_DEPTH,
+        )
+        .0;
+    }
+    row
+}
+
 pub(super) fn row_change_with_truncation(
     entity: &str,
     id: &str,
@@ -1105,19 +1167,29 @@ fn row_label(row: &Value) -> Value {
 /// Bounds preview values so a delete of a large card or lorebook cannot flood
 /// the model context or the approval card.
 fn compact_preview_with_flag(value: &Value, depth: usize) -> (Value, bool) {
+    compact_preview_with_limits(
+        value,
+        depth,
+        PREVIEW_STRING_MAX_CHARS,
+        PREVIEW_ARRAY_MAX_ITEMS,
+        PREVIEW_MAX_DEPTH,
+    )
+}
+
+fn compact_preview_with_limits(
+    value: &Value,
+    depth: usize,
+    max_string_chars: usize,
+    max_array_items: usize,
+    max_depth: usize,
+) -> (Value, bool) {
     match value {
         Value::String(text) => {
             let count = text.chars().count();
-            if count > PREVIEW_STRING_MAX_CHARS {
-                let kept = text
-                    .chars()
-                    .take(PREVIEW_STRING_MAX_CHARS)
-                    .collect::<String>();
+            if count > max_string_chars {
+                let kept = text.chars().take(max_string_chars).collect::<String>();
                 (
-                    json!(format!(
-                        "{kept}… [+{} chars]",
-                        count - PREVIEW_STRING_MAX_CHARS
-                    )),
+                    json!(format!("{kept}… [+{} chars]", count - max_string_chars)),
                     true,
                 )
             } else {
@@ -1125,33 +1197,44 @@ fn compact_preview_with_flag(value: &Value, depth: usize) -> (Value, bool) {
             }
         }
         Value::Array(items) => {
-            if depth >= PREVIEW_MAX_DEPTH {
+            if depth >= max_depth {
                 return (json!(format!("[{} item(s) omitted]", items.len())), true);
             }
-            let mut truncated = items.len() > PREVIEW_ARRAY_MAX_ITEMS;
-            let mut compacted = Vec::with_capacity(items.len().min(PREVIEW_ARRAY_MAX_ITEMS) + 1);
-            for item in items.iter().take(PREVIEW_ARRAY_MAX_ITEMS) {
-                let (compacted_item, item_truncated) = compact_preview_with_flag(item, depth + 1);
+            let mut truncated = items.len() > max_array_items;
+            let mut compacted = Vec::with_capacity(items.len().min(max_array_items) + 1);
+            for item in items.iter().take(max_array_items) {
+                let (compacted_item, item_truncated) = compact_preview_with_limits(
+                    item,
+                    depth + 1,
+                    max_string_chars,
+                    max_array_items,
+                    max_depth,
+                );
                 truncated |= item_truncated;
                 compacted.push(compacted_item);
             }
-            if items.len() > PREVIEW_ARRAY_MAX_ITEMS {
+            if items.len() > max_array_items {
                 compacted.push(json!(format!(
                     "[+{} more item(s)]",
-                    items.len() - PREVIEW_ARRAY_MAX_ITEMS
+                    items.len() - max_array_items
                 )));
             }
             (Value::Array(compacted), truncated)
         }
         Value::Object(object) => {
-            if depth >= PREVIEW_MAX_DEPTH {
+            if depth >= max_depth {
                 return (json!(format!("[{} field(s) omitted]", object.len())), true);
             }
             let mut truncated = false;
             let mut map = Map::new();
             for (key, value) in object {
-                let (compacted_value, value_truncated) =
-                    compact_preview_with_flag(value, depth + 1);
+                let (compacted_value, value_truncated) = compact_preview_with_limits(
+                    value,
+                    depth + 1,
+                    max_string_chars,
+                    max_array_items,
+                    max_depth,
+                );
                 truncated |= value_truncated;
                 map.insert(key.clone(), compacted_value);
             }

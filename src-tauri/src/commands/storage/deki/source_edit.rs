@@ -107,13 +107,24 @@ fn plan_in(root: &Path, mutation: &DekiDataMutation) -> AppResult<DekiDataPlan> 
         affected_entities.insert(SOURCE_COLLECTION.to_string(), json!(1));
     }
     let (hunk_line, hunk_old, hunk_new) = trim_unchanged_hunk(line, edit.old_text, edit.new_text);
+    let before_json = json!({ "line": hunk_line, "text": hunk_old });
+    let after_json = json!({ "line": hunk_line, "text": hunk_new });
     let (preview_row, preview_truncated) = data_cli::row_change_with_truncation(
         SOURCE_COLLECTION,
         path,
         "update",
-        Some(&json!({ "line": hunk_line, "text": hunk_old })),
-        Some(&json!({ "line": hunk_line, "text": hunk_new })),
+        Some(&before_json),
+        Some(&after_json),
     );
+    let full_preview = preview_truncated.then(|| {
+        vec![data_cli::row_change_full_preview(
+            SOURCE_COLLECTION,
+            path,
+            "update",
+            Some(&before_json),
+            Some(&after_json),
+        )]
+    });
     let preview = vec![preview_row];
     let operation_hash = operation_hash(path, current.as_deref(), &edit);
     let affected_rows = usize::from(can_apply);
@@ -138,6 +149,7 @@ fn plan_in(root: &Path, mutation: &DekiDataMutation) -> AppResult<DekiDataPlan> 
         affected_rows,
         preview,
         preview_truncated,
+        full_preview,
     })
 }
 

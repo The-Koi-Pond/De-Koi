@@ -216,10 +216,31 @@ fn put_config(state: &AppState, body: Value) -> AppResult<Value> {
     let mut config = config_with_defaults(body);
     if config.get("apiKey").and_then(Value::as_str) == Some(TTS_API_KEY_MASK) {
         let existing = load_config(state)?;
-        config["apiKey"] = existing
-            .get("apiKey")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new()));
+        let existing_source = existing
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("openai")
+            .trim()
+            .to_ascii_lowercase();
+        let next_source = config
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("openai")
+            .trim()
+            .to_ascii_lowercase();
+        let existing_base = configured_base_url(&existing);
+        let next_base = configured_base_url(&config);
+        let same_target = existing_source == next_source
+            && connection_secrets::url_origin_key(&existing_base)
+                == connection_secrets::url_origin_key(&next_base);
+        config["apiKey"] = if same_target {
+            existing
+                .get("apiKey")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()))
+        } else {
+            Value::String(String::new())
+        };
     }
     let stored_config = config_for_storage(state, config)?;
     state.storage.upsert_with_id(
@@ -1877,5 +1898,53 @@ mod tests {
 
         // The key check fires, not the voice check: a sound effect has no voice.
         assert!(error.message.contains("API key is not configured"));
+    }
+
+    #[test]
+    fn put_config_clears_masked_api_key_when_base_url_origin_or_source_changes() {
+        let state = test_state("tts-clear-key-origin-change");
+        put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-tts-secret"
+            }),
+        )
+        .expect("initial TTS config should save");
+        assert_eq!(
+            load_config(&state).unwrap()["apiKey"],
+            json!("sk-tts-secret")
+        );
+
+        // Same-origin edit preserves saved key.
+        put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://api.openai.com/v2",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("same-origin update should save");
+        assert_eq!(
+            load_config(&state).unwrap()["apiKey"],
+            json!("sk-tts-secret")
+        );
+
+        // Cross-origin baseUrl edit must not carry the previous host's API key.
+        put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://other-tts.example/v1",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("cross-origin update should save");
+        assert_eq!(load_config(&state).unwrap()["apiKey"], json!(""));
     }
 }

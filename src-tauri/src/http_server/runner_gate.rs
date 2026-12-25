@@ -38,7 +38,7 @@ const RUNNER_CSRF_SCOPE: &str = "/api/runner";
 const MAX_RUNNER_AUTHORIZE_BODY_BYTES: usize = 64 * 1024;
 
 /// The caller headers the gate reads; anything else the runner sends is ignored.
-const RUNNER_ACCESS_HEADERS: [&str; 8] = [
+const RUNNER_ACCESS_HEADERS: [&str; 9] = [
     "authorization",
     "x-forwarded-for",
     "forwarded",
@@ -47,6 +47,7 @@ const RUNNER_ACCESS_HEADERS: [&str; 8] = [
     "referer",
     "sec-fetch-site",
     super::CSRF_HEADER_NAME,
+    super::ADMIN_SECRET_HEADER_NAME,
 ];
 
 #[derive(Debug, Deserialize)]
@@ -104,7 +105,7 @@ async fn runner_authorize_response(
     };
 
     match controls.runner_caller_verdict(peer.to_canonical(), &method, &headers, now) {
-        Ok(()) => Json(json!({ "allowed": true })).into_response(),
+        Ok(is_admin) => Json(json!({ "allowed": true, "isAdmin": is_admin })).into_response(),
         Err(rejection) => Json(json!({
             "allowed": false,
             "status": rejection.status.as_u16(),
@@ -162,7 +163,7 @@ impl HttpControls {
         method: &Method,
         headers: &HeaderMap,
         now: Instant,
-    ) -> Result<(), SecurityRejection> {
+    ) -> Result<bool, SecurityRejection> {
         let client_ip = self.security.resolve_client_ip(peer, headers);
         let rule = ApiRateLimitRule {
             key: "runner",
@@ -182,7 +183,8 @@ impl HttpControls {
             });
         }
         self.security
-            .evaluate_caller(client_ip, method, RUNNER_CSRF_SCOPE, headers)
+            .evaluate_caller(client_ip, method, RUNNER_CSRF_SCOPE, headers)?;
+        Ok(super::caller_has_admin_access(client_ip, headers))
     }
 }
 
@@ -232,6 +234,7 @@ mod tests {
     ) -> Result<(), &'static str> {
         controls
             .runner_caller_verdict(peer, &method, &headers(pairs), Instant::now())
+            .map(|_| ())
             .map_err(|rejection| rejection.code)
     }
 

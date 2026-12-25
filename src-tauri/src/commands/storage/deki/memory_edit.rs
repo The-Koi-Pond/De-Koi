@@ -125,13 +125,24 @@ pub(super) fn plan(state: &AppState, mutation: &DekiDataMutation) -> AppResult<D
     if can_apply {
         affected_entities.insert(MEMORY_COLLECTION.to_string(), json!(1));
     }
+    let before_json = json!({ "content": before });
+    let after_json = json!({ "content": edit.content });
     let (preview_row, preview_truncated) = data_cli::row_change_with_truncation(
         MEMORY_COLLECTION,
         id,
         "update",
-        Some(&json!({ "content": before })),
-        Some(&json!({ "content": edit.content })),
+        Some(&before_json),
+        Some(&after_json),
     );
+    let full_preview = preview_truncated.then(|| {
+        vec![data_cli::row_change_full_preview(
+            MEMORY_COLLECTION,
+            id,
+            "update",
+            Some(&before_json),
+            Some(&after_json),
+        )]
+    });
     let preview = vec![preview_row];
     let affected_rows = usize::from(can_apply);
     let summary = json!({
@@ -155,6 +166,7 @@ pub(super) fn plan(state: &AppState, mutation: &DekiDataMutation) -> AppResult<D
         affected_rows,
         preview,
         preview_truncated,
+        full_preview,
     })
 }
 

@@ -486,7 +486,56 @@ fn bytes_have_svg_root(bytes: &[u8]) -> bool {
     else {
         return false;
     };
-    after.is_empty() || after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace)
+    let valid_root =
+        after.is_empty() || after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace);
+    valid_root && !svg_contains_active_content(text)
+}
+
+fn svg_contains_active_content(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for forbidden in [
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<embed",
+        "<object",
+        "<applet",
+        "<meta",
+        "<base",
+        "<!entity",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "data:image/svg+xml",
+    ] {
+        if lower.contains(forbidden) {
+            return true;
+        }
+    }
+    let bytes = lower.as_bytes();
+    let mut index = 0;
+    while index + 3 < bytes.len() {
+        let prev_is_delim = index == 0
+            || bytes[index - 1].is_ascii_whitespace()
+            || matches!(bytes[index - 1], b'/' | b'<' | b'"' | b'\'');
+        if prev_is_delim && bytes[index] == b'o' && bytes[index + 1] == b'n' {
+            let mut end = index + 2;
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if end > index + 2 {
+                let mut eq = end;
+                while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+                    eq += 1;
+                }
+                if eq < bytes.len() && bytes[eq] == b'=' {
+                    return true;
+                }
+            }
+        }
+        index += 1;
+    }
+    (lower.contains("<animate") || lower.contains("<set")) && lower.contains("href")
 }
 
 pub(crate) fn extension_for_image_mime(mime: &str) -> Option<&'static str> {
@@ -697,5 +746,25 @@ mod tests {
         assert!(gallery_file_path(&state, "missing.png").is_err());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validate_image_bytes_rejects_active_or_scripted_svg_payloads() {
+        for payload in [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#
+                .as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body/></foreignObject></svg>"#
+                .as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"/></svg>"#
+                .as_slice(),
+            br#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg/>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="javascript:alert(1)"/></svg>"#
+                .as_slice(),
+        ] {
+            let err = validate_image_bytes_for_mime(Some("image/svg+xml"), payload)
+                .expect_err("active SVG payload must be rejected");
+            assert_eq!(err.code, INVALID_IMAGE_CODE);
+        }
     }
 }

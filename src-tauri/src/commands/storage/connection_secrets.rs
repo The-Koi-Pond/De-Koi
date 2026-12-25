@@ -280,13 +280,80 @@ pub(crate) fn prepare_connection_for_create(state: &AppState, value: Value) -> A
     Ok(Value::Object(object))
 }
 
+pub(crate) fn url_origin_key(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        parsed.port_or_known_default(),
+    ))
+}
+
+fn connection_endpoint_changed(existing: &Map<String, Value>, patch: &Map<String, Value>) -> bool {
+    let provider_changed = patch
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|next| {
+            let previous = existing
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            !next.is_empty() && next != previous
+        });
+    if provider_changed {
+        return true;
+    }
+    patch.get("baseUrl").is_some_and(|next_value| {
+        let next_raw = next_value.as_str().map(str::trim).unwrap_or_default();
+        let prev_raw = existing
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if next_raw == prev_raw {
+            return false;
+        }
+        if next_raw.is_empty() {
+            return !prev_raw.is_empty();
+        }
+        if prev_raw.is_empty() {
+            return true;
+        }
+        url_origin_key(next_raw) != url_origin_key(prev_raw)
+    })
+}
+
 pub(crate) fn patch_connection(state: &AppState, id: &str, patch: Value) -> AppResult<Value> {
     let mut patch = ensure_object(patch)?;
     patch.remove("apiKeyEncrypted");
+    let existing = state.storage.get("connections", id)?;
+    let existing_object = existing.as_ref().and_then(Value::as_object);
+    let fresh_api_key_supplied = patch
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty() && !is_masked_api_key(value));
+    let clear_secret_for_endpoint_change = existing_object
+        .is_some_and(|existing_obj| connection_endpoint_changed(existing_obj, &patch))
+        && !fresh_api_key_supplied;
     let updated =
         state
             .storage
             .patch_with("connections", id, Value::Object(patch), |object, patch| {
+                if clear_secret_for_endpoint_change {
+                    object.remove("apiKeyEncrypted");
+                    object.remove("apiKey");
+                }
                 let explicit_api_key = patch.contains_key("apiKey");
                 normalize_connection_secret_object(state, object, explicit_api_key)
             })?;
@@ -821,6 +888,67 @@ mod tests {
         assert!(agent["settings"].get("spotifyAccessToken").is_none());
         assert!(agent["settings"].get("spotifyRefreshToken").is_none());
         assert_eq!(agent["settings"]["clientId"], "keep-id");
+    }
+
+    #[test]
+    fn patch_connection_clears_saved_api_key_on_base_url_origin_or_provider_change() {
+        let (state, root) = test_state("clear-secret-on-endpoint-change");
+        let prepared = prepare_connection_for_external_create(
+            &state,
+            json!({
+                "id": "conn-endpoint",
+                "name": "OpenAI",
+                "provider": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-original-secret"
+            }),
+        )
+        .expect("connection should prepare");
+        let mut created = state
+            .storage
+            .create("connections", prepared)
+            .expect("connection should create");
+        mask_connection_for_read(&mut created);
+        assert_eq!(created["hasApiKey"], json!(true));
+
+        let same_origin = patch_connection(
+            &state,
+            "conn-endpoint",
+            json!({
+                "baseUrl": "https://api.openai.com/v1/chat",
+                "apiKey": API_KEY_MASK
+            }),
+        )
+        .expect("same-origin update should succeed");
+        assert_eq!(same_origin["hasApiKey"], json!(true));
+
+        let cross_origin = patch_connection(
+            &state,
+            "conn-endpoint",
+            json!({
+                "baseUrl": "https://evil.example/v1",
+                "apiKey": API_KEY_MASK
+            }),
+        )
+        .expect("cross-origin update should succeed");
+        assert_eq!(cross_origin["hasApiKey"], json!(false));
+        let runtime = connection_for_runtime(&state, "conn-endpoint").expect("runtime read");
+        assert!(runtime.get("apiKey").is_none());
+
+        let rekeyed = patch_connection(
+            &state,
+            "conn-endpoint",
+            json!({ "apiKey": "sk-rekeyed-secret" }),
+        )
+        .expect("rekey should succeed");
+        assert_eq!(rekeyed["hasApiKey"], json!(true));
+
+        let switched_provider =
+            patch_connection(&state, "conn-endpoint", json!({ "provider": "anthropic" }))
+                .expect("provider switch should succeed");
+        assert_eq!(switched_provider["hasApiKey"], json!(false));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

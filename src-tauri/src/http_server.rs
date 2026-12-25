@@ -200,25 +200,7 @@ pub fn router(state: AppState) -> Router {
             "/api/llm/stream/{stream_id}/cancel",
             post(llm_stream_cancel),
         )
-        .layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::predicate(move |origin, parts| {
-                    !parts.uri.path().starts_with("/internal/")
-                        && origin
-                            .to_str()
-                            .ok()
-                            .is_some_and(|value| cors_security.is_cors_origin_allowed(value))
-                }))
-                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-                .allow_headers([
-                    header::AUTHORIZATION,
-                    header::CONTENT_TYPE,
-                    header::ACCEPT,
-                    HeaderName::from_static(CSRF_HEADER_NAME),
-                    HeaderName::from_static(ADMIN_SECRET_HEADER_NAME),
-                ])
-                .allow_credentials(true),
-        )
+        .layer(build_cors_layer(cors_security))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             controls.clone(),
@@ -1350,6 +1332,59 @@ fn is_privileged_remote_command(command: &str) -> bool {
     )
 }
 
+const RUNNER_CALLER_ADMIN_HEADER_NAME: &str = "x-de-koi-runner-caller-admin";
+
+fn build_cors_layer(cors_security: SecurityConfig) -> CorsLayer {
+    let allowed_methods = [Method::GET, Method::POST, Method::OPTIONS];
+    let allowed_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        HeaderName::from_static(CSRF_HEADER_NAME),
+        HeaderName::from_static(ADMIN_SECRET_HEADER_NAME),
+    ];
+    if cors_security.cors_wildcard {
+        // Wildcard CORS must never reflect arbitrary Origins with Allow-Credentials: true.
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::any())
+            .allow_methods(allowed_methods)
+            .allow_headers(allowed_headers)
+    } else {
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(move |origin, parts| {
+                !parts.uri.path().starts_with("/internal/")
+                    && origin
+                        .to_str()
+                        .ok()
+                        .is_some_and(|value| cors_security.is_cors_origin_allowed(value))
+            }))
+            .allow_methods(allowed_methods)
+            .allow_headers(allowed_headers)
+            .allow_credentials(true)
+    }
+}
+
+pub(super) fn caller_has_admin_access(ip: IpAddr, headers: &HeaderMap) -> bool {
+    let runner_marked_non_admin = headers
+        .get(HeaderName::from_static(RUNNER_CALLER_ADMIN_HEADER_NAME))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| matches!(value.trim(), "0" | "false"));
+    if is_loopback(ip)
+        && !runner_marked_non_admin
+        && !env_flag_enabled("DE_KOI_REQUIRE_ADMIN_SECRET_ON_LOOPBACK")
+        && !env_flag_enabled("MARINARA_REQUIRE_ADMIN_SECRET_ON_LOOPBACK")
+    {
+        return true;
+    }
+    let Some(expected) = env_value("ADMIN_SECRET") else {
+        return false;
+    };
+    headers
+        .get(HeaderName::from_static(ADMIN_SECRET_HEADER_NAME))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+}
+
 fn require_admin_access_for_command(
     command: &str,
     headers: &HeaderMap,
@@ -1358,7 +1393,12 @@ fn require_admin_access_for_command(
     if !is_privileged_remote_command(command) {
         return Ok(());
     }
+    let runner_marked_non_admin = headers
+        .get(HeaderName::from_static(RUNNER_CALLER_ADMIN_HEADER_NAME))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| matches!(value.trim(), "0" | "false"));
     if is_loopback(ip)
+        && !runner_marked_non_admin
         && !env_flag_enabled("DE_KOI_REQUIRE_ADMIN_SECRET_ON_LOOPBACK")
         && !env_flag_enabled("MARINARA_REQUIRE_ADMIN_SECRET_ON_LOOPBACK")
     {
@@ -1615,6 +1655,65 @@ fn require_admin_access_for_sidecar_embedding_request(
     }
 }
 
+fn is_local_image_source_name(source: &str) -> bool {
+    matches!(
+        source.trim().to_ascii_lowercase().as_str(),
+        "automatic1111"
+            | "comfyui"
+            | "forge"
+            | "sdnext"
+            | "drawthings"
+            | "invokeai"
+            | "swarmui"
+            | "fooocus"
+    )
+}
+
+fn value_targets_local_or_private_url(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .is_some_and(|url| !marinara_security::is_allowed_outbound_url(url, false))
+}
+
+fn invoke_request_targets_local_provider(request: &InvokeRequest) -> bool {
+    let args = request.args.as_ref().unwrap_or(&Value::Null);
+    match request.command.as_str() {
+        "tts_update_config" => {
+            let body = args.get("body").unwrap_or(&Value::Null);
+            let is_pockettts = body
+                .get("source")
+                .and_then(Value::as_str)
+                .is_some_and(|source| source.trim().eq_ignore_ascii_case("pockettts"));
+            is_pockettts || value_targets_local_or_private_url(body.get("baseUrl"))
+        }
+        "storage_create" | "storage_update" => {
+            if args.get("entity").and_then(Value::as_str) != Some("connections") {
+                return false;
+            }
+            let payload = args
+                .get("payload")
+                .or_else(|| args.get("patch"))
+                .unwrap_or(&Value::Null);
+            let local_base = value_targets_local_or_private_url(payload.get("baseUrl"));
+            let local_image_source = ["imageGenerationSource", "imageService", "service"]
+                .into_iter()
+                .filter_map(|key| payload.get(key).and_then(Value::as_str))
+                .any(is_local_image_source_name)
+                && payload
+                    .get("baseUrl")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(|url| {
+                        url.is_empty() || !marinara_security::is_allowed_outbound_url(url, false)
+                    });
+            local_base || local_image_source
+        }
+        _ => false,
+    }
+}
+
 fn require_admin_access_for_invoke_request(
     state: &AppState,
     request: &InvokeRequest,
@@ -1622,10 +1721,12 @@ fn require_admin_access_for_invoke_request(
     ip: IpAddr,
 ) -> Result<(), AppError> {
     if invoke_request_uses_sidecar_llm(state, request)? {
-        require_admin_access_for_command("local_sidecar_start", headers, ip)
-    } else {
-        Ok(())
+        return require_admin_access_for_command("local_sidecar_start", headers, ip);
     }
+    if invoke_request_targets_local_provider(request) && env_value("ADMIN_SECRET").is_some() {
+        return require_admin_access_for_command("local_sidecar_start", headers, ip);
+    }
+    Ok(())
 }
 
 async fn sidecar_embeddings(
@@ -5701,5 +5802,110 @@ mod tests {
             .expect_err("untrusted origin to /internal/ must be rejected");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "csrf_origin_not_trusted");
+    }
+
+    #[tokio::test]
+    async fn wildcard_cors_omits_allow_credentials_and_does_not_reflect_origin() {
+        async fn cors_response(security: SecurityConfig, origin: &str) -> reqwest::Response {
+            let listener =
+                tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .await
+                    .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .layer(build_cors_layer(security));
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let response = reqwest::Client::new()
+                .get(format!("http://{addr}/health"))
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            server.abort();
+            response
+        }
+
+        let mut wildcard = test_security();
+        wildcard.cors_wildcard = true;
+        wildcard.cors_origins = vec!["*".to_string()];
+        let response = cors_response(wildcard, "https://evil.example").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+
+        let mut explicit = test_security();
+        explicit.cors_wildcard = false;
+        explicit.cors_origins = vec!["https://app.example".to_string()];
+        let response = cors_response(explicit, "https://app.example").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn runner_non_admin_marker_disables_loopback_admin_exemption() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(RUNNER_CALLER_ADMIN_HEADER_NAME),
+            HeaderValue::from_static("0"),
+        );
+        let error = require_admin_access_for_command(
+            "local_sidecar_start",
+            &headers,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .expect_err("non-admin runner caller must not inherit loopback admin privilege");
+        assert_eq!(error.code, "admin_access_required");
+    }
+
+    #[test]
+    fn invoke_local_provider_detector_catches_pockettts_and_private_connection_urls() {
+        let pocket = InvokeRequest {
+            command: "tts_update_config".to_string(),
+            args: Some(
+                json!({ "body": { "source": "pockettts", "baseUrl": "http://localhost:8000" } }),
+            ),
+        };
+        assert!(invoke_request_targets_local_provider(&pocket));
+
+        let cloud_tts = InvokeRequest {
+            command: "tts_update_config".to_string(),
+            args: Some(
+                json!({ "body": { "source": "openai", "baseUrl": "https://api.openai.com/v1" } }),
+            ),
+        };
+        assert!(!invoke_request_targets_local_provider(&cloud_tts));
+
+        let local_conn = InvokeRequest {
+            command: "storage_update".to_string(),
+            args: Some(json!({
+                "entity": "connections",
+                "id": "conn-1",
+                "patch": { "baseUrl": "http://127.0.0.1:11434/v1" }
+            })),
+        };
+        assert!(invoke_request_targets_local_provider(&local_conn));
     }
 }
