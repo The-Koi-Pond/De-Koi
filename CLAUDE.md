@@ -41,8 +41,8 @@ are what `pnpm check` and CI run.
 ## Where things are
 
 - `src/app`: React bootstrap, shell layout, providers, startup effects.
-- `src/features`: React UI. `shell/` (settings, imports, onboarding, Deki-senpai, discovery), `modes/` (chat,
-  roleplay, fanfic, conversation, shared transcript UI), `catalog/` (characters, personas, lorebooks, presets,
+- `src/features`: React UI. `shell/` (settings, imports, onboarding, Deki-senpai, discovery), `modes/` (conversation,
+  roleplay, fanfic, trance, router, shared transcript UI), `catalog/` (characters, personas, lorebooks, presets,
   connections...), `runtime/` (generation, world-state, visuals, tracker).
 - `src/engine`: React-free product logic: generation, prompt assembly, agents, mode engines, contracts.
 - `src/shared/api`: the only place that talks to Tauri (`invoke`) or the remote HTTP runtime. One focused wrapper per area.

@@ -2,26 +2,26 @@
 name: "De-Koi"
 description: "A playful immersive AI chat, roleplay, and fanfic engine with visual novel warmth."
 colors:
-  pond-depth: "#020a12"
-  parchment-text: "#f2e6d4"
-  ink-glass: "#061722ec"
-  ember-primary: "#ff8957"
-  ember-primary-foreground: "#130804"
-  lotus-panel: "#082733"
-  lotus-text: "#52e1da"
-  koi-mist: "#a8a196"
-  pond-accent: "#0e4b58"
-  accent-parchment: "#fff0dc"
-  coral-danger: "#ff755f"
-  teal-rim: "#37d5ca34"
-  teal-input-rim: "#37d5ca38"
-  sidebar-pond: "#01070d"
-  sidebar-divider: "#1a536166"
-  light-rice-paper: "#faf6ee"
-  light-ink: "#1a2a2e"
-  light-lacquer-primary: "#ad4b1c"
-  light-celadon: "#e8efe9"
-  light-panel: "#ffffffee"
+  pond-depth: "#071116"
+  parchment-text: "#eee9df"
+  ink-glass: "#102129"
+  ember-primary: "#ff996b"
+  ember-primary-foreground: "#211008"
+  lotus-panel: "#162d35"
+  lotus-text: "#c7ddd8"
+  koi-mist: "#a8b8b9"
+  pond-accent: "#1b3c43"
+  accent-parchment: "#e6f2ed"
+  coral-danger: "#ff9585"
+  teal-rim: "#2b4148"
+  teal-input-rim: "#61777e"
+  sidebar-pond: "#09171d"
+  sidebar-divider: "#253a42"
+  light-rice-paper: "#f7f4ed"
+  light-ink: "#243238"
+  light-lacquer-primary: "#a8441b"
+  light-celadon: "#e8efeb"
+  light-panel: "#fffdf8"
   sillytavern-blue: "#4a72b0"
   pond-theme-abyss: "#001012"
   pond-theme-water: "#041719"
@@ -121,29 +121,29 @@ The palette is a pond nocturne: black-teal depth, warm koi-orange action, lotus-
 
 ### Primary
 
-- **Ember Primary** (`#ff8957`, `--primary`): Main action color, active icons, highlighted controls, and glow accents in the dark theme.
-- **Light Lacquer Primary** (`#ad4b1c`): Light theme equivalent for primary actions and active states. Dark enough for 4.5:1 as text on rice paper and under white button text.
+- **Ember Primary** (`#ff996b`, `--primary`): Main action color, active icons, highlighted controls, and glow accents in the dark theme.
+- **Light Lacquer Primary** (`#a8441b`): Light theme equivalent for primary actions and active states. Dark enough for 4.5:1 as text on rice paper and under white button text.
 
 ### Secondary
 
-- **Lotus Panel** (`#082733`, `--secondary`): Secondary panels, muted controls, and low-emphasis button backgrounds. Its text color is **Lotus Text** (`#52e1da`).
-- **Pond Accent** (`#0e4b58`, `--accent`): Active tabs, selected areas, and roleplay mood accents.
+- **Lotus Panel** (`#162d35`, `--secondary`): Secondary panels, muted controls, and low-emphasis button backgrounds. Its text color is **Lotus Text** (`#c7ddd8`).
+- **Pond Accent** (`#1b3c43`, `--accent`): Active tabs, selected areas, and roleplay mood accents.
 
 ### Tertiary
 
-- **Koi Mist** (`#a8a196`, `--muted-foreground`): Warm quiet metadata, low-emphasis labels, and footer text.
-- **Teal Rim** (`#37d5ca34`, `--border`; a touch stronger, `#37d5ca38`, for `--input`): Default dark-theme border and input stroke; use it to give ink surfaces a quiet edge without outlining every panel loudly.
+- **Koi Mist** (`#a8b8b9`, `--muted-foreground`): Warm quiet metadata, low-emphasis labels, and footer text.
+- **Teal Rim** (`#2b4148`, `--border`; stronger, `#61777e`, for `--input`): Default dark-theme border and input stroke; use it to give ink surfaces a quiet edge without outlining every panel loudly.
 - **SillyTavern Blue** (`#4a72b0`): Compatibility theme primary color only. Do not let it overtake the De-Koi default identity.
 
 ### Neutral
 
-- **Pond Depth** (`#020a12`, `--background`): Default app background.
-- **Parchment Text** (`#f2e6d4`, `--foreground`): Default body text on dark surfaces.
-- **Ink Glass** (`#061722ec`, `--card`; popovers use the slightly more solid `#061722f2`, `--popover`): Card, popover, and elevated shell surfaces.
-- **Sidebar Pond** (`#01070d`, `--sidebar`): Persistent navigation and app frame.
-- **Sidebar Divider** (`#1a536166`, `--sidebar-border`): Faint teal shell edge used to separate menus from atmospheric art.
-- **Light Rice Paper** (`#faf6ee`): Light theme app background.
-- **Light Panel** (`#ffffffee`): Light theme panels and popovers.
+- **Pond Depth** (`#071116`, `--background`): Default app background.
+- **Parchment Text** (`#eee9df`, `--foreground`): Default body text on dark surfaces.
+- **Ink Glass** (`#102129`, `--card`; popovers use the slightly brighter `#152a33`, `--popover`): Card, popover, and elevated shell surfaces.
+- **Sidebar Pond** (`#09171d`, `--sidebar`): Persistent navigation and app frame.
+- **Sidebar Divider** (`#253a42`, `--sidebar-border`): Faint teal shell edge used to separate menus from atmospheric art.
+- **Light Rice Paper** (`#f7f4ed`): Light theme app background.
+- **Light Panel** (`#fffdf8`): Light theme panels and popovers.
 
 ### Named Rules
 
@@ -301,9 +301,9 @@ Every text colour reaches 4.5:1 on every layer, except jade on a light hover row
 
 On desktop, Pond moves the navigation out of the title bar into a narrow rail down the left edge (`src/app/shell/NavRail.tsx`). The De-Koi logo at the top (Deki in a speech bubble) opens Deki-senpai's chat; then Home and Chats, the library (Characters, Lorebooks, Presets, Gallery), then Connections and Agents (Settings and Help are in the status strip's bottom-right corner, below). Icons only, each named in a tooltip. Every item is a full-width cell touching the rail's edges, with full-width lines between the groups; the open one fills its cell, and failed agents get an amber dot. The desktop app's title bar keeps only the window buttons (and the music player when it's on); in a browser tab it disappears. Phones keep their bottom tab bar.
 
-In every theme, Characters and Personas share one menu tab: a Characters | Personas switch in the panel's title bar moves between them, as two tabs in an inset track where the chosen one glows, koi orange for Characters and jade for Personas (`.de-koi-people-switch`) (`PeoplePanelSwitch` in `RightPanel.tsx`; the shared-tab rule lives in `shell-navigation.ts`). The Characters panel's tools are strips touching the panel's edges: New / Import / Maker / Select first, then search joined to its sort box, then the favourites filters and Tags as pills. Every tag filter (Characters, Personas, Lorebooks, the chat list) keeps its tags behind a "Tags (n)" button; clicking a tag cycles it off → include (tinted) → exclude (red, crossed out) → off, and the button counts them ("+1 · −2"). The rule lives in `src/features/catalog/lib/tag-filters.ts`: shown if it has any included tag, hidden if it has any excluded one. Lorebooks uses the same panel pieces in amber, with a "Type ▾" pill whose five types (World, Character, NPC, Spellbook, Other) cycle the same way; its rows stack switch on/off, copy and delete, a switched-on lorebook's picture carries a small lit lantern (a glowing amber dot), and a switched-off one is dimmed with its picture greyed out, and moving lorebooks into folders happens by dragging or from Select's "Move to folder…". Presets follows the same pattern: New / Import / Select (it has no Maker), a search strip with no sort box, the folders heading, rows stacking use-in-this-chat (when the open chat takes presets), set as default, copy and delete, and Regexes and Functions headings styled like the folders heading. On hover, a character row shows its actions stacked down its right edge (start a chat, which opens a Conversation / Roleplay / Fanfic menu, then duplicate and delete); the row grows just enough to keep each at least 24px tall. The Browser (finding characters online) has no menu item: "Browse online" and "Full library" share a split strip at the bottom of the Characters panel.
+In every theme, Characters and Personas share one menu tab: a Characters | Personas switch in the panel's title bar moves between them, as two tabs in an inset track where the chosen one glows, koi orange for Characters and jade for Personas (`.de-koi-people-switch`) (`PeoplePanelSwitch` in `RightPanel.tsx`; the shared-tab rule lives in `shell-navigation.ts`). The Characters panel's tools are strips touching the panel's edges: New / Import / Maker / Select first, then search joined to its sort box, then the favourites filters and Tags as pills. Every tag filter (Characters, Personas, Lorebooks, the chat list) keeps its tags behind a "Tags (n)" button; clicking a tag cycles it off → include (tinted) → exclude (red, crossed out) → off, and the button counts them ("+1 · −2"). The rule lives in `src/features/catalog/lib/tag-filters.ts`: shown if it has any included tag, hidden if it has any excluded one. Lorebooks uses the same panel pieces in amber, with a "Type ▾" pill whose five types (World, Character, NPC, Spellbook, Other) cycle the same way; its rows stack switch on/off, copy and delete, a switched-on lorebook's picture carries a small lit lantern (a glowing amber dot), and a switched-off one is dimmed with its picture greyed out, and moving lorebooks into folders happens by dragging or from Select's "Move to folder…". Presets follows the same pattern: New / Import / Select (it has no Maker), a search strip with no sort box, the folders heading, rows stacking use-in-this-chat (when the open chat takes presets), set as default, copy and delete, and Regexes and Functions headings styled like the folders heading. On hover, a character row shows its actions stacked down its right edge (start a chat, which opens a Conversation / Roleplay / Fanfic / Trance menu, then duplicate and delete); the row grows just enough to keep each at least 24px tall. The Browser (finding characters online) has no menu item: "Browse online" and "Full library" share a split strip at the bottom of the Characters panel.
 
-The chat list follows the same pattern in every theme. A Conversation | Roleplay | Fanfic switch takes its title's place (`ChatModeSwitch.tsx`): the people switch's track with three cells, icon over name, glowing koi for Conversation, jade for Roleplay and Fanfic's pink. Under it come New chat / Folder / Select, search joined to its sort box ("Newest", "Oldest", "A-Z", "Z-A"), and All / Pinned / Tags as pills. The folders heading sits above the folders once there is at least one (until then the Folder button is the way in; the library panels keep their heading and its + button but no empty-state box), and chats move into folders by dragging or from Select's Move. Each row has a second line saying when the chat was last active ("2h ago") and who's in it, leaving out characters its name already mentions; on hover it stacks tags, pin and delete down its right edge.
+The chat list follows the same pattern in every theme. A Conversation | Roleplay | Fanfic | Trance switch takes its title's place (`ChatModeSwitch.tsx`): the people switch's track with four cells, icon over name, glowing koi for Conversation, jade for Roleplay, Fanfic's pink, and Trance's accent. Under it come New chat / Folder / Select, search joined to its sort box ("Newest", "Oldest", "A-Z", "Z-A"), and All / Pinned / Tags as pills. The folders heading sits above the folders once there is at least one (until then the Folder button is the way in; the library panels keep their heading and its + button but no empty-state box), and chats move into folders by dragging or from Select's Move. Each row has a second line saying when the chat was last active ("2h ago") and who's in it, leaving out characters its name already mentions; on hover it stacks tags, pin and delete down its right edge.
 
 In the rail's column, a small half-pill "‹" tab attached to the left edge of each header (`ColumnCollapseButton.tsx`, `.de-koi-column-tab`) folds the whole column away, whatever it shows, so the page gets the full width. A "›" tab stays behind at the rail's edge and brings back what was there; the rail's buttons work too. Elsewhere (other themes, phones) panels keep a ✕, now a flush cell at the header's right edge.
 
@@ -317,7 +317,7 @@ Help opens as a panel on the right. The other panels (Characters, Lorebooks, Con
 
 The rail uses De-Koi's own icons (`src/shared/components/pond-icons.tsx`) instead of plain line icons: a 24 grid, 1.5 ink lines with round ends in the text colour, and one touch of vermilion or jade each. Home is a house with upturned eaves and a vermilion door, Chats two bubbles (the back one jade), Characters two people (the back one jade), Lorebooks a stitch-bound book, Presets an unrolled scroll with a vermilion cord, Gallery a framed bonsai in a vermilion pot, Connections a vermilion drum bridge with railing posts over water, Agents a paper crane (vermilion on one side of the paper, white on the other), Settings an eight-tooth gear with a jade centre, Help a question in a round window. Drawn to read at 18px and up; Lucide stays for small utility icons.
 
-The three modes have their own icons: a tea cup whose steam talks for Conversation, a kitsune mask for Roleplay, an ink brush for Fanfic. `ModeIcon` (`src/shared/components/ModeIcon.tsx`) shows them in Pond only, where modes are shown: the chat list's mode switch and its empty list, Home's choices, Recent chats' badges (a bigger badge on the water colour, so the icon keeps its 18px) and a character's Start a chat menu. Other themes keep their Lucide icons.
+The four modes have their own icons: a tea cup whose steam talks for Conversation, a kitsune mask for Roleplay, an ink brush for Fanfic, and an ink spiral around a jade centre for Trance (`PondTranceIcon`). `ModeIcon` (`src/shared/components/ModeIcon.tsx`) shows them in Pond only, where modes are shown: the chat list's mode switch and its empty list, Home's choices, Recent chats' badges (a bigger badge on the water colour, so the icon keeps its 18px) and a character's Start a chat menu. Other themes keep their Lucide icons.
 
 ### Still to come
 
@@ -325,7 +325,7 @@ Lanterns and empty-state drawings.
 
 ### Home
 
-Deki (the squishing `deki-steady.svg`, hopping when they start explaining a mode) sits in the middle of a ring of three koi (in Deki's art colours) that circle at their own pace with faint wakes, while soft ripples spread out. Every few seconds one koi beats its tail and darts ahead, leaving a small splash. The "De-Koi" title sits above the ring. Below it the screen reads like a visual-novel scene: Deki's dialogue box (a vermilion "Deki-senpai" nameplate, their line, a blinking ▼) and, under it, the three modes as your replies ("Let's just talk.", "Let's play out a story!", "Write me something to read."), each with its mode name. The choice you point at (hover or keyboard focus) gets a vermilion ▶ cursor and tint, and Deki explains that mode; otherwise Deki names the next setup step. Along the box's lower edge sits a small quick menu, like a visual novel's Auto/Skip/Log row: a vermilion button for the setup step still to do (server, model, or library) and a quiet "Discover" button; Pond has no separate "Next steps" grid. Recent chats sit under the choices, and the lotus divider closes the page. The project notice, licence links and credits live in Help's "About De-Koi" block (in every theme), next to the app version, rather than on Home.
+Deki (the squishing `deki-steady.svg`, hopping when they start explaining a mode) sits in the middle of a ring of three koi (in Deki's art colours) that circle at their own pace with faint wakes, while soft ripples spread out. Every few seconds one koi beats its tail and darts ahead, leaving a small splash. The "De-Koi" title sits above the ring. Below it the screen reads like a visual-novel scene: Deki's dialogue box (a vermilion "Deki-senpai" nameplate, their line, a blinking ▼) and, under it, the four modes as your replies ("Let's just talk.", "Let's play out a story!", "Write me something to read.", "Put me under for a while."), each with its mode name. The choice you point at (hover or keyboard focus) gets a vermilion ▶ cursor and tint, and Deki explains that mode; otherwise Deki names the next setup step. Along the box's lower edge sits a small quick menu, like a visual novel's Auto/Skip/Log row: a vermilion button for the setup step still to do (server, model, or library) and a quiet "Discover" button; Pond has no separate "Next steps" grid. Recent chats sit under the choices, and the lotus divider closes the page. The project notice, licence links and credits live in Help's "About De-Koi" block (in every theme), next to the app version, rather than on Home.
 
 ### The lotus divider
 

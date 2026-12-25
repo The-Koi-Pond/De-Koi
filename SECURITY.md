@@ -2,14 +2,15 @@
 
 ## Supported Versions
 
-De-Koi is in pre-alpha. Only the latest state of the `main` branch and the most
-recent pre-alpha build are supported. Older builds do not receive security
-fixes — please update before reporting an issue.
+De-Koi is in beta. Only the latest state of the `main` branch and the latest
+published release are supported. Older releases and unsigned pre-alpha test
+builds do not receive security backports — please update before reporting an
+issue.
 
-| Version                   | Supported          |
-| ------------------------- | ------------------ |
-| `main` / latest pre-alpha | :white_check_mark: |
-| Older builds              | :x:                |
+| Version                 | Supported          |
+| ----------------------- | ------------------ |
+| `main` / latest release | :white_check_mark: |
+| Older builds            | :x:                |
 
 ## Reporting a Vulnerability
 

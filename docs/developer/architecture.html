@@ -48,8 +48,8 @@ flowchart TB
   end
 
   subgraph Features[src/features]
-    ShellLayer[shell<br/>settings, connections UI, Mari,<br/>imports, bot browser, onboarding,<br/>notifications, Spotify]
-    ModesLayer[modes<br/>router, shared chat UI, shared scene UI,<br/>conversation, roleplay, game, game-assets, fanfic]
+    ShellLayer[shell<br/>settings, connections UI, deki,<br/>imports, bot browser, onboarding,<br/>notifications, music, discovery, plugins]
+    ModesLayer[modes<br/>router, shared chat UI, shared scene UI,<br/>conversation, roleplay, fanfic, trance]
     RuntimeLayer[runtime<br/>generation, world-state,<br/>visuals, tracker]
     CatalogLayer[catalog<br/>chats, characters, personas, sprites,<br/>lorebooks, presets, chat-presets,<br/>connections data, agents, gallery, knowledge]
   end
@@ -68,23 +68,22 @@ flowchart TB
     Core[core<br/>ids, clock, result, JSON]
     Capabilities[capabilities<br/>ports only]
     EngineShared[shared<br/>pure helpers]
-    Repositories[repositories<br/>capability-backed access]
     GenCore[generation-core<br/>prompt, lorebook, regex, LLM DTOs]
     Agents[agents-runtime<br/>executor, knowledge, pipeline]
     Generation[generation<br/>generation lifecycle]
     DekiEngine[deki<br/>Deki-senpai entry contract]
-    EngineModes[modes<br/>chat, roleplay, game, fanfic]
+    EngineModes[modes<br/>chat, roleplay, fanfic, trance]
   end
 
   subgraph Tauri[src-tauri]
     TauriApp[src/lib.rs and app/state<br/>Tauri host]
     RuntimeTransport[tauri-client and remote-runtime<br/>embedded invoke or HTTP]
-    ServerBin[src/bin/de-koi-server.rs<br/>hostable binary]
+    ServerBin[src/bin/de-koi-server.rs<br/>hostable binary + runner supervisor]
     HttpServer[src/http_server.rs<br/>HTTP routes and SSE]
     HttpDispatch[src/http_dispatch.rs<br/>allowlisted invoke dispatch]
     CommandFacades[src/commands/storage.rs<br/>public command groups]
     CommandImpl[src/commands/storage/*<br/>focused command implementations]
-    RustCrates[crates<br/>core, security, storage,<br/>assets, llm, integrations]
+    RustCrates[crates<br/>core, security, storage,<br/>assets, llm, integrations, sidecar]
   end
 
   User --> AppShell
@@ -115,11 +114,10 @@ flowchart TB
   Generation --> Agents
   Generation --> GenCore
   EngineModes --> Generation
-  EngineModes --> Repositories
+  EngineModes --> Capabilities
   DekiEngine --> Contracts
   Agents --> GenCore
-  GenCore --> Repositories
-  Repositories --> Capabilities
+  GenCore --> Capabilities
   Capabilities --> Contracts
   EngineShared --> Contracts
   Core --> Contracts
@@ -140,7 +138,7 @@ flowchart TB
         <pre class="mermaid">
 flowchart TB
   Shell[features/shell<br/>app-level tools and panels]
-  Modes[features/modes<br/>conversation, roleplay, game, fanfic, router,<br/>shared mode UI, game assets]
+  Modes[features/modes<br/>conversation, roleplay, fanfic, trance, router,<br/>shared mode UI]
   Runtime[features/runtime<br/>generation, world-state, visuals,<br/>tracker]
   Catalog[features/catalog<br/>resource data, hooks, query keys,<br/>library/editor surfaces]
 
@@ -185,8 +183,8 @@ flowchart TB
             <tr>
               <td><code>features/modes</code></td>
               <td>
-                <code>conversation</code>, <code>roleplay</code>, <code>game</code>, <code>game-assets</code>,
-                <code>fanfic</code>, <code>router</code>, <code>shared/chat-ui</code>, <code>shared/scene-ui</code>.
+                <code>conversation</code>, <code>roleplay</code>, <code>fanfic</code>, <code>trance</code>,
+                <code>router</code>, <code>shared/chat-ui</code>, <code>shared/scene-ui</code>.
               </td>
               <td>Own concrete user modes, shared mode UI, and the mode composition point.</td>
               <td>Import shell tools, or import sibling concrete modes outside <code>modes/router</code>.</td>
@@ -194,12 +192,13 @@ flowchart TB
             <tr>
               <td><code>features/shell</code></td>
               <td>
-                <code>bot-browser</code>, <code>connections</code>, <code>imports</code>, <code>mari</code>,
-                <code>notifications</code>, <code>onboarding</code>, <code>settings</code>, <code>spotify</code>.
+                <code>bot-browser</code>, <code>connections</code>, <code>deki</code>, <code>diagnostics</code>,
+                <code>discovery</code>, <code>imports</code>, <code>music</code>, <code>notifications</code>,
+                <code>onboarding</code>, <code>plugins</code>, <code>settings</code>.
               </td>
               <td>
                 Own app-level panels, modals, native integration UI, top-level reset/import workflows, and standalone
-                Mari.
+                Deki-senpai.
               </td>
               <td>Own mode product rules or duplicate engine orchestration.</td>
             </tr>
@@ -251,15 +250,15 @@ flowchart TB
             <tr>
               <td><code>features/modes/router/shell.ts</code></td>
               <td>
-                The only current React entrypoint allowed to compose concrete conversation, roleplay, game, and fanfic
+                The only current React entrypoint allowed to compose concrete conversation, roleplay, fanfic, and trance
                 packages.
               </td>
             </tr>
             <tr>
-              <td><code>features/modes/shared/scene-ui/SceneBanner.tsx</code></td>
+              <td><code>features/modes/shared/scene-ui/index.ts</code></td>
               <td>
-                Current shared scene UI file used by conversation and roleplay. Add a public
-                <code>index.ts</code> before widening this package further.
+                Shared scene UI components (scene bars, concluded-scene card, origin banner) used by conversation and
+                roleplay.
               </td>
             </tr>
           </tbody>
@@ -382,43 +381,31 @@ flowchart TB
               <td>Roleplay scene and encounter behavior call <code>engine/modes/roleplay</code> services.</td>
             </tr>
             <tr>
-              <td><code>modes/game</code></td>
-              <td>
-                Game surface, setup, party turns, generation, scene analysis, game API facade, stores, parser/display
-                helpers, maps, combat, inventory, journal, checkpoints, and audio.
-              </td>
-              <td>
-                Game product rules stay under <code>engine/modes/game</code>; the feature package binds those services
-                to UI and shared APIs.
-              </td>
-            </tr>
-            <tr>
               <td><code>modes/fanfic</code></td>
-              <td>Fanfic request form, outline review, chapter reader, versions, rewrite with notes, and export.</td>
+              <td>Fanfic request form, outline review, chapter reader, versions, extras, comments, and export.</td>
               <td>
                 Request, outline, chapter, and export rules stay under <code>engine/modes/fanfic</code>; the feature
                 package binds them to catalog hooks and shared APIs and does not use shared chat UI.
               </td>
             </tr>
             <tr>
-              <td><code>modes/router</code></td>
-              <td><code>ModeSurface</code>, the active mode composition point.</td>
-              <td>
-                This file is currently broad: it also handles active chat loading, pagination, swipes, overlays, shared
-                generation actions, background/visual state, TTS hooks, and mode switching. New product behavior should
-                move to the owning mode/runtime/catalog module instead of making the router broader.
-              </td>
+              <td><code>modes/trance</code></td>
+              <td>Trance setup form, session player, animated backdrop, voice read-along, and after-check UI.</td>
+              <td>Session request, script generation, and share rules stay under <code>engine/modes/trance</code>.</td>
             </tr>
             <tr>
-              <td><code>modes/game-assets</code></td>
-              <td>Managed game asset browser and editor UI.</td>
-              <td>It is a mode-adjacent tool composed by the app shell through <code>shell.ts</code>.</td>
+              <td><code>modes/router</code></td>
+              <td><code>ModeSurface</code>, the thin lazy mode router and Home surface composition point.</td>
+              <td>
+                Composes lazy mode routes for conversation, roleplay, fanfic, and trance without owning concrete mode
+                orchestration.
+              </td>
             </tr>
             <tr>
               <td><code>features/shell/*</code></td>
               <td>
-                Settings, provider connection management UI, admin data reset, Mari, SillyTavern imports, bot browser,
-                onboarding, notification bubbles, and Spotify controls.
+                Settings, provider connection management UI, admin data reset, Deki-senpai, discovery, plugins,
+                SillyTavern imports, bot browser, onboarding, notification bubbles, and music player controls.
               </td>
               <td>
                 Shell may coordinate top-level workflows, but storage formats, prompt behavior, provider transport, and
@@ -435,37 +422,36 @@ flowchart TB
   SharedModeUI[features/modes/shared<br/>chat UI and scene UI]
   ConversationUI[features/modes/conversation]
   RoleplayUI[features/modes/roleplay]
-  GameUI[features/modes/game]
   FanficUI[features/modes/fanfic]
+  TranceUI[features/modes/trance]
 
   ChatEngine[engine/modes/chat]
   RoleplayEngine[engine/modes/roleplay]
-  GameEngine[engine/modes/game]
   FanficEngine[engine/modes/fanfic]
-  Lower[engine lower layers<br/>contracts, shared, repositories,<br/>generation-core, generation, capabilities]
+  TranceEngine[engine/modes/trance]
+  Lower[engine lower layers<br/>contracts, shared,<br/>generation-core, generation, capabilities]
 
   Router --> ConversationUI
   Router --> RoleplayUI
-  Router --> GameUI
   Router --> FanficUI
+  Router --> TranceUI
   ConversationUI --> SharedModeUI
   RoleplayUI --> SharedModeUI
-  GameUI --> SharedModeUI
   ConversationUI --> ChatEngine
   RoleplayUI --> RoleplayEngine
-  GameUI --> GameEngine
   FanficUI --> FanficEngine
+  TranceUI --> TranceEngine
   ChatEngine --> Lower
   RoleplayEngine --> Lower
-  GameEngine --> Lower
   FanficEngine --> Lower
+  TranceEngine --> Lower
   ConversationUI -. forbidden .-> RoleplayUI
-  RoleplayUI -. forbidden .-> GameUI
-  GameUI -. forbidden .-> ConversationUI
+  RoleplayUI -. forbidden .-> ConversationUI
   FanficUI -. forbidden .-> RoleplayUI
   FanficUI -. forbidden .-> ConversationUI
-  FanficUI -. forbidden .-> GameUI
-  GameUI -. forbidden .-> FanficUI
+  TranceUI -. forbidden .-> RoleplayUI
+  TranceUI -. forbidden .-> ConversationUI
+  TranceUI -. forbidden .-> FanficUI
   SharedModeUI -. forbidden .-> FanficUI
         </pre>
 
@@ -480,38 +466,36 @@ flowchart TB
           <tbody>
             <tr>
               <td><code>engine/modes/chat</code></td>
-              <td>Normal chat, autonomous behavior, schedules, summaries, and chat commands.</td>
-              <td>Share lower engine helpers, not roleplay scenes or game turns.</td>
+              <td>Normal chat, autonomous behavior, schedules, summaries, voice notes, and chat commands.</td>
+              <td>Share lower engine helpers, not roleplay scenes, fanfic, or trance rules.</td>
             </tr>
             <tr>
               <td><code>engine/modes/roleplay</code></td>
               <td>
-                Scenes, scene planning/forking/conclusion, roleplay encounters, scene memory, and roleplay sprites.
+                Scenes, scene planning/forking/conclusion, campaigns, continuity director, coach, flesh-out, world-tick,
+                roleplay encounters, scene sound, and roleplay sprites.
               </td>
               <td>Shared transcript or visual primitives belong below concrete modes.</td>
             </tr>
             <tr>
-              <td><code>engine/modes/game</code></td>
-              <td>
-                Game turns, prompts, mechanics, combat, maps, world state, sessions, time, weather, loot, and game
-                assets.
-              </td>
-              <td>Game rules do not move into chat or roleplay UI for reuse.</td>
-            </tr>
-            <tr>
               <td><code>engine/modes/fanfic</code></td>
               <td>
-                Fanfic request rules, outline planning, chapter and rewrite guides, author prompt, and HTML/Markdown
-                export. Chapters run through the shared <code>engine/generation</code> pipeline.
+                Fanfic request rules, outline planning, chapter layout, extras, comments, ledger, polish, links, and
+                HTML/Markdown export. Chapters run through the shared <code>engine/generation</code> pipeline.
               </td>
               <td>
-                Fanfic rules do not move into chat, roleplay, or game; prompt assembly reads them the same way it reads
-                game prompts.
+                Fanfic rules do not move into chat, roleplay, or trance; shared cross-mode transcript helpers live in
+                <code>engine/shared/text</code>.
               </td>
+            </tr>
+            <tr>
+              <td><code>engine/modes/trance</code></td>
+              <td>Trance request normalization, pitches, script generation, source loading, and share links.</td>
+              <td>Trance stays isolated from sibling modes and shares lower-layer transcript helpers only.</td>
             </tr>
             <tr>
               <td><code>features/modes/router</code></td>
-              <td>Current React composition point for concrete modes and shared active-chat workflow.</td>
+              <td>Thin lazy React router for concrete modes and the Home experience.</td>
               <td>
                 It may import concrete mode public entries. Other concrete mode packages may not import each other.
               </td>
@@ -522,28 +506,25 @@ flowchart TB
         <h2>Engine Layers</h2>
         <pre class="mermaid">
 flowchart TB
-  Modes[modes<br/>chat, roleplay, game, fanfic]
+  Modes[modes<br/>chat, roleplay, fanfic, trance]
   Deki[deki<br/>Deki-senpai entry]
   Generation[generation<br/>lifecycle, replay, makers, prompt review]
   Agents[agents-runtime<br/>executor, knowledge, pipeline]
   GenCore[generation-core<br/>prompt, lorebook, regex, LLM DTOs]
-  Repositories[repositories<br/>capability-backed data access]
   Shared[shared<br/>pure helpers]
   Capabilities[capabilities<br/>ports only]
   Core[core<br/>result, IDs, clock, JSON]
   Contracts[contracts<br/>types, schemas, constants]
 
   Modes --> Generation
-  Modes --> Repositories
+  Modes --> Capabilities
   Modes --> Shared
-  Mari --> Contracts
+  Deki --> Contracts
   Generation --> Agents
   Generation --> GenCore
   Agents --> GenCore
-  GenCore --> Repositories
+  GenCore --> Capabilities
   GenCore --> Shared
-  Repositories --> Capabilities
-  Repositories --> Shared
   Shared --> Contracts
   Capabilities --> Contracts
   Core --> Contracts
@@ -570,13 +551,8 @@ flowchart TB
             </tr>
             <tr>
               <td><code>shared</code></td>
-              <td>Pure deterministic helpers for text, regex, scoring, macros, and game-state text.</td>
+              <td>Pure deterministic helpers for text, transcripts, regex, scoring, macros, and tracker state.</td>
               <td>UI stores, runtime adapters, storage writes, or provider calls.</td>
-            </tr>
-            <tr>
-              <td><code>repositories</code></td>
-              <td>Capability-backed data access wrappers.</td>
-              <td>React Query, Zustand, Tauri invoke calls.</td>
             </tr>
             <tr>
               <td><code>generation-core</code></td>
@@ -598,13 +574,13 @@ flowchart TB
               <td>Concrete runtime adapters or native IO.</td>
             </tr>
             <tr>
-              <td><code>mari</code></td>
-              <td>Deki-senpai request/response entry contract.</td>
+              <td><code>deki</code></td>
+              <td>Deki-senpai request/response entry contract and conversation history helpers.</td>
               <td>Rust tool execution or UI rendering.</td>
             </tr>
             <tr>
               <td><code>modes</code></td>
-              <td>Mode-owned product behavior for chat, roleplay, game, and fanfic.</td>
+              <td>Mode-owned product behavior for chat, roleplay, fanfic, and trance.</td>
               <td>Sibling mode internals.</td>
             </tr>
           </tbody>
@@ -623,7 +599,7 @@ flowchart TB
   HttpDispatch[src-tauri/src/http_dispatch.rs<br/>explicit invoke dispatch]
   CommandGroups[src-tauri/src/commands/storage.rs<br/>public command modules]
   CommandImpl[src-tauri/src/commands/storage/*<br/>admin, agents, assets, chats,<br/>imports, integrations, media, profile]
-  Crates[src-tauri/crates<br/>core, security, storage,<br/>assets, llm, integrations]
+  Crates[src-tauri/crates<br/>core, security, storage,<br/>assets, llm, integrations, sidecar]
 
   FeatureCode --> SharedApi
   SharedApi --> TauriClient
@@ -650,12 +626,14 @@ flowchart TB
             <tr>
               <td>Frontend adapters</td>
               <td>
-                <code>assets-api.ts</code>, <code>avatar-api.ts</code>, <code>export-api.ts</code>,
-                <code>image-generation-api.ts</code>, <code>import-api.ts</code>, <code>integration-gateway.ts</code>,
-                <code>integration-utility-api.ts</code>, <code>llm-api.ts</code>, <code>local-file-api.ts</code>,
-                <code>deki-api.ts</code>, <code>profile-api.ts</code>, <code>settings-assets-api.ts</code>,
-                <code>storage-api.ts</code>, <code>tracker-snapshot-api.ts</code>, <code>translation-api.ts</code>,
-                <code>tts-api.ts</code>, <code>remote-runtime.ts</code>, <code>tauri-client.ts</code>, and helpers.
+                <code>avatar-api.ts</code>, <code>backgrounds-api.ts</code>, <code>bot-browser-command-api.ts</code>,
+                <code>canonical-memory-api.ts</code>, <code>deki-api.ts</code>, <code>export-api.ts</code>,
+                <code>generation-runner-api.ts</code>, <code>image-generation-api.ts</code>, <code>import-api.ts</code>,
+                <code>integration-gateway.ts</code>, <code>llm-api.ts</code>, <code>local-file-api.ts</code>,
+                <code>local-sidecar-api.ts</code>, <code>music-api.ts</code>, <code>profile-api.ts</code>,
+                <code>settings-assets-api.ts</code>, <code>storage-api.ts</code>,
+                <code>tracker-snapshot-api/index.ts</code>, <code>translation-api.ts</code>, <code>tts-api.ts</code>,
+                <code>remote-runtime.ts</code>, <code>tauri-client.ts</code>, and helpers.
               </td>
               <td>
                 Keep them typed and narrow. Product decisions belong in features or engine services. New feature code
@@ -672,10 +650,10 @@ flowchart TB
               <td>Register host state and commands; do not add product workflows here.</td>
             </tr>
             <tr>
-              <td>Hostable HTTP runtime</td>
+              <td>Hostable HTTP runtime &amp; runner</td>
               <td>
-                <code>src-tauri/src/bin/de-koi-server.rs</code>, <code>http_server.rs</code>, and
-                <code>http_dispatch.rs</code>.
+                <code>src-tauri/src/bin/de-koi-server.rs</code>, <code>http_server.rs</code>,
+                <code>http_dispatch.rs</code>, <code>runner_supervisor.rs</code>, and <code>src/runner/*</code>.
               </td>
               <td>
                 Expose supported JSON commands through <code>/api/invoke</code> and streaming through dedicated routes
@@ -698,12 +676,14 @@ flowchart TB
               <td>Command implementations</td>
               <td>
                 <code>storage/admin.rs</code>, <code>agents.rs</code>, <code>avatars.rs</code>,
-                <code>backgrounds.rs</code>, <code>bot_browser.rs</code>, <code>characters.rs</code>,
-                <code>chats.rs</code>, <code>custom_tools.rs</code>, <code>exports.rs</code>, <code>fonts.rs</code>,
-                <code>game_assets.rs</code>, <code>game_state_snapshots.rs</code>, <code>generation.rs</code>,
-                <code>http.rs</code>, <code>images.rs</code>, <code>imports</code>, <code>integrations</code>,
-                <code>knowledge.rs</code>, <code>llm.rs</code>, <code>mari.rs</code>, <code>media_uploads.rs</code>,
-                <code>profile</code>, <code>prompts.rs</code>, <code>sprites.rs</code>, and <code>translation.rs</code>.
+                <code>backgrounds.rs</code>, <code>bot_browser/</code>, <code>canonical_memory.rs</code>,
+                <code>characters.rs</code>, <code>chats.rs</code>, <code>custom_tools.rs</code>, <code>deki.rs</code> /
+                <code>deki/</code>, <code>exports.rs</code>, <code>fonts.rs</code>,
+                <code>game_state_snapshots.rs</code>, <code>generation.rs</code>, <code>http.rs</code>,
+                <code>images/</code>, <code>imports/</code>, <code>integrations/</code>, <code>knowledge.rs</code>,
+                <code>knowledge_edges.rs</code>, <code>llm.rs</code>, <code>media_uploads.rs</code>,
+                <code>profile/</code>, <code>prompts.rs</code>, <code>sidecar.rs</code>, <code>sprites.rs</code>, and
+                <code>translation.rs</code>.
               </td>
               <td>
                 Keep implementation modules focused by capability. Split parsing, normalization, service coordination,
@@ -714,11 +694,11 @@ flowchart TB
               <td>Rust crates</td>
               <td>
                 <code>core</code>, <code>security</code>, <code>storage</code>, <code>assets</code>, <code>llm</code>,
-                <code>integrations</code>.
+                <code>integrations</code>, <code>sidecar</code>.
               </td>
               <td>
                 Rust owns privileged local capability execution: path safety, atomic writes, managed files, provider
-                transport, secrets, safe fetch, and native integrations.
+                transport, local model sidecar, secrets, safe fetch, and native integrations.
               </td>
             </tr>
           </tbody>

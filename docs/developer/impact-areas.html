@@ -107,7 +107,7 @@ flowchart LR
   RoleplayMode[engine/modes/roleplay]
   Generation[engine/generation]
   Capabilities[engine/capabilities<br/>storage and llm ports]
-  Assets[shared/api/assets-api]
+  Assets[shared/api/backgrounds-api]
   Storage[shared/api/storage-api]
   LLM[shared/api/llm-api]
   RustAssets[src-tauri crates/assets]
@@ -143,62 +143,56 @@ flowchart LR
             <tr>
               <th>Verify</th>
               <td>
-                Typecheck roleplay paths; verify sibling game scene logic only if shared visuals or lower-layer scene
-                utilities changed.
+                Typecheck roleplay paths; verify sibling conversation paths only if shared chat/scene UI or lower-layer
+                visual utilities changed.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Game</h2>
+        <h2>Fanfic And Trance</h2>
         <pre class="mermaid">
 flowchart LR
-  GameUI[features/modes/game]
-  GameApi[features/modes/game/api]
-  GameAssetsUI[features/modes/game-assets]
-  GameMode[engine/modes/game]
+  FanficUI[features/modes/fanfic]
+  TranceUI[features/modes/trance]
+  FanficEngine[engine/modes/fanfic]
+  TranceEngine[engine/modes/trance]
   Generation[engine/generation]
-  Capabilities[engine/capabilities<br/>storage, llm, assets, integrations]
+  Runner[src/runner]
   StorageApi[shared/api/storage-api]
-  AssetsApi[shared/api/assets-api]
-  IntegrationApi[shared/api/integration-gateway]
+  LlmApi[shared/api/llm-api]
   RustStorage[src-tauri crates/storage]
-  RustAssets[src-tauri crates/assets]
-  RustIntegrations[src-tauri crates/integrations]
 
-  GameUI --> GameApi
-  GameApi --> GameMode
-  GameApi --> StorageApi
-  GameApi --> AssetsApi
-  GameApi --> IntegrationApi
-  GameAssetsUI --> AssetsApi
-  GameMode --> Capabilities
-  GameMode --> Generation
+  FanficUI --> FanficEngine
+  TranceUI --> TranceEngine
+  FanficEngine --> Generation
+  FanficEngine --> StorageApi
+  TranceEngine --> StorageApi
+  TranceEngine --> LlmApi
+  Runner --> Generation
   StorageApi --> RustStorage
-  AssetsApi --> RustAssets
-  IntegrationApi --> RustIntegrations
         </pre>
         <table>
           <tbody>
             <tr>
               <th>Touching</th>
               <td>
-                Game turns, retries, setup, GM prompts, party prompts, combat, dice, maps, weather, journal, sessions,
-                checkpoints, assets, music.
+                Fanfic requests, outlines, chapter layout, extras, comments, auto-polish, batch runner jobs, links,
+                exports; or Trance setup, pitches, script player, voice playback, and sharing.
               </td>
             </tr>
             <tr>
               <th>Review</th>
               <td>
-                Game hooks, game mode store, generation guide source, game state persistence, game asset browser,
-                integration side effects.
+                Mode isolation rules (no cross-mode imports), shared transcript helpers in
+                <code>engine/shared/text</code>, hosted runner handoff, and chapter layout metadata.
               </td>
             </tr>
             <tr>
               <th>Verify</th>
               <td>
-                <code>pnpm typecheck</code> and usually <code>pnpm build</code>; add Rust check when
-                storage/assets/integrations changed.
+                <code>pnpm typecheck</code>, <code>pnpm check:architecture</code>, and mode unit tests; add
+                <code>pnpm build:runner</code> when fanfic/generation runner paths changed.
               </td>
             </tr>
           </tbody>
@@ -244,8 +238,8 @@ flowchart LR
               <th>Verify</th>
               <td>
                 <code>pnpm typecheck</code>; add
-                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code> when the command, AutoAgents
-                bridge, storage snapshot, or provider transport changed.
+                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code> when the Deki JSON command
+                runtime, approval gates, storage snapshot, or provider transport changed.
               </td>
             </tr>
           </tbody>
