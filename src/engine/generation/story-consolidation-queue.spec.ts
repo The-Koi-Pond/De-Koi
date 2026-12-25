@@ -997,4 +997,36 @@ describe("story consolidation scheduling", () => {
     await vi.waitFor(() => expect(test.jobs.get(String(job?.id))?.status).toBe("completed"));
     expect(complete).toHaveBeenCalledTimes(2);
   });
+
+  it("queries existing story projections with epistemicPolicyVersion 1 so classified episodes are not duplicated", async () => {
+    const test = harness();
+    const seenQueries: Array<Record<string, unknown>> = [];
+    const classifiedEpisode = episodeMemory(1);
+    test.memories.set(String(classifiedEpisode.id), classifiedEpisode as CanonicalMemoryRecord);
+    const storage: StorageGateway = {
+      ...test.storage,
+      async queryMemories(query) {
+        seenQueries.push((query ?? {}) as Record<string, unknown>);
+        if (query?.epistemicPolicyVersion !== 1) return [];
+        return Array.from(test.memories.values());
+      },
+    };
+
+    const job = await enqueueStoryEpisodeJob(storage, {
+      chat: { id: "chat-1", mode: "roleplay", metadata: {} },
+      messages: [sourceMessage(1), sourceMessage(2)],
+      connectionId: "connection-1",
+      model: "model-1",
+      explicit: true,
+    });
+
+    expect(seenQueries).toContainEqual(
+      expect.objectContaining({
+        scope: { kind: "chat", id: "chat-1" },
+        includeInactive: true,
+        epistemicPolicyVersion: 1,
+      }),
+    );
+    expect(job).toBeNull();
+  });
 });

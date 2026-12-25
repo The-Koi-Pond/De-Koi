@@ -310,6 +310,8 @@ export async function generateConversationSchedules(
     };
     if (Object.keys(newSchedules).length > 0) {
       nextMeta.characterSchedules = newSchedules;
+    } else if ("characterSchedules" in freshMeta) {
+      nextMeta.characterSchedules = null;
     } else {
       delete nextMeta.characterSchedules;
     }
@@ -1448,7 +1450,13 @@ async function syncGeneratedAvailabilityToOtherChats(
         characterRoutines: chatRoutines,
         scheduleWeekStart: getMonday().toISOString(),
       };
-      if (Object.keys(chatSchedules).length > 0) nextMeta.characterSchedules = chatSchedules;
+      if (Object.keys(chatSchedules).length > 0) {
+        nextMeta.characterSchedules = chatSchedules;
+      } else if ("characterSchedules" in meta) {
+        nextMeta.characterSchedules = null;
+      } else {
+        delete nextMeta.characterSchedules;
+      }
       await storage.patchChatMetadata(chatId, nextMeta);
     }
   }

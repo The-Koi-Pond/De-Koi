@@ -744,4 +744,36 @@ describe("generateConversationSchedules helper route", () => {
     );
     expect(new Set(llm.requests.map((request) => request.connectionId))).toEqual(new Set(["local"]));
   });
+
+  it("emits a null characterSchedules tombstone when migrating legacy schedules to fuzzy routines", async () => {
+    const patches: Array<{ chatId: string; patch: Record<string, unknown> }> = [];
+    const base = scheduleStorageGateway({
+      chats: [
+        {
+          id: "chat-1",
+          mode: "conversation",
+          connectionId: "conn-1",
+          characterIds: ["char-1"],
+          metadata: {
+            conversationSchedulesEnabled: true,
+            characterSchedules: { "char-1": baseSchedule },
+          },
+        },
+      ],
+    });
+    const storage: StorageGateway = {
+      ...base,
+      async patchChatMetadata<T = unknown>(chatId: string, patch: Record<string, unknown>) {
+        patches.push({ chatId, patch });
+        return patch as T;
+      },
+    };
+    const llm = llmWithRawResponse(generatedConversationRoutineJson());
+
+    await generateConversationSchedules({ storage, llm }, { chatId: "chat-1", forceRefresh: true });
+
+    expect(patches).toHaveLength(1);
+    expect(patches[0]!.patch.characterSchedules).toBeNull();
+    expect(patches[0]!.patch.characterRoutines).toHaveProperty("char-1");
+  });
 });

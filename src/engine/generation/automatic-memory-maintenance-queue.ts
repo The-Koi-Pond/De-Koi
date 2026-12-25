@@ -2,6 +2,7 @@ import type { LlmGateway } from "../capabilities/llm";
 import type { MemoryMaintenanceGateway } from "../capabilities/memory-maintenance";
 import type { StorageEntity, StorageGateway } from "../capabilities/storage";
 import type { ChatMemoryChunk } from "../contracts/types/chat";
+import type { KnowledgeEdge } from "../contracts/types/memory";
 import type {
   MemoryCleanupApplyResult,
   MemoryCleanupProposal,
@@ -269,9 +270,51 @@ export async function loadAutomaticMemoryMaintenanceSources(
       .filter((source) => scopeKey(source.scope) === scopeKey(target.scope));
   }
   if (!storage.queryMemories) throw new Error("Canonical memory queries are unavailable");
-  return (await storage.queryMemories({ scope: memoryScope(target.scope), statuses: ["active", "pinned"] }))
+  return (
+    await storage.queryMemories({
+      scope: memoryScope(target.scope),
+      statuses: ["active", "pinned"],
+      epistemicPolicyVersion: 1,
+    })
+  )
     .map(canonicalMemoryCleanupSource)
     .filter((source) => scopeKey(source.scope) === scopeKey(target.scope));
+}
+
+function epistemicPartitionSignature(edges: readonly KnowledgeEdge[]): string {
+  if (edges.length === 0) return "unclassified";
+  return edges
+    .map((edge) => `${edge.status}|${edge.holder.kind}:${edge.holder.id}|${edge.stance}`)
+    .sort()
+    .join(";;");
+}
+
+async function partitionSourcesByEpistemicAccess(
+  storage: StorageGateway,
+  target: MemoryCleanupTarget,
+  sources: MemoryCleanupSource[],
+): Promise<MemoryCleanupSource[][]> {
+  if (target.store !== "canonical" || sources.length <= 1 || !storage.queryKnowledgeEdges) {
+    return [sources];
+  }
+  const edges = await storage.queryKnowledgeEdges({
+    memoryIds: sources.map((source) => source.id),
+    statuses: ["active", "invalidated"],
+  });
+  const edgesByMemoryId = new Map<string, KnowledgeEdge[]>();
+  for (const edge of edges) {
+    const existing = edgesByMemoryId.get(edge.memoryId);
+    if (existing) existing.push(edge);
+    else edgesByMemoryId.set(edge.memoryId, [edge]);
+  }
+  const partitions = new Map<string, MemoryCleanupSource[]>();
+  for (const source of sources) {
+    const key = epistemicPartitionSignature(edgesByMemoryId.get(source.id) ?? []);
+    const bucket = partitions.get(key);
+    if (bucket) bucket.push(source);
+    else partitions.set(key, [source]);
+  }
+  return [...partitions.values()];
 }
 
 function errorCode(error: unknown): string {
@@ -586,23 +629,35 @@ export async function processAutomaticMemoryMaintenanceQueue(
               continue;
             }
           }
-          const analysis = await runProviderOperation(() =>
-            analyzeMemoryCleanup({
-              scope: target.scope,
-              sources,
-              connectionId,
-              llm: dependencies.llm,
-              signal: operationAbort.signal,
-              onProgress: () => {
-                if (foregroundGenerationActive(dependencies.storage)) throw new ForegroundPause();
-              },
-            }),
-          );
+          const partitions = await partitionSourcesByEpistemicAccess(dependencies.storage, target, sources);
           assertLease();
           if (foregroundGenerationActive(dependencies.storage)) throw new ForegroundPause();
-          const proposals: MemoryCleanupProposal[] = analysis.proposals
-            .filter((proposal) => proposal.type !== "conflict")
-            .map((proposal) => ({ ...proposal, selected: true }));
+          const proposals: MemoryCleanupProposal[] = [];
+          for (const partitionSources of partitions) {
+            assertLease();
+            if (foregroundGenerationActive(dependencies.storage)) throw new ForegroundPause();
+            const analysis = await runProviderOperation(() =>
+              analyzeMemoryCleanup({
+                scope: target.scope,
+                sources: partitionSources,
+                connectionId,
+                llm: dependencies.llm,
+                signal: operationAbort.signal,
+                onProgress: () => {
+                  if (foregroundGenerationActive(dependencies.storage)) throw new ForegroundPause();
+                },
+              }),
+            );
+            assertLease();
+            if (foregroundGenerationActive(dependencies.storage)) throw new ForegroundPause();
+            const partitionIds = new Set(partitionSources.map((entry) => entry.id));
+            for (const proposal of analysis.proposals) {
+              if (proposal.type === "conflict") continue;
+              const referencedIds = [...proposal.sourceIds, ...(proposal.winnerId ? [proposal.winnerId] : [])];
+              if (referencedIds.some((sourceId) => !partitionIds.has(sourceId))) continue;
+              proposals.push({ ...proposal, selected: true });
+            }
+          }
           if (proposals.length === 0) {
             settled = true;
             break;

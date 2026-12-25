@@ -585,4 +585,35 @@ describe("roleplay workflow profile recipes", () => {
     });
     expect(reverted.skippedConflicts).toEqual(["continuity-director-cadence"]);
   });
+
+  it("emits explicit null tombstones when reverting absent enableMemoryRecall and enableAgents metadata flags", () => {
+    const resolution = resolveRoleplayWorkflowProfile("longform-continuity", { chat, capabilities });
+    const applied = buildRoleplayWorkflowProfilePatch(
+      resolution,
+      ["memory-recall", "enable-automatic-agents", "agent:continuity"],
+      NOW,
+    );
+
+    const reverted = buildRoleplayWorkflowProfileRevertPatch(
+      {
+        promptPresetId: null,
+        metadata: {
+          ...chat.metadata,
+          enableMemoryRecall: true,
+          enableAgents: true,
+          activeAgentIds: ["continuity"],
+          roleplayWorkflowApplication: applied.metadata.roleplayWorkflowApplication,
+        },
+      },
+      applied.metadata.roleplayWorkflowApplication!,
+    );
+
+    expect(reverted.skippedConflicts).toEqual([]);
+    expect(reverted.patch.metadata.enableMemoryRecall).toBeNull();
+    expect(reverted.patch.metadata.enableAgents).toBeNull();
+    expect(JSON.parse(JSON.stringify(reverted.patch.metadata))).toMatchObject({
+      enableMemoryRecall: null,
+      enableAgents: null,
+    });
+  });
 });
