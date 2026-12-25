@@ -973,3 +973,88 @@ fn novelai_itxt_metadata_redacts_embedded_reference_images() {
     assert!(as_text.contains("\"director_reference_image_count\":2"));
     assert!(as_text.contains("\"reference_image_count\":1"));
 }
+
+#[test]
+fn image_provider_null_fallbacks_utf8_data_url_stability_sd3_and_gpt_image_2_aspect_invariants() {
+    assert_eq!(
+        image_source(&json!({
+            "imageGenerationSource": null,
+            "imageService": "novelai"
+        })),
+        "novelai"
+    );
+    assert_eq!(
+        image_source(&json!({
+            "imageGenerationSource": "",
+            "imageService": null,
+            "service": "stability"
+        })),
+        "stability"
+    );
+    assert_eq!(
+        image_model(
+            &json!({ "model": "google/gemini-2.5-flash-image" }),
+            "google_image"
+        )
+        .as_deref(),
+        Some("gemini-2.5-flash-image")
+    );
+    assert_eq!(
+        validate_runpod_endpoint_id(&json!({
+            "imageEndpointId": null,
+            "image_endpoint_id": "ep_valid_1"
+        }))
+        .expect("snake_case fallback"),
+        "ep_valid_1"
+    );
+    let png_b64 = tiny_png_base64(2, 2);
+    assert_eq!(
+        extract_runpod_image(&json!({
+            "output": { "images": [{ "data": null, "base64": png_b64 }] }
+        }))
+        .expect("runpod parse")
+        .expect("runpod image")
+        .0,
+        png_b64
+    );
+    assert_eq!(
+        parse_google_generate_content_image(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": null,
+                        "inline_data": { "mimeType": null, "mime_type": "image/png", "data": png_b64 }
+                    }]
+                }
+            }]
+        }))
+        .expect("google parse")
+        .expect("google image")
+        .0,
+        png_b64
+    );
+
+    // Must not panic on non-ASCII UTF-8 bytes
+    let data_url = image_data_url("aéé");
+    assert!(data_url.starts_with("data:image/png;base64,"));
+
+    assert_eq!(
+        normalize_stability_sd3_model("stable-image-core"),
+        "sd3.5-large"
+    );
+    assert_eq!(
+        normalize_stability_sd3_model("stable-image-ultra"),
+        "sd3.5-large"
+    );
+
+    for (w_in, h_in) in [(6144, 2048), (2048, 6144)] {
+        let size = openai_image_size("gpt-image-2", w_in, h_in);
+        let (ws, hs) = size.split_once('x').expect("WxH");
+        let w: u64 = ws.parse().expect("w");
+        let h: u64 = hs.parse().expect("h");
+        assert_eq!(w % 16, 0);
+        assert_eq!(h % 16, 0);
+        assert!(w * h <= 3840 * 2160);
+        assert!(w <= h * 3 && h <= w * 3, "size {size} violated 3:1 ratio");
+    }
+}

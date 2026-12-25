@@ -155,12 +155,13 @@ pub(crate) async fn anthropic_request(
     request: &LlmRequest,
     body: &Value,
     kind: &str,
+    read_timeout: Duration,
 ) -> AppResult<reqwest::Response> {
     let base = base_url(&request.connection.provider, &request.connection.base_url);
     let url = anthropic_endpoint(&base, "messages");
     log_prompt_connection_request(kind, &url, request, body);
     send_provider_request(
-        provider_http_client_for_url(&url)
+        provider_http_client_for_url_with_read_timeout(&url, read_timeout)
             .await?
             .post(url)
             .header("x-api-key", request.connection.api_key.trim())
@@ -172,7 +173,13 @@ pub(crate) async fn anthropic_request(
 
 pub(crate) async fn complete_anthropic_rich(request: LlmRequest) -> AppResult<LlmCompletion> {
     let body = build_anthropic_body(&request, false);
-    let response = anthropic_request(&request, &body, "anthropic.messages").await?;
+    let response = anthropic_request(
+        &request,
+        &body,
+        "anthropic.messages",
+        provider_non_stream_read_timeout(),
+    )
+    .await?;
     let (status, json) = read_json_response(response).await?;
     if !status.is_success() {
         return Err(provider_http_error(status, json));
@@ -215,7 +222,14 @@ pub(crate) async fn stream_anthropic(
     emit: &mut (impl FnMut(Value) -> AppResult<()> + Send),
 ) -> AppResult<()> {
     let body = build_anthropic_body(&request, true);
-    let response = anthropic_request(&request, &body, "anthropic.messages.stream").await?;
+    let idle_timeout = provider_stream_idle_timeout(&request.connection.provider);
+    let response = anthropic_request(
+        &request,
+        &body,
+        "anthropic.messages.stream",
+        provider_response_headers_timeout().max(idle_timeout),
+    )
+    .await?;
     let status = response.status();
     if !status.is_success() {
         let error_body = read_error_response_details(response).await?;
@@ -226,10 +240,7 @@ pub(crate) async fn stream_anthropic(
     let mut buffer = String::new();
     let mut decoder = Utf8StreamDecoder::default();
     let mut completed = false;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            AppError::new("llm_stream_error", provider_transport_error_message(&error))
-        })?;
+    while let Some(chunk) = next_stream_chunk(&mut stream, idle_timeout).await? {
         decoder.push_chunk(&chunk, &mut buffer);
         ensure_sse_buffer_within_limit(&buffer)?;
         while let Some(block) = take_sse_block(&mut buffer) {

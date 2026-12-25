@@ -748,178 +748,193 @@ pub(crate) fn message_swipes(
     message_id: &str,
     body: Value,
 ) -> AppResult<Value> {
-    let mut message = get_required(state, "messages", message_id)?;
-    message_swipe_storage::materialize_message(state, &mut message, true)?;
-    let previous_story_source = story_projection_source_signature(&message);
-    let append_only_storage_compatible =
-        message_swipe_storage::has_canonical_append_only_swipes(&message);
-    let owner_chat_id = owned_message_chat_id(&message, chat_id)?;
     if body.is_null() {
+        let mut message = get_required(state, "messages", message_id)?;
+        message_swipe_storage::materialize_message(state, &mut message, true)?;
+        let _ = owned_message_chat_id(&message, chat_id)?;
         return Ok(message.get("swipes").cloned().unwrap_or_else(|| json!([])));
     }
-    let content = body
-        .get("content")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let new_extra = object_extra(body.get("extra")).unwrap_or_else(|| json!({}));
-    let object = message
-        .as_object_mut()
-        .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
-    let current_content = object
-        .get("content")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let previous_visible_content = current_content.as_str().unwrap_or("").to_string();
-    let current_extra = object_extra(object.get("extra"));
-    let current_character_id = object.get("characterId").cloned();
-    let new_character_id = if body
-        .as_object()
-        .map(|body| body.contains_key("characterId"))
-        .unwrap_or(false)
-    {
-        body.get("characterId").cloned()
-    } else {
-        current_character_id.clone()
-    };
-    let current_active_index = object
-        .get("activeSwipeIndex")
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .unwrap_or(0);
-    let activate_new_swipe = should_activate_new_swipe(&body);
-    let (active_index, swipe_count, active_content, active_extra, active_character_id) = {
-        let swipes = object
-            .entry("swipes".to_string())
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or_else(|| AppError::invalid_input("Message swipes is not an array"))?;
-        if swipes.is_empty() && !activate_new_swipe {
-            let mut original_swipe = Map::new();
-            original_swipe.insert("content".to_string(), current_content);
-            original_swipe.insert("createdAt".to_string(), Value::String(now_iso()));
-            if let Some(character_id) = current_character_id.clone() {
-                original_swipe.insert("characterId".to_string(), character_id);
-            }
-            swipes.push(Value::Object(original_swipe));
-        }
-        let previous_swipe_count = swipes.len();
-        if !swipes.is_empty() {
-            let preserve_index = current_active_index.min(swipes.len().saturating_sub(1));
-            preserve_active_swipe_extra(swipes, preserve_index, current_extra.clone());
-            if let Some(Value::Object(swipe)) = swipes.get_mut(preserve_index) {
-                if let Some(character_id) = current_character_id.clone() {
-                    swipe
-                        .entry("characterId".to_string())
-                        .or_insert(character_id);
-                }
-            }
-        }
-        let mut new_swipe = Map::new();
-        new_swipe.insert("content".to_string(), content);
-        new_swipe.insert("createdAt".to_string(), Value::String(now_iso()));
-        new_swipe.insert("extra".to_string(), new_extra);
-        if let Some(character_id) = new_character_id {
-            new_swipe.insert("characterId".to_string(), character_id);
-        }
-        swipes.push(Value::Object(new_swipe));
-        let appended_index = swipes.len().saturating_sub(1);
-        let active_index = if activate_new_swipe || previous_swipe_count == 0 {
-            appended_index
+    state.with_message_mutations_lock(|| {
+        let mut message = get_required(state, "messages", message_id)?;
+        message_swipe_storage::materialize_message(state, &mut message, true)?;
+        let previous_story_source = story_projection_source_signature(&message);
+        let append_only_storage_compatible =
+            message_swipe_storage::has_canonical_append_only_swipes(&message);
+        let owner_chat_id = owned_message_chat_id(&message, chat_id)?;
+        let content = body
+            .get("content")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        let new_extra = object_extra(body.get("extra")).unwrap_or_else(|| json!({}));
+        let object = message
+            .as_object_mut()
+            .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
+        let current_content = object
+            .get("content")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        let previous_visible_content = current_content.as_str().unwrap_or("").to_string();
+        let current_extra = object_extra(object.get("extra"));
+        let current_character_id = object.get("characterId").cloned();
+        let original_created_at = object
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(now_iso);
+        let new_character_id = if body
+            .as_object()
+            .map(|body| body.contains_key("characterId"))
+            .unwrap_or(false)
+        {
+            body.get("characterId").cloned()
         } else {
-            current_active_index.min(previous_swipe_count.saturating_sub(1))
+            current_character_id.clone()
         };
-        (
-            active_index,
-            swipes.len(),
-            swipes[active_index]["content"].clone(),
-            swipes[active_index]["extra"].clone(),
-            swipes[active_index].get("characterId").cloned(),
-        )
-    };
-    let visible_content_changed =
-        active_content.as_str() != Some(previous_visible_content.as_str());
-    object.insert("activeSwipeIndex".to_string(), json!(active_index));
-    object.insert("swipeCount".to_string(), json!(swipe_count));
-    object.insert("content".to_string(), active_content);
-    object.insert(
-        "extra".to_string(),
-        merge_active_swipe_extra(object.get("extra"), active_extra),
-    );
-    if let Some(character_id) = active_character_id {
-        object.insert("characterId".to_string(), character_id);
-    }
-    let story_source_changed = story_projection_source_signature(&message) != previous_story_source;
-    let swipes = message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
-    let updated = if append_only_storage_compatible {
-        let message_for_memory_cleanup = message.clone();
-        let mut extra_collections = vec!["chats"];
-        if story_source_changed {
-            extra_collections.extend([
-                canonical_memory::MEMORY_COLLECTION,
-                canonical_memory::STORY_JOBS_COLLECTION,
-                knowledge_edges::COLLECTION,
-            ]);
-        }
-        message_swipe_storage::append_message_with_swipes_and_update_collections(
-            state,
-            message,
-            swipes,
-            extra_collections,
-            move |collections, _written_message| {
-                let chat = collections[0].rows_mut().iter_mut().find(|row| {
-                    row.get("id").and_then(Value::as_str) == Some(owner_chat_id.as_str())
-                });
-                if visible_content_changed {
-                    let chat = chat.ok_or_else(|| {
-                        AppError::not_found(format!("chats/{owner_chat_id} was not found"))
-                    })?;
-                    chat_memory::apply_chat_memory_invalidation_from_message(
-                        chat,
-                        &message_for_memory_cleanup,
-                    )?;
+        let current_active_index = object
+            .get("activeSwipeIndex")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(0);
+        let activate_new_swipe = should_activate_new_swipe(&body);
+        let has_original_swipe_data = !previous_visible_content.is_empty()
+            || swipe_scoped_extra(current_extra.as_ref()).is_some();
+        let (active_index, swipe_count, active_content, active_extra, active_character_id) = {
+            let swipes = object
+                .entry("swipes".to_string())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or_else(|| AppError::invalid_input("Message swipes is not an array"))?;
+            if swipes.is_empty() && (!activate_new_swipe || has_original_swipe_data) {
+                let mut original_swipe = Map::new();
+                original_swipe.insert("content".to_string(), current_content);
+                original_swipe.insert("createdAt".to_string(), Value::String(original_created_at));
+                if let Some(character_id) = current_character_id.clone() {
+                    original_swipe.insert("characterId".to_string(), character_id);
                 }
-                if story_source_changed {
-                    canonical_memory::stale_story_projections_in_journaled_collections(
-                        collections,
-                        1,
-                        2,
-                        &[message_id.to_string()],
-                        "source_message_edited",
-                    )?;
+                swipes.push(Value::Object(original_swipe));
+            }
+            let previous_swipe_count = swipes.len();
+            if !swipes.is_empty() {
+                let preserve_index = current_active_index.min(swipes.len().saturating_sub(1));
+                preserve_active_swipe_extra(swipes, preserve_index, current_extra.clone());
+                if let Some(Value::Object(swipe)) = swipes.get_mut(preserve_index) {
+                    if let Some(character_id) = current_character_id.clone() {
+                        swipe
+                            .entry("characterId".to_string())
+                            .or_insert(character_id);
+                    }
+                }
+            }
+            let mut new_swipe = Map::new();
+            new_swipe.insert("content".to_string(), content);
+            new_swipe.insert("createdAt".to_string(), Value::String(now_iso()));
+            new_swipe.insert("extra".to_string(), new_extra);
+            if let Some(character_id) = new_character_id {
+                new_swipe.insert("characterId".to_string(), character_id);
+            }
+            swipes.push(Value::Object(new_swipe));
+            let appended_index = swipes.len().saturating_sub(1);
+            let active_index = if activate_new_swipe || previous_swipe_count == 0 {
+                appended_index
+            } else {
+                current_active_index.min(previous_swipe_count.saturating_sub(1))
+            };
+            (
+                active_index,
+                swipes.len(),
+                swipes[active_index]["content"].clone(),
+                swipes[active_index]["extra"].clone(),
+                swipes[active_index].get("characterId").cloned(),
+            )
+        };
+        let visible_content_changed =
+            active_content.as_str() != Some(previous_visible_content.as_str());
+        object.insert("activeSwipeIndex".to_string(), json!(active_index));
+        object.insert("swipeCount".to_string(), json!(swipe_count));
+        object.insert("content".to_string(), active_content);
+        object.insert(
+            "extra".to_string(),
+            merge_active_swipe_extra(object.get("extra"), active_extra),
+        );
+        if let Some(character_id) = active_character_id {
+            object.insert("characterId".to_string(), character_id);
+        }
+        let story_source_changed =
+            story_projection_source_signature(&message) != previous_story_source;
+        let swipes =
+            message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
+        let updated = if append_only_storage_compatible {
+            let message_for_memory_cleanup = message.clone();
+            let mut extra_collections = vec!["chats"];
+            if story_source_changed {
+                extra_collections.extend([
+                    canonical_memory::MEMORY_COLLECTION,
+                    canonical_memory::STORY_JOBS_COLLECTION,
+                    knowledge_edges::COLLECTION,
+                ]);
+            }
+            message_swipe_storage::append_message_with_swipes_and_update_collections(
+                state,
+                message,
+                swipes,
+                extra_collections,
+                move |collections, _written_message| {
+                    let chat = collections[0].rows_mut().iter_mut().find(|row| {
+                        row.get("id").and_then(Value::as_str) == Some(owner_chat_id.as_str())
+                    });
                     if visible_content_changed {
-                        canonical_memory::forget_automatic_memories_for_edited_messages_in_collections(
-                            collections,
-                            1,
-                            None,
-                            3,
-                            &[message_id.to_string()],
+                        let chat = chat.ok_or_else(|| {
+                            AppError::not_found(format!("chats/{owner_chat_id} was not found"))
+                        })?;
+                        chat_memory::apply_chat_memory_invalidation_from_message(
+                            chat,
+                            &message_for_memory_cleanup,
                         )?;
                     }
-                    knowledge_edges::invalidate_message_sources_in_collections(
-                        collections,
-                        3,
-                        &[message_id.to_string()],
-                        "source_message_edited",
-                    )?;
-                }
-                Ok(())
-            },
-        )?
-    } else {
-        replace_message_with_swipes_and_chat_cleanup(
-            state,
-            &owner_chat_id,
-            message_id,
-            message,
-            swipes,
-            MessageReplacementCleanup {
-                prune_memories: visible_content_changed,
-                deleted_swipe_index: None,
-                invalidate_story: story_source_changed,
-            },
-        )?
-    };
-    Ok(updated)
+                    if story_source_changed {
+                        canonical_memory::stale_story_projections_in_journaled_collections(
+                            collections,
+                            1,
+                            2,
+                            &[message_id.to_string()],
+                            "source_message_edited",
+                        )?;
+                        if visible_content_changed {
+                            canonical_memory::forget_automatic_memories_for_edited_messages_in_collections(
+                                collections,
+                                1,
+                                None,
+                                3,
+                                &[message_id.to_string()],
+                            )?;
+                        }
+                        knowledge_edges::invalidate_message_sources_in_collections(
+                            collections,
+                            3,
+                            &[message_id.to_string()],
+                            "source_message_edited",
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?
+        } else {
+            replace_message_with_swipes_and_chat_cleanup(
+                state,
+                &owner_chat_id,
+                message_id,
+                message,
+                swipes,
+                MessageReplacementCleanup {
+                    prune_memories: visible_content_changed,
+                    deleted_swipe_index: None,
+                    invalidate_story: story_source_changed,
+                },
+            )?
+        };
+        Ok(updated)
+    })
 }
 
 pub(crate) fn update_message_content_if_unchanged(
@@ -929,66 +944,68 @@ pub(crate) fn update_message_content_if_unchanged(
     expected_content: &str,
     content: &str,
 ) -> AppResult<Value> {
-    let normalized_content = collapse_excess_blank_lines(content);
-    let invalidate_story = expected_content != normalized_content;
-    let mut extra_collections = vec!["chats"];
-    if invalidate_story {
-        extra_collections.extend([
-            canonical_memory::MEMORY_COLLECTION,
-            canonical_memory::INDEX_COLLECTION,
-            canonical_memory::STORY_JOBS_COLLECTION,
-            knowledge_edges::COLLECTION,
-        ]);
-    }
-    let Some(mut message) =
-        message_swipe_storage::update_message_content_if_current_and_update_collections(
-            state,
-            message_id,
-            extra_collections,
-            chat_id,
-            expected_content,
-            &normalized_content,
-            |collections, written_message, visible_content_changed| {
-                if visible_content_changed {
-                    chat_memory::apply_message_memory_invalidation_in_collections(
-                        collections,
-                        chat_id,
-                        written_message,
-                    )?;
-                }
-                if invalidate_story {
-                    canonical_memory::stale_story_projections_in_collections(
-                        collections,
-                        3,
-                        4,
-                        5,
-                        &[message_id.to_string()],
-                        "source_message_edited",
-                    )?;
+    state.with_message_mutations_lock(|| {
+        let normalized_content = collapse_excess_blank_lines(content);
+        let invalidate_story = expected_content != normalized_content;
+        let mut extra_collections = vec!["chats"];
+        if invalidate_story {
+            extra_collections.extend([
+                canonical_memory::MEMORY_COLLECTION,
+                canonical_memory::INDEX_COLLECTION,
+                canonical_memory::STORY_JOBS_COLLECTION,
+                knowledge_edges::COLLECTION,
+            ]);
+        }
+        let Some(mut message) =
+            message_swipe_storage::update_message_content_if_current_and_update_collections(
+                state,
+                message_id,
+                extra_collections,
+                chat_id,
+                expected_content,
+                &normalized_content,
+                |collections, written_message, visible_content_changed| {
                     if visible_content_changed {
-                        canonical_memory::forget_automatic_memories_for_edited_messages_in_collections(
+                        chat_memory::apply_message_memory_invalidation_in_collections(
                             collections,
-                            3,
-                            Some(4),
-                            6,
-                            &[message_id.to_string()],
+                            chat_id,
+                            written_message,
                         )?;
                     }
-                    knowledge_edges::invalidate_message_sources_in_collections(
-                        collections,
-                        6,
-                        &[message_id.to_string()],
-                        "source_message_edited",
-                    )?;
-                }
-                Ok(())
-            },
-        )?
-    else {
-        return Ok(json!({ "updated": false }));
-    };
-    message_swipe_storage::materialize_message(state, &mut message, true)?;
-    Ok(json!({ "updated": true, "message": message }))
+                    if invalidate_story {
+                        canonical_memory::stale_story_projections_in_collections(
+                            collections,
+                            3,
+                            4,
+                            5,
+                            &[message_id.to_string()],
+                            "source_message_edited",
+                        )?;
+                        if visible_content_changed {
+                            canonical_memory::forget_automatic_memories_for_edited_messages_in_collections(
+                                collections,
+                                3,
+                                Some(4),
+                                6,
+                                &[message_id.to_string()],
+                            )?;
+                        }
+                        knowledge_edges::invalidate_message_sources_in_collections(
+                            collections,
+                            6,
+                            &[message_id.to_string()],
+                            "source_message_edited",
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?
+        else {
+            return Ok(json!({ "updated": false }));
+        };
+        message_swipe_storage::materialize_message(state, &mut message, true)?;
+        Ok(json!({ "updated": true, "message": message }))
+    })
 }
 
 fn message_patch_requires_swipe_transaction(patch: &Map<String, Value>) -> bool {
@@ -1093,99 +1110,104 @@ pub(crate) fn patch_message_update_with_memory_prune(
     message_id: &str,
     patch: Value,
 ) -> AppResult<Value> {
-    let normalized = normalize_update_patch("messages", patch)?;
-    let mut patch_object = normalized.as_object().cloned().unwrap_or_default();
-    let mut message = get_required(state, "messages", message_id)?;
-    message_swipe_storage::materialize_message(state, &mut message, true)?;
-    let previous_story_source = story_projection_source_signature(&message);
-    if !message_patch_requires_swipe_transaction(&patch_object)
-        && !message_extra_patch_changes_active_swipe(&message, &patch_object)
-    {
-        let has_swipes = message
-            .get("swipes")
-            .and_then(Value::as_array)
-            .is_some_and(|swipes| !swipes.is_empty());
-        if has_swipes && patch_object.contains_key("extra") {
-            let base_extra = clear_swipe_scoped_extra(patch_object.get("extra"));
-            patch_object.insert("extra".to_string(), base_extra);
-        }
-        let mut preview = message.clone();
-        let object = preview
-            .as_object_mut()
-            .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
-        for (key, value) in patch_object.clone() {
-            object.insert(key, value);
-        }
-        if story_projection_source_signature(&preview) != previous_story_source {
-            if let Some(chat_id) = preview
-                .get("chatId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(ToOwned::to_owned)
-            {
-                let swipes = message_swipe_storage::take_swipes_for_storage(&mut preview)?
-                    .unwrap_or_default();
-                return replace_message_with_swipes_and_chat_cleanup(
-                    state,
-                    &chat_id,
-                    message_id,
-                    preview,
-                    swipes,
-                    MessageReplacementCleanup {
-                        prune_memories: false,
-                        deleted_swipe_index: None,
-                        invalidate_story: true,
-                    },
-                );
+    state.with_message_mutations_lock(|| {
+        let normalized = normalize_update_patch("messages", patch)?;
+        let mut patch_object = normalized.as_object().cloned().unwrap_or_default();
+        let mut message = get_required(state, "messages", message_id)?;
+        message_swipe_storage::materialize_message(state, &mut message, true)?;
+        let previous_story_source = story_projection_source_signature(&message);
+        if !message_patch_requires_swipe_transaction(&patch_object)
+            && !message_extra_patch_changes_active_swipe(&message, &patch_object)
+        {
+            let has_swipes = message
+                .get("swipes")
+                .and_then(Value::as_array)
+                .is_some_and(|swipes| !swipes.is_empty());
+            if has_swipes && patch_object.contains_key("extra") {
+                let base_extra = clear_swipe_scoped_extra(patch_object.get("extra"));
+                patch_object.insert("extra".to_string(), base_extra);
             }
+            let mut preview = message.clone();
+            let object = preview
+                .as_object_mut()
+                .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
+            for (key, value) in patch_object.clone() {
+                object.insert(key, value);
+            }
+            if story_projection_source_signature(&preview) != previous_story_source {
+                if let Some(chat_id) = preview
+                    .get("chatId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned)
+                {
+                    let swipes = message_swipe_storage::take_swipes_for_storage(&mut preview)?
+                        .unwrap_or_default();
+                    return replace_message_with_swipes_and_chat_cleanup(
+                        state,
+                        &chat_id,
+                        message_id,
+                        preview,
+                        swipes,
+                        MessageReplacementCleanup {
+                            prune_memories: false,
+                            deleted_swipe_index: None,
+                            invalidate_story: true,
+                        },
+                    );
+                }
+            }
+            return journal_backed_message_patch(state, message_id, patch_object, &message);
         }
-        return journal_backed_message_patch(state, message_id, patch_object, &message);
-    }
-    let previous_visible_content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    {
-        let object = message
-            .as_object_mut()
-            .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
-        for (key, value) in patch_object.clone() {
-            object.insert(key, value);
+        let previous_visible_content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        {
+            let object = message
+                .as_object_mut()
+                .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
+            for (key, value) in patch_object.clone() {
+                object.insert(key, value);
+            }
+            sync_message_patch_content_to_active_swipe(object, &patch_object);
         }
-        sync_message_patch_content_to_active_swipe(object, &patch_object);
-    }
-    materialize_message_swipe_fields(&mut message);
-    let story_source_changed = story_projection_source_signature(&message) != previous_story_source;
-    let next_visible_content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let owner_chat_id = message
-        .get("chatId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned);
-    let swipes = message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
-    if let Some(chat_id) = owner_chat_id {
-        let updated = replace_message_with_swipes_and_chat_cleanup(
-            state,
-            &chat_id,
-            message_id,
-            message,
-            swipes,
-            MessageReplacementCleanup {
-                prune_memories: previous_visible_content != next_visible_content,
-                deleted_swipe_index: None,
-                invalidate_story: story_source_changed,
-            },
-        )?;
-        return Ok(updated);
-    }
-    let mut updated = message_swipe_storage::replace_message_with_swipes(state, message, swipes)?;
-    message_swipe_storage::materialize_message(state, &mut updated, true)?;
-    Ok(updated)
+        materialize_message_swipe_fields(&mut message);
+        let story_source_changed =
+            story_projection_source_signature(&message) != previous_story_source;
+        let next_visible_content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let owner_chat_id = message
+            .get("chatId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned);
+        let swipes =
+            message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
+        if let Some(chat_id) = owner_chat_id {
+            let updated = replace_message_with_swipes_and_chat_cleanup(
+                state,
+                &chat_id,
+                message_id,
+                message,
+                swipes,
+                MessageReplacementCleanup {
+                    prune_memories: previous_visible_content != next_visible_content,
+                    deleted_swipe_index: None,
+                    invalidate_story: story_source_changed,
+                },
+            )?;
+            return Ok(updated);
+        }
+        let mut updated =
+            message_swipe_storage::replace_message_with_swipes(state, message, swipes)?;
+        message_swipe_storage::materialize_message(state, &mut updated, true)?;
+        Ok(updated)
+    })
 }
 
 pub(crate) fn set_active_swipe(
@@ -1199,95 +1221,100 @@ pub(crate) fn set_active_swipe(
         .and_then(Value::as_u64)
         .map(|value| value as usize)
         .unwrap_or(0);
-    let mut message = get_required(state, "messages", message_id)?;
-    message_swipe_storage::materialize_message(state, &mut message, true)?;
-    let previous_story_source = story_projection_source_signature(&message);
-    let owner_chat_id = owned_message_chat_id(&message, chat_id)?;
-    let object = message
-        .as_object_mut()
-        .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
-    let current_extra = object_extra(object.get("extra"));
-    let current_active_index = object
-        .get("activeSwipeIndex")
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .unwrap_or(0);
-    let previous_visible_content = object
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let Some((active_index, swipe_count, active_content, active_extra, active_character_id)) =
-        object
-            .get_mut("swipes")
-            .and_then(Value::as_array_mut)
-            .map(|swipes| {
-                if swipes.is_empty() {
-                    (0, 0, None, None, None)
-                } else {
-                    let preserve_index = current_active_index.min(swipes.len().saturating_sub(1));
-                    preserve_active_swipe_extra(swipes, preserve_index, current_extra);
-                    let active_index = requested_index.min(swipes.len().saturating_sub(1));
-                    let active_swipe = swipes.get(active_index);
-                    (
-                        active_index,
-                        swipes.len(),
-                        active_swipe.and_then(|swipe| swipe.get("content")).cloned(),
-                        active_swipe
-                            .and_then(|swipe| swipe.get("extra"))
-                            .filter(|extra| extra.is_object())
-                            .cloned(),
-                        active_swipe
-                            .and_then(|swipe| swipe.get("characterId"))
-                            .cloned(),
-                    )
-                }
-            })
-    else {
-        let mut updated = state.storage.patch(
-            "messages",
+    state.with_message_mutations_lock(|| {
+        let mut message = get_required(state, "messages", message_id)?;
+        message_swipe_storage::materialize_message(state, &mut message, true)?;
+        let previous_story_source = story_projection_source_signature(&message);
+        let owner_chat_id = owned_message_chat_id(&message, chat_id)?;
+        let object = message
+            .as_object_mut()
+            .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
+        let current_extra = object_extra(object.get("extra"));
+        let current_active_index = object
+            .get("activeSwipeIndex")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(0);
+        let previous_visible_content = object
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some((active_index, swipe_count, active_content, active_extra, active_character_id)) =
+            object
+                .get_mut("swipes")
+                .and_then(Value::as_array_mut)
+                .map(|swipes| {
+                    if swipes.is_empty() {
+                        (0, 0, None, None, None)
+                    } else {
+                        let preserve_index =
+                            current_active_index.min(swipes.len().saturating_sub(1));
+                        preserve_active_swipe_extra(swipes, preserve_index, current_extra);
+                        let active_index = requested_index.min(swipes.len().saturating_sub(1));
+                        let active_swipe = swipes.get(active_index);
+                        (
+                            active_index,
+                            swipes.len(),
+                            active_swipe.and_then(|swipe| swipe.get("content")).cloned(),
+                            active_swipe
+                                .and_then(|swipe| swipe.get("extra"))
+                                .filter(|extra| extra.is_object())
+                                .cloned(),
+                            active_swipe
+                                .and_then(|swipe| swipe.get("characterId"))
+                                .cloned(),
+                        )
+                    }
+                })
+        else {
+            let mut updated = state.storage.patch(
+                "messages",
+                message_id,
+                json!({ "activeSwipeIndex": requested_index }),
+            )?;
+            materialize_message_swipe_fields(&mut updated);
+            return Ok(active_swipe_update_response(&updated));
+        };
+        object.insert("activeSwipeIndex".to_string(), json!(active_index));
+        object.insert("swipeCount".to_string(), json!(swipe_count));
+        if let Some(content) = active_content {
+            object.insert("content".to_string(), content);
+        }
+        if let Some(character_id) = active_character_id {
+            object.insert("characterId".to_string(), character_id);
+        }
+        if let Some(extra) = active_extra {
+            object.insert(
+                "extra".to_string(),
+                merge_active_swipe_extra(object.get("extra"), extra),
+            );
+        } else if swipe_count > 1 {
+            object.insert(
+                "extra".to_string(),
+                clear_swipe_scoped_extra(object.get("extra")),
+            );
+        }
+        let visible_content_changed = object.get("content").and_then(Value::as_str)
+            != Some(previous_visible_content.as_str());
+        let story_source_changed =
+            story_projection_source_signature(&message) != previous_story_source;
+        let swipes =
+            message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
+        let updated = replace_message_with_swipes_and_chat_cleanup(
+            state,
+            &owner_chat_id,
             message_id,
-            json!({ "activeSwipeIndex": requested_index }),
+            message,
+            swipes,
+            MessageReplacementCleanup {
+                prune_memories: visible_content_changed,
+                deleted_swipe_index: None,
+                invalidate_story: story_source_changed,
+            },
         )?;
-        materialize_message_swipe_fields(&mut updated);
-        return Ok(active_swipe_update_response(&updated));
-    };
-    object.insert("activeSwipeIndex".to_string(), json!(active_index));
-    object.insert("swipeCount".to_string(), json!(swipe_count));
-    if let Some(content) = active_content {
-        object.insert("content".to_string(), content);
-    }
-    if let Some(character_id) = active_character_id {
-        object.insert("characterId".to_string(), character_id);
-    }
-    if let Some(extra) = active_extra {
-        object.insert(
-            "extra".to_string(),
-            merge_active_swipe_extra(object.get("extra"), extra),
-        );
-    } else if swipe_count > 1 {
-        object.insert(
-            "extra".to_string(),
-            clear_swipe_scoped_extra(object.get("extra")),
-        );
-    }
-    let visible_content_changed =
-        object.get("content").and_then(Value::as_str) != Some(previous_visible_content.as_str());
-    let story_source_changed = story_projection_source_signature(&message) != previous_story_source;
-    let swipes = message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
-    let updated = replace_message_with_swipes_and_chat_cleanup(
-        state,
-        &owner_chat_id,
-        message_id,
-        message,
-        swipes,
-        MessageReplacementCleanup {
-            prune_memories: visible_content_changed,
-            deleted_swipe_index: None,
-            invalidate_story: story_source_changed,
-        },
-    )?;
-    Ok(active_swipe_update_response(&updated))
+        Ok(active_swipe_update_response(&updated))
+    })
 }
 
 pub(crate) fn delete_swipe(
@@ -1299,65 +1326,69 @@ pub(crate) fn delete_swipe(
     let index = index
         .parse::<usize>()
         .map_err(|_| AppError::invalid_input("Invalid swipe index"))?;
-    let mut message = get_required(state, "messages", message_id)?;
-    message_swipe_storage::materialize_message(state, &mut message, true)?;
-    let previous_story_source = story_projection_source_signature(&message);
-    let owner_chat_id = owned_message_chat_id(&message, chat_id)?;
-    let previous_visible_content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    {
-        let object = message
-            .as_object_mut()
-            .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
-        let current_active_index = object
-            .get("activeSwipeIndex")
-            .and_then(Value::as_u64)
-            .map(|value| value as usize)
-            .unwrap_or(0);
-        let Some(swipes) = object.get_mut("swipes").and_then(Value::as_array_mut) else {
-            return Err(AppError::invalid_input(
-                "Cannot delete the last remaining swipe",
-            ));
-        };
-        if swipes.len() <= 1 {
-            return Err(AppError::invalid_input(
-                "Cannot delete the last remaining swipe",
-            ));
+    state.with_message_mutations_lock(|| {
+        let mut message = get_required(state, "messages", message_id)?;
+        message_swipe_storage::materialize_message(state, &mut message, true)?;
+        let previous_story_source = story_projection_source_signature(&message);
+        let owner_chat_id = owned_message_chat_id(&message, chat_id)?;
+        let previous_visible_content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        {
+            let object = message
+                .as_object_mut()
+                .ok_or_else(|| AppError::invalid_input("Message is not an object"))?;
+            let current_active_index = object
+                .get("activeSwipeIndex")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(0);
+            let Some(swipes) = object.get_mut("swipes").and_then(Value::as_array_mut) else {
+                return Err(AppError::invalid_input(
+                    "Cannot delete the last remaining swipe",
+                ));
+            };
+            if swipes.len() <= 1 {
+                return Err(AppError::invalid_input(
+                    "Cannot delete the last remaining swipe",
+                ));
+            }
+            if index >= swipes.len() {
+                return Err(AppError::not_found("Swipe not found"));
+            }
+            swipes.remove(index);
+            let next_active_index = if current_active_index > index {
+                current_active_index - 1
+            } else if current_active_index == index {
+                index.min(swipes.len().saturating_sub(1))
+            } else {
+                current_active_index.min(swipes.len().saturating_sub(1))
+            };
+            object.insert("activeSwipeIndex".to_string(), json!(next_active_index));
         }
-        if index >= swipes.len() {
-            return Err(AppError::not_found("Swipe not found"));
-        }
-        swipes.remove(index);
-        let next_active_index = if current_active_index > index {
-            current_active_index - 1
-        } else if current_active_index == index {
-            index.min(swipes.len().saturating_sub(1))
-        } else {
-            current_active_index.min(swipes.len().saturating_sub(1))
-        };
-        object.insert("activeSwipeIndex".to_string(), json!(next_active_index));
-    }
-    materialize_message_swipe_fields(&mut message);
-    let visible_content_changed =
-        message.get("content").and_then(Value::as_str) != Some(previous_visible_content.as_str());
-    let story_source_changed = story_projection_source_signature(&message) != previous_story_source;
-    let swipes = message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
-    let updated = replace_message_with_swipes_and_chat_cleanup(
-        state,
-        &owner_chat_id,
-        message_id,
-        message,
-        swipes,
-        MessageReplacementCleanup {
-            prune_memories: visible_content_changed,
-            deleted_swipe_index: Some(index as i64),
-            invalidate_story: story_source_changed,
-        },
-    )?;
-    Ok(updated)
+        materialize_message_swipe_fields(&mut message);
+        let visible_content_changed = message.get("content").and_then(Value::as_str)
+            != Some(previous_visible_content.as_str());
+        let story_source_changed =
+            story_projection_source_signature(&message) != previous_story_source;
+        let swipes =
+            message_swipe_storage::take_swipes_for_storage(&mut message)?.unwrap_or_default();
+        let updated = replace_message_with_swipes_and_chat_cleanup(
+            state,
+            &owner_chat_id,
+            message_id,
+            message,
+            swipes,
+            MessageReplacementCleanup {
+                prune_memories: visible_content_changed,
+                deleted_swipe_index: Some(index as i64),
+                invalidate_story: story_source_changed,
+            },
+        )?;
+        Ok(updated)
+    })
 }
 
 pub(crate) fn delete_message_rows_with_memory_prune(
@@ -1376,119 +1407,123 @@ pub(crate) fn delete_message_rows_with_memory_prune(
         return Ok((0, Vec::new()));
     }
 
-    let now = now_iso();
-    let result = state.storage.update_collections_atomically(
-        vec![
-            "messages",
-            message_swipe_storage::COLLECTION,
-            "chats",
-            "game-state-snapshots",
-            canonical_memory::MEMORY_COLLECTION,
-            canonical_memory::INDEX_COLLECTION,
-            canonical_memory::STORY_JOBS_COLLECTION,
-            knowledge_edges::COLLECTION,
-        ],
-        move |collections| {
-            let messages = collections[0].rows_mut();
-            let mut deleted_messages = Vec::new();
-            messages.retain(|row| {
-                let should_delete = row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| requested_ids.contains(id))
-                    && row.get("chatId").and_then(Value::as_str) == Some(chat_id);
-                if should_delete {
-                    deleted_messages.push(row.clone());
-                }
-                !should_delete
-            });
-
-            let deleted_ids = deleted_messages
-                .iter()
-                .filter_map(|message| message.get("id").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect::<HashSet<_>>();
-            if deleted_ids.is_empty() {
-                return Ok((0, Vec::new()));
-            }
-
-            let remaining_messages = messages.clone();
-            collections[1].rows_mut().retain(|row| {
-                row.get("messageId")
-                    .and_then(Value::as_str)
-                    .is_none_or(|message_id| !deleted_ids.contains(message_id))
-            });
-
-            let snapshots = collections[3].rows_mut();
-            snapshots.retain(|row| {
-                !deleted_ids.iter().any(|message_id| {
-                    game_state_snapshots::row_matches_tracker_message(row, chat_id, message_id)
-                })
-            });
-            let visible_tracker = game_state_snapshots::visible_tracker_snapshot_from_rows(
-                &remaining_messages,
-                snapshots,
-                chat_id,
-            )
-            .unwrap_or(Value::Null);
-
-            if let Some(chat) = collections[2]
-                .rows_mut()
-                .iter_mut()
-                .find(|row| row.get("id").and_then(Value::as_str) == Some(chat_id))
-            {
-                let memories = chat_memory::chat_memory_values_for_mutation(chat)?;
-                if let Some(retained) = chat_memory::prune_chat_memory_values_for_deleted_messages(
-                    memories,
-                    &deleted_messages,
-                ) {
-                    #[cfg(test)]
-                    if retained.iter().any(|memory| {
-                        memory.get("id").and_then(Value::as_str)
-                            == Some("__fail_after_delete_mutation__")
-                    }) {
-                        return Err(AppError::invalid_input(
-                            "injected message delete cleanup failure",
-                        ));
+    state.with_message_mutations_lock(|| {
+        let now = now_iso();
+        let result = state.storage.update_collections_atomically(
+            vec![
+                "messages",
+                message_swipe_storage::COLLECTION,
+                "chats",
+                "game-state-snapshots",
+                canonical_memory::MEMORY_COLLECTION,
+                canonical_memory::INDEX_COLLECTION,
+                canonical_memory::STORY_JOBS_COLLECTION,
+                knowledge_edges::COLLECTION,
+            ],
+            move |collections| {
+                let messages = collections[0].rows_mut();
+                let mut deleted_messages = Vec::new();
+                messages.retain(|row| {
+                    let should_delete = row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| requested_ids.contains(id))
+                        && row.get("chatId").and_then(Value::as_str) == Some(chat_id);
+                    if should_delete {
+                        deleted_messages.push(row.clone());
                     }
-                    let object = chat
-                        .as_object_mut()
-                        .ok_or_else(|| AppError::invalid_input("Chat is not an object"))?;
-                    object.insert("memories".to_string(), Value::Array(retained));
-                }
-                if let Some(object) = chat.as_object_mut() {
-                    object.insert("lastMessageAt".to_string(), Value::String(now.clone()));
-                    object.insert("gameState".to_string(), visible_tracker);
-                }
-            }
+                    !should_delete
+                });
 
-            let mut ids = deleted_ids.into_iter().collect::<Vec<_>>();
-            ids.sort();
-            canonical_memory::stale_story_projections_in_collections(
-                collections,
-                4,
-                5,
-                6,
-                &ids,
-                "source_message_deleted",
-            )?;
-            canonical_memory::delete_automatic_memories_for_deleted_messages_in_collections(
-                collections,
-                4,
-                5,
-                7,
-                &ids,
-            )?;
-            knowledge_edges::invalidate_message_sources_in_collections(
-                collections,
-                7,
-                &ids,
-                "source_message_deleted",
-            )?;
-            Ok((deleted_messages.len(), ids))
-        },
-    )?;
-    Ok(result)
+                let deleted_ids = deleted_messages
+                    .iter()
+                    .filter_map(|message| message.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect::<HashSet<_>>();
+                if deleted_ids.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
+
+                let remaining_messages = messages.clone();
+                collections[1].rows_mut().retain(|row| {
+                    row.get("messageId")
+                        .and_then(Value::as_str)
+                        .is_none_or(|message_id| !deleted_ids.contains(message_id))
+                });
+
+                let snapshots = collections[3].rows_mut();
+                snapshots.retain(|row| {
+                    !deleted_ids.iter().any(|message_id| {
+                        game_state_snapshots::row_matches_tracker_message(row, chat_id, message_id)
+                    })
+                });
+                let visible_tracker = game_state_snapshots::visible_tracker_snapshot_from_rows(
+                    &remaining_messages,
+                    snapshots,
+                    chat_id,
+                )
+                .unwrap_or(Value::Null);
+
+                if let Some(chat) = collections[2]
+                    .rows_mut()
+                    .iter_mut()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(chat_id))
+                {
+                    let memories = chat_memory::chat_memory_values_for_mutation(chat)?;
+                    if let Some(retained) =
+                        chat_memory::prune_chat_memory_values_for_deleted_messages(
+                            memories,
+                            &deleted_messages,
+                        )
+                    {
+                        #[cfg(test)]
+                        if retained.iter().any(|memory| {
+                            memory.get("id").and_then(Value::as_str)
+                                == Some("__fail_after_delete_mutation__")
+                        }) {
+                            return Err(AppError::invalid_input(
+                                "injected message delete cleanup failure",
+                            ));
+                        }
+                        let object = chat
+                            .as_object_mut()
+                            .ok_or_else(|| AppError::invalid_input("Chat is not an object"))?;
+                        object.insert("memories".to_string(), Value::Array(retained));
+                    }
+                    if let Some(object) = chat.as_object_mut() {
+                        object.insert("lastMessageAt".to_string(), Value::String(now.clone()));
+                        object.insert("gameState".to_string(), visible_tracker);
+                    }
+                }
+
+                let mut ids = deleted_ids.into_iter().collect::<Vec<_>>();
+                ids.sort();
+                canonical_memory::stale_story_projections_in_collections(
+                    collections,
+                    4,
+                    5,
+                    6,
+                    &ids,
+                    "source_message_deleted",
+                )?;
+                canonical_memory::delete_automatic_memories_for_deleted_messages_in_collections(
+                    collections,
+                    4,
+                    5,
+                    7,
+                    &ids,
+                )?;
+                knowledge_edges::invalidate_message_sources_in_collections(
+                    collections,
+                    7,
+                    &ids,
+                    "source_message_deleted",
+                )?;
+                Ok((deleted_messages.len(), ids))
+            },
+        )?;
+        Ok(result)
+    })
 }
 
 pub(crate) fn bulk_delete_messages(
@@ -7701,5 +7736,158 @@ mod tests {
                 .unwrap()["status"],
             json!("invalidated")
         );
+    }
+
+    #[test]
+    fn message_swipes_active_append_preserves_original_content_as_swipe_zero() {
+        let state = test_state("swipe-active-missing-swipes");
+        state
+            .storage
+            .create("chats", json!({ "id": "chat-1", "name": "Test chat" }))
+            .expect("chat should seed");
+        state
+            .storage
+            .create(
+                "messages",
+                json!({
+                    "id": "message-1",
+                    "chatId": "chat-1",
+                    "role": "assistant",
+                    "content": "Original reply",
+                    "characterId": "char-1",
+                    "createdAt": "2026-06-01T10:00:00.000Z",
+                    "extra": {
+                        "hiddenFromAI": true,
+                        "generationInfo": { "model": "first-model" }
+                    }
+                }),
+            )
+            .expect("swipe-less message should seed");
+
+        let updated = message_swipes(
+            &state,
+            "POST",
+            "chat-1",
+            "message-1",
+            json!({
+                "content": "Second reply",
+                "extra": { "generationInfo": { "model": "second-model" } }
+            }),
+        )
+        .expect("active swipe append should succeed");
+
+        assert_eq!(updated["activeSwipeIndex"], json!(1));
+        assert_eq!(updated["swipeCount"], json!(2));
+        assert_eq!(updated["content"], json!("Second reply"));
+        assert_eq!(updated["swipes"][0]["content"], json!("Original reply"));
+        assert_eq!(updated["swipes"][0]["characterId"], json!("char-1"));
+        assert_eq!(
+            updated["swipes"][0]["extra"]["generationInfo"]["model"],
+            json!("first-model")
+        );
+        assert_eq!(updated["swipes"][1]["content"], json!("Second reply"));
+        assert_eq!(
+            updated["swipes"][1]["extra"]["generationInfo"]["model"],
+            json!("second-model")
+        );
+    }
+
+    #[test]
+    fn concurrent_message_swipes_and_extra_patches_do_not_lose_updates() {
+        let state = test_state("concurrent-swipes-and-extra");
+        state
+            .storage
+            .create(
+                "chats",
+                json!({ "id": "chat-1", "name": "Concurrent chat" }),
+            )
+            .expect("chat should seed");
+        message_swipe_storage::create_message(
+            &state,
+            json!({
+                "id": "message-1",
+                "chatId": "chat-1",
+                "role": "assistant",
+                "content": "initial",
+                "createdAt": "2026-06-01T10:00:00.000Z",
+                "activeSwipeIndex": 0,
+                "extra": {},
+                "swipes": [{ "content": "initial" }]
+            }),
+        )
+        .expect("message should seed");
+        let lease = crate::storage_commands::memory_capture::acquire_worker(
+            &state,
+            json!({ "workerId": "worker-concurrent" }),
+        )
+        .expect("lease should acquire");
+        let lease_id = lease["leaseId"]
+            .as_str()
+            .expect("lease id should exist")
+            .to_string();
+
+        std::thread::scope(|scope| {
+            for index in 0..6 {
+                let state = state.clone();
+                scope.spawn(move || {
+                    message_swipes(
+                        &state,
+                        "POST",
+                        "chat-1",
+                        "message-1",
+                        json!({
+                            "content": format!("swipe-{index}"),
+                            "activate": false
+                        }),
+                    )
+                    .expect("concurrent swipe append should succeed");
+                });
+            }
+            for index in 0..6 {
+                let state = state.clone();
+                let lease_id = lease_id.clone();
+                scope.spawn(move || {
+                    crate::storage_commands::memory_capture::patch_message_extra(
+                        &state,
+                        json!({
+                            "leaseId": lease_id,
+                            "messageId": "message-1",
+                            "patch": {
+                                "memoryCapture": {
+                                    format!("k{index}"): index
+                                }
+                            }
+                        }),
+                    )
+                    .expect("concurrent extra patch should succeed");
+                });
+            }
+        });
+
+        let mut stored = state
+            .storage
+            .get("messages", "message-1")
+            .expect("message should read")
+            .expect("message should exist");
+        message_swipe_storage::materialize_message(&state, &mut stored, true)
+            .expect("message should materialize");
+        assert_eq!(stored["swipeCount"], json!(7));
+        let swipe_contents = stored["swipes"]
+            .as_array()
+            .expect("swipes should be array")
+            .iter()
+            .filter_map(|swipe| swipe.get("content").and_then(Value::as_str))
+            .collect::<HashSet<_>>();
+        for index in 0..6 {
+            assert!(
+                swipe_contents.contains(format!("swipe-{index}").as_str()),
+                "missing swipe-{index} in {swipe_contents:?}"
+            );
+            assert_eq!(
+                stored["extra"]["memoryCapture"][format!("k{index}")],
+                json!(index),
+                "lost concurrent memoryCapture extra patch k{index}"
+            );
+        }
     }
 }

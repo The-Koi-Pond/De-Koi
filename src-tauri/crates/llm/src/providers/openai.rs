@@ -90,7 +90,12 @@ pub(crate) async fn stream_openai_compatible(
     }
     apply_openai_parameters(&mut body, &request);
     log_prompt_connection_request("openai.chat.completions.stream", &url, &request, &body);
-    let client = provider_http_client_for_url(&url).await?;
+    let idle_timeout = provider_stream_idle_timeout(&request.connection.provider);
+    let client = provider_http_client_for_url_with_read_timeout(
+        &url,
+        provider_response_headers_timeout().max(idle_timeout),
+    )
+    .await?;
     let mut req = client.post(url).json(&body);
     if !request.connection.api_key.trim().is_empty() {
         req = req.bearer_auth(request.connection.api_key.trim());
@@ -112,34 +117,40 @@ pub(crate) async fn stream_openai_compatible(
     let mut decoder = Utf8StreamDecoder::default();
     let mut tool_calls = OpenAiToolCallAccumulator::default();
     let mut completed = false;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            AppError::new("llm_stream_error", provider_transport_error_message(&error))
-        })?;
+    let mut saw_done = false;
+    while let Some(chunk) = next_stream_chunk(&mut stream, idle_timeout).await? {
         decoder.push_chunk(&chunk, &mut buffer);
         ensure_sse_buffer_within_limit(&buffer)?;
         while let Some(block) = take_sse_block(&mut buffer) {
-            if process_openai_sse_block(&block, emit, &mut tool_calls)? == SseBlockStatus::Complete
-            {
-                completed = true;
-                break;
+            match process_openai_sse_block(&block, emit, &mut tool_calls)? {
+                SseBlockStatus::Complete => {
+                    completed = true;
+                    saw_done = true;
+                    break;
+                }
+                SseBlockStatus::Finished => {
+                    completed = true;
+                }
+                SseBlockStatus::Continue => {}
             }
         }
-        if completed {
+        if saw_done {
             break;
         }
     }
-    if !completed {
+    if !saw_done {
         decoder.finish(&mut buffer);
     }
     // SSE permits a clean EOF without a trailing blank line. The leftover is
     // accepted only when the provider parser identifies an explicit terminal
     // event; ordinary text, tool calls, or partial JSON cannot complete it.
-    if !completed
-        && !buffer.trim().is_empty()
-        && process_openai_sse_block(&buffer, emit, &mut tool_calls)? == SseBlockStatus::Complete
-    {
-        completed = true;
+    if !saw_done && !buffer.trim().is_empty() {
+        match process_openai_sse_block(&buffer, emit, &mut tool_calls)? {
+            SseBlockStatus::Complete | SseBlockStatus::Finished => {
+                completed = true;
+            }
+            SseBlockStatus::Continue => {}
+        }
     }
     for tool_call in tool_calls.into_tool_calls() {
         emit(json!({ "type": "tool_call", "data": tool_call }))?;
@@ -554,17 +565,15 @@ pub(crate) fn build_openai_responses_body(request: &LlmRequest, stream: bool) ->
 pub(crate) async fn openai_responses_request(
     request: &LlmRequest,
     body: &Value,
+    read_timeout: Duration,
 ) -> AppResult<reqwest::Response> {
     let base = base_url(&request.connection.provider, &request.connection.base_url);
     let url = format!("{base}/responses");
     log_prompt_connection_request("openai.responses", &url, request, body);
-    let req = provider_http_client_for_url_with_read_timeout(
-        &url,
-        provider_stream_idle_timeout(&request.connection.provider),
-    )
-    .await?
-    .post(url)
-    .json(body);
+    let req = provider_http_client_for_url_with_read_timeout(&url, read_timeout)
+        .await?
+        .post(url)
+        .json(body);
     let req = if request.connection.provider == "openai_chatgpt" {
         apply_chatgpt_auth_headers(req).await?
     } else {
@@ -651,7 +660,8 @@ pub(crate) async fn complete_openai_responses_rich(
         return complete_openai_chatgpt_responses_rich(request).await;
     }
     let body = build_openai_responses_body(&request, false);
-    let response = openai_responses_request(&request, &body).await?;
+    let response =
+        openai_responses_request(&request, &body, provider_non_stream_read_timeout()).await?;
     let (status, json) = read_json_response(response).await?;
     if !status.is_success() {
         return Err(provider_http_error(status, json));
@@ -730,7 +740,13 @@ pub(crate) async fn stream_openai_responses(
     emit: &mut (impl FnMut(Value) -> AppResult<()> + Send),
 ) -> AppResult<()> {
     let body = build_openai_responses_body(&request, true);
-    let response = openai_responses_request(&request, &body).await?;
+    let idle_timeout = provider_stream_idle_timeout(&request.connection.provider);
+    let response = openai_responses_request(
+        &request,
+        &body,
+        provider_response_headers_timeout().max(idle_timeout),
+    )
+    .await?;
     let status = response.status();
     if !status.is_success() {
         let error_body = read_error_response_details(response).await?;
@@ -741,10 +757,7 @@ pub(crate) async fn stream_openai_responses(
     let mut decoder = Utf8StreamDecoder::default();
     let mut tool_calls = ResponsesToolCallAccumulator::default();
     let mut completed = false;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            AppError::new("llm_stream_error", provider_transport_error_message(&error))
-        })?;
+    while let Some(chunk) = next_stream_chunk(&mut stream, idle_timeout).await? {
         decoder.push_chunk(&chunk, &mut buffer);
         ensure_sse_buffer_within_limit(&buffer)?;
         while let Some(block) = take_sse_block(&mut buffer) {
@@ -1144,7 +1157,7 @@ pub(crate) fn process_openai_sse_block(
                 "data": { "finishReason": reason },
                 "finishReason": reason
             }))?;
-            return Ok(SseBlockStatus::Complete);
+            return Ok(SseBlockStatus::Finished);
         }
     }
     Ok(SseBlockStatus::Continue)

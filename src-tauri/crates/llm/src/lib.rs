@@ -158,6 +158,10 @@ impl ProviderHttpClientCache {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SseBlockStatus {
     Continue,
+    /// Explicit provider finish reason received; satisfies stream completeness on
+    /// clean EOF while continuing to read trailing metadata/usage chunks until
+    /// `[DONE]` or EOF.
+    Finished,
     Complete,
 }
 
@@ -769,6 +773,27 @@ fn provider_stream_idle_timeout(provider: &str) -> Duration {
         PROVIDER_STREAM_IDLE_TIMEOUT_SECS
     };
     Duration::from_secs(seconds)
+}
+
+async fn next_stream_chunk<S, T>(stream: &mut S, idle_timeout: Duration) -> AppResult<Option<T>>
+where
+    S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
+{
+    match tokio::time::timeout(idle_timeout, stream.next()).await {
+        Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+        Ok(Some(Err(error))) => Err(AppError::new(
+            "llm_stream_error",
+            provider_transport_error_message(&error),
+        )),
+        Ok(None) => Ok(None),
+        Err(_) => Err(AppError::new(
+            "llm_stream_error",
+            format!(
+                "LLM provider stopped sending data for {} minutes. Retry the request.",
+                (idle_timeout.as_secs() / 60).max(1)
+            ),
+        )),
+    }
 }
 
 async fn send_provider_request(request: reqwest::RequestBuilder) -> AppResult<reqwest::Response> {
@@ -3000,7 +3025,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_chat_stream_finish_reason_is_terminal() {
+    fn openai_chat_stream_finish_reason_allows_trailing_usage_chunk() {
         let mut emitted = Vec::new();
         let mut tool_calls = OpenAiToolCallAccumulator::default();
         let mut emit = |value: Value| {
@@ -3014,12 +3039,23 @@ mod tests {
             &mut tool_calls,
         )
         .expect("finish_reason chunk should parse");
+        assert_eq!(status, SseBlockStatus::Finished);
 
-        assert_eq!(status, SseBlockStatus::Complete);
+        let usage_status = process_openai_sse_block(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
+            &mut emit,
+            &mut tool_calls,
+        )
+        .expect("trailing usage chunk should parse");
+        assert_eq!(usage_status, SseBlockStatus::Continue);
         assert_eq!(
             emitted[0],
             json!({ "type": "token", "text": "done", "data": "done" })
         );
+        assert!(emitted.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("usage")
+                && ev.pointer("/data/total_tokens") == Some(&json!(14))
+        }));
     }
 
     #[test]
@@ -3038,7 +3074,7 @@ mod tests {
         )
         .expect("finish_reason chunk should parse");
 
-        assert_eq!(status, SseBlockStatus::Complete);
+        assert_eq!(status, SseBlockStatus::Finished);
         assert_eq!(
             emitted.last(),
             Some(&json!({
@@ -3047,6 +3083,17 @@ mod tests {
                 "finishReason": "length"
             }))
         );
+    }
+
+    #[test]
+    fn claude_subscription_non_streaming_is_error_returns_error_not_reply() {
+        let error = parse_claude_subscription_output_rich(
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 529 Overloaded"}"#,
+            "claude-sonnet-4-6",
+        )
+        .expect_err("is_error: true must not become an assistant reply");
+        assert_eq!(error.code, "claude_subscription_failed");
+        assert!(error.message.contains("529 Overloaded"));
     }
 
     #[test]

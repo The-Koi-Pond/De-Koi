@@ -199,10 +199,9 @@ pub(super) fn parse_google_generate_content_image(
     };
 
     for part in parts {
-        let Some(inline) = part
-            .get("inlineData")
-            .or_else(|| part.get("inline_data"))
-            .and_then(Value::as_object)
+        let Some(inline) = ["inlineData", "inline_data"]
+            .into_iter()
+            .find_map(|key| part.get(key).and_then(Value::as_object))
         else {
             continue;
         };
@@ -214,10 +213,15 @@ pub(super) fn parse_google_generate_content_image(
         else {
             continue;
         };
-        let mime = inline
-            .get("mimeType")
-            .or_else(|| inline.get("mime_type"))
-            .and_then(Value::as_str)
+        let mime = ["mimeType", "mime_type"]
+            .into_iter()
+            .find_map(|key| {
+                inline
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("image/png");
         return Ok(Some(validated_base64_image(data, mime)?));
     }

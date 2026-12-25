@@ -44,6 +44,10 @@ pub struct AppState {
     background_workers: Arc<Mutex<HashMap<String, BackgroundWorkerLease>>>,
     /// Serializes enqueue/claim/finish so a trigger landing mid-run is never lost to the finish.
     background_jobs_lock: Arc<Mutex<()>>,
+    /// Serializes read-modify-write mutations on messages and their swipe sidecars
+    /// so concurrent swipe appends, edits, deletes, and background `extra` patches
+    /// never overwrite each other.
+    message_mutations_lock: Arc<Mutex<()>>,
     /// Parsed memory vectors kept between semantic memory searches (see `canonical_memory/vector_cache.rs`).
     semantic_vectors: Arc<Mutex<SemanticVectorCache>>,
     /// The user's message embedded for this reply, reused by the memory search
@@ -55,6 +59,33 @@ struct BackgroundWorkerLease {
     worker_id: String,
     lease_id: String,
     expires_at: Instant,
+    active_operations: usize,
+    release_requested: bool,
+}
+
+struct BackgroundWorkerOpGuard<'a> {
+    workers: &'a Mutex<HashMap<String, BackgroundWorkerLease>>,
+    queue: String,
+    lease_id: String,
+}
+
+impl Drop for BackgroundWorkerOpGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut workers) = self.workers.lock() {
+            let should_remove = if let Some(current) = workers
+                .get_mut(&self.queue)
+                .filter(|current| current.lease_id == self.lease_id)
+            {
+                current.active_operations = current.active_operations.saturating_sub(1);
+                current.active_operations == 0 && current.release_requested
+            } else {
+                false
+            };
+            if should_remove {
+                workers.remove(&self.queue);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -144,6 +175,7 @@ impl AppState {
             memory_capture_worker: Arc::new(Mutex::new(None)),
             background_workers: Arc::new(Mutex::new(HashMap::new())),
             background_jobs_lock: Arc::new(Mutex::new(())),
+            message_mutations_lock: Arc::new(Mutex::new(())),
             semantic_vectors: Arc::new(Mutex::new(SemanticVectorCache::default())),
             query_embeddings: Arc::new(Mutex::new(QueryEmbeddingCache::default())),
         };
@@ -694,7 +726,8 @@ impl AppState {
             };
             if current.worker_id != worker_id
                 || current.lease_id != requested_lease
-                || current.expires_at <= now
+                || current.release_requested
+                || (current.expires_at <= now && current.active_operations == 0)
             {
                 return Ok(None);
             }
@@ -703,7 +736,7 @@ impl AppState {
         }
         if workers
             .get(queue)
-            .is_some_and(|current| current.expires_at > now)
+            .is_some_and(|current| current.expires_at > now || current.active_operations > 0)
         {
             return Ok(None);
         }
@@ -714,6 +747,8 @@ impl AppState {
                 worker_id: worker_id.to_string(),
                 lease_id: lease_id.clone(),
                 expires_at: now + BACKGROUND_WORKER_LEASE_TTL,
+                active_operations: 0,
+                release_requested: false,
             },
         );
         Ok(Some(lease_id))
@@ -729,13 +764,18 @@ impl AppState {
             .background_workers
             .lock()
             .map_err(|_| Self::background_lease_error())?;
-        let owned = workers
-            .get(queue)
-            .is_some_and(|current| current.worker_id == worker_id && current.lease_id == lease_id);
-        if owned {
-            workers.remove(queue);
+        let Some(current) = workers.get_mut(queue) else {
+            return Ok(false);
+        };
+        if current.worker_id != worker_id || current.lease_id != lease_id {
+            return Ok(false);
         }
-        Ok(owned)
+        if current.active_operations == 0 {
+            workers.remove(queue);
+        } else {
+            current.release_requested = true;
+        }
+        Ok(true)
     }
 
     /// Run `operation` only while `lease_id` is the live lease for `queue`.
@@ -746,20 +786,32 @@ impl AppState {
         operation: impl FnOnce() -> AppResult<T>,
     ) -> AppResult<T> {
         {
-            let workers = self
+            let mut workers = self
                 .background_workers
                 .lock()
                 .map_err(|_| Self::background_lease_error())?;
-            let live = workers.get(queue).is_some_and(|current| {
-                current.lease_id == lease_id && current.expires_at > Instant::now()
-            });
-            if !live {
+            let Some(current) = workers.get_mut(queue) else {
+                return Err(AppError::new(
+                    "background_worker_lease_lost",
+                    "This background queue is owned by another runtime",
+                ));
+            };
+            if current.lease_id != lease_id
+                || current.release_requested
+                || current.expires_at <= Instant::now()
+            {
                 return Err(AppError::new(
                     "background_worker_lease_lost",
                     "This background queue is owned by another runtime",
                 ));
             }
+            current.active_operations += 1;
         }
+        let _guard = BackgroundWorkerOpGuard {
+            workers: &self.background_workers,
+            queue: queue.to_string(),
+            lease_id: lease_id.to_string(),
+        };
         operation()
     }
 
@@ -771,6 +823,17 @@ impl AppState {
             .background_jobs_lock
             .lock()
             .map_err(|_| Self::background_lease_error())?;
+        operation()
+    }
+
+    pub(crate) fn with_message_mutations_lock<T>(
+        &self,
+        operation: impl FnOnce() -> AppResult<T>,
+    ) -> AppResult<T> {
+        let _guard = self
+            .message_mutations_lock
+            .lock()
+            .map_err(|_| AppError::new("lock_error", "Message mutation lock poisoned"))?;
         operation()
     }
 
@@ -3191,5 +3254,68 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn background_worker_lease_blocks_takeover_and_defers_release_during_active_operation() {
+        let root = temp_root("bg-worker-lease-active-op");
+        let state = AppState::from_data_dir(&root.0, Vec::new()).expect("state should initialize");
+        let queue = "continuity-director";
+        let lease_a = state
+            .acquire_background_worker(queue, "worker-a", None)
+            .expect("worker a should acquire")
+            .expect("lease should be granted");
+
+        state
+            .with_background_worker_lease(queue, &lease_a, || {
+                // Force expiry while operation is in flight.
+                {
+                    let mut workers = state.background_workers.lock().unwrap();
+                    workers.get_mut(queue).unwrap().expires_at =
+                        Instant::now() - Duration::from_secs(1);
+                }
+                assert!(
+                    state
+                        .acquire_background_worker(queue, "worker-b", None)
+                        .expect("contending acquire should succeed")
+                        .is_none(),
+                    "another worker must not steal an expired lease with an active operation"
+                );
+                assert!(state
+                    .release_background_worker(queue, "worker-a", &lease_a)
+                    .expect("release should record deferred removal"));
+                // Still held until the in-flight operation finishes.
+                assert!(state
+                    .acquire_background_worker(queue, "worker-b", None)
+                    .expect("contending acquire should succeed")
+                    .is_none());
+                // Deferred release also prevents starting a new op or renewing.
+                assert!(state
+                    .acquire_background_worker(queue, "worker-a", Some(&lease_a))
+                    .expect("renewal check should succeed")
+                    .is_none());
+                Ok(())
+            })
+            .expect("in-flight operation should succeed");
+
+        // Once the operation finishes, the deferred release takes effect and worker B can acquire.
+        let lease_b = state
+            .acquire_background_worker(queue, "worker-b", None)
+            .expect("worker b acquire should succeed")
+            .expect("worker b should acquire after worker a finishes");
+        assert_ne!(lease_a, lease_b);
+
+        // Even if an operation panics, the drop guard decrements active_operations and releases.
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: AppResult<()> = state.with_background_worker_lease(queue, &lease_b, || {
+                let _ = state.release_background_worker(queue, "worker-b", &lease_b);
+                panic!("simulated worker failure");
+            });
+        }));
+        assert!(panic_result.is_err());
+        assert!(state
+            .acquire_background_worker(queue, "worker-c", None)
+            .expect("worker c acquire should succeed")
+            .is_some());
     }
 }

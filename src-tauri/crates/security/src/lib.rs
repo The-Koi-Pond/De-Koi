@@ -11,6 +11,9 @@ const REDACTED_URL: &str = "[REDACTED_URL]";
 
 pub fn validate_collection_name(name: &str) -> AppResult<()> {
     let valid = !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
@@ -61,21 +64,43 @@ pub fn assert_inside_dir(base: &Path, path: &Path) -> AppResult<PathBuf> {
 }
 
 fn canonicalize_existing_prefix(path: &Path) -> AppResult<PathBuf> {
-    let mut missing = Vec::new();
-    let mut current = path;
+    enum TailSegment {
+        Normal(std::ffi::OsString),
+        ParentDir,
+    }
+
+    let mut tail = Vec::new();
+    let mut current = path.to_path_buf();
     while !current.exists() {
+        let Some(last) = current.components().next_back() else {
+            return Err(AppError::invalid_input("Path has no existing parent"));
+        };
         let Some(parent) = current.parent() else {
             return Err(AppError::invalid_input("Path has no existing parent"));
         };
-        if let Some(name) = current.file_name() {
-            missing.push(name.to_os_string());
+        match last {
+            Component::Normal(name) => tail.push(TailSegment::Normal(name.to_os_string())),
+            Component::ParentDir => tail.push(TailSegment::ParentDir),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::invalid_input("Path has no existing parent"));
+            }
         }
-        current = parent;
+        current = parent.to_path_buf();
     }
 
     let mut canonical = current.canonicalize().map_err(AppError::from)?;
-    for component in missing.iter().rev() {
-        canonical.push(component);
+    for segment in tail.into_iter().rev() {
+        match segment {
+            TailSegment::Normal(name) => canonical.push(name),
+            TailSegment::ParentDir => {
+                if !canonical.pop() {
+                    return Err(AppError::invalid_input(
+                        "Path escapes above filesystem root",
+                    ));
+                }
+            }
+        }
     }
     Ok(canonical)
 }
@@ -603,5 +628,54 @@ mod tests {
         assert!(is_loopback_provider_host("[::1]"));
         assert!(is_loopback_provider_host("[::ffff:127.0.0.1]"));
         assert!(!is_loopback_provider_host("[::ffff:10.0.0.1]"));
+    }
+
+    #[test]
+    fn validate_collection_name_rejects_dot_boundaries_and_traversal() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".collection-upsert-transaction",
+            "trailing.",
+            "a..b",
+            "a/b",
+        ] {
+            assert!(
+                validate_collection_name(bad).is_err(),
+                "expected collection name '{bad}' to be rejected"
+            );
+        }
+        for good in ["messages", "message-swipes", "v1.cache_rows"] {
+            assert!(
+                validate_collection_name(good).is_ok(),
+                "expected collection name '{good}' to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn assert_inside_dir_rejects_nonexistent_parent_traversal() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let sandbox = std::env::temp_dir().join(format!(
+            "marinara-security-inside-dir-{}-{nonce}",
+            std::process::id()
+        ));
+        let base = sandbox.join("allowed");
+        std::fs::create_dir_all(&base).expect("create sandbox base");
+
+        assert!(
+            assert_inside_dir(&base, Path::new("missing/../../outside.txt")).is_err(),
+            "non-existent parent traversal must not escape base directory"
+        );
+        assert!(
+            assert_inside_dir(&base, Path::new("missing/sub/file.txt")).is_ok(),
+            "normal nested non-existent path inside base should succeed"
+        );
+
+        let _ = std::fs::remove_dir_all(sandbox);
     }
 }

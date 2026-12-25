@@ -1085,6 +1085,19 @@ fn is_embedding_model_path(model_path: &str) -> bool {
         || lower.contains("e5-")
 }
 
+fn embedding_pooling_for_model_path(model_path: &str) -> &'static str {
+    let lower = Path::new(model_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(model_path)
+        .to_ascii_lowercase();
+    if lower.contains("bge-") {
+        "cls"
+    } else {
+        "mean"
+    }
+}
+
 fn sidecar_args(
     config: &LocalSidecarConfig,
     model_path: &str,
@@ -1107,11 +1120,11 @@ fn sidecar_args(
         port.to_string(),
         "-ngl".to_string(),
         plan.gpu_layers.to_string(),
-        "--embeddings".to_string(),
     ];
     if is_embedding_model_path(model_path) {
+        args.push("--embeddings".to_string());
         args.push("--pooling".to_string());
-        args.push("mean".to_string());
+        args.push(embedding_pooling_for_model_path(model_path).to_string());
     }
     args
 }
@@ -3046,6 +3059,89 @@ pub async fn test_message(state: &LocalSidecarState) -> AppResult<Value> {
             ));
         }
     };
+    let is_embedding_model = config
+        .model_path
+        .as_deref()
+        .is_some_and(is_embedding_model_path)
+        || is_embedding_model_path(&config.model);
+    if is_embedding_model {
+        let response = match client
+            .post(format!("{}/v1/embeddings", lease.base_url()))
+            .json(&json!({
+                "model": config.model,
+                "input": "De-Koi local embedding smoke test"
+            }))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let error = AppError::new("sidecar_test_failed", error.to_string());
+                return Ok(smoke_test_failure_payload(
+                    started,
+                    &error,
+                    failed_runtime_variant,
+                ));
+            }
+        };
+        let status = response.status();
+        let payload: Value = match response.json().await {
+            Ok(payload) => payload,
+            Err(error) => {
+                let error = AppError::new("sidecar_test_failed", error.to_string());
+                return Ok(smoke_test_failure_payload(
+                    started,
+                    &error,
+                    failed_runtime_variant,
+                ));
+            }
+        };
+        if !status.is_success() {
+            let error = AppError::with_details(
+                "sidecar_test_failed",
+                format!("Local sidecar returned HTTP {status}"),
+                payload,
+            );
+            return Ok(smoke_test_failure_payload(
+                started,
+                &error,
+                failed_runtime_variant,
+            ));
+        }
+        let dims = payload
+            .pointer("/data/0/embedding")
+            .and_then(Value::as_array)
+            .filter(|values| {
+                !values.is_empty() && values.iter().all(|value| value.as_f64().is_some())
+            })
+            .map(Vec::len)
+            .unwrap_or(0);
+        if dims == 0 {
+            let error = AppError::with_details(
+                "sidecar_test_failed",
+                "The local sidecar embedding test returned no numeric embedding vector",
+                payload,
+            );
+            return Ok(smoke_test_failure_payload(
+                started,
+                &error,
+                failed_runtime_variant,
+            ));
+        }
+        let summary = format!("Generated {dims}-dimensional embedding vector.");
+        return Ok(json!({
+            "success": true,
+            "response": summary,
+            "messageContent": summary,
+            "reasoningContent": "",
+            "nonce": Value::Null,
+            "nonceVerified": true,
+            "latencyMs": started.elapsed().as_millis(),
+            "usage": payload.get("usage").cloned().unwrap_or(Value::Null),
+            "timings": payload.get("timings").cloned().unwrap_or(Value::Null),
+            "failedRuntimeVariant": Value::Null
+        }));
+    }
     let response = match client
         .post(format!("{}/v1/chat/completions", lease.base_url()))
         .json(&smoke_test_request(&config.model, &nonce))
@@ -4181,20 +4277,29 @@ mod tests {
 
         assert!(args.windows(2).any(|pair| pair == ["--parallel", "1"]));
         assert!(args.windows(2).any(|pair| pair == ["--ctx-size", "4096"]));
-        assert!(args.iter().any(|arg| arg == "--embeddings"));
+        assert!(
+            !args.iter().any(|arg| arg == "--embeddings"),
+            "chat models must not pass --embeddings to llama-server"
+        );
         assert!(!args.iter().any(|arg| arg == "--pooling"));
     }
 
     #[test]
-    fn embedding_model_args_enable_mean_pooling_and_curated_bge_small_entry() {
+    fn embedding_model_args_enable_cls_for_bge_and_mean_for_other_embedding_models() {
         let config = LocalSidecarConfig::default();
         let plan = LlamaStartupPlan {
             label: "CPU fallback",
             gpu_layers: 0,
         };
-        let args = sidecar_args(&config, "/models/bge-small-en-v1.5-q8_0.gguf", 1234, &plan);
-        assert!(args.iter().any(|arg| arg == "--embeddings"));
-        assert!(args.windows(2).any(|pair| pair == ["--pooling", "mean"]));
+        let bge_args = sidecar_args(&config, "/models/bge-small-en-v1.5-q8_0.gguf", 1234, &plan);
+        assert!(bge_args.iter().any(|arg| arg == "--embeddings"));
+        assert!(bge_args.windows(2).any(|pair| pair == ["--pooling", "cls"]));
+
+        let gte_args = sidecar_args(&config, "/models/gte-small-q8_0.gguf", 1234, &plan);
+        assert!(gte_args.iter().any(|arg| arg == "--embeddings"));
+        assert!(gte_args
+            .windows(2)
+            .any(|pair| pair == ["--pooling", "mean"]));
 
         let quant = SidecarQuantization::from_value(&json!({"quantization": "embed_bge_small_q8"}))
             .expect("parse embed_bge_small_q8");

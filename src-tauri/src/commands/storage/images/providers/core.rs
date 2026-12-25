@@ -180,12 +180,15 @@ pub(crate) fn connection_base_url(connection: &Value, source: &str) -> String {
 }
 
 pub(crate) fn image_source(connection: &Value) -> String {
-    let explicit = connection
-        .get("imageGenerationSource")
-        .or_else(|| connection.get("imageService"))
-        .or_else(|| connection.get("service"))
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let explicit = ["imageGenerationSource", "imageService", "service"]
+        .into_iter()
+        .find_map(|key| {
+            connection
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .unwrap_or("");
     let model = connection
         .get("model")
@@ -318,6 +321,10 @@ pub(crate) fn image_model(connection: &Value, source: &str) -> Option<String> {
             };
             Some(connection_model(connection, default))
         }
+        "google_image" => Some(google::normalize_google_model(&connection_model(
+            connection,
+            "gemini-2.5-flash-image",
+        ))),
         "openrouter" | "gemini_image" => Some(connection_model(
             connection,
             "google/gemini-2.5-flash-image",
@@ -774,7 +781,7 @@ pub(super) fn image_data_url(value: &str) -> String {
 
     let prefix_chars: String = trimmed
         .chars()
-        .filter(|ch| !ch.is_whitespace())
+        .filter(|ch| ch.is_ascii() && !ch.is_ascii_whitespace())
         .take(128)
         .collect();
     let aligned_len = (prefix_chars.len() / 4) * 4;

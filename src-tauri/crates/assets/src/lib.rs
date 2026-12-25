@@ -177,15 +177,15 @@ impl AssetService {
     }
 
     pub fn remove_folder(&self, path: &str, recursive: bool) -> AppResult<()> {
-        ensure_removable_asset_path(path)?;
         let path = self.absolute_path(path)?;
+        let rel = self.relative_string(&path);
+        ensure_removable_asset_path(&rel)?;
         if !path.exists() {
             return Err(AppError::not_found("Asset folder was not found"));
         }
         if !path.is_dir() {
             return Err(AppError::invalid_input("Asset path is not a folder"));
         }
-        let rel = self.relative_string(&path);
         if recursive {
             fs::remove_dir_all(&path)?;
         } else {
@@ -196,8 +196,9 @@ impl AssetService {
     }
 
     pub fn remove_file(&self, path: &str) -> AppResult<()> {
-        ensure_removable_asset_path(path)?;
         let path = self.absolute_path(path)?;
+        let rel = self.relative_string(&path);
+        ensure_removable_asset_path(&rel)?;
         if !path.exists() {
             return Err(AppError::not_found("Asset file was not found"));
         }
@@ -240,6 +241,11 @@ impl AssetService {
     pub fn copy_to_folder(&self, path: &str, target_folder: &str) -> AppResult<Value> {
         let source = self.absolute_path(path)?;
         let target_dir = self.absolute_path(target_folder)?;
+        if source.is_dir() && target_dir.starts_with(&source) {
+            return Err(AppError::invalid_input(
+                "Cannot copy a folder into itself or one of its subfolders",
+            ));
+        }
         fs::create_dir_all(&target_dir)?;
         let file_name = source
             .file_name()
@@ -256,6 +262,11 @@ impl AssetService {
     pub fn move_to_folder(&self, path: &str, target_folder: &str) -> AppResult<Value> {
         let source = self.absolute_path(path)?;
         let target_dir = self.absolute_path(target_folder)?;
+        if source.is_dir() && target_dir.starts_with(&source) {
+            return Err(AppError::invalid_input(
+                "Cannot move a folder into itself or one of its subfolders",
+            ));
+        }
         fs::create_dir_all(&target_dir)?;
         let file_name = source
             .file_name()
@@ -716,7 +727,10 @@ fn move_root_folder_metadata_subtree(root: &Path, old_rel: &str, new_rel: &str) 
             let next_key = if key == old_rel {
                 new_rel.to_string()
             } else {
-                format!("{new_rel}/{}", key.trim_start_matches(&prefix))
+                format!(
+                    "{new_rel}/{}",
+                    key.strip_prefix(&prefix).unwrap_or(key.as_str())
+                )
             };
             moved.push((next_key, value));
         }
@@ -938,7 +952,11 @@ fn should_skip_asset_entry(path: &Path) -> bool {
 }
 
 fn is_native_asset_folder(rel: &str) -> bool {
-    !rel.is_empty() && !rel.contains('/') && MANAGED_GAME_ASSET_CATEGORIES.contains(&rel)
+    !rel.is_empty()
+        && !rel.contains('/')
+        && MANAGED_GAME_ASSET_CATEGORIES
+            .iter()
+            .any(|category| category.eq_ignore_ascii_case(rel))
 }
 
 fn system_time_iso(value: Option<SystemTime>) -> String {
@@ -1965,6 +1983,62 @@ mod tests {
             .remove_file("music/theme.mp3")
             .expect("files inside managed categories remain deletable");
         assert!(!root.join("music/theme.mp3").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_normalized_root_case_insensitive_category_deletion_self_nesting_and_preserves_metadata_prefix(
+    ) {
+        let root = temp_root("delete-nesting-meta-guards");
+        fs::create_dir_all(root.join("music/sub")).expect("create music subfolder");
+        fs::write(root.join("music/sub/track.mp3"), b"mp3").expect("write track");
+        let service = AssetService::new(&root).expect("create asset service");
+
+        for protected in [".", "./music", "MUSIC", "Music"] {
+            let err = service
+                .remove_folder(protected, true)
+                .expect_err("normalized root or native category must be rejected");
+            assert_eq!(err.code, "invalid_input", "failed on {protected}");
+        }
+        assert!(root.join("music/sub/track.mp3").exists());
+
+        assert!(
+            service.copy_to_folder("music/sub", "music/sub").is_err(),
+            "copying folder into itself must fail"
+        );
+        assert!(
+            service
+                .copy_to_folder("music/sub", "music/sub/nested")
+                .is_err(),
+            "copying folder into descendant must fail"
+        );
+        assert!(
+            service.move_to_folder("music/sub", "music/sub").is_err(),
+            "moving folder into itself must fail"
+        );
+        assert!(
+            service
+                .move_to_folder("music/sub", "music/sub/nested")
+                .is_err(),
+            "moving folder into descendant must fail"
+        );
+
+        let meta_path = root.join("meta.json");
+        fs::write(
+            &meta_path,
+            serde_json::to_vec_pretty(&json!({
+                "a": "root a",
+                "a/a/c": "nested repeated segment"
+            }))
+            .unwrap(),
+        )
+        .expect("write root metadata");
+        super::move_root_folder_metadata_subtree(&root, "a", "b").expect("move metadata subtree");
+        let moved: Value = serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(moved.get("b"), Some(&json!("root a")));
+        assert_eq!(moved.get("b/a/c"), Some(&json!("nested repeated segment")));
+        assert!(moved.get("b/c").is_none());
 
         let _ = fs::remove_dir_all(root);
     }

@@ -146,6 +146,11 @@ fn gpt_image_2_canvas_size(width: u64, height: u64) -> String {
         let scale = (MAX_PIXELS / (w as f64 * h as f64)).sqrt();
         w = round_down_16(w as f64 * scale);
         h = round_down_16(h as f64 * scale);
+        if w > h.saturating_mul(3) {
+            w = round_down_16((h.saturating_mul(3)) as f64);
+        } else if h > w.saturating_mul(3) {
+            h = round_down_16((w.saturating_mul(3)) as f64);
+        }
     }
 
     format!("{w}x{h}")

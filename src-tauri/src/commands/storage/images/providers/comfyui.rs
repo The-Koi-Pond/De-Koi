@@ -546,12 +546,15 @@ async fn upload_comfyui_reference(
 }
 
 pub(super) fn validate_runpod_endpoint_id(connection: &Value) -> AppResult<String> {
-    let raw = connection
-        .get("imageEndpointId")
-        .or_else(|| connection.get("image_endpoint_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let raw = ["imageEndpointId", "image_endpoint_id"]
+        .into_iter()
+        .find_map(|key| {
+            connection
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .ok_or_else(|| AppError::invalid_input("RunPod ComfyUI requires an imageEndpointId"))?;
 
     if !raw
@@ -571,13 +574,12 @@ pub(super) fn extract_runpod_image(json: &Value) -> AppResult<Option<(String, St
         return Ok(None);
     };
     for item in images {
-        let candidate = item
-            .get("data")
-            .or_else(|| item.get("base64"))
-            .or_else(|| item.get("image"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let candidate = ["data", "base64", "image"].into_iter().find_map(|key| {
+            item.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
         if let Some(raw) = candidate {
             let (declared_mime, payload) = strip_data_url(raw);
             return Ok(Some(validated_base64_image(

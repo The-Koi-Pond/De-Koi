@@ -68,7 +68,9 @@ pub(super) fn normalize_stability_sd3_model(model: &str) -> String {
         return "sd3.5-large".to_string();
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "sd3-large" => "sd3.5-large".to_string(),
+        "sd3-large" | "stable-image-core" | "core" | "stable-image-ultra" | "ultra" => {
+            "sd3.5-large".to_string()
+        }
         "sd3-large-turbo" => "sd3.5-large-turbo".to_string(),
         "sd3-medium" => "sd3.5-medium".to_string(),
         _ => trimmed.to_string(),
@@ -188,11 +190,13 @@ pub(super) async fn generate_stability_image(
     let url = stability_url(&base, target_path);
     let mut form = multipart::Form::new()
         .text("prompt", prompt.to_string())
-        .text("output_format", "png")
-        .text(
+        .text("output_format", "png");
+    if !has_ref {
+        form = form.text(
             "aspect_ratio",
             closest_stability_aspect_ratio(width, height).to_string(),
         );
+    }
 
     if let Some(neg) = options
         .negative_prompt
