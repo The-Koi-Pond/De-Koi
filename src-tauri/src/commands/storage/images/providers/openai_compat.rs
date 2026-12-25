@@ -5,8 +5,8 @@ use marinara_core::{AppError, AppResult};
 
 use super::core::{
     bearer, closest_aspect_ratio, connection_api_key, connection_base_url, connection_model,
-    decode_reference_image, http_client, image_data_url, image_extension_from_mime_type,
-    parse_image_json, response_json, sanitize_error, ImageGenerationOptions,
+    decode_reference_image, image_data_url, image_extension_from_mime_type, parse_image_json,
+    pinned_http_client, response_json, sanitize_error, ImageGenerationOptions,
     DEFAULT_IMAGE_TIMEOUT_SECS,
 };
 
@@ -146,6 +146,11 @@ fn gpt_image_2_canvas_size(width: u64, height: u64) -> String {
         let scale = (MAX_PIXELS / (w as f64 * h as f64)).sqrt();
         w = round_down_16(w as f64 * scale);
         h = round_down_16(h as f64 * scale);
+        if w > h.saturating_mul(3) {
+            w = round_down_16((h.saturating_mul(3)) as f64);
+        } else if h > w.saturating_mul(3) {
+            h = round_down_16((w.saturating_mul(3)) as f64);
+        }
     }
 
     format!("{w}x{h}")
@@ -191,7 +196,7 @@ pub(super) async fn generate_openai_image(
     let full_prompt = openai_text_prompt(prompt, options.negative_prompt.as_deref());
     let size = openai_image_size(&model, width, height);
     let uses_gpt_image_api = is_openai_gpt_image_model(&model);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let response = if uses_gpt_image_api && !options.reference_images.is_empty() {
         let mut form = multipart::Form::new()
@@ -288,7 +293,7 @@ pub(super) async fn generate_xai_image(
     let base = connection_base_url(connection, "xai");
     let model = connection_model(connection, "grok-2-image");
     let api_key = connection_api_key(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let body = json!({
         "model": model,
@@ -335,7 +340,7 @@ pub(super) async fn generate_nanogpt_image(
     let base = connection_base_url(connection, "nanogpt");
     let model = connection_model(connection, "gpt-image-1");
     let api_key = connection_api_key(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let size = if is_openai_gpt_image_model(&model) {
         openai_image_size(&model, width, height)
@@ -402,7 +407,7 @@ pub(super) async fn generate_together_image(
     let base = connection_base_url(connection, "togetherai");
     let model = connection_model(connection, "black-forest-labs/FLUX.1-schnell-Free");
     let api_key = connection_api_key(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let mut body = Map::new();
     body.insert("prompt".to_string(), Value::String(prompt.to_string()));
@@ -467,7 +472,7 @@ pub(super) async fn generate_chat_image(
     let base = connection_base_url(connection, source);
     let model = connection_model(connection, "google/gemini-2.5-flash-image");
     let api_key = connection_api_key(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let full_prompt = match options
         .negative_prompt

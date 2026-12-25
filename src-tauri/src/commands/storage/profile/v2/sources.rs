@@ -20,6 +20,13 @@ pub(super) fn write_profile_v2_tables(
                 match collection {
                     "connections" => connection_secrets::mask_connection_for_read(&mut row),
                     "custom-tools" => custom_tools::redact_custom_tool_webhook_url(&mut row),
+                    "app-settings"
+                        if !connection_secrets::scrub_app_settings_row_for_export(&mut row) =>
+                    {
+                        return Ok(());
+                    }
+                    "chats" => connection_secrets::redact_chat_row_for_export(&mut row),
+                    "agents" => connection_secrets::redact_agent_row_for_export(&mut row),
                     _ => {}
                 }
                 sink.push(&row)

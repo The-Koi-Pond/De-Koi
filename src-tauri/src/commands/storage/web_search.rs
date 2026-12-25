@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const THROTTLE_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const ALLOWED_SEARCH_REDIRECT_HOSTS: [&str; 3] =
+    ["search.brave.com", "html.duckduckgo.com", "www.bing.com"];
 const PROVIDERS: [WebSearchProvider; 3] = [
     WebSearchProvider::Brave,
     WebSearchProvider::DuckDuckGo,
@@ -40,6 +43,24 @@ struct ProviderHttpResponse {
     body: String,
 }
 
+fn search_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 2 {
+            return attempt.stop();
+        }
+        let target = attempt.url();
+        let allowed = target.scheme() == "https"
+            && target
+                .host_str()
+                .is_some_and(|host| ALLOWED_SEARCH_REDIRECT_HOSTS.contains(&host));
+        if allowed {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 pub(crate) async fn search(
     query: &str,
     max_results: usize,
@@ -48,7 +69,7 @@ pub(crate) async fn search(
     let client = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent(user_agent)
-        .redirect(reqwest::redirect::Policy::limited(4))
+        .redirect(search_redirect_policy())
         .build()
         .map_err(|error| AppError::new("web_search_client_failed", error.to_string()))?;
     search_with_fetcher(
@@ -58,16 +79,26 @@ pub(crate) async fn search(
         move |_provider, url| {
             let client = client.clone();
             async move {
-                let response = client
+                let mut response = client
                     .get(url)
                     .send()
                     .await
                     .map_err(|error| request_failure_message(&error))?;
                 let status = response.status().as_u16();
-                let body = response
-                    .text()
+                let mut bytes = Vec::with_capacity(MAX_SEARCH_RESPONSE_BYTES.min(64 * 1024));
+                while let Some(chunk) = response
+                    .chunk()
                     .await
-                    .map_err(|error| request_failure_message(&error))?;
+                    .map_err(|error| request_failure_message(&error))?
+                {
+                    let remaining = MAX_SEARCH_RESPONSE_BYTES.saturating_sub(bytes.len());
+                    if chunk.len() > remaining {
+                        bytes.extend_from_slice(&chunk[..remaining]);
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let body = String::from_utf8_lossy(&bytes).into_owned();
                 Ok(ProviderHttpResponse { status, body })
             }
         },

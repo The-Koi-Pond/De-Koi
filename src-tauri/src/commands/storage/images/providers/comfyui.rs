@@ -11,10 +11,10 @@ use marinara_core::{AppError, AppResult};
 use super::super::percent_encode_component;
 use super::core::{
     bearer, configured_model, connection_api_key, connection_base_url, decode_reference_image,
-    fetch_image_url, http_client, image_data_url, image_extension_from_mime_type,
-    image_generation_profile, merge_prompt, reference_base64, resolve_seed, response_json,
-    sanitize_error, strip_data_url, validated_base64_image, ImageGenerationOptions,
-    COMFYUI_MAX_REFERENCE_IMAGES, COMFYUI_PLACEHOLDER_REFERENCE_BASE64,
+    fetch_image_url, image_data_url, image_extension_from_mime_type, image_generation_profile,
+    merge_prompt, pinned_http_client, reference_base64, resolve_seed, response_json,
+    sanitize_error, strip_data_url, validate_url_path_segment, validated_base64_image,
+    ImageGenerationOptions, COMFYUI_MAX_REFERENCE_IMAGES, COMFYUI_PLACEHOLDER_REFERENCE_BASE64,
 };
 
 #[derive(Clone, Debug)]
@@ -327,6 +327,36 @@ pub(super) fn comfy_replacements(
     map
 }
 
+fn replace_placeholders_single_pass(input: &str, replacements: &BTreeMap<String, Value>) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        if rest.starts_with('%') {
+            let mut matched = None;
+            // Match longest token first so `%reference_image_01%` wins over shorter prefixes.
+            for (token, replacement) in replacements.iter().rev() {
+                if rest.starts_with(token.as_str()) {
+                    matched = Some((token.len(), replacement));
+                    break;
+                }
+            }
+            if let Some((token_len, replacement)) = matched {
+                match replacement {
+                    Value::String(r) => output.push_str(r),
+                    other => output.push_str(&other.to_string()),
+                }
+                cursor += token_len;
+                continue;
+            }
+        }
+        let next_char = rest.chars().next().expect("cursor is within input");
+        output.push(next_char);
+        cursor += next_char.len_utf8();
+    }
+    output
+}
+
 pub(super) fn replace_workflow_placeholders(
     value: Value,
     replacements: &BTreeMap<String, Value>,
@@ -336,17 +366,10 @@ pub(super) fn replace_workflow_placeholders(
             if let Some(exact) = replacements.get(&s) {
                 return exact.clone();
             }
-            let mut updated = s;
-            for (token, replacement) in replacements {
-                if updated.contains(token.as_str()) {
-                    let as_text = match replacement {
-                        Value::String(r) => r.clone(),
-                        other => other.to_string(),
-                    };
-                    updated = updated.replace(token.as_str(), &as_text);
-                }
+            if !s.contains('%') {
+                return Value::String(s);
             }
-            Value::String(updated)
+            Value::String(replace_placeholders_single_pass(&s, replacements))
         }
         Value::Array(items) => Value::Array(
             items
@@ -376,7 +399,7 @@ pub(super) async fn generate_comfyui_image(
     let defaults = comfyui_defaults(connection);
     let workflow =
         parse_workflow_from_connection(connection)?.unwrap_or_else(default_comfyui_workflow);
-    let client = http_client(240)?;
+    let client = pinned_http_client(&base, true, 240).await?;
 
     let mut replacements = comfy_replacements(connection, prompt, width, height, options);
     let name_tokens = comfy_reference_name_tokens(&workflow);
@@ -421,7 +444,8 @@ pub(super) async fn generate_comfyui_image(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::new("image_response_error", "ComfyUI did not return a prompt_id"))?
+        .ok_or_else(|| AppError::new("image_response_error", "ComfyUI did not return a prompt_id"))
+        .and_then(|id| validate_url_path_segment(id, "ComfyUI prompt_id"))?
         .to_string();
 
     for _ in 0..120 {
@@ -522,12 +546,15 @@ async fn upload_comfyui_reference(
 }
 
 pub(super) fn validate_runpod_endpoint_id(connection: &Value) -> AppResult<String> {
-    let raw = connection
-        .get("imageEndpointId")
-        .or_else(|| connection.get("image_endpoint_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let raw = ["imageEndpointId", "image_endpoint_id"]
+        .into_iter()
+        .find_map(|key| {
+            connection
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .ok_or_else(|| AppError::invalid_input("RunPod ComfyUI requires an imageEndpointId"))?;
 
     if !raw
@@ -547,13 +574,12 @@ pub(super) fn extract_runpod_image(json: &Value) -> AppResult<Option<(String, St
         return Ok(None);
     };
     for item in images {
-        let candidate = item
-            .get("data")
-            .or_else(|| item.get("base64"))
-            .or_else(|| item.get("image"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let candidate = ["data", "base64", "image"].into_iter().find_map(|key| {
+            item.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
         if let Some(raw) = candidate {
             let (declared_mime, payload) = strip_data_url(raw);
             return Ok(Some(validated_base64_image(
@@ -582,7 +608,7 @@ pub(super) async fn generate_runpod_comfyui_image(
     let replacements = comfy_replacements(connection, prompt, width, height, options);
     let prepared_workflow = replace_workflow_placeholders(workflow, &replacements);
 
-    let submit_client = http_client(30)?;
+    let submit_client = pinned_http_client(&base, false, 30).await?;
     let submit_res = bearer(
         submit_client.post(format!("{base}/{endpoint_id}/run")),
         api_key,
@@ -597,10 +623,11 @@ pub(super) async fn generate_runpod_comfyui_image(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::new("image_response_error", "RunPod did not return a job id"))?
+        .ok_or_else(|| AppError::new("image_response_error", "RunPod did not return a job id"))
+        .and_then(|id| validate_url_path_segment(id, "RunPod job id"))?
         .to_string();
 
-    let poll_client = http_client(210)?;
+    let poll_client = pinned_http_client(&base, false, 210).await?;
     for _ in 0..90 {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let status_res = bearer(

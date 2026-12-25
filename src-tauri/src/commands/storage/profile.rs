@@ -1075,6 +1075,26 @@ fn profile_collections_import_plan(
         if collection == "connections" {
             rows = normalize_profile_connection_rows(state, rows, mode)?;
         }
+        if collection == "app-settings" {
+            rows.retain(|row| {
+                !row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(connection_secrets::is_reserved_app_settings_id)
+            });
+            if mode == ProfileImportMode::Commit {
+                let existing_reserved =
+                    state
+                        .storage
+                        .list("app-settings")?
+                        .into_iter()
+                        .filter(|row| {
+                            row.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(connection_secrets::is_reserved_app_settings_id)
+                        });
+                rows.extend(existing_reserved);
+            }
+        }
         if collection == "extensions" {
             disable_imported_extension_rows(&mut rows);
         }
@@ -1141,7 +1161,7 @@ fn normalize_profile_connection_rows(
     match mode {
         ProfileImportMode::Commit => rows
             .into_iter()
-            .map(|row| connection_secrets::prepare_connection_for_create(state, row))
+            .map(|row| connection_secrets::prepare_connection_for_external_create(state, row))
             .collect(),
         ProfileImportMode::Preview => {
             for row in &rows {
@@ -1577,12 +1597,13 @@ fn insert_profile_import_aliases(imported: &mut Map<String, Value>) {
 fn profile_collections(state: &AppState) -> AppResult<Map<String, Value>> {
     let mut collections = Map::new();
     for collection in contracts::profile_collections() {
-        let rows = if collection == "connections" {
-            connection_secrets::connections_for_export(state)?
-        } else if collection == "custom-tools" {
-            custom_tools::custom_tools_for_export(state)?
-        } else {
-            state.storage.list(collection)?
+        let rows = match collection {
+            "connections" => connection_secrets::connections_for_export(state)?,
+            "custom-tools" => custom_tools::custom_tools_for_export(state)?,
+            "app-settings" => connection_secrets::app_settings_for_export(state)?,
+            "chats" => connection_secrets::chats_for_export(state)?,
+            "agents" => connection_secrets::agents_for_export(state)?,
+            _ => state.storage.list(collection)?,
         };
         collections.insert(collection.to_string(), Value::Array(rows));
     }

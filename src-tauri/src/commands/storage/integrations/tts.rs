@@ -184,7 +184,15 @@ fn load_config(state: &AppState) -> AppResult<Value> {
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
     {
-        config["apiKey"] = Value::String(decrypt_tts_api_key(state, encrypted)?);
+        match decrypt_tts_api_key(state, encrypted) {
+            Ok(key) => {
+                config["apiKey"] = Value::String(key);
+            }
+            Err(_) => {
+                log::warn!("[tts] stored TTS API key could not be decrypted");
+                config["apiKey"] = Value::String(String::new());
+            }
+        }
     }
     Ok(config)
 }
@@ -208,10 +216,31 @@ fn put_config(state: &AppState, body: Value) -> AppResult<Value> {
     let mut config = config_with_defaults(body);
     if config.get("apiKey").and_then(Value::as_str) == Some(TTS_API_KEY_MASK) {
         let existing = load_config(state)?;
-        config["apiKey"] = existing
-            .get("apiKey")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new()));
+        let existing_source = existing
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("openai")
+            .trim()
+            .to_ascii_lowercase();
+        let next_source = config
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("openai")
+            .trim()
+            .to_ascii_lowercase();
+        let existing_base = configured_base_url(&existing);
+        let next_base = configured_base_url(&config);
+        let same_target = existing_source == next_source
+            && connection_secrets::url_origin_key(&existing_base)
+                == connection_secrets::url_origin_key(&next_base);
+        config["apiKey"] = if same_target {
+            existing
+                .get("apiKey")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()))
+        } else {
+            Value::String(String::new())
+        };
     }
     let stored_config = config_for_storage(state, config)?;
     state.storage.upsert_with_id(
@@ -247,11 +276,19 @@ fn config_for_storage(state: &AppState, mut config: Value) -> AppResult<Value> {
 }
 
 fn encrypt_tts_api_key(state: &AppState, api_key: &str) -> AppResult<String> {
-    connection_secrets::encrypt_secret(state, api_key)
+    connection_secrets::encrypt_secret_with_aad(
+        state,
+        api_key,
+        connection_secrets::SECRET_DOMAIN_TTS,
+    )
 }
 
 fn decrypt_tts_api_key(state: &AppState, encrypted: &str) -> AppResult<String> {
-    connection_secrets::decrypt_secret(state, encrypted)
+    connection_secrets::decrypt_secret_with_aad(
+        state,
+        encrypted,
+        connection_secrets::SECRET_DOMAIN_TTS,
+    )
 }
 
 fn tts_request_timeout_ms(config: &Value) -> u64 {
@@ -298,13 +335,18 @@ async fn voices(state: &AppState) -> AppResult<Value> {
         config.get("model").and_then(Value::as_str),
         config.get("voicesPath").and_then(Value::as_str),
     );
-    if let Err(error) = validate_tts_provider_url(&voices_url, source).await {
-        return Ok(fallback_voices_with_error(source, &error));
-    }
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?
+    let client = match tts_http_client_for_url(
+        &voices_url,
+        source,
+        Duration::from_secs(10),
+        "tts_client_error",
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(error) => return Ok(fallback_voices_with_error(source, &error)),
+    };
+    let response = client
         .get(voices_url)
         .headers(openai_headers(api_key)?)
         .send()
@@ -316,7 +358,10 @@ async fn voices(state: &AppState) -> AppResult<Value> {
                 Err(error) => {
                     return Ok(fallback_voices_with_error(
                         source,
-                        &AppError::new("tts_response_error", error.to_string()),
+                        &AppError::new(
+                            "tts_response_error",
+                            marinara_security::redact_sensitive_text(&error.to_string()),
+                        ),
                     ));
                 }
             };
@@ -347,7 +392,10 @@ async fn voices(state: &AppState) -> AppResult<Value> {
         }
         Err(error) => Ok(fallback_voices_with_error(
             source,
-            &AppError::new("tts_provider_unreachable", error.to_string()),
+            &AppError::new(
+                "tts_provider_unreachable",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            ),
         )),
     }
 }
@@ -427,12 +475,13 @@ async fn speak(state: &AppState, body: Value) -> AppResult<Value> {
     } else {
         format!("{base}/audio/speech")
     };
-    validate_tts_provider_url(&url, source).await?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(tts_request_timeout_ms(&config)))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?;
+    let client = tts_http_client_for_url(
+        &url,
+        source,
+        Duration::from_millis(tts_request_timeout_ms(&config)),
+        "tts_client_error",
+    )
+    .await?;
     let provider_text = if source == "elevenlabs" {
         let card_for = |id: &str| state.storage.get("characters", id).ok().flatten();
         match delivery_tag::delivery_tag_for_voice(&config, voice, card_for) {
@@ -541,11 +590,13 @@ async fn sound_effect(
         "{}/v1/sound-generation?output_format=mp3_44100_128",
         elevenlabs_api_root(base)
     );
-    validate_tts_provider_url(&url, source).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(tts_request_timeout_ms(config)))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?;
+    let client = tts_http_client_for_url(
+        &url,
+        source,
+        Duration::from_millis(tts_request_timeout_ms(config)),
+        "tts_client_error",
+    )
+    .await?;
     let request = client
         .post(url)
         .headers(elevenlabs_headers(api_key)?)
@@ -570,10 +621,12 @@ async fn audio_response(
     request: reqwest::RequestBuilder,
     fallback_content_type: &str,
 ) -> AppResult<Value> {
-    let response = request
-        .send()
-        .await
-        .map_err(|error| AppError::new("tts_provider_unreachable", error.to_string()))?;
+    let response = request.send().await.map_err(|error| {
+        AppError::new(
+            "tts_provider_unreachable",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     let status = response.status();
     let content_type = response
         .headers()
@@ -619,11 +672,12 @@ async fn read_capped_audio_bytes(mut response: reqwest::Response) -> AppResult<V
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| AppError::new("tts_response_error", error.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        AppError::new(
+            "tts_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_TTS_AUDIO_BYTES {
             return Err(AppError::invalid_input("TTS audio response is too large"));
         }
@@ -678,14 +732,19 @@ fn tts_provider_local_urls_allowed(source: &str) -> bool {
     provider_local_urls_enabled(TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG) || source == "pockettts"
 }
 
-async fn validate_tts_provider_url(url: &str, source: &str) -> AppResult<()> {
-    validate_provider_url_for_request(
+async fn tts_http_client_for_url(
+    url: &str,
+    source: &str,
+    timeout: Duration,
+    error_code: &'static str,
+) -> AppResult<reqwest::Client> {
+    let (parsed, resolved) = validate_provider_url_with_resolution(
         url,
         tts_provider_local_urls_allowed(source),
         TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
     )
     .await?;
-    Ok(())
+    build_pinned_http_client(&parsed, resolved.as_deref(), timeout, error_code)
 }
 
 /// Builds the OpenAI-compatible voice discovery endpoint.
@@ -794,14 +853,10 @@ async fn elevenlabs_voices(config: &Value, base: &str) -> AppResult<Value> {
         return Ok(fallback_voices("elevenlabs"));
     }
     let root = elevenlabs_api_root(base);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| AppError::new("tts_client_error", error.to_string()))?;
     let mut parsed = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for voice_type in ELEVENLABS_VOICE_TYPES {
-        for data in elevenlabs_voice_pages(&client, &root, api_key, Some(*voice_type)).await? {
+        for data in elevenlabs_voice_pages(&root, api_key, Some(*voice_type)).await? {
             for voice in parse_voice_options(&data) {
                 push_unique_voice_option(&mut parsed, &mut seen, voice);
             }
@@ -820,7 +875,6 @@ async fn elevenlabs_voices(config: &Value, base: &str) -> AppResult<Value> {
 }
 
 async fn elevenlabs_voice_pages(
-    client: &reqwest::Client,
     root: &str,
     api_key: &str,
     voice_type: Option<&str>,
@@ -829,14 +883,8 @@ async fn elevenlabs_voice_pages(
     let mut next_page_token: Option<String> = None;
     let mut seen_page_tokens = std::collections::HashSet::new();
     for _ in 0..ELEVENLABS_VOICE_PAGE_LIMIT {
-        let data = elevenlabs_voice_page(
-            client,
-            root,
-            api_key,
-            voice_type,
-            next_page_token.as_deref(),
-        )
-        .await?;
+        let data =
+            elevenlabs_voice_page(root, api_key, voice_type, next_page_token.as_deref()).await?;
         let has_more = data
             .get("has_more")
             .and_then(Value::as_bool)
@@ -863,20 +911,30 @@ async fn elevenlabs_voice_pages(
 }
 
 async fn elevenlabs_voice_page(
-    client: &reqwest::Client,
     root: &str,
     api_key: &str,
     voice_type: Option<&str>,
     next_page_token: Option<&str>,
 ) -> AppResult<Value> {
     let url = elevenlabs_voice_page_url(root, voice_type, next_page_token)?;
-    validate_tts_provider_url(&url, "elevenlabs").await?;
+    let client = tts_http_client_for_url(
+        &url,
+        "elevenlabs",
+        Duration::from_secs(10),
+        "tts_client_error",
+    )
+    .await?;
     let response = client
         .get(url)
         .headers(elevenlabs_headers(api_key)?)
         .send()
         .await
-        .map_err(|error| AppError::new("tts_provider_unreachable", error.to_string()))?;
+        .map_err(|error| {
+            AppError::new(
+                "tts_provider_unreachable",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
     if !response.status().is_success() {
         let status = response.status();
         let raw_detail = response.text().await.unwrap_or_default();
@@ -887,10 +945,12 @@ async fn elevenlabs_voice_page(
             json!({ "detail": detail }),
         ));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| AppError::new("tts_response_error", error.to_string()))
+    response.json::<Value>().await.map_err(|error| {
+        AppError::new(
+            "tts_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })
 }
 
 fn elevenlabs_voice_page_url(
@@ -1838,5 +1898,53 @@ mod tests {
 
         // The key check fires, not the voice check: a sound effect has no voice.
         assert!(error.message.contains("API key is not configured"));
+    }
+
+    #[test]
+    fn put_config_clears_masked_api_key_when_base_url_origin_or_source_changes() {
+        let state = test_state("tts-clear-key-origin-change");
+        put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-tts-secret"
+            }),
+        )
+        .expect("initial TTS config should save");
+        assert_eq!(
+            load_config(&state).unwrap()["apiKey"],
+            json!("sk-tts-secret")
+        );
+
+        // Same-origin edit preserves saved key.
+        put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://api.openai.com/v2",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("same-origin update should save");
+        assert_eq!(
+            load_config(&state).unwrap()["apiKey"],
+            json!("sk-tts-secret")
+        );
+
+        // Cross-origin baseUrl edit must not carry the previous host's API key.
+        put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://other-tts.example/v1",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("cross-origin update should save");
+        assert_eq!(load_config(&state).unwrap()["apiKey"], json!(""));
     }
 }

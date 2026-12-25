@@ -3,7 +3,7 @@ use super::contracts::{
     UndoCleanupRequest,
 };
 use crate::state::AppState;
-use crate::storage_commands::canonical_memory;
+use crate::storage_commands::{canonical_memory, knowledge_edges};
 use marinara_core::{new_id, now_iso, AppError, AppResult};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -369,27 +369,39 @@ fn build_replacement(
     })))
 }
 
-fn source_cleanup_metadata(
-    batch_id: &str,
-    applied_at: &str,
-    operation: &str,
-    previous_status: &str,
+struct SourceCleanupMetadataInput<'a> {
+    batch_id: &'a str,
+    applied_at: &'a str,
+    operation: &'a str,
+    previous_status: &'a str,
     previous_updated_at: Option<String>,
     previous_superseded_by: Option<String>,
     previous_memory_cleanup: Option<Value>,
-) -> Value {
-    let previous_memory_cleanup_present = previous_memory_cleanup.is_some();
-    json!({
-        "batchId": batch_id,
+    previous_knowledge_edges: Vec<Value>,
+}
+
+fn source_cleanup_metadata(input: SourceCleanupMetadataInput<'_>) -> Value {
+    let previous_memory_cleanup_present = input.previous_memory_cleanup.is_some();
+    let mut metadata = json!({
+        "batchId": input.batch_id,
         "role": "source",
-        "operation": operation,
-        "appliedAt": applied_at,
-        "previousStatus": previous_status,
-        "previousUpdatedAt": previous_updated_at,
-        "previousSupersededByMemoryId": previous_superseded_by,
+        "operation": input.operation,
+        "appliedAt": input.applied_at,
+        "previousStatus": input.previous_status,
+        "previousUpdatedAt": input.previous_updated_at,
+        "previousSupersededByMemoryId": input.previous_superseded_by,
         "previousMemoryCleanupPresent": previous_memory_cleanup_present,
-        "previousMemoryCleanup": previous_memory_cleanup.unwrap_or(Value::Null)
-    })
+        "previousMemoryCleanup": input.previous_memory_cleanup.unwrap_or(Value::Null)
+    });
+    if !input.previous_knowledge_edges.is_empty() {
+        if let Some(object) = metadata.as_object_mut() {
+            object.insert(
+                "previousKnowledgeEdges".to_string(),
+                Value::Array(input.previous_knowledge_edges),
+            );
+        }
+    }
+    metadata
 }
 
 #[cfg(test)]
@@ -416,11 +428,17 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
     let applied_at_for_write = applied_at.clone();
     let operation = || {
         state.storage.update_collections_atomically(
-            vec!["canonical-memories", "memory-index-rows"],
+            vec![
+                "canonical-memories",
+                "memory-index-rows",
+                knowledge_edges::COLLECTION,
+            ],
             move |collections| {
-                let (memory_collections, index_collections) = collections.split_at_mut(1);
+                let (memory_collections, rest) = collections.split_at_mut(1);
+                let (index_collections, edge_collections) = rest.split_at_mut(1);
                 let memories = memory_collections[0].rows_mut();
                 let index_rows = index_collections[0].rows_mut();
+                let edges = edge_collections[0].rows_mut();
                 let selected = request
                     .proposals
                     .iter()
@@ -472,6 +490,39 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
                                 .to_string(),
                         )
                     };
+                    let replacement_source_edges: Vec<Value> = if replacement.is_some() {
+                        let mut seen_holders = std::collections::HashSet::new();
+                        let mut collected = Vec::new();
+                        for source_id in &proposal.source_ids {
+                            for edge in edges.iter().filter(|edge| {
+                                value_string(edge, "memoryId").as_deref()
+                                    == Some(source_id.as_str())
+                                    && matches!(
+                                        value_string(edge, "status").as_deref(),
+                                        Some("active" | "invalidated")
+                                    )
+                            }) {
+                                let holder_kind = edge
+                                    .get("holder")
+                                    .and_then(|h| h.get("kind"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let holder_id = edge
+                                    .get("holder")
+                                    .and_then(|h| h.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if seen_holders.insert((holder_kind, holder_id)) {
+                                    collected.push(edge.clone());
+                                }
+                            }
+                        }
+                        collected
+                    } else {
+                        Vec::new()
+                    };
                     for source_id in &proposal.source_ids {
                         let source = memory_by_id_mut(memories, source_id)?;
                         let previous_status =
@@ -483,6 +534,33 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
                             .and_then(Value::as_object)
                             .and_then(|payload| payload.get("memoryCleanup"))
                             .cloned();
+                        let next_status = if discard { "deleted" } else { "superseded" };
+                        let pre_edges: Vec<Value> = edges
+                            .iter()
+                            .filter(|edge| {
+                                value_string(edge, "memoryId").as_deref()
+                                    == Some(source_id.as_str())
+                            })
+                            .cloned()
+                            .collect();
+                        knowledge_edges::apply_memory_lifecycle(
+                            edges,
+                            source_id,
+                            false,
+                            &previous_status,
+                            next_status,
+                            &applied_at_for_write,
+                        )?;
+                        let changed_previous_edges: Vec<Value> = pre_edges
+                            .into_iter()
+                            .filter(|before| {
+                                let before_id = value_string(before, "id");
+                                edges
+                                    .iter()
+                                    .find(|after| value_string(after, "id") == before_id)
+                                    .is_some_and(|after| after != before)
+                            })
+                            .collect();
                         let source_object = source.as_object_mut().ok_or_else(|| {
                             AppError::invalid_input("Stored canonical memory is not an object")
                         })?;
@@ -495,21 +573,22 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
                             })?;
                         source_payload.insert(
                             "memoryCleanup".to_string(),
-                            source_cleanup_metadata(
-                                &batch_id_for_write,
-                                &applied_at_for_write,
-                                if discard {
+                            source_cleanup_metadata(SourceCleanupMetadataInput {
+                                batch_id: &batch_id_for_write,
+                                applied_at: &applied_at_for_write,
+                                operation: if discard {
                                     "discard"
                                 } else if proposal.proposal_type == ProposalType::Clarify {
                                     "clarify"
                                 } else {
                                     "consolidate"
                                 },
-                                &previous_status,
+                                previous_status: &previous_status,
                                 previous_updated_at,
                                 previous_superseded_by,
                                 previous_memory_cleanup,
-                            ),
+                                previous_knowledge_edges: changed_previous_edges,
+                            }),
                         );
                         if discard {
                             source_object.insert("status".to_string(), json!("deleted"));
@@ -528,6 +607,26 @@ pub(crate) fn apply_canonical_cleanup_with_lease(
                         canonical_memory::replace_memory_lexical_index(index_rows, &changed)?;
                     }
                     if let Some(replacement) = replacement {
+                        if let Some(replacement_id) = value_string(&replacement, "id") {
+                            for mut edge in replacement_source_edges {
+                                if let Some(edge_obj) = edge.as_object_mut() {
+                                    edge_obj.insert("id".to_string(), Value::String(new_id()));
+                                    edge_obj.insert(
+                                        "memoryId".to_string(),
+                                        Value::String(replacement_id.clone()),
+                                    );
+                                    edge_obj.insert(
+                                        "createdAt".to_string(),
+                                        json!(applied_at_for_write),
+                                    );
+                                    edge_obj.insert(
+                                        "updatedAt".to_string(),
+                                        json!(applied_at_for_write),
+                                    );
+                                }
+                                edges.push(edge);
+                            }
+                        }
                         canonical_memory::replace_memory_lexical_index(index_rows, &replacement)?;
                         memories.push(replacement);
                         created += 1;
@@ -567,11 +666,17 @@ pub(crate) fn undo_canonical_cleanup(
     let batch_id = request.batch_id.clone();
     let scope = request.scope.clone();
     state.storage.update_collections_atomically(
-        vec!["canonical-memories", "memory-index-rows"],
+        vec![
+            "canonical-memories",
+            "memory-index-rows",
+            knowledge_edges::COLLECTION,
+        ],
         move |collections| {
-            let (memory_collections, index_collections) = collections.split_at_mut(1);
+            let (memory_collections, rest) = collections.split_at_mut(1);
+            let (index_collections, edge_collections) = rest.split_at_mut(1);
             let memories = memory_collections[0].rows_mut();
             let index_rows = index_collections[0].rows_mut();
+            let edges = edge_collections[0].rows_mut();
             let source_ids = memories
                 .iter()
                 .filter(|memory| {
@@ -668,6 +773,16 @@ pub(crate) fn undo_canonical_cleanup(
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                     || !previous_memory_cleanup.is_null();
+                let applied_at = metadata
+                    .get("appliedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let previous_knowledge_edges = metadata
+                    .get("previousKnowledgeEdges")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 // Canonical rows require updatedAt. Legacy rows without a saved
                 // value fall back through durable row/batch time before undo time.
                 let fallback_updated_at = value_string(memory, "createdAt")
@@ -709,9 +824,26 @@ pub(crate) fn undo_canonical_cleanup(
                 }
                 let changed = Value::Object(object.clone());
                 canonical_memory::replace_memory_lexical_index(index_rows, &changed)?;
+                for previous_edge in previous_knowledge_edges {
+                    let Some(edge_id) = value_string(&previous_edge, "id") else {
+                        continue;
+                    };
+                    if let Some(current_edge) = edges
+                        .iter_mut()
+                        .find(|edge| value_string(edge, "id").as_deref() == Some(edge_id.as_str()))
+                    {
+                        if current_edge.get("updatedAt").and_then(Value::as_str)
+                            == Some(applied_at.as_str())
+                        {
+                            *current_edge = previous_edge;
+                        }
+                    }
+                }
             }
             for id in &replacement_ids {
                 let memory = memory_by_id_mut(memories, id)?;
+                let previous_status =
+                    value_string(memory, "status").unwrap_or_else(|| "active".to_string());
                 let object = memory.as_object_mut().ok_or_else(|| {
                     AppError::invalid_input("Stored canonical memory is not an object")
                 })?;
@@ -728,6 +860,14 @@ pub(crate) fn undo_canonical_cleanup(
                 }
                 let changed = Value::Object(object.clone());
                 canonical_memory::replace_memory_lexical_index(index_rows, &changed)?;
+                knowledge_edges::apply_memory_lifecycle(
+                    edges,
+                    id,
+                    false,
+                    &previous_status,
+                    "superseded",
+                    &undo_at,
+                )?;
             }
             Ok(json!({
                 "batchId": batch_id,
@@ -1517,5 +1657,188 @@ mod tests {
                 "memory-c".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn canonical_cleanup_apply_and_undo_update_and_restore_knowledge_edges() {
+        let state = test_state("canonical-cleanup-knowledge-edges");
+        let memory_a = automatic_character_memory(&state, "memory-a", "Mira has the brass key.");
+        let memory_b = automatic_character_memory(&state, "memory-b", "Mira keeps the brass key.");
+        let memory_discard =
+            automatic_character_memory(&state, "memory-discard", "Temporary throwaway note.");
+
+        knowledge_edges::upsert_edge(
+            &state,
+            json!({
+                "memoryId": "memory-a",
+                "holder": { "kind": "character", "id": "mira" },
+                "stance": "knows",
+                "status": "active",
+                "provenance": [{
+                    "kind": "scene_witness",
+                    "author": "system",
+                    "messageIds": ["msg-1"],
+                    "createdAt": "2026-08-30T12:00:00.000Z"
+                }]
+            }),
+        )
+        .expect("character edge should seed");
+        knowledge_edges::upsert_edge(
+            &state,
+            json!({
+                "memoryId": "memory-a",
+                "holder": { "kind": "world", "id": "world" },
+                "stance": "knows",
+                "status": "active",
+                "provenance": [{
+                    "kind": "scene_witness",
+                    "author": "system",
+                    "messageIds": ["msg-1"],
+                    "createdAt": "2026-08-30T12:00:00.000Z"
+                }]
+            }),
+        )
+        .expect("world edge should seed");
+        knowledge_edges::upsert_edge(
+            &state,
+            json!({
+                "memoryId": "memory-discard",
+                "holder": { "kind": "character", "id": "mira" },
+                "stance": "knows",
+                "status": "active",
+                "provenance": [{
+                    "kind": "scene_witness",
+                    "author": "system",
+                    "messageIds": ["msg-2"],
+                    "createdAt": "2026-08-30T12:00:00.000Z"
+                }]
+            }),
+        )
+        .expect("discard edge should seed");
+
+        let applied = apply_canonical_cleanup(
+            &state,
+            discard_request(vec![
+                combine_proposal(
+                    "combine-1",
+                    &[&memory_a, &memory_b],
+                    "Mira keeps the brass key.",
+                ),
+                discard_proposal(&memory_discard),
+            ]),
+        )
+        .expect("cleanup should apply");
+        let batch_id = applied["batchId"].as_str().unwrap().to_string();
+
+        let source_edges = knowledge_edges::query_edges(
+            &state,
+            json!({ "memoryIds": ["memory-a", "memory-discard"] }),
+        )
+        .expect("edges should query");
+        let source_edges = source_edges.as_array().unwrap();
+        let mira_a = source_edges
+            .iter()
+            .find(|e| {
+                e["memoryId"] == json!("memory-a") && e["holder"]["kind"] == json!("character")
+            })
+            .unwrap();
+        let world_a = source_edges
+            .iter()
+            .find(|e| e["memoryId"] == json!("memory-a") && e["holder"]["kind"] == json!("world"))
+            .unwrap();
+        let mira_discard = source_edges
+            .iter()
+            .find(|e| e["memoryId"] == json!("memory-discard"))
+            .unwrap();
+        assert_eq!(mira_a["stance"], json!("believes"));
+        assert_eq!(mira_a["status"], json!("active"));
+        assert_eq!(world_a["status"], json!("invalidated"));
+        assert_eq!(world_a["invalidatedReason"], json!("memory_superseded"));
+        assert_eq!(mira_discard["status"], json!("invalidated"));
+        assert_eq!(mira_discard["invalidatedReason"], json!("memory_deleted"));
+
+        // Attach a world edge to the replacement memory to verify undo invalidates it too.
+        let replacement_id = state
+            .storage
+            .list("canonical-memories")
+            .unwrap()
+            .into_iter()
+            .find(is_cleanup_replacement)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        knowledge_edges::upsert_edge(
+            &state,
+            json!({
+                "memoryId": replacement_id,
+                "holder": { "kind": "world", "id": "world" },
+                "stance": "knows",
+                "status": "active",
+                "provenance": [{
+                    "kind": "scene_witness",
+                    "author": "system",
+                    "messageIds": ["msg-1"],
+                    "createdAt": "2026-08-30T12:00:00.000Z"
+                }]
+            }),
+        )
+        .expect("replacement edge should seed");
+
+        undo_canonical_cleanup(
+            &state,
+            UndoCleanupRequest {
+                store: super::super::contracts::CleanupStore::Canonical,
+                scope: CleanupScope {
+                    kind: "character".to_string(),
+                    id: "mira".to_string(),
+                },
+                batch_id,
+            },
+        )
+        .expect("cleanup undo should succeed");
+
+        let restored_edges = knowledge_edges::query_edges(
+            &state,
+            json!({ "memoryIds": ["memory-a", "memory-discard", replacement_id] }),
+        )
+        .expect("restored edges should query");
+        let restored_edges = restored_edges.as_array().unwrap();
+        let mira_a = restored_edges
+            .iter()
+            .find(|e| {
+                e["memoryId"] == json!("memory-a") && e["holder"]["kind"] == json!("character")
+            })
+            .unwrap();
+        let world_a = restored_edges
+            .iter()
+            .find(|e| e["memoryId"] == json!("memory-a") && e["holder"]["kind"] == json!("world"))
+            .unwrap();
+        let mira_discard = restored_edges
+            .iter()
+            .find(|e| e["memoryId"] == json!("memory-discard"))
+            .unwrap();
+        let replacement_world_edge = restored_edges
+            .iter()
+            .find(|e| {
+                e["memoryId"] == json!(replacement_id) && e["holder"]["kind"] == json!("world")
+            })
+            .unwrap();
+        let replacement_mira_edge = restored_edges
+            .iter()
+            .find(|e| {
+                e["memoryId"] == json!(replacement_id) && e["holder"]["kind"] == json!("character")
+            })
+            .unwrap();
+        assert_eq!(mira_a["stance"], json!("knows"));
+        assert_eq!(mira_a["status"], json!("active"));
+        assert_eq!(world_a["status"], json!("active"));
+        assert_eq!(mira_discard["status"], json!("active"));
+        assert_eq!(replacement_world_edge["status"], json!("invalidated"));
+        assert_eq!(
+            replacement_world_edge["invalidatedReason"],
+            json!("memory_superseded")
+        );
+        assert_eq!(replacement_mira_edge["stance"], json!("believes"));
     }
 }

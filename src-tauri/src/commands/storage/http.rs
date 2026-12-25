@@ -478,7 +478,11 @@ pub(crate) fn giphy_update_config(state: &AppState, body: Value) -> AppResult<Va
         "app-settings",
         GIPHY_SETTINGS_KEY,
         json!({
-            GIPHY_API_KEY_ENCRYPTED_FIELD: connection_secrets::encrypt_secret(state, api_key)?,
+            GIPHY_API_KEY_ENCRYPTED_FIELD: connection_secrets::encrypt_secret_with_aad(
+                state,
+                api_key,
+                connection_secrets::SECRET_DOMAIN_GIPHY,
+            )?,
         }),
     )?;
     giphy_config(state)
@@ -505,9 +509,13 @@ fn stored_giphy_api_key(state: &AppState) -> AppResult<Option<String>> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return Ok(connection_secrets::decrypt_secret(state, encrypted)
-            .ok()
-            .filter(|value| validate_giphy_api_key(value).is_ok()));
+        return Ok(connection_secrets::decrypt_secret_with_aad(
+            state,
+            encrypted,
+            connection_secrets::SECRET_DOMAIN_GIPHY,
+        )
+        .ok()
+        .filter(|value| validate_giphy_api_key(value).is_ok()));
     }
     let Some(plain) = record
         .get(GIPHY_API_KEY_FIELD)
@@ -560,7 +568,16 @@ pub(crate) async fn gifs_search(state: &AppState, route: &ParsedPath) -> AppResu
     } else {
         "search"
     };
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| {
+            AppError::new(
+                "gif_request_failed",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
     let mut request = client
         .get(format!("https://api.giphy.com/v1/gifs/{endpoint}"))
         .query(&[
@@ -572,13 +589,25 @@ pub(crate) async fn gifs_search(state: &AppState, route: &ParsedPath) -> AppResu
     if !query.trim().is_empty() {
         request = request.query(&[("q", query.as_str())]);
     }
-    let data = request
-        .send()
-        .await
-        .map_err(|error| AppError::new("gif_request_failed", error.to_string()))?
-        .json::<Value>()
-        .await
-        .map_err(|error| AppError::new("gif_response_error", error.to_string()))?;
+    let response = request.send().await.map_err(|error| {
+        AppError::new(
+            "gif_request_failed",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AppError::new(
+            "gif_response_error",
+            format!("GIPHY returned HTTP {status}"),
+        ));
+    }
+    let data = response.json::<Value>().await.map_err(|error| {
+        AppError::new(
+            "gif_response_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     let items = data
         .get("data")
         .and_then(Value::as_array)

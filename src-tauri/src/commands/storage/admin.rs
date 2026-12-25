@@ -13,6 +13,7 @@ pub(crate) fn admin_clear_all(state: &AppState, body: Value) -> AppResult<Value>
     }
     state.storage.clear_all()?;
     remove_gallery_files_from_snapshot(state, &gallery_files);
+    clear_voice_notes(state)?;
     clear_runtime_media(state)?;
     clear_full_wipe_only_data(state)?;
     Ok(json!({ "success": true, "cleared": "all" }))
@@ -345,6 +346,8 @@ fn clear_full_wipe_only_data(state: &AppState) -> AppResult<()> {
         "backups",
         ".backup-downloads",
         ".profile-export-downloads",
+        ".profile-v2-exports",
+        ".profile-upload-imports",
         "secrets",
         ".avatar-thumbnails",
         ".managed-thumbnails",
@@ -449,6 +452,8 @@ mod tests {
             "backups/marinara-backup-test/.de-koi-backup-complete",
             ".backup-downloads/staging/archive.zip",
             ".profile-export-downloads/staging/profile.zip",
+            ".profile-upload-imports/upload-1.zip",
+            "voice-notes/chat-1/note-1.mp3",
             "secrets/connection-master.key",
             ".avatar-thumbnails/128/characters/avatar.png",
             ".managed-thumbnails/128/gallery/image.png",

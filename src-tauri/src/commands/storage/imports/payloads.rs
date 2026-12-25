@@ -228,8 +228,34 @@ pub(super) fn image_mime_from_path(path: &str) -> &'static str {
     }
 }
 
-fn resolve_charx_asset(bytes: &[u8], uri: &str, ext: Option<&str>) -> AppResult<Option<String>> {
+fn read_zip_entry_with_budget(
+    bytes: &[u8],
+    name: &str,
+    limit: usize,
+    remaining_total: &mut usize,
+) -> AppResult<Option<Vec<u8>>> {
+    let effective_limit = limit.min(*remaining_total);
+    let Some(contents) = read_zip_entry_with_limit(bytes, name, effective_limit)? else {
+        return Ok(None);
+    };
+    *remaining_total = remaining_total.saturating_sub(contents.len());
+    Ok(Some(contents))
+}
+
+fn resolve_charx_asset_with_budget(
+    bytes: &[u8],
+    uri: &str,
+    ext: Option<&str>,
+    remaining_total: &mut usize,
+) -> AppResult<Option<String>> {
     if is_inline_image_data_url(uri) {
+        if uri.len() > *remaining_total {
+            return Err(AppError::invalid_input(format!(
+                ".charx file exceeds total decoded asset budget ({} bytes)",
+                MAX_CHARX_TOTAL_DECLARED_BYTES
+            )));
+        }
+        *remaining_total = remaining_total.saturating_sub(uri.len());
         return Ok(Some(uri.to_string()));
     }
     let zip_path = if let Some(path) = uri.strip_prefix("embeded://") {
@@ -244,7 +270,9 @@ fn resolve_charx_asset(bytes: &[u8], uri: &str, ext: Option<&str>) -> AppResult<
     let Some(zip_path) = zip_path else {
         return Ok(None);
     };
-    let Some(asset) = read_zip_entry_with_limit(bytes, zip_path, MAX_CHARX_ASSET_BYTES)? else {
+    let Some(asset) =
+        read_zip_entry_with_budget(bytes, zip_path, MAX_CHARX_ASSET_BYTES, remaining_total)?
+    else {
         return Ok(None);
     };
     let mime = ext
@@ -284,7 +312,11 @@ fn charx_public_profile_banner_asset_ext(card_data: &Value, uri: &str) -> Option
         .map(ToOwned::to_owned)
 }
 
-fn resolve_charx_public_profile_banner(bytes: &[u8], card: &mut Value) -> AppResult<()> {
+fn resolve_charx_public_profile_banner(
+    bytes: &[u8],
+    card: &mut Value,
+    remaining_total: &mut usize,
+) -> AppResult<()> {
     let (uri, ext) = {
         let card_data = charx_character_data(card);
         let Some(uri) = card_data
@@ -300,7 +332,9 @@ fn resolve_charx_public_profile_banner(bytes: &[u8], card: &mut Value) -> AppRes
         (uri, ext)
     };
 
-    let Some(resolved) = resolve_charx_asset(bytes, &uri, ext.as_deref())? else {
+    let Some(resolved) =
+        resolve_charx_asset_with_budget(bytes, &uri, ext.as_deref(), remaining_total)?
+    else {
         return Ok(());
     };
     let target = if card.get("data").is_some_and(Value::is_object) {
@@ -315,7 +349,11 @@ fn resolve_charx_public_profile_banner(bytes: &[u8], card: &mut Value) -> AppRes
 }
 /// Reads `emotion` assets into De-Koi sprite records (expression name plus an
 /// image data URL). Assets that are missing or not packaged are skipped.
-fn resolve_charx_emotion_sprites(bytes: &[u8], card: &Value) -> AppResult<Vec<Value>> {
+fn resolve_charx_emotion_sprites(
+    bytes: &[u8],
+    card: &Value,
+    remaining_total: &mut usize,
+) -> AppResult<Vec<Value>> {
     let Some(assets) = charx_character_data(card)
         .get("assets")
         .and_then(Value::as_array)
@@ -323,15 +361,24 @@ fn resolve_charx_emotion_sprites(bytes: &[u8], card: &Value) -> AppResult<Vec<Va
         return Ok(Vec::new());
     };
     let mut sprites = Vec::new();
+    let mut seen_uris = std::collections::HashSet::new();
     for asset in assets {
         if asset.get("type").and_then(Value::as_str) != Some("emotion") {
             continue;
         }
+        if sprites.len() >= MAX_CHARX_ENTRIES {
+            return Err(AppError::invalid_input(format!(
+                ".charx file has too many emotion sprites (limit is {MAX_CHARX_ENTRIES})"
+            )));
+        }
         let Some(uri) = asset.get("uri").and_then(Value::as_str) else {
             continue;
         };
+        if !seen_uris.insert(uri.to_string()) {
+            continue;
+        }
         let ext = asset.get("ext").and_then(Value::as_str);
-        let Some(data) = resolve_charx_asset(bytes, uri, ext)? else {
+        let Some(data) = resolve_charx_asset_with_budget(bytes, uri, ext, remaining_total)? else {
             continue;
         };
         let expression = asset
@@ -355,8 +402,13 @@ fn resolve_charx_emotion_sprites(bytes: &[u8], card: &Value) -> AppResult<Vec<Va
 
 fn extract_charx(bytes: &[u8]) -> AppResult<Value> {
     validate_charx_zip_package_limits(bytes)?;
-    let Some(card_bytes) =
-        read_zip_entry_with_limit(bytes, "card.json", MAX_CHARX_CARD_JSON_BYTES)?
+    let mut remaining_total = MAX_CHARX_TOTAL_DECLARED_BYTES as usize;
+    let Some(card_bytes) = read_zip_entry_with_budget(
+        bytes,
+        "card.json",
+        MAX_CHARX_CARD_JSON_BYTES,
+        &mut remaining_total,
+    )?
     else {
         return Err(AppError::invalid_input(
             "Invalid .charx file: missing card.json at root.",
@@ -382,7 +434,12 @@ fn extract_charx(bytes: &[u8]) -> AppResult<Value> {
             });
         if let Some(asset) = selected {
             if let Some(uri) = asset.get("uri").and_then(Value::as_str) {
-                avatar = resolve_charx_asset(bytes, uri, asset.get("ext").and_then(Value::as_str))?;
+                avatar = resolve_charx_asset_with_budget(
+                    bytes,
+                    uri,
+                    asset.get("ext").and_then(Value::as_str),
+                    &mut remaining_total,
+                )?;
             }
         }
     }
@@ -392,8 +449,12 @@ fn extract_charx(bytes: &[u8]) -> AppResult<Value> {
             "assets/icon/images/main.webp",
             "assets/icon/images/main.jpg",
         ] {
-            if let Some(asset) = read_zip_entry_with_limit(bytes, fallback, MAX_CHARX_ASSET_BYTES)?
-            {
+            if let Some(asset) = read_zip_entry_with_budget(
+                bytes,
+                fallback,
+                MAX_CHARX_ASSET_BYTES,
+                &mut remaining_total,
+            )? {
                 let mime = image_mime_from_path(fallback);
                 avatar = Some(format!(
                     "data:{mime};base64,{}",
@@ -403,8 +464,12 @@ fn extract_charx(bytes: &[u8]) -> AppResult<Value> {
             }
         }
     }
-    resolve_charx_public_profile_banner(bytes, &mut card)?;
-    let sprites = resolve_charx_emotion_sprites(bytes, &card)?;
+    if let Some(object) = card.as_object_mut() {
+        object.remove(CHARX_SPRITES_FIELD);
+        object.remove("_avatarDataUrl");
+    }
+    resolve_charx_public_profile_banner(bytes, &mut card, &mut remaining_total)?;
+    let sprites = resolve_charx_emotion_sprites(bytes, &card, &mut remaining_total)?;
     if !sprites.is_empty() {
         let object = card
             .as_object_mut()

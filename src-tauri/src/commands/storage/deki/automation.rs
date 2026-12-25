@@ -62,7 +62,7 @@ pub(super) fn validate(
     let object = payload.as_object().unwrap_or(&empty);
     match mutation.kind {
         DekiDataMutationKind::Insert => {
-            if object.get("enabled").and_then(Value::as_bool) == Some(true) {
+            if object.get("enabled") != Some(&Value::Bool(false)) {
                 validation.error(
                     entity,
                     id,

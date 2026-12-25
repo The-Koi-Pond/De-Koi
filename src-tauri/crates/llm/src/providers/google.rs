@@ -489,10 +489,11 @@ pub(crate) async fn complete_google_rich(request: LlmRequest) -> AppResult<LlmCo
     let url = google_endpoint(&request, "generateContent", false);
     let body = google_generate_body(&request);
     log_prompt_connection_request("google.generateContent", &url, &request, &body);
-    let mut request_builder = provider_http_client_for_url(&url)
-        .await?
-        .post(url)
-        .json(&body);
+    let mut request_builder =
+        provider_http_client_for_url_with_read_timeout(&url, provider_non_stream_read_timeout())
+            .await?
+            .post(url)
+            .json(&body);
     if request.connection.provider == "google_vertex" {
         request_builder =
             apply_google_vertex_auth_headers(request_builder, &request.connection.api_key).await?;
@@ -560,10 +561,14 @@ pub(crate) async fn stream_google(
     let url = google_endpoint(&request, "streamGenerateContent", true);
     let body = google_generate_body(&request);
     log_prompt_connection_request("google.streamGenerateContent", &url, &request, &body);
-    let mut request_builder = provider_http_client_for_url(&url)
-        .await?
-        .post(url)
-        .json(&body);
+    let idle_timeout = provider_stream_idle_timeout(&request.connection.provider);
+    let mut request_builder = provider_http_client_for_url_with_read_timeout(
+        &url,
+        provider_response_headers_timeout().max(idle_timeout),
+    )
+    .await?
+    .post(url)
+    .json(&body);
     if request.connection.provider == "google_vertex" {
         request_builder =
             apply_google_vertex_auth_headers(request_builder, &request.connection.api_key).await?;
@@ -579,10 +584,7 @@ pub(crate) async fn stream_google(
     let mut buffer = String::new();
     let mut decoder = Utf8StreamDecoder::default();
     let mut completed = false;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            AppError::new("llm_stream_error", provider_transport_error_message(&error))
-        })?;
+    while let Some(chunk) = next_stream_chunk(&mut stream, idle_timeout).await? {
         decoder.push_chunk(&chunk, &mut buffer);
         ensure_sse_buffer_within_limit(&buffer)?;
         while let Some(block) = take_sse_block(&mut buffer) {

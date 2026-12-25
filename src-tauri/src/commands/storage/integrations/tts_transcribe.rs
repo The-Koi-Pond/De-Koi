@@ -128,27 +128,34 @@ pub(super) async fn transcribe(state: &AppState, body: Value) -> AppResult<Value
                 .text("response_format", "json"),
         )
     };
-    validate_tts_provider_url(&url, source).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(tts_request_timeout_ms(&config)))
-        .build()
-        .map_err(|error| AppError::new("stt_client_error", error.to_string()))?;
+    let client = tts_http_client_for_url(
+        &url,
+        source,
+        Duration::from_millis(tts_request_timeout_ms(&config)),
+        "stt_client_error",
+    )
+    .await?;
     let response = upload_request(&client, url, headers, form)
         .send()
         .await
-        .map_err(|error| AppError::new("stt_provider_error", error.to_string()))?;
+        .map_err(|error| {
+            AppError::new(
+                "stt_provider_error",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| AppError::new("stt_provider_error", error.to_string()))?;
+    let text = response.text().await.map_err(|error| {
+        AppError::new(
+            "stt_provider_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
     if !status.is_success() {
+        let detail = provider_error_detail(&text, 300);
         return Err(AppError::new(
             "stt_provider_error",
-            format!(
-                "Speech-to-text provider returned HTTP {status}: {}",
-                text.chars().take(300).collect::<String>()
-            ),
+            format!("Speech-to-text provider returned HTTP {status}: {detail}"),
         ));
     }
     let parsed: Value = serde_json::from_str(&text).map_err(|_| {

@@ -486,7 +486,176 @@ fn bytes_have_svg_root(bytes: &[u8]) -> bool {
     else {
         return false;
     };
-    after.is_empty() || after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace)
+    let valid_root =
+        after.is_empty() || after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace);
+    valid_root && !svg_contains_active_content(text)
+}
+
+fn decode_xml_numeric_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
+            if let Some(semi_rel) = input[i + 2..].find(';') {
+                if semi_rel > 0 && semi_rel <= 10 {
+                    let body = &input[i + 2..i + 2 + semi_rel];
+                    let code = if let Some(hex) =
+                        body.strip_prefix('x').or_else(|| body.strip_prefix('X'))
+                    {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        body.parse::<u32>().ok()
+                    };
+                    if let Some(ch) = code.and_then(char::from_u32) {
+                        out.push(ch);
+                        i += 2 + semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn tag_has_event_handler_attr(tag_lower: &str) -> bool {
+    let bytes = tag_lower.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let prev_is_delim = i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/');
+        if prev_is_delim && i + 2 < bytes.len() && bytes[i] == b'o' && bytes[i + 1] == b'n' {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if end > i + 2 {
+                let mut eq = end;
+                while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+                    eq += 1;
+                }
+                if eq < bytes.len() && bytes[eq] == b'=' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn svg_contains_active_content(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<!entity") || lower.contains("<?xml-stylesheet") {
+        return true;
+    }
+    let decoded_lower = decode_xml_numeric_entities(&lower);
+    let compact: String = decoded_lower
+        .chars()
+        .filter(|ch| !ch.is_ascii_control() && !ch.is_ascii_whitespace())
+        .collect();
+    for forbidden in [
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "data:image/svg+xml",
+        "data:application/xhtml+xml",
+    ] {
+        if decoded_lower.contains(forbidden) || compact.contains(forbidden) {
+            return true;
+        }
+    }
+    // Scan each XML tag `<...>` so namespaced elements (`<s:script>`, `<s:foreignObject>`, etc.)
+    // and inline event handlers are caught without falsely matching `<text>one=1</text>` or
+    // unrelated `<linearGradient xlink:href="#grad"/>` alongside `<animateTransform>`.
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Skip XML comments `<!-- ... -->`
+        if lower[i..].starts_with("<!--") {
+            if let Some(end_rel) = lower[i + 4..].find("-->") {
+                i += 4 + end_rel + 3;
+                continue;
+            }
+            return true;
+        }
+        // Find end of tag respecting attribute quotes
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        let tag = &lower[i + 1..j.min(bytes.len())];
+        let trimmed = tag.trim_start();
+        if !trimmed.starts_with('/') && !trimmed.starts_with('!') && !trimmed.starts_with('?') {
+            let name_end = trimmed
+                .find(|ch: char| ch.is_ascii_whitespace() || ch == '/' || ch == '>')
+                .unwrap_or(trimmed.len());
+            let full_name = &trimmed[..name_end];
+            let local_name = full_name
+                .rsplit_once(':')
+                .map(|(_, local)| local)
+                .unwrap_or(full_name);
+            if matches!(
+                local_name,
+                "script"
+                    | "foreignobject"
+                    | "iframe"
+                    | "embed"
+                    | "object"
+                    | "applet"
+                    | "meta"
+                    | "base"
+            ) {
+                return true;
+            }
+            if tag_has_event_handler_attr(trimmed) {
+                return true;
+            }
+            if matches!(local_name, "animate" | "set")
+                && (trimmed.contains("href")
+                    || decode_xml_numeric_entities(trimmed).contains("href"))
+            {
+                return true;
+            }
+        }
+        i = (j + 1).min(bytes.len());
+    }
+    false
 }
 
 pub(crate) fn extension_for_image_mime(mime: &str) -> Option<&'static str> {
@@ -697,5 +866,25 @@ mod tests {
         assert!(gallery_file_path(&state, "missing.png").is_err());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validate_image_bytes_rejects_active_or_scripted_svg_payloads() {
+        for payload in [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#
+                .as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body/></foreignObject></svg>"#
+                .as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"/></svg>"#
+                .as_slice(),
+            br#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg/>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="javascript:alert(1)"/></svg>"#
+                .as_slice(),
+        ] {
+            let err = validate_image_bytes_for_mime(Some("image/svg+xml"), payload)
+                .expect_err("active SVG payload must be rejected");
+            assert_eq!(err.code, INVALID_IMAGE_CODE);
+        }
     }
 }

@@ -5,9 +5,9 @@ use marinara_core::{AppError, AppResult};
 
 use super::core::{
     bearer, closest_aspect_ratio, connection_api_key, connection_base_url, connection_model,
-    decode_reference_image, http_client, image_extension_from_mime_type, image_response_base64,
-    response_json, sanitize_error, validated_base64_image, ImageGenerationOptions,
-    DEFAULT_IMAGE_TIMEOUT_SECS,
+    decode_reference_image, image_extension_from_mime_type, image_response_base64,
+    pinned_http_client, response_json, sanitize_error, validated_base64_image,
+    ImageGenerationOptions, DEFAULT_IMAGE_TIMEOUT_SECS,
 };
 
 const STABILITY_ASPECT_RATIOS: &[(&str, f64)] = &[
@@ -68,7 +68,9 @@ pub(super) fn normalize_stability_sd3_model(model: &str) -> String {
         return "sd3.5-large".to_string();
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "sd3-large" => "sd3.5-large".to_string(),
+        "sd3-large" | "stable-image-core" | "core" | "stable-image-ultra" | "ultra" => {
+            "sd3.5-large".to_string()
+        }
         "sd3-large-turbo" => "sd3.5-large-turbo".to_string(),
         "sd3-medium" => "sd3.5-medium".to_string(),
         _ => trimmed.to_string(),
@@ -78,10 +80,18 @@ pub(super) fn normalize_stability_sd3_model(model: &str) -> String {
 pub(super) fn normalize_stability_v1_engine(model: &str) -> String {
     let trimmed = model.trim();
     let lower = trimmed.to_ascii_lowercase();
+    let invalid_segment = trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        });
     if trimmed.is_empty()
         || lower.starts_with("sd3")
         || lower.starts_with("stable-image")
-        || trimmed.contains('/')
+        || invalid_segment
     {
         "stable-diffusion-xl-1024-v1-0".to_string()
     } else {
@@ -102,7 +112,7 @@ pub(super) async fn generate_stability_image(
 ) -> AppResult<(String, String)> {
     let base = connection_base_url(connection, "stability");
     let api_key = connection_api_key(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     if is_stability_v1_base(&base) {
         let raw_model = connection
@@ -180,11 +190,13 @@ pub(super) async fn generate_stability_image(
     let url = stability_url(&base, target_path);
     let mut form = multipart::Form::new()
         .text("prompt", prompt.to_string())
-        .text("output_format", "png")
-        .text(
+        .text("output_format", "png");
+    if !has_ref {
+        form = form.text(
             "aspect_ratio",
             closest_stability_aspect_ratio(width, height).to_string(),
         );
+    }
 
     if let Some(neg) = options
         .negative_prompt

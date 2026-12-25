@@ -102,7 +102,11 @@ fn load_credential(state: &AppState) -> AppResult<Option<GoogleAiPlanCredential>
     else {
         return Ok(None);
     };
-    let decrypted = connection_secrets::decrypt_secret(state, encrypted)?;
+    let decrypted = connection_secrets::decrypt_secret_with_aad(
+        state,
+        encrypted,
+        connection_secrets::SECRET_DOMAIN_GOOGLE_AI_PLAN,
+    )?;
     let cred = serde_json::from_str::<GoogleAiPlanCredential>(&decrypted).map_err(|error| {
         AppError::new(
             "google_ai_plan_corrupt_auth",
@@ -115,7 +119,11 @@ fn load_credential(state: &AppState) -> AppResult<Option<GoogleAiPlanCredential>
 fn save_credential(state: &AppState, cred: &GoogleAiPlanCredential) -> AppResult<()> {
     let raw = serde_json::to_string(cred)
         .map_err(|error| AppError::new("google_ai_plan_save", error.to_string()))?;
-    let encrypted = connection_secrets::encrypt_secret(state, &raw)?;
+    let encrypted = connection_secrets::encrypt_secret_with_aad(
+        state,
+        &raw,
+        connection_secrets::SECRET_DOMAIN_GOOGLE_AI_PLAN,
+    )?;
     let value = json!({
         "version": 1,
         "email": cred.email,
@@ -133,12 +141,20 @@ fn save_credential(state: &AppState, cred: &GoogleAiPlanCredential) -> AppResult
 }
 
 pub(crate) fn auth_status(state: &AppState) -> AppResult<Value> {
-    let cred = load_credential(state)?;
-    Ok(json!({
-        "connected": cred.is_some(),
-        "email": cred.as_ref().and_then(|c| c.email.clone()),
-        "notice": GOOGLE_AI_PLAN_NOTICE,
-    }))
+    match load_credential(state) {
+        Ok(cred) => Ok(json!({
+            "connected": cred.is_some(),
+            "email": cred.as_ref().and_then(|c| c.email.clone()),
+            "notice": GOOGLE_AI_PLAN_NOTICE,
+        })),
+        Err(error) if error.code == "connection_secret_error" => Ok(json!({
+            "connected": false,
+            "email": Value::Null,
+            "needsReconnect": true,
+            "notice": GOOGLE_AI_PLAN_NOTICE,
+        })),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) async fn fresh_access_token(state: &AppState, force_refresh: bool) -> AppResult<String> {
@@ -169,7 +185,7 @@ pub(crate) async fn check_auth(state: &AppState) -> AppResult<String> {
 
 pub(crate) async fn disconnect(state: &AppState) -> AppResult<Value> {
     let _guard = refresh_lock().lock().await;
-    if let Some(cred) = load_credential(state)? {
+    if let Ok(Some(cred)) = load_credential(state) {
         let _ = google_ai_plan_revoke_token(&cred.refresh_token).await;
     }
     if state.storage.get("app-settings", SETTINGS_ID)?.is_some() {

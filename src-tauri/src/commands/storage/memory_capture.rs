@@ -216,23 +216,25 @@ pub(crate) fn patch_message_extra(state: &AppState, body: Value) -> AppResult<Va
         .cloned()
         .ok_or_else(|| AppError::invalid_input("Memory capture message patch is required"))?;
     state.with_memory_capture_lease(lease_id, || {
-        state
-            .storage
-            .update_record_journaled("messages", message_id, move |message| {
-                let object = message
-                    .as_object_mut()
-                    .ok_or_else(|| AppError::invalid_input("Stored message is not an object"))?;
-                let extra = object
-                    .entry("extra".to_string())
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .ok_or_else(|| {
-                        AppError::invalid_input("Stored message extra is not an object")
+        state.with_message_mutations_lock(|| {
+            state
+                .storage
+                .update_record_journaled("messages", message_id, move |message| {
+                    let object = message.as_object_mut().ok_or_else(|| {
+                        AppError::invalid_input("Stored message is not an object")
                     })?;
-                merge_object_patch(extra, patch);
-                object.insert("updatedAt".to_string(), Value::String(now_iso()));
-                Ok(message.clone())
-            })
+                    let extra = object
+                        .entry("extra".to_string())
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .ok_or_else(|| {
+                            AppError::invalid_input("Stored message extra is not an object")
+                        })?;
+                    merge_object_patch(extra, patch);
+                    object.insert("updatedAt".to_string(), Value::String(now_iso()));
+                    Ok(message.clone())
+                })
+        })
     })
 }
 

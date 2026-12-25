@@ -58,6 +58,16 @@ pub(crate) async fn validate_provider_url_for_request(
     allow_private_or_reserved: bool,
     allow_flag: &str,
 ) -> AppResult<reqwest::Url> {
+    let (url, _) =
+        validate_provider_url_with_resolution(raw, allow_private_or_reserved, allow_flag).await?;
+    Ok(url)
+}
+
+pub(crate) async fn validate_provider_url_with_resolution(
+    raw: &str,
+    allow_private_or_reserved: bool,
+    allow_flag: &str,
+) -> AppResult<(reqwest::Url, Option<Vec<std::net::SocketAddr>>)> {
     let url = reqwest::Url::parse(raw).map_err(|error| {
         AppError::invalid_input(format!(
             "Outbound URL is invalid: {}",
@@ -67,8 +77,54 @@ pub(crate) async fn validate_provider_url_for_request(
     if !marinara_security::is_allowed_provider_url(url.as_str(), allow_private_or_reserved) {
         return Err(provider_url_not_allowed_error(url.as_str(), allow_flag));
     }
-    validate_provider_url_resolution(&url, allow_private_or_reserved, allow_flag).await?;
-    Ok(url)
+    let resolved =
+        validate_provider_url_resolution(&url, allow_private_or_reserved, allow_flag).await?;
+    Ok((url, resolved))
+}
+
+pub(crate) async fn validate_outbound_url_with_resolution(
+    raw: &str,
+    allow_local: bool,
+    allow_flag: &str,
+) -> AppResult<(reqwest::Url, Option<Vec<std::net::SocketAddr>>)> {
+    let url = reqwest::Url::parse(raw).map_err(|error| {
+        AppError::invalid_input(format!(
+            "Outbound URL is invalid: {}",
+            marinara_security::redact_sensitive_text(&error.to_string())
+        ))
+    })?;
+    if !marinara_security::is_allowed_outbound_url(url.as_str(), allow_local) {
+        return Err(provider_url_not_allowed_error(url.as_str(), allow_flag));
+    }
+    if allow_local {
+        return Ok((url, None));
+    }
+    let resolved = validate_provider_url_resolution(&url, false, allow_flag).await?;
+    Ok((url, resolved))
+}
+
+pub(crate) fn build_pinned_http_client(
+    url: &reqwest::Url,
+    resolved: Option<&[std::net::SocketAddr]>,
+    timeout: std::time::Duration,
+    error_code: &'static str,
+) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if let (Some(host), Some(addresses)) = (url.host_str(), resolved) {
+        let normalized_host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        builder = builder.resolve_to_addrs(normalized_host, addresses);
+    }
+    builder.build().map_err(|error| {
+        AppError::new(
+            error_code,
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })
 }
 
 pub(crate) async fn validate_provider_url_resolution(

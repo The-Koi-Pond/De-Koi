@@ -5,9 +5,12 @@ use marinara_core::{AppError, AppResult};
 
 use super::core::{
     closest_aspect_ratio, connection_api_key, connection_base_url, connection_model,
-    decode_reference_image, http_client, response_json, sanitize_error, validated_base64_image,
-    ImageGenerationOptions, DEFAULT_IMAGE_TIMEOUT_SECS,
+    decode_reference_image, pinned_http_client, response_json, sanitize_error,
+    validate_url_path_segment, validated_base64_image, ImageGenerationOptions,
+    DEFAULT_IMAGE_TIMEOUT_SECS,
 };
+
+const GOOGLE_MAX_REFERENCE_IMAGES: usize = 16;
 
 const IMAGEN_ASPECT_RATIOS: &[(&str, f64)] = &[
     ("1:1", 1.0),
@@ -53,8 +56,9 @@ pub(super) async fn generate_google_image(
     let base = connection_base_url(connection, "google_image");
     let raw_model = connection_model(connection, "gemini-2.5-flash-image");
     let model = normalize_google_model(&raw_model);
+    let model = validate_url_path_segment(&model, "Google model")?.to_string();
     let api_key = connection_api_key(connection).trim();
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
 
     let full_prompt = match options
         .negative_prompt
@@ -98,8 +102,12 @@ pub(super) async fn generate_google_image(
         });
     }
 
-    let mut parts = Vec::with_capacity(options.reference_images.len() + 1);
-    for reference in &options.reference_images {
+    let capped_refs = &options.reference_images[..options
+        .reference_images
+        .len()
+        .min(GOOGLE_MAX_REFERENCE_IMAGES)];
+    let mut parts = Vec::with_capacity(capped_refs.len() + 1);
+    for reference in capped_refs {
         let (bytes, mime) = decode_reference_image(reference)?;
         parts.push(json!({
             "inlineData": {
@@ -191,10 +199,9 @@ pub(super) fn parse_google_generate_content_image(
     };
 
     for part in parts {
-        let Some(inline) = part
-            .get("inlineData")
-            .or_else(|| part.get("inline_data"))
-            .and_then(Value::as_object)
+        let Some(inline) = ["inlineData", "inline_data"]
+            .into_iter()
+            .find_map(|key| part.get(key).and_then(Value::as_object))
         else {
             continue;
         };
@@ -206,10 +213,15 @@ pub(super) fn parse_google_generate_content_image(
         else {
             continue;
         };
-        let mime = inline
-            .get("mimeType")
-            .or_else(|| inline.get("mime_type"))
-            .and_then(Value::as_str)
+        let mime = ["mimeType", "mime_type"]
+            .into_iter()
+            .find_map(|key| {
+                inline
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("image/png");
         return Ok(Some(validated_base64_image(data, mime)?));
     }

@@ -22,7 +22,7 @@ use super::{
 };
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -38,7 +38,7 @@ const RUNNER_CSRF_SCOPE: &str = "/api/runner";
 const MAX_RUNNER_AUTHORIZE_BODY_BYTES: usize = 64 * 1024;
 
 /// The caller headers the gate reads; anything else the runner sends is ignored.
-const RUNNER_ACCESS_HEADERS: [&str; 8] = [
+const RUNNER_ACCESS_HEADERS: [&str; 9] = [
     "authorization",
     "x-forwarded-for",
     "forwarded",
@@ -47,6 +47,7 @@ const RUNNER_ACCESS_HEADERS: [&str; 8] = [
     "referer",
     "sec-fetch-site",
     super::CSRF_HEADER_NAME,
+    super::ADMIN_SECRET_HEADER_NAME,
 ];
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +74,20 @@ async fn runner_authorize_response(
     if !is_loopback(remote_ip(&request)) {
         return api_json_error_response(StatusCode::NOT_FOUND, "not_found", "Not found");
     }
+    if has_browser_fetch_headers(request.headers()) {
+        return api_json_error_response(
+            StatusCode::FORBIDDEN,
+            "csrf_cross_site",
+            "Browser requests are not allowed on internal routes",
+        );
+    }
+    if !has_json_content_type(request.headers()) {
+        return api_json_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+        );
+    }
     let Ok(bytes) =
         axum::body::to_bytes(request.into_body(), MAX_RUNNER_AUTHORIZE_BODY_BYTES).await
     else {
@@ -90,7 +105,7 @@ async fn runner_authorize_response(
     };
 
     match controls.runner_caller_verdict(peer.to_canonical(), &method, &headers, now) {
-        Ok(()) => Json(json!({ "allowed": true })).into_response(),
+        Ok(is_admin) => Json(json!({ "allowed": true, "isAdmin": is_admin })).into_response(),
         Err(rejection) => Json(json!({
             "allowed": false,
             "status": rejection.status.as_u16(),
@@ -99,6 +114,21 @@ async fn runner_authorize_response(
         }))
         .into_response(),
     }
+}
+
+fn has_browser_fetch_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN)
+        || headers.contains_key(header::REFERER)
+        || headers.contains_key(HeaderName::from_static("sec-fetch-site"))
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|media_type| media_type.eq_ignore_ascii_case("application/json"))
 }
 
 fn invalid_request() -> Response {
@@ -133,7 +163,7 @@ impl HttpControls {
         method: &Method,
         headers: &HeaderMap,
         now: Instant,
-    ) -> Result<(), SecurityRejection> {
+    ) -> Result<bool, SecurityRejection> {
         let client_ip = self.security.resolve_client_ip(peer, headers);
         let rule = ApiRateLimitRule {
             key: "runner",
@@ -153,7 +183,8 @@ impl HttpControls {
             });
         }
         self.security
-            .evaluate_caller(client_ip, method, RUNNER_CSRF_SCOPE, headers)
+            .evaluate_caller(client_ip, method, RUNNER_CSRF_SCOPE, headers)?;
+        Ok(super::caller_has_admin_access(client_ip, headers))
     }
 }
 
@@ -203,6 +234,7 @@ mod tests {
     ) -> Result<(), &'static str> {
         controls
             .runner_caller_verdict(peer, &method, &headers(pairs), Instant::now())
+            .map(|_| ())
             .map_err(|rejection| rejection.code)
     }
 
@@ -356,6 +388,12 @@ mod tests {
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri(RUNNER_AUTHORIZE_PATH);
+        let has_content_type = extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        if !has_content_type {
+            builder = builder.header("content-type", "application/json");
+        }
         for (name, value) in extra {
             builder = builder.header(*name, *value);
         }
@@ -439,5 +477,30 @@ mod tests {
         let (status, _) =
             json_body(runner_authorize_response(&controls, bad, Instant::now()).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn endpoint_rejects_browser_headers_and_non_json_content_type() {
+        let controls = controls(base_security());
+        let body = json!({ "peer": "203.0.113.10", "method": "GET", "headers": [] });
+
+        let text_plain = authorize_request(
+            ip(127, 0, 0, 1),
+            &[("content-type", "text/plain")],
+            body.clone(),
+        );
+        let (status, _) =
+            json_body(runner_authorize_response(&controls, text_plain, Instant::now()).await).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let with_origin = authorize_request(
+            ip(127, 0, 0, 1),
+            &[("origin", "https://evil.example")],
+            body,
+        );
+        let (status, _) =
+            json_body(runner_authorize_response(&controls, with_origin, Instant::now()).await)
+                .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

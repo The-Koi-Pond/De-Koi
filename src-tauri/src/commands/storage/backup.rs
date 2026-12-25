@@ -112,14 +112,78 @@ fn copy_backup_file(source_path: &Path, target_path: &Path) -> AppResult<()> {
             target_path,
             redacted_custom_tools_collection_bytes(source_path)?,
         )?;
-    } else if is_connections_sidecar_file(source_path) || is_custom_tools_sidecar_file(source_path)
-    {
+    } else if is_named_data_collection_file(source_path, "app-settings.json") {
+        fs::write(
+            target_path,
+            redacted_app_settings_collection_bytes(source_path)?,
+        )?;
+    } else if is_named_data_collection_file(source_path, "chats.json") {
+        fs::write(target_path, redacted_chats_collection_bytes(source_path)?)?;
+    } else if is_named_data_collection_file(source_path, "agents.json") {
+        fs::write(target_path, redacted_agents_collection_bytes(source_path)?)?;
+    } else if is_sensitive_collection_sidecar_file(source_path) {
         // Durability sidecars (.bak / .corrupted-* / .tmp-*) can duplicate raw
         // credential material; keep them out of portable backups.
     } else {
         fs::copy(source_path, target_path)?;
     }
     Ok(())
+}
+
+fn is_named_data_collection_file(path: &Path, filename: &str) -> bool {
+    path.file_name().and_then(|value| value.to_str()) == Some(filename)
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+            == Some("collections")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+            == Some("data")
+}
+
+fn is_sensitive_collection_sidecar_file(path: &Path) -> bool {
+    let parent_name = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|value| value.to_str());
+    let file_name = path.file_name().and_then(|value| value.to_str());
+    // Exclude the rebuildable SQLite read-model cache (whose `chat_summaries.payload`
+    // stores raw chat JSON including webhook URLs) from portable backups and zips.
+    if parent_name == Some("data")
+        && matches!(
+            file_name,
+            Some("storage.sqlite3" | "storage.sqlite3-wal" | "storage.sqlite3-shm")
+        )
+    {
+        return true;
+    }
+    let collections = path.parent();
+    let is_data_collections = parent_name == Some("collections")
+        // Scope strictly to the real `data/collections` store; an unrelated
+        // managed file like `knowledge-sources/collections/connections.json.notes`
+        // must not be dropped from the backup or zip.
+        && collections
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+            == Some("data");
+    if !is_data_collections {
+        return false;
+    }
+    file_name.is_some_and(|name| {
+        name.starts_with("connections.json.")
+            || name.starts_with("custom-tools.json.")
+            || name.starts_with("app-settings.json.")
+            || name.starts_with("chats.json.")
+            || name.starts_with("agents.json.")
+            || name.ends_with(".pending.jsonl")
+            || name == ".collection-upsert-transaction.json"
+            || name.starts_with(".collection-transaction-")
+    })
 }
 
 fn is_connections_collection_file(path: &Path) -> bool {
@@ -149,41 +213,6 @@ fn is_custom_tools_collection_file(path: &Path) -> bool {
 fn is_backup_profile_json_file(path: &Path, backup_root: &Path) -> bool {
     path.file_name().and_then(|value| value.to_str()) == Some("marinara-profile.json")
         && path.parent() == Some(backup_root)
-}
-
-fn is_connections_sidecar_file(path: &Path) -> bool {
-    let collections = path.parent();
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .is_some_and(|name| name.starts_with("connections.json."))
-        && collections
-            .and_then(Path::file_name)
-            .and_then(|value| value.to_str())
-            == Some("collections")
-        // Scope strictly to the real `data/collections` store; an unrelated
-        // managed file like `knowledge-sources/collections/connections.json.notes`
-        // must not be dropped from the backup or zip.
-        && collections
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .and_then(|value| value.to_str())
-            == Some("data")
-}
-
-fn is_custom_tools_sidecar_file(path: &Path) -> bool {
-    let collections = path.parent();
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .is_some_and(|name| name.starts_with("custom-tools.json."))
-        && collections
-            .and_then(Path::file_name)
-            .and_then(|value| value.to_str())
-            == Some("collections")
-        && collections
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .and_then(|value| value.to_str())
-            == Some("data")
 }
 
 fn write_backup_payload(state: &AppState, target: &Path) -> AppResult<()> {
@@ -317,7 +346,7 @@ fn zip_dir_contents(
             if metadata.is_dir() {
                 stack.push((path, zip_entry));
             } else if metadata.is_file() {
-                if is_connections_sidecar_file(&path) || is_custom_tools_sidecar_file(&path) {
+                if is_sensitive_collection_sidecar_file(&path) {
                     continue;
                 }
                 zip.start_file(&zip_entry, options).map_err(zip_error)?;
@@ -329,6 +358,15 @@ fn zip_dir_contents(
                     zip.write_all(&bytes).map_err(zip_io_error)?;
                 } else if is_custom_tools_collection_file(&path) {
                     let bytes = redacted_custom_tools_collection_bytes(&path)?;
+                    zip.write_all(&bytes).map_err(zip_io_error)?;
+                } else if is_named_data_collection_file(&path, "app-settings.json") {
+                    let bytes = redacted_app_settings_collection_bytes(&path)?;
+                    zip.write_all(&bytes).map_err(zip_io_error)?;
+                } else if is_named_data_collection_file(&path, "chats.json") {
+                    let bytes = redacted_chats_collection_bytes(&path)?;
+                    zip.write_all(&bytes).map_err(zip_io_error)?;
+                } else if is_named_data_collection_file(&path, "agents.json") {
+                    let bytes = redacted_agents_collection_bytes(&path)?;
                     zip.write_all(&bytes).map_err(zip_io_error)?;
                 } else {
                     let mut file = fs::File::open(path)?;
@@ -376,6 +414,17 @@ fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
                 custom_tools::redact_custom_tool_webhook_urls(tools);
             }
         }
+        for key in ["app-settings", "app_settings"] {
+            if let Some(settings) = collections.get_mut(key) {
+                connection_secrets::scrub_app_settings_value_for_export(settings);
+            }
+        }
+        if let Some(chats) = collections.get_mut("chats") {
+            connection_secrets::redact_chats_value_for_export(chats);
+        }
+        if let Some(agents) = collections.get_mut("agents") {
+            connection_secrets::redact_agents_value_for_export(agents);
+        }
     }
 
     if let Some(tables) = value
@@ -391,12 +440,41 @@ fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
                 custom_tools::redact_custom_tool_webhook_urls(tools);
             }
         }
+        for key in ["app_settings", "app-settings"] {
+            if let Some(settings) = tables.get_mut(key) {
+                connection_secrets::scrub_app_settings_value_for_export(settings);
+            }
+        }
+        if let Some(chats) = tables.get_mut("chats") {
+            connection_secrets::redact_chats_value_for_export(chats);
+        }
+        if let Some(agents) = tables.get_mut("agents") {
+            connection_secrets::redact_agents_value_for_export(agents);
+        }
     }
 }
 
 fn redacted_custom_tools_collection_bytes(path: &Path) -> AppResult<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
     custom_tools::redact_custom_tool_webhook_urls(&mut value);
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+fn redacted_app_settings_collection_bytes(path: &Path) -> AppResult<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    connection_secrets::scrub_app_settings_value_for_export(&mut value);
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+fn redacted_chats_collection_bytes(path: &Path) -> AppResult<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    connection_secrets::redact_chats_value_for_export(&mut value);
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+fn redacted_agents_collection_bytes(path: &Path) -> AppResult<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    connection_secrets::redact_agents_value_for_export(&mut value);
     Ok(serde_json::to_vec_pretty(&value)?)
 }
 

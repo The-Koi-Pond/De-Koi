@@ -1,7 +1,9 @@
 use std::io::{Cursor, Read};
 
 use base64::{engine::general_purpose, Engine as _};
-use image::{imageops::FilterType, DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::{
+    imageops::FilterType, DynamicImage, ImageFormat, ImageReader, Limits, Rgba, RgbaImage,
+};
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use zip::ZipArchive;
@@ -10,14 +12,17 @@ use marinara_core::{AppError, AppResult};
 
 use super::core::{
     bearer, connection_api_key, connection_base_url, connection_model, decode_reference_image,
-    detect_image_mime_type, http_client, image_generation_profile, image_provider_json_error,
-    merge_prompt, normalized_image_bytes, parse_image_json, reference_base64, resolve_seed,
+    detect_image_mime_type, image_generation_profile, image_provider_json_error, merge_prompt,
+    normalized_image_bytes, parse_image_json, pinned_http_client, reference_base64, resolve_seed,
     response_bytes, sanitize_error, ImageGenerationOptions, DEFAULT_IMAGE_TIMEOUT_SECS,
     IMAGE_PROVIDER_RAW_IMAGE_MAX_BYTES,
 };
 use super::openai_compat::generate_chat_image;
 
 const NOVELAI_V4_PROMPT_MAX_CHARS: usize = 1800;
+const NOVELAI_MAX_REFERENCE_IMAGES: usize = 16;
+const NOVELAI_REFERENCE_MAX_DIMENSION: u32 = 8192;
+const NOVELAI_REFERENCE_MAX_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const NOVELAI_DIRECTOR_CANVASES: &[(u32, u32)] = &[(1024, 1536), (1536, 1024), (1472, 1472)];
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const NOVELAI_PNG_ITXT_KEYWORD: &[u8] = b"marinara_novelai_request";
@@ -177,7 +182,16 @@ pub(super) fn prepare_novelai_prompt(
 
 pub(super) fn pad_novelai_director_reference(reference: &str) -> AppResult<String> {
     let (bytes, _) = decode_reference_image(reference)?;
-    let img = image::load_from_memory(&bytes)
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|err| AppError::invalid_input(format!("Invalid reference image: {err}")))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(NOVELAI_REFERENCE_MAX_DIMENSION);
+    limits.max_image_height = Some(NOVELAI_REFERENCE_MAX_DIMENSION);
+    limits.max_alloc = Some(NOVELAI_REFERENCE_MAX_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader
+        .decode()
         .map_err(|err| AppError::invalid_input(format!("Invalid reference image: {err}")))?;
 
     let w = img.width().max(1);
@@ -285,9 +299,13 @@ pub(super) fn build_novelai_request_body(
         );
 
         if !options.reference_images.is_empty() {
+            let capped_refs = &options.reference_images[..options
+                .reference_images
+                .len()
+                .min(NOVELAI_MAX_REFERENCE_IMAGES)];
             if is_novelai_v45_model(model) {
-                let mut padded_images = Vec::with_capacity(options.reference_images.len());
-                for reference in &options.reference_images {
+                let mut padded_images = Vec::with_capacity(capped_refs.len());
+                for reference in capped_refs {
                     padded_images.push(Value::String(pad_novelai_director_reference(reference)?));
                 }
                 let n = padded_images.len();
@@ -324,8 +342,8 @@ pub(super) fn build_novelai_request_body(
                     json!(vec![secondary_strength; n]),
                 );
             } else {
-                let mut encoded_refs = Vec::with_capacity(options.reference_images.len());
-                for reference in &options.reference_images {
+                let mut encoded_refs = Vec::with_capacity(capped_refs.len());
+                for reference in capped_refs {
                     encoded_refs.push(Value::String(reference_base64(reference)?));
                 }
                 let n = encoded_refs.len();
@@ -353,6 +371,28 @@ pub(super) fn build_novelai_request_body(
     }))
 }
 
+fn redact_novelai_request_metadata(request: &Value) -> Value {
+    let mut sanitized = request.clone();
+    if let Some(params) = sanitized
+        .get_mut("parameters")
+        .and_then(Value::as_object_mut)
+    {
+        for (field, count_field) in [
+            (
+                "director_reference_images",
+                "director_reference_image_count",
+            ),
+            ("reference_image_multiple", "reference_image_count"),
+        ] {
+            if let Some(removed) = params.remove(field) {
+                let count = removed.as_array().map_or(0, Vec::len);
+                params.insert(count_field.to_string(), json!(count));
+            }
+        }
+    }
+    sanitized
+}
+
 pub(super) async fn generate_novelai_image(
     connection: &Value,
     prompt: &str,
@@ -367,9 +407,23 @@ pub(super) async fn generate_novelai_image(
 
     let model = connection_model(connection, "nai-diffusion-4-5-full");
     let api_key = connection_api_key(connection);
-    let client = http_client(DEFAULT_IMAGE_TIMEOUT_SECS)?;
-    let request_body =
-        build_novelai_request_body(connection, &model, prompt, width, height, options)?;
+    let client = pinned_http_client(&base, false, DEFAULT_IMAGE_TIMEOUT_SECS).await?;
+    let connection_owned = connection.clone();
+    let model_owned = model.clone();
+    let prompt_owned = prompt.to_string();
+    let options_owned = options.clone();
+    let request_body = tokio::task::spawn_blocking(move || {
+        build_novelai_request_body(
+            &connection_owned,
+            &model_owned,
+            &prompt_owned,
+            width,
+            height,
+            &options_owned,
+        )
+    })
+    .await
+    .map_err(|err| AppError::new("image_processing_error", err.to_string()))??;
 
     let response = bearer(client.post(format!("{base}/ai/generate-image")), api_key)
         .json(&request_body)
@@ -378,11 +432,12 @@ pub(super) async fn generate_novelai_image(
         .map_err(|err| AppError::new("image_network_error", sanitize_error(&err.to_string())))?;
 
     let (bytes, content_type) = response_bytes(response, "NovelAI").await?;
+    let metadata_request = redact_novelai_request_metadata(&request_body);
     parse_novelai_image_response_with_metadata(
         &client,
         &bytes,
         content_type.as_deref(),
-        Some(&request_body),
+        Some(&metadata_request),
     )
     .await
 }
@@ -526,7 +581,7 @@ pub(super) fn inject_png_itxt_metadata(bytes: &[u8], request: &Value) -> Vec<u8>
     let payload = json!({
         "source": "marinara-engine",
         "provider": "novelai",
-        "request": request,
+        "request": redact_novelai_request_metadata(request),
     });
     let Ok(text_bytes) = serde_json::to_vec(&payload) else {
         return bytes.to_vec();

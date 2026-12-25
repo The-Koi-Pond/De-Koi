@@ -130,6 +130,15 @@ fn patch_chat_record_conditionally(
                     metadata.insert(key.clone(), Value::Object(summaries));
                     continue;
                 }
+                if value.is_null()
+                    && matches!(
+                        key.as_str(),
+                        "enableMemoryRecall" | "enableAgents" | "characterSchedules"
+                    )
+                {
+                    metadata.remove(key);
+                    continue;
+                }
                 metadata.insert(key.clone(), value.clone());
             }
             if metadata_patch.contains_key("activeAgentIds")

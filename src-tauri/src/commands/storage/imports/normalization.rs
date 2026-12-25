@@ -117,6 +117,23 @@ pub(super) fn character_import_extensions(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    if let Some(public_profile) = extensions
+        .get_mut("publicProfile")
+        .and_then(Value::as_object_mut)
+    {
+        let keep_banner = public_profile
+            .get("bannerImage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|banner| {
+                banner.starts_with("data:image/")
+                    || ((banner.starts_with("http://") || banner.starts_with("https://"))
+                        && marinara_security::is_allowed_outbound_url(banner, false))
+            });
+        if !keep_banner {
+            public_profile.remove("bannerImage");
+        }
+    }
     extensions
         .entry("altDescriptions".to_string())
         .or_insert_with(|| alt_descriptions(data));

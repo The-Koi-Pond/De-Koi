@@ -2459,4 +2459,46 @@ mod tests {
         let _ = fs::remove_dir_all(app_root);
         let _ = fs::remove_dir_all(source_root);
     }
+
+    #[test]
+    fn import_st_chat_into_group_rejects_malformed_jsonl_without_mutating_target() {
+        let app_root = temp_path("branch-malformed-jsonl");
+        let state = AppState::from_data_dir(&app_root, Vec::new())
+            .expect("test app state should initialize");
+        let seeded = state
+            .storage
+            .create(
+                "chats",
+                json!({
+                    "id": "target-chat",
+                    "name": "Target Chat",
+                    "mode": "conversation",
+                    "metadata": {},
+                    "characterIds": [],
+                    "updatedAt": "2026-06-01T10:00:00.000Z"
+                }),
+            )
+            .expect("target chat should be created");
+
+        for bad_jsonl in ["not-json-at-all", "{\"chat_metadata\":{}}"] {
+            let error = import_st_chat_into_group(
+                &state,
+                json!({
+                    "chatId": "target-chat",
+                    "file": uploaded_jsonl_file("branch.jsonl", bad_jsonl)
+                }),
+            )
+            .expect_err("malformed or empty chat JSONL should fail before patching target");
+            assert_eq!(error.code, "invalid_input");
+            let current = state
+                .storage
+                .get("chats", "target-chat")
+                .expect("target chat should read")
+                .expect("target chat should remain");
+            assert!(current.get("groupId").is_none());
+            assert_eq!(current["updatedAt"], seeded["updatedAt"]);
+        }
+
+        let _ = fs::remove_dir_all(app_root);
+    }
 }

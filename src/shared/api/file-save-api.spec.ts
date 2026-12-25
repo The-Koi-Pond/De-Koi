@@ -2,14 +2,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  saveDialog: vi.fn(),
   triggerDownload: vi.fn(),
   invokeTauri: vi.fn(),
   hasEmbeddedTauriIpc: vi.fn(),
-}));
-
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  save: mocks.saveDialog,
 }));
 
 vi.mock("./download-payload", () => ({
@@ -24,7 +19,6 @@ vi.mock("./tauri-client", () => ({
 describe("saveTextFileToUserSelectedLocation", () => {
   beforeEach(() => {
     vi.resetModules();
-    mocks.saveDialog.mockReset();
     mocks.triggerDownload.mockReset();
     mocks.invokeTauri.mockReset();
     mocks.hasEmbeddedTauriIpc.mockReset();
@@ -51,7 +45,6 @@ describe("saveTextFileToUserSelectedLocation", () => {
     });
 
     expect(result).toBe("saved");
-    expect(mocks.saveDialog).not.toHaveBeenCalled();
     expect(mocks.invokeTauri).not.toHaveBeenCalled();
     expect((window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker).toHaveBeenCalledWith({
       suggestedName: "agent.json",
@@ -192,28 +185,48 @@ describe("saveTextFileToUserSelectedLocation", () => {
 
   it("surfaces native dialog errors in embedded Tauri instead of falling back", async () => {
     mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
-    mocks.saveDialog.mockRejectedValue(new Error("dialog denied"));
+    mocks.invokeTauri.mockRejectedValueOnce(new Error("dialog denied"));
 
     const { saveTextFileToUserSelectedLocation } = await import("./file-save-api");
     await expect(saveTextFileToUserSelectedLocation({ filename: "agent.json", content: "{}" })).rejects.toThrow(
       "dialog denied",
     );
 
-    expect(mocks.invokeTauri).not.toHaveBeenCalled();
+    expect(mocks.invokeTauri).toHaveBeenCalledTimes(1);
+    expect(mocks.invokeTauri).toHaveBeenCalledWith("local_file_save_pick", expect.any(Object));
     expect(mocks.triggerDownload).not.toHaveBeenCalled();
   });
 
-  it("writes through Tauri only after an embedded native path is selected", async () => {
+  it("returns cancelled without writing when embedded native save dialog is cancelled", async () => {
     mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
-    mocks.saveDialog.mockResolvedValue("C:\\exports\\agent.json");
-    mocks.invokeTauri.mockResolvedValue({ saved: true });
+    mocks.invokeTauri.mockResolvedValueOnce({ cancelled: true });
+
+    const { saveTextFileToUserSelectedLocation } = await import("./file-save-api");
+    const result = await saveTextFileToUserSelectedLocation({ filename: "agent.json", content: "{}" });
+
+    expect(result).toBe("cancelled");
+    expect(mocks.invokeTauri).toHaveBeenCalledTimes(1);
+    expect(mocks.invokeTauri).toHaveBeenCalledWith("local_file_save_pick", expect.any(Object));
+    expect(mocks.triggerDownload).not.toHaveBeenCalled();
+  });
+
+  it("writes through Tauri only after an embedded native save token is issued", async () => {
+    mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
+    mocks.invokeTauri
+      .mockResolvedValueOnce({ cancelled: false, saveToken: "tok-1", filename: "agent.json" })
+      .mockResolvedValueOnce({ saved: true });
 
     const { saveTextFileToUserSelectedLocation } = await import("./file-save-api");
     const result = await saveTextFileToUserSelectedLocation({ filename: "agent.json", content: "{}" });
 
     expect(result).toBe("saved");
-    expect(mocks.invokeTauri).toHaveBeenCalledWith("local_file_save", {
-      path: "C:\\exports\\agent.json",
+    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(1, "local_file_save_pick", {
+      title: "Save file",
+      defaultPath: "agent.json",
+      filters: [{ name: "File", extensions: ["json"] }],
+    });
+    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(2, "local_file_save", {
+      saveToken: "tok-1",
       base64: "e30=",
       sessionId: expect.any(String),
       append: false,
@@ -224,8 +237,9 @@ describe("saveTextFileToUserSelectedLocation", () => {
 
   it("writes embedded native blobs in bounded chunks", async () => {
     mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
-    mocks.saveDialog.mockResolvedValue("C:\\exports\\large.bin");
-    mocks.invokeTauri.mockResolvedValue({ saved: true });
+    mocks.invokeTauri
+      .mockResolvedValueOnce({ cancelled: false, saveToken: "tok-2", filename: "large.bin" })
+      .mockResolvedValue({ saved: true });
     const oneMiB = 1024 * 1024;
     const bytes = new Uint8Array(oneMiB + 1);
     bytes.fill(65);
@@ -238,16 +252,16 @@ describe("saveTextFileToUserSelectedLocation", () => {
     });
 
     expect(result).toBe("saved");
-    expect(mocks.invokeTauri).toHaveBeenCalledTimes(2);
-    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(1, "local_file_save", {
-      path: "C:\\exports\\large.bin",
+    expect(mocks.invokeTauri).toHaveBeenCalledTimes(3);
+    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(2, "local_file_save", {
+      saveToken: "tok-2",
       base64: expect.any(String),
       sessionId: expect.any(String),
       append: false,
       complete: false,
     });
-    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(2, "local_file_save", {
-      path: "C:\\exports\\large.bin",
+    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(3, "local_file_save", {
+      saveToken: "tok-2",
       base64: "Qg==",
       sessionId: expect.any(String),
       append: true,
@@ -257,10 +271,9 @@ describe("saveTextFileToUserSelectedLocation", () => {
 
   it("cleans up embedded native temp saves after a later chunk fails", async () => {
     mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
-    mocks.saveDialog.mockResolvedValue("C:\\exports\\large.bin");
-    const tempPath = "C:\\exports\\.large.bin.save-temp.tmp";
     mocks.invokeTauri
-      .mockResolvedValueOnce({ saved: true, tempPath })
+      .mockResolvedValueOnce({ cancelled: false, saveToken: "tok-3", filename: "large.bin" })
+      .mockResolvedValueOnce({ saved: true })
       .mockRejectedValueOnce(new Error("append failed"))
       .mockResolvedValueOnce({ cleaned: true });
     const oneMiB = 1024 * 1024;
@@ -276,15 +289,15 @@ describe("saveTextFileToUserSelectedLocation", () => {
       }),
     ).rejects.toThrow("append failed");
 
-    const firstWriteCall = mocks.invokeTauri.mock.calls[0];
-    const failedWriteCall = mocks.invokeTauri.mock.calls[1];
-    const cleanupCall = mocks.invokeTauri.mock.calls[2];
+    const firstWriteCall = mocks.invokeTauri.mock.calls[1];
+    const failedWriteCall = mocks.invokeTauri.mock.calls[2];
+    const cleanupCall = mocks.invokeTauri.mock.calls[3];
     const sessionId = (firstWriteCall[1] as { sessionId: string }).sessionId;
 
     expect(firstWriteCall).toEqual([
       "local_file_save",
       expect.objectContaining({
-        path: "C:\\exports\\large.bin",
+        saveToken: "tok-3",
         sessionId,
         append: false,
         complete: false,
@@ -293,7 +306,7 @@ describe("saveTextFileToUserSelectedLocation", () => {
     expect(failedWriteCall).toEqual([
       "local_file_save",
       expect.objectContaining({
-        path: "C:\\exports\\large.bin",
+        saveToken: "tok-3",
         sessionId,
         append: true,
         complete: true,
@@ -302,19 +315,17 @@ describe("saveTextFileToUserSelectedLocation", () => {
     expect(cleanupCall).toEqual([
       "local_file_save_cleanup",
       {
-        path: "C:\\exports\\large.bin",
+        saveToken: "tok-3",
         sessionId,
-        tempPath,
       },
     ]);
   });
 
   it("surfaces both embedded native write and cleanup failures", async () => {
     mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
-    mocks.saveDialog.mockResolvedValue("C:\\exports\\large.bin");
-    const tempPath = "C:\\exports\\.large.bin.save-temp.tmp";
     mocks.invokeTauri
-      .mockResolvedValueOnce({ saved: true, tempPath })
+      .mockResolvedValueOnce({ cancelled: false, saveToken: "tok-4", filename: "large.bin" })
+      .mockResolvedValueOnce({ saved: true })
       .mockRejectedValueOnce(new Error("append failed"))
       .mockRejectedValueOnce(new Error("cleanup failed"));
     const oneMiB = 1024 * 1024;
@@ -331,15 +342,16 @@ describe("saveTextFileToUserSelectedLocation", () => {
 
   it("creates empty embedded native files without a full-file conversion", async () => {
     mocks.hasEmbeddedTauriIpc.mockReturnValue(true);
-    mocks.saveDialog.mockResolvedValue("C:\\exports\\empty.bin");
-    mocks.invokeTauri.mockResolvedValue({ saved: true });
+    mocks.invokeTauri
+      .mockResolvedValueOnce({ cancelled: false, saveToken: "tok-5", filename: "empty.bin" })
+      .mockResolvedValueOnce({ saved: true });
 
     const { saveFileToUserSelectedLocation } = await import("./file-save-api");
     const result = await saveFileToUserSelectedLocation({ filename: "empty.bin", blob: new Blob([]) });
 
     expect(result).toBe("saved");
-    expect(mocks.invokeTauri).toHaveBeenCalledWith("local_file_save", {
-      path: "C:\\exports\\empty.bin",
+    expect(mocks.invokeTauri).toHaveBeenNthCalledWith(2, "local_file_save", {
+      saveToken: "tok-5",
       base64: "",
       sessionId: expect.any(String),
       append: false,
@@ -362,7 +374,6 @@ describe("saveTextFileToUserSelectedLocation", () => {
     const result = await saveTextFileToUserSelectedLocation({ filename: "agent.json", content: "{}" });
 
     expect(result).toBe("downloaded");
-    expect(mocks.saveDialog).not.toHaveBeenCalled();
     expect(mocks.invokeTauri).not.toHaveBeenCalled();
     expect(mocks.triggerDownload).toHaveBeenCalledWith({ blob: expect.any(Blob), filename: "agent.json" });
   });
@@ -375,7 +386,6 @@ describe("saveTextFileToUserSelectedLocation", () => {
 
     expect(canUseEmbeddedNativeTextFileSave()).toBe(false);
     expect(result).toBe("downloaded");
-    expect(mocks.saveDialog).not.toHaveBeenCalled();
     expect(mocks.invokeTauri).not.toHaveBeenCalled();
     expect(mocks.triggerDownload).toHaveBeenCalledWith({ blob: expect.any(Blob), filename: "agent.json" });
   });
@@ -389,7 +399,6 @@ describe("saveTextFileToUserSelectedLocation", () => {
 
     expect(canUseEmbeddedNativeTextFileSave()).toBe(false);
     expect(result).toBe("downloaded");
-    expect(mocks.saveDialog).not.toHaveBeenCalled();
     expect(mocks.invokeTauri).not.toHaveBeenCalled();
     expect(mocks.triggerDownload).toHaveBeenCalledWith({ blob: expect.any(Blob), filename: "agent.json" });
   });

@@ -507,13 +507,13 @@ fn st_timestamp_overrides_from_body_and_file(
     .or_else(|| st_file_timestamp_overrides(file))
 }
 
-pub(super) fn import_st_chat_text(
-    state: &AppState,
-    text: &str,
-    chat_name: String,
-    inherited: Option<Value>,
-    context: StChatImportContext,
-) -> AppResult<Value> {
+struct ParsedStChat {
+    character_name: String,
+    character_ids: Vec<String>,
+    parsed_rows: Vec<Value>,
+}
+
+fn parse_st_chat_jsonl(text: &str, context: &StChatImportContext) -> AppResult<ParsedStChat> {
     let mut character_name = String::new();
     let mut character_ids = Vec::new();
     let mut parsed_rows = Vec::new();
@@ -566,6 +566,36 @@ pub(super) fn import_st_chat_text(
             "Chat import JSONL must contain at least one message",
         ));
     }
+    Ok(ParsedStChat {
+        character_name,
+        character_ids,
+        parsed_rows,
+    })
+}
+
+pub(super) fn import_st_chat_text(
+    state: &AppState,
+    text: &str,
+    chat_name: String,
+    inherited: Option<Value>,
+    context: StChatImportContext,
+) -> AppResult<Value> {
+    let parsed = parse_st_chat_jsonl(text, &context)?;
+    import_parsed_st_chat(state, parsed, chat_name, inherited, context)
+}
+
+fn import_parsed_st_chat(
+    state: &AppState,
+    parsed: ParsedStChat,
+    chat_name: String,
+    inherited: Option<Value>,
+    context: StChatImportContext,
+) -> AppResult<Value> {
+    let ParsedStChat {
+        character_name,
+        character_ids,
+        parsed_rows,
+    } = parsed;
     let mut chat = ensure_object(inherited.unwrap_or_else(|| json!({})))?;
     chat.remove("id");
     chat.insert("name".to_string(), Value::String(chat_name));
@@ -717,71 +747,86 @@ pub(crate) fn import_st_chat_into_group(state: &AppState, body: Value) -> AppRes
         .map_err(|_| AppError::invalid_input("Chat import file must be UTF-8 JSONL"))?;
     let target_character_ids = shared::string_array_from_value(target.get("characterIds"));
     let character_lookup = character_lookup_from_state_for_ids(state, &target_character_ids)?;
+    let context = StChatImportContext {
+        character_lookup,
+        default_character_id: None,
+        timestamp_overrides: st_timestamp_overrides_from_body_and_file(&body, file),
+    };
+    let parsed = parse_st_chat_jsonl(&text, &context)?;
     let mut inherited = target.clone();
+    let mut patched_group_rollback: Option<(String, Option<Value>)> = None;
     if let Some(object) = inherited.as_object_mut() {
-        let group_id = object
-            .get("groupId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(new_id);
-        object.insert("groupId".to_string(), Value::String(group_id.clone()));
-        state
-            .storage
-            .patch("chats", target_chat_id, json!({ "groupId": group_id }))?;
+        if object.get("groupId").and_then(Value::as_str).is_none() {
+            let previous_group_id = object.get("groupId").cloned();
+            let generated_group_id = new_id();
+            object.insert(
+                "groupId".to_string(),
+                Value::String(generated_group_id.clone()),
+            );
+            state.storage.patch(
+                "chats",
+                target_chat_id,
+                json!({ "groupId": generated_group_id }),
+            )?;
+            patched_group_rollback = Some((generated_group_id, previous_group_id));
+        }
     }
     let branch_name = Path::new(&uploaded.name)
         .file_stem()
         .map(|name| name.to_string_lossy().replace('_', " "))
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Imported".to_string());
-    let context = StChatImportContext {
-        character_lookup,
-        default_character_id: None,
-        timestamp_overrides: st_timestamp_overrides_from_body_and_file(&body, file),
-    };
-    import_st_chat_text(state, &text, branch_name, Some(inherited), context).map_err(|error| {
+    import_parsed_st_chat(state, parsed, branch_name, Some(inherited), context).map_err(|error| {
         let mut rollback_errors = Vec::new();
-        restore_record(state, "chats", &target, &mut rollback_errors);
+        if let Some((generated_group_id, previous_group_id)) = patched_group_rollback {
+            restore_target_chat_group_id(
+                state,
+                target_chat_id,
+                &generated_group_id,
+                previous_group_id,
+                &mut rollback_errors,
+            );
+        }
         append_rollback_errors(error, "chat branch import", rollback_errors)
     })
 }
 
-fn restore_record(
+fn restore_target_chat_group_id(
     state: &AppState,
-    collection: &str,
-    original: &Value,
+    chat_id: &str,
+    generated_group_id: &str,
+    previous_group_id: Option<Value>,
     rollback_errors: &mut Vec<String>,
 ) {
-    let Some(id) = original.get("id").and_then(Value::as_str) else {
-        rollback_errors.push(format!("{collection}: original record is missing an id"));
-        return;
-    };
-    let rows = match state.storage.list(collection) {
-        Ok(rows) => rows,
-        Err(error) => {
-            rollback_errors.push(format!("{collection}/{id}: {error}"));
-            return;
-        }
-    };
-    let mut replaced = false;
-    let restored = rows
-        .into_iter()
-        .map(|row| {
-            if row.get("id").and_then(Value::as_str) == Some(id) {
-                replaced = true;
-                original.clone()
-            } else {
-                row
+    let chat_id = chat_id.to_string();
+    let generated_group_id = generated_group_id.to_string();
+    let result = state
+        .storage
+        .update_collections_atomically(vec!["chats"], move |collections| {
+            let Some(row) = collections[0]
+                .rows_mut()
+                .iter_mut()
+                .find(|row| row.get("id").and_then(Value::as_str) == Some(chat_id.as_str()))
+            else {
+                return Err(AppError::not_found(format!(
+                    "chats/{chat_id}: record was not found for restore"
+                )));
+            };
+            if row.get("groupId").and_then(Value::as_str) == Some(generated_group_id.as_str()) {
+                if let Some(object) = row.as_object_mut() {
+                    match previous_group_id {
+                        Some(value) => {
+                            object.insert("groupId".to_string(), value);
+                        }
+                        None => {
+                            object.remove("groupId");
+                        }
+                    }
+                }
             }
-        })
-        .collect::<Vec<_>>();
-    if !replaced {
-        rollback_errors.push(format!(
-            "{collection}/{id}: record was not found for restore"
-        ));
-        return;
-    }
-    if let Err(error) = state.storage.replace_all(collection, restored) {
-        rollback_errors.push(format!("{collection}/{id}: {error}"));
+            Ok(())
+        });
+    if let Err(error) = result {
+        rollback_errors.push(format!("{error}"));
     }
 }

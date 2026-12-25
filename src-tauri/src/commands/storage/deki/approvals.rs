@@ -57,11 +57,12 @@ struct PendingApproval {
     validation_status: &'static str,
     preview: Vec<Value>,
     preview_truncated: bool,
+    full_preview: Option<Vec<Value>>,
 }
 
 impl PendingApproval {
     fn to_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "sessionId": self.scope.session_id,
             "command": self.mutation.command_label(),
@@ -74,7 +75,15 @@ impl PendingApproval {
             "validationStatus": self.validation_status,
             "diffPreview": self.preview,
             "diffTruncated": self.preview_truncated,
-        })
+        });
+        if self.preview_truncated {
+            if let (Some(full_preview), Some(object)) =
+                (self.full_preview.as_ref(), value.as_object_mut())
+            {
+                object.insert("fullDiffPreview".to_string(), json!(full_preview));
+            }
+        }
+        value
     }
 }
 
@@ -234,6 +243,7 @@ pub(super) fn record_dry_run(
         validation_status: plan.validation.status(),
         preview: plan.preview.clone(),
         preview_truncated: plan.preview_truncated,
+        full_preview: plan.full_preview.clone(),
     };
     let value = approval.to_value();
     store.push_history(

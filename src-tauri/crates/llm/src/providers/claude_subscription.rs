@@ -1278,6 +1278,28 @@ pub(crate) fn claude_subscription_completion_from_json(
     })
 }
 
+fn claude_subscription_reported_error(value: &Value) -> Option<AppError> {
+    if value.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let message = value
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(redact_sensitive_text)
+        .unwrap_or_else(|| "Claude Code request failed.".to_string());
+    Some(AppError::with_details(
+        "claude_subscription_failed",
+        message,
+        redact_sensitive_json(json!({
+            "exitedCleanly": true,
+            "subtype": value.get("subtype"),
+            "apiErrorStatus": value.get("api_error_status"),
+        })),
+    ))
+}
+
 pub(crate) fn parse_claude_subscription_output_rich(
     raw: &str,
     requested_model: &str,
@@ -1290,6 +1312,9 @@ pub(crate) fn parse_claude_subscription_output_rich(
         ));
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(error) = claude_subscription_reported_error(&value) {
+            return Err(error);
+        }
         if let Some(completion) = claude_subscription_completion_from_json(&value, requested_model)
         {
             return Ok(completion);
@@ -1318,6 +1343,9 @@ pub(crate) fn parse_claude_subscription_output_rich(
             continue;
         }
         if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if let Some(error) = claude_subscription_reported_error(&value) {
+                return Err(error);
+            }
             if let Some(piece) = claude_subscription_completion_from_json(&value, requested_model) {
                 completion.content.push_str(&piece.content);
                 if piece.finish_reason.is_some() {

@@ -169,19 +169,42 @@ pub(super) fn messages(
     let limit = requested_limit
         .min(grant_limit)
         .clamp(1, CHAT_MESSAGES_MAX_LIMIT);
-    let rows = state
+    let mut window = state
         .storage
-        .list_messages_for_chat_page(&chat_id, limit, args.before.as_deref(), 0)?
-        .into_iter()
-        .map(project_message)
-        .collect::<Vec<_>>();
+        .list_messages_for_chat_page(&chat_id, grant_limit, None, 0)?;
+    if let Some(before) = args
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let mut parts = before.splitn(2, '|');
+        let before_created_at = parts.next().unwrap_or_default();
+        let before_id = parts
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        window.retain(|row| {
+            let created_at = row.get("createdAt").and_then(Value::as_str).unwrap_or("");
+            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+            created_at < before_created_at
+                || (created_at == before_created_at
+                    && before_id.is_some_and(|cursor_id| id < cursor_id))
+        });
+    }
+    let has_more = window.len() > limit;
+    if has_more {
+        let keep_from = window.len() - limit;
+        window.drain(0..keep_from);
+    }
+    let rows = window.into_iter().map(project_message).collect::<Vec<_>>();
     Ok(json!({
         "chatId": chat_id,
         "messages": rows,
         "pageCount": rows.len(),
         "limit": limit,
         "windowLimit": grant_limit,
-        "hasMore": rows.len() == limit,
+        "hasMore": has_more,
         "before": args.before
     }))
 }

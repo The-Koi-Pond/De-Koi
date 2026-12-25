@@ -1,4 +1,6 @@
-use super::super::connection_secrets::{decrypt_secret, encrypt_secret};
+use super::super::connection_secrets::{
+    decrypt_secret_with_aad, encrypt_secret_with_aad, SECRET_DOMAIN_BOT_BROWSER,
+};
 use super::super::images::percent_encode_component;
 use super::super::shared::ParsedPath;
 use crate::state::AppState;
@@ -333,7 +335,7 @@ pub(crate) fn now_millis_u64() -> u64 {
 }
 
 pub(crate) fn store_provider_secret(state: &AppState, key: &str, value: &str) -> AppResult<()> {
-    let encrypted = encrypt_secret(state, value)?;
+    let encrypted = encrypt_secret_with_aad(state, value, SECRET_DOMAIN_BOT_BROWSER)?;
     state.storage.upsert_with_id(
         APP_SETTINGS_COLLECTION,
         key,
@@ -352,7 +354,7 @@ pub(crate) fn provider_secret(state: &AppState, key: &str) -> AppResult<String> 
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let secret = decrypt_secret(state, encrypted)?;
+        let secret = decrypt_secret_with_aad(state, encrypted, SECRET_DOMAIN_BOT_BROWSER)?;
         if record.get("value").is_some() {
             store_provider_secret(state, key, &secret)?;
         }
@@ -370,6 +372,7 @@ pub(crate) fn provider_secret(state: &AppState, key: &str) -> AppResult<String> 
     Ok(String::new())
 }
 
+#[cfg(test)]
 pub(crate) fn store_setting_value(state: &AppState, key: &str, value: &str) -> AppResult<()> {
     state
         .storage
@@ -575,7 +578,9 @@ mod tests {
             ""
         );
 
-        let encrypted = encrypt_secret(&state, "dual-field-secret").expect("secret should encrypt");
+        let encrypted =
+            encrypt_secret_with_aad(&state, "dual-field-secret", SECRET_DOMAIN_BOT_BROWSER)
+                .expect("secret should encrypt");
         state
             .storage
             .upsert_with_id(

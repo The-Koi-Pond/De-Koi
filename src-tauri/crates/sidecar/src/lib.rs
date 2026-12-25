@@ -4,8 +4,9 @@ use rand::{distr::Alphanumeric, RngExt};
 use reqwest::header::{ACCEPT, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -95,6 +96,7 @@ struct CuratedSidecarModel {
     size_bytes: u64,
     ram_bytes: u64,
     download_url: &'static str,
+    sha256: &'static str,
 }
 
 // LEGACY_PARITY: local-sidecar-downloads - Keep the legacy Gemma GGUF presets available from the managed Local Model card.
@@ -103,25 +105,28 @@ const CURATED_MODELS: &[CuratedSidecarModel] = &[
         quantization: SidecarQuantization::Q8_0,
         label: "Gemma 4 E2B - Q8 (Best Quality)",
         filename: "gemma-4-E2B-it-Q8_0.gguf",
-        size_bytes: 5_400_000_000,
+        size_bytes: 5_048_352_864,
         ram_bytes: 5_800_000_000,
-        download_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q8_0.gguf",
+        download_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q8_0.gguf",
+        sha256: "605d3c2647d7c58c1e4b5375ccb5702acf94c2611b4c8d4877812f8fdd32d053",
     },
     CuratedSidecarModel {
         quantization: SidecarQuantization::Q4KM,
         label: "Gemma 4 E2B - Q4_K_M (Smaller, Faster)",
         filename: "gemma-4-E2B-it-Q4_K_M.gguf",
-        size_bytes: 3_200_000_000,
+        size_bytes: 3_106_738_272,
         ram_bytes: 3_600_000_000,
-        download_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q4_K_M.gguf",
+        sha256: "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
     },
     CuratedSidecarModel {
         quantization: SidecarQuantization::EmbedBgeSmallQ8,
         label: "BGE Small EN v1.5 - Q8 (Memory Embeddings, ~36 MB)",
         filename: "bge-small-en-v1.5-q8_0.gguf",
-        size_bytes: 36_000_000,
+        size_bytes: 36_806_944,
         ram_bytes: 128_000_000,
-        download_url: "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf",
+        download_url: "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/d32f8c040ea3b516330eeb75b72bcc2d3a780ab7/bge-small-en-v1.5-q8_0.gguf",
+        sha256: "ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514",
     },
 ];
 
@@ -359,6 +364,8 @@ fn log_path(state: &LocalSidecarState) -> AppResult<PathBuf> {
     Ok(sidecar_root(state)?.join("sidecar.log"))
 }
 
+const SIDECAR_LOG_TAIL_MAX_BYTES: u64 = 512 * 1024;
+
 pub fn log_tail(state: &LocalSidecarState, max_lines: usize) -> AppResult<Value> {
     let path = log_path(state)?;
     if !path.exists() {
@@ -372,10 +379,25 @@ pub fn log_tail(state: &LocalSidecarState, max_lines: usize) -> AppResult<Value>
     }
 
     let max_lines = max_lines.clamp(1, 1000);
-    let contents = fs::read_to_string(&path)?;
+    let mut file = fs::File::open(&path)?;
+    let file_len = file.metadata()?.len();
+    let byte_truncated = file_len > SIDECAR_LOG_TAIL_MAX_BYTES;
+    if byte_truncated {
+        file.seek(std::io::SeekFrom::Start(
+            file_len - SIDECAR_LOG_TAIL_MAX_BYTES,
+        ))?;
+    }
+    let mut raw = Vec::new();
+    file.take(SIDECAR_LOG_TAIL_MAX_BYTES)
+        .read_to_end(&mut raw)?;
+    let contents = String::from_utf8_lossy(&raw);
     let mut lines: Vec<&str> = contents.lines().collect();
-    let truncated = lines.len() > max_lines;
-    if truncated {
+    if byte_truncated && !lines.is_empty() {
+        // Drop potentially partial first line after seeking into the middle of the log.
+        lines.remove(0);
+    }
+    let truncated = byte_truncated || lines.len() > max_lines;
+    if lines.len() > max_lines {
         lines = lines.split_off(lines.len() - max_lines);
     }
 
@@ -1068,6 +1090,19 @@ fn is_embedding_model_path(model_path: &str) -> bool {
         || lower.contains("e5-")
 }
 
+fn embedding_pooling_for_model_path(model_path: &str) -> &'static str {
+    let lower = Path::new(model_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(model_path)
+        .to_ascii_lowercase();
+    if lower.contains("bge-") {
+        "cls"
+    } else {
+        "mean"
+    }
+}
+
 fn sidecar_args(
     config: &LocalSidecarConfig,
     model_path: &str,
@@ -1090,11 +1125,11 @@ fn sidecar_args(
         port.to_string(),
         "-ngl".to_string(),
         plan.gpu_layers.to_string(),
-        "--embeddings".to_string(),
     ];
     if is_embedding_model_path(model_path) {
+        args.push("--embeddings".to_string());
         args.push("--pooling".to_string());
-        args.push("mean".to_string());
+        args.push(embedding_pooling_for_model_path(model_path).to_string());
     }
     args
 }
@@ -1349,6 +1384,20 @@ async fn download_url_to_path(
     }
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects while downloading sidecar artifact");
+            }
+            if attempt
+                .previous()
+                .iter()
+                .any(|prev| prev.scheme() == "https")
+                && attempt.url().scheme() != "https"
+            {
+                return attempt.error("Refusing insecure HTTP redirect from HTTPS download URL");
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|error| AppError::new("sidecar_download_failed", error.to_string()))?;
     if download_cancel_requested(&cancel) {
@@ -1741,6 +1790,40 @@ fn curated_model_for_quantization(
         .ok_or_else(|| AppError::invalid_input("Unknown sidecar quantization"))
 }
 
+fn verify_file_sha256_sync(path: &Path, expected_hex: &str) -> AppResult<()> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err(AppError::new(
+            "sidecar_download_corrupt",
+            format!(
+                "Downloaded curated model failed SHA-256 verification (expected {expected_hex}, got {actual_hex})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_curated_model_sha256(path: &Path, expected_hex: &'static str) -> AppResult<()> {
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || verify_file_sha256_sync(&path_owned, expected_hex))
+        .await
+        .map_err(|error| AppError::new("sidecar_download_failed", error.to_string()))?
+}
+
 async fn download_curated_model_inner(
     state: &LocalSidecarState,
     quantization: SidecarQuantization,
@@ -1757,6 +1840,10 @@ async fn download_curated_model_inner(
             cancel,
         )
         .await?;
+    }
+    if let Err(error) = verify_curated_model_sha256(&destination, model.sha256).await {
+        let _ = fs::remove_file(&destination);
+        return Err(error);
     }
 
     let mut process = SIDECAR_PROCESS.lock().await;
@@ -3029,6 +3116,89 @@ pub async fn test_message(state: &LocalSidecarState) -> AppResult<Value> {
             ));
         }
     };
+    let is_embedding_model = config
+        .model_path
+        .as_deref()
+        .is_some_and(is_embedding_model_path)
+        || is_embedding_model_path(&config.model);
+    if is_embedding_model {
+        let response = match client
+            .post(format!("{}/v1/embeddings", lease.base_url()))
+            .json(&json!({
+                "model": config.model,
+                "input": "De-Koi local embedding smoke test"
+            }))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let error = AppError::new("sidecar_test_failed", error.to_string());
+                return Ok(smoke_test_failure_payload(
+                    started,
+                    &error,
+                    failed_runtime_variant,
+                ));
+            }
+        };
+        let status = response.status();
+        let payload: Value = match response.json().await {
+            Ok(payload) => payload,
+            Err(error) => {
+                let error = AppError::new("sidecar_test_failed", error.to_string());
+                return Ok(smoke_test_failure_payload(
+                    started,
+                    &error,
+                    failed_runtime_variant,
+                ));
+            }
+        };
+        if !status.is_success() {
+            let error = AppError::with_details(
+                "sidecar_test_failed",
+                format!("Local sidecar returned HTTP {status}"),
+                payload,
+            );
+            return Ok(smoke_test_failure_payload(
+                started,
+                &error,
+                failed_runtime_variant,
+            ));
+        }
+        let dims = payload
+            .pointer("/data/0/embedding")
+            .and_then(Value::as_array)
+            .filter(|values| {
+                !values.is_empty() && values.iter().all(|value| value.as_f64().is_some())
+            })
+            .map(Vec::len)
+            .unwrap_or(0);
+        if dims == 0 {
+            let error = AppError::with_details(
+                "sidecar_test_failed",
+                "The local sidecar embedding test returned no numeric embedding vector",
+                payload,
+            );
+            return Ok(smoke_test_failure_payload(
+                started,
+                &error,
+                failed_runtime_variant,
+            ));
+        }
+        let summary = format!("Generated {dims}-dimensional embedding vector.");
+        return Ok(json!({
+            "success": true,
+            "response": summary,
+            "messageContent": summary,
+            "reasoningContent": "",
+            "nonce": Value::Null,
+            "nonceVerified": true,
+            "latencyMs": started.elapsed().as_millis(),
+            "usage": payload.get("usage").cloned().unwrap_or(Value::Null),
+            "timings": payload.get("timings").cloned().unwrap_or(Value::Null),
+            "failedRuntimeVariant": Value::Null
+        }));
+    }
     let response = match client
         .post(format!("{}/v1/chat/completions", lease.base_url()))
         .json(&smoke_test_request(&config.model, &nonce))
@@ -4164,20 +4334,29 @@ mod tests {
 
         assert!(args.windows(2).any(|pair| pair == ["--parallel", "1"]));
         assert!(args.windows(2).any(|pair| pair == ["--ctx-size", "4096"]));
-        assert!(args.iter().any(|arg| arg == "--embeddings"));
+        assert!(
+            !args.iter().any(|arg| arg == "--embeddings"),
+            "chat models must not pass --embeddings to llama-server"
+        );
         assert!(!args.iter().any(|arg| arg == "--pooling"));
     }
 
     #[test]
-    fn embedding_model_args_enable_mean_pooling_and_curated_bge_small_entry() {
+    fn embedding_model_args_enable_cls_for_bge_and_mean_for_other_embedding_models() {
         let config = LocalSidecarConfig::default();
         let plan = LlamaStartupPlan {
             label: "CPU fallback",
             gpu_layers: 0,
         };
-        let args = sidecar_args(&config, "/models/bge-small-en-v1.5-q8_0.gguf", 1234, &plan);
-        assert!(args.iter().any(|arg| arg == "--embeddings"));
-        assert!(args.windows(2).any(|pair| pair == ["--pooling", "mean"]));
+        let bge_args = sidecar_args(&config, "/models/bge-small-en-v1.5-q8_0.gguf", 1234, &plan);
+        assert!(bge_args.iter().any(|arg| arg == "--embeddings"));
+        assert!(bge_args.windows(2).any(|pair| pair == ["--pooling", "cls"]));
+
+        let gte_args = sidecar_args(&config, "/models/gte-small-q8_0.gguf", 1234, &plan);
+        assert!(gte_args.iter().any(|arg| arg == "--embeddings"));
+        assert!(gte_args
+            .windows(2)
+            .any(|pair| pair == ["--pooling", "mean"]));
 
         let quant = SidecarQuantization::from_value(&json!({"quantization": "embed_bge_small_q8"}))
             .expect("parse embed_bge_small_q8");
@@ -4371,5 +4550,38 @@ mod tests {
         assert_eq!(error.code, "invalid_input");
         assert!(error.message.contains("ambiguous"));
         assert_eq!(selected.path, "beta/model.gguf");
+    }
+
+    #[test]
+    fn curated_models_pin_immutable_commits_and_verify_sha256() {
+        for model in CURATED_MODELS {
+            assert!(
+                !model.download_url.contains("/resolve/main/"),
+                "curated model {} must pin an immutable commit revision",
+                model.filename
+            );
+            assert_eq!(model.sha256.len(), 64);
+            assert!(model.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("marinara-sidecar-sha256-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.bin");
+        fs::write(&file, b"hello sidecar").unwrap();
+        let expected = {
+            let mut hasher = Sha256::new();
+            hasher.update(b"hello sidecar");
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert!(verify_file_sha256_sync(&file, &expected).is_ok());
+        let err =
+            verify_file_sha256_sync(&file, &"0".repeat(64)).expect_err("wrong digest must fail");
+        assert_eq!(err.code, "sidecar_download_corrupt");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -134,12 +134,22 @@ pub(super) fn load_account(state: &AppState) -> AppResult<Option<Account>> {
     let Some(refresh_encrypted) = stored_string(&record, "refreshTokenEncrypted") else {
         return Ok(None);
     };
-    let Ok(refresh_token) = connection_secrets::decrypt_secret(state, &refresh_encrypted) else {
+    let Ok(refresh_token) = connection_secrets::decrypt_secret_with_aad(
+        state,
+        &refresh_encrypted,
+        connection_secrets::SECRET_DOMAIN_SPOTIFY,
+    ) else {
         log::warn!("[music] stored Spotify refresh token could not be decrypted");
         return Ok(None);
     };
-    let access_token = stored_string(&record, "accessTokenEncrypted")
-        .and_then(|encrypted| connection_secrets::decrypt_secret(state, &encrypted).ok());
+    let access_token = stored_string(&record, "accessTokenEncrypted").and_then(|encrypted| {
+        connection_secrets::decrypt_secret_with_aad(
+            state,
+            &encrypted,
+            connection_secrets::SECRET_DOMAIN_SPOTIFY,
+        )
+        .ok()
+    });
     Ok(Some(Account {
         client_id: stored_string(&record, "clientId").unwrap_or_default(),
         access_token,
@@ -192,15 +202,20 @@ fn write_account(state: &AppState, account: &Account) -> AppResult<()> {
     record.insert("clientId".into(), json!(account.client_id));
     record.insert(
         "refreshTokenEncrypted".into(),
-        json!(connection_secrets::encrypt_secret(
+        json!(connection_secrets::encrypt_secret_with_aad(
             state,
-            &account.refresh_token
+            &account.refresh_token,
+            connection_secrets::SECRET_DOMAIN_SPOTIFY,
         )?),
     );
     if let Some(access_token) = &account.access_token {
         record.insert(
             "accessTokenEncrypted".into(),
-            json!(connection_secrets::encrypt_secret(state, access_token)?),
+            json!(connection_secrets::encrypt_secret_with_aad(
+                state,
+                access_token,
+                connection_secrets::SECRET_DOMAIN_SPOTIFY,
+            )?),
         );
     }
     record.insert("expiresAtMs".into(), json!(account.expires_at_ms));

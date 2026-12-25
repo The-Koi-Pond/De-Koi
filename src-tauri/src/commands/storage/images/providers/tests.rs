@@ -925,3 +925,136 @@ fn stability_xai_nanogpt_openrouter_pollinations_and_reference_helpers() {
         assert_eq!(parsed.1, "image/png");
     });
 }
+
+#[test]
+fn comfyui_placeholder_replacement_is_single_pass_and_does_not_reexpand() {
+    let mut replacements = BTreeMap::new();
+    replacements.insert(
+        "%prompt%".to_string(),
+        Value::String("hello %negative_prompt%".to_string()),
+    );
+    replacements.insert(
+        "%negative_prompt%".to_string(),
+        Value::String("EXPANDED".to_string()),
+    );
+
+    let out = replace_workflow_placeholders(
+        json!({ "text": "%prompt% / %negative_prompt%" }),
+        &replacements,
+    );
+    assert_eq!(
+        out["text"].as_str(),
+        Some("hello %negative_prompt% / EXPANDED")
+    );
+}
+
+#[test]
+fn novelai_itxt_metadata_redacts_embedded_reference_images() {
+    let png_bytes = general_purpose::STANDARD
+        .decode(tiny_png_base64(2, 2))
+        .expect("png bytes");
+    let secret_ref = "SUPER_SECRET_REF_IMAGE_PAYLOAD_BASE64";
+    let request = json!({
+        "input": "a fox",
+        "model": "nai-diffusion-4-5-full",
+        "parameters": {
+            "width": 512,
+            "height": 512,
+            "director_reference_images": [secret_ref, secret_ref],
+            "reference_image_multiple": [secret_ref]
+        }
+    });
+    let injected = inject_png_itxt_metadata(&png_bytes, &request);
+    let as_text = String::from_utf8_lossy(&injected);
+    assert!(
+        !as_text.contains(secret_ref),
+        "raw reference base64 must not be embedded in iTXt chunk"
+    );
+    assert!(as_text.contains("\"director_reference_image_count\":2"));
+    assert!(as_text.contains("\"reference_image_count\":1"));
+}
+
+#[test]
+fn image_provider_null_fallbacks_utf8_data_url_stability_sd3_and_gpt_image_2_aspect_invariants() {
+    assert_eq!(
+        image_source(&json!({
+            "imageGenerationSource": null,
+            "imageService": "novelai"
+        })),
+        "novelai"
+    );
+    assert_eq!(
+        image_source(&json!({
+            "imageGenerationSource": "",
+            "imageService": null,
+            "service": "stability"
+        })),
+        "stability"
+    );
+    assert_eq!(
+        image_model(
+            &json!({ "model": "google/gemini-2.5-flash-image" }),
+            "google_image"
+        )
+        .as_deref(),
+        Some("gemini-2.5-flash-image")
+    );
+    assert_eq!(
+        validate_runpod_endpoint_id(&json!({
+            "imageEndpointId": null,
+            "image_endpoint_id": "ep_valid_1"
+        }))
+        .expect("snake_case fallback"),
+        "ep_valid_1"
+    );
+    let png_b64 = tiny_png_base64(2, 2);
+    assert_eq!(
+        extract_runpod_image(&json!({
+            "output": { "images": [{ "data": null, "base64": png_b64 }] }
+        }))
+        .expect("runpod parse")
+        .expect("runpod image")
+        .0,
+        png_b64
+    );
+    assert_eq!(
+        parse_google_generate_content_image(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": null,
+                        "inline_data": { "mimeType": null, "mime_type": "image/png", "data": png_b64 }
+                    }]
+                }
+            }]
+        }))
+        .expect("google parse")
+        .expect("google image")
+        .0,
+        png_b64
+    );
+
+    // Must not panic on non-ASCII UTF-8 bytes
+    let data_url = image_data_url("aéé");
+    assert!(data_url.starts_with("data:image/png;base64,"));
+
+    assert_eq!(
+        normalize_stability_sd3_model("stable-image-core"),
+        "sd3.5-large"
+    );
+    assert_eq!(
+        normalize_stability_sd3_model("stable-image-ultra"),
+        "sd3.5-large"
+    );
+
+    for (w_in, h_in) in [(6144, 2048), (2048, 6144)] {
+        let size = openai_image_size("gpt-image-2", w_in, h_in);
+        let (ws, hs) = size.split_once('x').expect("WxH");
+        let w: u64 = ws.parse().expect("w");
+        let h: u64 = hs.parse().expect("h");
+        assert_eq!(w % 16, 0);
+        assert_eq!(h % 16, 0);
+        assert!(w * h <= 3840 * 2160);
+        assert!(w <= h * 3 && h <= w * 3, "size {size} violated 3:1 ratio");
+    }
+}

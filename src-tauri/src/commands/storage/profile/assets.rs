@@ -977,16 +977,28 @@ fn legacy_profile_asset_for_path(
         .map(|path| path.is_file())
         .unwrap_or(false);
     let installed_path = state.data_dir.join(&relative);
-    let read_path = if staged_present {
-        staged_path
-            .as_ref()
-            .expect("staged_present implies staging_root is Some")
-            .clone()
+    let (read_path, allowed_base) = if staged_present {
+        (
+            staged_path
+                .as_ref()
+                .expect("staged_present implies staging_root is Some")
+                .clone(),
+            staging_root.expect("staged_present implies staging_root is Some"),
+        )
     } else if installed_path.is_file() {
-        installed_path.clone()
+        (installed_path.clone(), state.data_dir.as_path())
     } else {
         return None;
     };
+    let symlink_meta = fs::symlink_metadata(&read_path).ok()?;
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+        return None;
+    }
+    let canonical_base = fs::canonicalize(allowed_base).ok()?;
+    let canonical_read = fs::canonicalize(&read_path).ok()?;
+    if !canonical_read.starts_with(&canonical_base) {
+        return None;
+    }
     // `absolute` is the post-install location stored on the row, so the
     // reference stays valid after the staging transaction commits.
     let absolute = installed_path;
@@ -997,10 +1009,10 @@ fn legacy_profile_asset_for_path(
     let kind = legacy_profile_asset_kind(&relative);
     let value = match kind {
         LegacyProfileAssetKind::Avatar | LegacyProfileAssetKind::FileDataUrl => {
-            // Read from `read_path` (staging or installed, whichever holds the
+            // Read from `canonical_read` (staging or installed, whichever holds the
             // bytes right now) - avatars are inlined as data URLs at this
             // point, so the bytes need to actually be available.
-            data_url_from_file(&read_path)?
+            data_url_from_file(&canonical_read)?
         }
         LegacyProfileAssetKind::Background => managed_asset_url(
             "marinara-background:",
@@ -1063,10 +1075,10 @@ fn legacy_profile_asset_relative_path(value: &str) -> Option<PathBuf> {
         let Some(tail) = path.strip_prefix(prefix) else {
             continue;
         };
-        if tail.is_empty() || should_skip_profile_asset_path(tail) {
+        if tail.is_empty() || tail.contains(':') || tail.contains('\0') {
             return None;
         }
-        return Some(Path::new(root).join(tail));
+        return safe_profile_asset_path(&format!("{root}/{tail}")).ok();
     }
     None
 }
@@ -1092,6 +1104,14 @@ fn managed_asset_url(prefix: &str, path: &str) -> String {
 }
 
 fn data_url_from_file(path: &Path) -> Option<String> {
+    const MAX_LEGACY_ASSET_INLINE_BYTES: u64 = 32 * 1024 * 1024;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_LEGACY_ASSET_INLINE_BYTES
+    {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
     Some(format!(
         "data:{};base64,{}",
@@ -1257,13 +1277,6 @@ fn is_transient_windows_lock(error: &std::io::Error) -> bool {
 
 pub(super) fn normalize_profile_path(value: &str) -> String {
     value.replace('\\', "/")
-}
-
-pub(super) fn should_skip_profile_asset_path(value: &str) -> bool {
-    let normalized = normalize_profile_path(value);
-    normalized
-        .split('/')
-        .any(|segment| segment.is_empty() || segment.starts_with('.'))
 }
 
 fn is_legacy_cleanup_backup_asset_path(value: &str) -> bool {

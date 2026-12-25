@@ -207,9 +207,9 @@ export const importApi = {
       }
     }
   },
-  listDirectory: <T>(path: string, options?: { pickerSelected?: boolean }) =>
+  listDirectory: <T>(path: string) =>
     invokeTauri<T>("import_list_directory", {
       path,
-      pickerSelected: options?.pickerSelected ?? false,
     }),
+  pickDirectory: <T>() => invokeTauri<T>("import_pick_directory"),
 };

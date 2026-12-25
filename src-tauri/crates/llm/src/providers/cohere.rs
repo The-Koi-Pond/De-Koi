@@ -143,7 +143,9 @@ pub(crate) async fn complete_cohere_rich(request: LlmRequest) -> AppResult<LlmCo
     let url = cohere_chat_endpoint(&request.connection.base_url);
     let body = build_cohere_body(&request, false);
     log_prompt_connection_request("cohere.v2.chat", &url, &request, &body);
-    let client = provider_http_client_for_url(&url).await?;
+    let client =
+        provider_http_client_for_url_with_read_timeout(&url, provider_non_stream_read_timeout())
+            .await?;
     let mut req = client.post(url).json(&body);
     if !request.connection.api_key.trim().is_empty() {
         req = req.bearer_auth(request.connection.api_key.trim());
@@ -159,7 +161,12 @@ pub(crate) async fn stream_cohere(
     let url = cohere_chat_endpoint(&request.connection.base_url);
     let body = build_cohere_body(&request, true);
     log_prompt_connection_request("cohere.v2.chat.stream", &url, &request, &body);
-    let client = provider_http_client_for_url(&url).await?;
+    let idle_timeout = provider_stream_idle_timeout(&request.connection.provider);
+    let client = provider_http_client_for_url_with_read_timeout(
+        &url,
+        provider_response_headers_timeout().max(idle_timeout),
+    )
+    .await?;
     let mut req = client.post(url).json(&body);
     if !request.connection.api_key.trim().is_empty() {
         req = req.bearer_auth(request.connection.api_key.trim());
@@ -176,10 +183,7 @@ pub(crate) async fn stream_cohere(
     let mut decoder = Utf8StreamDecoder::default();
     let mut tool_calls = OpenAiToolCallAccumulator::default();
     let mut completed = false;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            AppError::new("llm_stream_error", provider_transport_error_message(&error))
-        })?;
+    while let Some(chunk) = next_stream_chunk(&mut stream, idle_timeout).await? {
         decoder.push_chunk(&chunk, &mut buffer);
         ensure_sse_buffer_within_limit(&buffer)?;
         while let Some(block) = take_sse_block(&mut buffer) {
