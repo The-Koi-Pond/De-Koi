@@ -184,35 +184,32 @@
               <td>Roleplay mode engine, runtime visuals/generation, catalog resources, shared chat/scene UI.</td>
             </tr>
             <tr>
-              <td><code>features/modes/game</code></td>
-              <td>Game screen, party UI, world UI, mechanics UI, game hooks, stores, and game API facade.</td>
-              <td>Game mode engine, game assets, runtime systems, catalog resources, shared chat UI.</td>
+              <td><code>features/modes/fanfic</code></td>
+              <td>Fanfic request form, outline review, chapter reader, extras, versions, comments, and export.</td>
+              <td>Fanfic mode engine, catalog resources, generation runtime.</td>
             </tr>
             <tr>
-              <td><code>features/modes/game-assets</code></td>
-              <td>Managed game asset browser and editor UI.</td>
-              <td>Assets API, local file API, game asset helpers.</td>
+              <td><code>features/modes/trance</code></td>
+              <td>Trance setup form, session player, animated backdrop, voice playback, and after-check UI.</td>
+              <td>Trance mode engine, catalog resources, shared TTS/audio helpers.</td>
             </tr>
             <tr>
               <td><code>features/modes/router</code></td>
-              <td>
-                Mode surface composition plus shared active-chat workflow, pagination, swipes, overlays, and mode
-                switching.
-              </td>
-              <td>Concrete mode public surfaces, catalog chat data, runtime systems, and mode metadata.</td>
+              <td>Thin lazy mode router (<code>ModeSurface</code>) and Home mode choices.</td>
+              <td>Concrete mode public surfaces, catalog chat data, and mode metadata.</td>
             </tr>
             <tr>
               <td><code>features/shell/settings</code>, <code>features/shell/connections</code></td>
               <td>
-                Settings panels, provider connection management, themes, extensions, profile import, assets, TTS
-                configuration, and admin reset orchestration.
+                Settings panels, provider connection management, local sidecar setup, themes, extensions, profile
+                import, assets, TTS configuration, and admin reset orchestration.
               </td>
-              <td>Catalog connection/chat APIs, settings/storage APIs, integration APIs, profile API.</td>
+              <td>Catalog connection/chat APIs, settings/storage APIs, integration APIs, sidecar API, profile API.</td>
             </tr>
             <tr>
               <td><code>features/shell/deki</code></td>
               <td>Deki-senpai standalone assistant surface.</td>
-              <td>Engine Mari entry contract, Mari API, catalog connections/personas, shared chat UI.</td>
+              <td>Engine Deki entry contract, Deki API, catalog connections/personas, shared chat UI.</td>
             </tr>
             <tr>
               <td><code>features/shell/imports</code>, <code>features/shell/bot-browser</code></td>
@@ -221,11 +218,15 @@
             </tr>
             <tr>
               <td>
-                <code>features/shell/spotify</code>, <code>features/shell/onboarding</code>,
-                <code>features/shell/notifications</code>
+                <code>features/shell/music</code>, <code>features/shell/onboarding</code>,
+                <code>features/shell/notifications</code>, <code>features/shell/discovery</code>,
+                <code>features/shell/plugins</code>
               </td>
-              <td>Spotify mini player, first-run onboarding tutorial UI, and app-level notification bubbles.</td>
-              <td>Integration utility API, app shell, mode stores, shared playback/events UI.</td>
+              <td>
+                Music mini player (YouTube &amp; Spotify), first-run onboarding tutorial, notification bubbles, in-app
+                Discover guide, and core plugin modules (ME Notes).
+              </td>
+              <td>Music API, app shell, mode stores, plugin-memory API, shared playback/events UI.</td>
             </tr>
           </tbody>
         </table>
@@ -315,13 +316,8 @@
             </tr>
             <tr>
               <td><code>engine/shared</code></td>
-              <td>Pure deterministic helpers reused across domains.</td>
+              <td>Pure deterministic helpers reused across domains (text, transcripts, macros, tracker state).</td>
               <td>Storage calls, providers, UI imports, mode orchestration.</td>
-            </tr>
-            <tr>
-              <td><code>engine/repositories</code></td>
-              <td>Capability-backed repository wrappers.</td>
-              <td>React Query, Zustand, or direct Tauri calls.</td>
             </tr>
             <tr>
               <td><code>engine/generation-core</code></td>
@@ -331,7 +327,7 @@
             <tr>
               <td><code>engine/agents-runtime</code></td>
               <td>Agent execution, tools, knowledge, memory routing.</td>
-              <td>Chat, game, or roleplay mode orchestration.</td>
+              <td>Chat, roleplay, fanfic, or trance mode orchestration.</td>
             </tr>
             <tr>
               <td><code>engine/generation</code></td>
@@ -345,18 +341,30 @@
             </tr>
             <tr>
               <td><code>engine/modes/chat</code></td>
-              <td>Chat/autonomous/schedules/summaries/commands.</td>
-              <td>Roleplay scene or game turn logic.</td>
+              <td>Chat/autonomous/schedules/summaries/voice-notes/commands.</td>
+              <td>Roleplay scene, fanfic, or trance logic.</td>
             </tr>
             <tr>
               <td><code>engine/modes/roleplay</code></td>
-              <td>Scenes, roleplay encounters, scene memory, roleplay sprites.</td>
-              <td>Game state, maps, game session repair.</td>
+              <td>
+                Scenes, campaigns, continuity director, coach, flesh-out, world-tick, encounters, scene sound, sprites.
+              </td>
+              <td>Chat schedules, fanfic, or trance rules.</td>
             </tr>
             <tr>
-              <td><code>engine/modes/game</code></td>
-              <td>Game turns, prompts, mechanics, world, state, assets.</td>
-              <td>Roleplay scene lifecycle or chat schedules.</td>
+              <td><code>engine/modes/fanfic</code></td>
+              <td>Requests, outlines, chapter layout, extras, comments, ledger, polish, links, and export.</td>
+              <td>Chat, roleplay, or trance orchestration.</td>
+            </tr>
+            <tr>
+              <td><code>engine/modes/trance</code></td>
+              <td>Session requests, pitches, script generation, source context, and sharing.</td>
+              <td>Chat, roleplay, or fanfic orchestration.</td>
+            </tr>
+            <tr>
+              <td><code>src/runner</code></td>
+              <td>Hosted Node generation runner and server-side autonomous scheduler.</td>
+              <td>React UI or browser DOM APIs.</td>
             </tr>
           </tbody>
         </table>
@@ -372,12 +380,14 @@ flowchart LR
   Storage[crates/storage<br/>local records and atomic writes]
   Assets[crates/assets<br/>managed media and assets]
   LLM[crates/llm<br/>provider transport]
-  Integrations[crates/integrations<br/>spotify, tts, translation]
+  Integrations[crates/integrations<br/>music, tts, translation]
+  Sidecar[crates/sidecar<br/>local llama-server]
 
   Tauri --> Commands
   Server --> Commands
   Commands --> Storage
   Commands --> Assets
+  Commands --> Sidecar
   Commands --> LLM
   Commands --> Integrations
   Storage --> Core
@@ -409,8 +419,8 @@ flowchart LR
               <td>Shared API error and JSON repair request shapes.</td>
             </tr>
             <tr>
-              <td><code>assets-api.ts</code></td>
-              <td>Backgrounds, fonts, game assets, and asset browser commands.</td>
+              <td><code>visual-assets-api.ts</code></td>
+              <td>Managed visual asset gateway for sprites, backgrounds, NPC avatars, and reference images.</td>
             </tr>
             <tr>
               <td><code>avatar-api.ts</code></td>
@@ -484,8 +494,12 @@ flowchart LR
               </td>
             </tr>
             <tr>
-              <td><code>tracker-snapshot-api.ts</code></td>
-              <td>Tracker snapshot save/read commands for game and roleplay state history.</td>
+              <td><code>local-sidecar-api.ts</code> and <code>generation-runner-api.ts</code></td>
+              <td>Local Model sidecar controls and hosted generation runner job streaming.</td>
+            </tr>
+            <tr>
+              <td><code>tracker-snapshot-api/index.ts</code></td>
+              <td>Tracker snapshot save/read commands for roleplay state history.</td>
             </tr>
           </tbody>
         </table>
@@ -526,12 +540,10 @@ flowchart LR
             </tr>
             <tr>
               <td>
-                <code>avatars</code>, <code>backgrounds</code>, <code>fonts</code>, <code>game_assets</code>,
-                <code>images</code>, <code>lorebook_images</code>, <code>media_uploads</code>, <code>sprites</code>
+                <code>avatars</code>, <code>backgrounds</code>, <code>fonts</code>, <code>images/</code>,
+                <code>lorebook_images</code>, <code>media_uploads</code>, <code>sprites</code>
               </td>
-              <td>
-                Managed media, asset paths, image generation, uploads, sprite cleanup, and asset browser operations.
-              </td>
+              <td>Managed media, asset paths, split image providers, uploads, and sprite cleanup operations.</td>
             </tr>
             <tr>
               <td><code>exports</code>, <code>imports</code>, <code>profile</code></td>
@@ -541,16 +553,23 @@ flowchart LR
               </td>
             </tr>
             <tr>
-              <td><code>generation</code>, <code>llm</code>, <code>http</code>, <code>translation</code></td>
-              <td>Provider transport, streaming, model lists, safe fetches, and translation calls.</td>
+              <td>
+                <code>generation</code>, <code>llm</code>, <code>http</code>, <code>sidecar</code>,
+                <code>translation</code>
+              </td>
+              <td>
+                Provider transport, streaming, model lists, local sidecar management, safe fetches, and translation.
+              </td>
             </tr>
             <tr>
               <td><code>integrations</code></td>
-              <td>Spotify, TTS, OAuth callback, and DJ Mari playlist helpers.</td>
+              <td>Spotify/YouTube music player, TTS, voice notes, OAuth callback, and helper integrations.</td>
             </tr>
             <tr>
-              <td><code>mari</code></td>
-              <td>Deki-senpai's AutoAgents-backed prompt command and read-only creative library tool.</td>
+              <td><code>deki</code></td>
+              <td>
+                Deki-senpai's JSON command runtime, codebase search/read, and approval-gated data/source/memory edits.
+              </td>
             </tr>
           </tbody>
         </table>

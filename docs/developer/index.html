@@ -92,7 +92,7 @@
           <tbody>
             <tr>
               <td>Webview UI</td>
-              <td>React 19, TypeScript 5, Vite 7, Tailwind CSS 4, lucide-react, framer-motion, sonner, DOMPurify.</td>
+              <td>React 19, TypeScript 5, Vite 7, Tailwind CSS 4, lucide-react, sonner, DOMPurify.</td>
               <td>
                 <code>src/app</code>, <code>src/features</code>, and <code>src/shared</code> are split so shell, feature
                 screens, and reusable UI/browser helpers have separate owners.
@@ -107,24 +107,26 @@
               </td>
             </tr>
             <tr>
-              <td>Product engine</td>
+              <td>Product engine and hosted runner</td>
               <td>
-                React-free TypeScript modules, Zod schemas, deterministic helpers, provider-neutral generation DTOs.
+                React-free TypeScript modules, Zod schemas, deterministic helpers, provider-neutral generation DTOs, and
+                the Node generation runner (<code>src/runner</code>).
               </td>
               <td>
-                <code>src/engine</code> now separates contracts, capabilities, shared helpers, repositories,
-                generation-core, agents-runtime, generation lifecycle, Deki-senpai, and mode engines.
+                <code>src/engine</code> separates contracts, capabilities, shared helpers, generation-core,
+                agents-runtime, generation lifecycle, Deki-senpai, and mode engines (chat, roleplay, fanfic, trance).
               </td>
             </tr>
             <tr>
               <td>Desktop, local, and hostable capabilities</td>
               <td>
-                Tauri 2, Rust 2021, Axum, tower-http, serde, reqwest with rustls, tokio, image, zip, pdf-extract,
-                AutoAgents, Tauri dialog/opener/window-state plugins.
+                Tauri 2, Rust 2021, Axum, tower-http, serde, reqwest with rustls, tokio, image, zip, pdf-extract, Tauri
+                dialog/opener/window-state plugins.
               </td>
               <td>
-                Rust owns native storage, path safety, managed assets, provider transport, imports/exports,
-                integrations, Deki-senpai's tool-enabled command execution, and the hostable HTTP facade.
+                Rust owns native storage, path safety, managed assets, provider transport, local sidecar management,
+                imports/exports, integrations, Deki-senpai's tool-enabled command execution, and the hostable HTTP
+                facade.
               </td>
             </tr>
           </tbody>
@@ -136,14 +138,14 @@
             <h3>Shell and feature split</h3>
             <p>
               The app shell lives under <code>src/app</code>. Product surfaces live under <code>src/features</code>,
-              including chat, roleplay, game, assets, libraries, settings, integrations, onboarding, and Deki-senpai.
+              including conversation, roleplay, fanfic, trance, libraries, settings, music, onboarding, and Deki-senpai.
             </p>
           </div>
           <div class="panel">
             <h3>Engine split</h3>
             <p>
-              Engine code is separated into contracts, capabilities, pure helpers, repositories, generation building
-              blocks, agent runtime, generation lifecycle, standalone Mari entry, and mode-owned services.
+              Engine code is separated into contracts, capabilities, pure helpers, generation building blocks, agent
+              runtime, generation lifecycle, standalone Deki-senpai entry, and mode-owned services.
             </p>
           </div>
           <div class="panel">
@@ -158,8 +160,8 @@
             <h3>Native capability split</h3>
             <p>
               <code>src-tauri</code> is split into thin command facades plus focused crates for core helpers, security,
-              storage, assets, LLM transport, and integrations. The same focused Rust modules back the embedded Tauri
-              commands and hostable HTTP dispatch.
+              storage, assets, LLM transport, integrations, and the local model sidecar. The same focused Rust modules
+              back the embedded Tauri commands and hostable HTTP dispatch.
             </p>
           </div>
         </div>
@@ -194,8 +196,8 @@ flowchart LR
           <div class="panel">
             <h3>Mode separation</h3>
             <p>
-              Chat, roleplay, game, and fanfic are sibling product modes. They share lower-layer primitives, not each
-              other's orchestration.
+              Conversation (chat), roleplay, fanfic, and trance are sibling product modes. They share lower-layer
+              primitives, not each other's orchestration.
             </p>
           </div>
           <div class="panel">

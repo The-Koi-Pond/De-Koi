@@ -946,12 +946,12 @@
     "summary": "Now and then a Conversation character sends a reply, or a text they send first, as a short voice message in their Text to Speech voice: a play button with its length and the words behind Show transcript. Each one is made once and kept with the chat, so it replays without a new request, goes into backups and is deleted with the chat. Set per character from never to sometimes (rare by default); at most one photo or voice note until you reply when they text first. Notifications say \"sent a voice message\" without the words.",
     "keywords": ["voice note", "voice message", "audio message", "tts", "unprompted", "texting"],
     "audience": "Conversation users with Text to Speech set up who want characters to feel like they're messaging from their phone.",
-    "where": "Conversation chat settings > Voice Notes. Needs Text to Speech on in Settings.",
+    "where": "Conversation chat settings > Voice Notes. Needs Text to Speech on in Connections.",
     "actions": [
       {
         "type": "open-panel",
-        "panel": "settings",
-        "label": "Open Settings"
+        "panel": "connections",
+        "label": "Open Connections"
       }
     ],
     "coverage": "advanced"
@@ -1130,7 +1130,7 @@
     "id": "helper-models",
     "title": "Helper Models",
     "category": "Advanced",
-    "summary": "Send background helper work to its own model, such as a cheaper or local one, while replies stay on each chat's connection. One button, Use the cheaper model, copies a connection onto its small model (Claude Haiku, Gemini Flash or a GPT mini) and sends every helper without a model to it. Or pick a connection for memory (search words before each reply, which only run once memory has a connection here, saving, checking, cleanup), summaries (story recaps, daily chat summaries, Summarize chat), the habit check, the judge a fanfic quality check starts on, the group responder (who answers in a group chat), Conversation status blurbs and schedules, character reads (how a thin Roleplay card acts), fanfic planning (research, outline, voice sheets, outline updates), fanfic checks (story ledger, continuity and voice checks, editor pass) and Roleplay combat encounters (setup, each turn, the fight summary); fanfic chapters stay on the fic's connection. Tick Keep on my device on any helper and it only runs on a connection on this device or network, never anywhere else. Each helper shows which connection it uses right now and where it last ran and why (also shown in the fanfic panels), and a helper set to a missing connection stops with a clear message instead of quietly using another.",
+    "summary": "Send background helper work to its own model, such as a cheaper or local one, while replies stay on each chat's connection. One button, Use the cheaper model, copies a connection onto its small model (Claude Haiku, Gemini Flash or a GPT mini) and sends every helper without a model to it. Or pick a connection for memory (search words before each reply, which only run once memory has a connection here, saving, checking, cleanup), summaries (story recaps, daily chat summaries, Summarize chat), the habit check, the judge a fanfic quality check starts on, the group responder (who answers in a group chat), Conversation status blurbs and schedules, character reads (how a thin Roleplay card acts), fanfic planning (research, outline, voice sheets, outline updates), fanfic checks (story ledger, continuity and voice checks, editor pass), Roleplay combat encounters (setup, each turn, the fight summary), Roleplay campaigns (campaign planning and campaign notes), Scene coach, and Flesh it out; fanfic chapters stay on the fic's connection. Tick Keep on my device on any helper and it only runs on a connection on this device or network, never anywhere else. Each helper shows which connection it uses right now and where it last ran and why (also shown in the fanfic panels), and a helper set to a missing connection stops with a clear message instead of quietly using another.",
     "keywords": [
       "helper models",
       "model routing",
@@ -1150,6 +1150,10 @@
       "fanfic planning",
       "fanfic checks",
       "encounters",
+      "campaign",
+      "campaign planning",
+      "scene coach",
+      "flesh it out",
       "last run",
       "use the cheaper model",
       "haiku for helpers"
@@ -1329,7 +1333,7 @@
       "guide"
     ],
     "audience": "Writers who compare alternate responses or steer a regeneration without changing the whole chat setup.",
-    "where": "Assistant messages in Conversation and Roleplay chats, with related controls in Settings > General and Settings > Advanced.",
+    "where": "Assistant messages in Conversation and Roleplay chats, with related controls in Settings > General.",
     "actions": [
       {
         "type": "open-settings",
@@ -1532,7 +1536,7 @@
       "migration"
     ],
     "audience": "Users moving devices, testing risky changes, or keeping recovery copies of local data.",
-    "where": "Settings > Import for profile import, Settings > Privacy & Data for the privacy overview, and Settings > Advanced for backup and profile export controls.",
+    "where": "Settings > Import for profile import, and Settings > Privacy & Data for the privacy overview, backups, and profile export controls.",
     "actions": [
       {
         "type": "open-settings",

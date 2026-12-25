@@ -62,13 +62,13 @@ The main branch is layered by ownership:
 - `src/app` owns React bootstrap, app shell, providers, and startup effects.
 - `src/features` owns user-facing React workflows.
 - `src/features/shell` owns settings, imports, onboarding, Deki-senpai, and integrations surfaces.
-- `src/features/modes` owns chat, roleplay, fanfic, shared transcript UI, and the mode router.
+- `src/features/modes` owns conversation, roleplay, fanfic, trance, shared transcript UI, and the mode router.
 - `src/features/runtime` owns shared runtime systems such as generation, world-state, visuals, and tracker.
 - `src/features/catalog` owns resource-library UI and hooks for chats, characters, personas, sprites, lorebooks, presets, connections, agents, gallery, and knowledge sources.
 - `src/shared` owns feature-neutral frontend components, hooks, stores, types, and browser helpers.
 - `src/shared/api` owns typed adapters for embedded Tauri commands and the optional remote Rust runtime.
 - `src/engine` owns React-free product behavior, contracts, generation, agents, capability ports, and mode engines.
-- `src-tauri` owns the Tauri host, command facades, HTTP server and dispatch, and Rust capability crates for core, storage, assets, LLM, integrations, and security.
+- `src-tauri` owns the Tauri host, command facades, HTTP server and dispatch, and Rust capability crates for core, storage, assets, LLM, integrations, security, and sidecar.
 
 This ownership map follows the current main-branch actual-state design. Keep contributor guidance consistent with the developer docs and architecture diagrams when those change.
 
@@ -82,14 +82,13 @@ Hard boundaries:
 - Engine code must not import React, Zustand stores, `@tauri-apps/api`, feature internals, or concrete `src/shared/api` adapters.
 - New or touched feature code should use focused shared API wrappers, not raw `invokeTauri` imports or raw remote-runtime `fetch`.
 - Remote-capable behavior must use the explicit path through `src/shared/api`, `remote-runtime.ts`, `src-tauri/src/http_server.rs`, and `src-tauri/src/http_dispatch.rs`.
-- Chat, roleplay, and fanfic remain separate mode owners. Put reusable mode UI in shared mode UI, not in another concrete mode.
+- Chat, roleplay, fanfic, and trance remain separate mode owners. Put reusable mode UI in shared mode UI, not in another concrete mode.
 - `src/shared` must stay feature-neutral and must not import from `src/features` or `src/app`.
 - Tauri commands should stay thin. Durable behavior belongs in focused Rust modules or crates.
 
 Known pressure points:
 
-- `src/features/modes/router/components/ModeSurface.tsx` is still broad. Avoid adding unrelated orchestration there when a mode, runtime, or catalog owner fits better.
-- Some shared mode UI files are large. Keep them mode-neutral rather than using them as a place for concrete chat, roleplay, or fanfic rules.
+- Some shared mode UI files are large. Keep them mode-neutral rather than using them as a place for concrete chat, roleplay, fanfic, or trance rules.
 - `src-tauri/src/lib.rs` still has a broad command registration list. Add commands deliberately and keep implementation outside the registry.
 - Import workflows are split, but dense modules remain. Trace storage, asset, security, and payload paths before changing imports.
 
@@ -187,4 +186,3 @@ Keep docs accurate for the main branch:
 - Update `README.md` and `docs/developer/` when run commands, architecture, source ownership, or validation changes.
 - Update `AGENTS.md` or repo skills only when contributor or agent workflow rules change.
 - Do not add installer, release, screenshot, or changelog claims unless they are true for the main branch.
-- Public release packaging, installation pages, final screenshots, release notes, and license metadata are still being rebuilt around the new architecture.

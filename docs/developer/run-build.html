@@ -198,29 +198,37 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin de-koi-server</code></pre>
             <tr>
               <td>Windows x64</td>
               <td>
-                <code>tauri-apps/tauri-action@v0</code> with
+                <code>tauri-apps/tauri-action@v1</code> with
                 <code>--target x86_64-pc-windows-msvc --config src-tauri/tauri.prealpha.conf.json --no-sign</code>
               </td>
               <td>GitHub pre-release assets, not latest</td>
-              <td>Unsigned Tauri bundles; legacy launcher/updater parity is deferred.</td>
+              <td>Unsigned Tauri bundles; stable updater metadata is not generated.</td>
             </tr>
             <tr>
-              <td>macOS Intel and Apple Silicon</td>
-              <td>
-                <code>tauri-apps/tauri-action@v0</code> with <code>--target x86_64-apple-darwin</code> and
-                <code>--target aarch64-apple-darwin</code> using the pre-alpha config
-              </td>
-              <td>GitHub pre-release assets, not latest</td>
-              <td>Unsigned and unnotarized; tester Gatekeeper warnings are expected.</td>
+              <td>macOS</td>
+              <td>Excluded from the pre-alpha CI matrix for now</td>
+              <td>Not built in this workflow</td>
+              <td>Requires Apple signing/notarization planning before CI distribution.</td>
             </tr>
             <tr>
               <td>Linux x64</td>
               <td>
-                <code>tauri-apps/tauri-action@v0</code> with
+                <code>tauri-apps/tauri-action@v1</code> with
                 <code>--target x86_64-unknown-linux-gnu --config src-tauri/tauri.prealpha.conf.json --no-sign</code>
               </td>
               <td>GitHub pre-release assets, not latest</td>
               <td>Unsigned packages/AppImage; stable updater metadata is not generated.</td>
+            </tr>
+            <tr>
+              <td>Raspberry Pi bare-metal ARM64</td>
+              <td>
+                <code>scripts/pi-bare-metal-package.sh</code> on <code>ubuntu-24.04-arm</code> producing the pre-alpha
+                bare-metal tarball
+              </td>
+              <td>GitHub pre-release assets, not latest</td>
+              <td>
+                Self-hosted server + static web bundle installed via <code>scripts/pi-bare-metal-update.sh</code>.
+              </td>
             </tr>
           </tbody>
         </table>
@@ -235,13 +243,13 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin de-koi-server</code></pre>
           </thead>
           <tbody>
             <tr>
-              <td>Android universal debug APK</td>
+              <td>Android arm64 debug APK</td>
               <td>Experimental pre-alpha test build</td>
               <td>
-                <code>pnpm tauri android build --debug --apk --ci</code> with Gradle-provided pre-alpha app id/name
-                overrides
+                <code>pnpm tauri android build --debug --apk --target aarch64 --ci</code> with Gradle-provided pre-alpha
+                app id/name overrides
               </td>
-              <td>Debug-signed APK on the GitHub pre-release using <code>com.de_koi.prealpha</code>.</td>
+              <td>Debug-signed arm64 APK on the GitHub pre-release using <code>com.de_koi.prealpha</code>.</td>
             </tr>
             <tr>
               <td>iOS</td>
@@ -278,7 +286,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin de-koi-server</code></pre>
           <code>llama-server</code>-compatible executable path and GGUF model path from the Connections panel's Local
           Model card, or install the managed llama.cpp runtime and download a curated Gemma/custom Hugging Face GGUF
           from that card. When enabled, De-Koi exposes a synthetic <code>sidecar:local</code> connection for generation,
-          embeddings, agents, and game scene analysis.
+          embeddings, and agents.
         </p>
         <p>Override the bind address and data directory with:</p>
         <pre><code>DE_KOI_SERVER_ADDR=0.0.0.0:8787
@@ -290,10 +298,10 @@ DE_KOI_DATA_DIR=/path/to/data</code></pre>
           <code>LOG_DISABLE_REQUEST_LOGGING=true</code>.
         </p>
         <p>
-          Autonomous conversation scheduling is owned by the desktop/web client pollers in the refactor architecture.
-          The remote Rust runtime stores autonomous unread state and serves the shared generation/storage APIs, but it
-          does not run a privileged background scheduler when no client is connected. Keep a De-Koi client open if
-          autonomous messages should continue to trigger.
+          On desktop installs, autonomous conversation scheduling is owned by the client pollers. On hosted server
+          installs that ship the supervised Node generation runner (<code>src/runner/autonomous.ts</code>, started by
+          <code>de-koi-server</code> when <code>DE_KOI_RUNNER_SCRIPT</code> is set), the runner polls on the server so
+          autonomous messages and push notifications continue even when no browser tab is open.
         </p>
         <p>
           Non-loopback clients fail closed unless the runtime has explicit access control. Configure
