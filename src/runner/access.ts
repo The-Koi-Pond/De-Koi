@@ -21,6 +21,7 @@ const ACCESS_HEADERS = new Set([
   "referer",
   "sec-fetch-site",
   "x-marinara-csrf",
+  "x-admin-secret",
 ]);
 
 export interface RunnerAccessRequest {
@@ -31,7 +32,8 @@ export interface RunnerAccessRequest {
   headers: [string, string][];
 }
 
-export type RunnerAccessVerdict = { allowed: true } | { allowed: false; status: number; message: string };
+export type RunnerAccessVerdict =
+  { allowed: true; isAdmin?: boolean } | { allowed: false; status: number; message: string };
 
 export type RunnerAccessCheck = (access: RunnerAccessRequest) => Promise<RunnerAccessVerdict>;
 
@@ -78,8 +80,10 @@ export async function checkRunnerAccess(
     console.error("[runner] couldn't reach de-koi-server to check access:", error);
     return refused("The De-Koi server couldn't be reached to check this request");
   }
-  const verdict = body as { allowed?: unknown; status?: unknown; message?: unknown } | null;
-  if (verdict?.allowed === true) return { allowed: true };
+  const verdict = body as { allowed?: unknown; isAdmin?: unknown; status?: unknown; message?: unknown } | null;
+  if (verdict?.allowed === true) {
+    return typeof verdict.isAdmin === "boolean" ? { allowed: true, isAdmin: verdict.isAdmin } : { allowed: true };
+  }
   if (verdict?.allowed === false && typeof verdict.status === "number") {
     return {
       allowed: false,

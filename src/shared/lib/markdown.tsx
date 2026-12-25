@@ -27,6 +27,28 @@ const INLINE_MD_RE =
 /** Maximum recursion depth for nested inline markdown. */
 const MAX_INLINE_DEPTH = 6;
 
+export interface MarkdownRenderOptions {
+  /**
+   * When true, external markdown images (`![alt](https://...)`) render as plain links
+   * instead of auto-fetching `<img>` tags, preventing zero-click URL exfiltration.
+   */
+  blockExternalImages?: boolean;
+}
+
+function renderBlockedExternalImageLink(url: string, alt: string, key: string): ReactNode {
+  return (
+    <a
+      key={key}
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="text-blue-400 underline hover:text-blue-300"
+    >
+      {alt ? `[Image: ${alt}]` : "[External image]"}
+    </a>
+  );
+}
+
 /**
  * Apply inline markdown formatting to a text string.
  * Returns an array of ReactNodes (plain strings + formatted elements).
@@ -36,7 +58,12 @@ const MAX_INLINE_DEPTH = 6;
  *
  * Backslash escapes: `\*`, `\_`, `\~`, etc. output the literal character.
  */
-export function applyInlineMarkdown(text: string, keyPrefix: string, _depth = 0): ReactNode[] {
+export function applyInlineMarkdown(
+  text: string,
+  keyPrefix: string,
+  _depth = 0,
+  options?: MarkdownRenderOptions,
+): ReactNode[] {
   // Safety: prevent runaway recursion
   if (_depth > MAX_INLINE_DEPTH) return [text];
 
@@ -48,7 +75,7 @@ export function applyInlineMarkdown(text: string, keyPrefix: string, _depth = 0)
 
   /** Recursively apply inline markdown to inner content. */
   const recurse = (inner: string, tag: string): ReactNode[] =>
-    applyInlineMarkdown(inner, `${keyPrefix}${tag}${key}`, _depth + 1);
+    applyInlineMarkdown(inner, `${keyPrefix}${tag}${key}`, _depth + 1, options);
 
   while ((match = regex.exec(text)) !== null) {
     // Push any plain text before this match
@@ -62,16 +89,20 @@ export function applyInlineMarkdown(text: string, keyPrefix: string, _depth = 0)
     } else if (match[3] != null && match[4] != null) {
       // ── Image: ![alt](url) or Link: [text](url) ──
       if (match[0].startsWith("!")) {
-        nodes.push(
-          <img
-            key={`${keyPrefix}img${key++}`}
-            src={match[4]}
-            alt={match[3] || ""}
-            className="my-1 inline-block max-w-full rounded-lg align-bottom sm:max-w-md"
-            loading="lazy"
-            decoding="async"
-          />,
-        );
+        if (options?.blockExternalImages) {
+          nodes.push(renderBlockedExternalImageLink(match[4], match[3], `${keyPrefix}imglink${key++}`));
+        } else {
+          nodes.push(
+            <img
+              key={`${keyPrefix}img${key++}`}
+              src={match[4]}
+              alt={match[3] || ""}
+              className="my-1 inline-block max-w-full rounded-lg align-bottom sm:max-w-md"
+              loading="lazy"
+              decoding="async"
+            />,
+          );
+        }
       } else {
         // Plain link [text](url) — render as anchor
         nodes.push(
@@ -354,9 +385,12 @@ function renderTable(
  */
 export function renderMarkdownBlocks(
   text: string,
-  renderInline: (text: string, keyPrefix: string) => ReactNode[] = applyInlineMarkdown,
+  renderInline?: (text: string, keyPrefix: string) => ReactNode[],
   keyBase = "md",
+  options?: MarkdownRenderOptions,
 ): ReactNode {
+  const inlineRenderer =
+    renderInline ?? ((inlineText: string, kp: string) => applyInlineMarkdown(inlineText, kp, 0, options));
   const lines = text.split("\n");
   const segments: ReactNode[] = [];
   let key = 0;
@@ -377,7 +411,7 @@ export function renderMarkdownBlocks(
     if (textBuffer.length === 0) return;
     const joined = textBuffer.join("\n");
     if (joined.trim()) {
-      segments.push(<span key={`${keyBase}t${key++}`}>{renderInline(joined, `${keyBase}t${key}`)}</span>);
+      segments.push(<span key={`${keyBase}t${key++}`}>{inlineRenderer(joined, `${keyBase}t${key}`)}</span>);
     } else {
       // Preserve blank-line spacing
       segments.push(<span key={`${keyBase}t${key++}`}>{joined}</span>);
@@ -387,19 +421,19 @@ export function renderMarkdownBlocks(
 
   const flushQuote = () => {
     if (quoteBuffer.length === 0) return;
-    segments.push(renderBlockquote(quoteBuffer, renderInline, `${keyBase}bq${key++}`));
+    segments.push(renderBlockquote(quoteBuffer, inlineRenderer, `${keyBase}bq${key++}`));
     quoteBuffer = [];
   };
 
   const flushList = () => {
     if (listItems.length === 0) return;
-    segments.push(renderList(listItems, listOrdered, renderInline, `${keyBase}l${key++}`));
+    segments.push(renderList(listItems, listOrdered, inlineRenderer, `${keyBase}l${key++}`));
     listItems = [];
   };
 
   const flushTable = () => {
     if (tableRows.length === 0) return;
-    const rendered = renderTable(tableRows, renderInline, `${keyBase}tbl${key++}`);
+    const rendered = renderTable(tableRows, inlineRenderer, `${keyBase}tbl${key++}`);
     if (rendered) {
       segments.push(rendered);
     } else {
@@ -465,7 +499,7 @@ export function renderMarkdownBlocks(
       const Tag = `h${level}` as const;
       segments.push(
         <Tag key={`${keyBase}h${key++}`} className="mari-md-heading">
-          {renderInline(hMatch[2]!, `${keyBase}h${key}`)}
+          {inlineRenderer(hMatch[2]!, `${keyBase}h${key}`)}
         </Tag>,
       );
       continue;
@@ -482,16 +516,24 @@ export function renderMarkdownBlocks(
     const imgMatch = MD_IMAGE_LINE_RE.exec(line.trim());
     if (imgMatch) {
       flushAll();
-      segments.push(
-        <img
-          key={`${keyBase}img${key++}`}
-          src={imgMatch[2]}
-          alt={imgMatch[1] || ""}
-          className="my-1 max-w-full rounded-lg sm:max-w-md"
-          loading="lazy"
-          decoding="async"
-        />,
-      );
+      if (options?.blockExternalImages) {
+        segments.push(
+          <span key={`${keyBase}imgwrap${key++}`} className="my-1 block">
+            {renderBlockedExternalImageLink(imgMatch[2]!, imgMatch[1] || "", `${keyBase}imglink${key}`)}
+          </span>,
+        );
+      } else {
+        segments.push(
+          <img
+            key={`${keyBase}img${key++}`}
+            src={imgMatch[2]}
+            alt={imgMatch[1] || ""}
+            className="my-1 max-w-full rounded-lg sm:max-w-md"
+            loading="lazy"
+            decoding="async"
+          />,
+        );
+      }
       continue;
     }
 

@@ -1597,6 +1597,7 @@ export function DekiSurface({
                   chatCharacterIds={[DEKI_CHARACTER_ID]}
                   messageIndex={index + 1}
                   messageOrderIndex={index}
+                  blockExternalImages
                 />
                 <DekiActionCard
                   message={visibleMessages[index]}

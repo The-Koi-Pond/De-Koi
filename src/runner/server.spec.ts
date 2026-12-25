@@ -1,7 +1,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RunnerAccessRequest } from "./access";
+import { RUNNER_CALLER_ADMIN_HEADER, runWithRunnerCallerContext } from "./caller-context";
 import { JobRegistry } from "./jobs";
 import { createRunnerServer } from "./server";
 
@@ -132,5 +133,58 @@ describe("who may use the runner", () => {
       forCharacterId: "char-1",
       impersonate: false,
     });
+  });
+
+  it("refuses local sidecar generation when the caller does not have Admin Access", async () => {
+    const port = await listen(
+      createRunnerServer(config, new JobRegistry(), undefined, async () => ({ allowed: true, isAdmin: false })),
+    );
+
+    const response = await fetch(`http://127.0.0.1:${port}/runner/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-marinara-csrf": "1" },
+      body: JSON.stringify({ input: { chatId: "chat-1", connectionId: "sidecar:local" } }),
+    });
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "Local AI sidecar requires Admin Access on this server.",
+    });
+  });
+
+  it("propagates non-admin caller markers only to runtime-origin fetches", async () => {
+    const seen: Array<{ url: string; nonAdmin: string | null; adminSecret: string | null }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const headers = new Headers(init?.headers);
+        seen.push({
+          url: String(input),
+          nonAdmin: headers.get(RUNNER_CALLER_ADMIN_HEADER),
+          adminSecret: headers.get("x-admin-secret"),
+        });
+        return new Response("{}", { status: 200 });
+      }),
+    );
+
+    try {
+      await runWithRunnerCallerContext(
+        { runtimeOrigin: "http://127.0.0.1:8787", callerIsAdmin: false, adminSecret: null },
+        async () => {
+          await fetch("http://127.0.0.1:8787/api/llm/stream", {
+            method: "POST",
+            headers: { "x-admin-secret": "should-be-stripped" },
+          });
+          await fetch("https://example.com/other", { method: "GET" });
+        },
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(seen).toEqual([
+      { url: "http://127.0.0.1:8787/api/llm/stream", nonAdmin: "0", adminSecret: null },
+      { url: "https://example.com/other", nonAdmin: null, adminSecret: null },
+    ]);
   });
 });

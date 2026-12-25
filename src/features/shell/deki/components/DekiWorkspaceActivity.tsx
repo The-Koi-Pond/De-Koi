@@ -105,7 +105,7 @@ export function DekiLiveActivityPanel({
       )}
       {activity.answer && (
         <div className="deki-live-answer mari-message-content mt-2 border-t border-[var(--border)]/60 pt-2 text-sm leading-relaxed text-[var(--foreground)]">
-          {renderMarkdownBlocks(activity.answer)}
+          {renderMarkdownBlocks(activity.answer, undefined, "md", { blockExternalImages: true })}
         </div>
       )}
     </div>

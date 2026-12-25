@@ -1,5 +1,8 @@
 // Browser globals the shared app code expects, for the Node runner process. Settings stores persist themselves to
 // localStorage; on the runner that is an in-memory map (the runner has no per-user settings to keep).
+import vm from "node:vm";
+import { registerHostRegexRunner } from "../engine/generation-core/lorebooks/regex-timeout";
+
 class MemoryStorage {
   private readonly items = new Map<string, string>();
   get length(): number {
@@ -26,3 +29,8 @@ const runtime = globalThis as Record<string, unknown>;
 for (const name of ["localStorage", "sessionStorage"]) {
   if (!(name in runtime)) runtime[name] = new MemoryStorage();
 }
+
+// Web Workers are unavailable on Node; enforce hard regex execution deadlines in a V8 VM isolate.
+registerHostRegexRunner((source, flags, text, timeoutMs) =>
+  Boolean(vm.runInNewContext("new RegExp(source, flags).test(text)", { source, flags, text }, { timeout: timeoutMs })),
+);

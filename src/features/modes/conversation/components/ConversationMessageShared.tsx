@@ -90,6 +90,8 @@ export interface ConversationMessageProps {
   originalContent?: string;
   typingLabel?: string;
   showInlineReasoning?: boolean;
+  /** Render external markdown/URL images as non-fetching links (e.g. Deki responses). */
+  blockExternalImages?: boolean;
 }
 
 export interface ConversationAvatarRender {
@@ -162,6 +164,7 @@ export interface ConversationMessageRenderContext {
   regenerateGuidedClass?: string;
   thinking: string | null;
   showInlineReasoning: boolean;
+  blockExternalImages?: boolean;
   generationReplay: MessageExtra["generationReplay"] | null;
   memoryCapture: MessageExtra["memoryCapture"] | null;
   generationInterrupted: MessageExtra["generationInterrupted"] | null;
@@ -300,10 +303,16 @@ function highlightMentions(nodes: ReactNode[], names: string[], keyPrefix: strin
   });
 }
 
-function renderInlineMessageTextSegment(content: string, mentionNames: string[], keyPrefix: string): ReactNode[] {
+function renderInlineMessageTextSegment(
+  content: string,
+  mentionNames: string[],
+  keyPrefix: string,
+  blockExternalImages = false,
+): ReactNode[] {
+  const options = blockExternalImages ? { blockExternalImages: true } : undefined;
   return mentionNames.length
-    ? highlightMentions(applyInlineMarkdown(content, keyPrefix), mentionNames, keyPrefix)
-    : applyInlineMarkdown(content, keyPrefix);
+    ? highlightMentions(applyInlineMarkdown(content, keyPrefix, 0, options), mentionNames, keyPrefix)
+    : applyInlineMarkdown(content, keyPrefix, 0, options);
 }
 
 function renderInlineMessageText(
@@ -311,8 +320,14 @@ function renderInlineMessageText(
   mentionNames: string[],
   keyPrefix: string,
   quoteFormat: QuoteFormat = "straight",
+  blockExternalImages = false,
 ): ReactNode[] {
-  return renderInlineMessageTextSegment(formatTextQuotes(content, quoteFormat), mentionNames, keyPrefix);
+  return renderInlineMessageTextSegment(
+    formatTextQuotes(content, quoteFormat),
+    mentionNames,
+    keyPrefix,
+    blockExternalImages,
+  );
 }
 
 const MessageContent = memo(function MessageContent({
@@ -320,11 +335,13 @@ const MessageContent = memo(function MessageContent({
   mentionNames,
   onImageOpen,
   quoteFormat,
+  blockExternalImages = false,
 }: {
   content: string;
   mentionNames?: string[];
   onImageOpen: (url: string) => void;
   quoteFormat: QuoteFormat;
+  blockExternalImages?: boolean;
 }) {
   const trimmed = content.trim();
   const isImage = IMAGE_URL_RE.test(trimmed);
@@ -333,11 +350,28 @@ const MessageContent = memo(function MessageContent({
     if (isImage) return null;
     const compacted = content.replace(/\n{3,}/g, "\n\n");
     const renderInline = (text: string, kp: string) =>
-      renderInlineMessageText(text, mentionNames ?? [], kp, quoteFormat);
-    return renderMarkdownBlocks(compacted, renderInline);
-  }, [content, isImage, mentionNames, quoteFormat]);
+      renderInlineMessageText(text, mentionNames ?? [], kp, quoteFormat, blockExternalImages);
+    return renderMarkdownBlocks(
+      compacted,
+      renderInline,
+      "md",
+      blockExternalImages ? { blockExternalImages: true } : undefined,
+    );
+  }, [blockExternalImages, content, isImage, mentionNames, quoteFormat]);
 
   if (isImage) {
+    if (blockExternalImages) {
+      return (
+        <a
+          href={trimmed}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-blue-400 underline hover:text-blue-300"
+        >
+          [External image]
+        </a>
+      );
+    }
     return (
       <button
         type="button"
@@ -598,6 +632,7 @@ export function ConversationMessageBodyContent({
                           mentionNames={context.mentionNames}
                           onImageOpen={context.onImageOpen}
                           quoteFormat={context.quoteFormat}
+                          blockExternalImages={context.blockExternalImages}
                         />
                       </div>
                     ))}
@@ -608,6 +643,7 @@ export function ConversationMessageBodyContent({
                     mentionNames={context.mentionNames}
                     onImageOpen={context.onImageOpen}
                     quoteFormat={context.quoteFormat}
+                    blockExternalImages={context.blockExternalImages}
                   />
                 )}
               </StreamingReveal>
@@ -629,6 +665,7 @@ export function ConversationMessageBodyContent({
                       mentionNames={context.mentionNames}
                       onImageOpen={context.onImageOpen}
                       quoteFormat={context.quoteFormat}
+                      blockExternalImages={context.blockExternalImages}
                     />
                   </div>
                 ))}
@@ -639,6 +676,7 @@ export function ConversationMessageBodyContent({
                 mentionNames={context.mentionNames}
                 onImageOpen={context.onImageOpen}
                 quoteFormat={context.quoteFormat}
+                blockExternalImages={context.blockExternalImages}
               />
             )}
           </>

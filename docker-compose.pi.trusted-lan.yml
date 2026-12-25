@@ -7,3 +7,9 @@ services:
       # de-koi-web (nginx) passes each visitor's address on in X-Forwarded-For; trust only the Docker hops so the
       # server judges the visitor, including through `tailscale serve` HTTPS on the host.
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12}
+
+  de-koi-web:
+    # Bind IPv4 explicitly on trusted-LAN installs so IPv6 visitors cannot be SNATed by docker-proxy
+    # through the Docker bridge gateway (172.16.0.0/12) and inherit TRUSTED_PROXIES X-Forwarded-For trust.
+    ports: !override
+      - "${DE_KOI_PI_WEB_BIND:-0.0.0.0:7860}:80"

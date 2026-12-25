@@ -6,6 +6,7 @@ import {
   readRemoteError,
   remoteFetchInit,
   remoteHeaders,
+  remotePrivilegedHeaders,
   remoteRuntimeNotConfiguredError,
   remoteRuntimeTarget,
   streamRemoteJsonEvents,
@@ -79,7 +80,7 @@ async function runnerFetch(path: string, init: RequestInit): Promise<Response> {
       `${target.baseUrl}${path}`,
       remoteFetchInit({
         ...init,
-        headers: remoteHeaders(target, { "content-type": "application/json", ...init.headers }),
+        headers: remotePrivilegedHeaders(target, { "content-type": "application/json", ...init.headers }),
       }),
     );
     if (!response.ok) throw await readRemoteError(response);
