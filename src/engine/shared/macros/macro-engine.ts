@@ -1055,14 +1055,16 @@ function resolveMacrosWithState(
   // ── Date/time ──
   // Resolve in the caller-provided IANA timezone so prompts reflect the user's
   // local frame rather than UTC. Falls back to the host machine's local zone.
+  // Format only when the macro is present: this runs for every regex script on every prompt message, and building
+  // the zoned text costs about a millisecond each on a Raspberry Pi.
   const now = new Date();
   const tz = ctx.timeZone;
-  result = result.replace(/\{\{date\}\}/gi, formatZonedDate(now, tz));
-  result = result.replace(/\{\{time\}\}/gi, formatZonedTime(now, tz));
-  result = result.replace(/\{\{datetime\}\}/gi, formatZonedIsoDateTime(now, tz));
-  result = result.replace(/\{\{isotime\}\}/gi, formatZonedIsoDateTime(now, tz));
-  result = result.replace(/\{\{isodate\}\}/gi, formatZonedDate(now, tz));
-  result = result.replace(/\{\{weekday\}\}/gi, getZonedWeekdayName(now, tz));
+  result = result.replace(/\{\{date\}\}/gi, () => formatZonedDate(now, tz));
+  result = result.replace(/\{\{time\}\}/gi, () => formatZonedTime(now, tz));
+  result = result.replace(/\{\{datetime\}\}/gi, () => formatZonedIsoDateTime(now, tz));
+  result = result.replace(/\{\{isotime\}\}/gi, () => formatZonedIsoDateTime(now, tz));
+  result = result.replace(/\{\{isodate\}\}/gi, () => formatZonedDate(now, tz));
+  result = result.replace(/\{\{weekday\}\}/gi, () => getZonedWeekdayName(now, tz));
 
   // ── Random values ──
   result = result.replace(/\{\{random\}\}/gi, () => String(Math.floor(Math.random() * 101)));
