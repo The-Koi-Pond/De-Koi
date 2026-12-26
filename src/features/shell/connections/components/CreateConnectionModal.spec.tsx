@@ -8,7 +8,7 @@ vi.mock("../../../catalog/connections", () => ({
   useCreateConnection: () => ({ mutateAsync: mocks.mutateAsync, isPending: false }),
 }));
 
-import { CreateConnectionModal } from "./CreateConnectionModal";
+import { CreateConnectionModal } from "./create/CreateConnectionModal";
 
 // First-timers saw 13 providers with no hint which one fits, and had to invent a required name.
 describe("CreateConnectionModal", () => {

@@ -15,7 +15,10 @@ describe("essential action visibility", () => {
   });
 
   it("reveals connection row and folder actions for keyboard focus", () => {
-    const source = readSource("src/features/shell/connections/components/ConnectionsPanel.tsx");
+    const source = [
+      readSource("src/features/shell/connections/components/panel/ConnectionRow.tsx"),
+      readSource("src/features/shell/connections/components/panel/ConnectionFolderRow.tsx"),
+    ].join("\n");
 
     expect(source).toContain("group-focus-within:opacity-100");
     expect(source).toContain('data-de-koi-action-group="connection"');

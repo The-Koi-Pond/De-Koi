@@ -3,7 +3,7 @@ import type { ComponentType, ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { ConnectionFolderRow, DefaultAgentConnectionCard, DefaultChatConnectionCard } from "./ConnectionsPanel";
+import { ConnectionFolderRow, DefaultAgentConnectionCard, DefaultChatConnectionCard } from "../shell";
 
 function render(element: ReactElement) {
   const container = document.createElement("div");

@@ -1,3 +1,8 @@
-export * from "./components/ConnectionEditor";
-export * from "./components/ConnectionsPanel";
-export * from "./components/CreateConnectionModal";
+export { CreateConnectionModal } from "./components/create/CreateConnectionModal";
+export {
+  ConnectionsPanel,
+  ConnectionFolderRow,
+  DefaultChatConnectionCard,
+  DefaultAgentConnectionCard,
+} from "./components/panel/ConnectionsPanel";
+export { ConnectionEditor } from "./components/editor/ConnectionEditor";

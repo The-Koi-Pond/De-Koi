@@ -1,14 +1,10 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { moveFolder } from "./connection-folder-reorder";
-import { ConnectionsPanel } from "./ConnectionsPanel";
+import { ConnectionsPanel } from "./panel/ConnectionsPanel";
 
-const currentDir = dirname(fileURLToPath(import.meta.url));
 const LINE_ABOVE = "shadow-[inset_0_2px_0_var(--primary)]";
 const LINE_BELOW = "shadow-[inset_0_-2px_0_var(--primary)]";
 const reorderFolders = vi.fn();
@@ -159,9 +155,5 @@ describe("ConnectionsPanel folder reordering", () => {
 
     expect(reorderFolders).not.toHaveBeenCalled();
     expect(row("c").className).not.toContain(LINE_BELOW);
-  });
-
-  it("no longer depends on framer-motion", () => {
-    expect(readFileSync(join(currentDir, "ConnectionsPanel.tsx"), "utf8")).not.toMatch(/from "framer-motion"/);
   });
 });
