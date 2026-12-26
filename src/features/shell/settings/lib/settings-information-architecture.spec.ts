@@ -5,57 +5,69 @@ const read = (path: string) => readFileSync(path, "utf8");
 
 describe("settings information architecture", () => {
   it("keeps automatic Roleplay correction and the Conversation habit check visible and default-on in per-chat settings", () => {
-    const drawer = read("src/features/modes/shared/chat-ui/components/ChatSettingsDrawer.tsx");
+    const safetySections = read(
+      "src/features/modes/shared/chat-ui/components/chat-settings/ChatSafetyAndLimitsSections.tsx",
+    );
+    const toggleRow = read("src/features/modes/shared/chat-ui/components/chat-settings/ToggleRow.tsx");
 
-    expect(drawer).toContain('label={isConversation ? "Texting Quality" : "Roleplay Quality"}');
-    expect(drawer).toContain("metadata.automaticRoleplayQualityCorrection !== false");
-    expect(drawer).toContain("automaticRoleplayQualityCorrection: !automaticRoleplayQualityCorrection");
-    expect(drawer).toContain('role="switch"');
-    expect(drawer).toContain("aria-checked={automaticRoleplayQualityCorrection}");
+    expect(safetySections).toContain('label={isConversation ? "Texting Quality" : "Roleplay Quality"}');
+    expect(safetySections).toContain("metadata.automaticRoleplayQualityCorrection !== false");
+    expect(safetySections).toContain("automaticRoleplayQualityCorrection: !automaticRoleplayQualityCorrection");
+    expect(toggleRow).toContain('role="switch"');
+    expect(toggleRow).toContain("aria-checked={checked}");
     // The habit scan is one background call per reply; the copy says so.
-    expect(drawer).not.toContain("use no extra model call");
-    expect(drawer).toContain("one small background model call");
-    expect(drawer).toContain("high-confidence prose and strict-agency problems");
-    expect(drawer).toContain(
+    expect(safetySections).not.toContain("use no extra model call");
+    expect(safetySections).toContain("one small background model call");
+    expect(safetySections).toContain("high-confidence prose and strict-agency problems");
+    expect(safetySections).toContain(
       "strong local evidence and keeps the original whenever a correction is uncertain or fails",
     );
   });
 
   it("keeps per-chat context, research, and reasoning in separate sections", () => {
-    const drawer = read("src/features/modes/shared/chat-ui/components/ChatSettingsDrawer.tsx");
+    const drawer = read("src/features/modes/shared/chat-ui/components/chat-settings/ChatSettingsDrawer.tsx");
+    const safetySections = read(
+      "src/features/modes/shared/chat-ui/components/chat-settings/ChatSafetyAndLimitsSections.tsx",
+    );
 
-    expect(drawer).toContain('label="Context Limit"');
-    expect(drawer).toContain('label="Character Web Research"');
-    expect(drawer).toContain('label="Reasoning"');
+    expect(safetySections).toContain('label="Context Limit"');
+    expect(safetySections).toContain('label="Character Web Research"');
+    expect(safetySections).toContain('label="Reasoning"');
+    expect(safetySections).not.toContain('label="Impersonate"');
     expect(drawer).not.toContain('label="Impersonate"');
 
-    const contextStart = drawer.indexOf('label="Context Limit"');
-    const researchStart = drawer.indexOf('label="Character Web Research"');
-    const reasoningStart = drawer.indexOf('label="Reasoning"');
+    const contextMount = drawer.indexOf("<ContextLimitSection");
+    const researchMount = drawer.indexOf("<CharacterWebResearchSection");
+    const reasoningMount = drawer.indexOf("<ReasoningSection");
+    expect(contextMount).toBeGreaterThan(-1);
+    expect(researchMount).toBeGreaterThan(contextMount);
+    expect(reasoningMount).toBeGreaterThan(researchMount);
+
+    const contextStart = safetySections.indexOf('label="Context Limit"');
+    const researchStart = safetySections.indexOf('label="Character Web Research"');
+    const reasoningStart = safetySections.indexOf('label="Reasoning"');
     expect(contextStart).toBeGreaterThan(-1);
     expect(researchStart).toBeGreaterThan(contextStart);
     expect(reasoningStart).toBeGreaterThan(researchStart);
 
-    const contextSection = drawer.slice(contextStart, researchStart);
+    const contextSection = safetySections.slice(contextStart, researchStart);
     expect(contextSection).not.toContain("Character Web Research");
     expect(contextSection).not.toContain("Show Model Reasoning");
     expect(contextSection).not.toContain("Exclude Past Reasoning");
-    expect(contextSection).toContain("updateMeta.mutate({ id: chat.id, contextMessageLimit:");
+    expect(contextSection).toContain("contextMessageLimit:");
 
-    const researchSection = drawer.slice(researchStart, reasoningStart);
-    expect(researchSection).toContain("updateMeta.mutate({");
+    const researchSection = safetySections.slice(researchStart, reasoningStart);
     expect(researchSection).toContain("characterWebAccessEnabled:");
     expect(researchSection).toContain("characterWebResearchGrant: null");
     expect(researchSection).toContain("Keep web research in the background");
     expect(researchSection).toContain("characterWebResearchPresentation:");
-    expect(researchSection).toContain('role="switch"');
-    expect(researchSection).toContain("aria-checked={quietCharacterWebResearch}");
+    expect(researchSection).toContain("checked={quietCharacterWebResearch}");
     expect(researchSection).toContain("Show only the final answer. Permission prompts still appear when required.");
     expect(researchSection).toContain("Let characters narrate web research while it happens.");
 
-    const reasoningSection = drawer.slice(reasoningStart);
-    expect(reasoningSection).toContain("updateMeta.mutate({ id: chat.id, showInlineReasoning:");
-    expect(reasoningSection).toContain("updateMeta.mutate({ id: chat.id, excludePastReasoning:");
+    const reasoningSection = safetySections.slice(reasoningStart);
+    expect(reasoningSection).toContain("showInlineReasoning:");
+    expect(reasoningSection).toContain("excludePastReasoning:");
   });
 
   it("keeps global chat behavior in General and presentation in Appearance", () => {
