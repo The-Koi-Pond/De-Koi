@@ -6,7 +6,7 @@ const read = (path: string) => readFileSync(path, "utf8");
 describe("Roleplay workflow profile entry points", () => {
   // The setup wizard's workflow step is covered by behavior tests in ChatSetupWizard.spec.tsx.
   it("mounts the public chooser directly beneath the drawer preset bar", () => {
-    const drawer = read("src/features/modes/shared/chat-ui/components/ChatSettingsDrawer.tsx");
+    const drawer = read("src/features/modes/shared/chat-ui/components/chat-settings/ChatSettingsDrawer.tsx");
     const publicIndex = read("src/features/catalog/chat-presets/index.ts");
 
     expect(publicIndex).toContain('export * from "./components/RoleplayWorkflowProfileChooser"');
@@ -14,7 +14,7 @@ describe("Roleplay workflow profile entry points", () => {
 
     const workflowMount = drawer.slice(
       drawer.indexOf("{isRoleplayMode && (", drawer.indexOf("<ChatPresetBar")),
-      drawer.indexOf('<div className="flex-1 overflow-y-auto">'),
+      drawer.indexOf('<div className="flex-1 overflow-y-auto'),
     );
     expect(workflowMount).toContain("<RoleplayWorkflowProfileDrawerControl");
     expect(workflowMount).toContain("chat={chat}");
@@ -31,12 +31,15 @@ describe("Roleplay workflow profile entry points", () => {
 
   it("provides stable Prompt Preset, Continuity, Agents, and workflow chooser targets", () => {
     const basic = read("src/features/modes/shared/chat-ui/components/settings/ChatBasicSettingsSections.tsx");
-    const drawer = read("src/features/modes/shared/chat-ui/components/ChatSettingsDrawer.tsx");
+    const drawer = read("src/features/modes/shared/chat-ui/components/chat-settings/ChatSettingsDrawer.tsx");
+    const functionCalling = read(
+      "src/features/modes/shared/chat-ui/components/chat-settings/FunctionCallingSection.tsx",
+    );
     const drawerControl = read("src/features/catalog/chat-presets/components/RoleplayWorkflowProfileDrawerControl.tsx");
 
     expect(basic).toContain('id="chat-settings-prompt-preset"');
     expect(drawer).toContain('id="chat-settings-continuity"');
-    expect(drawer).toContain('id="chat-settings-agents"');
+    expect(functionCalling).toContain('id="chat-settings-agents"');
     expect(drawerControl).toContain('id="chat-settings-workflow-profile"');
   });
 
@@ -61,7 +64,7 @@ describe("Roleplay workflow profile entry points", () => {
 
   it("lays the chooser out by its own container width", () => {
     const chooser = read("src/features/catalog/chat-presets/components/RoleplayWorkflowProfileChooser.tsx");
-    const drawer = read("src/features/modes/shared/chat-ui/components/ChatSettingsDrawer.tsx");
+    const drawer = read("src/features/modes/shared/chat-ui/components/chat-settings/ChatSettingsDrawer.tsx");
 
     expect(chooser).toContain("@[36rem]:grid-cols");
     expect(drawer).toContain("w-80");

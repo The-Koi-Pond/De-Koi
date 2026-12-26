@@ -10,7 +10,7 @@ import { PeekPromptModal } from "./peek-prompt";
 import { ChatSetupResumeCard } from "./ChatSetupResumeCard";
 
 const ChatSettingsDrawer = lazy(async () => {
-  const module = await import("./ChatSettingsDrawer");
+  const module = await import("./chat-settings");
   return { default: module.ChatSettingsDrawer };
 });
 
