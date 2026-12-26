@@ -89,4 +89,36 @@ describe("SillyTavern macros", () => {
       "Alice $& Co / Bob $' Jr / Costs $& per $` item / $&100",
     );
   });
+
+  it("fills every date macro in the chat's time zone", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-16T02:25:07.000Z"));
+    try {
+      expect(
+        resolveMacros("{{date}} {{time}} {{weekday}} {{isodate}} {{datetime}} {{isotime}}", {
+          ...ctx,
+          timeZone: "America/New_York",
+        }),
+      ).toBe("2026-11-15 21:25 Sunday 2026-11-15 2026-11-15T21:25:07-05:00 2026-11-15T21:25:07-05:00");
+      expect(resolveMacros("{{TIME}} {{date}}", { ...ctx, timeZone: "Asia/Kolkata" })).toBe("07:55 2026-11-16");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does no date work for text without a date macro", () => {
+    // Regex scripts resolve macros once per prompt message, so this path has to stay cheap.
+    const RealDateTimeFormat = Intl.DateTimeFormat;
+    let built = 0;
+    vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+      ...args: ConstructorParameters<typeof Intl.DateTimeFormat>
+    ) {
+      built += 1;
+      return new RealDateTimeFormat(...args);
+    } as never);
+    const findRegex = "<(think|reasoning)>.*?</(think|reasoning)>";
+    expect(resolveMacros(findRegex, { ...ctx, timeZone: "America/New_York" })).toBe(findRegex);
+    expect(built).toBe(0);
+    expect(resolveMacros("{{weekday}}", { ...ctx, timeZone: "America/New_York" })).toMatch(/day$/);
+  });
 });

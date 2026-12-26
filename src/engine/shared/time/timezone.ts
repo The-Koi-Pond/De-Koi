@@ -36,8 +36,13 @@ function readPart(parts: Intl.DateTimeFormatPart[], type: Intl.DateTimeFormatPar
   return parts.find((part) => part.type === type)?.value ?? "";
 }
 
-function getZonedDateParts(date: Date, timeZone?: string): ZonedDateParts {
-  const parts = new Intl.DateTimeFormat("en-US", {
+// Building an Intl.DateTimeFormat is the slow part (about 0.15 ms on a Raspberry Pi), and formatting one is cheap.
+// Prompt assembly and summary bucketing format thousands of dates a turn, so keep one formatter per named zone.
+// The host-local zone (no name) is not cached, so a changed TZ is still seen.
+const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function zonedFormatter(timeZone: string | undefined, weekday: boolean): Intl.DateTimeFormat {
+  const options: Intl.DateTimeFormatOptions = {
     timeZone,
     hourCycle: "h23",
     year: "numeric",
@@ -46,8 +51,22 @@ function getZonedDateParts(date: Date, timeZone?: string): ZonedDateParts {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    weekday: "long",
-  }).formatToParts(date);
+    ...(weekday ? { weekday: "long" } : {}),
+  };
+  if (timeZone === undefined) return new Intl.DateTimeFormat("en-US", options);
+  const key = `${weekday ? "w" : "-"}${timeZone}`;
+  let formatter = zonedFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", options);
+    // Zone names are user input (any letter case is valid), so keep the cache small.
+    if (zonedFormatters.size >= 64) zonedFormatters.clear();
+    zonedFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function getZonedDateParts(date: Date, timeZone?: string): ZonedDateParts {
+  const parts = zonedFormatter(timeZone, true).formatToParts(date);
   const hour = readPart(parts, "hour");
   return {
     year: readPart(parts, "year"),
@@ -100,26 +119,8 @@ export function startOfZonedDay(date: string, timeZone?: string): Date {
 }
 
 function zonedOffsetMinutes(date: Date, timeZone: string): number {
-  const utcParts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "UTC",
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).formatToParts(date);
-  const localParts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).formatToParts(date);
+  const utcParts = zonedFormatter("UTC", false).formatToParts(date);
+  const localParts = zonedFormatter(timeZone, false).formatToParts(date);
   const toEpochMinutes = (parts: Intl.DateTimeFormatPart[]) => {
     const year = Number(readPart(parts, "year"));
     const month = Number(readPart(parts, "month"));
