@@ -133,7 +133,7 @@ describe("local chat notifications", () => {
     const callerPaths = [
       "src/features/runtime/generation/hooks/use-generate.ts",
       "src/features/modes/conversation/hooks/autonomous/use-background-autonomous.ts",
-      "src/features/modes/conversation/components/ConversationView.tsx",
+      "src/features/modes/conversation/components/conversation-view/use-conversation-part-reveal.ts",
     ];
 
     for (const path of callerPaths) {
