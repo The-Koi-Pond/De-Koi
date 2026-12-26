@@ -1,6 +1,6 @@
 import { useState, type ComponentProps } from "react";
 import type { Message, SpriteSide } from "../../../../engine/contracts/types/chat";
-import { ConversationView } from "./ConversationView";
+import { ConversationView } from "./conversation-view";
 import { AgentThoughtBubbles } from "../../../catalog/agents/activity";
 import { buildSaveMomentSummaryDraft, ChatCommonOverlays } from "../../shared/chat-ui/index";
 import type {
