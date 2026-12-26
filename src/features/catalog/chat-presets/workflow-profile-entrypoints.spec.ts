@@ -53,7 +53,7 @@ describe("Roleplay workflow profile entry points", () => {
   it("passes the discovery destination through the existing Roleplay overlay lifecycle", () => {
     const overlays = read("src/features/modes/shared/chat-ui/hooks/use-chat-overlays.ts");
     const route = read("src/features/modes/roleplay/components/RoleplayModeRoute.tsx");
-    const surface = read("src/features/modes/roleplay/components/ChatRoleplaySurface.tsx");
+    const surface = read("src/features/modes/roleplay/components/roleplay-surface/ChatRoleplaySurface.tsx");
     const common = read("src/features/modes/shared/chat-ui/components/ChatCommonOverlays.tsx");
 
     expect(overlays).toContain("pendingDiscoverySection,");

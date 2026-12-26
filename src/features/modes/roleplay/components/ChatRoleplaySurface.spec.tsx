@@ -7,7 +7,7 @@ import {
   countProposedContinuityDirectorBeats,
   createDefaultContinuityDirectorState,
 } from "../../../../engine/modes/roleplay/continuity-director/continuity-director-state";
-import { ContinuityDirectorReviewEntryPoint, RoleplayBackgroundLayer } from "./ChatRoleplaySurface";
+import { ContinuityDirectorReviewEntryPoint, RoleplayBackgroundLayer } from "./roleplay-surface";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

@@ -39,7 +39,7 @@ import {
   normalizeSpriteExpressionMap,
 } from "../../../runtime/visuals/sprite-expression-lookup";
 import { AgentInjectionReviewModal } from "./AgentInjectionReviewModal";
-import { ChatRoleplaySurface, type RoleplaySceneControls } from "./ChatRoleplaySurface";
+import { ChatRoleplaySurface, type RoleplaySceneControls } from "./roleplay-surface";
 import { activeSceneOfOrigin } from "../../shared/scene-ui/SceneInProgressCard";
 import { CreatorNotesCssInjector } from "../../shared/chat-ui/index";
 import { buildRoleplayMusicContext, shouldDispatchRoleplayMusicContext } from "../lib/music-dj-roleplay-context";
