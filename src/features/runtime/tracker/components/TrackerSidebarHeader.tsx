@@ -7,7 +7,7 @@ import {
   type TrackerPanelSizeProfile,
 } from "../../../../shared/stores/ui.store";
 import { cn } from "../../../../shared/lib/utils";
-import "./TrackerSidebarHeader.css";
+import "../styles/sidebar-header.css";
 
 const TRACKER_PANEL_SIZE_LABELS: Record<TrackerPanelSizeProfile, string> = {
   compact: "Compact",

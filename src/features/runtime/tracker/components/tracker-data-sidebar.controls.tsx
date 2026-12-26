@@ -12,7 +12,7 @@ import { getFiniteNumberInputValue } from "../../../../shared/lib/number-input";
 import { cn } from "../../../../shared/lib/utils";
 import { TRACKER_TEXT_MICRO } from "./tracker-data-sidebar.constants";
 import { getNumberValueWidth } from "./tracker-display.helpers";
-import "./TrackerProfileChrome.css";
+import "../styles/profile-chrome.css";
 
 export const TRACKER_PROFILE_CARD_FRAME_CLASS = "tracker-profile-card-frame";
 export const TRACKER_PROFILE_CARD_SURFACE_CLASS = "tracker-profile-card-surface";

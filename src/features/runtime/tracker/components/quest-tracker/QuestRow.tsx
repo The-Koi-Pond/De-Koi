@@ -12,7 +12,7 @@ import { InlineEdit } from "../tracker-data-sidebar.controls";
 import { visibleText } from "../tracker-display.helpers";
 import { QuestObjectiveRow } from "./QuestObjectiveRow";
 import { getQuestTextWrapClass, type QuestTextLineCount } from "./quest-layout";
-import "./QuestRow.css";
+import "../../styles/quest-row.css";
 
 export function QuestRow({
   quest,

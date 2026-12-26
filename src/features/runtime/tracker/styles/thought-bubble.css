@@ -1,0 +1,179 @@
+/* Character thought bubbles: profile-themed, floating, and inline variants */
+
+/* -------------------------------------------------------------------------- */
+/* Profile-themed variant                                                     */
+/* -------------------------------------------------------------------------- */
+
+.tracker-profile-thought-bubble-surface {
+  border-color: color-mix(in srgb, var(--tracker-profile-dialogue-border, var(--border)) 58%, transparent);
+  background:
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--tracker-profile-display-solid, var(--card)) 18%, transparent) 0%,
+      transparent 48%,
+      color-mix(in srgb, var(--tracker-profile-accent-solid, var(--primary)) 12%, transparent) 100%
+    ),
+    color-mix(in srgb, var(--tracker-profile-surface-solid, var(--card)) 84%, var(--background) 16%);
+  backdrop-filter: blur(24px);
+  box-shadow:
+    0 4px 14px -6px color-mix(in srgb, var(--background) 78%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+
+.tracker-profile-thought-bubble-overlay {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(
+      ellipse at 50% 0%,
+      color-mix(in srgb, var(--tracker-profile-display-solid, var(--foreground)) 16%, transparent) 0%,
+      transparent 68%
+    ),
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--foreground) 6%, transparent) 0%,
+      transparent 45%,
+      color-mix(in srgb, var(--background) 16%, transparent) 100%
+    );
+}
+
+.tracker-profile-thought-bubble-edit {
+  --foreground: var(--tracker-profile-text, var(--foreground));
+  --muted-foreground: var(--tracker-profile-muted-text, var(--muted-foreground));
+  --tracker-inline-foreground: var(--tracker-profile-text, var(--foreground));
+  --tracker-inline-muted: var(--tracker-profile-muted-text, var(--muted-foreground));
+  color: var(--tracker-profile-text, var(--foreground));
+}
+
+.tracker-profile-thought-bubble-edit:hover {
+  background: color-mix(in srgb, var(--tracker-profile-accent-solid, var(--accent)) 18%, transparent);
+}
+
+.tracker-profile-thought-bubble-text {
+  color: var(--tracker-profile-text, var(--foreground));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Floating variant                                                           */
+/* -------------------------------------------------------------------------- */
+
+.tracker-floating-thought-dot {
+  border: 1px solid color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: color-mix(in srgb, var(--card) 86%, var(--primary) 14%);
+  box-shadow: 0 0 8px -1px color-mix(in srgb, var(--primary) 40%, transparent);
+}
+
+.tracker-floating-thought-tail-node {
+  border: 1px solid color-mix(in srgb, var(--primary) 38%, var(--border));
+  background: color-mix(in srgb, var(--card) 90%, var(--background) 10%);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--background) 55%, transparent);
+}
+
+.tracker-floating-thought-tail-core {
+  background: radial-gradient(
+    circle at 42% 38%,
+    color-mix(in srgb, var(--primary) 24%, var(--card) 76%) 0%,
+    color-mix(in srgb, var(--card) 92%, var(--background) 8%) 100%
+  );
+}
+
+.tracker-floating-thought-surface {
+  container-type: inline-size;
+  border-color: color-mix(in srgb, var(--primary) 44%, var(--border));
+  background:
+    linear-gradient(
+      165deg,
+      color-mix(in srgb, var(--primary) 14%, transparent) 0%,
+      transparent 46%,
+      color-mix(in srgb, var(--background) 34%, transparent) 100%
+    ),
+    color-mix(in srgb, var(--card) 88%, var(--background) 12%);
+  backdrop-filter: blur(24px);
+  box-shadow:
+    0 12px 28px -10px color-mix(in srgb, var(--background) 84%, transparent),
+    0 0 18px -6px color-mix(in srgb, var(--primary) 32%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+
+.tracker-floating-thought-overlay {
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--primary) 18%, transparent) 0%, transparent 66%),
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--foreground) 6%, transparent) 0%,
+      transparent 44%,
+      color-mix(in srgb, var(--background) 18%, transparent) 100%
+    );
+}
+
+.tracker-floating-thought-top-rule {
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--primary) 65%, var(--foreground) 35%) 50%,
+    transparent 100%
+  );
+}
+
+.tracker-floating-thought-edit {
+  --tracker-inline-foreground: var(--foreground);
+  --tracker-inline-muted: var(--muted-foreground);
+  color: var(--foreground);
+}
+
+.tracker-floating-thought-edit:hover {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.tracker-floating-thought-text {
+  color: var(--foreground);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Inline variant                                                             */
+/* -------------------------------------------------------------------------- */
+
+.tracker-inline-thought-tail-node {
+  border-color: color-mix(in srgb, var(--border) 66%, transparent);
+  background: color-mix(in srgb, var(--card) 78%, var(--background) 22%);
+}
+
+.tracker-inline-thought-tail-dot {
+  border-color: color-mix(in srgb, var(--border) 58%, transparent);
+  background: color-mix(in srgb, var(--card) 74%, var(--background) 26%);
+}
+
+.tracker-inline-thought-surface {
+  border-color: color-mix(in srgb, var(--border) 68%, transparent);
+  background: color-mix(in srgb, var(--card) 74%, var(--background) 26%);
+  backdrop-filter: blur(12px);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+
+.tracker-inline-thought-overlay {
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--foreground) 5%, transparent) 0%,
+    transparent 52%,
+    color-mix(in srgb, var(--background) 14%, transparent) 100%
+  );
+}
+
+.tracker-inline-thought-edit {
+  --tracker-inline-foreground: var(--foreground);
+  --tracker-inline-muted: var(--muted-foreground);
+  color: var(--foreground);
+}
+
+.tracker-inline-thought-edit:hover {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.tracker-inline-thought-text {
+  color: var(--foreground);
+}

@@ -1,4 +1,4 @@
-import "./CharacterThoughtBubble.css";
+import "../styles/thought-bubble.css";
 
 export const TRACKER_PROFILE_THOUGHT_BUBBLE_SURFACE_CLASS = "tracker-profile-thought-bubble-surface";
 

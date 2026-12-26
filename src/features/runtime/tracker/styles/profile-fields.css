@@ -1,0 +1,227 @@
+/* Tracker profile fields: compact & featured field rows, icon badges, and featured stat shelf */
+
+.tracker-compact-field-tone--mood,
+.tracker-compact-field-tone--appearance,
+.tracker-compact-field-tone--outfit,
+.tracker-compact-field-tone--thoughts {
+  color: color-mix(
+    in srgb,
+    var(--tracker-profile-icon, var(--primary)) 72%,
+    var(--tracker-profile-text, var(--foreground)) 28%
+  );
+  opacity: 0.8;
+}
+
+.tracker-compact-field-mood-edit {
+  --foreground: color-mix(
+    in srgb,
+    var(--tracker-profile-text, var(--foreground)) 92%,
+    var(--tracker-profile-icon, var(--primary)) 8%
+  );
+  --muted-foreground: var(--tracker-profile-muted-text, var(--muted-foreground));
+  font-style: italic;
+  font-weight: 500;
+}
+
+.tracker-compact-field-mood-static {
+  font-style: italic;
+  font-weight: 500;
+}
+
+.tracker-compact-character-field {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: 0.9375rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 1rem;
+  padding: 0.0625rem 0.1875rem;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--tracker-profile-rule, var(--border)) 64%, transparent);
+  background: var(--tracker-profile-field-material, color-mix(in srgb, var(--card) 76%, var(--background) 24%));
+  background-blend-mode: var(--tracker-profile-field-material-blend, normal);
+  font-size: 0.5625rem;
+  line-height: 0.875rem;
+  transition: border-color 150ms ease;
+}
+
+.tracker-compact-character-field:hover {
+  border-color: color-mix(
+    in srgb,
+    var(--tracker-profile-dialogue-border, var(--primary)) 56%,
+    var(--tracker-profile-rule, var(--border))
+  );
+}
+
+.tracker-compact-character-field::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  opacity: 0.14;
+  background-image: repeating-linear-gradient(
+    -35deg,
+    color-mix(in srgb, var(--foreground) 9%, transparent) 0 1px,
+    transparent 1px 7px
+  );
+}
+
+.tracker-compact-character-field::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 0;
+  width: 0.875rem;
+  height: 0.875rem;
+  background: linear-gradient(
+    225deg,
+    color-mix(in srgb, var(--tracker-profile-accent-solid, var(--primary)) 20%, transparent) 0%,
+    transparent 58%
+  );
+}
+
+.tracker-compact-character-field__icon,
+.tracker-featured-field-icon {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tracker-profile-rule, var(--border)) 72%, transparent);
+  transition:
+    box-shadow 150ms ease,
+    opacity 150ms ease;
+}
+
+.tracker-compact-character-field__icon {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.tracker-featured-field-icon {
+  width: 1rem;
+  height: 1rem;
+  color: color-mix(
+    in srgb,
+    var(--tracker-profile-icon, var(--primary)) 76%,
+    var(--tracker-profile-text, var(--foreground)) 24%
+  );
+}
+
+.tracker-featured-field-icon--mood {
+  color: color-mix(
+    in srgb,
+    var(--tracker-profile-icon, var(--primary)) 82%,
+    var(--tracker-profile-text, var(--foreground)) 18%
+  );
+}
+
+.tracker-featured-field-icon--appearance {
+  color: color-mix(
+    in srgb,
+    var(--tracker-profile-icon, var(--primary)) 74%,
+    var(--tracker-profile-text, var(--foreground)) 26%
+  );
+}
+
+.tracker-featured-field-icon--outfit {
+  color: color-mix(
+    in srgb,
+    var(--tracker-profile-icon, var(--primary)) 68%,
+    var(--tracker-profile-text, var(--foreground)) 32%
+  );
+}
+
+.tracker-compact-character-field__icon::before,
+.tracker-featured-field-icon::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 1px;
+  z-index: 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--tracker-profile-icon, var(--primary)) 14%, transparent);
+}
+
+.tracker-compact-character-field__icon > svg,
+.tracker-featured-field-icon > svg {
+  position: relative;
+  z-index: 1;
+}
+
+.tracker-compact-character-field:hover .tracker-compact-character-field__icon,
+.tracker-profile-field-tile:hover .tracker-featured-field-icon {
+  opacity: 1;
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--tracker-profile-dialogue-border, var(--primary)) 64%, transparent);
+}
+
+.tracker-compact-character-field__edit {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-width: 0;
+  padding-inline: 0.125rem;
+  padding-block: 0;
+  font-size: 0.5625rem;
+  color: var(--tracker-profile-text, var(--foreground));
+}
+
+.tracker-compact-character-field__edit:hover {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+@container (min-width: 176px) {
+  .tracker-compact-character-field {
+    min-height: 1.125rem;
+    grid-template-columns: 1rem minmax(0, 1fr);
+    font-size: 0.625rem;
+    line-height: 1rem;
+  }
+
+  .tracker-compact-character-field__edit {
+    font-size: 0.625rem;
+  }
+}
+
+.tracker-featured-stat-shelf {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  max-height: 7.75rem;
+  overflow-x: hidden;
+  padding: 0.25rem;
+  border-top: 1px solid color-mix(in srgb, var(--tracker-profile-rule, var(--border)) 78%, transparent);
+  background: var(--tracker-profile-material, var(--card));
+  background-blend-mode: var(--tracker-profile-material-blend, normal);
+}
+
+.tracker-featured-stat-shelf::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0.5rem;
+  top: 0;
+  z-index: 1;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--foreground) 16%, transparent) 24%,
+    color-mix(in srgb, var(--foreground) 16%, transparent) 76%,
+    transparent 100%
+  );
+}
+
+@container (min-width: 380px) {
+  .tracker-featured-stat-shelf {
+    max-height: 9.25rem;
+  }
+}
