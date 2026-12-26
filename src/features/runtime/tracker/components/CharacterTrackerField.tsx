@@ -2,7 +2,7 @@ import { type ReactNode } from "react";
 import { cn } from "../../../../shared/lib/utils";
 import { visibleText } from "./tracker-display.helpers";
 import { InlineEdit } from "./tracker-data-sidebar.controls";
-import "./TrackerProfileFields.css";
+import "../styles/profile-fields.css";
 
 export type CompactCharacterFieldTone = "mood" | "appearance" | "outfit" | "thoughts";
 

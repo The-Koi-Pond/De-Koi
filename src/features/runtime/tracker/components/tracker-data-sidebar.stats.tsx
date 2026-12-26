@@ -7,7 +7,7 @@ import { visibleText } from "./tracker-display.helpers";
 import { getTrackerStatDisplayScale } from "./tracker-stat-layout";
 import { getTrackerStatPercent } from "../../world-state/index";
 import { EmptySection, FittedText, InlineAddRow, InlineEdit, InlineNumber } from "./tracker-data-sidebar.controls";
-import "./TrackerProfileStats.css";
+import "../styles/profile-stats.css";
 
 type StatListVisualTone = "plain" | "instrument";
 

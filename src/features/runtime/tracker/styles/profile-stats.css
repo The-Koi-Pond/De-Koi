@@ -1,0 +1,200 @@
+/* Tracker profile stats: rows, tracks, fills, ghost placeholders, and remove buttons */
+
+.tracker-stat-ghost-card {
+  position: relative;
+  isolation: isolate;
+  display: none;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1px dashed color-mix(in srgb, var(--tracker-profile-rule, var(--border)) 64%, transparent);
+  background: var(--tracker-profile-field-material, color-mix(in srgb, var(--card) 72%, var(--background) 28%));
+  background-blend-mode: var(--tracker-profile-field-material-blend, normal);
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.tracker-stat-ghost-card::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0.375rem;
+  top: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--foreground) 12%, transparent) 50%,
+    transparent 100%
+  );
+}
+
+@container (min-width: 240px) {
+  .tracker-stat-ghost-card {
+    display: block;
+  }
+}
+
+.tracker-stat-ghost-name {
+  display: block;
+  width: 56%;
+  height: 0.5rem;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--tracker-profile-muted-text, var(--muted-foreground)) 22%, transparent);
+}
+
+.tracker-stat-ghost-number {
+  display: block;
+  width: 1.75rem;
+  height: 0.5rem;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--tracker-profile-number-text, var(--muted-foreground)) 20%, transparent);
+}
+
+.tracker-stat-ghost-fill {
+  width: 42%;
+  height: 100%;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--tracker-profile-rule, var(--border)) 48%, transparent);
+}
+
+.tracker-stat-track--ghost-instrument,
+.tracker-stat-track--ghost-plain,
+.tracker-stat-track--instrument,
+.tracker-stat-track--plain {
+  position: relative;
+  isolation: isolate;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.tracker-stat-track--instrument,
+.tracker-stat-track--ghost-instrument {
+  background: color-mix(in srgb, var(--background) 36%, transparent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--tracker-profile-dialogue-border, var(--border)) 42%, transparent),
+    inset 0 1px 2px color-mix(in srgb, var(--background) 55%, transparent);
+}
+
+.tracker-stat-track--plain,
+.tracker-stat-track--ghost-plain {
+  background: var(--tracker-profile-stat-track, color-mix(in srgb, var(--background) 44%, var(--card) 56%));
+  background-blend-mode: var(--tracker-profile-stat-track-blend, normal);
+  box-shadow:
+    inset 0 0 0 1px var(--tracker-profile-stat-track-ring, color-mix(in srgb, var(--border) 48%, transparent)),
+    inset 0 1px 2px var(--tracker-profile-stat-track-shadow, color-mix(in srgb, var(--background) 45%, transparent));
+}
+
+.tracker-stat-row--instrument {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--tracker-profile-rule, var(--border)) 68%, transparent);
+  background: var(--tracker-profile-field-material, color-mix(in srgb, var(--card) 76%, var(--background) 24%));
+  background-blend-mode: var(--tracker-profile-field-material-blend, normal);
+  transition: border-color 150ms ease;
+}
+
+.tracker-stat-row--instrument:hover {
+  border-color: color-mix(
+    in srgb,
+    var(--tracker-profile-dialogue-border, var(--primary)) 58%,
+    var(--tracker-profile-rule, var(--border))
+  );
+}
+
+.tracker-stat-row--instrument::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0.375rem;
+  top: 0;
+  z-index: 1;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--foreground) 14%, transparent) 30%,
+    color-mix(in srgb, var(--foreground) 14%, transparent) 70%,
+    transparent 100%
+  );
+}
+
+.tracker-stat-row--instrument::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  right: 0.25rem;
+  bottom: 0;
+  z-index: 1;
+  width: 34%;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--tracker-profile-accent-solid, var(--primary)) 45%, transparent) 100%
+  );
+}
+
+.tracker-stat-value-group--instrument {
+  font-variant-numeric: tabular-nums;
+  color: var(--tracker-profile-number-text, var(--tracker-profile-text, var(--foreground)));
+}
+
+.tracker-stat-value-separator {
+  padding-inline: 0.0625rem;
+  color: color-mix(in srgb, var(--tracker-profile-muted-text, var(--muted-foreground)) 76%, transparent);
+}
+
+.tracker-stat-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background-color: var(--primary);
+  transform-origin: left center;
+  transition: transform 200ms ease;
+}
+
+.tracker-stat-fill--instrument {
+  box-shadow:
+    inset 0 1px 0 var(--tracker-profile-stat-fill-highlight, color-mix(in srgb, #fff 28%, transparent)),
+    0 0 8px -1px var(--tracker-profile-stat-fill-glow, color-mix(in srgb, var(--primary) 48%, transparent));
+}
+
+.tracker-stat-fill--plain {
+  box-shadow:
+    inset 0 1px 0 var(--tracker-profile-stat-fill-highlight, color-mix(in srgb, #fff 20%, transparent)),
+    0 0 6px -2px var(--tracker-profile-stat-fill-glow, color-mix(in srgb, var(--primary) 34%, transparent));
+}
+
+.tracker-stat-remove-button {
+  display: inline-flex;
+  width: 1rem;
+  height: 1rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.1875rem;
+  color: var(--destructive);
+  transition:
+    background-color 150ms ease,
+    opacity 150ms ease,
+    transform 120ms ease;
+}
+
+.tracker-stat-remove-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+}
+
+.tracker-stat-remove-button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
+.tracker-stat-remove-button:active:not(:disabled) {
+  transform: scale(0.9);
+}
+
+.tracker-stat-remove-button:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
