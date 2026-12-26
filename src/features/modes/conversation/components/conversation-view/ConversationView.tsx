@@ -25,7 +25,7 @@ import {
   shouldShowConversationTypingIndicator,
 } from "../../lib/conversation-streaming-draft";
 import type { VoiceCallSendOptions } from "../../lib/voice-call-ports";
-import { ConversationInput } from "../ConversationInput";
+import { ConversationInput } from "../conversation-input";
 import { ConversationMessage } from "../ConversationMessage";
 import { VoiceCallOverlay } from "../VoiceCallOverlay";
 import { ConversationHeaderBar } from "./ConversationHeaderBar";
