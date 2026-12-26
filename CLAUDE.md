@@ -62,7 +62,7 @@ The detailed map of feature areas is the "Current Map" in `AGENTS.md`.
 - Anything that must work on hosted installs needs both an embedded Tauri path and an HTTP dispatch path.
 - Prettier: 120 columns, double quotes, semicolons, trailing commas, LF line endings (`.cmd`/`.bat` are CRLF).
 - Model/user HTML in chat is rendered through DOMPurify plus a custom CSS sanitiser
-  (`src/features/modes/shared/chat-ui/components/ChatMessage.tsx`, `src/shared/lib/chat-css.ts`). Never add a new
+  (`src/features/modes/shared/chat-ui/components/chat-message/chat-message-html.ts`, `src/shared/lib/chat-css.ts`). Never add a new
   `dangerouslySetInnerHTML` / `innerHTML` without going through these.
 - API keys are stored encrypted (`apiKeyEncrypted`) and masked on read (`connection_secrets.rs`, `list_helpers.rs`
   under `src-tauri/src/commands/storage/`); backups and profile exports strip them and have tests for it. Keep it that

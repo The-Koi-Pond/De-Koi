@@ -2,7 +2,7 @@ export * from "./types";
 export * from "./components/ChatBranchSelector";
 export * from "./components/ChatCommonOverlays";
 export * from "./components/ChatInput";
-export * from "./components/ChatMessage";
+export * from "./components/chat-message";
 export * from "./components/CharacterWebResearchCard";
 export * from "./components/GenerationInterruptedStatus";
 export * from "./components/CreatorNotesCssInjector";

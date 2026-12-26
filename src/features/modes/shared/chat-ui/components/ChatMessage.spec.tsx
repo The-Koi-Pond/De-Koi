@@ -7,7 +7,7 @@ import type { GenerationPromptSnapshot, Message } from "../../../../../engine/co
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import { subscribeMergedMessageCycle } from "../lib/merged-message-cycle-clock";
 import type { CharacterMap } from "../types";
-import { ChatMessage } from "./ChatMessage";
+import { ChatMessage } from "./chat-message";
 
 vi.mock("./ResolvedAvatarImage", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
