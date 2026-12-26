@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useUIStore } from "../../../../shared/stores/ui.store";
 import { useSetupJourneyStore } from "../../../../shared/stores/setup-journey.store";
 import { SetupReadinessChecklist } from "../../onboarding/shell";
-import { ConnectionsPanel } from "./ConnectionsPanel";
+import { ConnectionsPanel } from "./panel/ConnectionsPanel";
 
 const listed = vi.hoisted(() => ({ connections: [] as Array<Record<string, unknown>> }));
 

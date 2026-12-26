@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useUIStore } from "../../../../shared/stores/ui.store";
-import { ConnectionEditor } from "./ConnectionEditor";
+import { ConnectionEditor } from "./editor/ConnectionEditor";
 
 const { idle } = vi.hoisted(() => ({
   idle: () => ({ isPending: false, mutate: vi.fn(), mutateAsync: vi.fn(async () => undefined) }),
