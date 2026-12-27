@@ -46,7 +46,7 @@ import {
 import { QuickConnectionSwitcher } from "../QuickConnectionSwitcher";
 import { QuickPersonaSwitcher } from "../QuickPersonaSwitcher";
 import { QuickReplyMenu, type QuickReplyAction } from "../QuickReplyMenu";
-import { QuickSwitcherMobile } from "../QuickSwitcherMobile";
+import { QuickSwitcherMobile } from "../quick-switcher-mobile";
 import { SlashCommandFeedback } from "../SlashCommandFeedback";
 import {
   CHAT_INPUT_FILE_ACCEPT,
