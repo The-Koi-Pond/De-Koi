@@ -842,7 +842,7 @@ export function useFanficPlan(chatId: string): FanficPlanController {
         .catch((error: unknown) => {
           if (isAbort(error)) return;
           const message = toUserMessage(error, { fallback: "The plan couldn't be updated. Try again." });
-          if (quiet) toast.warning(`Plan not updated: ${message}`);
+          if (quiet) toast.warning(`Plan not updated: ${message} "Re-plan the rest" below the chapter tries again.`);
           else toast.error(message);
         })
         .finally(() => {

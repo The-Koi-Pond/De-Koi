@@ -11,6 +11,7 @@ import { ignoreLlmStreamCancelFailure } from "./llm-cancel-logging";
 import { invokeTauri } from "./tauri-client";
 import { cancelRemoteLlmStream, remoteRuntimeTarget, streamRemoteLlm, type RuntimeTarget } from "./remote-runtime";
 import { isRecord } from "../../engine/shared/value-readers";
+import { LOCAL_SIDECAR_CONNECTION_ID } from "../../engine/contracts/types/sidecar";
 
 function createStreamId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
@@ -61,6 +62,30 @@ function normalizeLlmCompletion(value: unknown): LlmCompletion {
   };
 }
 
+/** Direct calls get the stored connection's sampling and reasoning settings (`withInheritedConnectionParameters`). */
+async function withConnectionParameters(request: LlmRequest): Promise<LlmRequest> {
+  const { parametersResolved, ...rest } = request;
+  const connectionId = readString(request.connectionId);
+  const unstored = !connectionId || connectionId === "random" || connectionId === LOCAL_SIDECAR_CONNECTION_ID;
+  if (parametersResolved || unstored) return rest;
+  // Loaded on first lookup: keeps the merge helper's zod schemas and the storage API out of the home load.
+  const [{ withInheritedConnectionParameters }, { storageApi }] = await Promise.all([
+    import("../../engine/generation/direct-call-parameters"),
+    import("./storage-api"),
+  ]);
+  let connection: unknown;
+  try {
+    connection = await storageApi.get("connections", connectionId);
+  } catch (error) {
+    // Sent unchanged: the Rust side resolves the connection itself and reports a real lookup failure.
+    console.warn("[llm] Connection lookup failed; sending without inherited settings", { connectionId, error });
+    return rest;
+  }
+  if (!isRecord(connection)) return rest;
+  const parameters = withInheritedConnectionParameters(connection, rest.parameters);
+  return parameters ? { ...rest, parameters } : rest;
+}
+
 function abortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
 }
@@ -71,10 +96,11 @@ function abortError(): DOMException {
  * An opted-in call carries a cancel id, and an abort sends `llm_stream_cancel` with it on either runtime.
  */
 async function completeRich(
-  request: LlmRequest,
+  callerRequest: LlmRequest,
   signal?: AbortSignal,
   options: LlmCompleteOptions = {},
 ): Promise<LlmCompletion> {
+  const request = await withConnectionParameters(callerRequest);
   if (!options.cancelOnAbort || !signal) {
     return normalizeLlmCompletion(
       await invokeTauri("llm_complete", { request }, { timeoutMs: LLM_COMPLETE_TIMEOUT_MS }),
@@ -198,7 +224,8 @@ export const llmApi: LlmGateway = {
     );
     return vectors?.every((vector) => vector.length > 0) ? vectors : null;
   },
-  stream: async function* (request: LlmRequest, signal?: AbortSignal): AsyncGenerator<LlmChunk> {
+  stream: async function* (callerRequest: LlmRequest, signal?: AbortSignal): AsyncGenerator<LlmChunk> {
+    const request = await withConnectionParameters(callerRequest);
     const streamId = createStreamId();
     const remoteTarget = remoteRuntimeTarget();
     if (remoteTarget) {

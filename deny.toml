@@ -10,7 +10,10 @@ unmaintained = "workspace"
 # keeps both out of every build graph.
 # Temporary: RUSTSEC-2026-0543 says chrono is unmaintained (no vulnerability, no
 # safe upgrade). Remove this waiver when #1719 replaces chrono.
-ignore = ["RUSTSEC-2026-0543"]
+# Temporary: RUSTSEC-2026-0724 (zbus 5 stops reading a D-Bus connection on an unknown
+# header field; Linux only). Fixed in zbus 6.9, but tauri-plugin-notification 2.8.1 and
+# tauri-plugin-opener 2.7.3 still require zbus 5. Remove when both move to zbus 6.
+ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0724"]
 
 [bans]
 multiple-versions = "warn"

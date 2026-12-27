@@ -14,7 +14,7 @@ import { userFacingError } from "../../shared/user-facing-error";
 import { fanficCanonLine, fanficChapterLayout } from "./chapter-refs";
 import { fanficChapterTextKey, readFanficLedger, renderFanficLedgerForPrompt } from "./ledger";
 import { loadConnectionRow } from "../../generation/helper-connection";
-import { cleanFanficReply, FANFIC_NO_CONNECTION } from "./llm-json";
+import { FANFIC_HELPER_MAX_TOKENS, cleanFanficReply, FANFIC_NO_CONNECTION } from "./llm-json";
 import { untilAborted } from "../../shared/until-aborted";
 import {
   fanficContentRules,
@@ -195,7 +195,6 @@ export type FanficCommentUse = "rewrite" | "replan";
 
 /** The re-plan steer's own cap (plan.ts); rewrite notes use the same, so the notes fit either box. */
 export const FANFIC_COMMENT_NOTES_MAX_CHARS = 1500;
-const NOTES_MAX_TOKENS = 1200;
 /** The newest comments that fit; a long thread's opening is the least likely to hold what was settled. */
 const TRANSCRIPT_MAX_CHARS = 40_000;
 /** The model's answer when the thread never landed on a change. */
@@ -314,7 +313,7 @@ export async function draftFanficCommentNotes(
       {
         connectionId,
         messages: buildFanficCommentNotesMessages(context, messages, input.use),
-        parameters: { maxTokens: NOTES_MAX_TOKENS, temperature: 0 },
+        parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 0 },
       },
       options.signal,
     ),

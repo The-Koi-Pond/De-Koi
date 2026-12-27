@@ -10,9 +10,7 @@ import { buildFanficOutlineMessages, renderFanficCastCards } from "./prompts";
 import { normalizeFanficOutline, readFanficState } from "./request";
 import { userFacingError } from "../../shared/user-facing-error";
 import { pickHelperConnection } from "../../generation/helper-connection";
-import { FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
-
-const OUTLINE_MAX_TOKENS = 6000;
+import { FANFIC_HELPER_MAX_TOKENS, FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
 
 export class FanficOutlineParseError extends Error {
   readonly raw: string;
@@ -97,7 +95,7 @@ export async function generateFanficOutline(
     {
       connectionId,
       messages,
-      parameters: { maxTokens: OUTLINE_MAX_TOKENS, temperature: 1 },
+      parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 1 },
     },
     signal,
   );

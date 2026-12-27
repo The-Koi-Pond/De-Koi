@@ -37,6 +37,7 @@ import {
   parseFanficJsonReply,
   type FanficCallBudget,
   FANFIC_CONNECTION_GONE,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { renderFanficRequestForPrompt, stripFanficChapterHeading } from "./prompts";
 import { fanficModelRecord, fanficRewrittenVersion } from "./versions";
@@ -60,8 +61,6 @@ import { userFacingError } from "../../shared/user-facing-error";
 const MAX_EARLIER_CHARS = 600_000;
 /** Recent chapters kept in full when the rest has to come from the ledger. */
 const RECENT_CHAPTERS = 2;
-const SWEEP_MAX_TOKENS = 6000;
-const VERIFY_MAX_TOKENS = 4000;
 const MAX_ISSUES = 8;
 
 /** The smallest change to the checked chapter that removes a contradiction. */
@@ -455,7 +454,7 @@ function checkBudget(connection: JsonRecord, request: FanficRequest, target: Fan
     context: { target, earlier: [], ledgerNote: "", ledgerThrough: "" },
   });
   return fanficCallBudget(effectiveMaxContext(connection, {}), {
-    maxReplyTokens: SWEEP_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(frame) + STORY_FRAME_CHARS + VERIFY_NOTES_CHARS,
     defaultChars: MAX_EARLIER_CHARS,
     maxChars: MAX_EARLIER_CHARS,
@@ -588,7 +587,7 @@ export async function checkFanficChapterContinuity(
       {
         connectionId,
         messages: buildFanficChapterVerifyMessages({ request: state.request, context: checkContext, issues: grounded }),
-        maxTokens: Math.min(VERIFY_MAX_TOKENS, budget.replyTokens),
+        maxTokens: budget.replyTokens,
       },
       (raw) => parseFanficContinuityVerdicts(raw, grounded.length),
       signal,

@@ -18,6 +18,7 @@ import {
   FanficReplyParseError,
   parseFanficJsonReply,
   FANFIC_CONNECTION_GONE,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import {
   loadFanficChapterForEdit,
@@ -57,7 +58,6 @@ const DIMENSION_GUIDE: Record<FanficEditorDimension, string> = {
     "Lean exposition: backstory and explanation only where the reader needs it. Low for recaps, info-dumps, or explaining what the reader can infer.",
 };
 
-const REPORT_MAX_TOKENS = 3000;
 const FLAGS_PER_CHAPTER = 3;
 const PREVIOUS_TAIL_CHARS = 4000;
 /** A scene longer than this is too much to rewrite in one go. */
@@ -333,7 +333,7 @@ export async function runFanficEditorPass(
         storySoFar: storySoFar(fanficChaptersBefore(messages, layout, chapter), canonLine, chat.metadata),
       });
       const budget = fanficCallBudget(window, {
-        maxReplyTokens: REPORT_MAX_TOKENS,
+        maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
         fixedChars: fanficMessageChars(prompt),
         defaultChars: 0,
         what: `the editor pass on chapter ${chapter.label}`,

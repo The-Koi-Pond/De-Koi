@@ -22,6 +22,7 @@ import {
   FanficWindowTooSmallError,
   parseFanficJsonReply,
   type FanficCallBudget,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { renderFanficRequestForPrompt } from "./prompts";
 import { readFanficState } from "./request";
@@ -37,7 +38,6 @@ const SUMMARY_CHARS = 900;
 const MAX_CHAPTERS_PER_CALL = 6;
 /** Prose per ledger call when the connection's window is unknown or large (about 25k tokens). */
 const DEFAULT_CHARS_PER_CALL = 100_000;
-const LEDGER_MAX_TOKENS = 8000;
 const WRITE_ATTEMPTS = 5;
 
 export class FanficLedgerParseError extends FanficReplyParseError {
@@ -316,7 +316,7 @@ function ledgerBudget(
 ): FanficCallBudget {
   const frame = buildFanficLedgerMessages({ request, previous, chapters: [] });
   return fanficCallBudget(effectiveMaxContext(connection, {}), {
-    maxReplyTokens: LEDGER_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(frame) + MAX_CHAPTERS_PER_CALL * PER_CHAPTER_FRAME_CHARS,
     defaultChars: DEFAULT_CHARS_PER_CALL,
     maxChars: DEFAULT_CHARS_PER_CALL,

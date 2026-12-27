@@ -17,6 +17,7 @@ import {
   FanficReplyParseError,
   parseFanficJsonReply,
   FANFIC_CONNECTION_GONE,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { renderFanficRequestForPrompt, renderFanficVoiceSheets } from "./prompts";
 import { fanficSamePassage, fanficSearchableText } from "./quality";
@@ -24,8 +25,6 @@ import { readFanficState } from "./request";
 import { fanficModelRecord } from "./versions";
 import { userFacingError } from "../../shared/user-facing-error";
 
-const CHECK_MAX_TOKENS = 6000;
-const VERIFY_MAX_TOKENS = 4000;
 const MAX_ISSUES = 8;
 /** The end of the chapter before, so a line reacting to it reads in context. */
 const PREVIOUS_TAIL_CHARS = 3000;
@@ -302,7 +301,7 @@ export async function checkFanficChapterVoice(
   // double-check adds its notes.
   const frame = buildFanficVoiceCheckMessages({ request: state.request, voices, target, previous });
   const budget = fanficCallBudget(effectiveMaxContext(connection, {}), {
-    maxReplyTokens: CHECK_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(frame) + MAX_ISSUES * 700,
     defaultChars: 0,
     what: `checking chapter ${target.label}'s voices`,
@@ -335,7 +334,7 @@ export async function checkFanficChapterVoice(
           previous,
           issues: grounded,
         }),
-        maxTokens: Math.min(VERIFY_MAX_TOKENS, budget.replyTokens),
+        maxTokens: budget.replyTokens,
       },
       (raw) => parseFanficVoiceVerdicts(raw, grounded.length),
       signal,

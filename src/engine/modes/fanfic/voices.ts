@@ -16,6 +16,7 @@ import {
   parseFanficJsonReply,
   FANFIC_CONNECTION_GONE,
   FANFIC_NO_CONNECTION,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { renderFanficCastCards, renderFanficRequestForPrompt } from "./prompts";
 import { fanficSearchableText } from "./quality";
@@ -25,7 +26,6 @@ import { userFacingError } from "../../shared/user-facing-error";
 
 const MAX_QUERIES = 5;
 const SOURCE_CHARS = 8000;
-const VOICES_MAX_TOKENS = 6000;
 /** A source's heading line in the prompt, on top of its text. */
 const SOURCE_HEADER_CHARS = 200;
 /** A quote shorter than this could match by accident, so it can't prove it came from the page. */
@@ -234,7 +234,7 @@ export async function buildFanficVoiceSheets(
   // Pages go in whole, in the order read, while they fit the connection's window.
   const frame = buildFanficVoiceMessages({ request: state.request, characters, castCards, researchNotes, sources: [] });
   const budget = fanficCallBudget(isRecord(connection) ? effectiveMaxContext(connection, {}) : 0, {
-    maxReplyTokens: VOICES_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(frame),
     defaultChars: Infinity,
     what: "writing voice sheets",
