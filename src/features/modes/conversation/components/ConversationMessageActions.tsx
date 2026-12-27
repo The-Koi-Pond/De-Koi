@@ -51,10 +51,10 @@ export function ConversationMessageActions({
     <div
       data-de-koi-action-group="message"
       className={cn(
-        "mari-message-actions absolute -top-3 flex items-center gap-0.5 rounded-md border border-[var(--border)] bg-[var(--card)]/90 px-1 py-0.5 shadow-sm backdrop-blur-sm transition-all dark:border-white/20 dark:bg-black/40",
+        "mari-message-actions absolute -top-3 flex items-center gap-0.5 rounded-md border border-[var(--border)] bg-[var(--card)]/90 px-1 py-0.5 shadow-sm backdrop-blur-sm transition-[opacity,visibility] duration-150 delay-150 group-hover:delay-0 group-focus-within:delay-0 dark:border-white/20 dark:bg-black/40",
         className,
         visible
-          ? "visible pointer-events-auto opacity-100"
+          ? "visible pointer-events-auto opacity-100 delay-0"
           : "invisible pointer-events-none opacity-0 group-hover:visible group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:visible group-focus-within:pointer-events-auto group-focus-within:opacity-100",
       )}
     >

@@ -137,8 +137,8 @@ export function MessageActionBar({
 
   const btnClass =
     surface === "roleplay"
-      ? "inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-white/10 hover:text-[var(--foreground)] disabled:pointer-events-none disabled:opacity-40"
-      : "inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:pointer-events-none disabled:opacity-40";
+      ? "hit-slop inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors duration-100 hover:bg-white/10 hover:text-[var(--foreground)] active:scale-[0.95] disabled:pointer-events-none disabled:opacity-40"
+      : "hit-slop inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors duration-100 hover:bg-[var(--accent)] hover:text-[var(--foreground)] active:scale-[0.95] disabled:pointer-events-none disabled:opacity-40";
 
   const stop = (fn?: () => void) => (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
@@ -148,9 +148,11 @@ export function MessageActionBar({
   return (
     <div
       className={cn(
-        "mari-message-actions mt-1 flex flex-wrap items-center gap-0.5 transition-opacity",
+        "mari-message-actions mt-1 flex flex-wrap items-center gap-0.5 transition-opacity duration-150 delay-150 group-hover/msg:delay-0 group-focus-within/msg:delay-0",
         isUser && "flex-row-reverse",
-        showActions ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
+        showActions
+          ? "opacity-100 delay-0"
+          : "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
       )}
     >
       <button

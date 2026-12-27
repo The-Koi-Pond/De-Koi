@@ -697,3 +697,101 @@ export function applyInlineMarkdownHTML(html: string): string {
       )
   );
 }
+
+/**
+ * Closes trailing unclosed inline markdown markers on the active streaming line
+ * so partial tokens (`**bold`, `*action`, `` `code ``, `~~strike`, `==mark`)
+ * render smoothly instead of flickering raw punctuation mid-stream.
+ *
+ * Only call this on actively streaming text — completed messages should render verbatim.
+ */
+export function stabilizeStreamingMarkdown(text: string): string {
+  if (!text) return text;
+
+  const lines = text.split("\n");
+  let inCodeFence = false;
+  for (const line of lines) {
+    if (/^\s*`{3,}/.test(line)) {
+      inCodeFence = !inCodeFence;
+    }
+  }
+  if (inCodeFence) return text;
+
+  const lastLine = lines[lines.length - 1] ?? "";
+  if (!lastLine) return text;
+
+  // Skip leading unordered list bullet (`* item`) so it is never mistaken for an italic opener.
+  let i = 0;
+  const bulletMatch = /^\s*\*\s+/.exec(lastLine);
+  if (bulletMatch) {
+    i = bulletMatch[0].length;
+  }
+
+  let inInlineCode = false;
+  let inlineCodeHasBody = false;
+  const stack: Array<{ token: string; startIndex: number }> = [];
+
+  while (i < lastLine.length) {
+    const ch = lastLine[i]!;
+
+    if (ch === "\\" && i + 1 < lastLine.length) {
+      if (inInlineCode) inlineCodeHasBody = true;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      if (inInlineCode) {
+        inInlineCode = false;
+        inlineCodeHasBody = false;
+      } else {
+        inInlineCode = true;
+        inlineCodeHasBody = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inInlineCode) {
+      inlineCodeHasBody = true;
+      i += 1;
+      continue;
+    }
+
+    let token: string | null = null;
+    if (lastLine.startsWith("***", i)) token = "***";
+    else if (lastLine.startsWith("**", i)) token = "**";
+    else if (lastLine.startsWith("~~", i)) token = "~~";
+    else if (lastLine.startsWith("==", i)) token = "==";
+    else if (ch === "*") token = "*";
+
+    if (token) {
+      const top = stack[stack.length - 1];
+      if (top && top.token === token) {
+        stack.pop();
+      } else {
+        const nextChar = lastLine[i + token.length];
+        if (nextChar !== undefined && !/\s/.test(nextChar)) {
+          stack.push({ token, startIndex: i });
+        }
+      }
+      i += token.length;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  let suffix = "";
+  if (inInlineCode && inlineCodeHasBody) {
+    suffix += "`";
+  }
+  for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+    const entry = stack[idx]!;
+    if (entry.startIndex + entry.token.length < lastLine.length) {
+      suffix += entry.token;
+    }
+  }
+
+  return suffix ? text + suffix : text;
+}

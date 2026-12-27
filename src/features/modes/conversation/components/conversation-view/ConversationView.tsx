@@ -1,12 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
+import { ArrowDown, Loader2 } from "lucide-react";
 import { getConversationStatus } from "../../../../../engine/modes/chat/autonomous/autonomous.service";
 import { resolveConversationStatusMessagesEnabled } from "../../../../../engine/modes/chat/status/conversation-status-settings";
 import { conversationSettingsApi, conversationSettingsKeys } from "../../../../../shared/api/conversation-settings-api";
 import { storageApi } from "../../../../../shared/api/storage-api";
+import { useDelayedLoading } from "../../../../../shared/hooks/use-delayed-loading";
 import { useIsMobile } from "../../../../../shared/hooks/use-is-mobile";
 import { usePageActivity } from "../../../../../shared/hooks/use-page-activity";
+import { cn } from "../../../../../shared/lib/utils";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import {
@@ -273,19 +275,28 @@ export function ConversationView({
     setProfilePopover({ characterId, anchorRect });
   }, []);
 
-  const { scrollContainerRef, transcriptWindow, handleLoadOlder, handleShowNewer, scrollToBottomIfFollowing } =
-    useConversationScroll({
-      chatId,
-      messages,
-      isLoading,
-      hasNextPage,
-      isFetchingNextPage,
-      fetchNextPage,
-      pageCount,
-      isStreaming: isChatStreaming,
-      streamBuffer,
-      thinkingBuffer,
-    });
+  const {
+    scrollContainerRef,
+    transcriptWindow,
+    showJumpToLatest,
+    handleJumpToLatest,
+    handleLoadOlder,
+    handleShowNewer,
+    scrollToBottomIfFollowing,
+  } = useConversationScroll({
+    chatId,
+    messages,
+    isLoading,
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+    pageCount,
+    isStreaming: isChatStreaming,
+    streamBuffer,
+    thinkingBuffer,
+  });
+
+  const showTranscriptLoading = useDelayedLoading(isLoading);
 
   const renderedItems = useMemo(
     () =>
@@ -427,10 +438,10 @@ export function ConversationView({
         onOpenSettings={onOpenSettings}
       />
 
-      <div ref={sheetContentRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div ref={sheetContentRef} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={scrollContainerRef}
-          className="mari-messages-scroll relative flex-1 overflow-y-auto overflow-x-hidden"
+          className="mari-messages-scroll relative flex-1 overflow-y-auto overflow-x-hidden [overflow-anchor:auto]"
         >
           <ConversationHeaderBar
             chatId={chatId}
@@ -471,9 +482,25 @@ export function ConversationView({
               </div>
             )}
 
-            {isLoading && (
-              <div className="flex items-center justify-center py-12 text-[var(--muted-foreground)]">
-                <Loader2 size="1.25rem" className="animate-spin" />
+            {showTranscriptLoading && (
+              <div role="status" aria-label="Loading conversation" className="flex flex-col gap-3 px-2 py-6">
+                <div className="flex items-start gap-2.5">
+                  <div className="shimmer h-8 w-8 shrink-0 rounded-full" />
+                  <div className="flex flex-1 flex-col gap-1.5">
+                    <div className="shimmer h-3 w-24 rounded" />
+                    <div className="shimmer h-14 w-3/4 max-w-md rounded-xl" />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <div className="shimmer h-10 w-1/2 max-w-xs rounded-xl" />
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <div className="shimmer h-8 w-8 shrink-0 rounded-full" />
+                  <div className="flex flex-1 flex-col gap-1.5">
+                    <div className="shimmer h-3 w-28 rounded" />
+                    <div className="shimmer h-16 w-4/5 max-w-lg rounded-xl" />
+                  </div>
+                </div>
               </div>
             )}
 
@@ -590,6 +617,25 @@ export function ConversationView({
             )}
           </div>
         </div>
+
+        {showJumpToLatest && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-20 z-20 flex justify-center px-4 sm:bottom-24">
+            <button
+              type="button"
+              onClick={handleJumpToLatest}
+              aria-label="Jump to latest messages"
+              className={cn(
+                "pointer-events-auto inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur-md transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97]",
+                isChatStreaming
+                  ? "border-[var(--primary)]/50 bg-[var(--card)]/95 text-[var(--foreground)] hover:border-[var(--primary)] hover:bg-[var(--accent)]"
+                  : "border-[var(--border)] bg-[var(--card)]/90 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+              )}
+            >
+              <ArrowDown size="0.8rem" className={isChatStreaming ? "text-[var(--primary)]" : undefined} aria-hidden />
+              <span>{isChatStreaming ? "New reply · Jump to latest" : "Jump to latest"}</span>
+            </button>
+          </div>
+        )}
 
         <ConversationInput
           key={chatId}

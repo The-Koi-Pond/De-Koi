@@ -51,6 +51,7 @@ import { useChatStore } from "../../../shared/stores/chat.store";
 import { useMessageJumpStore } from "../../../shared/stores/message-jump.store";
 import { useSetupJourneyStore } from "../../../shared/stores/setup-journey.store";
 import { useUIStore } from "../../../shared/stores/ui.store";
+import { useDelayedLoading } from "../../../shared/hooks/use-delayed-loading";
 import {
   deleteSelectedChatsSequentially,
   deleteSingleChatWithConfirmation,
@@ -141,6 +142,7 @@ export function ChatSidebar({
     failureReason: chatsFailureReason,
     refetch: refetchChats,
   } = useChatSummaries();
+  const showSidebarSkeleton = useDelayedLoading(isChatsLoading);
   const { data: folders = [] } = useChatFolders();
 
   const createFolderMut = useCreateFolder();
@@ -1085,17 +1087,21 @@ export function ChatSidebar({
         </div>
       ) : isChatsLoading ? (
         <div className="flex flex-1 flex-col gap-2 px-3 py-3">
-          {[0, 1, 2].map((index) => (
-            <div
-              key={index}
-              className="h-14 animate-pulse rounded-xl bg-[var(--sidebar-accent)]/40"
-              aria-hidden="true"
-            />
-          ))}
-          {chatsFailureCount > 0 && (
-            <p role="status" className="mt-1 text-center text-[0.6875rem] text-[var(--muted-foreground)]">
-              {chatSidebarRetryNote(chatsFailureReason)}
-            </p>
+          {showSidebarSkeleton && (
+            <>
+              {[0, 1, 2].map((index) => (
+                <div
+                  key={index}
+                  className="h-14 animate-pulse rounded-xl bg-[var(--sidebar-accent)]/40"
+                  aria-hidden="true"
+                />
+              ))}
+              {chatsFailureCount > 0 && (
+                <p role="status" className="mt-1 text-center text-[0.6875rem] text-[var(--muted-foreground)]">
+                  {chatSidebarRetryNote(chatsFailureReason)}
+                </p>
+              )}
+            </>
           )}
         </div>
       ) : isChatsError ? (

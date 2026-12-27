@@ -359,8 +359,8 @@ function ChatMessageInner({
   ]);
 
   const renderedContent = useMemo(
-    () => (isSystem ? null : renderMessageContent(processedText, message.id, ui.quoteFormat)),
-    [isSystem, message.id, processedText, ui.quoteFormat],
+    () => (isSystem ? null : renderMessageContent(processedText, message.id, ui.quoteFormat, isStreaming)),
+    [isStreaming, isSystem, message.id, processedText, ui.quoteFormat],
   );
 
   const thinking = useMemo(() => readStoredThinking(message.extra), [message.extra]);

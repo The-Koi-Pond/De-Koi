@@ -1087,3 +1087,14 @@ summary[class*="cursor-pointer"],
   background: color-mix(in srgb, var(--primary) 68%, transparent);
   background-clip: padding-box;
 }
+
+/* Invisible expanded pointer/touch hit target without shifting visual layout. */
+.hit-slop {
+  position: relative;
+}
+
+.hit-slop::before {
+  content: "";
+  position: absolute;
+  inset: -0.375rem;
+}
