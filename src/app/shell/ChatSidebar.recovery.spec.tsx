@@ -6,7 +6,7 @@ import {
   runChatSidebarNewChatAction,
   runChatSidebarRecoveryAction,
   runChatSidebarRevealSetupAction,
-} from "./ChatSidebar";
+} from "./chat-sidebar";
 
 function dependencies() {
   return {

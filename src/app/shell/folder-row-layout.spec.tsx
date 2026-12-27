@@ -3,7 +3,7 @@ import type { ComponentType, ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { FolderHeaderRow } from "./ChatSidebar";
+import { FolderHeaderRow } from "./chat-sidebar";
 
 function render(element: ReactElement) {
   const container = document.createElement("div");
