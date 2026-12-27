@@ -16,7 +16,7 @@ export * from "./components/NewChatConnectionGate";
 export * from "./components/QuickConnectionSwitcher";
 export * from "./components/QuickPersonaSwitcher";
 export * from "./components/QuickReplyMenu";
-export * from "./components/QuickSwitcherMobile";
+export * from "./components/quick-switcher-mobile";
 export * from "./components/MessageReasoningPanel";
 export * from "./components/ResolvedAvatarImage";
 export * from "./components/SaveMomentAction";
