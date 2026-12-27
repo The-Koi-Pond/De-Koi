@@ -12,8 +12,6 @@ import { invokeTauri } from "./tauri-client";
 import { cancelRemoteLlmStream, remoteRuntimeTarget, streamRemoteLlm, type RuntimeTarget } from "./remote-runtime";
 import { isRecord } from "../../engine/shared/value-readers";
 import { LOCAL_SIDECAR_CONNECTION_ID } from "../../engine/contracts/types/sidecar";
-import { withInheritedConnectionParameters } from "../../engine/generation/direct-call-parameters";
-import { storageApi } from "./storage-api";
 
 function createStreamId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
@@ -70,6 +68,11 @@ async function withConnectionParameters(request: LlmRequest): Promise<LlmRequest
   const connectionId = readString(request.connectionId);
   const unstored = !connectionId || connectionId === "random" || connectionId === LOCAL_SIDECAR_CONNECTION_ID;
   if (parametersResolved || unstored) return rest;
+  // Loaded on first lookup: keeps the merge helper's zod schemas and the storage API out of the home load.
+  const [{ withInheritedConnectionParameters }, { storageApi }] = await Promise.all([
+    import("../../engine/generation/direct-call-parameters"),
+    import("./storage-api"),
+  ]);
   let connection: unknown;
   try {
     connection = await storageApi.get("connections", connectionId);
