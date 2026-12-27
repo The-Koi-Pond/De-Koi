@@ -71,7 +71,7 @@ const EchoChamberPanel = lazy(async () => {
 });
 
 const RoleplayHUD = lazy(async () => {
-  const module = await import("../RoleplayHUD");
+  const module = await import("../roleplay-hud");
   return { default: module.RoleplayHUD };
 });
 
