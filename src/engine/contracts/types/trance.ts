@@ -1,20 +1,24 @@
 // ──────────────────────────────────────────────
-// Trance Mode Types
+// Scripts / Trance Mode Types
 // ──────────────────────────────────────────────
 
-/** How intense the session is, as hypnosis files label it. */
+/** Which kind of script to write: a direct character scene, a slow unwind, or a guided trance. */
+export const TRANCE_STYLES = ["scene", "unwind", "trance"] as const;
+export type TranceStyle = (typeof TRANCE_STYLES)[number];
+
+/** How intense the session is. */
 export const TRANCE_TYPES = ["gentle", "erotic", "kinky"] as const;
 export type TranceType = (typeof TRANCE_TYPES)[number];
 
-/** What the session is for. */
+/** Legacy category field kept for backward compatibility and Trance-style guidance. */
 export const TRANCE_CATEGORIES = ["relax", "sleep", "fantasy", "transformation", "effect"] as const;
 export type TranceCategory = (typeof TRANCE_CATEGORIES)[number];
 
-/** Optional techniques and themes the requester opts into. */
+/** Optional techniques and themes for Trance-style sessions. */
 export const TRANCE_FEATURES = ["fractionation", "amnesia", "obedience", "arousal", "orgasm"] as const;
 export type TranceFeature = (typeof TRANCE_FEATURES)[number];
 
-/** Features that only fit an erotic or kinky session. */
+/** Features that only fit an erotic or kinky Trance session. */
 export const TRANCE_SEXUAL_FEATURES: readonly TranceFeature[] = ["arousal", "orgasm"];
 
 /** How the requester feels before the session (any number of them); the script opens from it. */
@@ -38,19 +42,20 @@ export type TranceMood = (typeof TRANCE_MOODS)[number];
 export const TRANCE_LENGTHS = [5, 10, 20, 30] as const;
 export type TranceLength = (typeof TRANCE_LENGTHS)[number];
 
-/** Wake up with a count, or drift off into sleep. */
-export const TRANCE_ENDINGS = ["wake", "sleep"] as const;
+/** Wrap up naturally, drift off into sleep, or wake up with a count. */
+export const TRANCE_ENDINGS = ["wrap", "sleep", "wake"] as const;
 export type TranceEnding = (typeof TRANCE_ENDINGS)[number];
 
 /** A session idea the requester picked from suggestions or a preview; the script opens with its sample lines. */
 export interface TrancePitchChoice {
   title: string;
   summary: string;
-  /** The first lines of the session, as shown in the preview. */
+  /** The first lines/beats of the session, as shown in the preview. */
   sample: string[];
 }
 
 export interface TranceRequest {
+  style: TranceStyle;
   type: TranceType;
   category: TranceCategory;
   features: TranceFeature[];
@@ -71,7 +76,7 @@ export interface TranceRequest {
   basis: string;
 }
 
-/** The parts of a session, in reading order. `wake` and `sleep` are the two possible endings. */
+/** The parts of a Trance-style session, in reading order. `wake` and `sleep` are the two possible endings. */
 export const TRANCE_PHASES = ["pretalk", "induction", "deepener", "suggestions", "wake", "sleep"] as const;
 export type TrancePhase = (typeof TRANCE_PHASES)[number];
 
@@ -80,7 +85,13 @@ export interface TranceLine {
   text: string;
 }
 
-/** Short scripts the listener can leave the session through at any line. */
+/** One cohesive reading/speaking beat (1-4 short lines), optionally with a phase for Trance-style scripts. */
+export interface TranceBeat {
+  text: string;
+  phase?: TrancePhase;
+}
+
+/** Short scripts the listener can leave a Trance session through at any line. */
 export interface TranceExits {
   /** A short count up and out. Also replayed when someone isn't fully awake afterwards. */
   gentle: string[];
@@ -89,6 +100,9 @@ export interface TranceExits {
 }
 
 export interface TranceScript {
+  /** Beat-based script (preferred for newly generated scripts). */
+  beats?: TranceBeat[];
+  /** Legacy line-based script (empty on newly generated beat scripts; preserved on legacy chats/shares). */
   lines: TranceLine[];
   exits: TranceExits;
   /** The connection that wrote it, for the session's details. */
@@ -116,7 +130,7 @@ export interface TranceAfter {
   seconds: number | null;
   /** How the run moved on; missing on runs saved before it was recorded. */
   pace?: TrancePaceMode;
-  /** Session lines shown (not counting a way out); missing on older runs. */
+  /** Session lines/beats shown (not counting a way out); missing on older runs. */
   lines?: number;
   at: string;
 }

@@ -3,6 +3,7 @@ import { FolderOpen, Loader2, Orbit, Play, RefreshCw, Share2, SlidersHorizontal 
 import { useChatSurfaceCharacterSummariesByIds } from "../../../catalog/characters/index";
 import { useChat } from "../../../catalog/chats/index";
 import type { TranceAfter, TranceFinish, TranceState } from "../../../../engine/contracts/types/trance";
+import { scriptHasExits } from "../../../../engine/modes/trance/beats";
 import { readTranceDraftPitches } from "../../../../engine/modes/trance/from-chat";
 import { readTranceSource } from "../../../../engine/modes/trance/source";
 import {
@@ -78,10 +79,10 @@ function PastRuns({ state }: { state: TranceState }) {
 function OpenSharedTrance({ chatId }: { chatId: string }) {
   const openShared = useOpenSharedTrance(chatId);
   const input = useRef<HTMLInputElement>(null);
-  const error = errorText(openShared.error, "That shared trance couldn't be opened.");
+  const error = errorText(openShared.error, "That shared script couldn't be opened.");
   return (
     <div className="mx-auto flex w-full max-w-xl flex-wrap items-center justify-center gap-x-2 gap-y-1 px-4 pt-4 text-center">
-      <p className="text-sm text-[var(--muted-foreground)]">Got a trance from a friend?</p>
+      <p className="text-sm text-[var(--muted-foreground)]">Got a script from a friend?</p>
       <input
         ref={input}
         type="file"
@@ -106,7 +107,7 @@ function OpenSharedTrance({ chatId }: { chatId: string }) {
         ) : (
           <FolderOpen size="0.875rem" aria-hidden="true" />
         )}
-        Open a shared trance
+        Open a shared script
       </button>
       {error && (
         <p role="alert" className="w-full text-sm text-[var(--foreground)]">
@@ -125,8 +126,11 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
   const [editing, setEditing] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [makeFromOpen, setMakeFromOpen] = useState(false);
+  const viewMode = useUIStore((state) => state.tranceViewMode);
+  const setViewMode = useUIStore((state) => state.setTranceViewMode);
   const backdrop = useUIStore((state) => state.tranceBackdrop);
   const voiceMode = useUIStore((state) => state.tranceVoice);
+  const setVoiceMode = useUIStore((state) => state.setTranceVoice);
   const pace = useUIStore((state) => state.trancePace);
   const buttonWords = useUIStore((state) => state.tranceButtonWords);
   const ambience = useUIStore((state) => state.tranceAmbience);
@@ -181,16 +185,21 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Trance session"
+        aria-label="Script player"
         className="fixed inset-0 z-[100] flex flex-col overflow-y-auto pt-[env(safe-area-inset-top)]"
       >
         <TrancePlayer
           key={state.script.createdAt}
           script={state.script}
+          style={state.request.style}
           ending={state.request.ending}
           saving={recordRun.isPending}
           saveError={errorText(recordRun.error, "That couldn't be saved. Try again.")}
           onFinish={(after: TranceAfter) => recordRun.mutate(after, { onSuccess: () => setPlaying(false) })}
+          onClose={() => setPlaying(false)}
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+          onVoiceModeChange={setVoiceMode}
           backdrop={backdrop}
           voiceMode={voiceMode}
           pace={pace}
@@ -248,9 +257,10 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
 
   const request = state!.request;
   const writeError = errorText(script.error, "The session couldn't be written. Try again.");
-  const minutes = state?.script
-    ? tranceEstimatedMinutes(state.script.lines.length, state.script.linesPerMinute)
-    : request.minutes;
+  const minutes =
+    state?.script && (!state.script.beats || state.script.beats.length === 0)
+      ? tranceEstimatedMinutes(state.script.lines.length, state.script.linesPerMinute)
+      : request.minutes;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -270,7 +280,7 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
         {script.isPending ? (
           <div className="flex flex-col items-center gap-3 py-4" role="status">
             <Loader2 className="animate-spin text-[var(--primary)]" aria-hidden="true" />
-            <p className="text-sm text-[var(--foreground)]">Writing your session…</p>
+            <p className="text-sm text-[var(--foreground)]">Writing your script…</p>
             <p className="text-xs text-[var(--muted-foreground)]">
               Get comfortable. Longer sessions take a little longer to write.
             </p>
@@ -287,13 +297,26 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
             <TranceSessionOptions characterId={characterIds[0] ?? null} characterName={characterName} />
             <p className="max-w-md text-sm text-[var(--muted-foreground)]">
               Settle in somewhere comfortable.{" "}
-              {voiceMode === "eyes-closed"
-                ? "Close your eyes whenever you like and listen; each line follows by itself."
-                : pace === "auto"
-                  ? "Each line moves on by itself; pause at the top if you want a moment."
-                  : "Read each line as it comes and press the button (or Space) to go on."}{" "}
-              <strong className="font-semibold text-[var(--foreground)]">I need out</strong> is always at the top if you
-              want to stop. It stays dim so it won't catch your eye, and it always works.
+              {viewMode === "full"
+                ? "Scroll through the whole script at your own pace."
+                : voiceMode === "eyes-closed"
+                  ? "Close your eyes whenever you like and listen; each beat follows by itself."
+                  : pace === "auto"
+                    ? "Each beat moves on by itself; pause at the top if you want a moment."
+                    : "Read each beat as it comes and press the button (or Space) to go on."}{" "}
+              {scriptHasExits(state?.script) ||
+              request.style === "trance" ||
+              ((!state?.script?.beats || state.script.beats.length === 0) && (state?.script?.lines.length ?? 0) > 0) ? (
+                <>
+                  <strong className="font-semibold text-[var(--foreground)]">I need out</strong> is always at the top if
+                  you want to stop. It stays dim so it won't catch your eye, and it always works.
+                </>
+              ) : (
+                <>
+                  <strong className="font-semibold text-[var(--foreground)]">Done</strong> is always at the top (or
+                  press Escape) whenever you want to close.
+                </>
+              )}
             </p>
             <button
               type="button"

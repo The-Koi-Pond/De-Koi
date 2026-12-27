@@ -68,20 +68,20 @@ export interface SaveTranceRequestInput {
   characterId: string;
 }
 
-/** Names set by the app, not the person: these follow the guiding character. */
-const AUTO_NAME = /^(?:New Trance|.+ - Trance)$/;
+/** Names set by the app, not the person: these follow the character. */
+const AUTO_NAME = /^(?:New (?:Trance|Script)|.+ - (?:Trance|Script))$/;
 
-/** True for an empty name or one the app made ("New Trance", "Jester - Trance"); the person's own names stay. */
+/** True for an empty name or one the app made ("New Script", "Jester - Script", or legacy Trance names). */
 export function isAppMadeTranceName(name: string): boolean {
   return !name.trim() || AUTO_NAME.test(name.trim());
 }
 
-/** "Jester - Trance" when the chat still has an app-made name; null when the person named it or the card is gone. */
+/** "Jester - Script" when the chat still has an app-made name; null when the person named it or the card is gone. */
 async function tranceChatName(storage: StorageGateway, current: string, characterId: string): Promise<string | null> {
   if (!isAppMadeTranceName(current)) return null;
   const character = await storage.get("characters", characterId);
   const name = isRecord(character) ? readString(parseRecord(character.data).name).trim() : "";
-  return name ? `${name} - Trance` : null;
+  return name ? `${name} - Script` : null;
 }
 
 /**

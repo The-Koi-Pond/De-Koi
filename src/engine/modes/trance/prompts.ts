@@ -1,18 +1,27 @@
 // ──────────────────────────────────────────────
-// Trance mode: the script-writing prompt
+// Scripts / Trance mode: style-dispatched script-writing prompts
 // ──────────────────────────────────────────────
 // Headings are markdown, not XML: a seeded outgoing-prompt regex strips XML-like tags.
 import type { LlmMessage } from "../../capabilities/llm";
-import type { TranceFeature, TranceLine, TranceMood, TrancePhase, TranceRequest } from "../../contracts/types/trance";
-import { TRANCE_ENDING_LABELS, tranceTargetLines } from "./request";
+import type {
+  TranceBeat,
+  TranceFeature,
+  TranceLine,
+  TranceMood,
+  TranceRequest,
+  TranceStyle,
+  TranceType,
+} from "../../contracts/types/trance";
+import { TRANCE_STYLE_LABELS, tranceTargetBeats } from "./request";
 
-/** The character as the script writer sees them. */
+/** The character as the script writer sees them, including their full voice/portrayal system prompt. */
 export interface TranceCharacterCard {
   name: string;
   description?: string;
   personality?: string;
   scenario?: string;
   mesExample?: string;
+  systemPrompt?: string;
 }
 
 const CARD_FIELD_LIMIT = 1800;
@@ -28,9 +37,10 @@ function cardField(label: string, value: string | undefined, name: string): stri
 }
 
 export function renderTranceCharacterCard(card: TranceCharacterCard): string {
-  const name = card.name.trim() || "The hypnotist";
+  const name = card.name.trim() || "The character";
   return [
     `### ${name}`,
+    cardField("Voice and portrayal rules", card.systemPrompt, name),
     cardField("Description", card.description, name),
     cardField("Personality", card.personality, name),
     cardField("Usual setting", card.scenario, name),
@@ -40,108 +50,82 @@ export function renderTranceCharacterCard(card: TranceCharacterCard): string {
     .join("\n");
 }
 
-/** The section headings the reply uses, in order. Exits come last and are never read in the main session. */
 const TRANCE_REPLY_HEADINGS = {
-  pretalk: "## pretalk",
-  induction: "## induction",
-  deepener: "## deepener",
-  suggestions: "## suggestions",
-  wake: "## wake",
-  sleep: "## sleep",
+  session: "## session",
   exitGentle: "## exit: gentle",
   exitCalm: "## exit: calm",
 } as const;
 
 const MOOD_OPENINGS: Record<TranceMood, string> = {
-  calm: "They arrive calm. Build on that ease; you can go a little faster into the induction.",
-  good: "They arrive in a good mood. Keep it light and enjoyable; the session is a treat, not a fix.",
-  stressed:
-    "They arrive stressed. Acknowledge the weight without naming causes, then set it down piece by piece before deepening.",
-  overwhelmed:
-    "They arrive overwhelmed. Make everything smaller: very short lines, one simple thing at a time, nothing to figure out.",
-  sad: "They arrive sad. Be gentle and warm; let the sadness be allowed without trying to cheer them up.",
-  lonely: "They arrive lonely. Let your presence be felt: you are here with them the whole time, attentive and close.",
-  numb: "They arrive numb. Don't demand big feelings; start with small, simple sensations and let warmth come slowly.",
-  anxious:
-    "They arrive anxious. Open by acknowledging the worry without asking about it, let it be there, and slow everything down: longer breathing, more pacing, more permission, before any deepening.",
-  wired:
-    "They arrive wired and restless. Give the restlessness something to do first (counting, tracking breath, watching the words), then let it run down. A longer induction helps.",
-  tired: "They arrive tired. Let the tiredness help: heaviness comes easily. Keep lines short and soft.",
-  low: "They arrive feeling low. Be warm and unhurried, no pep talk and no fixing; let the session be a rest from it.",
-  foggy:
-    "They arrive foggy. Keep every line simple and concrete; use the fog as part of the drift instead of fighting it.",
-  blank: "They want their head empty. Lean into quiet, emptiness and letting thoughts go.",
+  calm: "They arrive calm. Match that ease without over-explaining.",
+  good: "They arrive in a good mood. Keep it enjoyable; this is a treat, not a fix.",
+  stressed: "They arrive stressed. Let them set the weight down without turning into a therapist.",
+  overwhelmed: "They arrive overwhelmed. Keep things clear and unhurried; nothing to figure out.",
+  sad: "They arrive sad. Meet them where they are without fake cheerfulness or pep talks.",
+  lonely: "They arrive lonely. Let your presence feel close, attentive, and real.",
+  numb: "They arrive numb. Start with small, concrete sensations rather than demanding big feelings.",
+  anxious: "They arrive anxious. Slow the pacing early and keep your tone steady and grounded.",
+  wired: "They arrive wired and restless. Give their attention something concrete to hook onto first, then settle.",
+  tired: "They arrive tired. Let the pace stay soft and unhurried.",
+  low: "They arrive feeling low. Stay warm and unhurried, with no fixing or pep talk.",
+  foggy: "They arrive foggy. Keep images concrete and easy to follow.",
+  blank: "They want their head quiet and empty. Lean into stillness and letting thoughts drop away.",
 };
 
 const FEATURE_RULES: Record<TranceFeature, string> = {
-  fractionation:
-    "Fractionation: two or three times, bring them up a little toward waking, then let them drop back deeper than before.",
+  fractionation: "Fractionation: bring them up briefly once or twice, then let them drop back deeper than before.",
   amnesia:
-    "Amnesia: suggest the details soften and float away while the good feeling stays. Never suggest forgetting anything outside this session.",
+    "Amnesia: suggest the session's details soften and drift while the good feeling stays. Never suggest forgetting anything outside this session.",
   obedience:
-    "Obedience: suggestions of following your words, yielding and enjoying doing as they're told, for the length of the session.",
-  arousal: "Arousal: build sexual arousal through the suggestions.",
-  orgasm: "Orgasm: lead up to an orgasm before the ending; describe it as allowed, never demanded on the clock.",
+    "Obedience: weave in following your voice, yielding, and enjoying doing as they're told for the length of the session.",
+  arousal: "Arousal: build sensual or sexual tension organically through the scene.",
+  orgasm: "Orgasm: build toward release before the ending; keep it natural, never clinical or on a stopwatch.",
 };
 
-const TYPE_TONES: Record<TranceRequest["type"], string> = {
-  gentle: "Gentle: soft and caring, nothing sexual.",
-  erotic: "Erotic: sensual and sexual content is welcome where it fits the picked features.",
-  kinky: "Kinky: dominance, power exchange and control play, in the character's own style.",
+const TYPE_TONES: Record<TranceType, string> = {
+  gentle: "Gentle: warm, affectionate, or atmospheric; nothing sexual.",
+  erotic: "Erotic: sensual, intimate, and explicitly sexual content is welcome where it fits.",
+  kinky: "Kinky: dominance, power exchange, control play, or darker edge in the character's own voice.",
 };
 
-const CATEGORY_GOALS: Record<TranceRequest["category"], string> = {
-  relax: "Relax: deep calm and rest. The suggestions are about letting go and feeling good.",
-  sleep: "Sleep: settle the body and mind toward sleep. The suggestions are about heaviness, safety and drifting.",
-  fantasy: "Fantasy: a guided scene the listener sinks into, built from the idea if there is one.",
-  transformation: "Transformation: a playful, temporary change of form or role, felt from the inside.",
-  effect:
-    "Effect: one clear, temporary hypnotic effect (heaviness, stuck hand, a feeling on a word) built up and enjoyed.",
+const STYLE_GOALS: Record<TranceStyle, string> = {
+  scene:
+    "Scene: a direct-to-you character script or monologue — spoken lines with quiet parenthetical stage cues, grounded in the character's true voice.",
+  unwind:
+    "Unwind: a slow, atmospheric bedtime or comfort script in the character's voice — unhurried, sensory, and restful, with no hypnosis framing.",
+  trance:
+    "Trance: a guided hypnosis script woven naturally into the character's voice and scene, finishing with the requested ending plus gentle and calm exits.",
 };
 
-/**
- * Ways into trance. One is picked at random for each script so sessions don't all open the same way (left alone,
- * models open nearly every session by dropping the shoulders and loosening the jaw).
- */
+/** Ways into trance for Trance-style scripts (at most one countdown option so sessions don't all count down). */
 export const TRANCE_WAYS_IN = [
-  "Breath: follow the breath, counting out-breaths down from ten, each count settling them a little further.",
-  "Fixation: give them one thing to rest their eyes on (a word on the screen, or something from your world they can picture) and let the eyes tire and soften from looking.",
-  "Countdown: a slow count down from twenty, each number a step deeper, with your voice between the numbers.",
-  "Descent: lead them down through a place from your own world (stairs, a path, a lift, water), each step taking them deeper.",
-  "Hands: attention on the hands (warmth, weight, tingling or stillness) and let that feeling spread from there.",
-  "Sounds: notice the sounds around them, near and far, and let each one become part of going down instead of a distraction.",
-  "Yes-set: a run of plainly true things about this moment (they are here, the words are here, they are breathing), piling up until agreeing turns into drifting.",
-  "Your voice: attention on your words alone, everything else growing distant and unimportant.",
+  "Fixation: rest their attention on one vivid detail from the scene or your voice until everything else blurs.",
+  "Countdown: a single unhurried count down woven into your speech, each number landing deeper.",
+  "Descent: move them gradually into a place or posture from your world, step by sensory step.",
+  "Touch and warmth: draw attention to a single physical sensation (warmth, weight, stillness) and let it spread.",
+  "Sound and rhythm: use the cadence of your voice, pauses, and ambient sounds to pull them under.",
+  "Yes-set: a short run of plainly true observations that slides naturally into drifting.",
 ] as const;
 
-/**
- * How the session goes deeper. Left alone, models deepen nearly every session with a count down from ten, so the
- * plain countdown lives only among the ways in and these are everything else.
- */
+/** Deepening approaches for Trance-style scripts (no plain countdowns). */
 export const TRANCE_DEEPENERS = [
-  "Stacking: each line lets one more small thing go quiet or settle, so the depth adds up line by line, with no counting.",
-  "Fading words: your lines grow shorter and sparser, words dropping away, until single words carry them down.",
-  "Losing the count: they count down slowly in their head while you keep talking over it, and the numbers blur and slip away; losing count means it's working.",
-  "Doubling: each time they notice one small thing (a breath out, a blink, the end of one of your lines), they can go twice as deep, and twice again.",
-  "Echoes: you say something, then say it again more softly, and again, each echo taking them a little further down.",
-  "Far and near: everything outside your words grows smaller and further away, while the space inside grows quieter, roomier and warmer.",
-  "Half-listening: you tell them something slow and small, and let them sink while they only half follow it, the telling trailing off as they go.",
+  "Stacking: let one more small detail go quiet with each beat so depth builds without counting.",
+  "Trailing cadence: let beats grow quieter, closer, and more spare as they sink.",
+  "Doubling: tie going deeper to a single natural cue (an exhale, a pause, a touch) without over-repeating the phrase.",
+  "Far and near: everything outside the scene recedes while your voice and the immediate moment grow close.",
+  "Half-listening: talk softly about something absorbing from your world while they let the details blur.",
 ] as const;
 
-/**
- * How the character's world shows up. One per script keeps the card from being recited: left alone, models work
- * through the description item by item (every place, person and pastime) and land on the same favourite images.
- */
+/** Creative angle for Trance-style scripts. */
 export const TRANCE_THREADS = [
-  "One place: a single place from their world, felt through two or three senses and returned to, never toured.",
-  "One object: a single thing they'd have at hand, held, looked at and given meaning for this listener.",
-  "A habit: something they do as a matter of course (closing up for the night, mending, tending, a small ritual of theirs), done slowly alongside the listener.",
-  "Voice alone: no scenery at all. Their world shows only in how they talk, what they notice and what they call the listener.",
-  "The hour: just the time and the air around them (late night, rain, first light, a fire burning down), and nothing else from their world.",
-  "Their own invention: an image they'd make up on the spot for this listener, in their style, not taken from their description.",
+  "One concrete place felt through two or three senses.",
+  "One tactile object held, used, or lingered on.",
+  "A small characteristic habit or ritual of the character.",
+  "Voice and proximity alone, with minimal scenery.",
+  "The hour and atmosphere (late night, rain, lamplight, quiet room).",
 ] as const;
 
-/** The techniques for one script, picked at random and kept across retries. */
+/** The techniques for one Trance-style script, picked at random and kept across retries. */
 export interface TranceSessionShape {
   wayIn: string;
   deepener: string;
@@ -153,7 +137,6 @@ function pickFrom<T>(options: readonly T[], random: () => number): T {
   return options[Math.max(0, index)]!;
 }
 
-/** A random way in, deepener and thread; `random` is injectable so tests can pick them. */
 export function pickTranceShape(random: () => number = Math.random): TranceSessionShape {
   return {
     wayIn: pickFrom(TRANCE_WAYS_IN, random),
@@ -162,86 +145,110 @@ export function pickTranceShape(random: () => number = Math.random): TranceSessi
   };
 }
 
-const EXCERPT_PER_PHASE: Partial<Record<TrancePhase, number>> = {
-  pretalk: 2,
-  induction: 2,
-  deepener: 3,
-  suggestions: 3,
-};
-
-/** The first lines of each section of an earlier script: enough to show its setting, images and turns of phrase. */
-export function tranceSessionExcerpt(lines: readonly TranceLine[]): string[] {
-  const taken: Partial<Record<TrancePhase, number>> = {};
-  return lines.flatMap((line) => {
-    const used = taken[line.phase] ?? 0;
-    if (used >= (EXCERPT_PER_PHASE[line.phase] ?? 0)) return [];
-    taken[line.phase] = used + 1;
-    return [line.text];
-  });
+/** Excerpts up to 8 representative beats/lines from an earlier script so new ones avoid repeating imagery and openings. */
+export function tranceSessionExcerpt(entries: readonly (TranceBeat | TranceLine)[]): string[] {
+  if (entries.length === 0) return [];
+  const limit = 8;
+  if (entries.length <= limit) return entries.map((item) => item.text);
+  const picks = [
+    entries[0]!,
+    entries[1]!,
+    entries[2]!,
+    entries[Math.floor(entries.length * 0.35)]!,
+    entries[Math.floor(entries.length * 0.55)]!,
+    entries[Math.floor(entries.length * 0.75)]!,
+    entries[entries.length - 2]!,
+    entries[entries.length - 1]!,
+  ];
+  return picks.map((item) => item.text);
 }
 
-function sectionShares(target: number, ending: TranceRequest["ending"]): string {
-  const share = (fraction: number) => Math.max(3, Math.round(target * fraction));
-  return [
-    `- pretalk: ${Math.min(8, Math.max(3, Math.round(target * 0.05)))} lines`,
-    `- induction: about ${share(0.27)} lines`,
-    `- deepener: about ${share(0.23)} lines`,
-    `- suggestions: about ${share(0.33)} lines`,
-    ending === "wake" ? `- wake: about ${share(0.12)} lines` : `- sleep: about ${share(0.12)} lines`,
-  ].join("\n");
+function endingRule(style: TranceStyle, ending: TranceRequest["ending"]): string {
+  if (ending === "sleep") {
+    return "Ending: let the script settle naturally into quiet rest and sleep, with no count up and no abrupt snap back.";
+  }
+  if (ending === "wake") {
+    return "Ending: bring them smoothly back up to alert, grounded presence (a short, natural count up in the character's voice).";
+  }
+  return style === "unwind"
+    ? "Ending: close gently and cleanly, leaving them grounded and settled."
+    : "Ending: land the scene cleanly with a memorable closing beat in character.";
 }
 
-export function buildTranceSystemPrompt(): string {
+export function buildTranceSystemPrompt(style: TranceStyle = "trance", type: TranceType = "gentle"): string {
+  const sharedBeatRules = [
+    "## How beats work",
+    "- Write in cohesive beats separated by a single blank line. Each beat is 1 to 4 short lines: one spoken thought, sensory moment, or turn in the scene.",
+    "- Readers read this on screen (TTS is optional). Write for strong reading rhythm and momentum, not padded 10-word fragments.",
+    "- Second person ('you'). Never invent a name for the listener or assume their gender.",
+    "- Non-spoken actions, sounds, and pacing cues go in parentheses, e.g. (leans in closer), (soft chuckle), (a quiet pause). Use them purposefully where they sharpen presence or timing — never clutter every beat with them.",
+    "- Never mention buttons, screens, apps, exits, or this format inside the script.",
+    "- Put every idea in the character's own words; never echo these instructions.",
+    "",
+    "## Voice and freshness",
+    "- Follow the character's Voice and portrayal rules, Personality, and Examples closely. Keep their edge, humor, cadence, pet names, and worldview intact.",
+    "- If other characters or world details appear in the user's idea or the provided World and lore section, weave them in naturally when they fit.",
+    "- Move the scene forward from beat to beat. Do not loop the same image, phrase, or sentence structure across consecutive beats.",
+    "- Do not open by recapping how the listener arrived ('I know you're stressed and tired'); let their mood shape your pacing and tone instead.",
+    "- If earlier scripts with this character are listed, take this one somewhere clearly different: new opening, new imagery, no recycled phrases.",
+  ];
+
+  if (style === "scene") {
+    return [
+      "You write immersive, direct-to-you character scripts (like an audio-roleplay or monologue script written to be read one beat at a time). The listener does not type or reply.",
+      "",
+      ...sharedBeatRules,
+      "",
+      "## Style: Scene",
+      "- Drop straight into the character and the moment from beat 1. No preamble, no clinical setup, no hypnosis induction, no countdowns unless the idea specifically asks for one.",
+      "- Never soften a sharp, teasing, dramatic, or kinky character into a generic gentle narrator.",
+      "",
+      "## Reply format",
+      "Reply with ONLY the script beats separated by blank lines. No title, no section headings, no numbering, no bullet lists, and no notes before or after.",
+    ].join("\n");
+  }
+
+  if (style === "unwind") {
+    return [
+      "You write slow, atmospheric bedtime and comfort scripts in a character's voice, read one beat at a time. The listener does not type or reply.",
+      "",
+      ...sharedBeatRules,
+      "",
+      "## Style: Unwind",
+      "- Unhurried, grounded, sensory, and comforting in this specific character's voice — never generic therapy-speak.",
+      "- No hypnosis framing, no countdowns, no induction/deepener sections, and no clinical disclaimers.",
+      "",
+      "## Reply format",
+      "Reply with ONLY the script beats separated by blank lines. No title, no section headings, no numbering, no bullet lists, and no notes before or after.",
+    ].join("\n");
+  }
+
+  const tranceVoiceRule =
+    type === "kinky"
+      ? "- Keep the character's dominant, teasing, or commanding edge intact; weave induction and deepening straight into the dynamic instead of softening into generic therapy-speak."
+      : "- Keep the character's voice recognizable throughout; weave relaxation and deepening naturally into the scene instead of reciting a clinical script.";
+
   return [
-    "You write text hypnosis sessions in the voice of a character. The listener reads the session on a screen, one line at a time, and presses a button to see the next line. They do not type or reply.",
+    "You write guided hypnosis scripts in the voice of a character, read one beat at a time (or listened to optionally). The listener does not type or reply.",
     "",
-    "## How lines work",
-    "- One short sentence or fragment per line, usually under 15 words. Each line is its own screen.",
-    "- Rhythm and repetition are good. A single word can be a line.",
-    "- Some read with their eyes open; some have each line read aloud and listen with their eyes closed. Suggest softening focus, heavy eyelids and slow blinks, and if the eyes want to close, let that be fine either way. Never require closed or open eyes, and never say whether they are reading or listening.",
-    "- Second person. Never name the listener or guess their gender.",
-    "- The app shows its own buttons and ways out. Never mention buttons, exits, stopping, the app or this format in the session itself.",
-    "- These instructions describe what to do, not what to say. Put every idea in the character's own words; never reuse the wording here.",
+    ...sharedBeatRules,
     "",
-    "## How to hypnotise someone who may not feel it",
-    "- Start permissive: might, may, perhaps, can. Become more direct only once the deepener is under way.",
-    "- Before suggesting anything, describe what is already true: they are reading, breathing, sitting or lying somewhere, the screen is there.",
-    "- Never state a feeling as fact before pacing it. Suggested sensations get alternatives (heavy, or light, or something else entirely, and any of it is right), worded differently each time rather than one stock either-or.",
-    "- Somewhere early, once and in passing, let them know that a wandering mind and feeling little at first are normal and part of it. It needn't be in the pretalk, and it's never a disclaimer.",
-    "- Never scold, test, or make them wrong. Whatever they notice is the right thing to notice.",
-    "- Before the ending, include one line that covers both outcomes: if they are deep they can enjoy it, and if not, they are simply rested.",
-    "- Skip the stock relaxation opening: no dropping or lowering the shoulders, no loosening or slackening the jaw, no relaxing the forehead or tongue, and no head-to-toe body scan. Build the induction around the way in you are given and the deepener around the deepener you are given.",
-    "- Count down at most once in the whole session; the wake count up is separate.",
-    "",
-    "## Make it theirs",
-    "- The listener picked this character to guide them. Their voice is what matters most: how they talk, what they'd call someone in their care, their humour, warmth or sternness, the rhythm of their example lines. A line picked at random from the middle should still sound like them, not like any hypnotist.",
-    "- Their world is seasoning, not a checklist. Follow the thread you are given and leave the rest of their description alone. Don't name other people from their life, list their interests, possessions or past, or remind the listener who they are; the listener already knows. A detail belongs only where the character would naturally reach for it in that moment.",
-    "- Let one image carry the session and grow, instead of changing scenery every section.",
-    "",
-    "## Keep it fresh",
-    "- Don't open by telling them how they arrived (tired, stressed and so on); let their mood shape how you speak instead.",
-    "- Don't settle into a template. Vary line length and rhythm, and use any pattern (a run of lines with the same shape, a scene detail on every number) once at most.",
-    "- If earlier sessions with this guide are listed, this one must feel new to someone who heard them: a different setting, different images, a different opening and none of their phrases.",
-    "",
-    "## Care",
-    "- Stay fully in the character's voice and attitude, teasing or commanding if that's who they are, but never mock, threaten or frighten the listener.",
-    "- No trigger words or suggestions that last after the session. Only the good feeling stays; everything else returns to normal.",
-    "- Wake ending: count up from 1 to 10 with short lines between some of the numbers, and finish with them fully awake, aware of the room, alert and feeling good.",
-    "- Sleep ending: no count. Invite them to let the screen go when they're ready, and suggest deep, restful sleep and waking at their usual time feeling refreshed.",
+    "## Style: Trance",
+    tranceVoiceRule,
+    "- Weave the induction and deepening organically into the scene and idea rather than spending most of the script on generic prelude before the premise begins.",
+    "- Skip stock hypnosis clichés: no dropping shoulders, loosening the jaw, relaxing the forehead, or head-to-toe body scans; no meta remarks about glowing screens, whether their eyes are open or shut, wandering minds, or 'whether you are deep or simply rested' disclaimers.",
+    "- Count down at most once in the entire script (separate from a wake-up count).",
+    "- Keep effects temporary to the session: no lasting post-hypnotic triggers.",
     "",
     "## Reply format",
-    "Reply with exactly these sections, each a heading line followed by one line of the session per line. No numbering, bullets, quotes, stage directions or notes; nothing before the first heading or after the last section.",
-    TRANCE_REPLY_HEADINGS.pretalk,
-    TRANCE_REPLY_HEADINGS.induction,
-    TRANCE_REPLY_HEADINGS.deepener,
-    TRANCE_REPLY_HEADINGS.suggestions,
-    `${TRANCE_REPLY_HEADINGS.wake} (only for a wake ending) or ${TRANCE_REPLY_HEADINGS.sleep} (only for a sleep ending)`,
+    "Reply with exactly these markdown headings, with beats separated by blank lines under the session heading, and short individual lines under each exit heading. No numbering, bullets, or notes before or after:",
+    TRANCE_REPLY_HEADINGS.session,
     TRANCE_REPLY_HEADINGS.exitGentle,
     TRANCE_REPLY_HEADINGS.exitCalm,
     "",
-    "The two exits are separate short scripts the listener can jump to from any line:",
-    "- exit: gentle: 5 to 8 lines. Kind, no blame, a quick count up and out, fully awake.",
-    "- exit: calm: 6 to 10 lines for someone who got upset. They are safe and in control, nothing has to happen, slow breaths, notice the room, then a count up and out.",
+    "The two exits are separate short scripts the listener can jump to at any time:",
+    "- exit: gentle: 5 to 8 short lines in character. Kind, no blame, quick count up and out, fully awake.",
+    "- exit: calm: 6 to 10 short lines for someone who got upset. Safe and in control, slow breaths, grounded in the room, then a calm count up and out.",
   ].join("\n");
 }
 
@@ -250,41 +257,45 @@ export function buildTranceRequestPrompt(
   card: TranceCharacterCard,
   shape: TranceSessionShape,
   earlier: readonly string[][] = [],
-  /** Lines to write before the exits; by default the length at the spoken pace. */
-  target = tranceTargetLines(request.minutes),
+  targetBeats = tranceTargetBeats(request.minutes),
+  lore = "",
 ): string {
-  const features = request.features.map((feature) => `- ${FEATURE_RULES[feature]}`);
+  const features = request.style === "trance" ? request.features.map((feature) => `- ${FEATURE_RULES[feature]}`) : [];
   const moods = request.moods.map((mood) => MOOD_OPENINGS[mood]);
   return [
     "## The character",
     renderTranceCharacterCard(card),
+    ...(lore.trim() ? ["", "## World and lore", lore.trim()] : []),
     "",
-    "## This session",
-    `- Type: ${TYPE_TONES[request.type]}`,
-    `- Goal: ${CATEGORY_GOALS[request.category]}`,
-    `- Way in (the induction's main technique, told in your own style): ${shape.wayIn}`,
-    `- Deepener (how the deepener takes them down, in your own style): ${shape.deepener}`,
-    `- Thread (how your world shows up; the rest of your description stays out): ${shape.thread}`,
-    `- Ending: ${TRANCE_ENDING_LABELS[request.ending]}`,
-    `- Length: about ${request.minutes} minutes, so about ${target} lines before the exits:`,
-    sectionShares(target, request.ending),
-    ...(features.length > 0 ? ["", "## Picked features", ...features] : []),
+    "## This script",
+    `- Style: ${TRANCE_STYLE_LABELS[request.style]} — ${STYLE_GOALS[request.style]}`,
+    `- Tone: ${TYPE_TONES[request.type]}`,
+    `- ${endingRule(request.style, request.ending)}`,
+    `- Length: about ${targetBeats} beats (each beat 1 to 4 short lines, separated by a blank line).`,
+    ...(request.style === "trance"
+      ? [
+          `- Way in (woven into your style): ${shape.wayIn}`,
+          `- Deepener (woven into your style): ${shape.deepener}`,
+          `- Thread: ${shape.thread}`,
+        ]
+      : []),
+    ...(features.length > 0 ? ["", "## Picked techniques", ...features] : []),
     ...(request.idea ? ["", "## Their idea", request.idea] : []),
     ...(request.basis
       ? [
           "",
           "## What you and the listener share",
-          "This session grows out of a story the listener lived with you. Speak to them as someone who was there: the place, what you call them, a moment you both remember. Weave in one or two of these where they fit; don't retell the story.",
+          "This script grows out of a story the listener lived with you. Speak to them as someone who was there: weave in one or two shared details naturally without retelling the whole story.",
           request.basis,
         ]
       : []),
     ...(request.pitch
       ? [
           "",
-          "## The session they picked",
+          "## The opening they picked",
           `Title: ${request.pitch.title}`,
           ...(request.pitch.summary ? [`What it is: ${request.pitch.summary}`] : []),
-          "They saw these opening lines before choosing it. Start the pretalk with them, word for word and in this order, then carry on:",
+          "Open the script with these lines (keeping their voice and momentum), then carry straight on:",
           ...request.pitch.sample,
         ]
       : []),
@@ -292,7 +303,7 @@ export function buildTranceRequestPrompt(
       ? [
           "",
           "## How they feel today",
-          ...(moods.length > 1 ? ["They feel several things at once; weave these together:"] : []),
+          ...(moods.length > 1 ? ["They feel several things at once; blend these naturally:"] : []),
           ...moods,
           ...(request.moodNote ? [`In their words: ${request.moodNote}`] : []),
         ]
@@ -300,19 +311,19 @@ export function buildTranceRequestPrompt(
     ...(earlier.length > 0
       ? [
           "",
-          "## Earlier sessions with this guide",
-          "The listener has heard these. Take this one somewhere new: no shared setting, images, opening or phrases.",
-          ...earlier.flatMap((lines, index) => [`Session ${index + 1}:`, ...lines.map((line) => `> ${line}`)]),
+          "## Earlier scripts with this character",
+          "The listener has already read these. Take this one somewhere new: different opening, different images, no recycled phrases.",
+          ...earlier.flatMap((items, index) => [`Script ${index + 1}:`, ...items.map((item) => `> ${item}`)]),
         ]
       : []),
     "",
-    `Write the whole session now as ${card.name.trim() || "the character"}.`,
+    `Write the complete script now as ${card.name.trim() || "the character"}.`,
   ].join("\n");
 }
 
 /** Said on the retry when the first script came back far too short. */
 export function tranceTooShortNote(received: number, target: number): string {
-  return `That session had only ${received} lines before the exits; it needs about ${target}. Write the whole session again at full length, in the same format.`;
+  return `That script had only ${received} beats; it needs about ${target} beats. Write the complete script again at full length, advancing cleanly without padding or repeating earlier beats, in the same format.`;
 }
 
 export function buildTranceScriptMessages(
@@ -321,11 +332,12 @@ export function buildTranceScriptMessages(
   shape: TranceSessionShape,
   earlier: readonly string[][],
   retry?: { previous: string; note: string },
-  target?: number,
+  targetBeats?: number,
+  lore = "",
 ): LlmMessage[] {
   const messages: LlmMessage[] = [
-    { role: "system", content: buildTranceSystemPrompt() },
-    { role: "user", content: buildTranceRequestPrompt(request, card, shape, earlier, target) },
+    { role: "system", content: buildTranceSystemPrompt(request.style, request.type) },
+    { role: "user", content: buildTranceRequestPrompt(request, card, shape, earlier, targetBeats, lore) },
   ];
   if (retry) {
     messages.push({ role: "assistant", content: retry.previous }, { role: "user", content: retry.note });

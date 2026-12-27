@@ -17,6 +17,7 @@ import {
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
   TRANCE_BACKDROPS,
+  TRANCE_VIEW_MODES,
   TRANCE_VOICE_MODES,
   TRANCE_PACES,
   TRANCE_BUTTON_WORDS,
@@ -219,6 +220,7 @@ export function partializeUiState(state: UIState) {
     enterToSendConvo: state.enterToSendConvo,
     weatherEffects: state.weatherEffects,
     roleplaySceneSound: state.roleplaySceneSound,
+    tranceViewMode: state.tranceViewMode,
     tranceBackdrop: state.tranceBackdrop,
     tranceVoice: state.tranceVoice,
     trancePace: state.trancePace,
@@ -327,6 +329,9 @@ export function migrateUiState(persistedState: unknown): Partial<UIState> {
   persisted.mobileChatToolsOpen = false;
   // Saved before "Match system" existed: keep the scheme people already had. Only new installs follow the device.
   persisted.followSystemTheme = persisted.followSystemTheme === true;
+  persisted.tranceViewMode = (TRANCE_VIEW_MODES as readonly unknown[]).includes(persisted.tranceViewMode)
+    ? persisted.tranceViewMode
+    : "progressive";
   persisted.tranceBackdrop = (TRANCE_BACKDROPS as readonly unknown[]).includes(persisted.tranceBackdrop)
     ? persisted.tranceBackdrop
     : "drift";

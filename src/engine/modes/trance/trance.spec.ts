@@ -18,10 +18,12 @@ import {
   createTranceState,
   defaultTranceRequest,
   normalizeTranceRequest,
+  normalizeTranceScript,
   readTranceState,
   tranceEstimatedMinutes,
   tranceStage,
   tranceReadingPace,
+  tranceTargetBeats,
   tranceTargetLines,
   TRANCE_MAX_LINES,
   quickTranceRequest,
@@ -32,21 +34,21 @@ import { generateTranceScript, parseTranceReply, splitTranceLine, TranceScriptPa
 import { parseTrancePitchReply, suggestTrancePitches, TrancePitchParseError } from "./pitches";
 import { recordTranceRun, saveTranceRequest, tranceButtonLabel } from "./session";
 import { buildTranceShare, openSharedTrance, parseTranceShare, tranceShareFilename } from "./share";
+import { tranceSessionLines } from "../../shared/text/chat-transcript";
 
 function lines(prefix: string, count: number): string {
   return Array.from({ length: count }, (_, index) => `${prefix} ${index + 1}.`).join("\n");
 }
 
-function reply(options: { ending?: "wake" | "sleep"; main?: number; skip?: string[] } = {}): string {
-  const ending = options.ending ?? "wake";
-  const main = options.main ?? 20;
+function beatBlocks(prefix: string, count: number): string {
+  return Array.from({ length: count }, (_, index) => `${prefix} ${index + 1}.\n(quiet beat)`).join("\n\n");
+}
+
+function reply(options: { ending?: "wake" | "sleep"; beats?: number; skip?: string[] } = {}): string {
+  const count = options.beats ?? 24;
   const skip = new Set(options.skip ?? []);
   const sections: Array<[string, string]> = [
-    ["## pretalk", lines("Hello there", 3)],
-    ["## induction", lines("Breathe and read", main)],
-    ["## deepener", lines("Deeper now", main)],
-    ["## suggestions", lines("So good", main)],
-    [`## ${ending}`, lines(ending === "wake" ? "Waking" : "Sleeping", 10)],
+    ["## session", beatBlocks("Stay with me", count)],
     ["## exit: gentle", lines("Coming up", 5)],
     ["## exit: calm", lines("You are safe", 6)],
   ];
@@ -81,6 +83,42 @@ describe("trance request", () => {
       "obedience",
       "orgasm",
     ]);
+  });
+
+  it("defaults fresh requests to scene/wrap, legacy missing style to trance, and strips trance features outside trance", () => {
+    expect(defaultTranceRequest()).toMatchObject({ style: "scene", ending: "wrap", minutes: 10, features: [] });
+    expect(normalizeTranceRequest({ type: "kinky", features: ["obedience"] })).toMatchObject({
+      style: "trance",
+      ending: "wake",
+      features: ["obedience"],
+    });
+    expect(normalizeTranceRequest({ style: "scene", type: "kinky", features: ["obedience", "arousal"] })).toMatchObject(
+      {
+        style: "scene",
+        ending: "wrap",
+        features: [],
+      },
+    );
+    expect(normalizeTranceRequest({ style: "unwind", features: ["fractionation"] }).features).toEqual([]);
+    expect(tranceTargetBeats(5)).toBe(14);
+    expect(tranceTargetBeats(10)).toBe(26);
+    expect(tranceTargetBeats(20)).toBe(42);
+    expect(tranceTargetBeats(30)).toBe(52);
+  });
+
+  it("normalizes both beat-based and legacy line-based scripts", () => {
+    expect(
+      normalizeTranceScript({ beats: [{ text: "First beat." }], lines: [], exits: { gentle: [], calm: [] } }),
+    ).toMatchObject({
+      beats: [{ text: "First beat." }],
+      lines: [],
+    });
+    expect(
+      normalizeTranceScript({ lines: [{ phase: "induction", text: "Legacy." }], exits: { gentle: [], calm: [] } }),
+    ).toMatchObject({
+      lines: [{ phase: "induction", text: "Legacy." }],
+    });
+    expect(normalizeTranceScript({ beats: [], lines: [] })).toBeNull();
   });
 
   it("reads stored state and reports the stage", () => {
@@ -173,39 +211,62 @@ describe("trance mode gates", () => {
 });
 
 describe("trance prompt", () => {
-  const request: TranceRequest = {
+  const tranceRequest: TranceRequest = {
     ...defaultTranceRequest(),
+    style: "trance",
     type: "kinky",
+    ending: "wake",
     features: ["obedience"],
     moods: ["anxious", "lonely"],
     moodNote: "long day",
     idea: "a puppet in a box",
   };
 
-  it("carries the hypnotist rules and the exits", () => {
-    const system = buildTranceSystemPrompt();
-    expect(system).toMatch(/any of it is right/);
-    expect(system).toMatch(/wandering mind/);
-    expect(system).toMatch(/Never mention buttons, exits/);
-    expect(system).toMatch(/both outcomes/);
-    expect(system).toMatch(/## exit: gentle/);
-    expect(system).toMatch(/## exit: calm/);
-    expect(system).not.toMatch(/<[a-z]+>/);
+  it("keeps hypnosis boilerplate out of scene and unwind prompts, and drops therapist hedging on kinky", () => {
+    const scene = buildTranceSystemPrompt("scene", "kinky");
+    expect(scene).toMatch(/Style: Scene/);
+    expect(scene).toMatch(/parentheses/);
+    expect(scene).not.toMatch(/## exit: gentle/);
+    expect(scene).not.toMatch(/might, may, perhaps/);
+    expect(scene).not.toMatch(/<[a-z]+>/);
+
+    const unwind = buildTranceSystemPrompt("unwind", "gentle");
+    expect(unwind).toMatch(/Style: Unwind/);
+    expect(unwind).not.toMatch(/## exit: gentle/);
+    expect(unwind).not.toMatch(/wandering mind/);
+
+    const trance = buildTranceSystemPrompt("trance", "kinky");
+    expect(trance).toMatch(/## session/);
+    expect(trance).toMatch(/## exit: gentle/);
+    expect(trance).toMatch(/## exit: calm/);
+    expect(trance).not.toMatch(/might, may, perhaps/);
+    expect(trance).not.toMatch(/both outcomes/);
+    expect(trance).not.toMatch(/Don't name other people from their life/);
   });
 
-  it("asks for the character's voice, keeps their description from being recited, and bans the stock opening", () => {
-    const system = buildTranceSystemPrompt();
-    expect(system).toMatch(/## Make it theirs/);
-    expect(system).toMatch(/not like any hypnotist/);
-    expect(system).toMatch(/seasoning, not a checklist/);
-    expect(system).toMatch(/Don't name other people from their life/);
-    expect(system).not.toMatch(/keep coming back to it in every section/);
-    expect(system).toMatch(/no dropping or lowering the shoulders, no loosening or slackening the jaw/);
-    expect(system).toMatch(/Count down at most once/);
-    expect(system).toMatch(/## Keep it fresh/);
+  it("includes character systemPrompt and bounded lorebook entries in the request prompt", () => {
+    const sceneReq: TranceRequest = { ...defaultTranceRequest(), style: "scene", idea: "midnight blood feeding" };
+    const prompt = buildTranceRequestPrompt(
+      sceneReq,
+      {
+        name: "Harlequin",
+        description: "{{char}} collects insects.",
+        systemPrompt: "{{char}} speaks in sharp provocations.",
+      },
+      pickTranceShape(() => 0),
+      [],
+      26,
+      "- Circus Lore: Pierrot watches from the rafters.",
+    );
+    expect(prompt).toMatch(/### Harlequin/);
+    expect(prompt).toMatch(/Voice and portrayal rules: Harlequin speaks in sharp provocations\./);
+    expect(prompt).toMatch(/## World and lore/);
+    expect(prompt).toMatch(/Pierrot watches from the rafters\./);
+    expect(prompt).toMatch(/about 26 beats/);
+    expect(prompt).not.toMatch(/Way in/);
   });
 
-  it("picks a way in, deepener and thread at random, and puts them in the request", () => {
+  it("picks a way in, deepener and thread at random for trance style", () => {
     expect(pickTranceShape(() => 0)).toEqual({
       wayIn: TRANCE_WAYS_IN[0],
       deepener: TRANCE_DEEPENERS[0],
@@ -215,54 +276,43 @@ describe("trance prompt", () => {
     expect(last.wayIn).toBe(TRANCE_WAYS_IN.at(-1));
     expect(last.deepener).toBe(TRANCE_DEEPENERS.at(-1));
     expect(last.thread).toBe(TRANCE_THREADS.at(-1));
-    const draws = [0.4, 0.1, 0.7];
-    const mixed = pickTranceShape(() => draws.shift()!);
-    expect(mixed.wayIn).toBe(TRANCE_WAYS_IN[3]);
-    expect(mixed.deepener).toBe(TRANCE_DEEPENERS[0]);
-    expect(mixed.thread).toBe(TRANCE_THREADS[4]);
-    const prompt = buildTranceRequestPrompt(request, { name: "Jester" }, mixed);
-    expect(prompt).toContain(`Way in (the induction's main technique, told in your own style): ${TRANCE_WAYS_IN[3]}`);
-    expect(prompt).toContain(`Deepener (how the deepener takes them down, in your own style): ${TRANCE_DEEPENERS[0]}`);
-    expect(prompt).toContain(TRANCE_THREADS[4]);
-    expect(prompt).not.toMatch(/## Earlier sessions/);
+    const prompt = buildTranceRequestPrompt(
+      tranceRequest,
+      { name: "Jester" },
+      pickTranceShape(() => 0),
+    );
+    expect(prompt).toContain(`Way in (woven into your style): ${TRANCE_WAYS_IN[0]}`);
+    expect(prompt).toContain(`Deepener (woven into your style): ${TRANCE_DEEPENERS[0]}`);
+    expect(prompt).toContain(TRANCE_THREADS[0]);
+    expect(prompt).not.toMatch(/## Earlier scripts/);
   });
 
   it("no deepener is a plain count down: that's what models fall back to on their own", () => {
     for (const deepener of TRANCE_DEEPENERS) expect(deepener).not.toMatch(/count(?:ing)? down from/i);
   });
 
-  it("lists earlier sessions with the guide so the new one goes somewhere else", () => {
+  it("lists earlier scripts with the character so the new one goes somewhere else", () => {
     const prompt = buildTranceRequestPrompt(
-      request,
+      tranceRequest,
       { name: "Jester" },
       pickTranceShape(() => 0),
-      [["The boat is moving.", "Ten."], ["The tent is quiet."]],
+      [["The boat is moving.", "Stay still."], ["The tent is quiet."]],
     );
-    expect(prompt).toMatch(/## Earlier sessions with this guide/);
-    expect(prompt).toMatch(/Session 1:\n> The boat is moving\.\n> Ten\.\nSession 2:\n> The tent is quiet\./);
+    expect(prompt).toMatch(/## Earlier scripts with this character/);
+    expect(prompt).toMatch(/Script 1:\n> The boat is moving\.\n> Stay still\.\nScript 2:\n> The tent is quiet\./);
   });
 
-  it("excerpts the first lines of each section of an earlier script", () => {
-    const lines = (["pretalk", "induction", "deepener", "suggestions", "wake"] as const).flatMap((phase) =>
-      [1, 2, 3, 4].map((n) => ({ phase, text: `${phase} ${n}` })),
-    );
-    expect(tranceSessionExcerpt(lines)).toEqual([
-      "pretalk 1",
-      "pretalk 2",
-      "induction 1",
-      "induction 2",
-      "deepener 1",
-      "deepener 2",
-      "deepener 3",
-      "suggestions 1",
-      "suggestions 2",
-      "suggestions 3",
-    ]);
+  it("excerpts representative beats/lines from an earlier script", () => {
+    const entries = Array.from({ length: 16 }, (_, index) => ({ text: `beat ${index + 1}` }));
+    const excerpt = tranceSessionExcerpt(entries);
+    expect(excerpt).toHaveLength(8);
+    expect(excerpt[0]).toBe("beat 1");
+    expect(excerpt.at(-1)).toBe("beat 16");
   });
 
-  it("puts the character, mood, idea and length in the request", () => {
+  it("puts the character, mood, idea and beat length in the request", () => {
     const prompt = buildTranceRequestPrompt(
-      request,
+      tranceRequest,
       { name: "Jester", description: "{{char}} teases {{user}}." },
       pickTranceShape(() => 0),
     );
@@ -270,35 +320,45 @@ describe("trance prompt", () => {
     expect(prompt).toMatch(/Jester teases the listener\./);
     expect(prompt).toMatch(/anxious/);
     expect(prompt).toMatch(/In their words: long day/);
-    expect(prompt).toMatch(/several things at once/);
     expect(prompt).toMatch(/lonely/);
     expect(prompt).toMatch(/a puppet in a box/);
-    expect(prompt).toMatch(/about 100 lines/);
+    expect(prompt).toMatch(/about 26 beats/);
     expect(prompt).toMatch(/Obedience/);
   });
 });
 
 describe("parseTranceReply", () => {
-  it("reads sections in order and keeps exits apart", () => {
-    const parsed = parseTranceReply(reply(), "wake");
-    expect(parsed.lines[0]).toEqual({ phase: "pretalk", text: "Hello there 1." });
-    expect(parsed.lines.at(-1)).toEqual({ phase: "wake", text: "Waking 10." });
-    expect(parsed.lines).toHaveLength(3 + 60 + 10);
+  it("parses beat blocks for scene and unwind without requiring exits, and falls back to lines when blank lines are omitted", () => {
+    const raw = "(leans closer)\nHold still.\n\nDon't look away.\n\n(soft laugh) Good.";
+    const parsed = parseTranceReply(raw, "wrap", "scene");
+    expect(parsed.beats).toHaveLength(3);
+    expect(parsed.beats[0]).toEqual({ text: "(leans closer)\nHold still." });
+    expect(parsed.exits).toEqual({ gentle: [], calm: [] });
+
+    const singleBlock = parseTranceReply("First line.\nSecond line.\nThird line.", "wrap", "unwind");
+    expect(singleBlock.beats).toEqual([{ text: "First line." }, { text: "Second line." }, { text: "Third line." }]);
+  });
+
+  it("reads trance session beats and keeps exits apart", () => {
+    const parsed = parseTranceReply(reply({ beats: 6 }), "wake", "trance");
+    expect(parsed.beats).toHaveLength(6);
+    expect(parsed.beats[0]!.text).toBe("Stay with me 1.\n(quiet beat)");
     expect(parsed.exits.gentle).toHaveLength(5);
     expect(parsed.exits.calm).toHaveLength(6);
   });
 
-  it("cleans bullets, numbers and quotes and tolerates heading variants", () => {
-    const raw = reply().replace("## induction\n", "### Induction:\n- “Look at the words.”\n2) Breathe.\n");
-    const parsed = parseTranceReply(raw, "wake");
-    const induction = parsed.lines.filter((line) => line.phase === "induction").map((line) => line.text);
-    expect(induction.slice(0, 2)).toEqual(["Look at the words.", "Breathe."]);
+  it("cleans bullets, numbers and quotes and tolerates legacy phase headings", () => {
+    const raw = reply({ beats: 4 }).replace("## session\n", "### Induction:\n- “Look at me.”\n\n2) Breathe.\n\n");
+    const parsed = parseTranceReply(raw, "wake", "trance");
+    expect(parsed.beats[0]).toEqual({ text: "Look at me.", phase: "induction" });
+    expect(parsed.beats[1]).toEqual({ text: "Breathe.", phase: "induction" });
   });
 
-  it("fails on a missing section, the wrong ending, or missing exits", () => {
-    expect(() => parseTranceReply(reply({ skip: ["## deepener"] }), "wake")).toThrow(TranceScriptParseError);
-    expect(() => parseTranceReply(reply({ ending: "sleep" }), "wake")).toThrow(/ended with sleep instead of wake/);
-    expect(() => parseTranceReply(reply({ skip: ["## exit: calm"] }), "wake")).toThrow(/no calm exit/);
+  it("fails on empty output, too few beats, or missing trance exits", () => {
+    expect(() => parseTranceReply("   ", "wrap", "scene")).toThrow(TranceScriptParseError);
+    expect(() => parseTranceReply("One beat.\n\nTwo beats.", "wrap", "scene")).toThrow(/too few beats/);
+    expect(() => parseTranceReply(reply({ skip: ["## exit: calm"] }), "wake", "trance")).toThrow(/no calm exit/);
+    expect(() => parseTranceReply(reply({ skip: ["## exit: gentle"] }), "wake", "trance")).toThrow(/no gentle exit/);
   });
 
   it("splits long lines at sentence ends only", () => {
@@ -388,44 +448,22 @@ function llmReplying(...replies: string[]) {
 }
 
 describe("generateTranceScript", () => {
-  const state = createTranceState(defaultTranceRequest());
+  const sceneState = createTranceState(defaultTranceRequest());
+  const tranceState = createTranceState({ ...defaultTranceRequest(), style: "trance", ending: "wake" });
 
-  it("writes a pressed-through session for the reader's past pace, and remembers the pace", async () => {
-    const { storage, chats } = storageFor(state);
-    const finished = (seconds: number, extra: Record<string, unknown> = {}) => ({
-      finishedBy: "completed",
-      rating: null,
-      fullyAwake: null,
-      note: "",
-      seconds,
-      at: "2026-11-12T00:00:00Z",
-      lines: 60,
-      ...extra,
-    });
-    chats.set("past", {
-      id: "past",
-      mode: "trance",
-      characterIds: ["pierrot"],
-      metadata: {
-        trance: { ...state, runs: [finished(180), finished(150), finished(600, { pace: "auto" })] },
-      },
-    });
-    const pressed = llmReplying(reply({ main: 30 }));
-    const next = await generateTranceScript({ storage, llm: pressed.llm }, "s1", { pace: "press" });
-    const prompt = (pressed.complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0]
-      .messages[1]!.content;
-    // 60 lines in 180 s and 150 s: 20 and 24 a minute, median 22; the run that moved on by itself is left out.
-    expect(prompt).toContain("about 10 minutes, so about 220 lines");
-    expect(next.script?.linesPerMinute).toBe(22);
-
-    const spoken = llmReplying(reply({ main: 30 }));
-    const aloud = await generateTranceScript({ storage, llm: spoken.llm }, "s1", { pace: "auto" });
-    expect(aloud.script?.linesPerMinute).toBe(10);
-  });
-
-  it("writes and stores the script in the character's voice", async () => {
-    const { storage, patches } = storageFor(state);
-    const { llm, complete } = llmReplying(reply({ main: 30 }));
+  it("writes a beat-based scene script with systemPrompt and without hypnosis exits", async () => {
+    const { storage, patches } = storageFor(sceneState);
+    const origGet = storage.get.bind(storage);
+    storage.get = (async (entity: StorageEntity, id: string) => {
+      if (entity === "characters" && id === "jester") {
+        return {
+          id,
+          data: { name: "Jester", description: "A clown.", system_prompt: "Always speak in sharp riddles." },
+        };
+      }
+      return origGet(entity, id);
+    }) as StorageGateway["get"];
+    const { llm, complete } = llmReplying(beatBlocks("Listen closely", 20));
     const next = await generateTranceScript({ storage, llm }, "s1", { now: () => new Date("2026-11-12T00:00:00Z") });
     expect(complete).toHaveBeenCalledOnce();
     const sent = (
@@ -433,91 +471,131 @@ describe("generateTranceScript", () => {
     )[0];
     expect(sent.connectionId).toBe("conn");
     expect(sent.messages[1]!.content).toMatch(/### Jester/);
-    expect(next.script?.lines.length).toBe(3 + 90 + 10);
+    expect(sent.messages[1]!.content).toMatch(/Voice and portrayal rules: Always speak in sharp riddles\./);
+    expect(next.script?.beats).toHaveLength(20);
+    expect(next.script?.lines).toEqual([]);
+    expect(next.script?.exits).toEqual({ gentle: [], calm: [] });
     expect(next.script?.createdAt).toBe("2026-11-12T00:00:00.000Z");
     expect(patches).toHaveLength(1);
   });
 
+  it("injects matching linked lorebook entries and degrades gracefully when lorebook lookup fails", async () => {
+    const { storage } = storageFor(createTranceState({ ...defaultTranceRequest(), idea: "Pierrot in the rafters" }));
+    const origList = storage.list.bind(storage);
+    storage.list = (async (entity: StorageEntity) => {
+      if (entity === "lorebooks") {
+        return [{ id: "lb1", name: "Circus", scope: "character", characterIds: ["jester"], enabled: true }];
+      }
+      return origList(entity);
+    }) as StorageGateway["list"];
+    storage.listLorebookEntries = (async (lorebookId: string) =>
+      lorebookId === "lb1"
+        ? [
+            {
+              id: "e1",
+              lorebookId: "lb1",
+              name: "Pierrot",
+              keys: ["pierrot"],
+              content: "Pierrot lingers quietly near the rafters.",
+              enabled: true,
+            },
+          ]
+        : []) as StorageGateway["listLorebookEntries"];
+    const { llm, complete } = llmReplying(beatBlocks("Stay still", 20));
+    await generateTranceScript({ storage, llm }, "s1");
+    const sent = (complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0];
+    expect(sent.messages[1]!.content).toMatch(/## World and lore/);
+    expect(sent.messages[1]!.content).toMatch(/Pierrot lingers quietly near the rafters\./);
+
+    // Storage failure on lorebook lookup degrades cleanly without failing script generation.
+    storage.list = (async (entity: StorageEntity) => {
+      if (entity === "lorebooks") throw new Error("lore db offline");
+      return origList(entity);
+    }) as StorageGateway["list"];
+    const fallback = llmReplying(beatBlocks("Stay still", 20));
+    await expect(generateTranceScript({ storage, llm: fallback.llm }, "s1")).resolves.toBeTruthy();
+  });
+
   it("retries once on a broken reply, then fails with what was wrong", async () => {
-    const { storage } = storageFor(state);
-    const ok = llmReplying("no headings at all", reply({ main: 30 }));
+    const { storage } = storageFor(tranceState);
+    const ok = llmReplying("no headings at all", reply({ beats: 20 }));
     await expect(generateTranceScript({ storage, llm: ok.llm }, "s1")).resolves.toBeTruthy();
     expect(ok.complete).toHaveBeenCalledTimes(2);
 
     const bad = llmReplying("nope", "still nope");
-    await expect(generateTranceScript({ storage, llm: bad.llm }, "s1")).rejects.toThrow(/no induction section/);
+    await expect(generateTranceScript({ storage, llm: bad.llm }, "s1")).rejects.toThrow(/no gentle exit/);
   });
 
   it("asks again when far too short and keeps the longer script", async () => {
-    const { storage } = storageFor(state);
-    const { llm, complete } = llmReplying(reply({ main: 5 }), reply({ main: 30 }));
+    const { storage } = storageFor(tranceState);
+    const { llm, complete } = llmReplying(reply({ beats: 5 }), reply({ beats: 24 }));
     const next = await generateTranceScript({ storage, llm }, "s1", { random: () => 0.5 });
     expect(complete).toHaveBeenCalledTimes(2);
-    expect(next.script?.lines.length).toBe(3 + 90 + 10);
-    // The retry keeps the same way in, deepener and thread as the first try.
+    expect(next.script?.beats).toHaveLength(24);
     const shapes = complete.mock.calls.map(
       (call) =>
         (call as unknown as [{ messages: Array<{ content: string }> }])[0].messages[1]!.content.match(
           /Way in [^\n]*\n[^\n]*\n[^\n]*/,
         )?.[0],
     );
-    expect(shapes[0]).toContain(TRANCE_WAYS_IN[4]);
-    expect(shapes[0]).toContain(TRANCE_DEEPENERS[3]);
-    expect(shapes[0]).toContain(TRANCE_THREADS[3]);
+    expect(shapes[0]).toContain(TRANCE_WAYS_IN[3]);
+    expect(shapes[0]).toContain(TRANCE_DEEPENERS[2]);
+    expect(shapes[0]).toContain(TRANCE_THREADS[2]);
     expect(shapes[1]).toBe(shapes[0]);
   });
 
-  it("shows the writer this guide's latest earlier scripts, so a new one doesn't repeat them", async () => {
+  it("shows the writer this character's latest earlier scripts, so a new one doesn't repeat them", async () => {
     const script = (first: string, createdAt: string) => ({
-      lines: [{ phase: "pretalk" as const, text: first }],
+      beats: [{ text: first }],
+      lines: [],
       exits: { gentle: [], calm: [] },
       connectionId: "conn",
       createdAt,
     });
-    const own = { ...state, script: script("This session, first try.", "2026-11-12T05:00:00Z") };
+    const own = { ...sceneState, script: script("This session, first try.", "2026-11-12T05:00:00Z") };
     const { storage, chats } = storageFor(own);
-    const trance = (id: string, characterIds: string[], first: string | null, createdAt = "2026-11-10T00:00:00Z") =>
+    const other = (id: string, characterIds: string[], first: string | null, createdAt = "2026-11-10T00:00:00Z") =>
       chats.set(id, {
         id,
         mode: "trance",
         characterIds,
-        metadata: { trance: { ...state, script: first ? script(first, createdAt) : null } },
+        metadata: { trance: { ...sceneState, script: first ? script(first, createdAt) : null } },
       });
-    trance("old", ["jester"], "Oldest.", "2026-11-01T00:00:00Z");
-    trance("new", ["jester"], "Newest other.", "2026-11-11T00:00:00Z");
-    trance("mid", ["jester"], "Middle.", "2026-11-05T00:00:00Z");
-    trance("someone-else", ["pierrot"], "Not this guide.");
-    trance("unwritten", ["jester"], null);
+    other("old", ["jester"], "Oldest.", "2026-11-01T00:00:00Z");
+    other("new", ["jester"], "Newest other.", "2026-11-11T00:00:00Z");
+    other("mid", ["jester"], "Middle.", "2026-11-05T00:00:00Z");
+    other("someone-else", ["pierrot"], "Not this guide.");
+    other("unwritten", ["jester"], null);
     chats.set("chat", { id: "chat", mode: "conversation", characterIds: ["jester"], metadata: {} });
 
-    const { llm, complete } = llmReplying(reply({ main: 30 }));
+    const { llm, complete } = llmReplying(beatBlocks("Fresh beat", 20));
     await generateTranceScript({ storage, llm }, "s1");
     const sent = (complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0];
-    const earlier = sent.messages[1]!.content.split("## Earlier sessions with this guide")[1] ?? "";
+    const earlier = sent.messages[1]!.content.split("## Earlier scripts with this character")[1] ?? "";
     expect(earlier).toMatch(
-      /Session 1:\n> This session, first try\.\nSession 2:\n> Newest other\.\nSession 3:\n> Middle\./,
+      /Script 1:\n> This session, first try\.\nScript 2:\n> Newest other\.\nScript 3:\n> Middle\./,
     );
     expect(earlier).not.toMatch(/Oldest|Not this guide/);
   });
 
-  it("leaves the earlier-sessions part out for a first session with this guide", async () => {
-    const { storage } = storageFor(state);
-    const { llm, complete } = llmReplying(reply({ main: 30 }));
+  it("leaves the earlier-scripts part out for a first script with this character", async () => {
+    const { storage } = storageFor(sceneState);
+    const { llm, complete } = llmReplying(beatBlocks("First", 20));
     await generateTranceScript({ storage, llm }, "s1");
     const sent = (complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0];
-    expect(sent.messages[1]!.content).not.toMatch(/Earlier sessions/);
+    expect(sent.messages[1]!.content).not.toMatch(/Earlier scripts/);
   });
 
-  it("keeps a short script when the retry is no better, showing its real length", async () => {
-    const { storage } = storageFor(state);
-    const { llm } = llmReplying(reply({ main: 5 }), "broken");
+  it("keeps a short script when the retry fails to parse", async () => {
+    const { storage } = storageFor(tranceState);
+    const { llm } = llmReplying(reply({ beats: 5 }), "broken");
     const next = await generateTranceScript({ storage, llm }, "s1");
-    expect(next.script?.lines.length).toBe(3 + 15 + 10);
+    expect(next.script?.beats).toHaveLength(5);
   });
 
   it("says what's missing before calling the model", async () => {
-    const noConnection = storageFor(state, { connectionId: null });
-    const noCharacter = storageFor(state, { characterIds: [] });
+    const noConnection = storageFor(sceneState, { connectionId: null });
+    const noCharacter = storageFor(sceneState, { characterIds: [] });
     const { llm, complete } = llmReplying();
     await expect(generateTranceScript({ storage: noConnection.storage, llm }, "s1")).rejects.toThrow(
       /model connection/,
@@ -527,13 +605,13 @@ describe("generateTranceScript", () => {
   });
 
   it("drops the reply when stopped", async () => {
-    const { storage, patches } = storageFor(state);
+    const { storage, patches } = storageFor(sceneState);
     const controller = new AbortController();
     const llm = {
       complete: vi.fn(
         () =>
           new Promise<string>((resolve) => {
-            setTimeout(() => resolve(reply()), 10);
+            setTimeout(() => resolve(beatBlocks("Wait", 20)), 10);
           }),
       ),
     } as unknown as LlmGateway;
@@ -565,7 +643,7 @@ describe("saving requests and runs", () => {
     expect(saved.runs).toHaveLength(1);
     expect(chats.get("s1")!.connectionId).toBe("other");
     expect(chats.get("s1")!.characterIds).toEqual(["jester"]);
-    expect(chats.get("s1")!.name).toBe("Jester - Trance");
+    expect(chats.get("s1")!.name).toBe("Jester - Script");
   });
 
   it("leaves a name the person chose", async () => {
@@ -700,6 +778,7 @@ describe("session ideas", () => {
   it("previews exactly the chosen settings whatever the model wrote", () => {
     const exact = {
       ...defaultTranceRequest(),
+      style: "trance" as const,
       type: "kinky" as const,
       features: ["obedience" as const],
       minutes: 30 as const,
@@ -708,7 +787,7 @@ describe("session ideas", () => {
       ...input,
       exact,
     });
-    expect(preview!.request).toMatchObject({ type: "kinky", features: ["obedience"], minutes: 30 });
+    expect(preview!.request).toMatchObject({ style: "trance", type: "kinky", features: ["obedience"], minutes: 30 });
     expect(preview!.request.pitch?.title).toBe("The Quiet Box");
   });
 
@@ -734,9 +813,8 @@ describe("session ideas", () => {
       { name: "Jester" },
       pickTranceShape(() => 0),
     );
-    expect(prompt).toMatch(/## The session they picked/);
+    expect(prompt).toMatch(/## The opening they picked/);
     expect(prompt).toMatch(/Title: The Quiet Box/);
-    expect(prompt).toMatch(/word for word/);
     expect(prompt).toMatch(/You're reading this\./);
   });
 });
@@ -787,7 +865,7 @@ describe("sharing a session", () => {
     expect(state.runs).toEqual([]);
     expect(state.script?.connectionId).toBeNull();
     expect(chats.get("s1")!.characterIds).toEqual(["my-jester"]);
-    expect(chats.get("s1")!.name).toBe("Jester - Trance");
+    expect(chats.get("s1")!.name).toBe("Jester - Script");
     expect(readTranceState(chats.get("s1")!.metadata)?.guideName).toBe("Jester");
   });
 
@@ -805,9 +883,61 @@ describe("sharing a session", () => {
     ).rejects.toThrow("already has settings");
   });
 
-  it("explains files that aren't shared trances", () => {
+  it("explains files that aren't shared trances and supports beat-based shares", () => {
     expect(() => parseTranceShare({ type: "marinara_character" })).toThrow("isn't a shared trance");
     expect(() => parseTranceShare({ type: "de-koi-trance", version: 2 })).toThrow("newer De-Koi");
     expect(() => parseTranceShare({ type: "de-koi-trance", version: 1, script: { lines: [] } })).toThrow("no lines");
+
+    const beatState: TranceState = {
+      ...createTranceState(defaultTranceRequest()),
+      script: {
+        beats: [{ text: "(leans in) Hold still." }, { text: "Good." }],
+        lines: [],
+        exits: { gentle: [], calm: [] },
+        connectionId: "conn",
+        createdAt: "2026-12-27T00:00:00Z",
+      },
+    };
+    const exported = buildTranceShare(beatState, "Harlequin", new Date("2026-12-27T01:00:00Z"));
+    const imported = parseTranceShare(JSON.parse(JSON.stringify(exported)));
+    expect(imported.script.beats).toEqual([{ text: "(leans in) Hold still." }, { text: "Good." }]);
+    expect(imported.script.lines).toEqual([]);
+
+    // Raw De-Koi 1.15.0 .trance.json share (no request.style, no script.beats) imports cleanly as trance.
+    const legacy115 = parseTranceShare({
+      type: "de-koi-trance",
+      version: 1,
+      exportedAt: "2026-12-24T00:00:00Z",
+      guideName: "Harlequin",
+      request: { type: "kinky", category: "fantasy", features: ["obedience"], minutes: 20, ending: "sleep" },
+      script: {
+        lines: [{ phase: "pretalk", text: "Come here." }],
+        exits: { gentle: ["Up."], calm: ["Safe."] },
+        createdAt: "2026-12-24T00:00:00Z",
+      },
+    });
+    expect(legacy115.request.style).toBe("trance");
+    expect(legacy115.request.features).toEqual(["obedience"]);
+    expect(legacy115.script.lines).toEqual([{ phase: "pretalk", text: "Come here." }]);
+  });
+
+  it("extracts transcript lines from both beat-based and legacy line-based scripts", () => {
+    const beatLines = tranceSessionLines(
+      {
+        trance: {
+          request: defaultTranceRequest(),
+          script: {
+            beats: [{ text: "First beat." }, { text: "Second beat." }],
+            lines: [],
+            exits: { gentle: [], calm: [] },
+          },
+          runs: [],
+        },
+      },
+      { guide: "Harlequin", listener: "Reader" },
+    );
+    expect(beatLines).toEqual([
+      { role: "assistant", name: "Harlequin", content: "First beat.\n\nSecond beat.", note: false },
+    ]);
   });
 });

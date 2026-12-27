@@ -55,11 +55,11 @@ async function draftFromChat(
   if (!isRecord(chat)) throw userFacingError("That chat is no longer here.");
   const mode = readString(chat.mode).trim();
   if (!TRANCE_SOURCE_MODES.has(mode))
-    throw userFacingError("Only chats, roleplays and fics can be turned into a trance.");
+    throw userFacingError("Only chats, roleplays and fics can be turned into a script.");
   const ids = characterIds(chat);
   const wanted = input.characterId?.trim();
   const guideId = wanted && ids.includes(wanted) ? wanted : ids[0];
-  if (!guideId) throw userFacingError("This chat has no character to guide a trance.");
+  if (!guideId) throw userFacingError("This chat has no character to guide a script.");
 
   const connectionId = await sourceConnectionId(deps.storage, chat);
   const pitches = await suggestTrancePitches(
@@ -89,7 +89,7 @@ export async function startTranceFromChat(
   const draft = await draftFromChat(deps, input, options.signal);
   return deps.storage.create<JsonRecord>("chats", {
     // An app-made name, so it keeps following the guide if they change it on the form.
-    name: draft.guideName ? `${draft.guideName} - Trance` : "New Trance",
+    name: draft.guideName ? `${draft.guideName} - Script` : "New Script",
     mode: "trance",
     characterIds: [draft.guideId],
     groupId: null,
@@ -114,14 +114,14 @@ export async function baseTranceOnChat(
   const session = await deps.storage.get<JsonRecord>("chats", input.tranceChatId);
   if (!isRecord(session) || readString(session.mode) !== "trance") throw userFacingError("This session is gone.");
   if (readTranceState(parseRecord(session.metadata))) {
-    throw userFacingError("This session already has settings. Start a new trance to base one on a chat.");
+    throw userFacingError("This session already has settings. Start a new script to base one on a chat.");
   }
   const draft = await draftFromChat(deps, input, options.signal);
   await deps.storage.update("chats", input.tranceChatId, {
     characterIds: [draft.guideId],
     connectionId: draft.connectionId,
     ...(draft.guideName && isAppMadeTranceName(readString(session.name))
-      ? { name: `${draft.guideName} - Trance` }
+      ? { name: `${draft.guideName} - Script` }
       : {}),
   });
   await deps.storage.patchChatMetadata(input.tranceChatId, draft.metadata);

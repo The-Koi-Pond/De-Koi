@@ -41,9 +41,8 @@ export const CHAT_MODES: Record<ChatMode, ChatModeDefinition> = {
   },
   trance: {
     id: "trance",
-    name: "Trance",
-    description:
-      "A hypnosis session in a character's voice: pick the feel and length, then read it one line at a time.",
+    name: "Scripts",
+    description: "Direct-to-you character scripts: scenes, wind-downs, or trance, read beat by beat.",
     icon: "🌀",
     defaultAgents: [],
   },
