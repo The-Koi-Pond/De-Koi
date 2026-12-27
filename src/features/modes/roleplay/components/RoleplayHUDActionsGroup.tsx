@@ -11,7 +11,7 @@ import type { Message } from "../../../../engine/contracts/types/chat";
 const ACTIONS_DROPDOWN_WIDTH_PX = 288;
 
 const RoleplayHUDActionsMenu = lazy(async () =>
-  import("./RoleplayHUDActionsMenu").then((module) => ({ default: module.RoleplayHUDActionsMenu })),
+  import("./roleplay-hud-actions-menu").then((module) => ({ default: module.RoleplayHUDActionsMenu })),
 );
 
 function DeferredActionsFallback({ isAgentProcessing }: { isAgentProcessing: boolean }) {
