@@ -13,8 +13,7 @@ const MODE_LINES: Record<HomeMode, string> = {
   conversation: "Conversation: chat with characters like you're texting them. Or with the model itself!",
   roleplay: "Roleplay: you play a part, the AI plays everyone else, and a story happens. My favourite!",
   fanfic: "Fanfic: pick the fandom, ships and tropes, then read your story chapter by chapter.",
-  trance:
-    "Trance: a hypnosis session in a character's voice. Pick the feel and length, then just read along, one line at a time.",
+  trance: "Scripts: direct-to-you character scripts — scenes, slow wind-downs, or trance, read beat by beat.",
 };
 
 const NEXT_STEP_LINES: Record<HomeSuggestionDestination, string> = {

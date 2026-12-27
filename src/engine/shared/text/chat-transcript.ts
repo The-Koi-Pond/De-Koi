@@ -60,13 +60,15 @@ export function fitTranscript(lines: readonly TranscriptLine[], maxChars: number
 export function tranceSessionLines(metadata: unknown, names: { guide: string; listener: string }): TranscriptLine[] {
   const trance = parseRecord(parseRecord(metadata).trance);
   const request = parseRecord(trance.request);
-  const script = Array.isArray(parseRecord(trance.script).lines) ? (parseRecord(trance.script).lines as unknown[]) : [];
+  const rawScript = parseRecord(trance.script);
+  const rawBeats = Array.isArray(rawScript.beats) && rawScript.beats.length > 0 ? (rawScript.beats as unknown[]) : null;
+  const entries = rawBeats ?? (Array.isArray(rawScript.lines) ? (rawScript.lines as unknown[]) : []);
   const parts: Array<{ phase: string; text: string[] }> = [];
-  for (const raw of script) {
-    const line = parseRecord(raw);
-    const text = readString(line.text).trim();
+  for (const raw of entries) {
+    const item = parseRecord(raw);
+    const text = readString(item.text).trim();
     if (!text) continue;
-    const phase = readString(line.phase);
+    const phase = readString(item.phase);
     if (parts.at(-1)?.phase === phase) parts.at(-1)!.text.push(text);
     else parts.push({ phase, text: [text] });
   }
@@ -89,7 +91,13 @@ export function tranceSessionLines(metadata: unknown, names: { guide: string; li
   return [
     ...(about ? [say("narrator", "The session", about)] : []),
     ...(felt ? [say("user", names.listener, `(Before the session, how I feel) ${felt}`)] : []),
-    ...parts.map((part) => say("assistant", `${names.guide} (${part.phase})`, part.text.join(" "))),
+    ...parts.map((part) =>
+      say(
+        "assistant",
+        part.phase ? `${names.guide} (${part.phase})` : names.guide,
+        part.text.join(rawBeats ? "\n\n" : " "),
+      ),
+    ),
     ...(after.length > 0 ? [say("user", names.listener, `(After the session) I ${after.join("; ")}.`)] : []),
   ];
 }

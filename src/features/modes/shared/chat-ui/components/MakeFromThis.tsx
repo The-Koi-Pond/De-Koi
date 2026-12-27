@@ -121,7 +121,7 @@ export function MakeFromThisOptions({
       )}
       {trance.drafting && (
         <Working
-          text={trance.drafting === source.id ? "Reading this and thinking up trance ideas…" : "Making a trance…"}
+          text={trance.drafting === source.id ? "Reading this and thinking up script ideas…" : "Making a script…"}
           onStop={trance.stop}
         />
       )}
@@ -163,11 +163,11 @@ export function MakeFromThisOptions({
       {TRANCE_SOURCE_MODES.has(source.mode) && (
         <Option
           icon={<Orbit size="1.1rem" aria-hidden="true" />}
-          title={whoName ? `A trance with ${whoName}` : "A trance"}
+          title={whoName ? `A script with ${whoName}` : "A script"}
           detail={
             ids.length === 0
-              ? "Add a character first: a trance needs someone to guide it."
-              : "A hypnosis session built from what happened here. It opens on three ideas; nothing is written until you pick one."
+              ? "Add a character first: a script needs someone to speak."
+              : "A direct-to-you script built from what happened here. It opens on three ideas; nothing is written until you pick one."
           }
           disabled={busy || ids.length === 0}
           onClick={() => void trance.start(source.id, whoId)}

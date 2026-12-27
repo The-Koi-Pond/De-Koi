@@ -5,6 +5,9 @@ import type { CustomNotificationSound, NotificationSoundId } from "../../lib/not
 import type { CustomTextBlipSound, TextBlipMode } from "../../lib/text-blip-sound";
 import type { ImageStyleProfileSettings } from "../../../engine/generation/image-style-profile-settings";
 
+export const TRANCE_VIEW_MODES = ["progressive", "full", "focus"] as const;
+export type TranceViewMode = (typeof TRANCE_VIEW_MODES)[number];
+
 export const TRANCE_BACKDROPS = ["drift", "breathe", "spiral", "plain"] as const;
 export type TranceBackdrop = (typeof TRANCE_BACKDROPS)[number];
 
@@ -533,6 +536,8 @@ export interface UIState {
   weatherEffects: boolean;
   /** Roleplay scene sound: an ambient bed and sound effects made by ElevenLabs. Off by default (it costs credits). */
   roleplaySceneSound: boolean;
+  /** How a script is displayed in the player: progressive beat reveal (default), full script, or single-beat focus. */
+  tranceViewMode: TranceViewMode;
   /** What moves behind a trance session's lines. */
   tranceBackdrop: TranceBackdrop;
   /** Whether a trance session is read aloud, and whether it moves on by itself (eyes closed). Off by default (it costs credits). */
@@ -725,6 +730,7 @@ export interface UIState {
   setEnterToSendConvo: (v: boolean) => void;
   setWeatherEffects: (v: boolean) => void;
   setRoleplaySceneSound: (v: boolean) => void;
+  setTranceViewMode: (v: TranceViewMode) => void;
   setTranceBackdrop: (v: TranceBackdrop) => void;
   setTranceVoice: (v: TranceVoiceMode) => void;
   setTrancePace: (v: TrancePace) => void;

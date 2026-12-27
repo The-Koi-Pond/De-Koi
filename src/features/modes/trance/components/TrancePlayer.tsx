@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { AudioLines, LifeBuoy, Pause, Play, Volume2, VolumeX } from "lucide-react";
+import { AudioLines, LifeBuoy, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
 import type {
   TranceAfter,
+  TranceBeat,
   TranceEnding,
   TranceFinish,
-  TranceLine,
   TrancePhase,
   TranceScript,
+  TranceStyle,
 } from "../../../../engine/contracts/types/trance";
+import {
+  beatSpokenText,
+  isPauseOnlyBeat,
+  parseBeatSegments,
+  scriptBeats,
+  scriptHasExits,
+} from "../../../../engine/modes/trance/beats";
 import { TRANCE_NOTE_LIMIT } from "../../../../engine/modes/trance/request";
 import { TRANCE_STOP_LINE, tranceButtonLabel, type TranceButtonStyle } from "../../../../engine/modes/trance/session";
 import { cn } from "../../../../shared/lib/utils";
@@ -15,6 +23,7 @@ import type {
   TranceAmbience,
   TranceBackdrop as TranceBackdropKind,
   TrancePace,
+  TranceViewMode,
   TranceVoiceMode,
 } from "../../../../shared/stores/ui/model";
 import { useTranceAmbience } from "../hooks/use-trance-ambience";
@@ -29,11 +38,10 @@ type Track = "main" | "gentle" | "calm" | "stop" | "realert";
 interface PlayerLine {
   text: string;
   button: string;
-  /** Main session lines only: the part of the session the line is in. */
+  /** Main session beats only: the part of a Trance-style session the beat is in. */
   phase?: TrancePhase;
 }
 
-/** Moving on by itself: the quiet after a line is spoken (or read) before the next one starts. Longer while going deep. */
 const PAUSE_AFTER_MS: Record<TrancePhase | "exit", number> = {
   pretalk: 900,
   induction: 1400,
@@ -45,9 +53,7 @@ const PAUSE_AFTER_MS: Record<TrancePhase | "exit", number> = {
 };
 
 const FADE_MS = 900;
-/** How long a finished line takes to sink away. */
 const LEAVE_MS = 900;
-/** The new line waits this long before fading in, while the old one is already going. */
 const LINE_IN_DELAY_MS = 450;
 
 const SCREEN_PROBLEM_TEXT: Record<KeepScreenOnProblem, string> = {
@@ -56,7 +62,6 @@ const SCREEN_PROBLEM_TEXT: Record<KeepScreenOnProblem, string> = {
   refused: "Your screen may turn off by itself: the device wouldn't keep it on (battery saver?).",
 };
 
-/** Moving on by itself without a voice: time to read a line slowly, before the pause after it. */
 const READ_BASE_MS = 1200;
 const READ_MS_PER_WORD = 350;
 
@@ -65,12 +70,15 @@ function tranceReadingMs(text: string): number {
   return READ_BASE_MS + words * READ_MS_PER_WORD;
 }
 
-/** The ways out are bright this long at the start so people see where they are; after that, only when the pointer is near. */
 const CONTROLS_INTRO_MS = 6000;
-/** How close (px) the pointer comes to the ways out before they brighten. */
 const CONTROLS_NEAR_PX = 160;
 
-/** True while the pointer is within `radius` px of a button inside the element (as of the last pointer move or tap). */
+const VIEW_MODE_LABELS: Record<TranceViewMode, string> = {
+  progressive: "Progressive",
+  full: "Full script",
+  focus: "Focus",
+};
+
 function usePointerNear(ref: { current: HTMLElement | null }, radius: number): boolean {
   const [near, setNear] = useState(false);
   useEffect(() => {
@@ -104,17 +112,19 @@ function exitLines(lines: readonly string[], lastWord: string, style: TranceButt
   });
 }
 
-function mainLines(lines: readonly TranceLine[], ending: TranceEnding, style: TranceButtonStyle): PlayerLine[] {
+function mainBeats(beats: readonly TranceBeat[], ending: TranceEnding, style: TranceButtonStyle): PlayerLine[] {
   let previous: string | null = null;
-  return lines.map((line, index) => {
-    const last = index === lines.length - 1;
+  return beats.map((beat, index) => {
+    const last = index === beats.length - 1;
     const button = last
       ? ending === "wake"
         ? "I'm awake"
-        : "Goodnight"
-      : tranceButtonLabel(line.phase, line.text, previous, style);
+        : ending === "sleep"
+          ? "Goodnight"
+          : "Done"
+      : tranceButtonLabel(beat.phase ?? "suggestions", beat.text, previous, style);
     previous = button;
-    return { text: line.text, button, phase: line.phase };
+    return { text: beat.text, button, phase: beat.phase };
   });
 }
 
@@ -122,10 +132,6 @@ function prefersLessMotion(): boolean {
   return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 
-/**
- * Fades an element in whenever `key` changes; skipped for people who asked for less motion. With no `to` keyframe it
- * ends at the element's own opacity, so a dimmed line stays dimmed.
- */
 function useFadeIn<T extends HTMLElement>(key: string, keyframes: Keyframe[], options: KeyframeAnimationOptions) {
   const ref = useRef<T | null>(null);
   const settings = useRef({ keyframes, options });
@@ -142,24 +148,43 @@ const LINE_IN: Keyframe[] = [
   { opacity: 0, transform: "translateY(0.35em)" },
   { opacity: 1, transform: "translateY(0)" },
 ];
-// The new line starts as the old one is already sinking away, so the two never sit sharp on top of each other.
 const LINE_IN_OPTIONS: KeyframeAnimationOptions = {
   duration: FADE_MS,
   delay: LINE_IN_DELAY_MS,
   easing: "ease-out",
   fill: "backwards",
 };
+const PROGRESSIVE_IN_OPTIONS: KeyframeAnimationOptions = {
+  duration: 450,
+  easing: "ease-out",
+  fill: "backwards",
+};
 const EARLIER_IN: Keyframe[] = [{ opacity: 0 }];
 const EARLIER_IN_OPTIONS: KeyframeAnimationOptions = { duration: LEAVE_MS, easing: "ease-in-out" };
-// The finished line sinks back into the dark: smaller, softer, then gone.
 const LINE_OUT: Keyframe[] = [
   { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0)" },
-  // Mostly gone before the new line starts to show, so the two are never readable on top of each other.
   { opacity: 0.12, offset: 0.5 },
   { opacity: 0, transform: "translateY(-0.5em) scale(0.92)", filter: "blur(4px)" },
 ];
 
-/** The line that was just left, drawn over the new one while it sinks away. Gone when its fade ends. */
+/** Renders a beat's text with parenthetical stage cues visually dimmed and italicized. */
+function BeatText({ text }: { text: string }) {
+  const segments = parseBeatSegments(text);
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.kind === "cue" ? (
+          <span key={index} data-cue="true" className="italic opacity-60">
+            {segment.text}
+          </span>
+        ) : (
+          <span key={index}>{segment.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
 function LeavingLine({ text, style, onDone }: { text: string; style?: CSSProperties; onDone: () => void }) {
   const ref = useRef<HTMLParagraphElement | null>(null);
   const done = useRef(onDone);
@@ -178,10 +203,10 @@ function LeavingLine({ text, style, onDone }: { text: string; style?: CSSPropert
       <p
         ref={ref}
         data-testid="trance-leaving-line"
-        className="trance-line max-w-3xl text-[clamp(1.6rem,4.6vmin,3.25rem)] font-medium leading-snug"
+        className="trance-line max-w-3xl whitespace-pre-line text-[clamp(1.6rem,4.6vmin,3.25rem)] font-medium leading-snug"
         style={style}
       >
-        {text}
+        <BeatText text={text} />
       </p>
     </div>
   );
@@ -288,7 +313,6 @@ function AfterCheck({
   );
 }
 
-/** The guide's name in the card's name colour, as a gradient when the card has one. */
 function guideNameStyle(colors: TranceCharacterColors): CSSProperties {
   if (!colors.name) return { color: colors.words };
   if (!colors.name.includes("gradient(")) return { color: colors.name };
@@ -307,6 +331,11 @@ export function TrancePlayer({
   saving,
   saveError,
   onFinish,
+  onClose,
+  style,
+  viewMode: controlledViewMode = "progressive",
+  onViewModeChange,
+  onVoiceModeChange,
   backdrop = "plain",
   voiceMode = "off",
   pace = "press",
@@ -322,39 +351,61 @@ export function TrancePlayer({
   saving: boolean;
   saveError: string | null;
   onFinish: (after: TranceAfter) => void;
+  /** Called when closing a non-trance script directly (no hypnosis exit/after-check). */
+  onClose?: () => void;
+  style?: TranceStyle;
+  viewMode?: TranceViewMode;
+  onViewModeChange?: (mode: TranceViewMode) => void;
+  onVoiceModeChange?: (mode: TranceVoiceMode) => void;
   backdrop?: TranceBackdropKind;
   voiceMode?: TranceVoiceMode;
-  /** "auto" moves on by itself; eyes closed with a working voice always does. */
   pace?: TrancePace;
   buttonWords?: TranceButtonStyle;
   characterId?: string | null;
   characterName?: string;
-  /** The guide's colours; null keeps the session's own. */
   colors?: TranceCharacterColors | null;
-  /** The sound underneath: picked from the script, a fixed one, or none. */
   ambience?: TranceAmbience;
   ambienceVolume?: number;
 }) {
+  const [localViewMode, setLocalViewMode] = useState<TranceViewMode>(controlledViewMode);
+  useEffect(() => {
+    setLocalViewMode(controlledViewMode);
+  }, [controlledViewMode]);
+  const activeViewMode = onViewModeChange ? controlledViewMode : localViewMode;
+  const setViewMode = useCallback(
+    (next: TranceViewMode) => {
+      setLocalViewMode(next);
+      onViewModeChange?.(next);
+    },
+    [onViewModeChange],
+  );
+
+  // Trance-style scripts and legacy line-based scripts keep the hypnosis exit menu & after-check.
+  const isLegacyLineScript = (!script.beats || script.beats.length === 0) && script.lines.length > 0;
+  const useHypnosisExits = scriptHasExits(script) || style === "trance" || isLegacyLineScript;
+
   const [track, setTrack] = useState<Track>("main");
   const [index, setIndex] = useState(0);
   const [finishedBy, setFinishedBy] = useState<TranceFinish | null>(null);
   const [sleeping, setSleeping] = useState(false);
   const [realerted, setRealerted] = useState(false);
-  // Start of the run and the moment it ended, for how long the session really took.
   const startedAt = useRef(Date.now());
   const endedAt = useRef<number | null>(null);
   const [exitMenuOpen, setExitMenuOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const activeBeatRef = useRef<HTMLParagraphElement | null>(null);
   const [paused, setPaused] = useState(false);
-  const voice = useTranceVoice({ enabled: voiceMode !== "off" && !muted, characterId, characterName });
-  // Eyes closed needs the voice to carry it; "On its own" works with or without one.
-  const eyesClosed = voiceMode === "eyes-closed" && voice.active && !voice.error;
-  const movesOnItsOwn = pace === "auto" || eyesClosed;
+  const isFullView = activeViewMode === "full" && track === "main";
+  const voice = useTranceVoice({
+    enabled: voiceMode !== "off" && !muted && !isFullView,
+    characterId,
+    characterName,
+  });
+  const eyesClosed = voiceMode === "eyes-closed" && voice.active && !voice.error && !isFullView;
+  const movesOnItsOwn = (pace === "auto" || eyesClosed) && !isFullView;
   const handsFree = movesOnItsOwn && !paused;
-  // A working voice decides when a line is done; otherwise a reading timer does.
-  const speechCarries = voice.active && !voice.error;
-  // Whether any of this run moved on by itself or was spoken: only silently pressed runs measure reading speed.
+  const speechCarries = voice.active && !voice.error && !isFullView;
   const movedOnItsOwn = useRef(false);
   useEffect(() => {
     if (movesOnItsOwn || speechCarries) movedOnItsOwn.current = true;
@@ -369,11 +420,10 @@ export function TrancePlayer({
 
   const tracks = useMemo<Record<Track, PlayerLine[]>>(() => {
     const stop: PlayerLine[] = [{ text: TRANCE_STOP_LINE, button: "I'm back" }];
-    // A saved script always has both exits; one without them (older or edited data) still gets a way out.
-    const exit = (lines: readonly string[], lastWord: string) =>
-      lines.length ? exitLines(lines, lastWord, buttonWords) : stop;
+    const exit = (items: readonly string[], lastWord: string) =>
+      items.length ? exitLines(items, lastWord, buttonWords) : stop;
     return {
-      main: mainLines(script.lines, ending, buttonWords),
+      main: mainBeats(scriptBeats(script), ending, buttonWords),
       gentle: exit(script.exits.gentle, "I'm awake"),
       calm: exit(script.exits.calm, "I'm okay"),
       stop,
@@ -383,27 +433,22 @@ export function TrancePlayer({
   const lines = tracks[track];
   const line = lines[Math.min(index, lines.length - 1)]!;
   const previousLine = index > 0 ? lines[index - 1] : null;
-  const showingAfter = finishedBy !== null && !sleeping && track !== "realert";
+  const showingAfter = finishedBy !== null && !sleeping && track !== "realert" && useHypnosisExits;
   const lineKey = `${track}:${index}`;
   const fadeRef = useFadeIn<HTMLParagraphElement>(lineKey, LINE_IN, LINE_IN_OPTIONS);
+  const progressiveFadeRef = useFadeIn<HTMLParagraphElement>(lineKey, LINE_IN, PROGRESSIVE_IN_OPTIONS);
   const earlierRef = useFadeIn<HTMLParagraphElement>(lineKey, EARLIER_IN, EARLIER_IN_OPTIONS);
-  // The line on screen and the one sinking away after it. Set while rendering, so the old line never blinks out for a
-  // frame between the two.
   const [shownLine, setShownLine] = useState({ key: lineKey, text: line.text });
   const [leavingLine, setLeavingLine] = useState<{ key: string; text: string } | null>(null);
   if (shownLine.key !== lineKey) {
     setShownLine({ key: lineKey, text: line.text });
     const canFade = typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.animate === "function";
-    setLeavingLine(canFade && !prefersLessMotion() ? shownLine : null);
+    setLeavingLine(activeViewMode === "focus" && canFade && !prefersLessMotion() ? shownLine : null);
   }
   const clearLeaving = useCallback(() => setLeavingLine(null), []);
-  // Moving on by itself, nobody touches the device, so the screen is kept on. Pausing, the after-check and the dark
-  // sleep screen let it turn off again.
   const screenProblem = useKeepScreenOn(handsFree && !showingAfter && !sleeping);
   const soundscape = useMemo(() => tranceSoundscapeFor(ambience, script), [ambience, script]);
   const [soundOff, setSoundOff] = useState(false);
-  // The sound plays through the session and the ways out, drifts away on the sleep screen, and stops for "Just stop"
-  // and the after-check.
   const ambienceMode = soundOff || showingAfter || track === "stop" ? "off" : sleeping ? "sleep" : "on";
   const sound = useTranceAmbience({ soundscape, volume: ambienceVolume, mode: ambienceMode });
 
@@ -413,6 +458,23 @@ export function TrancePlayer({
     setIndex(0);
   }, []);
 
+  const finishDirect = useCallback(
+    (how: TranceFinish) => {
+      endedAt.current = Date.now();
+      onFinish({
+        finishedBy: how,
+        rating: null,
+        fullyAwake: null,
+        note: "",
+        seconds: Math.round(((endedAt.current ?? Date.now()) - startedAt.current) / 1000),
+        pace: movedOnItsOwn.current ? "auto" : "press",
+        ...(how === "completed" ? { lines: tracks.main.length } : {}),
+        at: new Date().toISOString(),
+      });
+    },
+    [onFinish, tracks.main.length],
+  );
+
   const advance = useCallback(() => {
     if (index < lines.length - 1) {
       setIndex(index + 1);
@@ -420,8 +482,16 @@ export function TrancePlayer({
     }
     if (track === "main") {
       endedAt.current = Date.now();
+      if (ending === "sleep") {
+        setFinishedBy("completed");
+        setSleeping(true);
+        return;
+      }
+      if (!useHypnosisExits) {
+        finishDirect("completed");
+        return;
+      }
       setFinishedBy("completed");
-      if (ending === "sleep") setSleeping(true);
       return;
     }
     if (track === "realert") {
@@ -431,7 +501,7 @@ export function TrancePlayer({
     }
     endedAt.current = Date.now();
     setFinishedBy(track === "gentle" ? "gentle" : track === "calm" ? "calm" : "stop");
-  }, [ending, index, lines.length, track]);
+  }, [ending, finishDirect, index, lines.length, track, useHypnosisExits]);
 
   const leaveVia = useCallback(
     (exit: "gentle" | "calm" | "stop") => {
@@ -443,7 +513,7 @@ export function TrancePlayer({
   const shade = useMemo<TranceShade>(() => {
     if (track === "realert") return { kind: "wake", progress: lines.length > 1 ? index / (lines.length - 1) : 1 };
     if (track !== "main") return { kind: "exit" };
-    const phase = line.phase ?? "induction";
+    const phase = line.phase ?? "suggestions";
     if (phase === "pretalk" || phase === "induction") return { kind: "down" };
     if (phase === "deepener" || phase === "suggestions") return { kind: "deep" };
     if (phase === "sleep") return { kind: "sleep" };
@@ -452,51 +522,56 @@ export function TrancePlayer({
     return { kind: "wake", progress: count > 1 ? (index - first) / (count - 1) : 1 };
   }, [index, line.phase, lines, track]);
 
-  // The latest advance, for the timers that move on by themselves.
   const advanceRef = useRef(advance);
   useEffect(() => {
     advanceRef.current = advance;
   }, [advance]);
 
-  // Each line is spoken as it appears; moving on by itself, the next one follows after a pause. Opening the way-out
-  // menu, the after-check and the dark sleep screen are quiet.
+  // Speak spoken text only (stripping parenthetical cues); pause-only beats skip TTS and mark done for hands-free.
   const { speak, stop: stopVoice, active: voiceOn } = voice;
-  // Each speak gets a number; `spokenRun` is the number whose line played to the end. Hands-free isn't a dependency
-  // here: a voice error or a pause must not re-speak the line.
   const speakRun = useRef(0);
   const [spokenRun, setSpokenRun] = useState<number | null>(null);
   useEffect(() => {
     speakRun.current += 1;
-    if (showingAfter || sleeping || exitMenuOpen || !voiceOn) {
+    if (showingAfter || sleeping || exitMenuOpen || !voiceOn || isFullView) {
       stopVoice();
       return;
     }
     const run = speakRun.current;
-    const upcoming = lines.slice(index + 1).map((item) => item.text);
-    speak(line.text, upcoming, () => setSpokenRun(run));
-  }, [exitMenuOpen, index, line, lines, showingAfter, sleeping, speak, stopVoice, track, voiceOn]);
+    const spoken = beatSpokenText(line.text);
+    if (!spoken || isPauseOnlyBeat(line.text)) {
+      stopVoice();
+      setSpokenRun(run);
+      return;
+    }
+    const upcoming = lines
+      .slice(index + 1)
+      .map((item) => beatSpokenText(item.text))
+      .filter(Boolean);
+    speak(spoken, upcoming, () => setSpokenRun(run));
+  }, [exitMenuOpen, index, isFullView, line, lines, showingAfter, sleeping, speak, stopVoice, track, voiceOn]);
 
-  // Moving on by itself: after the voice finishes the line (or, with no working voice, after a slow reading time),
-  // wait the phase's pause, then go on. Pausing clears the wait; carrying on starts it again.
   useEffect(() => {
     if (!handsFree || showingAfter || sleeping || exitMenuOpen) return;
     if (speechCarries && spokenRun !== speakRun.current) return;
     const pause = PAUSE_AFTER_MS[track === "main" ? (line.phase ?? "induction") : "exit"];
-    const timer = setTimeout(() => advanceRef.current(), (speechCarries ? 0 : tranceReadingMs(line.text)) + pause);
+    const waitMs = speechCarries ? pause : tranceReadingMs(line.text) + pause;
+    const timer = setTimeout(() => advanceRef.current(), waitMs);
     return () => clearTimeout(timer);
   }, [exitMenuOpen, handsFree, line, showingAfter, sleeping, speechCarries, spokenRun, track]);
 
-  // Space, Enter or 1 moves on; Escape opens the way out. Typing in the after-check is left alone.
   useEffect(() => {
     if (showingAfter || sleeping) return;
     const onKey = (event: KeyboardEvent) => {
       if (isTypingTarget(event.target) || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        setExitMenuOpen((open) => !open);
+        if (useHypnosisExits) setExitMenuOpen((open) => !open);
+        else if (onClose) onClose();
+        else finishDirect("stop");
         return;
       }
-      if (exitMenuOpen) return;
+      if (exitMenuOpen || isFullView) return;
       if (event.key === " " || event.key === "Enter" || event.key === "1") {
         if (event.target instanceof HTMLButtonElement && event.key !== "1") return;
         event.preventDefault();
@@ -505,18 +580,33 @@ export function TrancePlayer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [advance, exitMenuOpen, showingAfter, sleeping]);
+  }, [advance, exitMenuOpen, finishDirect, isFullView, onClose, showingAfter, sleeping, useHypnosisExits]);
 
   useEffect(() => {
-    if (!showingAfter && !sleeping && !exitMenuOpen) buttonRef.current?.focus({ preventScroll: true });
-  }, [exitMenuOpen, index, showingAfter, sleeping, track]);
+    if (!showingAfter && !sleeping && !exitMenuOpen && !isFullView) buttonRef.current?.focus({ preventScroll: true });
+  }, [exitMenuOpen, index, isFullView, showingAfter, sleeping, track]);
+
+  // Keep the newly revealed beat centered in progressive mode.
+  useEffect(() => {
+    if (activeViewMode !== "progressive" || track !== "main" || showingAfter || sleeping) return;
+    activeBeatRef.current?.scrollIntoView?.({
+      behavior: prefersLessMotion() ? "auto" : "smooth",
+      block: "center",
+    });
+  }, [activeViewMode, index, showingAfter, sleeping, track]);
 
   if (sleeping) {
     return (
       <div className="flex min-h-full flex-1 flex-col items-center justify-end bg-black p-6">
         <button
           type="button"
-          onClick={() => setSleeping(false)}
+          onClick={() => {
+            if (!useHypnosisExits) {
+              finishDirect("completed");
+              return;
+            }
+            setSleeping(false);
+          }}
           className="rounded-full border border-white/10 px-4 py-2 text-xs text-white/30 hover:text-white/60"
         >
           I'm back
@@ -550,7 +640,6 @@ export function TrancePlayer({
   }
 
   const inExit = track !== "main";
-  // The ways out stay findable but quiet: low contrast unless it's the start, the pointer comes near, or they're focused.
   const controlsBright = intro || pointerNear || exitMenuOpen;
   return (
     <div className="relative isolate flex min-h-full flex-1 flex-col bg-[#0d0b1a] text-[#ece8ff]">
@@ -560,16 +649,42 @@ export function TrancePlayer({
         data-testid="trance-controls"
         data-bright={controlsBright ? "true" : "false"}
         className={cn(
-          "relative z-10 flex min-h-[3.75rem] items-center justify-end gap-2 p-3 transition-opacity duration-700 focus-within:opacity-100",
+          "relative z-10 flex min-h-[3.75rem] flex-wrap items-center gap-2 p-3 transition-opacity duration-700 focus-within:opacity-100",
           controlsBright ? "opacity-100" : "opacity-25",
         )}
       >
+        {!inExit && (
+          <div
+            role="group"
+            aria-label="Reading view"
+            className="inline-flex rounded-full border border-[#ece8ff]/20 p-0.5"
+          >
+            {(["progressive", "full", "focus"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={activeViewMode === mode}
+                onClick={() => {
+                  setViewMode(mode);
+                  if (mode !== "full") buttonRef.current?.focus({ preventScroll: true });
+                }}
+                className={cn(
+                  "rounded-full px-2.5 py-1 text-xs transition-colors",
+                  activeViewMode === mode
+                    ? "bg-[#ece8ff]/20 font-semibold text-[#ece8ff]"
+                    : "text-[#ece8ff]/65 hover:text-[#ece8ff]",
+                )}
+              >
+                {VIEW_MODE_LABELS[mode]}
+              </button>
+            ))}
+          </div>
+        )}
         {movesOnItsOwn && (
           <button
             type="button"
             onClick={() => {
               setPaused(!paused);
-              // Back to the main button, so Space keeps moving on instead of toggling the pause.
               buttonRef.current?.focus({ preventScroll: true });
             }}
             aria-pressed={paused}
@@ -585,7 +700,6 @@ export function TrancePlayer({
             type="button"
             onClick={() => {
               setSoundOff(!soundOff);
-              // Back to the main button, so Space keeps moving on instead of toggling the sound.
               buttonRef.current?.focus({ preventScroll: true });
             }}
             aria-pressed={!soundOff}
@@ -600,35 +714,54 @@ export function TrancePlayer({
             {SOUNDSCAPE_NAMES[soundscape]}
           </button>
         )}
-        {voiceMode !== "off" && (voice.active || muted) && (
+        {!isFullView && (voiceMode !== "off" ? voice.active || muted : !!onVoiceModeChange) && (
           <button
             type="button"
             onClick={() => {
-              setMuted(!muted);
-              // Back to the main button, so Space keeps moving on instead of toggling the voice.
+              if (voiceMode === "off") {
+                setMuted(false);
+                onVoiceModeChange?.("read-along");
+              } else {
+                setMuted(!muted);
+              }
               buttonRef.current?.focus({ preventScroll: true });
             }}
-            aria-pressed={muted}
-            aria-label={muted ? "Turn the voice back on" : "Mute the voice"}
-            title={muted ? "Turn the voice back on" : "Mute the voice"}
+            aria-pressed={voiceMode !== "off" && !muted}
+            aria-label={voiceMode === "off" ? "Read aloud" : muted ? "Turn the voice back on" : "Mute the voice"}
+            title={voiceMode === "off" ? "Read aloud" : muted ? "Turn the voice back on" : "Mute the voice"}
             className="rounded-full border border-[#ece8ff]/20 p-2 text-[#ece8ff]/70 hover:text-[#ece8ff]"
           >
-            {muted ? <VolumeX size="1rem" aria-hidden="true" /> : <Volume2 size="1rem" aria-hidden="true" />}
+            {voiceMode === "off" || muted ? (
+              <VolumeX size="1rem" aria-hidden="true" />
+            ) : (
+              <Volume2 size="1rem" aria-hidden="true" />
+            )}
           </button>
         )}
-        {track !== "stop" && (
+        {useHypnosisExits ? (
+          track !== "stop" && (
+            <button
+              type="button"
+              onClick={() => setExitMenuOpen((open) => !open)}
+              aria-expanded={exitMenuOpen}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[#ece8ff]/20 px-3 py-1.5 text-sm text-[#ece8ff]/70 hover:text-[#ece8ff]"
+            >
+              <LifeBuoy size="1rem" aria-hidden="true" />I need out
+            </button>
+          )
+        ) : (
           <button
             type="button"
-            onClick={() => setExitMenuOpen((open) => !open)}
-            aria-expanded={exitMenuOpen}
+            onClick={() => (onClose ? onClose() : finishDirect("stop"))}
             className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[#ece8ff]/20 px-3 py-1.5 text-sm text-[#ece8ff]/70 hover:text-[#ece8ff]"
           >
-            <LifeBuoy size="1rem" aria-hidden="true" />I need out
+            <X size="1rem" aria-hidden="true" />
+            Done
           </button>
         )}
       </div>
 
-      {exitMenuOpen && (
+      {useHypnosisExits && exitMenuOpen && (
         <div
           role="menu"
           aria-label="Ways out"
@@ -686,7 +819,7 @@ export function TrancePlayer({
         </p>
       )}
 
-      {voice.error && (
+      {voice.error && !isFullView && (
         <p
           role="status"
           className="relative z-10 mx-auto max-w-md rounded-full bg-black/40 px-4 py-1.5 text-center text-xs text-[#ece8ff]/80"
@@ -696,70 +829,180 @@ export function TrancePlayer({
         </p>
       )}
 
-      <div className="relative z-10 flex flex-1 flex-col items-center justify-center gap-6 px-6 pb-6 text-center">
-        <p
-          ref={earlierRef}
-          aria-hidden="true"
-          className={cn(
-            "max-w-3xl text-[clamp(1rem,2.4vmin,1.5rem)] leading-snug",
-            colors ? "opacity-30" : "text-[#ece8ff]/25",
-          )}
-          style={colors ? { color: colors.words } : undefined}
+      {isFullView ? (
+        <div
+          data-testid="trance-full-view"
+          className="relative z-10 mx-auto flex w-full max-w-2xl flex-1 flex-col gap-5 overflow-y-auto px-6 pb-10 pt-2 text-left"
         >
-          {previousLine?.text ?? ""}
-        </p>
-        {/* Full width, so the line fading out keeps its own width instead of the (maybe much shorter) new line's. */}
-        <div className="flex w-full flex-col items-center gap-2">
           {colors && characterName && (
             <span
               data-testid="trance-guide-name"
-              className="text-[clamp(0.875rem,2vmin,1.125rem)] font-semibold tracking-wide opacity-90"
+              className="text-sm font-semibold tracking-wide opacity-90"
               style={guideNameStyle(colors)}
             >
               {characterName}
             </span>
           )}
-          <div className="relative flex w-full justify-center">
-            {leavingLine && (
-              <LeavingLine
-                key={leavingLine.key}
-                text={leavingLine.text}
-                style={colors ? { color: colors.words } : undefined}
-                onDone={clearLeaving}
-              />
-            )}
+          {lines.map((item, beatIndex) => (
             <p
-              key={lineKey}
-              ref={fadeRef}
-              aria-live="polite"
-              className="trance-line max-w-3xl text-[clamp(1.6rem,4.6vmin,3.25rem)] font-medium leading-snug"
+              key={beatIndex}
+              className="whitespace-pre-line text-[clamp(1.05rem,2.4vmin,1.35rem)] leading-relaxed"
               style={colors ? { color: colors.words } : undefined}
             >
-              {line.text}
+              <BeatText text={item.text} />
             </p>
+          ))}
+          <div className="mt-4 flex justify-center pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+            <button
+              type="button"
+              onClick={() => {
+                if (ending === "sleep") {
+                  endedAt.current = Date.now();
+                  setFinishedBy("completed");
+                  setSleeping(true);
+                } else if (useHypnosisExits) {
+                  endedAt.current = Date.now();
+                  setFinishedBy("completed");
+                } else {
+                  finishDirect("completed");
+                }
+              }}
+              className="min-w-[10rem] rounded-full bg-[#ece8ff]/10 px-8 py-3 text-base text-[#ece8ff] hover:bg-[#ece8ff]/20"
+              style={colors ? { color: colors.words, backgroundColor: `${colors.words}1f` } : undefined}
+            >
+              {ending === "wake" ? "I'm awake" : ending === "sleep" ? "Goodnight" : "Done"}
+            </button>
           </div>
         </div>
-      </div>
+      ) : activeViewMode === "progressive" && !inExit ? (
+        <>
+          <div
+            data-testid="trance-progressive-view"
+            className="relative z-10 mx-auto flex w-full max-w-2xl flex-1 flex-col overflow-y-auto px-6 pb-6 pt-4 text-left"
+          >
+            <div className="mt-auto flex flex-col gap-5">
+              {colors && characterName && (
+                <span
+                  data-testid="trance-guide-name"
+                  className="text-sm font-semibold tracking-wide opacity-90"
+                  style={guideNameStyle(colors)}
+                >
+                  {characterName}
+                </span>
+              )}
+              {lines.slice(0, index).map((item, beatIndex) => (
+                <p
+                  key={beatIndex}
+                  data-testid="trance-earlier-beat"
+                  className="whitespace-pre-line text-[clamp(1rem,2.2vmin,1.25rem)] leading-relaxed opacity-35 transition-opacity duration-500"
+                  style={colors ? { color: colors.words } : undefined}
+                >
+                  <BeatText text={item.text} />
+                </p>
+              ))}
+              <p
+                key={lineKey}
+                ref={(node) => {
+                  progressiveFadeRef.current = node;
+                  activeBeatRef.current = node;
+                }}
+                aria-live="polite"
+                className="trance-line whitespace-pre-line text-[clamp(1.25rem,3vmin,1.875rem)] font-medium leading-relaxed"
+                style={colors ? { color: colors.words } : undefined}
+              >
+                <BeatText text={line.text} />
+              </p>
+            </div>
+          </div>
 
-      <div className="relative z-10 flex justify-center px-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-        <button
-          ref={buttonRef}
-          type="button"
-          onClick={advance}
-          className={cn(
-            "min-w-[12rem] rounded-full bg-[#ece8ff]/10 px-8 py-3 text-[clamp(1rem,2.6vmin,1.375rem)] text-[#ece8ff] transition-[background-color,opacity] duration-700 hover:bg-[#ece8ff]/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#a993ff]",
-            // Moving on by itself, the button only skips ahead, so it stays in the background.
-            handsFree && "opacity-30 hover:opacity-100",
-          )}
-          style={
-            colors
-              ? { color: colors.words, backgroundColor: `${colors.words}1f`, outlineColor: colors.words }
-              : undefined
-          }
-        >
-          {line.button}
-        </button>
-      </div>
+          <div className="relative z-10 flex justify-center px-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+            <button
+              ref={buttonRef}
+              type="button"
+              onClick={advance}
+              className={cn(
+                "min-w-[12rem] rounded-full bg-[#ece8ff]/10 px-8 py-3 text-[clamp(1rem,2.6vmin,1.375rem)] text-[#ece8ff] transition-[background-color,opacity] duration-700 hover:bg-[#ece8ff]/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#a993ff]",
+                handsFree && "opacity-30 hover:opacity-100",
+              )}
+              style={
+                colors
+                  ? { color: colors.words, backgroundColor: `${colors.words}1f`, outlineColor: colors.words }
+                  : undefined
+              }
+            >
+              {line.button}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div
+            data-testid="trance-focus-view"
+            className="relative z-10 flex flex-1 flex-col items-center justify-center gap-6 px-6 pb-6 text-center"
+          >
+            <p
+              ref={earlierRef}
+              aria-hidden="true"
+              className={cn(
+                "max-w-3xl whitespace-pre-line text-[clamp(1rem,2.4vmin,1.5rem)] leading-snug",
+                colors ? "opacity-30" : "text-[#ece8ff]/25",
+              )}
+              style={colors ? { color: colors.words } : undefined}
+            >
+              {previousLine ? <BeatText text={previousLine.text} /> : ""}
+            </p>
+            <div className="flex w-full flex-col items-center gap-2">
+              {colors && characterName && (
+                <span
+                  data-testid="trance-guide-name"
+                  className="text-[clamp(0.875rem,2vmin,1.125rem)] font-semibold tracking-wide opacity-90"
+                  style={guideNameStyle(colors)}
+                >
+                  {characterName}
+                </span>
+              )}
+              <div className="relative flex w-full justify-center">
+                {leavingLine && (
+                  <LeavingLine
+                    key={leavingLine.key}
+                    text={leavingLine.text}
+                    style={colors ? { color: colors.words } : undefined}
+                    onDone={clearLeaving}
+                  />
+                )}
+                <p
+                  key={lineKey}
+                  ref={fadeRef}
+                  aria-live="polite"
+                  className="trance-line max-w-3xl whitespace-pre-line text-[clamp(1.6rem,4.6vmin,3.25rem)] font-medium leading-snug"
+                  style={colors ? { color: colors.words } : undefined}
+                >
+                  <BeatText text={line.text} />
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative z-10 flex justify-center px-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+            <button
+              ref={buttonRef}
+              type="button"
+              onClick={advance}
+              className={cn(
+                "min-w-[12rem] rounded-full bg-[#ece8ff]/10 px-8 py-3 text-[clamp(1rem,2.6vmin,1.375rem)] text-[#ece8ff] transition-[background-color,opacity] duration-700 hover:bg-[#ece8ff]/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#a993ff]",
+                handsFree && "opacity-30 hover:opacity-100",
+              )}
+              style={
+                colors
+                  ? { color: colors.words, backgroundColor: `${colors.words}1f`, outlineColor: colors.words }
+                  : undefined
+              }
+            >
+              {line.button}
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

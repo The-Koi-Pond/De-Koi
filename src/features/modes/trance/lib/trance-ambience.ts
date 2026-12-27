@@ -2,6 +2,7 @@
 // Trance ambience: soundscapes made on the device with Web Audio (no files, no provider, no credits)
 // ──────────────────────────────────────────────
 import type { TranceScript } from "../../../../engine/contracts/types/trance";
+import { scriptBeats } from "../../../../engine/modes/trance/beats";
 import type { TranceAmbience, TranceSoundscape } from "../../../../shared/stores/ui/model";
 
 export const SOUNDSCAPE_NAMES: Record<TranceSoundscape, string> = {
@@ -29,8 +30,10 @@ const SOUNDSCAPE_WORDS: { kind: TranceSoundscape; pattern: RegExp; weight: numbe
 const PICK_THRESHOLD = 2;
 
 /** The sound that fits the session's own words best; a soft synth when nothing stands out. */
-export function pickTranceSoundscape(script: Pick<TranceScript, "lines">): TranceSoundscape {
-  const text = script.lines.map((line) => line.text).join("\n");
+export function pickTranceSoundscape(script: Pick<TranceScript, "beats" | "lines">): TranceSoundscape {
+  const text = scriptBeats(script)
+    .map((beat) => beat.text)
+    .join("\n");
   const scores = new Map<TranceSoundscape, number>();
   for (const { kind, pattern, weight } of SOUNDSCAPE_WORDS) {
     const hits = text.match(pattern)?.length ?? 0;
@@ -50,7 +53,7 @@ export function pickTranceSoundscape(script: Pick<TranceScript, "lines">): Tranc
 /** The sound a session plays for the chosen setting, or null for none. */
 export function tranceSoundscapeFor(
   ambience: TranceAmbience,
-  script: Pick<TranceScript, "lines">,
+  script: Pick<TranceScript, "beats" | "lines">,
 ): TranceSoundscape | null {
   if (ambience === "off") return null;
   return ambience === "auto" ? pickTranceSoundscape(script) : ambience;

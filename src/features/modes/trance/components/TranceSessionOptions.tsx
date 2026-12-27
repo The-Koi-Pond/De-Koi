@@ -5,11 +5,13 @@ import {
   TRANCE_BACKDROPS,
   TRANCE_BUTTON_WORDS,
   TRANCE_PACES,
+  TRANCE_VIEW_MODES,
   TRANCE_VOICE_MODES,
   type TranceAmbience,
   type TranceBackdrop,
   type TranceButtonWords,
   type TrancePace,
+  type TranceViewMode,
   type TranceVoiceMode,
 } from "../../../../shared/stores/ui/model";
 import { useUIStore } from "../../../../shared/stores/ui.store";
@@ -17,6 +19,15 @@ import { cn } from "../../../../shared/lib/utils";
 import { keepScreenOnSupport } from "../hooks/use-keep-screen-on";
 import { useTranceVoiceSetup } from "../hooks/use-trance-voice";
 import { SOUNDSCAPE_NAMES } from "../lib/trance-ambience";
+
+const VIEW_MODE_LABELS: Record<TranceViewMode, { label: string; detail: string }> = {
+  progressive: {
+    label: "Progressive",
+    detail: "Each beat fades in below while earlier beats stay softly dimmed above.",
+  },
+  full: { label: "Full script", detail: "Show the entire script at once and scroll at your own pace." },
+  focus: { label: "Focus", detail: "One beat at a time on a quiet screen (best for Trance or eyes-closed listening)." },
+};
 
 const BACKDROP_LABELS: Record<TranceBackdrop, { label: string; detail: string }> = {
   drift: { label: "Drift", detail: "Soft colour clouds wandering slowly behind the words." },
@@ -93,6 +104,8 @@ export function TranceSessionOptions({
   characterId: string | null;
   characterName: string;
 }) {
+  const viewMode = useUIStore((state) => state.tranceViewMode);
+  const setViewMode = useUIStore((state) => state.setTranceViewMode);
   const backdrop = useUIStore((state) => state.tranceBackdrop);
   const setBackdrop = useUIStore((state) => state.setTranceBackdrop);
   const voiceMode = useUIStore((state) => state.tranceVoice);
@@ -114,10 +127,22 @@ export function TranceSessionOptions({
     // defaults work; everything stays one tap away.
     <details className="group w-full rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 text-left">
       <summary className="cursor-pointer list-none text-sm font-bold text-[var(--foreground)]">
-        Session options{" "}
-        <span className="font-normal text-[var(--muted-foreground)]">(optional: background, sound, voice)</span>
+        Reading options{" "}
+        <span className="font-normal text-[var(--muted-foreground)]">(optional: view, background, sound, voice)</span>
       </summary>
       <div className="mt-3 flex flex-col gap-3">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[0.8125rem] font-semibold text-[var(--foreground)]">Reading view</span>
+          <div role="group" aria-label="Reading view" className="flex flex-wrap gap-1.5">
+            {TRANCE_VIEW_MODES.map((kind) => (
+              <Choice key={kind} selected={viewMode === kind} onClick={() => setViewMode(kind)}>
+                {VIEW_MODE_LABELS[kind].label}
+              </Choice>
+            ))}
+          </div>
+          <p className="text-xs text-[var(--muted-foreground)]">{VIEW_MODE_LABELS[viewMode].detail}</p>
+        </div>
+
         <div className="flex flex-col gap-1.5">
           <span className="text-[0.8125rem] font-semibold text-[var(--foreground)]">Background</span>
           <div role="group" aria-label="Background" className="flex flex-wrap gap-1.5">

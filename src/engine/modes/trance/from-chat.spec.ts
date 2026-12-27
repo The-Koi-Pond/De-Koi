@@ -113,7 +113,7 @@ describe("making a trance from a chat", () => {
 
     expect(created).toHaveLength(1);
     expect(session).toMatchObject({
-      name: "Vex - Trance",
+      name: "Vex - Script",
       mode: "trance",
       characterIds: ["vex"],
       connectionId: "rp-conn",
@@ -132,7 +132,7 @@ describe("making a trance from a chat", () => {
     const { storage } = setup();
     const { llm, requests } = llmReplying(ideasReply);
     const session = await startTranceFromChat({ storage, llm }, { chatId: "rp", characterId: "pip" });
-    expect(session).toMatchObject({ name: "Pip - Trance", characterIds: ["pip"] });
+    expect(session).toMatchObject({ name: "Pip - Script", characterIds: ["pip"] });
     expect(requests[0]!.messages[1]!.content).toContain("Pip");
   });
 
@@ -239,7 +239,7 @@ describe("making a trance from a chat", () => {
     await baseTranceOnChat({ storage, llm: llmReplying(ideasReply).llm }, { tranceChatId: "t1", chatId: "rp" });
     const session = chats.get("t1")!;
     expect(created).toHaveLength(0);
-    expect(session).toMatchObject({ name: "Vex - Trance", characterIds: ["vex"], connectionId: "rp-conn" });
+    expect(session).toMatchObject({ name: "Vex - Script", characterIds: ["vex"], connectionId: "rp-conn" });
     expect(readTranceSource(session.metadata)?.chatId).toBe("rp");
     expect(readTranceDraftPitches(session.metadata)).toHaveLength(3);
 

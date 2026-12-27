@@ -10,22 +10,27 @@ import {
   TRANCE_CATEGORIES,
   TRANCE_ENDINGS,
   TRANCE_FEATURES,
-  TRANCE_LENGTHS,
   TRANCE_MOODS,
   TRANCE_SEXUAL_FEATURES,
+  TRANCE_STYLES,
   TRANCE_TYPES,
   type TranceCategory,
+  type TranceEnding,
   type TranceFeature,
+  type TranceLength,
   type TranceMood,
   type TranceRequest,
+  type TranceStyle,
 } from "../../../../engine/contracts/types/trance";
 import type { TrancePitch } from "../../../../engine/modes/trance/pitches";
 import {
   TRANCE_CATEGORY_LABELS,
   TRANCE_ENDING_LABELS,
   TRANCE_FEATURE_LABELS,
+  TRANCE_LENGTH_LABELS,
   TRANCE_MOOD_LABELS,
   TRANCE_NOTE_LIMIT,
+  TRANCE_STYLE_LABELS,
   TRANCE_TYPE_LABELS,
   TRANCE_BASIS_LIMIT,
   quickTranceRequest,
@@ -267,6 +272,21 @@ export function TranceRequestForm({
       ...current,
       moods: current.moods.includes(mood) ? current.moods.filter((item) => item !== mood) : [...current.moods, mood],
     }));
+  const setStyle = (style: TranceStyle) => {
+    const nextEnding: TranceEnding =
+      style === "trance"
+        ? request.ending === "wrap"
+          ? "wake"
+          : request.ending
+        : style === "unwind"
+          ? request.ending === "wake"
+            ? "sleep"
+            : request.ending
+          : request.ending === "wake"
+            ? "wrap"
+            : request.ending;
+    update({ style, ending: nextEnding, ...(style !== "trance" ? { features: [] } : {}) });
+  };
   const setCategory = (category: TranceCategory) =>
     update({ category, ...(category === "sleep" ? { ending: "sleep" as const } : {}) });
   const toggleFeature = (feature: TranceFeature) =>
@@ -282,7 +302,7 @@ export function TranceRequestForm({
   };
   const built = (): TranceRequest => ({
     ...request,
-    features: tranceFeaturesForType(request.type, request.features),
+    features: request.style === "trance" ? tranceFeaturesForType(request.type, request.features) : [],
     pitch: null,
   });
   const askForIdeas = (more: boolean) => {
@@ -330,14 +350,14 @@ export function TranceRequestForm({
       <header className="flex items-center gap-2 px-1">
         <Orbit size="1.25rem" className="text-[var(--primary)]" aria-hidden="true" />
         <div>
-          <h2 className="text-base font-bold text-[var(--foreground)]">New trance session</h2>
+          <h2 className="text-base font-bold text-[var(--foreground)]">New script</h2>
           <p className="text-xs text-[var(--muted-foreground)]">
-            {sourceName ? `Made from ${sourceName}. ` : ""}You'll read it one line at a time.
+            {sourceName ? `Made from ${sourceName}. ` : ""}You'll read it beat by beat.
           </p>
         </div>
       </header>
 
-      <Section title="Who guides you">
+      <Section title="Who's talking">
         <div className="flex flex-col gap-1.5">
           <label htmlFor="trance-character" className="text-[0.8125rem] font-semibold text-[var(--foreground)]">
             Character
@@ -423,7 +443,7 @@ export function TranceRequestForm({
             icon={
               submitting && !path ? <Loader2 size="1.125rem" className="animate-spin" /> : <Sparkles size="1.125rem" />
             }
-            title="Just put me under"
+            title="Quick trance"
             detail={`No choices. ${tranceTagSummary(quick)}, about ${quick.minutes} min, ${TRANCE_ENDING_LABELS[quick.ending].toLowerCase()}.`}
             disabled={!ready || busy}
             onClick={() => send(quick)}
@@ -440,7 +460,7 @@ export function TranceRequestForm({
             selected={path === "build"}
             icon={<Wand2 size="1.125rem" />}
             title="I'll build it"
-            detail="Pick the type, features, length and ending yourself."
+            detail="Pick the style, tone, length and ending yourself."
             disabled={busy}
             onClick={() => setPath("build")}
           />
@@ -508,45 +528,62 @@ export function TranceRequestForm({
 
       {path === "build" && (
         <Section title="Build it">
-          <ChipRow label="Type">
+          <ChipRow label="Style">
+            {TRANCE_STYLES.map((style) => (
+              <Chip key={style} selected={request.style === style} onClick={() => setStyle(style)}>
+                {TRANCE_STYLE_LABELS[style]}
+              </Chip>
+            ))}
+          </ChipRow>
+          <ChipRow label="Tone">
             {TRANCE_TYPES.map((type) => (
               <Chip key={type} selected={request.type === type} onClick={() => update({ type })}>
                 {TRANCE_TYPE_LABELS[type]}
               </Chip>
             ))}
           </ChipRow>
-          <ChipRow label="Category">
-            {TRANCE_CATEGORIES.map((category) => (
-              <Chip key={category} selected={request.category === category} onClick={() => setCategory(category)}>
-                {TRANCE_CATEGORY_LABELS[category]}
-              </Chip>
-            ))}
-          </ChipRow>
-          <ChipRow label="Features">
-            {TRANCE_FEATURES.map((feature) => {
-              const needsSpicy = request.type === "gentle" && TRANCE_SEXUAL_FEATURES.includes(feature);
-              return (
-                <Chip
-                  key={feature}
-                  selected={request.features.includes(feature) && !needsSpicy}
-                  disabled={needsSpicy}
-                  title={needsSpicy ? "Pick Erotic or Kinky for this one" : undefined}
-                  onClick={() => toggleFeature(feature)}
-                >
-                  {TRANCE_FEATURE_LABELS[feature]}
-                </Chip>
-              );
-            })}
-          </ChipRow>
+          {request.style === "trance" && (
+            <>
+              <ChipRow label="Category">
+                {TRANCE_CATEGORIES.map((category) => (
+                  <Chip key={category} selected={request.category === category} onClick={() => setCategory(category)}>
+                    {TRANCE_CATEGORY_LABELS[category]}
+                  </Chip>
+                ))}
+              </ChipRow>
+              <ChipRow label="Features">
+                {TRANCE_FEATURES.map((feature) => {
+                  const needsSpicy = request.type === "gentle" && TRANCE_SEXUAL_FEATURES.includes(feature);
+                  return (
+                    <Chip
+                      key={feature}
+                      selected={request.features.includes(feature) && !needsSpicy}
+                      disabled={needsSpicy}
+                      title={needsSpicy ? "Pick Erotic or Kinky for this one" : undefined}
+                      onClick={() => toggleFeature(feature)}
+                    >
+                      {TRANCE_FEATURE_LABELS[feature]}
+                    </Chip>
+                  );
+                })}
+              </ChipRow>
+            </>
+          )}
           <ChipRow label="Length">
-            {TRANCE_LENGTHS.map((minutes) => (
-              <Chip key={minutes} selected={request.minutes === minutes} onClick={() => update({ minutes })}>
-                {minutes} min
+            {([5, 10, 20] as const satisfies readonly TranceLength[]).map((minutes) => (
+              <Chip
+                key={minutes}
+                selected={request.minutes === minutes || (minutes === 20 && request.minutes === 30)}
+                onClick={() => update({ minutes })}
+              >
+                {TRANCE_LENGTH_LABELS[minutes]}
               </Chip>
             ))}
           </ChipRow>
           <ChipRow label="Ending">
-            {TRANCE_ENDINGS.map((ending) => (
+            {TRANCE_ENDINGS.filter(
+              (ending) => request.style === "trance" || ending !== "wake" || request.ending === "wake",
+            ).map((ending) => (
               <Chip key={ending} selected={request.ending === ending} onClick={() => update({ ending })}>
                 {TRANCE_ENDING_LABELS[ending]}
               </Chip>
@@ -559,7 +596,7 @@ export function TranceRequestForm({
             <textarea
               id="trance-idea"
               className={cn(inputClass, "min-h-[4rem] resize-y")}
-              placeholder="A theme or image, like “a puppet put away in a box for safekeeping”"
+              placeholder="A scene, premise, or sensory detail…"
               maxLength={TRANCE_NOTE_LIMIT}
               value={request.idea}
               onChange={(event) => update({ idea: event.target.value })}
@@ -618,7 +655,7 @@ export function TranceRequestForm({
               className="inline-flex items-center gap-2 rounded-lg bg-[var(--primary)] px-4 py-2 text-sm font-semibold text-[var(--primary-foreground)] disabled:opacity-50"
             >
               {submitting && <Loader2 size="1rem" className="animate-spin" aria-hidden="true" />}
-              Write my session
+              Write my script
             </button>
           </div>
           {/* The first hint sits far above this button once the builder is open, so say it here too (#1786). */}

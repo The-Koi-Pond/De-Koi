@@ -83,6 +83,10 @@ describe("TrancePlayer", () => {
       buttonWords?: "quiet" | "affirming";
       ambience?: "auto" | "rain" | "ocean" | "wind" | "chimes" | "pad" | "binaural" | "off";
       ambienceVolume?: number;
+      viewMode?: "progressive" | "full" | "focus";
+      style?: "scene" | "unwind" | "trance";
+      ending?: "wrap" | "sleep" | "wake";
+      onClose?: () => void;
     } = {},
   ) {
     act(() => {
@@ -90,7 +94,7 @@ describe("TrancePlayer", () => {
       root.render(
         <TrancePlayer
           script={playScript}
-          ending="wake"
+          ending={extra.ending ?? "wake"}
           saving={false}
           saveError={null}
           onFinish={onFinish}
@@ -449,8 +453,8 @@ describe("TrancePlayer", () => {
       delete (window as { matchMedia?: unknown }).matchMedia;
     });
 
-    it("lets the finished line sink away instead of vanishing, then removes it", () => {
-      render(vi.fn());
+    it("lets the finished line sink away instead of vanishing in focus view, then removes it", () => {
+      render(vi.fn(), script, { viewMode: "focus" });
       expect(leaving()).toBeNull();
       next();
       expect(line()).toBe("Deeper now.");
@@ -465,7 +469,7 @@ describe("TrancePlayer", () => {
 
     it("swaps lines straight away for people who asked for less motion", () => {
       window.matchMedia = ((query: string) => ({ matches: query.includes("reduce") })) as typeof window.matchMedia;
-      render(vi.fn());
+      render(vi.fn(), script, { viewMode: "focus" });
       next();
       expect(line()).toBe("Deeper now.");
       expect(leaving()).toBeNull();
@@ -535,6 +539,63 @@ describe("TrancePlayer", () => {
       render(vi.fn(), rainy, { ambience: "off" });
       expect(latest().soundscape).toBeNull();
       expect(soundButton()).toBeNull();
+    });
+  });
+
+  describe("reader-first beats, view modes, and stage cues", () => {
+    const sceneScript: TranceScript = {
+      beats: [
+        { text: "(leans closer) Hold still, kitten." },
+        { text: "(a long, quiet pause)" },
+        { text: "Good. Right there." },
+      ],
+      lines: [],
+      exits: { gentle: [], calm: [] },
+      connectionId: "c",
+      createdAt: "t",
+    };
+
+    it("defaults to progressive reveal with dimmed prior beats and styled parenthetical cues, and switches to Full and Focus", () => {
+      render(vi.fn(), sceneScript, { style: "scene", ending: "wrap" });
+      expect(container.querySelector('[data-testid="trance-progressive-view"]')).toBeTruthy();
+      expect(container.querySelector('[data-cue="true"]')?.textContent).toBe("(leans closer)");
+      next();
+      const earlier = container.querySelectorAll('[data-testid="trance-earlier-beat"]');
+      expect(earlier).toHaveLength(1);
+      expect(earlier[0]!.textContent).toContain("Hold still, kitten.");
+
+      act(() => button("Full script").click());
+      expect(container.querySelector('[data-testid="trance-full-view"]')).toBeTruthy();
+      expect(container.textContent).toContain("Good. Right there.");
+
+      act(() => button("Focus").click());
+      expect(container.querySelector('[data-testid="trance-focus-view"]')).toBeTruthy();
+    });
+
+    it("strips parenthetical cues for TTS and skips speaking cue-only beats", () => {
+      voice.active = true;
+      render(vi.fn(), sceneScript, { style: "scene", ending: "wrap", voiceMode: "read-along" });
+      expect(voice.spoken).toEqual(["Hold still, kitten."]);
+      next();
+      // Cue-only beat "(a long, quiet pause)" does not invoke TTS.
+      expect(voice.spoken).toEqual(["Hold still, kitten."]);
+      next();
+      expect(voice.spoken).toEqual(["Hold still, kitten.", "Good. Right there."]);
+    });
+
+    it("shows a clean Done control instead of hypnosis exits or after-check for scene scripts", () => {
+      const onFinish = vi.fn();
+      const onClose = vi.fn();
+      render(onFinish, sceneScript, { style: "scene", ending: "wrap", onClose });
+      expect(button(/I need out/)).toBeUndefined();
+      act(() => button("Done").click());
+      expect(onClose).toHaveBeenCalledOnce();
+
+      next();
+      next();
+      next();
+      expect(container.textContent).not.toContain("Fully awake?");
+      expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({ finishedBy: "completed", lines: 3 }));
     });
   });
 });

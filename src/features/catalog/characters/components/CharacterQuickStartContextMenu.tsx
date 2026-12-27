@@ -51,7 +51,7 @@ export function CharacterQuickStartContextMenu({
       onSelect: () => onStartFanfic(menu),
     },
     {
-      label: "Quick Start Trance",
+      label: "Quick Start Script",
       icon: <ModeIcon mode="trance" className="block" fallback={<Orbit size="0.75rem" />} />,
       onSelect: () => onStartTrance(menu),
     },

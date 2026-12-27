@@ -9,8 +9,10 @@ import {
   TRANCE_MOODS,
   TRANCE_PHASES,
   TRANCE_SEXUAL_FEATURES,
+  TRANCE_STYLES,
   TRANCE_TYPES,
   type TranceAfter,
+  type TranceBeat,
   type TranceCategory,
   type TranceEnding,
   type TranceExits,
@@ -23,9 +25,23 @@ import {
   type TranceRequest,
   type TranceScript,
   type TranceState,
+  type TranceStyle,
   type TranceType,
 } from "../../contracts/types/trance";
 import { isRecord, readString } from "../../generation/runtime-records";
+
+export const TRANCE_STYLE_LABELS: Record<TranceStyle, string> = {
+  scene: "Scene",
+  unwind: "Unwind",
+  trance: "Trance",
+};
+
+export const TRANCE_LENGTH_LABELS: Record<TranceLength, string> = {
+  5: "Short",
+  10: "Medium",
+  20: "Long",
+  30: "Long",
+};
 
 export const TRANCE_TYPE_LABELS: Record<TranceType, string> = {
   gentle: "Gentle",
@@ -66,8 +82,9 @@ export const TRANCE_MOOD_LABELS: Record<TranceMood, string> = {
 };
 
 export const TRANCE_ENDING_LABELS: Record<TranceEnding, string> = {
-  wake: "Wake up",
+  wrap: "Wrap up",
   sleep: "Drift to sleep",
+  wake: "Wake up",
 };
 
 /** Max characters in the free-text fields, so a pasted wall of text can't crowd out the instructions. */
@@ -80,7 +97,7 @@ export const TRANCE_BASIS_LIMIT = 1200;
  * it land. Someone pressing through silently reads faster; their pace comes from their own runs
  * (`tranceReadingPace`).
  */
-export const TRANCE_LINES_PER_MINUTE = 10;
+const TRANCE_LINES_PER_MINUTE = 10;
 /** The fastest pace a script is written for, so a quick reader's sessions don't turn into a wall of lines. */
 const TRANCE_MAX_LINES_PER_MINUTE = 30;
 /** Longest script one call writes; longer asks keep this many lines and show their real length. */
@@ -90,6 +107,18 @@ function paceOrDefault(linesPerMinute: number | undefined): number {
   return typeof linesPerMinute === "number" && Number.isFinite(linesPerMinute) && linesPerMinute > 0
     ? linesPerMinute
     : TRANCE_LINES_PER_MINUTE;
+}
+
+/** Target beat counts by session length (5m=Short, 10m=Medium, 20m=Long, legacy 30m). */
+const BEAT_TARGETS: Record<TranceLength, number> = {
+  5: 14,
+  10: 26,
+  20: 42,
+  30: 52,
+};
+
+export function tranceTargetBeats(minutes: number): number {
+  return BEAT_TARGETS[minutes as TranceLength] ?? BEAT_TARGETS[10];
 }
 
 export function tranceTargetLines(minutes: number, linesPerMinute?: number): number {
@@ -147,6 +176,7 @@ export function quickTranceRequest(input: {
   const restless = input.moods.some((mood) => mood === "wired" || mood === "anxious" || mood === "stressed");
   return normalizeTranceRequest({
     ...defaultTranceRequest(),
+    style: "trance",
     category: night ? "sleep" : "relax",
     ending: night ? "sleep" : "wake",
     minutes: night ? 20 : 10,
@@ -157,17 +187,19 @@ export function quickTranceRequest(input: {
   });
 }
 
-/** A session's tags in one line, e.g. "Gentle · Relax · Fractionation". */
+/** A session's tags in one line, e.g. "Scene · Kinky" or "Trance · Gentle · Fractionation". */
 export function tranceTagSummary(request: TranceRequest): string {
   return [
+    TRANCE_STYLE_LABELS[request.style],
     TRANCE_TYPE_LABELS[request.type],
-    TRANCE_CATEGORY_LABELS[request.category],
+    ...(request.style === "trance" ? [TRANCE_CATEGORY_LABELS[request.category]] : []),
     ...request.features.map((feature) => TRANCE_FEATURE_LABELS[feature]),
   ].join(" · ");
 }
 
 export function defaultTranceRequest(): TranceRequest {
   return {
+    style: "scene",
     type: "gentle",
     category: "relax",
     features: [],
@@ -175,7 +207,7 @@ export function defaultTranceRequest(): TranceRequest {
     moodNote: "",
     idea: "",
     minutes: 10,
-    ending: "wake",
+    ending: "wrap",
     pitch: null,
     basis: "",
   };
@@ -212,6 +244,8 @@ function normalizeMoods(record: Record<string, unknown>): TranceMood[] {
 export function normalizeTranceRequest(value: unknown): TranceRequest {
   const defaults = defaultTranceRequest();
   const record = isRecord(value) ? value : {};
+  // Legacy persisted records before `style` existed were always Trance sessions.
+  const style = oneOf(record.style, TRANCE_STYLES, "trance");
   const type = oneOf(record.type, TRANCE_TYPES, defaults.type);
   const features = Array.isArray(record.features)
     ? record.features.filter((feature): feature is TranceFeature =>
@@ -219,15 +253,17 @@ export function normalizeTranceRequest(value: unknown): TranceRequest {
       )
     : [];
   const minutes = TRANCE_LENGTHS.find((length) => length === record.minutes) ?? defaults.minutes;
+  const fallbackEnding: TranceEnding = style === "trance" ? "wake" : defaults.ending;
   return {
+    style,
     type,
     category: oneOf(record.category, TRANCE_CATEGORIES, defaults.category),
-    features: tranceFeaturesForType(type, features),
+    features: style === "trance" ? tranceFeaturesForType(type, features) : [],
     moods: normalizeMoods(record),
     moodNote: clip(record.moodNote),
     idea: clip(record.idea),
     minutes: minutes as TranceLength,
-    ending: oneOf(record.ending, TRANCE_ENDINGS, defaults.ending),
+    ending: oneOf(record.ending, TRANCE_ENDINGS, fallbackEnding),
     pitch: normalizePitchChoice(record.pitch),
     basis: clip(record.basis, TRANCE_BASIS_LIMIT),
   };
@@ -260,6 +296,20 @@ function normalizeLines(value: unknown): TranceLine[] {
   });
 }
 
+function normalizeBeats(value: unknown): TranceBeat[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): TranceBeat[] => {
+    if (!isRecord(item)) return [];
+    const text = readString(item.text).trim();
+    if (!text) return [];
+    const phase =
+      typeof item.phase === "string" && (TRANCE_PHASES as readonly string[]).includes(item.phase)
+        ? (item.phase as TranceBeat["phase"])
+        : undefined;
+    return [phase ? { text, phase } : { text }];
+  });
+}
+
 function normalizeExits(value: unknown): TranceExits {
   const record = isRecord(value) ? value : {};
   return { gentle: stringList(record.gentle), calm: stringList(record.calm) };
@@ -267,9 +317,11 @@ function normalizeExits(value: unknown): TranceExits {
 
 export function normalizeTranceScript(value: unknown): TranceScript | null {
   if (!isRecord(value)) return null;
+  const beats = normalizeBeats(value.beats);
   const lines = normalizeLines(value.lines);
-  if (lines.length === 0) return null;
+  if (beats.length === 0 && lines.length === 0) return null;
   return {
+    ...(beats.length > 0 ? { beats } : {}),
     lines,
     exits: normalizeExits(value.exits),
     connectionId: readString(value.connectionId).trim() || null,

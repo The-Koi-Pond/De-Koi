@@ -33,7 +33,7 @@ export interface TranceShareFile {
   exportedAt: string;
   guideName: string;
   request: TranceRequest;
-  script: Pick<TranceScript, "lines" | "exits" | "createdAt">;
+  script: Pick<TranceScript, "beats" | "lines" | "exits" | "createdAt">;
 }
 
 export interface SharedTrance {
@@ -51,7 +51,12 @@ export function buildTranceShare(state: TranceState, guideName: string, now: Dat
     guideName: guideName.trim(),
     // What the sharer's own chat held stays private; the script already carries what it drew on.
     request: { ...state.request, moods: [], moodNote: "", basis: "" },
-    script: { lines: state.script.lines, exits: state.script.exits, createdAt: state.script.createdAt },
+    script: {
+      ...(state.script.beats && state.script.beats.length > 0 ? { beats: state.script.beats } : {}),
+      lines: state.script.lines,
+      exits: state.script.exits,
+      createdAt: state.script.createdAt,
+    },
   };
 }
 
@@ -120,7 +125,7 @@ export async function openSharedTrance(
   };
   await storage.update("chats", chatId, {
     characterIds: characterId ? [characterId] : [],
-    ...(shared.guideName && isAppMadeTranceName(readString(chat.name)) ? { name: `${shared.guideName} - Trance` } : {}),
+    ...(shared.guideName && isAppMadeTranceName(readString(chat.name)) ? { name: `${shared.guideName} - Script` } : {}),
   });
   await storage.patchChatMetadata(chatId, { trance: state });
   return state;
