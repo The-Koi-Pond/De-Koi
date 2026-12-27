@@ -24,6 +24,7 @@ import {
   fanficMessageChars,
   FanficReplyParseError,
   parseFanficJsonReply,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { FANFIC_MAX_LINKED_CHATS, linkFanficChat, listFanficLinkedChats } from "./links";
 import { fanficStorySoFar } from "./plan";
@@ -59,7 +60,6 @@ interface FanficOrigin {
   afterChapter?: string;
 }
 
-const REPLY_MAX_TOKENS = 8000;
 const STORY_DEFAULT_CHARS = 200_000;
 const STORY_MAX_CHARS = 400_000;
 /** The recap is the chat's summary, which every reply carries within a few thousand tokens. */
@@ -293,7 +293,7 @@ export async function startChatFromFanfic(
   const ledger = renderFanficLedgerForPrompt(readFanficLedger(fic.metadata), story);
   const frame = { state, title, branchAfter, ledger, mode: input.mode, cast, newCards, user };
   const budget = fanficCallBudget(effectiveMaxContext(connection, {}), {
-    maxReplyTokens: REPLY_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(buildMessages({ ...frame, story: "" })),
     defaultChars: STORY_DEFAULT_CHARS,
     maxChars: STORY_MAX_CHARS,

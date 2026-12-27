@@ -28,6 +28,7 @@ import {
   fanficMessageChars,
   FanficReplyParseError,
   parseFanficJsonReply,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { FANFIC_LINK_MODES, linkFanficChat } from "./links";
 import { defaultFanficRequest, normalizeFanficRequest } from "./request";
@@ -43,7 +44,6 @@ export interface FanficSource {
   name: string;
 }
 
-const DRAFT_MAX_TOKENS = 3000;
 /** A card's or persona's description is context here, not the point: the transcript is. */
 const PROFILE_MAX_CHARS = 1500;
 const TRANSCRIPT_DEFAULT_CHARS = 120_000;
@@ -205,7 +205,7 @@ export async function startFanficFromChat(
     summary: readString(parseRecord(chat.metadata).summary),
   };
   const budget = fanficCallBudget(effectiveMaxContext(connection.row, {}), {
-    maxReplyTokens: DRAFT_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(buildMessages({ ...frame, transcript: { text: "", left: 0 } })),
     defaultChars: TRANSCRIPT_DEFAULT_CHARS,
     maxChars: TRANSCRIPT_MAX_CHARS,

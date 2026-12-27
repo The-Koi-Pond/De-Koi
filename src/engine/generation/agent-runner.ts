@@ -498,6 +498,7 @@ function llmProvider(
           model: options.model,
           messages: requestMessages,
           parameters,
+          parametersResolved: true,
           tools: options.tools as never,
         },
         options.signal,

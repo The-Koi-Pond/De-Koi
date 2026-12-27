@@ -38,6 +38,11 @@ export interface LlmRequest {
   tools?: LlmToolDefinition[];
   /** Ask the stream to send `text_reset` when the provider starts the reply over, instead of failing. */
   reportRestarts?: boolean;
+  /**
+   * `parameters` already hold the connection's inherited settings (built by `llmParameters`), so the gateway adds
+   * none. Left out, the gateway fills absent sampling and reasoning settings from the stored connection.
+   */
+  parametersResolved?: boolean;
 }
 
 export interface LlmCompletion {

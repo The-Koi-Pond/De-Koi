@@ -380,10 +380,13 @@ export function mergeStoredGenerationParameters(...sources: Array<unknown>): Sto
   return Object.keys(merged).length > 0 ? merged : null;
 }
 
-const RAW_PARAMETER_ALIASES: Partial<Record<keyof GenerationParameters, readonly string[]>> = {
+/** Raw spellings of each parameter; direct calls inherit exactly these keys (`direct-call-parameters.ts`). */
+export const RAW_PARAMETER_ALIASES: Partial<Record<keyof GenerationParameters, readonly string[]>> = {
   temperature: ["temperature"],
   topP: ["topP", "top_p"],
   topK: ["topK", "top_k"],
+  frequencyPenalty: ["frequencyPenalty", "frequency_penalty"],
+  presencePenalty: ["presencePenalty", "presence_penalty"],
   reasoningEffort: [
     "reasoningEffort",
     "reasoning_effort",
@@ -395,6 +398,7 @@ const RAW_PARAMETER_ALIASES: Partial<Record<keyof GenerationParameters, readonly
     "reasoning_max_tokens",
   ],
   verbosity: ["verbosity"],
+  serviceTier: ["serviceTier", "service_tier"],
 };
 
 function suppressInheritedGenerationParameter(
@@ -445,13 +449,13 @@ export function recommendedGenerationProfileForRequest(
   });
 }
 
-export function generationParameterSources(
+/** The connection, preset and recommended layer, with the profile's suppressed parameters removed. */
+export function inheritedGenerationParameters(
   connection: Record<string, unknown> | null | undefined,
   input: Record<string, unknown> | null | undefined,
   chat?: Record<string, unknown> | null,
   promptPresetParameters?: unknown,
-): unknown[] {
-  const meta = parseRecord(chat?.metadata);
+): StoredGenerationParameters | null {
   const profile = recommendedGenerationProfileForRequest(connection, input, chat);
   // Recommended values replace connection and preset values unless the connection opts out.
   const inheritedDefaults = mergeStoredGenerationParameters(
@@ -460,7 +464,21 @@ export function generationParameterSources(
   for (const key of profile.suppressedParameters ?? []) {
     if (inheritedDefaults) suppressInheritedGenerationParameter(inheritedDefaults, key);
   }
-  return [inheritedDefaults, meta.chatParameters, input?.parameters];
+  return inheritedDefaults;
+}
+
+export function generationParameterSources(
+  connection: Record<string, unknown> | null | undefined,
+  input: Record<string, unknown> | null | undefined,
+  chat?: Record<string, unknown> | null,
+  promptPresetParameters?: unknown,
+): unknown[] {
+  const meta = parseRecord(chat?.metadata);
+  return [
+    inheritedGenerationParameters(connection, input, chat, promptPresetParameters),
+    meta.chatParameters,
+    input?.parameters,
+  ];
 }
 
 function trackerCharacterIdKey(character: Record<string, unknown>) {

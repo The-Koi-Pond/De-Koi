@@ -15,11 +15,9 @@ import type { FanficWebResearchGateway, FanficWebSource } from "./web-research";
 import { buildFanficVoiceSheets, fanficVoiceCharacters, type FanficVoicePhase } from "./voices";
 import { userFacingError } from "../../shared/user-facing-error";
 import { pickHelperConnection } from "../../generation/helper-connection";
-import { FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
+import { FANFIC_HELPER_MAX_TOKENS, FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
 
 const MAX_QUERIES = 5;
-const QUERY_MAX_TOKENS = 1200;
-const NOTES_MAX_TOKENS = 4000;
 const SOURCE_TEXT_CHARS = 4000;
 
 export type { FanficWebResearchGateway, FanficWebSource } from "./web-research";
@@ -162,7 +160,7 @@ export async function runFanficResearch(
     {
       connectionId,
       messages: buildFanficResearchQueryMessages({ request: state.request, castCards }),
-      parameters: { maxTokens: QUERY_MAX_TOKENS, temperature: 0.3 },
+      parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 0.3 },
     },
     signal,
   );
@@ -187,7 +185,7 @@ export async function runFanficResearch(
     {
       connectionId,
       messages: buildFanficResearchNotesMessages({ request: state.request, castCards, sources }),
-      parameters: { maxTokens: NOTES_MAX_TOKENS, temperature: 0.3 },
+      parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 0.3 },
     },
     signal,
   );

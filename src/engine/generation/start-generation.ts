@@ -6973,6 +6973,7 @@ async function* streamMainGenerationLoop(args: {
           model: readString(connection.model) || undefined,
           messages: providerRequestMessages,
           parameters: requestParameters,
+          parametersResolved: true,
           tools: requestTools,
           ...(input.keepStreamedTextOnFailure === true ? { reportRestarts: true } : {}),
         },

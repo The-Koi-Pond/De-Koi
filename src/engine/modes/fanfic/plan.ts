@@ -18,12 +18,12 @@ import {
   parseFanficJsonReply,
   FANFIC_CONNECTION_GONE,
   FANFIC_NO_CONNECTION,
+  FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
 import { renderFanficRequestForPrompt, renderFanficVoiceSheets } from "./prompts";
 import { readFanficState } from "./request";
 import { userFacingError } from "../../shared/user-facing-error";
 
-const PLAN_MAX_TOKENS = 4000;
 const PLAN_VERSION = 1;
 const STEER_MAX_CHARS = 1500;
 
@@ -294,7 +294,7 @@ export async function proposeFanficPlan(
       : [chapters.length + 1];
   const frame = buildFanficPlanMessages({ state, written: chapters.length, story: "", steer });
   const budget = fanficCallBudget(connection ? effectiveMaxContext(connection, {}) : 0, {
-    maxReplyTokens: PLAN_MAX_TOKENS,
+    maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,
     fixedChars: fanficMessageChars(frame),
     defaultChars: 400_000,
     maxChars: 400_000,

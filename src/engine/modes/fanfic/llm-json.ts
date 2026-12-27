@@ -58,6 +58,12 @@ export class FanficWindowTooSmallError extends Error {
 }
 
 /**
+ * Reply ceiling for every fanfic helper call. Thinking models spend part of it before the visible reply, and a reply
+ * that runs out is lost whole, so it's generous; it only costs what the model actually writes.
+ */
+export const FANFIC_HELPER_MAX_TOKENS = 8192;
+
+/**
  * How much more story text one helper call can carry in a connection's window, after the prompt text that always goes
  * in (`fixedChars`, measured from the real prompt) and the reply. The reply gets the job's cap or a quarter of the
  * window, whichever is smaller, and never more than what's left. Throws when even the fixed text and a minimal reply

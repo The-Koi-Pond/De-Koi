@@ -26,7 +26,13 @@ import { noteHelperRun, resolveHelperRoute, type HelperRunRule } from "../../gen
 import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
 import { detectFanficAiIsms } from "./ai-isms";
 import { loadConnectionRow } from "../../generation/helper-connection";
-import { cleanFanficReply, completeFanficJson, FanficReplyParseError, parseFanficJsonReply } from "./llm-json";
+import {
+  FANFIC_HELPER_MAX_TOKENS,
+  cleanFanficReply,
+  completeFanficJson,
+  FanficReplyParseError,
+  parseFanficJsonReply,
+} from "./llm-json";
 import { fanficCanonLine, fanficChapterLayout } from "./chapter-refs";
 import { renderFanficRequestForPrompt } from "./prompts";
 import { detectFanficRepetition, fanficRepetitionNames } from "./repetition";
@@ -803,9 +809,6 @@ export async function deleteFanficQualityRun(storage: StorageGateway, chatId: st
 
 /** Rubric reads averaged per run (EQ-Bench Longform also averages several final judgments). */
 const FANFIC_QUALITY_RUBRIC_PASSES = 2;
-const RUBRIC_MAX_TOKENS = 4000;
-const CONTINUITY_MAX_TOKENS = 6000;
-const VERIFY_MAX_TOKENS = 4000;
 
 /**
  * The judge the quality panel starts on: the fic's last judge (so scores stay comparable), then the fanfic judge
@@ -906,7 +909,7 @@ export async function runFanficQualityCheck(
     Array.from({ length: FANFIC_QUALITY_RUBRIC_PASSES }, () =>
       completeFanficJson(
         deps.llm,
-        { connectionId, messages: rubricMessages, maxTokens: RUBRIC_MAX_TOKENS },
+        { connectionId, messages: rubricMessages, maxTokens: FANFIC_HELPER_MAX_TOKENS },
         parseFanficRubricReply,
         signal,
       ),
@@ -921,7 +924,7 @@ export async function runFanficQualityCheck(
           {
             connectionId,
             messages: buildFanficContinuityMessages({ request: state.request, chapters, labels, categories }),
-            maxTokens: CONTINUITY_MAX_TOKENS,
+            maxTokens: FANFIC_HELPER_MAX_TOKENS,
           },
           (raw) => parseFanficContinuityReply(raw, labels),
           signal,
@@ -939,7 +942,7 @@ export async function runFanficQualityCheck(
       {
         connectionId,
         messages: buildFanficContinuityVerifyMessages({ request: state.request, chapters, labels, issues: grounded }),
-        maxTokens: VERIFY_MAX_TOKENS,
+        maxTokens: FANFIC_HELPER_MAX_TOKENS,
       },
       (raw) => parseFanficContinuityVerdicts(raw, grounded.length),
       signal,

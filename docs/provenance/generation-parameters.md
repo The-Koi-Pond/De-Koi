@@ -365,6 +365,18 @@ The rebuild keeps every returned and handed-over value as above, except the one 
    connection add one line when its model gets a different level than the one
    picked ("This model doesn't take X High; it gets High."), read from what the
    request builder sends (`reasoningEffortSentAs`).
+7. **Direct model calls inherit the connection's settings.** A helper that
+   calls the gateway itself (`llmApi.complete`, `completeRich`, `stream`) gets
+   the stored connection's temperature, Top P, Top K, frequency and presence
+   penalty, reasoning effort, verbosity and service tier, worked out as the
+   chat path does for the conversation profile with no chat and no preset
+   (`withInheritedConnectionParameters`). Nothing else is inherited (lengths,
+   prefills, custom parameters, thinking tags, stop sequences). The call's own
+   keys win, in any spelling (`RAW_PARAMETER_ALIASES`, also inside custom
+   parameters). The main reply and agent sends are already resolved and say so
+   with `parametersResolved`, which is stripped before sending. No lookup is
+   made for `random`, `sidecar:local` or a call without a connection id; a
+   failed lookup logs a warning and sends the call unchanged.
 
 ## Layout and text targets
 
