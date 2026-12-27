@@ -68,7 +68,7 @@ export function CustomAgentRunItem({ run, onRetryAgent, retryBusy = false, onClo
             <span className="truncate text-[0.625rem] font-semibold text-[var(--popover-foreground)]">
               {run.agentName}
             </span>
-            <span className="rounded bg-[var(--secondary)] px-1 py-px text-[0.5rem] font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+            <span className="rounded bg-[var(--secondary)] px-1 py-px text-[0.5625rem] font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
               {formatResultTypeLabel(run.resultType)}
             </span>
             {formattedTime && (
