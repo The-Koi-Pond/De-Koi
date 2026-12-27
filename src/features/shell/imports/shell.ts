@@ -1,1 +1,1 @@
-export * from "./components/STBulkImportModal";
+export { STBulkImportModal } from "./components/st-bulk-import";
