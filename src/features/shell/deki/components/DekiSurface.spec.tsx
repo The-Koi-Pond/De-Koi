@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { EMPTY_DEKI_COMPACTION } from "../../../../engine/deki/deki-history";
 import { dekiApi } from "../../../../shared/api/deki-api";
-import { DekiSurface } from "./DekiSurface";
+import { DekiSurface } from "./deki-surface";
 import { runDekiEntry } from "../../../../engine/deki/deki-entry";
 
 vi.mock("../../../../engine/deki/deki-entry", async (importOriginal) => {

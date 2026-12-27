@@ -12,7 +12,7 @@ import {
 } from "../../../../engine/deki/deki-entry";
 import { ApiError } from "../../../../shared/api/api-errors";
 import { dekiApi } from "../../../../shared/api/deki-api";
-import { DekiSurface } from "./DekiSurface";
+import { DekiSurface } from "./deki-surface";
 
 vi.mock("../../../../engine/deki/deki-entry", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../../engine/deki/deki-entry")>();

@@ -1,1 +1,1 @@
-export * from "./components/DekiSurface";
+export { DekiSurface } from "./components/deki-surface";
