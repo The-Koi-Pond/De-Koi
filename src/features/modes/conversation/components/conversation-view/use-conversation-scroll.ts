@@ -47,6 +47,7 @@ export function useConversationScroll({
 }: UseConversationScrollOptions) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [transcriptWindowStart, setTranscriptWindowStart] = useState<number | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
   const isNearBottomRef = useRef(true);
   const userScrolledAwayRef = useRef(false);
@@ -82,6 +83,7 @@ export function useConversationScroll({
   // Reset per-chat scroll state when switching chats.
   useEffect(() => {
     setTranscriptWindowStart(null);
+    setShowJumpToLatest(false);
     isNearBottomRef.current = true;
     userScrolledAwayRef.current = false;
     userScrolledAtRef.current = 0;
@@ -113,12 +115,16 @@ export function useConversationScroll({
       userScrolledAwayRef.current = next.userScrolledAway;
       userScrolledAtRef.current = next.userScrolledAt;
       lastScrollTopRef.current = next.lastScrollTop;
+      setShowJumpToLatest(next.userScrolledAway && !next.isNearBottom);
     };
 
     const handleWheel = (event: WheelEvent) => {
       if (event.deltaY < 0) {
         userScrolledAwayRef.current = true;
         userScrolledAtRef.current = Date.now();
+        if (el.scrollHeight - el.scrollTop - el.clientHeight > 80) {
+          setShowJumpToLatest(true);
+        }
       }
     };
 
@@ -146,6 +152,7 @@ export function useConversationScroll({
       forcedBottomUntilRef.current = Date.now() + FORCED_BOTTOM_WINDOW_MS;
       userScrolledAwayRef.current = false;
       isNearBottomRef.current = true;
+      setShowJumpToLatest(false);
       setTranscriptWindowStart(null);
 
       scheduleTranscriptBottomLock(() => {
@@ -284,6 +291,20 @@ export function useConversationScroll({
     }
   }, [transcriptWindow.latestStartIndex, transcriptWindow.startIndex]);
 
+  const handleJumpToLatest = useCallback(() => {
+    forcedBottomUntilRef.current = Date.now() + FORCED_BOTTOM_WINDOW_MS;
+    userScrolledAwayRef.current = false;
+    isNearBottomRef.current = true;
+    setShowJumpToLatest(false);
+    setTranscriptWindowStart(null);
+
+    scheduleTranscriptScrollWrite(() => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      lastScrollTopRef.current = scrollTranscriptToBottom(el);
+    });
+  }, []);
+
   const scrollToBottomIfFollowing = useCallback(() => {
     if (!isNearBottomRef.current || userScrolledAwayRef.current) return;
     scheduleTranscriptScrollWrite(() => {
@@ -296,6 +317,8 @@ export function useConversationScroll({
   return {
     scrollContainerRef,
     transcriptWindow,
+    showJumpToLatest,
+    handleJumpToLatest,
     handleLoadOlder,
     handleShowNewer,
     scrollToBottomIfFollowing,

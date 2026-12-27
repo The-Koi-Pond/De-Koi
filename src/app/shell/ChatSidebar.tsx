@@ -49,6 +49,7 @@ import { revealSetupJourney } from "../../shared/lib/setup-journey-reveal";
 import { showConfirmDialog } from "../../shared/lib/app-dialogs";
 import { confirmDiscardPendingAppWork } from "../../shared/lib/app-close-guard";
 import { useUIStore } from "../../shared/stores/ui.store";
+import { useDelayedLoading } from "../../shared/hooks/use-delayed-loading";
 import { cn, copyToClipboard } from "../../shared/lib/utils";
 import { AvatarImage } from "../../shared/components/ui/AvatarImage";
 import {
@@ -347,6 +348,7 @@ export function ChatSidebar({
     failureReason: chatsFailureReason,
     refetch: refetchChats,
   } = useChatSummaries();
+  const showSidebarSkeleton = useDelayedLoading(isLoading);
   const deleteChat = useDeleteChat();
   const deleteChats = useDeleteChats();
   const deleteChatGroup = useDeleteChatGroup();
@@ -1491,7 +1493,7 @@ export function ChatSidebar({
             onOpen={(result) => void openMessageResult(result)}
           />
         )}
-        {!showMessageResults && isLoading && (
+        {!showMessageResults && showSidebarSkeleton && (
           <div className="flex flex-col gap-2 px-2 py-4">
             {[1, 2, 3].map((i) => (
               <div key={i} className="shimmer h-10 rounded-lg" />

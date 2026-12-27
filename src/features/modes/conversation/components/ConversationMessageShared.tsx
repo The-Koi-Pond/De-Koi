@@ -8,7 +8,7 @@ import type { ConversationAvatarOverride } from "../../../../engine/contracts/ty
 import { formatTextQuotes, type QuoteFormat } from "../../../../shared/lib/dialogue-quotes";
 import { applyTextareaQuoteFormat } from "../../../../shared/lib/textarea-quotes";
 import { cn, type AvatarCropValue } from "../../../../shared/lib/utils";
-import { applyInlineMarkdown, renderMarkdownBlocks } from "../../../../shared/lib/markdown";
+import { applyInlineMarkdown, renderMarkdownBlocks, stabilizeStreamingMarkdown } from "../../../../shared/lib/markdown";
 import type { ConversationMessageStyle } from "../../../../shared/stores/ui.store";
 import type {
   CharacterMap,
@@ -336,12 +336,14 @@ const MessageContent = memo(function MessageContent({
   onImageOpen,
   quoteFormat,
   blockExternalImages = false,
+  isStreaming = false,
 }: {
   content: string;
   mentionNames?: string[];
   onImageOpen: (url: string) => void;
   quoteFormat: QuoteFormat;
   blockExternalImages?: boolean;
+  isStreaming?: boolean;
 }) {
   const trimmed = content.trim();
   const isImage = IMAGE_URL_RE.test(trimmed);
@@ -349,15 +351,16 @@ const MessageContent = memo(function MessageContent({
   const rendered = useMemo(() => {
     if (isImage) return null;
     const compacted = content.replace(/\n{3,}/g, "\n\n");
+    const stabilized = isStreaming ? stabilizeStreamingMarkdown(compacted) : compacted;
     const renderInline = (text: string, kp: string) =>
       renderInlineMessageText(text, mentionNames ?? [], kp, quoteFormat, blockExternalImages);
     return renderMarkdownBlocks(
-      compacted,
+      stabilized,
       renderInline,
       "md",
       blockExternalImages ? { blockExternalImages: true } : undefined,
     );
-  }, [blockExternalImages, content, isImage, mentionNames, quoteFormat]);
+  }, [blockExternalImages, content, isImage, isStreaming, mentionNames, quoteFormat]);
 
   if (isImage) {
     if (blockExternalImages) {
@@ -450,7 +453,7 @@ export function MsgAction({
       tabIndex={tabIndex}
       disabled={disabled}
       className={cn(
-        "rounded p-1 text-foreground/70 transition-colors hover:bg-foreground/20 hover:text-foreground disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-30",
+        "hit-slop rounded p-1 text-foreground/70 transition-colors duration-100 hover:bg-foreground/20 hover:text-foreground active:scale-[0.95] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-30",
         className,
       )}
     >
@@ -633,6 +636,7 @@ export function ConversationMessageBodyContent({
                           onImageOpen={context.onImageOpen}
                           quoteFormat={context.quoteFormat}
                           blockExternalImages={context.blockExternalImages}
+                          isStreaming={index === context.renderedContentParts!.length - 1}
                         />
                       </div>
                     ))}
@@ -644,6 +648,7 @@ export function ConversationMessageBodyContent({
                     onImageOpen={context.onImageOpen}
                     quoteFormat={context.quoteFormat}
                     blockExternalImages={context.blockExternalImages}
+                    isStreaming
                   />
                 )}
               </StreamingReveal>

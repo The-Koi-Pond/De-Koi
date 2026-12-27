@@ -30,9 +30,14 @@ import {
   ToggleRight,
   Trash2,
 } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "../../../../../shared/lib/utils";
-import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
-import { useUpdateLorebookEntry, useDeleteLorebookEntry, useDuplicateLorebookEntry } from "../../hooks/use-lorebooks";
+import {
+  useCreateLorebookEntry,
+  useDeleteLorebookEntry,
+  useDuplicateLorebookEntry,
+  useUpdateLorebookEntry,
+} from "../../hooks/use-lorebooks";
 import type { LorebookEntry, LorebookFolder } from "../../../../../engine/contracts/types/lorebook";
 import { estimateTokens } from "../shared/LorebookFormFields";
 import { LorebookEntryDrawer } from "./LorebookEntryDrawer";
@@ -103,6 +108,7 @@ export function LorebookEntryRow({
   onToggleSelected,
   previewMatch,
 }: Props) {
+  const createEntry = useCreateLorebookEntry();
   const updateEntry = useUpdateLorebookEntry();
   const deleteEntry = useDeleteLorebookEntry();
   const duplicateEntry = useDuplicateLorebookEntry();
@@ -229,21 +235,30 @@ export function LorebookEntryRow({
   }, [localName, entry.name, patch]);
 
   const handleDelete = useCallback(
-    async (e: ReactMouseEvent) => {
+    (e: ReactMouseEvent) => {
       e.stopPropagation();
-      if (
-        !(await showConfirmDialog({
-          title: "Delete Entry",
-          message: "Delete this lorebook entry?",
-          confirmLabel: "Delete",
-          tone: "destructive",
-        }))
-      ) {
-        return;
-      }
-      deleteEntry.mutate({ lorebookId, entryId: entry.id });
+      const snapshot = entry;
+      const entryLabel = snapshot.name?.trim() || "Untitled entry";
+      deleteEntry.mutate(
+        { lorebookId, entryId: snapshot.id },
+        {
+          onSuccess: () => {
+            toast(`Deleted "${entryLabel}"`, {
+              duration: 6000,
+              action: {
+                label: "Undo",
+                onClick: () => {
+                  const clone = { ...(snapshot as unknown as Record<string, unknown>) };
+                  delete clone.id;
+                  createEntry.mutate({ ...clone, lorebookId });
+                },
+              },
+            });
+          },
+        },
+      );
     },
-    [lorebookId, entry.id, deleteEntry],
+    [createEntry, deleteEntry, entry, lorebookId],
   );
 
   const handleDuplicate = useCallback(
