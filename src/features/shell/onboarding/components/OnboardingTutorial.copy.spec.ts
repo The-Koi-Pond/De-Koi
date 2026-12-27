@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ONBOARDING_TUTORIAL_STEPS } from "./OnboardingTutorial";
+import { ONBOARDING_TUTORIAL_STEPS } from "./onboarding-tutorial";
 
 describe("optional onboarding tour copy", () => {
   it("keeps the optional tour focused on stable interface orientation", () => {

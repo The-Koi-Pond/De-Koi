@@ -1,4 +1,4 @@
-export * from "./components/OnboardingTutorial";
+export { OnboardingTutorial } from "./components/onboarding-tutorial";
 export * from "./components/SetupReadinessChecklist";
 export * from "./components/SetupReadinessJourney";
 export * from "./components/SetupJourneyContextBanner";
