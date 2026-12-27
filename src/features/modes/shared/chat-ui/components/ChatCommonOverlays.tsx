@@ -15,7 +15,7 @@ const ChatSettingsDrawer = lazy(async () => {
 });
 
 const SummariesEditorModal = lazy(async () => {
-  const module = await import("./SummariesEditorModal");
+  const module = await import("./summaries-editor");
   return { default: module.SummariesEditorModal };
 });
 
