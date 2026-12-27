@@ -9,7 +9,9 @@ import {
   type CSSProperties,
   type RefObject,
 } from "react";
-import { ChevronDown, ChevronUp, Loader2, Sparkles } from "lucide-react";
+import { ArrowDown, ChevronDown, ChevronUp, Loader2, Sparkles } from "lucide-react";
+import { useDelayedLoading } from "../../../../../shared/hooks/use-delayed-loading";
+import { cn } from "../../../../../shared/lib/utils";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
 import {
   ChatMessage,
@@ -368,6 +370,33 @@ export function RoleplayTranscript({
     }
   }, [transcriptWindow.latestStartIndex, transcriptWindow.startIndex]);
 
+  const showTranscriptLoading = useDelayedLoading(isLoading);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  useEffect(() => {
+    setShowJumpToLatest(false);
+  }, [activeChatId]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const handleScroll = () => {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowJumpToLatest(distanceFromBottom > 160);
+    };
+    el.addEventListener("scroll", handleScroll, { passive: true });
+    return () => el.removeEventListener("scroll", handleScroll);
+  }, [activeChatId, scrollRef]);
+
+  const handleJumpToLatest = useCallback(() => {
+    setTranscriptWindowStart(null);
+    setShowJumpToLatest(false);
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    }
+  }, [scrollRef]);
+
   const topPadding = chromeHeights.top + 12;
   const bottomPadding = chromeHeights.bottom + 16;
   const maskGradient =
@@ -404,7 +433,7 @@ export function RoleplayTranscript({
       ref={scrollRef}
       data-chat-scroll=""
       style={scrollerStyle}
-      className="relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden"
+      className="relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden [overflow-anchor:auto]"
     >
       <div
         className={
@@ -431,13 +460,22 @@ export function RoleplayTranscript({
           </div>
         )}
 
-        {isLoading && (
-          <div className="my-auto flex items-center justify-center py-12">
-            <Loader2
-              size="1.5rem"
-              className="animate-spin text-[var(--muted-foreground)]"
-              aria-label="Loading messages"
-            />
+        {showTranscriptLoading && (
+          <div role="status" aria-label="Loading messages" className="my-auto flex flex-col gap-3 px-4 py-8">
+            <div className="flex items-start gap-2.5">
+              <div className="shimmer h-9 w-9 shrink-0 rounded-full" />
+              <div className="flex flex-1 flex-col gap-1.5">
+                <div className="shimmer h-3 w-28 rounded" />
+                <div className="shimmer h-20 w-4/5 max-w-xl rounded-xl" />
+              </div>
+            </div>
+            <div className="flex items-start gap-2.5">
+              <div className="shimmer h-9 w-9 shrink-0 rounded-full" />
+              <div className="flex flex-1 flex-col gap-1.5">
+                <div className="shimmer h-3 w-24 rounded" />
+                <div className="shimmer h-14 w-3/5 max-w-md rounded-xl" />
+              </div>
+            </div>
           </div>
         )}
 
@@ -526,6 +564,25 @@ export function RoleplayTranscript({
 
         <div ref={messagesEndRef} />
       </div>
+
+      {showJumpToLatest && (
+        <div className="pointer-events-none sticky bottom-3 z-20 flex justify-center px-4">
+          <button
+            type="button"
+            onClick={handleJumpToLatest}
+            aria-label="Jump to latest messages"
+            className={cn(
+              "pointer-events-auto inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur-md transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97]",
+              isStreaming
+                ? "border-[var(--primary)]/50 bg-[var(--card)]/95 text-[var(--foreground)] hover:border-[var(--primary)] hover:bg-[var(--accent)]"
+                : "border-[var(--border)] bg-[var(--card)]/90 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+            )}
+          >
+            <ArrowDown size="0.8rem" className={isStreaming ? "text-[var(--primary)]" : undefined} aria-hidden="true" />
+            <span>{isStreaming ? "New reply · Jump to latest" : "Jump to latest"}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

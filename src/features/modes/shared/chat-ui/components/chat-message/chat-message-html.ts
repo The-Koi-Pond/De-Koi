@@ -14,6 +14,7 @@ import {
   applyInlineMarkdown,
   applyInlineMarkdownHTML,
   renderMarkdownBlocks,
+  stabilizeStreamingMarkdown,
 } from "../../../../../../shared/lib/markdown";
 import { cn } from "../../../../../../shared/lib/utils";
 
@@ -398,11 +399,17 @@ function convertStandaloneRulesToHr(html: string): string {
   );
 }
 
-export function renderMessageContent(text: string, messageId: string, quoteFormat: QuoteFormat): ReactNode {
+export function renderMessageContent(
+  text: string,
+  messageId: string,
+  quoteFormat: QuoteFormat,
+  isStreaming = false,
+): ReactNode {
   const formatted = formatTextQuotes(text, quoteFormat);
 
   if (!MEANINGFUL_HTML_TAG_RE.test(formatted)) {
-    return renderMarkdownBlocks(formatted, (segment, keyPrefix) => applyInlineMarkdown(segment, keyPrefix));
+    const stabilized = isStreaming ? stabilizeStreamingMarkdown(formatted) : formatted;
+    return renderMarkdownBlocks(stabilized, (segment, keyPrefix) => applyInlineMarkdown(segment, keyPrefix));
   }
 
   const rawStyleBlocks: string[] = [];

@@ -61,7 +61,7 @@ export function ChatTitleControls({
         onDoubleClick={stopChromeDrag}
         data-tour="sidebar-toggle"
         className={cn(
-          "mari-titlebar-action relative rounded-md p-1.5 transition-all duration-200",
+          "mari-titlebar-action hit-slop relative rounded-md p-1.5 transition-colors duration-100 active:scale-[0.96]",
           chatSidebarOpen
             ? "mari-titlebar-action-active text-[color-mix(in_srgb,var(--primary)_54%,var(--muted-foreground))] [&>svg]:stroke-[2.3]"
             : "text-[var(--muted-foreground)] hover:text-[var(--primary)]",
@@ -81,7 +81,7 @@ export function ChatTitleControls({
           onClick={goHome}
           onMouseDown={stopChromeDrag}
           onDoubleClick={stopChromeDrag}
-          className="mari-titlebar-action rounded-md p-1.5 text-[var(--muted-foreground)] transition-all duration-200 hover:text-[var(--primary)]"
+          className="mari-titlebar-action hit-slop rounded-md p-1.5 text-[var(--muted-foreground)] transition-colors duration-100 hover:text-[var(--primary)] active:scale-[0.96]"
           title="Home"
           aria-label="Home"
         >
@@ -95,7 +95,7 @@ export function ChatTitleControls({
           onMouseDown={stopChromeDrag}
           onDoubleClick={stopChromeDrag}
           className={cn(
-            "mari-titlebar-action relative rounded-md p-1 transition-all duration-200",
+            "mari-titlebar-action hit-slop relative rounded-md p-1 transition-colors duration-100 active:scale-[0.96]",
             hideDekiOnNarrow && "mari-titlebar-action-mobile-optional",
             dekiButtonActive
               ? "mari-titlebar-action-active text-[color-mix(in_srgb,var(--primary)_54%,var(--muted-foreground))]"
