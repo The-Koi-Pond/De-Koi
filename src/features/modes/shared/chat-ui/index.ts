@@ -21,7 +21,7 @@ export * from "./components/MessageReasoningPanel";
 export * from "./components/ResolvedAvatarImage";
 export * from "./components/SaveMomentAction";
 export * from "./components/SlashCommandFeedback";
-export * from "./components/SummaryPopover";
+export { SummaryPopover } from "./components/summary-popover";
 export * from "./components/SwipeJumpControl";
 export * from "./components/CreatorNotesCssInjector";
 export * from "./hooks/use-chat-metadata-sync";
