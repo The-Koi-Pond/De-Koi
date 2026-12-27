@@ -1,7 +1,7 @@
 // --------------------------------------------------------------
 // Layout: Main App Shell (Discord-like three-column)
 // --------------------------------------------------------------
-import { ChatSidebar, type ChatSidebarTab } from "./ChatSidebar";
+import { ChatSidebar, type ChatSidebarTab } from "./chat-sidebar";
 import { AppFindOverlay } from "./AppFindOverlay";
 import { TopBar } from "./TopBar";
 import { TopBarActionsProvider } from "../../shared/components/mobile-shell-actions";
