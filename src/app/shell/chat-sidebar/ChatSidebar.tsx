@@ -96,6 +96,9 @@ import { ChatSidebarRecoveryView } from "./ChatSidebarRecoveryView";
 import { ChatSidebarRowItem } from "./ChatSidebarRowItem";
 import { FolderHeaderRow } from "./FolderHeaderRow";
 
+const EMPTY_CHATS: ChatListItem[] = [];
+const EMPTY_FOLDERS: ChatFolder[] = [];
+
 export interface ChatSidebarProps {
   activeTab: ChatSidebarTab;
   onActiveTabChange: (tab: ChatSidebarTab) => void;
@@ -133,7 +136,7 @@ export function ChatSidebar({
   const startNewChat = useStartNewChat();
 
   const {
-    data: chats = [],
+    data: rawChats,
     isLoading: isChatsLoading,
     isError: isChatsError,
     error: chatsError,
@@ -142,8 +145,10 @@ export function ChatSidebar({
     failureReason: chatsFailureReason,
     refetch: refetchChats,
   } = useChatSummaries();
+  const chats = rawChats ?? EMPTY_CHATS;
   const showSidebarSkeleton = useDelayedLoading(isChatsLoading);
-  const { data: folders = [] } = useChatFolders();
+  const { data: rawFolders } = useChatFolders();
+  const folders = rawFolders ?? EMPTY_FOLDERS;
 
   const createFolderMut = useCreateFolder();
   const updateFolderMut = useUpdateFolder();
@@ -157,7 +162,10 @@ export function ChatSidebar({
   const bulkExportChatsMut = useBulkExportChats();
 
   const allCharacterIds = useMemo(() => collectChatCharacterIds(chats), [chats]);
-  const { data: characterSummaries } = useChatSurfaceCharacterSummariesByIds(allCharacterIds);
+  const { data: characterSummaries } = useChatSurfaceCharacterSummariesByIds(
+    allCharacterIds,
+    allCharacterIds.length > 0,
+  );
   const characterLookup = useMemo(() => buildChatSidebarCharacterLookup(characterSummaries), [characterSummaries]);
 
   // Relative timestamp clock refreshed every 60 seconds
@@ -323,7 +331,12 @@ export function ChatSidebar({
   );
   const [localFolderOrder, setLocalFolderOrder] = useState<string[]>([]);
   useEffect(() => {
-    setLocalFolderOrder(modeFolders.map((folder) => folder.id));
+    const nextOrder = modeFolders.map((folder) => folder.id);
+    setLocalFolderOrder((current) =>
+      current.length === nextOrder.length && current.every((id, index) => id === nextOrder[index])
+        ? current
+        : nextOrder,
+    );
   }, [modeFolders]);
 
   // Active-chat sync effect: align tab, clear filters (if external nav), expand folder, scroll into view
