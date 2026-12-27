@@ -68,7 +68,7 @@ import { MemoryRecallMemoriesModal } from "../settings/MemoryRecallMemoriesModal
 import { ModePromptSettingsSections } from "../settings/ModePromptSettingsSections";
 import { ScopedRegexCharacterGroups, ScopedRegexModeSelector } from "../settings/ScopedRegexControls";
 import { StoryContinuityModal, storyContinuityQueryKey } from "../settings/StoryContinuityModal";
-import { SummariesEditorModal } from "../SummariesEditorModal";
+import { SummariesEditorModal } from "../summaries-editor";
 import { AgentsSection } from "./AgentsSection";
 import { AutomaticSummarizationSection } from "./AutomaticSummarizationSection";
 import { AutonomousMessagingSection } from "./AutonomousMessagingSection";
