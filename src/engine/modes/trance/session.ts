@@ -116,7 +116,9 @@ export async function saveTranceRequest(storage: StorageGateway, input: SaveTran
     personaId: readString(chat.personaId).trim() || null,
   };
   const nextCharacterIds = Array.from(
-    new Set((input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean)),
+    new Set(
+      (input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean),
+    ),
   );
   const nextPersonaId = input.personaId !== undefined ? readString(input.personaId).trim() || null : previous.personaId;
   const existing = readTranceState(parseRecord(chat.metadata));

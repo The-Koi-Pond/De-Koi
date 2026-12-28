@@ -63,8 +63,7 @@ export function renderTranceCharacterCard(card: TranceCharacterCard, listenerNam
 function personaField(label: string, value: string | undefined): string {
   const trimmed = (value ?? "").trim();
   if (!trimmed) return "";
-  const text =
-    trimmed.length > PERSONA_FIELD_LIMIT ? `${trimmed.slice(0, PERSONA_FIELD_LIMIT).trimEnd()}…` : trimmed;
+  const text = trimmed.length > PERSONA_FIELD_LIMIT ? `${trimmed.slice(0, PERSONA_FIELD_LIMIT).trimEnd()}…` : trimmed;
   return `${label}: ${text}`;
 }
 

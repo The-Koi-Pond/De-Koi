@@ -261,10 +261,7 @@ export function TranceRequestForm({
     }));
     return rows.sort((a, b) => a.name.localeCompare(b.name));
   }, [characterRows]);
-  const characterNameById = useMemo(
-    () => new Map(characters.map((row) => [row.id, row.name])),
-    [characters],
-  );
+  const characterNameById = useMemo(() => new Map(characters.map((row) => [row.id, row.name])), [characters]);
   const filteredCharacters = useMemo(() => {
     const query = characterFilter.trim().toLowerCase();
     if (!query) return characters;

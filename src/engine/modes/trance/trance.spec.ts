@@ -1092,11 +1092,7 @@ describe("multi-character and optional persona scripts", () => {
   });
 
   it("forwards multiple characterIds and personaId when suggesting script pitches", async () => {
-    const { storage } = multiStorage(
-      null,
-      {},
-      { chai: { id: "chai", name: "Chai", description: "They/them." } },
-    );
+    const { storage } = multiStorage(null, {}, { chai: { id: "chai", name: "Chai", description: "They/them." } });
     let capturedUser = "";
     const llm: LlmGateway = {
       complete: vi.fn(async (call) => {

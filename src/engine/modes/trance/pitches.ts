@@ -271,7 +271,9 @@ export async function suggestTrancePitches(
   const connectionId = input.connectionId.trim();
   if (!connectionId) throw userFacingError(TRANCE_PITCH_NO_CONNECTION);
   const requestedIds = Array.from(
-    new Set((input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean)),
+    new Set(
+      (input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean),
+    ),
   );
   const characters = await loadCharacters(deps.storage, { characterIds: requestedIds });
   if (characters.length === 0) throw userFacingError(TRANCE_PITCH_NO_CHARACTER);

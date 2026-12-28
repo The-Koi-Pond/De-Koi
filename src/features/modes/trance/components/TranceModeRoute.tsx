@@ -144,11 +144,10 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
   const { data: sourceChat } = useChat(source?.chatId ?? null);
   const sourceName = sourceChat ? sourceChat.name?.trim() || source?.name || "your chat" : null;
   const { data: characterRows } = useChatSurfaceCharacterSummariesByIds(characterIds, characterIds.length > 0);
-  const loadedCharacters = (characterRows as Array<{ data?: { name?: string; extensions?: unknown } }> | undefined) ?? [];
+  const loadedCharacters =
+    (characterRows as Array<{ data?: { name?: string; extensions?: unknown } }> | undefined) ?? [];
   const guide = loadedCharacters[0];
-  const castNames = loadedCharacters
-    .map((row) => row?.data?.name?.trim())
-    .filter((name): name is string => !!name);
+  const castNames = loadedCharacters.map((row) => row?.data?.name?.trim()).filter((name): name is string => !!name);
   const formattedCastName =
     castNames.length === 0
       ? ""
