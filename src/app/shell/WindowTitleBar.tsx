@@ -41,7 +41,6 @@ export function WindowTitleBar({
   leftSidebarPanel = "chats",
   onLeftSidebarPanelChange,
   titlebarAccessory,
-  webMode = false,
   navInRail = false,
 }: {
   dekiOpen?: boolean;
@@ -50,7 +49,6 @@ export function WindowTitleBar({
   leftSidebarPanel?: AppShellLeftSidebarPanel;
   onLeftSidebarPanelChange?: (panel: AppShellLeftSidebarPanel) => void;
   titlebarAccessory?: ReactNode;
-  webMode?: boolean;
   /** The Pond theme's navigation rail shows Chats, Deki, Home and the panels, so the bar leaves them out. */
   navInRail?: boolean;
 }) {
@@ -132,8 +130,6 @@ export function WindowTitleBar({
     onGoHome?.();
   }, [closeAllDetails, closeRightPanel, onGoHome, setActiveChatId]);
 
-  const effectiveWebMode = webMode || !hasWindowControls;
-  const showWindowControls = !effectiveWebMode;
   const controlActions: WindowControlAction[] =
     platform === "darwin" ? ["close", "minimize", "fullscreen"] : ["minimize", "maximize", "close"];
   const controls = (
@@ -191,8 +187,7 @@ export function WindowTitleBar({
 
   // With the navigation in the rail, a browser tab (no window buttons) has
   // nothing left to show here unless there's an accessory (the music player).
-  // The desktop app keeps the bar even while its buttons are hidden (the full-page
-  // Browser): its window has no other title bar, so this is the only place to drag it.
+  // The desktop window has no other title bar, so it always keeps this one.
   if (navInRail && !hasWindowControls && !titlebarAccessory) return null;
 
   return (
@@ -205,7 +200,7 @@ export function WindowTitleBar({
       onMouseDown={startWindowDrag}
       onDoubleClick={toggleMaximizeFromDragRegion}
     >
-      {platform === "darwin" && showWindowControls && controls}
+      {platform === "darwin" && hasWindowControls && controls}
       {!navInRail && (
         <ChatTitleControls
           className="pl-2.5 pr-0"
@@ -258,7 +253,7 @@ export function WindowTitleBar({
           </div>
         )}
       </div>
-      {platform !== "darwin" && showWindowControls && controls}
+      {platform !== "darwin" && hasWindowControls && controls}
     </header>
   );
 }
