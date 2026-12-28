@@ -167,9 +167,9 @@ pub(crate) async fn character(state: &AppState, route: &ParsedPath) -> AppResult
 
     let token = provider_secret(state, PYGMALION_TOKEN_KEY)?;
     if !token.is_empty() {
-        pygmalion_auth_post(state, "CharacterById", &payload, &token).await
+        pygmalion_auth_post(state, "Character", &payload, &token).await
     } else {
-        pygmalion_public_get("CharacterById", &payload).await
+        pygmalion_public_get("Character", &payload).await
     }
 }
 
