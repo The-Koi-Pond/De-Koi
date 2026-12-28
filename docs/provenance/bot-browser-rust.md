@@ -84,7 +84,7 @@ Stored in collection `"app-settings"` under key `key`:
      - `sort` (default `"download_count"`, omitted when `"default"`).
      - Optional passthroughs: `asc`, `max_days_ago`, `special_mode`, `username`, `max_tokens`, `tags` → `topics`, `excludeTags` → `excludetopics`.
      - Boolean flags (included as `"true"` only when query param equals `"true"`): `require_images`, `require_lore`, `require_expressions`, `require_alternate_greetings`.
-2. `GET ["chub", "character", path @ ..]` (non-empty): `http_json("https://api.chub.ai/api/characters/{full_path}?full=true&nocache={now_millis()}")`.
+2. `GET ["chub", "character", path @ ..]` (non-empty): `http_json("https://gateway.chub.ai/api/characters/{full_path}?full=true&nocache={now_millis()}")` (`api.chub.ai` answers character reads with a 403 "Blocked" page).
 3. `GET ["chub", "avatar", path @ ..]` (non-empty): tries `http_binary("https://avatars.charhub.io/avatars/{full_path}/avatar.webp", "image/webp")`, falling back on error to `.../chara_card_v2.png` (`"image/png"`).
 4. `GET ["chub", "download", path @ ..]` (non-empty): `http_binary("https://avatars.charhub.io/avatars/{full_path}/chara_card_v2.png", "image/png")`.
 
@@ -185,7 +185,7 @@ Stored in collection `"app-settings"` under key `key`:
 - `PYGMALION_TOKEN_KEY = "bot-browser-pygmalion-token"` (encrypted).
 - Routes:
   1. `GET ["pygmalion", "search"]`: builds Connect JSON message `{ query, orderBy (default "downloads"), orderDescending (default true), pageSize (default 48), page (default 0), optional tagsNamesInclude (from tagsInclude CSV), optional tagsNamesExclude (from tagsExclude CSV) }`. If token is stored AND `truthy_query(route, "includeSensitive")`, sets `includeSensitive: true` and uses authenticated POST; else uses public GET (`?connect=v1&encoding=json&message=...`).
-  2. `GET ["pygmalion", "character"]`: requires non-empty `id` (`characterMetaId`), optional `versionId` (`characterVersionId`). Authenticated POST if token stored, else public GET.
+  2. `GET ["pygmalion", "character"]`: requires non-empty `id` (`characterMetaId`), optional `versionId` (`characterVersionId`). Calls the `Character` method (the old `CharacterById` now 404s): authenticated POST if token stored, else public GET.
   3. `GET ["pygmalion", "avatar", path @ ..]` (non-empty): uses `raw` if starts with `http://`/`https://`, else `{PYGMALION_ASSETS_BASE}/{encode_path_preserving_slashes(&raw)}`; fetches via `image_binary(..., "image/webp", &[("assets.pygmalion.chat", false)])`.
   4. `GET ["pygmalion", "session"]`: `{ "active": active, "hasToken": active }`.
   5. `POST ["pygmalion", "set-token"]`: requires non-empty `body.token`, strips optional `"Bearer "` / `"bearer "`, rejects empty / `len > 8192` / whitespace, stores encrypted, returns `{ "ok": true, "stored": true }`.

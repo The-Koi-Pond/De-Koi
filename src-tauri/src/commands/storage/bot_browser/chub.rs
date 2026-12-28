@@ -7,6 +7,8 @@ use marinara_core::{now_millis, AppResult};
 use serde_json::Value;
 
 const CHUB_API_BASE: &str = "https://api.chub.ai";
+// api.chub.ai answers character reads with a "Blocked" page; the site itself reads them from the gateway.
+const CHUB_GATEWAY_BASE: &str = "https://gateway.chub.ai";
 const CHUB_AVATAR_BASE: &str = "https://avatars.charhub.io/avatars";
 
 const CHUB_PASSTHROUGH_PARAMS: &[(&str, &str)] = &[
@@ -64,7 +66,7 @@ pub(crate) fn build_chub_search_url(route: &ParsedPath) -> String {
 
 pub(crate) fn build_chub_character_url(path: &[&str], nocache: u128) -> String {
     let full_path = encode_path_preserving_slashes(&decoded_path(path));
-    format!("{CHUB_API_BASE}/api/characters/{full_path}?full=true&nocache={nocache}")
+    format!("{CHUB_GATEWAY_BASE}/api/characters/{full_path}?full=true&nocache={nocache}")
 }
 
 pub(crate) fn build_chub_avatar_urls(path: &[&str]) -> (String, String) {
@@ -147,7 +149,7 @@ mod tests {
     fn build_chub_asset_and_character_urls_preserve_slashes() {
         assert_eq!(
             build_chub_character_url(&["author", "my%20bot"], 12345),
-            "https://api.chub.ai/api/characters/author/my%20bot?full=true&nocache=12345"
+            "https://gateway.chub.ai/api/characters/author/my%20bot?full=true&nocache=12345"
         );
         let (primary, fallback) = build_chub_avatar_urls(&["author", "my%20bot"]);
         assert_eq!(
