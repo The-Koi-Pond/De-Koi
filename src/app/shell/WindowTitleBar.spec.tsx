@@ -73,7 +73,7 @@ describe("WindowTitleBar web mode", () => {
     windowControls.hasDesktopWindowControls.mockReturnValue(false);
     await act(async () => {
       root = createRoot(container!);
-      root.render(<WindowTitleBar webMode />);
+      root.render(<WindowTitleBar />);
     });
 
     expect(desktopContainer.querySelector('[aria-label="Window controls"]')).toBeTruthy();
@@ -92,7 +92,7 @@ describe("WindowTitleBar web mode", () => {
     const setLeftSidebarPanel = vi.fn();
     await act(async () => {
       root = createRoot(container!);
-      root.render(<WindowTitleBar webMode leftSidebarPanel="chats" onLeftSidebarPanelChange={setLeftSidebarPanel} />);
+      root.render(<WindowTitleBar leftSidebarPanel="chats" onLeftSidebarPanelChange={setLeftSidebarPanel} />);
     });
 
     const sidebarToggle = container!.querySelector<HTMLButtonElement>('[data-tour="sidebar-toggle"]');
@@ -111,9 +111,7 @@ describe("WindowTitleBar web mode", () => {
     const setLeftSidebarPanel = vi.fn();
     await act(async () => {
       root = createRoot(container!);
-      root.render(
-        <WindowTitleBar dekiOpen webMode leftSidebarPanel="chats" onLeftSidebarPanelChange={setLeftSidebarPanel} />,
-      );
+      root.render(<WindowTitleBar dekiOpen leftSidebarPanel="chats" onLeftSidebarPanelChange={setLeftSidebarPanel} />);
     });
 
     const dekiSidebarToggle = container!.querySelector<HTMLButtonElement>('button[aria-label="Deki-senpai"]');

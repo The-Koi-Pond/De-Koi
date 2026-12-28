@@ -1537,7 +1537,6 @@ export function AppShell() {
         >
           <WindowTitleBar
             dekiOpen={dekiOpen}
-            webMode={botBrowserOpen}
             leftSidebarPanel={leftSidebarPanel}
             onLeftSidebarPanelChange={setLeftSidebarPanel}
             onOpenDeki={() => openActiveDeki()}
