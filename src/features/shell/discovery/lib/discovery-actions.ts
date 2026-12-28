@@ -24,7 +24,7 @@ const DESTINATION_MODES: Partial<Record<DiscoveryChatDestination, readonly Disco
 
 function modeLabel(mode: DiscoveryMode) {
   if (mode === "fanfic") return "Fanfic";
-  if (mode === "trance") return "Trance";
+  if (mode === "trance") return "Scripts";
   return mode === "roleplay" ? "Roleplay" : "Conversation";
 }
 

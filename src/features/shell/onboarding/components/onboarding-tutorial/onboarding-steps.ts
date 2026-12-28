@@ -33,7 +33,7 @@ export const ONBOARDING_TUTORIAL_STEPS: readonly OnboardingStep[] = [
     target: "chat-area",
     side: "left",
     title: "Main Workspace",
-    body: "This is where your current Conversation, Roleplay, Fanfic, Trance, or setup task appears. Home will guide you to the next useful action.",
+    body: "This is where your current Conversation, Roleplay, Fanfic, Scripts, or setup task appears. Home will guide you to the next useful action.",
   },
   {
     target: null,

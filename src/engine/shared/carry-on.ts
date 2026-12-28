@@ -121,7 +121,7 @@ export async function carryChatOn(
   const chat = await deps.storage.get<JsonRecord>("chats", input.chatId);
   if (!isRecord(chat)) throw userFacingError("That chat is no longer here.");
   const target = carryOnTarget(readString(chat.mode).trim());
-  if (!target) throw userFacingError("Only chats, roleplays and trance sessions can be carried on like this.");
+  if (!target) throw userFacingError("Only chats, roleplays and scripts can be carried on like this.");
   const fromTrance = readString(chat.mode) === "trance";
   const [messages, characters, persona] = await Promise.all([
     deps.storage.listChatMessages<JsonRecord>(input.chatId),

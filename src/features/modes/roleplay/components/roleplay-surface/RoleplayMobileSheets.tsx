@@ -234,7 +234,7 @@ export function RoleplayMobileMoreSheet({
           <MobileOptionRow
             icon={<Sparkles size="0.875rem" aria-hidden="true" />}
             iconClassName="bg-[var(--primary)]/15 text-[var(--primary)]"
-            label="Make a fic, trance & more"
+            label="Make a fic, script & more"
             onClick={() => runAndClose(onOpenMakeFromThis)}
           />
           {hasBranches && (

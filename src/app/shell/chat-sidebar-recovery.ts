@@ -25,7 +25,7 @@ const EMPTY_NOUNS: Record<ChatSidebarRecoveryContext["mode"], { plural: string; 
   conversation: { plural: "conversations", singular: "conversation", create: "New chat" },
   roleplay: { plural: "roleplays", singular: "roleplay", create: "New RP" },
   fanfic: { plural: "fics", singular: "fic", create: "New fic" },
-  trance: { plural: "trance sessions", singular: "trance session", create: "New session" },
+  trance: { plural: "scripts", singular: "script", create: "New script" },
 };
 
 const RETRY = { id: "retry", label: "Retry" } as const;

@@ -106,7 +106,7 @@ async function tranceChatName(
 export async function saveTranceRequest(storage: StorageGateway, input: SaveTranceRequestInput): Promise<TranceState> {
   const chat = await storage.get("chats", input.chatId);
   if (!isRecord(chat)) throw new Error("Chat was not found.");
-  if (readString(chat.mode) !== "trance") throw new Error("Only trance sessions take a trance request.");
+  if (readString(chat.mode) !== "trance") throw new Error("Only script sessions take a script request.");
   const previous = {
     name: readString(chat.name),
     connectionId: readString(chat.connectionId).trim() || null,

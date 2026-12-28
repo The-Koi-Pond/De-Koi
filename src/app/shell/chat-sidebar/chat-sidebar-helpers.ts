@@ -23,14 +23,14 @@ export const TAB_CREATE_LABELS: Record<ChatSidebarTab, string> = {
   conversation: "New chat",
   roleplay: "New RP",
   fanfic: "New fic",
-  trance: "New session",
+  trance: "New script",
 };
 
 export const TAB_SEARCH_PLACEHOLDERS: Record<ChatSidebarTab, string> = {
   conversation: "Search conversations...",
   roleplay: "Search roleplays...",
   fanfic: "Search fics...",
-  trance: "Search trance sessions...",
+  trance: "Search scripts...",
 };
 
 export const TAB_ACCENT_BAR_CLASS: Record<ChatSidebarTab, string> = {

@@ -884,7 +884,7 @@ describe("sharing a session", () => {
   });
 
   it("explains files that aren't shared trances and supports beat-based shares", () => {
-    expect(() => parseTranceShare({ type: "marinara_character" })).toThrow("isn't a shared trance");
+    expect(() => parseTranceShare({ type: "marinara_character" })).toThrow("isn't a shared script");
     expect(() => parseTranceShare({ type: "de-koi-trance", version: 2 })).toThrow("newer De-Koi");
     expect(() => parseTranceShare({ type: "de-koi-trance", version: 1, script: { lines: [] } })).toThrow("no lines");
 
