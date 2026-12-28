@@ -28,7 +28,7 @@ export const MODE_INTRO_COPY: Record<ChatMode, string> = {
     "Texting with your characters. Autonomous messages, voice notes and other extras can be turned on below.",
   roleplay: "Story roleplay with a narrator. Sprites, world tracking and other helpers can be added as agents below.",
   fanfic: "Your fic, written chapter by chapter from the request and outline.",
-  trance: "One hypnosis script in the character's voice, written from your request.",
+  trance: "A direct-to-you script in the character's voice, written from your request.",
 };
 
 export function normalizeDrawerMode(mode: Chat["mode"]): "conversation" | "roleplay" {

@@ -209,7 +209,7 @@ describe("making a fic from a chat", () => {
     const fic = setup({ mode: "fanfic" });
     await expect(
       startFanficFromChat({ storage: fic.storage, llm: llmReplying("{}").llm }, { chatId: "rp" }),
-    ).rejects.toThrow("Only chats, roleplays and trance sessions can be turned into a fic.");
+    ).rejects.toThrow("Only chats, roleplays and scripts can be turned into a fic.");
     const empty = setup({ messages: [] });
     await expect(
       startFanficFromChat({ storage: empty.storage, llm: llmReplying("{}").llm }, { chatId: "rp" }),

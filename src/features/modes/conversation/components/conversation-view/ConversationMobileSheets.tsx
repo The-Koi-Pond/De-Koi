@@ -118,7 +118,7 @@ export function ConversationMobileSheets({
         <button
           type="button"
           aria-label="Make from this"
-          title="Make a fic, trance and more from this"
+          title="Make a fic, script and more from this"
           onClick={onOpenMakeFrom}
           className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--primary)] transition-colors hover:bg-[var(--accent)]"
         >
@@ -329,7 +329,7 @@ export function ConversationMobileSheets({
                 className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
               >
                 <Sparkles size="1rem" className="text-[var(--primary)]" />
-                <span>Make a fic, trance &amp; more</span>
+                <span>Make a fic, script &amp; more</span>
               </button>
 
               {chatGroupId && (

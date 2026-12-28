@@ -19,7 +19,7 @@ const MODE_BADGE: Record<string, { icon: React.ReactNode; bg: string; label: str
   },
   roleplay: { icon: <BookOpen size="0.75rem" />, bg: "linear-gradient(135deg, #eb8951, #d97530)", label: "Roleplay" },
   fanfic: { icon: <Feather size="0.75rem" />, bg: "linear-gradient(135deg, #e0607e, #7a2a40)", label: "Fanfic" },
-  trance: { icon: <Orbit size="0.75rem" />, bg: "linear-gradient(135deg, #8065f0, #33246e)", label: "Trance" },
+  trance: { icon: <Orbit size="0.75rem" />, bg: "linear-gradient(135deg, #8065f0, #33246e)", label: "Scripts" },
 };
 
 function readAvatarCrop(value: unknown): AvatarCropValue | null {

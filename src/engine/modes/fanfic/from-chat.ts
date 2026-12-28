@@ -172,7 +172,7 @@ export async function startFanficFromChat(
   if (!isRecord(chat)) throw userFacingError("That chat is no longer here.");
   const mode = readString(chat.mode).trim();
   if (!FANFIC_SOURCE_MODES.has(mode)) {
-    throw userFacingError("Only chats, roleplays and trance sessions can be turned into a fic.");
+    throw userFacingError("Only chats, roleplays and scripts can be turned into a fic.");
   }
 
   const [messages, characters, persona] = await Promise.all([

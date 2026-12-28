@@ -44,10 +44,10 @@ export function useStartTranceFromChat() {
         );
         await queryClient.invalidateQueries({ queryKey: chatKeys.list() });
         useChatStore.getState().setActiveChatId(readString(session.id));
-        toast.success("Three trance ideas are ready. Say how you feel, then pick one.");
+        toast.success("Three script ideas are ready. Say how you feel, then pick one.");
       } catch (error) {
         if (!controller.signal.aborted) {
-          toast.error(toUserMessage(error, { fallback: "Couldn't make a trance from the chat. Try again." }));
+          toast.error(toUserMessage(error, { fallback: "Couldn't make a script from the chat. Try again." }));
         }
       } finally {
         running = null;

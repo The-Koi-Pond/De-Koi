@@ -178,7 +178,7 @@ describe("carrying a chat on in the other mode", () => {
       "nothing in this chat",
     );
     await expect(carryChatOn({ storage: setup({ mode: "fanfic" }).storage, llm }, { chatId: "src" })).rejects.toThrow(
-      "Only chats, roleplays and trance sessions",
+      "Only chats, roleplays and scripts",
     );
   });
 
