@@ -26,6 +26,7 @@ import {
   tranceSessionExcerpt,
   tranceTooShortNote,
   type TranceCharacterCard,
+  type TrancePersonaCard,
 } from "./prompts";
 import { readTranceState, tranceTargetBeats } from "./request";
 
@@ -225,19 +226,52 @@ function cardFromContext(character: {
   };
 }
 
-/** How many earlier scripts with the same character the writer sees, so a new one doesn't repeat them. */
+/** Loads an explicitly chosen persona for a script; returns null when none was selected. */
+export async function loadChosenTrancePersona(
+  storage: StorageGateway,
+  personaId: string | null | undefined,
+): Promise<TrancePersonaCard | null> {
+  const id = readString(personaId).trim();
+  if (!id) return null;
+  const row = await storage.get("personas", id);
+  if (!isRecord(row)) return null;
+  const data = parseRecord(row.data);
+  const name = readString(data.name).trim() || readString(row.name).trim();
+  if (!name) return null;
+  const baseDescription = readString(data.description).trim() || readString(row.description).trim();
+  const altSource = Array.isArray(data.altDescriptions)
+    ? data.altDescriptions
+    : Array.isArray(row.altDescriptions)
+      ? row.altDescriptions
+      : [];
+  const activeAlts = altSource
+    .filter((item): item is Record<string, unknown> => isRecord(item) && item.active === true)
+    .map((item) => readString(item.content).trim())
+    .filter(Boolean);
+  const description = [baseDescription, ...activeAlts].filter(Boolean).join("\n\n") || undefined;
+  return {
+    name,
+    description,
+    appearance: readString(data.appearance).trim() || readString(row.appearance).trim() || undefined,
+    personality: readString(data.personality).trim() || readString(row.personality).trim() || undefined,
+    backstory: readString(data.backstory).trim() || readString(row.backstory).trim() || undefined,
+  };
+}
+
+/** How many earlier scripts with the same character(s) the writer sees, so a new one doesn't repeat them. */
 const EARLIER_SESSIONS = 3;
 
 async function earlierTranceExcerpts(
   storage: StorageGateway,
   chatId: string,
-  characterId: string,
+  characterIds: readonly string[],
   current: TranceScript | null,
 ): Promise<string[][]> {
+  const wanted = new Set(characterIds);
   const others: TranceScript[] = [];
   for (const row of await storage.list<unknown>("chats")) {
     if (!isRecord(row) || readString(row.id) === chatId || readString(row.mode) !== "trance") continue;
-    if (!activeCharacterIds(row).includes(characterId)) continue;
+    if (!activeCharacterIds(row).some((id) => wanted.has(id))) continue;
     const script = readTranceState(parseRecord(row.metadata))?.script;
     if (script && scriptBeats(script).length > 0) others.push(script);
   }
@@ -277,28 +311,34 @@ export async function generateTranceScript(
   if (!state) throw userFacingError("Fill in the script request first.");
   const connectionId = readString(chat.connectionId).trim();
   if (!connectionId) throw userFacingError(TRANCE_NO_CONNECTION);
-  const [character] = await loadCharacters(deps.storage, chat);
-  if (!character) throw userFacingError(TRANCE_NO_CHARACTER);
+  const characters = await loadCharacters(deps.storage, chat);
+  if (characters.length === 0) throw userFacingError(TRANCE_NO_CHARACTER);
 
-  const card = cardFromContext(character);
+  const cards = characters.map(cardFromContext);
   const targetBeats = tranceTargetBeats(state.request.minutes);
   const maxTokens = tranceReplyTokens(targetBeats);
   const shape = pickTranceShape(options.random);
-  const [earlier, lore] = await Promise.all([
-    earlierTranceExcerpts(deps.storage, chatId, character.id, state.script),
+  const [earlier, lore, persona] = await Promise.all([
+    earlierTranceExcerpts(
+      deps.storage,
+      chatId,
+      characters.map((character) => character.id),
+      state.script,
+    ),
     loadTranceLoreContext({
       storage: deps.storage,
       chat,
-      character,
+      characters,
       scanParts: tranceLoreScanParts(state.request),
     }),
+    loadChosenTrancePersona(deps.storage, readString(chat.personaId)),
   ]);
   const call = (retry?: { previous: string; note: string }) =>
     untilAborted(
       deps.llm.complete(
         {
           connectionId,
-          messages: buildTranceScriptMessages(state.request, card, shape, earlier, retry, targetBeats, lore),
+          messages: buildTranceScriptMessages(state.request, cards, shape, earlier, retry, targetBeats, lore, persona),
           parameters: { maxTokens, temperature: 1 },
         },
         signal,

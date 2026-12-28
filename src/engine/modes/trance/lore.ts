@@ -11,7 +11,8 @@ const TRANCE_LORE_CHAR_LIMIT = 2400;
 export interface TranceLoreInput {
   storage: StorageGateway;
   chat: JsonRecord;
-  character: LorebookActivationCharacterContext;
+  character?: LorebookActivationCharacterContext;
+  characters?: readonly LorebookActivationCharacterContext[];
   scanParts: ReadonlyArray<string | undefined | null>;
 }
 
@@ -23,7 +24,7 @@ export function tranceLoreScanParts(request: Pick<TranceRequest, "idea" | "basis
 }
 
 /**
- * Scans active lorebooks linked to the character/chat against the request text and returns a bounded
+ * Scans active lorebooks linked to the character(s)/chat against the request text and returns a bounded
  * markdown list. Degrades gracefully to "" if no entries match or if storage/lorebook lookup fails.
  */
 export async function loadTranceLoreContext(input: TranceLoreInput): Promise<string> {
@@ -31,11 +32,12 @@ export async function loadTranceLoreContext(input: TranceLoreInput): Promise<str
     .map((part) => (part ?? "").trim())
     .filter(Boolean)
     .join("\n");
+  const characters = input.characters?.length ? [...input.characters] : input.character ? [input.character] : [];
   try {
     const result = await scanActiveLorebooks({
       storage: input.storage,
       chat: input.chat,
-      characters: [input.character],
+      characters,
       persona: null,
       storedMessages: scanText ? [{ role: "user", content: scanText }] : [],
       ignoreTiming: true,

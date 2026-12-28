@@ -143,13 +143,21 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
   const source = useMemo(() => readTranceSource(chat?.metadata), [chat?.metadata]);
   const { data: sourceChat } = useChat(source?.chatId ?? null);
   const sourceName = sourceChat ? sourceChat.name?.trim() || source?.name || "your chat" : null;
-  const { data: characterRows } = useChatSurfaceCharacterSummariesByIds(
-    characterIds.slice(0, 1),
-    characterIds.length > 0,
-  );
-  const guide = (characterRows as Array<{ data?: { name?: string; extensions?: unknown } }> | undefined)?.[0];
-  // The linked card's name, or the name a shared session came with.
-  const guideName = guide?.data?.name?.trim() || state?.guideName || "";
+  const { data: characterRows } = useChatSurfaceCharacterSummariesByIds(characterIds, characterIds.length > 0);
+  const loadedCharacters =
+    (characterRows as Array<{ data?: { name?: string; extensions?: unknown } }> | undefined) ?? [];
+  const guide = loadedCharacters[0];
+  const castNames = loadedCharacters.map((row) => row?.data?.name?.trim()).filter((name): name is string => !!name);
+  const formattedCastName =
+    castNames.length === 0
+      ? ""
+      : castNames.length === 1
+        ? castNames[0]!
+        : castNames.length === 2
+          ? `${castNames[0]} & ${castNames[1]}`
+          : `${castNames.slice(0, -1).join(", ")} & ${castNames[castNames.length - 1]}`;
+  // The linked card name(s), or the name a shared session came with.
+  const guideName = formattedCastName || state?.guideName || "";
   const characterName = guideName || "Your guide";
   const colors = useMemo(() => tranceCharacterColors(guide?.data?.extensions), [guide?.data?.extensions]);
 
@@ -217,7 +225,13 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
   const submit = (input: TranceRequestSubmit) => {
     script.reset();
     saveRequest.mutate(
-      { request: input.request, connectionId: input.connectionId, characterId: input.characterId },
+      {
+        request: input.request,
+        connectionId: input.connectionId,
+        characterId: input.characterId,
+        characterIds: input.characterIds,
+        personaId: input.personaId,
+      },
       {
         onSuccess: () => {
           setEditing(false);
@@ -241,6 +255,8 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
           key={source?.chatId ?? "own"}
           initial={state?.request ?? defaultTranceRequest()}
           initialCharacterId={characterIds[0] ?? null}
+          initialCharacterIds={characterIds}
+          initialPersonaId={chat.personaId ?? null}
           initialConnectionId={chat.connectionId ?? null}
           submitting={saveRequest.isPending}
           error={errorText(saveRequest.error, "The session couldn't be saved. Try again.")}

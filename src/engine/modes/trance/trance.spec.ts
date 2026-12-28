@@ -941,3 +941,203 @@ describe("sharing a session", () => {
     ]);
   });
 });
+
+describe("multi-character and optional persona scripts", () => {
+  function multiStorage(
+    state: TranceState | null,
+    chat: Record<string, unknown> = {},
+    personas: Record<string, Record<string, unknown>> = {},
+  ) {
+    const base = storageFor(state, chat);
+    const charMap = new Map<string, Record<string, unknown>>([
+      [
+        "pierrot",
+        {
+          id: "pierrot",
+          data: {
+            name: "Pierrot",
+            description: "Quiet and possessive toward {{user}}.",
+            personality: "Devoted, softly menacing.",
+          },
+        },
+      ],
+      [
+        "harlequin",
+        {
+          id: "harlequin",
+          data: {
+            name: "Harlequin",
+            description: "Loud, sharp-toothed tease for {{user}}.",
+            system_prompt: "Speak with biting humor.",
+          },
+        },
+      ],
+      [
+        "doctor",
+        {
+          id: "doctor",
+          data: {
+            name: "Doctor",
+            description: "Clinical observer monitoring {{user}}.",
+          },
+        },
+      ],
+    ]);
+    const personaMap = new Map<string, Record<string, unknown>>(Object.entries(personas));
+    const origGet = base.storage.get.bind(base.storage);
+    const origList = base.storage.list.bind(base.storage);
+    base.storage.get = (async <T = unknown>(entity: StorageEntity, id: string): Promise<T | null> => {
+      if (entity === "characters" && charMap.has(id)) return charMap.get(id) as T;
+      if (entity === "personas" && personaMap.has(id)) return personaMap.get(id) as T;
+      return origGet(entity, id);
+    }) as typeof base.storage.get;
+    base.storage.list = (async <T = unknown>(entity: StorageEntity): Promise<T[]> => {
+      if (entity === "personas") return [...personaMap.values()] as T[];
+      return origList(entity);
+    }) as typeof base.storage.list;
+    return base;
+  }
+
+  it("injects all selected character cards and an explicitly chosen persona into the script prompt", async () => {
+    const req = { ...defaultTranceRequest(), style: "scene" as const, type: "kinky" as const, idea: "Backstage" };
+    const { storage } = multiStorage(
+      createTranceState(req),
+      { characterIds: ["pierrot", "harlequin", "doctor"], personaId: "chai" },
+      {
+        chai: {
+          id: "chai",
+          name: "Chai",
+          description: "31, nonbinary (they/them).",
+          appearance: "Green glasses.",
+          isActive: true,
+        },
+      },
+    );
+    let capturedSystem = "";
+    let capturedUser = "";
+    const llm: LlmGateway = {
+      complete: vi.fn(async (call) => {
+        capturedSystem = String(call.messages[0]?.content ?? "");
+        capturedUser = String(call.messages[1]?.content ?? "");
+        return beatBlocks("Beat", 20);
+      }),
+      completeRich: vi.fn(),
+      embed: vi.fn(),
+      listModels: vi.fn(),
+      stream: vi.fn(),
+    };
+
+    await generateTranceScript({ storage, llm }, "s1");
+
+    expect(capturedSystem).toContain("Multiple characters are in this scene");
+    expect(capturedSystem).toContain("honoring the listener persona's details, name, and pronouns faithfully");
+    expect(capturedSystem).toContain("Do not pad beats with repetitive smell or taste descriptions");
+    expect(capturedUser).toContain("## The characters");
+    expect(capturedUser).toContain("### Pierrot");
+    expect(capturedUser).toContain("### Harlequin");
+    expect(capturedUser).toContain("### Doctor");
+    expect(capturedUser).toContain("Quiet and possessive toward Chai.");
+    expect(capturedUser).toContain("## The listener (persona)");
+    expect(capturedUser).toContain("### Chai");
+    expect(capturedUser).toContain("Appearance: Green glasses.");
+    expect(capturedUser).toContain("Write the complete script now featuring Pierrot, Harlequin, and Doctor.");
+  });
+
+  it("does not inject a persona when personaId is unset, even if a persona is globally active", async () => {
+    const req = { ...defaultTranceRequest(), style: "scene" as const };
+    const { storage } = multiStorage(
+      createTranceState(req),
+      { characterIds: ["pierrot"], personaId: null },
+      {
+        chai: { id: "chai", name: "Chai", description: "Active elsewhere", isActive: true },
+      },
+    );
+    let capturedSystem = "";
+    let capturedUser = "";
+    const llm: LlmGateway = {
+      complete: vi.fn(async (call) => {
+        capturedSystem = String(call.messages[0]?.content ?? "");
+        capturedUser = String(call.messages[1]?.content ?? "");
+        return beatBlocks("Beat", 20);
+      }),
+      completeRich: vi.fn(),
+      embed: vi.fn(),
+      listModels: vi.fn(),
+      stream: vi.fn(),
+    };
+
+    await generateTranceScript({ storage, llm }, "s1");
+
+    expect(capturedSystem).toContain("Never invent a name for the listener or assume their gender.");
+    expect(capturedUser).not.toContain("## The listener (persona)");
+    expect(capturedUser).not.toContain("### Chai");
+    expect(capturedUser).toContain("Quiet and possessive toward the listener.");
+  });
+
+  it("saves multiple characterIds, optional personaId, and cast auto-name in saveTranceRequest", async () => {
+    const { storage, chats } = multiStorage(null, { name: "New Script", characterIds: [] });
+    await saveTranceRequest(storage, {
+      chatId: "s1",
+      request: defaultTranceRequest(),
+      connectionId: "conn",
+      characterId: "pierrot",
+      characterIds: ["pierrot", "harlequin", "doctor", "pierrot"],
+      personaId: "chai",
+    });
+
+    const saved = chats.get("s1")!;
+    expect(saved.characterIds).toEqual(["pierrot", "harlequin", "doctor"]);
+    expect(saved.personaId).toBe("chai");
+    expect(saved.name).toBe("Pierrot, Harlequin & Doctor - Script");
+  });
+
+  it("forwards multiple characterIds and personaId when suggesting script pitches", async () => {
+    const { storage } = multiStorage(null, {}, { chai: { id: "chai", name: "Chai", description: "They/them." } });
+    let capturedUser = "";
+    const llm: LlmGateway = {
+      complete: vi.fn(async (call) => {
+        capturedUser = String(call.messages[1]?.content ?? "");
+        return JSON.stringify({
+          pitches: [
+            {
+              title: "Backstage",
+              summary: "A late-night moment.",
+              sample: ["Pierrot: Come here.", "Harlequin: Look who stayed."],
+              style: "scene",
+              type: "kinky",
+              category: "fantasy",
+              features: [],
+              minutes: 10,
+              ending: "wrap",
+              idea: "Backstage",
+            },
+          ],
+        });
+      }),
+      completeRich: vi.fn(),
+      embed: vi.fn(),
+      listModels: vi.fn(),
+      stream: vi.fn(),
+    };
+
+    const pitches = await suggestTrancePitches(
+      { storage, llm },
+      {
+        connectionId: "conn",
+        characterId: "pierrot",
+        characterIds: ["pierrot", "harlequin"],
+        personaId: "chai",
+        moods: [],
+        moodNote: "",
+        idea: "Backstage",
+      },
+    );
+
+    expect(pitches).toHaveLength(1);
+    expect(capturedUser).toContain("## The characters");
+    expect(capturedUser).toContain("### Pierrot");
+    expect(capturedUser).toContain("### Harlequin");
+    expect(capturedUser).toContain("## The listener (persona)");
+    expect(capturedUser).toContain("### Chai");
+  });
+});

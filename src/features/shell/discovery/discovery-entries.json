@@ -190,7 +190,7 @@
     "id": "trance-mode",
     "title": "Scripts Mode",
     "category": "Chat modes",
-    "summary": "Direct-to-you character scripts read beat by beat, with no back-and-forth chat. Pick a character, choose a style — Scene (ASMR-style monologue with dimmed parenthetical stage cues), Unwind (slow bedtime or comfort pacing with no hypnosis framing), or Trance (guided hypnosis with gentle and calm exits) — plus tone, length (Short, Medium, Long), ending, mood, and your own idea. Uses the character's full voice prompt and linked lorebooks. Reads in Progressive beat reveal by default (earlier beats stay softly dimmed above), with one-tap Full script and Focus toggles, character-tinted backdrops, offline Web Audio ambience, optional Text to Speech (skipping stage cues), shareable files, and Make from this bridges to and from chats, roleplays, and fics.",
+    "summary": "Direct-to-you character scripts read beat by beat, with no back-and-forth chat. Pick one or more character cards (plus an optional persona), choose a style — Scene (ASMR-style monologue or multi-character scene with dimmed parenthetical stage cues), Unwind (slow bedtime or comfort pacing with no hypnosis framing), or Trance (guided hypnosis with gentle and calm exits) — plus tone, length (Short, Medium, Long), ending, mood, and your own idea. Uses every selected character's full voice prompt and linked lorebooks. Reads in Progressive beat reveal by default (earlier beats stay softly dimmed above), with one-tap Full script and Focus toggles, character-tinted backdrops, offline Web Audio ambience, optional Text to Speech (skipping stage cues), shareable files, and Make from this bridges to and from chats, roleplays, and fics.",
     "keywords": [
       "trance",
       "hypnosis",

@@ -24,30 +24,72 @@ export interface TranceCharacterCard {
   systemPrompt?: string;
 }
 
-const CARD_FIELD_LIMIT = 1800;
+/** Optional listener persona injected into the script prompt when the user picks one. */
+export interface TrancePersonaCard {
+  name: string;
+  description?: string;
+  appearance?: string;
+  personality?: string;
+  backstory?: string;
+}
 
-function cardField(label: string, value: string | undefined, name: string): string {
+const CARD_FIELD_LIMIT = 1800;
+const PERSONA_FIELD_LIMIT = 1200;
+
+function cardField(label: string, value: string | undefined, name: string, listenerName = "the listener"): string {
   const resolved = (value ?? "")
     .replace(/\{\{char\}\}/gi, name)
-    .replace(/\{\{user\}\}/gi, "the listener")
+    .replace(/\{\{user\}\}/gi, listenerName)
     .trim();
   if (!resolved) return "";
   const text = resolved.length > CARD_FIELD_LIMIT ? `${resolved.slice(0, CARD_FIELD_LIMIT).trimEnd()}…` : resolved;
   return `${label}: ${text}`;
 }
 
-export function renderTranceCharacterCard(card: TranceCharacterCard): string {
+export function renderTranceCharacterCard(card: TranceCharacterCard, listenerName = "the listener"): string {
   const name = card.name.trim() || "The character";
   return [
     `### ${name}`,
-    cardField("Voice and portrayal rules", card.systemPrompt, name),
-    cardField("Description", card.description, name),
-    cardField("Personality", card.personality, name),
-    cardField("Usual setting", card.scenario, name),
-    cardField("How they talk (examples)", card.mesExample, name),
+    cardField("Voice and portrayal rules", card.systemPrompt, name, listenerName),
+    cardField("Description", card.description, name, listenerName),
+    cardField("Personality", card.personality, name, listenerName),
+    cardField("Usual setting", card.scenario, name, listenerName),
+    cardField("How they talk (examples)", card.mesExample, name, listenerName),
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+function personaField(label: string, value: string | undefined): string {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return "";
+  const text = trimmed.length > PERSONA_FIELD_LIMIT ? `${trimmed.slice(0, PERSONA_FIELD_LIMIT).trimEnd()}…` : trimmed;
+  return `${label}: ${text}`;
+}
+
+export function renderTrancePersonaCard(persona: TrancePersonaCard): string {
+  const name = persona.name.trim() || "The listener";
+  return [
+    `### ${name}`,
+    personaField("Description", persona.description),
+    personaField("Appearance", persona.appearance),
+    personaField("Personality", persona.personality),
+    personaField("Backstory", persona.backstory),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function normalizeCards(cards: TranceCharacterCard | readonly TranceCharacterCard[]): TranceCharacterCard[] {
+  return Array.isArray(cards) ? [...cards] : [cards as TranceCharacterCard];
+}
+
+function formatCastNames(cards: readonly TranceCharacterCard[]): string {
+  const names = cards.map((card) => card.name.trim() || "the character");
+  if (names.length === 0) return "the character";
+  if (names.length === 1) return names[0]!;
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
 }
 
 const TRANCE_REPLY_HEADINGS = {
@@ -175,20 +217,37 @@ function endingRule(style: TranceStyle, ending: TranceRequest["ending"]): string
     : "Ending: land the scene cleanly with a memorable closing beat in character.";
 }
 
-export function buildTranceSystemPrompt(style: TranceStyle = "trance", type: TranceType = "gentle"): string {
+export interface TrancePromptOptions {
+  multiCharacter?: boolean;
+  hasPersona?: boolean;
+}
+
+export function buildTranceSystemPrompt(
+  style: TranceStyle = "trance",
+  type: TranceType = "gentle",
+  options: TrancePromptOptions = {},
+): string {
   const sharedBeatRules = [
     "## How beats work",
     "- Write in cohesive beats separated by a single blank line. Each beat is 1 to 4 short lines: one spoken thought, sensory moment, or turn in the scene.",
     "- Readers read this on screen (TTS is optional). Write for strong reading rhythm and momentum, not padded 10-word fragments.",
-    "- Second person ('you'). Never invent a name for the listener or assume their gender.",
+    options.hasPersona
+      ? "- Second person ('you'), honoring the listener persona's details, name, and pronouns faithfully."
+      : "- Second person ('you'). Never invent a name for the listener or assume their gender.",
     "- Non-spoken actions, sounds, and pacing cues go in parentheses, e.g. (leans in closer), (soft chuckle), (a quiet pause). Use them purposefully where they sharpen presence or timing — never clutter every beat with them.",
     "- Never mention buttons, screens, apps, exits, or this format inside the script.",
     "- Put every idea in the character's own words; never echo these instructions.",
     "",
     "## Voice and freshness",
     "- Follow the character's Voice and portrayal rules, Personality, and Examples closely. Keep their edge, humor, cadence, pet names, and worldview intact.",
+    ...(options.multiCharacter
+      ? [
+          "- Multiple characters are in this scene. Keep each one's voice, speech pattern, quirks, and dynamic unmistakably faithful to their own card and examples, and label speakers cleanly (e.g., Name: ...) when dialogue switches.",
+        ]
+      : []),
     "- If other characters or world details appear in the user's idea or the provided World and lore section, weave them in naturally when they fit.",
     "- Move the scene forward from beat to beat. Do not loop the same image, phrase, or sentence structure across consecutive beats.",
+    "- Do not pad beats with repetitive smell or taste descriptions (copper, iron, ozone, sweat, metallic tang, how the air or room smells); mention scent or taste only when it directly changes what someone notices, knows, or does.",
     "- Do not open by recapping how the listener arrived ('I know you're stressed and tired'); let their mood shape your pacing and tone instead.",
     "- If earlier scripts with this character are listed, take this one somewhere clearly different: new opening, new imagery, no recycled phrases.",
   ];
@@ -254,17 +313,22 @@ export function buildTranceSystemPrompt(style: TranceStyle = "trance", type: Tra
 
 export function buildTranceRequestPrompt(
   request: TranceRequest,
-  card: TranceCharacterCard,
+  cardsInput: TranceCharacterCard | readonly TranceCharacterCard[],
   shape: TranceSessionShape,
   earlier: readonly string[][] = [],
   targetBeats = tranceTargetBeats(request.minutes),
   lore = "",
+  persona: TrancePersonaCard | null = null,
 ): string {
+  const cards = normalizeCards(cardsInput);
+  const listenerName = persona?.name.trim() || "the listener";
+  const multiCharacter = cards.length > 1;
   const features = request.style === "trance" ? request.features.map((feature) => `- ${FEATURE_RULES[feature]}`) : [];
   const moods = request.moods.map((mood) => MOOD_OPENINGS[mood]);
   return [
-    "## The character",
-    renderTranceCharacterCard(card),
+    multiCharacter ? "## The characters" : "## The character",
+    cards.map((card) => renderTranceCharacterCard(card, listenerName)).join("\n\n"),
+    ...(persona ? ["", "## The listener (persona)", renderTrancePersonaCard(persona)] : []),
     ...(lore.trim() ? ["", "## World and lore", lore.trim()] : []),
     "",
     "## This script",
@@ -317,7 +381,9 @@ export function buildTranceRequestPrompt(
         ]
       : []),
     "",
-    `Write the complete script now as ${card.name.trim() || "the character"}.`,
+    multiCharacter
+      ? `Write the complete script now featuring ${formatCastNames(cards)}.`
+      : `Write the complete script now as ${formatCastNames(cards)}.`,
   ].join("\n");
 }
 
@@ -328,16 +394,24 @@ export function tranceTooShortNote(received: number, target: number): string {
 
 export function buildTranceScriptMessages(
   request: TranceRequest,
-  card: TranceCharacterCard,
+  cardsInput: TranceCharacterCard | readonly TranceCharacterCard[],
   shape: TranceSessionShape,
   earlier: readonly string[][],
   retry?: { previous: string; note: string },
   targetBeats?: number,
   lore = "",
+  persona: TrancePersonaCard | null = null,
 ): LlmMessage[] {
+  const cards = normalizeCards(cardsInput);
   const messages: LlmMessage[] = [
-    { role: "system", content: buildTranceSystemPrompt(request.style, request.type) },
-    { role: "user", content: buildTranceRequestPrompt(request, card, shape, earlier, targetBeats, lore) },
+    {
+      role: "system",
+      content: buildTranceSystemPrompt(request.style, request.type, {
+        multiCharacter: cards.length > 1,
+        hasPersona: !!persona,
+      }),
+    },
+    { role: "user", content: buildTranceRequestPrompt(request, cards, shape, earlier, targetBeats, lore, persona) },
   ];
   if (retry) {
     messages.push({ role: "assistant", content: retry.previous }, { role: "user", content: retry.note });

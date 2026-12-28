@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Eye, Loader2, Orbit, Sparkles, Wand2 } from "lucide-react";
+import { Eye, Loader2, Orbit, Sparkles, Wand2, X } from "lucide-react";
 import {
   blankCharacterCreateInput,
   useCharacterSummaries,
   useCreateCharacter,
 } from "../../../catalog/characters/index";
 import { useConnections } from "../../../catalog/connections/index";
+import { usePersonaSummaries } from "../../../catalog/personas/index";
 import {
   TRANCE_CATEGORIES,
   TRANCE_ENDINGS,
@@ -47,6 +48,8 @@ export interface TranceRequestSubmit {
   request: TranceRequest;
   connectionId: string | null;
   characterId: string;
+  characterIds: string[];
+  personaId: string | null;
 }
 
 /** How the person wants to set the session up: no choices, pick from ideas, or build it. */
@@ -182,6 +185,8 @@ function pitchError(error: unknown): string | null {
 export function TranceRequestForm({
   initial,
   initialCharacterId,
+  initialCharacterIds,
+  initialPersonaId = null,
   initialConnectionId,
   initialPath = null,
   initialIdeas = [],
@@ -194,6 +199,10 @@ export function TranceRequestForm({
 }: {
   initial: TranceRequest;
   initialCharacterId: string | null;
+  /** Full cast already attached to the chat (primary first); optional for callers that pass only `initialCharacterId`. */
+  initialCharacterIds?: string[];
+  /** Persona already attached to the chat, or null for an anonymous listener. */
+  initialPersonaId?: string | null;
   initialConnectionId: string | null;
   initialPath?: TranceSetupPath | null;
   /** Ideas already drafted (a session made from a chat opens on them). */
@@ -206,8 +215,13 @@ export function TranceRequestForm({
   onSubmit: (submit: TranceRequestSubmit) => void;
   onCancel?: () => void;
 }) {
+  const initialPrimary = initialCharacterIds?.[0] ?? initialCharacterId ?? "";
   const [request, setRequest] = useState<TranceRequest>({ ...initial, pitch: null });
-  const [characterId, setCharacterId] = useState(initialCharacterId ?? "");
+  const [characterId, setCharacterId] = useState(initialPrimary);
+  const [extraCharacterIds, setExtraCharacterIds] = useState<string[]>(() =>
+    (initialCharacterIds ?? []).slice(1).filter((id) => id && id !== initialPrimary),
+  );
+  const [personaId, setPersonaId] = useState(initialPersonaId ?? "");
   const [characterFilter, setCharacterFilter] = useState("");
   const [connectionId, setConnectionId] = useState(initialConnectionId ?? "");
   const [path, setPath] = useState<TranceSetupPath | null>(initialPath ?? (initialIdeas.length > 0 ? "ideas" : null));
@@ -231,6 +245,7 @@ export function TranceRequestForm({
   }, [path]);
   const { data: connectionRows } = useConnections();
   const { data: characterRows } = useCharacterSummaries(true);
+  const { data: personaRows } = usePersonaSummaries(true);
 
   const connections = useMemo(
     () =>
@@ -246,11 +261,27 @@ export function TranceRequestForm({
     }));
     return rows.sort((a, b) => a.name.localeCompare(b.name));
   }, [characterRows]);
+  const characterNameById = useMemo(() => new Map(characters.map((row) => [row.id, row.name])), [characters]);
   const filteredCharacters = useMemo(() => {
     const query = characterFilter.trim().toLowerCase();
     if (!query) return characters;
     return characters.filter((row) => row.id === characterId || row.name.toLowerCase().includes(query));
   }, [characterFilter, characterId, characters]);
+  const allCharacterIds = useMemo(
+    () => (characterId ? [characterId, ...extraCharacterIds.filter((id) => id && id !== characterId)] : []),
+    [characterId, extraCharacterIds],
+  );
+  const availableExtraCharacters = useMemo(() => {
+    const picked = new Set(allCharacterIds);
+    return filteredCharacters.filter((row) => !picked.has(row.id));
+  }, [allCharacterIds, filteredCharacters]);
+  const personas = useMemo(() => {
+    const rows = (personaRows ?? []).map((row) => ({
+      id: row.id,
+      name: row.name?.trim() || "Unnamed",
+    }));
+    return rows.sort((a, b) => a.name.localeCompare(b.name));
+  }, [personaRows]);
 
   const effectiveConnectionId = connectionId || (connections.length === 1 ? connections[0]!.id : "");
   const ready = !!characterId && !!effectiveConnectionId;
@@ -298,7 +329,13 @@ export function TranceRequestForm({
 
   const send = (next: TranceRequest) => {
     if (!ready || busy) return;
-    onSubmit({ request: next, connectionId: effectiveConnectionId, characterId });
+    onSubmit({
+      request: next,
+      connectionId: effectiveConnectionId,
+      characterId,
+      characterIds: allCharacterIds,
+      personaId: personaId || null,
+    });
   };
   const built = (): TranceRequest => ({
     ...request,
@@ -313,6 +350,8 @@ export function TranceRequestForm({
       {
         connectionId: effectiveConnectionId,
         characterId,
+        characterIds: allCharacterIds,
+        personaId: personaId || null,
         moods: request.moods,
         moodNote: request.moodNote,
         idea: request.idea,
@@ -329,6 +368,8 @@ export function TranceRequestForm({
       {
         connectionId: effectiveConnectionId,
         characterId,
+        characterIds: allCharacterIds,
+        personaId: personaId || null,
         moods: request.moods,
         moodNote: request.moodNote,
         idea: request.idea,
@@ -377,7 +418,13 @@ export function TranceRequestForm({
             id="trance-character"
             className={inputClass}
             value={characterId}
-            onChange={(event) => setCharacterId(event.target.value)}
+            onChange={(event) => {
+              const nextId = event.target.value;
+              setCharacterId(nextId);
+              if (nextId) {
+                setExtraCharacterIds((current) => current.filter((id) => id !== nextId));
+              }
+            }}
           >
             <option value="">Choose a character</option>
             {filteredCharacters.map((row) => (
@@ -391,6 +438,73 @@ export function TranceRequestForm({
             <TranceQuickGuide onCreated={(id) => setCharacterId(id)} />
           )}
         </div>
+        {characterId && characters.length > 1 && (
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="trance-extra-character" className="text-[0.8125rem] font-semibold text-[var(--foreground)]">
+              Additional characters (optional)
+            </label>
+            {extraCharacterIds.length > 0 && (
+              <div className="flex flex-wrap gap-1.5" aria-label="Additional characters">
+                {extraCharacterIds.map((id) => (
+                  <span
+                    key={id}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--primary)]/50 bg-[var(--primary)]/12 px-2.5 py-1 text-xs font-medium text-[var(--foreground)]"
+                  >
+                    <span>{characterNameById.get(id) ?? id}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${characterNameById.get(id) ?? "character"}`}
+                      onClick={() => setExtraCharacterIds((current) => current.filter((item) => item !== id))}
+                      className="rounded-full p-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                    >
+                      <X size="0.75rem" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {availableExtraCharacters.length > 0 && (
+              <select
+                id="trance-extra-character"
+                className={inputClass}
+                value=""
+                onChange={(event) => {
+                  const nextId = event.target.value;
+                  if (nextId && nextId !== characterId && !extraCharacterIds.includes(nextId)) {
+                    setExtraCharacterIds((current) => [...current, nextId]);
+                  }
+                }}
+              >
+                <option value="">Add another character…</option>
+                {availableExtraCharacters.map((row) => (
+                  <option key={row.id} value={row.id}>
+                    {row.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
+        {personas.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="trance-persona" className="text-[0.8125rem] font-semibold text-[var(--foreground)]">
+              Your persona (optional)
+            </label>
+            <select
+              id="trance-persona"
+              className={inputClass}
+              value={personaId}
+              onChange={(event) => setPersonaId(event.target.value)}
+            >
+              <option value="">None (anonymous listener)</option>
+              {personas.map((row) => (
+                <option key={row.id} value={row.id}>
+                  {row.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         {connections.length > 1 && (
           <div className="flex flex-col gap-1.5">
             <label htmlFor="trance-connection" className="text-[0.8125rem] font-semibold text-[var(--foreground)]">
