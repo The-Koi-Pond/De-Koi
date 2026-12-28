@@ -319,13 +319,13 @@ export function ModeHomeSurface({
                 />
                 <QuickStartCard
                   icon={<Orbit size="1.125rem" />}
-                  label="Trance"
-                  subtitle="Settle into a guided session"
+                  label="Scripts"
+                  subtitle="Let them do the talking"
                   bg="linear-gradient(135deg, #c4b5ff 0%, #8065f0 55%, #33246e 100%)"
                   iconColor="#f3efff"
                   labelColor="#a993ff"
                   shadowColor="rgba(169,147,255,0.18)"
-                  tooltip="A hypnosis session in a character's voice: pick the feel and length, then read it one line at a time"
+                  tooltip="Direct-to-you character scripts: scenes, wind-downs, or trance, read beat by beat"
                   onPrewarm={() => prewarmQuickStartMode("trance")}
                   onClick={() => handleQuickStart("trance")}
                 />

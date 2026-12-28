@@ -17,7 +17,7 @@ export class TranceShareError extends Error {
   }
 }
 
-export const NOT_A_SHARED_TRANCE = "That file isn't a shared trance. Shared trances end in .trance.json.";
+export const NOT_A_SHARED_TRANCE = "That file isn't a shared script. Shared scripts end in .trance.json.";
 
 const TRANCE_SHARE_TYPE = "de-koi-trance";
 const TRANCE_SHARE_VERSION = 1;
@@ -80,10 +80,10 @@ export function parseTranceShare(value: unknown): SharedTrance {
     throw new TranceShareError(NOT_A_SHARED_TRANCE);
   }
   if (value.version !== TRANCE_SHARE_VERSION) {
-    throw new TranceShareError("That shared trance was made by a newer De-Koi. Update De-Koi and open it again.");
+    throw new TranceShareError("That shared script was made by a newer De-Koi. Update De-Koi and open it again.");
   }
   const script = normalizeTranceScript({ ...parseRecord(value.script), connectionId: null });
-  if (!script) throw new TranceShareError("That shared trance has no lines to play.");
+  if (!script) throw new TranceShareError("That shared script has no lines to play.");
   const request = { ...normalizeTranceRequest(value.request), moods: [], moodNote: "", basis: "" };
   return { guideName: readString(value.guideName).trim().slice(0, 120), request, script };
 }
@@ -111,9 +111,9 @@ export async function openSharedTrance(
 ): Promise<TranceState> {
   const chat = await storage.get("chats", chatId);
   if (!isRecord(chat)) throw new Error("Chat was not found.");
-  if (readString(chat.mode) !== "trance") throw new TranceShareError("Only trance sessions can open a shared trance.");
+  if (readString(chat.mode) !== "trance") throw new TranceShareError("Only script sessions can open a shared script.");
   if (readTranceState(parseRecord(chat.metadata))) {
-    throw new TranceShareError("This session already has settings. Start a new trance to open a shared one.");
+    throw new TranceShareError("This script already has settings. Start a new script to open a shared one.");
   }
   const characterId = await findGuideCharacter(storage, shared.guideName);
   const state: TranceState = {

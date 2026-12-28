@@ -59,9 +59,9 @@ export async function loadTranceSourceContext(
   maxChars: number,
 ): Promise<TranceSourceContext> {
   const chat = await storage.get<JsonRecord>("chats", chatId);
-  if (!isRecord(chat)) throw userFacingError("The chat this trance comes from is no longer here.");
+  if (!isRecord(chat)) throw userFacingError("The chat this script comes from is no longer here.");
   const kind = SOURCE_KINDS[readString(chat.mode)];
-  if (!kind) throw userFacingError("Only chats, roleplays and fics can be turned into a trance.");
+  if (!kind) throw userFacingError("Only chats, roleplays and fics can be turned into a script.");
   const [messages, characters, persona] = await Promise.all([
     storage.listChatMessages<JsonRecord>(chatId),
     loadCharacters(storage, chat),
@@ -80,8 +80,8 @@ export async function loadTranceSourceContext(
   if (!lines.some((line) => !line.note)) {
     throw userFacingError(
       kind === "fic"
-        ? "This fic has no chapters yet, so there's nothing to make a trance from."
-        : "There's nothing in this chat to make a trance from yet.",
+        ? "This fic has no chapters yet, so there's nothing to make a script from."
+        : "There's nothing in this chat to make a script from yet.",
     );
   }
   const fitted = fitTranscript(lines, maxChars);

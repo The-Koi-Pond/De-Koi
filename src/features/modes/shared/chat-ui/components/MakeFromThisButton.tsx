@@ -24,7 +24,7 @@ export function MakeFromThisButton({ onClick, className }: { onClick: () => void
     <button
       type="button"
       onClick={onClick}
-      title="Make a fic, trance and more from this"
+      title="Make a fic, script and more from this"
       className={cn(
         "flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--primary)]/40 bg-[var(--primary)]/15 px-3 py-1.5 text-xs font-semibold text-[var(--foreground)] backdrop-blur-md transition-colors hover:bg-[var(--primary)]/25",
         className,

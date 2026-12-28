@@ -157,5 +157,5 @@ const MODE_WORDS: Record<SetupJourneyMode, string> = {
   conversation: "conversation",
   roleplay: "roleplay",
   fanfic: "fanfic",
-  trance: "trance session",
+  trance: "script",
 };
