@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 
-import { expressionAvatarOwnerKeysForRoleplay } from "./RoleplayModeRoute";
+import { expressionAvatarOwnerKeysForRoleplay } from "./roleplay-mode-route/expression-avatars";
 
 describe("expressionAvatarOwnerKeysForRoleplay", () => {
   it("keeps the active persona owner when character overlay owners are configured", () => {
