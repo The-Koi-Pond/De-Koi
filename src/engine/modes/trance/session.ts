@@ -66,9 +66,13 @@ export interface SaveTranceRequestInput {
   request: TranceRequest;
   connectionId: string | null;
   characterId: string;
+  /** Optional full list of selected characters (primary first); defaults to `[characterId]`. */
+  characterIds?: string[];
+  /** Optional persona to inject as the listener; null/omitted keeps the listener anonymous. */
+  personaId?: string | null;
 }
 
-/** Names set by the app, not the person: these follow the character. */
+/** Names set by the app, not the person: these follow the character(s). */
 const AUTO_NAME = /^(?:New (?:Trance|Script)|.+ - (?:Trance|Script))$/;
 
 /** True for an empty name or one the app made ("New Script", "Jester - Script", or legacy Trance names). */
@@ -76,18 +80,28 @@ export function isAppMadeTranceName(name: string): boolean {
   return !name.trim() || AUTO_NAME.test(name.trim());
 }
 
-/** "Jester - Script" when the chat still has an app-made name; null when the person named it or the card is gone. */
-async function tranceChatName(storage: StorageGateway, current: string, characterId: string): Promise<string | null> {
+/** "Jester - Script" or "Pierrot & Harlequin - Script" when the chat still has an app-made name. */
+async function tranceChatName(
+  storage: StorageGateway,
+  current: string,
+  characterIds: readonly string[],
+): Promise<string | null> {
   if (!isAppMadeTranceName(current)) return null;
-  const character = await storage.get("characters", characterId);
-  const name = isRecord(character) ? readString(parseRecord(character.data).name).trim() : "";
-  return name ? `${name} - Script` : null;
+  const rows = await Promise.all(characterIds.map((id) => storage.get("characters", id)));
+  const names = rows
+    .map((character) => (isRecord(character) ? readString(parseRecord(character.data).name).trim() : ""))
+    .filter(Boolean);
+  if (names.length === 0) return null;
+  if (names.length === 1) return `${names[0]} - Script`;
+  if (names.length === 2) return `${names[0]} & ${names[1]} - Script`;
+  if (names.length === 3) return `${names[0]}, ${names[1]} & ${names[2]} - Script`;
+  return `${names[0]}, ${names[1]} & ${names.length - 2} more - Script`;
 }
 
 /**
- * Saves a submitted request as one unit: the chat's connection, character (and app-made name), then a fresh
- * `metadata.trance` with no script (so a new one gets written). If that write fails, the chat's previous connection,
- * character and name are put back.
+ * Saves a submitted request as one unit: the chat's connection, characters, optional persona (and app-made name),
+ * then a fresh `metadata.trance` with no script (so a new one gets written). If that write fails, the chat's
+ * previous connection, characters, persona and name are put back.
  */
 export async function saveTranceRequest(storage: StorageGateway, input: SaveTranceRequestInput): Promise<TranceState> {
   const chat = await storage.get("chats", input.chatId);
@@ -99,13 +113,19 @@ export async function saveTranceRequest(storage: StorageGateway, input: SaveTran
     characterIds: Array.isArray(chat.characterIds)
       ? chat.characterIds.filter((id): id is string => typeof id === "string")
       : [],
+    personaId: readString(chat.personaId).trim() || null,
   };
+  const nextCharacterIds = Array.from(
+    new Set((input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean)),
+  );
+  const nextPersonaId = input.personaId !== undefined ? readString(input.personaId).trim() || null : previous.personaId;
   const existing = readTranceState(parseRecord(chat.metadata));
   const state: TranceState = { ...createTranceState(input.request), runs: existing?.runs ?? [] };
-  const name = await tranceChatName(storage, previous.name, input.characterId);
+  const name = await tranceChatName(storage, previous.name, nextCharacterIds);
   await storage.update("chats", input.chatId, {
     connectionId: input.connectionId,
-    characterIds: [input.characterId],
+    characterIds: nextCharacterIds,
+    personaId: nextPersonaId,
     ...(name ? { name } : {}),
   });
   try {

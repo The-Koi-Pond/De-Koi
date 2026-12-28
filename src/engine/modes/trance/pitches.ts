@@ -23,7 +23,13 @@ import { untilAborted } from "../../shared/until-aborted";
 import { userFacingError } from "../../shared/user-facing-error";
 import { sourceTranscriptBudget } from "../../shared/text/chat-source";
 import { loadTranceLoreContext } from "./lore";
-import { renderTranceCharacterCard, type TranceCharacterCard } from "./prompts";
+import {
+  renderTranceCharacterCard,
+  renderTrancePersonaCard,
+  type TranceCharacterCard,
+  type TrancePersonaCard,
+} from "./prompts";
+import { loadChosenTrancePersona } from "./script";
 import { loadTranceSourceContext, renderTranceSource, type TranceSourceContext } from "./source";
 import {
   TRANCE_CATEGORY_LABELS,
@@ -48,6 +54,10 @@ export interface TrancePitch {
 export interface SuggestTranceInput {
   connectionId: string;
   characterId: string;
+  /** Optional full cast (including primary); falls back to `[characterId]` when omitted. */
+  characterIds?: string[];
+  /** Optional persona to include as the listener. */
+  personaId?: string | null;
   moods: TranceMood[];
   moodNote: string;
   /** Their own idea, when they gave one; every suggestion builds on it. */
@@ -133,18 +143,21 @@ function buildTrancePitchSystemPrompt(exact: boolean, source: TranceSourceContex
 
 function buildTrancePitchUserPrompt(
   input: SuggestTranceInput,
-  card: TranceCharacterCard,
+  cards: readonly TranceCharacterCard[],
   source: TranceSourceContext | null,
   lore = "",
+  persona: TrancePersonaCard | null = null,
 ): string {
   const feelings = [
     ...input.moods.map((mood) => TRANCE_MOOD_LABELS[mood]),
     ...(input.moodNote ? [`in their words: ${input.moodNote}`] : []),
   ];
   const exact = input.exact;
+  const listenerName = persona?.name.trim() || "the listener";
   return [
-    "## The character",
-    renderTranceCharacterCard(card),
+    cards.length > 1 ? "## The characters" : "## The character",
+    cards.map((card) => renderTranceCharacterCard(card, listenerName)).join("\n\n"),
+    ...(persona ? ["", "## The listener (persona)", renderTrancePersonaCard(persona)] : []),
     ...(lore.trim() ? ["", "## World and lore", lore.trim()] : []),
     ...(source ? ["", renderTranceSource(source)] : []),
     "",
@@ -174,13 +187,14 @@ function buildTrancePitchUserPrompt(
 
 function buildTrancePitchMessages(
   input: SuggestTranceInput,
-  card: TranceCharacterCard,
+  cards: readonly TranceCharacterCard[],
   source: TranceSourceContext | null,
   lore = "",
+  persona: TrancePersonaCard | null = null,
 ): LlmMessage[] {
   return [
     { role: "system", content: buildTrancePitchSystemPrompt(!!input.exact, source) },
-    { role: "user", content: buildTrancePitchUserPrompt(input, card, source, lore) },
+    { role: "user", content: buildTrancePitchUserPrompt(input, cards, source, lore, persona) },
   ];
 }
 
@@ -256,19 +270,22 @@ export async function suggestTrancePitches(
 ): Promise<TrancePitch[]> {
   const connectionId = input.connectionId.trim();
   if (!connectionId) throw userFacingError(TRANCE_PITCH_NO_CONNECTION);
-  const [character] = await loadCharacters(deps.storage, { characterIds: [input.characterId] });
-  if (!character) throw userFacingError(TRANCE_PITCH_NO_CHARACTER);
-  const card: TranceCharacterCard = {
+  const requestedIds = Array.from(
+    new Set((input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean)),
+  );
+  const characters = await loadCharacters(deps.storage, { characterIds: requestedIds });
+  if (characters.length === 0) throw userFacingError(TRANCE_PITCH_NO_CHARACTER);
+  const cards: TranceCharacterCard[] = characters.map((character) => ({
     name: character.name,
     description: character.description,
     personality: character.personality,
     scenario: character.scenario,
     mesExample: character.mesExample,
     systemPrompt: character.systemPrompt,
-  };
+  }));
   const sourceChatId = input.sourceChatId?.trim() || null;
   const maxTokens = sourceChatId ? SOURCE_REPLY_TOKENS : REPLY_TOKENS;
-  const [source, lore] = await Promise.all([
+  const [source, lore, persona] = await Promise.all([
     sourceChatId
       ? loadTranceSourceContext(
           deps.storage,
@@ -278,12 +295,18 @@ export async function suggestTrancePitches(
       : Promise.resolve(null),
     loadTranceLoreContext({
       storage: deps.storage,
-      chat: { id: sourceChatId ?? "", mode: "trance", characterIds: [character.id], metadata: {} },
-      character,
+      chat: {
+        id: sourceChatId ?? "",
+        mode: "trance",
+        characterIds: characters.map((character) => character.id),
+        metadata: {},
+      },
+      characters,
       scanParts: [input.idea, input.moodNote, input.exact?.basis],
     }),
+    loadChosenTrancePersona(deps.storage, input.personaId),
   ]);
-  const messages = buildTrancePitchMessages(input, card, source, lore);
+  const messages = buildTrancePitchMessages(input, cards, source, lore, persona);
   for (let attempt = 0; ; attempt += 1) {
     const raw = await untilAborted(
       deps.llm.complete({ connectionId, messages, parameters: { maxTokens, temperature: 1 } }, signal, {
