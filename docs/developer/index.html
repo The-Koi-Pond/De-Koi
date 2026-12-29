@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>De-Koi Developer Docs — Overview</title>
+    <link rel="stylesheet" href="./docs.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <a href="./index.html">De-Koi Docs</a>
+          <span>Developer Portal</span>
+        </div>
+        <nav class="nav" aria-label="Documentation">
+          <a href="./index.html" aria-current="page">Overview</a>
+          <a href="./getting-started.html">Getting Started</a>
+          <a href="./run-build.html">Run and Build</a>
+          <a href="./architecture.html">Architecture</a>
+          <a href="./modules.html">Modules</a>
+          <a href="./extensions.html">Extensions</a>
+          <a href="./impact-areas.html">Impact Areas</a>
+        </nav>
+      </aside>
+
+      <main class="content">
+        <p class="eyebrow">Developer Documentation</p>
+        <h1>De-Koi Overview</h1>
+        <p class="lead">
+          De-Koi is a Tauri v2 desktop application paired with a hostable Rust HTTP runtime (<code>de-koi-server</code>)
+          and an optional hosted Node generation runner (<code>src/runner</code>). This portal maps how the TypeScript
+          product engine, React UI, shared runtime adapters, and Rust capability crates fit together on
+          <code>main</code>.
+        </p>
+
+        <h2>Three Ownership Planes</h2>
+        <div class="grid">
+          <section class="panel">
+            <h3>1. React UI</h3>
+            <p>
+              Lives in <code>src/app</code>, <code>src/features</code>, and <code>src/shared</code>. Renders screens,
+              dialogs, panels, themes, and local UI state while calling typed wrappers in <code>src/shared/api</code>
+              and public engine entrypoints.
+            </p>
+          </section>
+          <section class="panel">
+            <h3>2. Product Engine</h3>
+            <p>
+              Lives in <code>src/engine</code>. React-free TypeScript domain logic covering prompt assembly, lorebook
+              and knowledge selection, agent execution, generation orchestration, Deki-senpai contracts, and separate
+              mode engines.
+            </p>
+          </section>
+          <section class="panel">
+            <h3>3. Rust Capabilities</h3>
+            <p>
+              Lives in <code>src-tauri</code>. Owns local storage, atomic persistence, encrypted secrets, provider HTTP
+              and streaming transport, managed media assets, imports, exports, integrations, and the hostable
+              <code>de-koi-server</code> binary.
+            </p>
+          </section>
+        </div>
+
+        <h2>Explore the Portal</h2>
+        <div class="grid">
+          <section class="panel">
+            <h3><a href="./getting-started.html">Getting Started</a></h3>
+            <p>
+              Start the local docs server, tour the repository layers, run the app, and walk through manual testing and
+              bug capture workflows.
+            </p>
+          </section>
+          <section class="panel">
+            <h3><a href="./run-build.html">Run and Build</a></h3>
+            <p>
+              Prerequisites, core commands, Linux WebKit workarounds, profiling with CrabNebula DevTools, manual
+              pre-alpha platform builds, hostable server options, Docker Compose, and verification checks.
+            </p>
+          </section>
+          <section class="panel">
+            <h3><a href="./architecture.html">Architecture</a></h3>
+            <p>
+              Physical feature layering, public entrypoints, mode boundaries, engine layers, Rust host dispatch, and
+              dependency guards enforced by <code>.dependency-cruiser.cjs</code>.
+            </p>
+          </section>
+          <section class="panel">
+            <h3><a href="./modules.html">Modules</a></h3>
+            <p>
+              Directory-by-directory map of feature packages, app and shared folders, engine layers,
+              <code>src/shared/api</code> adapters, Rust command modules, and workspace crates.
+            </p>
+          </section>
+          <section class="panel">
+            <h3><a href="./impact-areas.html">Impact Areas</a></h3>
+            <p>
+              Change-impact briefs, cross-boundary dependency maps, and verification checklists before modifying
+              generation, modes, Deki-senpai, storage, providers, or the hostable runtime.
+            </p>
+          </section>
+          <section class="panel">
+            <h3><a href="./extensions.html">Extensions</a></h3>
+            <p>
+              Local CSS/JS extension imports, manifest v1 permissions, the <code>marinara</code> runtime API, scoped
+              <code>plugin-memory</code> storage, samples, and recovery controls.
+            </p>
+          </section>
+        </div>
+
+        <h2>Current Tech Stack</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Plane</th>
+              <th>Primary Technologies</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Frontend UI</td>
+              <td>
+                React 19, TypeScript 5, Vite 7, Tailwind CSS 4, <code>lucide-react</code>, <code>sonner</code>,
+                <code>DOMPurify</code>
+              </td>
+            </tr>
+            <tr>
+              <td>Client State &amp; Queries</td>
+              <td>TanStack Query (<code>@tanstack/react-query</code>), TanStack Virtual, Zustand</td>
+            </tr>
+            <tr>
+              <td>Product Engine &amp; Runner</td>
+              <td>
+                React-free TypeScript in <code>src/engine</code>, Zod 4 validation, hosted Node generation runner in
+                <code>src/runner</code> (built via <code>vite.runner.config.ts</code>)
+              </td>
+            </tr>
+            <tr>
+              <td>Desktop &amp; Server Runtime</td>
+              <td>
+                Tauri 2, Rust (2021 edition), Axum 0.8, <code>tower-http</code>, <code>reqwest</code> with
+                <code>rustls-tls</code>, <code>tokio</code>, <code>serde</code>, <code>image</code>, <code>zip</code>,
+                <code>pdf-extract</code>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Architecture Highlights</h2>
+        <ul>
+          <li>
+            <strong>Shell and feature split:</strong> UI packages are physically organized into
+            <code>features/shell</code>, <code>features/modes</code>, <code>features/runtime</code>, and
+            <code>features/catalog</code> so downward dependency direction is visible from file paths alone.
+          </li>
+          <li>
+            <strong>React-free engine split:</strong> <code>src/engine</code> holds contracts, pure helpers, capability
+            ports, generation building blocks, agent runtime, and mode logic without importing React, Zustand,
+            <code>@tauri-apps/api</code>, or concrete <code>src/shared/api</code> wrappers.
+          </li>
+          <li>
+            <strong>Standalone Deki-senpai path:</strong> The repository assistant runs along its own narrow lane:
+            <code>src/features/shell/deki</code> &rarr; <code>src/engine/deki</code> &rarr;
+            <code>src/shared/api/deki-api.ts</code> &rarr; Rust <code>deki_prompt</code> commands and workspace
+            streaming events.
+          </li>
+          <li>
+            <strong>Shared Rust capability crates:</strong> Focused workspace crates in
+            <code>src-tauri/crates/*</code> back both embedded Tauri command handlers and hostable
+            <code>de-koi-server</code> HTTP dispatch.
+          </li>
+        </ul>
+
+        <h2>Core Architecture Shape</h2>
+        <pre class="mermaid">
+flowchart LR
+  UI["React UI (src/app, src/features)"]
+  Engine["Product Engine (src/engine)"]
+  Ports["Capability Ports (src/engine/capabilities)"]
+  API["Shared API Adapters (src/shared/api)"]
+  Commands["Tauri Commands / HTTP Dispatch (src-tauri/src)"]
+  Crates["Rust Capability Crates (src-tauri/crates/*)"]
+
+  UI --&gt; API
+  UI --&gt; Engine
+  Engine --&gt; Ports
+  Ports -. implemented by .-&gt; API
+  API --&gt; Commands
+  Commands --&gt; Crates
+        </pre>
+
+        <h2>Guiding Principles</h2>
+        <div class="grid">
+          <section class="panel">
+            <h3>One Owner per Behavior</h3>
+            <p>
+              Keep domain logic in its owning engine or Rust capability module rather than duplicating rules across UI
+              surfaces or helper wrappers.
+            </p>
+          </section>
+          <section class="panel">
+            <h3>Mode Separation</h3>
+            <p>
+              Conversation, Roleplay, Fanfic, and Trance stay independent top-level mode owners. Shared pieces belong in
+              lower layers, never sideways cross-mode imports.
+            </p>
+          </section>
+          <section class="panel">
+            <h3>Explicit Public Imports</h3>
+            <p>
+              Cross-package callers import curated entrypoints (<code>index.ts</code>, <code>shell.ts</code>,
+              <code>query-keys.ts</code>, <code>types.ts</code>) and focused <code>src/shared/api</code> wrappers.
+            </p>
+          </section>
+          <section class="panel">
+            <h3>Root-Cause Fixes</h3>
+            <p>
+              Trace the real contract before editing. Avoid fake success responses, silent catch blocks, broad fallback
+              shims, or UI-only guards over broken backend behavior.
+            </p>
+          </section>
+        </div>
+
+        <footer class="footer">
+          These pages can be opened directly as static files in a browser or served locally with
+          <code>pnpm docs:dev</code> at <code>http://127.0.0.1:4174/</code>.
+        </footer>
+      </main>
+    </div>
+    <script type="module" src="./shared.js"></script>
+  </body>
+</html>

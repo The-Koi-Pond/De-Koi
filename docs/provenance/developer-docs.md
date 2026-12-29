@@ -3,6 +3,7 @@
 Clean-room specification for replacing the 12 legacy documentation files in `docs/`:
 
 Static developer portal (`docs/developer/`):
+
 1. `docs/developer/docs.css`
 2. `docs/developer/shared.js`
 3. `docs/developer/index.html`
@@ -13,10 +14,7 @@ Static developer portal (`docs/developer/`):
 8. `docs/developer/extensions.html`
 9. `docs/developer/impact-areas.html`
 
-Standalone technical guides (`docs/`):
-10. `docs/card-css-theming-guide.md`
-11. `docs/profile-export-format-v2.md`
-12. `docs/token-budget-estimates.md`
+Standalone technical guides (`docs/`): 10. `docs/card-css-theming-guide.md` 11. `docs/profile-export-format-v2.md` 12. `docs/token-budget-estimates.md`
 
 Every file must be freshly authored in clear, plain, up-to-date De-Koi prose (no AI attribution, no references to a "refactor branch", and accurate to the current `main` tree).
 
@@ -35,7 +33,7 @@ All 9 files in `docs/developer/` MUST satisfy every check enforced by `pnpm chec
    - `./modules.html`
    - `./extensions.html`
    - `./impact-areas.html`
-   Mark the active page with `aria-current="page"`.
+     Mark the active page with `aria-current="page"`.
 3. **Resolvable local assets:** Every non-HTTP/non-hash/non-mailto `href` and `src` in the HTML files must resolve to an existing file on disk (including `./docs.css`, `./shared.js`, `./samples/extensions/soft-reading-mode.css`, and `./samples/extensions/local-ui-memory.json`).
 4. **Mermaid diagrams:** Across all 7 HTML pages combined, there must be **at least 6** elements matching `class="mermaid"` (recommended: 10+ across `index`, `getting-started`, `run-build`, `architecture`, `modules`, `impact-areas`).
 5. **Required commands in `docs/developer/run-build.html`:** Must contain the exact strings:
@@ -56,11 +54,13 @@ All 9 files in `docs/developer/` MUST satisfy every check enforced by `pnpm chec
 ## 2. Static Portal Assets (`docs/developer/docs.css` & `docs/developer/shared.js`)
 
 ### 2.1 `docs/developer/docs.css`
+
 - Clean, readable light-mode documentation stylesheet with sticky left sidebar (`220px–280px`) and main content column (`max-width: ~1120px`), collapsing into a stacked top nav below `820px`.
 - Warm paper / pond-sage palette (off-white surface, muted slate/ink text, deep teal accent, soft amber callout box, dark code block container).
 - Styled elements: `.shell`, `.sidebar`, `.brand`, `.nav` (with `aria-current="page"` highlight), `.content`, `.eyebrow`, `.lead`, `.grid` (responsive card grid), `.panel`, `.callout`, `code`/`kbd`, `pre`, `pre.mermaid` (light bordered container), `table`/`th`/`td`, and `.footer`.
 
 ### 2.2 `docs/developer/shared.js`
+
 - ES module importing Mermaid v10 from jsDelivr (`https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs`).
 - Initializes Mermaid with `startOnLoad: true`, `securityLevel: "strict"`, `theme: "base"`, and light theme variables matching `docs.css` (surface background, teal borders/primary fills, dark ink text, muted line color).
 
@@ -71,6 +71,7 @@ All 9 files in `docs/developer/` MUST satisfy every check enforced by `pnpm chec
 All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href="./docs.css" />`, `.shell` containing `<aside class="sidebar">` (brand + 7-link `<nav aria-label="Documentation">`), `<main class="content">`, and `<script type="module" src="./shared.js"></script>`.
 
 ### 3.1 `docs/developer/index.html` — Overview
+
 - Introduces De-Koi as a Tauri v2 desktop app paired with a hostable Rust HTTP runtime (`de-koi-server`) and hosted Node generation runner (`src/runner`).
 - Explains the 3 core ownership planes: React UI (`src/app`, `src/features`, `src/shared`), React-free TypeScript product engine (`src/engine`), and privileged Rust capabilities (`src-tauri`).
 - Card grid linking to all 6 sub-pages (`getting-started`, `run-build`, `architecture`, `modules`, `impact-areas`, `extensions`).
@@ -81,6 +82,7 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 - Footer noting static file viewing and `pnpm docs:dev`.
 
 ### 3.2 `docs/developer/getting-started.html` — Getting Started
+
 - Onboarding workflow for coding agents and developers:
   1. Start docs via `pnpm docs:dev` (`http://127.0.0.1:4174/`).
   2. Tour the layered repository structure.
@@ -93,6 +95,7 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 - Bug-fixing flow Mermaid diagram + reference to `skills/de-koi-getting-started/SKILL.md`.
 
 ### 3.3 `docs/developer/run-build.html` — Run and Build
+
 - Prerequisites table (Node.js & pnpm, Rust stable toolchain, OS Tauri prerequisites) + Arch/CachyOS `pacman` setup command.
 - Core commands (all 4 required strings present): `pnpm install`, `pnpm tauri dev` (note strict Vite port `1420`), `pnpm dev` (web shell only), `pnpm build`, `pnpm tauri build` (`productName` / window title `De-Koi`), `pnpm docs:dev` (`http://127.0.0.1:4174/`, noting not to use `pnpm docs`).
 - Linux WebKit rendering fallbacks (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, `GDK_BACKEND=x11`, and Firefox + `de-koi-server` fallback).
@@ -104,6 +107,7 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 - Mermaid sequence diagram illustrating `pnpm tauri dev`, Vite `:1420`, Rust Tauri host, optional `de-koi-server`, and React webview.
 
 ### 3.4 `docs/developer/architecture.html` — Architecture
+
 - Explains physical feature layering (`shell -> modes -> runtime -> catalog`) enforced by `.dependency-cruiser.cjs`.
 - High-level Source Shape Mermaid flowchart across `src/app`, `src/features`, `src/shared`, `src/engine`, and `src-tauri` (no `Engine --> API`).
 - Feature Dependency Direction Mermaid diagram + layer ownership table (`catalog`, `runtime`, `modes`, `shell`).
@@ -117,6 +121,7 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 - Checklist for adding or moving code (`pnpm check:architecture`, `pnpm check:docs`).
 
 ### 3.5 `docs/developer/modules.html` — Modules
+
 - Top-level source folders table (`src/app`, `src/features`, `src/shared`, `src/engine`, `src-tauri`).
 - Detailed Feature Modules table listing every catalog, runtime, mode, and shell package with its purpose and primary dependencies.
 - App & Shared Modules table (`src/app/{shell,providers,startup}`, `src/shared/{components,hooks,lib,stores,types/generated}`).
@@ -126,6 +131,7 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 - Rust Command Modules table grouping `src-tauri/src/commands/storage/*` by capability area (`admin`/`agents`/`custom_tools`, `bot_browser`/`game_state_snapshots`, `characters`/`chats`/`prompts`/`knowledge`, media/assets, `exports`/`imports`/`profile`, `generation`/`llm`/`http`/`sidecar`/`translation`, `integrations`, `deki`).
 
 ### 3.6 `docs/developer/extensions.html` — Extension Developer Guide
+
 - Explains local CSS/JS extensions imported under Settings > Extensions and the public `marinara` runtime object.
 - Import formats table (`.css`, `.js`, `.json`) including device-local activation and fingerprint rules (JS installs disabled; profile/remote imports never auto-activate).
 - Package Manifest section (`manifestVersion: 1`, `id`, `name`, `description`, `version`, `compatibility.deKoi` semver range, `permissions`, `ui.slots`, `entrypoints`) with JSON example and security callout (trusted page-level code; manifest permissions scope `marinara` helpers, not a browser sandbox; activation invalidates on code/style/identity/version/permission change).
@@ -137,6 +143,7 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 - Footer pointing to `src/app/providers/extension-runtime.ts`, `src/app/providers/extension-storage-api.ts`, and Settings > Extensions.
 
 ### 3.7 `docs/developer/impact-areas.html` — Impact Areas
+
 - Impact Brief template (`Owner`, `Behavior changed`, `Expected impact area`, `Dependent callers`, `Affected modes`, `Rust/TS boundary touched`, `Checks planned`).
 - Seven domain impact sections, each with a Mermaid flowchart + Touching/Review/Verify table:
   1. Chat & Generation
@@ -153,7 +160,9 @@ All 7 pages share the same accessible HTML5 layout: `<link rel="stylesheet" href
 ## 4. Standalone Technical Guides (`docs/*.md`)
 
 ### 4.1 `docs/card-css-theming-guide.md`
+
 Accurate user/creator guide for De-Koi's Character Card CSS support:
+
 - **Quick Start:** Embedding `<style>` in Creator Notes (Character Editor > Advanced); note that `mari-` class prefixes are preserved for compatibility with Marinara cards.
 - **How It Works:** Extracts `<style>` blocks, sanitizes, scopes to chat area, injects; documents **Chat Settings > Card Theming** modes (**Disabled**, **Exclusive**, **Chat**).
 - **Mode-Specific CSS (`@chat-mode`):** `@chat-mode roleplay { ... }` and `@chat-mode conversation { ... }`; rules outside blocks apply globally; `@media` works inside blocks; legacy `@chat-mode game` blocks from Marinara cards are ignored because De-Koi has no Game mode.
@@ -165,7 +174,9 @@ Accurate user/creator guide for De-Koi's Character Card CSS support:
 - **Exclusive vs Chat Scope Guidance**, **Practical Creator Tips** (9 concise tips covering Exclusive-first, `@chat-mode`, light/dark `rgba()`, subtle animations, documented selectors, mobile `@media`, layering, typing state, avatar), **AI Assistant Prompt Template** for generating compliant card CSS + testing checklist, and a **Complete Multi-Mode Example**.
 
 ### 4.2 `docs/profile-export-format-v2.md`
+
 Concise contract specification for De-Koi's Profile Export Format v2:
+
 - Explains that plain JSON profile export stays on backward-compatible v1 while Profile ZIP uses v2 (manifest + chunked JSONL record files) across Settings, the Tauri command, and remote HTTP download; v2 import auto-detects v2 ZIPs while preserving v1 JSON/ZIP support, preflights/validates before mutation, stages managed assets, and commits through the rollback-aware storage transaction.
 - Archive layout diagram (`manifest.json`, `tables/<tableName>/000001.jsonl`, `assets/index.json`).
 - Manifest fields (`type: "marinara_profile"`, `version: 2`, `exportedAt`, `appVersion`, `tables`, `assets`, `compatibility`) and table descriptor fields (`name`, `recordCount`, `files`, `bytes`, `schemaVersion`, `destructiveImportMode`).
@@ -174,7 +185,9 @@ Concise contract specification for De-Koi's Profile Export Format v2:
 - Unpacked folder import note (same preflight/commit rules when a folder contains a valid root `manifest.json`; currently remains future work while active transport accepts v2 ZIP packages) and Out of Scope summary.
 
 ### 4.3 `docs/token-budget-estimates.md`
+
 Design record for De-Koi's token estimation strategy:
+
 - States that De-Koi currently uses a deterministic heuristic (~4 UTF-16 characters per token) in prompt-budget paths (lorebook injection, knowledge retrieval, agent load costs).
 - Documents the decision not to bundle tokenizer-backed estimators yet (inconsistent portable local assets across newer GPT/Claude/Gemini families, false precision from pretending one tokenizer fits all, app size / offline distribution cost, requirement to stay React-free and provider-independent in `src/engine`).
 - Lists requirements for future provider-aware tokenizer support (design note only):

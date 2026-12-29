@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>De-Koi Developer Docs — Extension Developer Guide</title>
+    <link rel="stylesheet" href="./docs.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <a href="./index.html">De-Koi Docs</a>
+          <span>Developer Portal</span>
+        </div>
+        <nav class="nav" aria-label="Documentation">
+          <a href="./index.html">Overview</a>
+          <a href="./getting-started.html">Getting Started</a>
+          <a href="./run-build.html">Run and Build</a>
+          <a href="./architecture.html">Architecture</a>
+          <a href="./modules.html">Modules</a>
+          <a href="./extensions.html" aria-current="page">Extensions</a>
+          <a href="./impact-areas.html">Impact Areas</a>
+        </nav>
+      </aside>
+
+      <main class="content">
+        <p class="eyebrow">Extensibility</p>
+        <h1>Extension Developer Guide</h1>
+        <p class="lead">
+          De-Koi supports local CSS and JavaScript extensions imported under <strong>Settings &gt; Extensions</strong>.
+          JavaScript extensions receive a public <code>marinara</code> runtime object with auto-cleaned style, DOM,
+          timer, observer, and scoped storage helpers.
+        </p>
+
+        <h2>Import Formats &amp; Activation</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Format</th>
+              <th>Contents</th>
+              <th>Activation &amp; Fingerprint Rules</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>.css</code></td>
+              <td>Standalone stylesheet injected into the document.</td>
+              <td>Style-only extensions can be toggled locally without executing script code.</td>
+            </tr>
+            <tr>
+              <td><code>.js</code></td>
+              <td>Standalone JavaScript module executed with the <code>marinara</code> runtime object.</td>
+              <td>
+                Installs disabled by default. Activation is device-local and bound to a content fingerprint; profile or
+                remote imports never auto-activate JavaScript.
+              </td>
+            </tr>
+            <tr>
+              <td><code>.json</code></td>
+              <td>
+                Simple JSON bundle (<code>name</code>, <code>description</code>, <code>css</code>, <code>js</code>) or a
+                v1 package manifest with declared permissions and entrypoints.
+              </td>
+              <td>
+                Installs disabled whenever JavaScript is present. Profile restores and remote syncs require explicit
+                re-approval on each device.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Package Manifest (v1)</h2>
+        <p>
+          Structured extension packages declare <code>manifestVersion: 1</code>, stable identity, compatibility,
+          requested permissions, UI slot hints, and entrypoints:
+        </p>
+        <pre><code>{
+  "manifestVersion": 1,
+  "id": "example.reading-tools",
+  "name": "Reading Tools",
+  "description": "Adds typography tweaks and remembers one local toggle.",
+  "version": "1.0.0",
+  "compatibility": {
+    "deKoi": "&gt;=1.15.0 &lt;2.0.0"
+  },
+  "permissions": ["ui:styles", "runtime:dom", "storage:plugin-memory"],
+  "ui": {
+    "slots": ["floating-overlay"]
+  },
+  "entrypoints": {
+    "css": "./styles.css",
+    "js": "./index.js"
+  }
+}</code></pre>
+
+        <div class="callout">
+          <strong>Security boundary:</strong> JavaScript extensions run as trusted page-level code inside the app
+          window. Manifest <code>permissions</code> scope which helper methods are exposed on the
+          <code>marinara</code> object, not a browser-level sandbox. Any change to script code, stylesheet content,
+          extension identity, version, or declared permissions invalidates the local activation fingerprint and forces
+          re-approval before the extension runs again.
+        </div>
+
+        <h2>Runtime API (<code>marinara</code>)</h2>
+        <p>
+          For package manifests (<code>manifestVersion: 1</code>), helper groups on <code>marinara</code> are gated by
+          the declared permissions:
+        </p>
+        <ul>
+          <li><code>ui:styles</code> &rarr; exposes <code>addStyle</code>.</li>
+          <li>
+            <code>runtime:dom</code> &rarr; exposes <code>addElement</code>, <code>on</code>, <code>setInterval</code>,
+            <code>setTimeout</code>, <code>observe</code>, and <code>onCleanup</code>.
+          </li>
+          <li><code>storage:plugin-memory</code> &rarr; exposes <code>storage</code>.</li>
+        </ul>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Member</th>
+              <th>Permission</th>
+              <th>Behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>extensionId</code></td>
+              <td>Always present</td>
+              <td>Stable extension identifier string.</td>
+            </tr>
+            <tr>
+              <td><code>extensionName</code></td>
+              <td>Always present</td>
+              <td>Display name of the running extension.</td>
+            </tr>
+            <tr>
+              <td><code>addStyle(css)</code></td>
+              <td><code>ui:styles</code></td>
+              <td>
+                Appends a tracked <code>&lt;style&gt;</code> tag to <code>document.head</code>; removed on cleanup.
+              </td>
+            </tr>
+            <tr>
+              <td><code>addElement(parent, tag, attrs?)</code></td>
+              <td><code>runtime:dom</code></td>
+              <td>
+                Creates and appends an element (supports <code>textContent</code>, <code>innerHTML</code>, attributes);
+                removed on cleanup.
+              </td>
+            </tr>
+            <tr>
+              <td><code>storage</code></td>
+              <td><code>storage:plugin-memory</code></td>
+              <td>
+                Scoped CRUD adapter (<code>list</code>, <code>get</code>, <code>create</code>, <code>update</code>,
+                <code>delete</code>) restricted to <code>plugin-memory</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>on(target, event, handler)</code></td>
+              <td><code>runtime:dom</code></td>
+              <td>Registers an event listener and detaches it automatically on teardown.</td>
+            </tr>
+            <tr>
+              <td><code>setInterval(fn, ms)</code> / <code>setTimeout(fn, ms)</code></td>
+              <td><code>runtime:dom</code></td>
+              <td>Creates tracked timers that are cleared automatically when the extension stops.</td>
+            </tr>
+            <tr>
+              <td><code>observe(target, callback, options?)</code></td>
+              <td><code>runtime:dom</code></td>
+              <td>Attaches a tracked <code>MutationObserver</code> that disconnects on teardown.</td>
+            </tr>
+            <tr>
+              <td><code>onCleanup(fn)</code></td>
+              <td><code>runtime:dom</code></td>
+              <td>Registers a custom teardown callback (invoked immediately if already disposed).</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Storage Scope (<code>plugin-memory</code>)</h2>
+        <p>
+          <code>marinara.storage</code> only allows access to the <code>plugin-memory</code> collection and enforces a
+          strict per-extension namespace:
+        </p>
+        <ul>
+          <li>
+            <strong>Record IDs:</strong> Every record ID must start with <code>&lt;extensionId&gt;:</code> (when
+            creating with <code>key</code>, the runtime derives
+            <code>&lt;extensionId&gt;:&lt;encodeURIComponent(key)&gt;</code> automatically and stamps
+            <code>pluginId</code>).
+          </li>
+          <li>
+            <strong>Retain vs. purge on uninstall:</strong> Uninstalling an extension lets the user choose whether to
+            retain stored <code>plugin-memory</code> entries or purge that namespace immediately.
+          </li>
+          <li>
+            <strong>Reconnecting retained data:</strong> Re-installing an extension reconnects to retained memory only
+            when the storage namespace ID matches the original extension identity exactly.
+          </li>
+        </ul>
+
+        <pre><code>const key = "reading-density";
+const id = `${marinara.extensionId}:${encodeURIComponent(key)}`;
+
+const existing = await marinara.storage.get("plugin-memory", id);
+if (existing) {
+  await marinara.storage.update("plugin-memory", id, {
+    value: { compact: true },
+    schemaVersion: 1,
+  });
+} else {
+  await marinara.storage.create("plugin-memory", {
+    key,
+    value: { compact: true },
+    schemaVersion: 1,
+  });
+}</code></pre>
+
+        <h2>Cleanup Guidance</h2>
+        <p>
+          Resources created through <code>addStyle</code>, <code>addElement</code>, <code>on</code>,
+          <code>setInterval</code>, <code>setTimeout</code>, and <code>observe</code> are torn down automatically when
+          an extension is disabled, reloaded, or fails during startup. Register <code>marinara.onCleanup(...)</code> for
+          any extra state your script creates outside those helpers (such as custom <code>AudioContext</code> instances,
+          open sockets, or detached DOM attributes).
+        </p>
+
+        <h2>Downloadable Samples</h2>
+        <div class="grid">
+          <section class="panel">
+            <h3>Soft Reading Mode (CSS)</h3>
+            <p>Minimal stylesheet adjusting message line height and paragraph spacing via CSS custom properties.</p>
+            <p><a href="./samples/extensions/soft-reading-mode.css" download>Download soft-reading-mode.css</a></p>
+          </section>
+          <section class="panel">
+            <h3>Local UI Memory Sample (JSON)</h3>
+            <p>
+              Mounts a small floating panel, attaches a click listener, persists one toggle in
+              <code>plugin-memory</code>, and registers an <code>onCleanup</code> hook.
+            </p>
+            <p><a href="./samples/extensions/local-ui-memory.json" download>Download local-ui-memory.json</a></p>
+          </section>
+        </div>
+
+        <h2>Security, Recovery &amp; Managed Fonts</h2>
+        <h3>Security Expectations</h3>
+        <ul>
+          <li>Only enable JavaScript extensions whose source code you have inspected and trust.</li>
+          <li>Never store provider API keys or credentials in <code>plugin-memory</code> or extension source files.</li>
+          <li>
+            Use <code>textContent</code> instead of untrusted <code>innerHTML</code> whenever rendering user or model
+            text.
+          </li>
+          <li>Clean up all listeners, styles, and timers when disabled so toggling extensions never leaks state.</li>
+        </ul>
+
+        <h3>Customization Recovery</h3>
+        <p>
+          If a broken theme, custom CSS snippet, or extension makes the UI unusable, open De-Koi with
+          <code>?safe-mode=customizations</code> in the URL to bypass custom CSS/JS extensions and recover cleanly.
+          Theme previews also render inside a sandboxed preview frame before applying changes globally.
+        </p>
+
+        <h3>Managed Fonts</h3>
+        <p>
+          In the embedded desktop app, custom fonts live in the managed <code>fonts/</code> data folder served through
+          the Tauri asset protocol. On the hostable remote runtime, font uploads are validated server-side as
+          <code>TTF</code>, <code>OTF</code>, <code>WOFF</code>, or <code>WOFF2</code> up to <code>10 MiB</code> per
+          file before being written to managed storage.
+        </p>
+
+        <footer class="footer">
+          Implementation references: <code>src/app/providers/extension-runtime.ts</code>,
+          <code>src/app/providers/extension-storage-api.ts</code>, and <strong>Settings &gt; Extensions</strong>.
+        </footer>
+      </main>
+    </div>
+    <script type="module" src="./shared.js"></script>
+  </body>
+</html>

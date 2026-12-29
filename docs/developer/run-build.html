@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>De-Koi Developer Docs — Run and Build</title>
+    <link rel="stylesheet" href="./docs.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <a href="./index.html">De-Koi Docs</a>
+          <span>Developer Portal</span>
+        </div>
+        <nav class="nav" aria-label="Documentation">
+          <a href="./index.html">Overview</a>
+          <a href="./getting-started.html">Getting Started</a>
+          <a href="./run-build.html" aria-current="page">Run and Build</a>
+          <a href="./architecture.html">Architecture</a>
+          <a href="./modules.html">Modules</a>
+          <a href="./extensions.html">Extensions</a>
+          <a href="./impact-areas.html">Impact Areas</a>
+        </nav>
+      </aside>
+
+      <main class="content">
+        <p class="eyebrow">Local Development &amp; Operations</p>
+        <h1>Run and Build</h1>
+        <p class="lead">
+          Everything needed to install dependencies, run the Tauri desktop app, profile IPC and WebView frames, launch
+          the hostable <code>de-koi-server</code> runtime, build containers, and run verification checks.
+        </p>
+
+        <h2>Prerequisites</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Requirement</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Node.js &amp; pnpm</td>
+              <td>
+                Current Node.js LTS plus <code>pnpm</code> (repo pins <code>packageManager</code> to
+                <code>pnpm@10.x</code>).
+              </td>
+            </tr>
+            <tr>
+              <td>Rust Stable Toolchain</td>
+              <td>
+                <code>rustup</code> with the stable toolchain, <code>cargo</code>, <code>rustfmt</code>, and
+                <code>clippy</code> for workspace checks in <code>src-tauri</code>.
+              </td>
+            </tr>
+            <tr>
+              <td>OS Tauri Prerequisites</td>
+              <td>
+                Windows: MSVC Build Tools and WebView2 Runtime. Linux: WebKitGTK 4.1, GTK 3,
+                <code>libayatana-appindicator</code>, <code>librsvg</code>, <code>patchelf</code>, and
+                OpenSSL/pkg-config headers.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Arch / CachyOS System Packages</h3>
+        <pre><code>sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libappindicator-gtk3 librsvg patchelf</code></pre>
+
+        <h2>Core Commands</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>pnpm install</code></td>
+              <td>Install JavaScript workspace dependencies.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm tauri dev</code></td>
+              <td>
+                Launch the desktop Tauri shell against Vite on strict port
+                <code>1420</code> (<code>http://localhost:1420</code>). Keep port <code>1420</code> free so Tauri
+                attaches to the active frontend dev server.
+              </td>
+            </tr>
+            <tr>
+              <td><code>pnpm dev</code></td>
+              <td>
+                Start the Vite web shell only (no embedded Rust host). Useful for frontend iteration when pointed at a
+                running <code>de-koi-server</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>pnpm build</code></td>
+              <td>Typecheck (<code>tsc -b</code>) and build the production frontend bundle into <code>dist/</code>.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm tauri build</code></td>
+              <td>
+                Compile the desktop application bundle with <code>productName</code> and window title
+                <code>De-Koi</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>pnpm docs:dev</code></td>
+              <td>
+                Serve this developer portal locally at <code>http://127.0.0.1:4174/</code>. Always use
+                <code>pnpm docs:dev</code> — do not add or run <code>pnpm docs</code>, which collides with package
+                manager documentation behavior.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Linux WebKit Rendering Fallbacks</h2>
+        <p>
+          Some Linux GPU drivers or Wayland compositors exhibit blank windows, flicker, or DMA-BUF crashes inside
+          WebKitGTK. Try these fallbacks in order:
+        </p>
+        <pre><code>WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm tauri dev
+GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm tauri dev</code></pre>
+        <p>
+          If WebKitGTK still misbehaves on a given desktop session, run <code>de-koi-server</code> alongside
+          <code>pnpm dev</code> and open the app in Firefox pointed at the local remote runtime URL.
+        </p>
+
+        <h2>Tauri Performance Monitoring</h2>
+        <p>
+          De-Koi wires the Rust <code>devtools</code> Cargo feature (<code>tauri-plugin-devtools</code>) for CrabNebula
+          DevTools during development, alongside the browser WebView Performance panel for JavaScript layout and
+          rendering captures.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Observed Span or Bottleneck</th>
+              <th>Primary Owner to Investigate</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>ipc::request::run</code></td>
+              <td>
+                Rust command execution inside <code>src-tauri/src/commands/storage/*</code> or capability crates
+                (storage locks, file I/O, image decoding, or blocking work on the async runtime).
+              </td>
+            </tr>
+            <tr>
+              <td><code>ipc::request::deserialize_arg</code></td>
+              <td>
+                Oversized command payloads sent from <code>src/shared/api</code> (large base64 blobs, unprojected chat
+                lists, or redundant record snapshots).
+              </td>
+            </tr>
+            <tr>
+              <td><code>ipc::request::respond</code> / <code>wry::eval</code></td>
+              <td>
+                Large JSON responses crossing the Tauri bridge back into the WebView; check field selections,
+                pagination, or asset URL streaming instead of inline payloads.
+              </td>
+            </tr>
+            <tr>
+              <td>Long WebView frame tasks</td>
+              <td>
+                React rendering, virtualization, or markdown/CSS sanitization inside <code>src/features</code> and
+                <code>src/shared/components</code>.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Recommended Profiling Passes</h3>
+        <ol>
+          <li>Cold startup through initial chat list hydration and active theme mount.</li>
+          <li>Opening a long transcript, scrolling rapidly, and toggling message overlays.</li>
+          <li>Streaming a live generation response with lorebook, world-state, or expression updates active.</li>
+          <li>Importing or exporting a character card or profile archive with managed media assets.</li>
+        </ol>
+
+        <h2>Manual Pre-Alpha Platform Builds</h2>
+        <div class="callout">
+          <strong>Pre-alpha warning:</strong> Manual platform builds are dispatched from <code>main</code> as unsigned
+          GitHub pre-releases (<code>make_latest=false</code>). Always test pre-alpha installers and APKs against
+          throwaway data rather than an irreplaceable primary profile.
+        </div>
+
+        <h3>Desktop &amp; Server Targets</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>Artifact / Path</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Windows x64</td>
+              <td>NSIS / MSI desktop installer</td>
+              <td>Unsigned pre-alpha build; Windows SmartScreen prompts are expected.</td>
+            </tr>
+            <tr>
+              <td>macOS</td>
+              <td>Excluded from manual pre-alpha builds</td>
+              <td>Not built in the unsigned pre-alpha matrix.</td>
+            </tr>
+            <tr>
+              <td>Linux x64</td>
+              <td>AppImage / Debian package</td>
+              <td>Standard x86_64 desktop packages built from <code>main</code>.</td>
+            </tr>
+            <tr>
+              <td>Raspberry Pi ARM64 (bare metal)</td>
+              <td>
+                Packaged via <code>scripts/pi-bare-metal-package.sh</code> and updated via
+                <code>scripts/pi-bare-metal-update.sh</code>
+              </td>
+              <td>
+                Ships <code>de-koi-server</code>, the built web frontend, and runner assets for ARM64 Raspberry Pi
+                hosts.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Mobile Targets</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>Artifact / Status</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Android arm64</td>
+              <td>Debug APK (<code>com.de_koi.prealpha</code>)</td>
+              <td>Sideloadable pre-alpha debug package intended for testing against throwaway or remote data.</td>
+            </tr>
+            <tr>
+              <td>iOS</td>
+              <td>Deferred</td>
+              <td>Not part of the current manual pre-alpha build matrix.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Hostable Remote Rust Runtime</h2>
+        <p>
+          De-Koi ships a standalone Rust HTTP server binary (<code>de-koi-server</code>) backed by the same storage,
+          security, asset, LLM, integration, and sidecar crates used by the desktop app:
+        </p>
+        <pre><code>cargo run --manifest-path src-tauri/Cargo.toml --bin de-koi-server</code></pre>
+        <ul>
+          <li><strong>Default listen address:</strong> <code>http://127.0.0.1:8787</code>.</li>
+          <li>
+            <strong>Health &amp; sidecar endpoints:</strong> <code>GET /health</code> (supports writable storage probe)
+            and <code>POST /api/sidecar/v1/embeddings</code> for local embeddings.
+          </li>
+          <li>
+            <strong>Managed Local Sidecar:</strong> Reports status and exposes the synthetic <code>sidecar:local</code>
+            connection when configured.
+          </li>
+        </ul>
+
+        <h3>Server Environment Variables</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Variable</th>
+              <th>Behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>DE_KOI_SERVER_ADDR</code></td>
+              <td>Socket address to bind (default <code>127.0.0.1:8787</code>).</td>
+            </tr>
+            <tr>
+              <td><code>DE_KOI_DATA_DIR</code></td>
+              <td>Directory holding server profile data, managed assets, and uploads.</td>
+            </tr>
+            <tr>
+              <td><code>LOG_PRESET=prompt-connections</code></td>
+              <td>Disables verbose per-request logging while keeping prompt/connection diagnostics readable.</td>
+            </tr>
+            <tr>
+              <td><code>LOG_DISABLE_REQUEST_LOGGING=true</code></td>
+              <td>Suppresses routine HTTP request log lines.</td>
+            </tr>
+            <tr>
+              <td><code>DE_KOI_RUNNER_SCRIPT</code></td>
+              <td>
+                Path to the built Node generation runner (<code>pnpm build:runner</code>); when set,
+                <code>runner_supervisor.rs</code> supervises the autonomous runner next to <code>de-koi-server</code>
+                so chat replies and fanfic batches survive closed browser tabs.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>BASIC_AUTH_USER</code>, <code>BASIC_AUTH_PASS</code>, <code>IP_ALLOWLIST</code>,
+                <code>ALLOW_UNAUTHENTICATED_PRIVATE_NETWORK</code>
+              </td>
+              <td>
+                Non-loopback fail-closed access controls. Binding beyond loopback requires explicit authentication or
+                allowlist policy rather than silently opening an unauthenticated port.
+              </td>
+            </tr>
+            <tr>
+              <td><code>CORS_ORIGINS</code>, <code>CSRF_TRUSTED_ORIGINS</code></td>
+              <td>
+                Explicit allowlists for browser origins calling the remote runtime across origins and for mutating
+                requests protected by CSRF checks.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="callout">
+          <strong>Shared API HTTP pipeline:</strong> Remote-capable actions always travel through one explicit path:
+          typed wrapper in <code>src/shared/api</code> &rarr; <code>tauri-client.ts</code> /
+          <code>remote-runtime.ts</code> allowlist &rarr; <code>/api/invoke</code> (or a dedicated SSE/asset route in
+          <code>http_server.rs</code>) &rarr; explicit handler in <code>http_dispatch.rs</code> &rarr; focused Rust
+          capability module. Never call <code>de-koi-server</code> with raw <code>fetch</code> from feature or engine
+          code.
+        </div>
+
+        <h2>Docker &amp; Docker Compose</h2>
+        <p>Run the containerized server locally with Docker Compose:</p>
+        <pre><code>docker compose up --build</code></pre>
+        <ul>
+          <li>
+            <strong>Persistent vs. throwaway data:</strong> By default <code>docker-compose.yml</code> mounts the named
+            volume <code>de-koi-server-data</code> at <code>/data</code> (with profile records stored under
+            <code>/data/data</code>). Override <code>DE_KOI_HOST_DATA_DIR</code> to point at a throwaway host directory
+            during testing.
+          </li>
+          <li>
+            <strong>Loopback binding by default:</strong> Compose publishes <code>127.0.0.1:8787:8787</code> so the
+            container is reachable only from the local host unless explicitly exposed behind a reverse proxy or
+            configured access controls.
+          </li>
+        </ul>
+        <p>Or build and run the image directly:</p>
+        <pre><code>docker build -t de-koi-server:local .
+docker run --rm -p 127.0.0.1:8787:8787 -e DE_KOI_SERVER_ADDR=0.0.0.0:8787 -e DE_KOI_DATA_DIR=/data -v de-koi-server-data:/data de-koi-server:local</code></pre>
+
+        <h2>Verification Commands</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>What It Verifies</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>pnpm typecheck</code></td>
+              <td>TypeScript project references compilation (<code>tsc -b</code>).</td>
+            </tr>
+            <tr>
+              <td><code>pnpm build</code></td>
+              <td>Typecheck plus production Vite bundle build.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm test</code></td>
+              <td>Vitest unit and integration test suite.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm test:prompt-snapshots:update</code></td>
+              <td>Regenerates prompt assembly snapshot baselines after intentional prompt contract changes.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm test:ui</code></td>
+              <td>Builds the frontend and executes Playwright browser UI tests.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm test:ui:run</code></td>
+              <td>Runs Playwright UI tests against an already built frontend.</td>
+            </tr>
+            <tr>
+              <td><code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code></td>
+              <td>Compiles the Tauri host, <code>de-koi-server</code>, and all workspace crates.</td>
+            </tr>
+            <tr>
+              <td><code>pnpm check:docs</code></td>
+              <td>
+                Validates developer portal links, asset paths, Mermaid count, required commands, skill frontmatter,
+                schema docs, README feature list, and Pi container checks.
+              </td>
+            </tr>
+            <tr>
+              <td><code>pnpm check</code></td>
+              <td>
+                Full repository verification gate: deterministic checks (line endings, architecture, security policy,
+                storage contracts, frontend, docs, workflow checks), Rust workspace check, and unused-code check.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Dev &amp; Runtime Request Flow</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  participant Dev as Developer (pnpm tauri dev)
+  participant Vite as Vite Dev Server (:1420)
+  participant WebView as React WebView
+  participant Tauri as Rust Tauri Host
+  participant Server as Optional de-koi-server (:8787)
+
+  Dev-&gt;&gt;Vite: Start frontend dev server
+  Dev-&gt;&gt;Tauri: Build and launch desktop shell
+  Tauri-&gt;&gt;WebView: Load http://localhost:1420
+  WebView-&gt;&gt;Vite: HMR module updates
+  alt Embedded desktop runtime
+    WebView-&gt;&gt;Tauri: Typed src/shared/api invoke / channel
+    Tauri--&gt;&gt;WebView: JSON result or streamed events
+  else Remote runtime URL configured
+    WebView-&gt;&gt;Server: POST /api/invoke or SSE stream
+    Server--&gt;&gt;WebView: JSON result or SSE events
+  end
+        </pre>
+
+        <footer class="footer">
+          Next: see <a href="./architecture.html">Architecture</a> for feature layering, engine layers, and dependency
+          enforcement rules.
+        </footer>
+      </main>
+    </div>
+    <script type="module" src="./shared.js"></script>
+  </body>
+</html>

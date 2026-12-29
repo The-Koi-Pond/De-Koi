@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>De-Koi Developer Docs — Modules</title>
+    <link rel="stylesheet" href="./docs.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <a href="./index.html">De-Koi Docs</a>
+          <span>Developer Portal</span>
+        </div>
+        <nav class="nav" aria-label="Documentation">
+          <a href="./index.html">Overview</a>
+          <a href="./getting-started.html">Getting Started</a>
+          <a href="./run-build.html">Run and Build</a>
+          <a href="./architecture.html">Architecture</a>
+          <a href="./modules.html" aria-current="page">Modules</a>
+          <a href="./extensions.html">Extensions</a>
+          <a href="./impact-areas.html">Impact Areas</a>
+        </nav>
+      </aside>
+
+      <main class="content">
+        <p class="eyebrow">Codebase Map</p>
+        <h1>Modules</h1>
+        <p class="lead">
+          Directory-level reference for De-Koi's frontend packages, React-free engine layers, shared API wrappers, Rust
+          command modules, and workspace capability crates.
+        </p>
+
+        <h2>Top-Level Source Folders</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Folder</th>
+              <th>Primary Role</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>src/app</code></td>
+              <td>React bootstrap, shell layout, top bars/navigation rail, providers, and startup effects.</td>
+            </tr>
+            <tr>
+              <td><code>src/features</code></td>
+              <td>
+                Layered React UI packages split across <code>catalog</code>, <code>runtime</code>, <code>modes</code>,
+                and <code>shell</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/shared</code></td>
+              <td>
+                Generic UI primitives, frontend hooks, utilities, UI stores, generated types, and runtime API adapters.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine</code></td>
+              <td>
+                React-free TypeScript product engine, capability ports, generation pipeline, Deki-senpai contract, and
+                modes.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src-tauri</code></td>
+              <td>
+                Tauri desktop host, <code>de-koi-server</code> HTTP server, command facades, and Rust capability crates.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Feature Modules (<code>src/features</code>)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Layer</th>
+              <th>Package</th>
+              <th>Purpose</th>
+              <th>Primary Dependencies</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/chats</code></td>
+              <td>Chat lists, folders, query keys, CRUD mutations, and storage-facing hooks.</td>
+              <td><code>src/shared/api</code>, <code>engine/contracts</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/characters</code></td>
+              <td>Character library, card editor, starter character creation, and memory/sprite tabs.</td>
+              <td>
+                <code>catalog/sprites</code>, <code>catalog/memory-maintenance</code>, <code>src/shared/api</code>
+              </td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/personas</code></td>
+              <td>User persona library, editor, and persona sprite bindings.</td>
+              <td><code>catalog/sprites</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/sprites</code></td>
+              <td>
+                Shared sprite query keys/hooks, sheet generation dialog (<code>generation/</code>), and saved-sprite
+                editors (<code>editors/</code>).
+              </td>
+              <td><code>src/shared/api</code>, <code>engine/contracts</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/connections</code></td>
+              <td>LLM, image, and helper connection records, query hooks, and model metadata.</td>
+              <td><code>src/shared/api</code>, <code>engine/contracts</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/lorebooks</code></td>
+              <td>Lorebook library, entry editor, image attachments, and folder links.</td>
+              <td><code>catalog/library-folders</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/presets</code> &amp; <code>chat-presets</code></td>
+              <td>Prompt presets, chat presets, sampler defaults, and preset editors.</td>
+              <td><code>catalog/library-folders</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/agents</code></td>
+              <td>Built-in and custom agent configuration, prompts, and tool bindings.</td>
+              <td><code>src/shared/api</code>, <code>engine/contracts</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/gallery</code></td>
+              <td>Managed image gallery items, previews, and media actions.</td>
+              <td><code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/knowledge</code></td>
+              <td>Knowledge source files and "Who knows this?" epistemic edge editor.</td>
+              <td><code>src/shared/api</code>, <code>engine/contracts</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/library-folders</code></td>
+              <td>Durable folder hierarchy hooks shared by lorebooks and prompt presets.</td>
+              <td><code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/regex-scripts</code></td>
+              <td>Regex script listing, editor routes, scoped filtering, and runtime hooks.</td>
+              <td><code>src/shared/api</code>, <code>engine/generation-core</code></td>
+            </tr>
+            <tr>
+              <td>Catalog</td>
+              <td><code>features/catalog/memory-maintenance</code></td>
+              <td>Shared chat and canonical memory cleanup review, preview, apply, and undo UI.</td>
+              <td><code>src/shared/api</code>, <code>engine/agents-runtime</code></td>
+            </tr>
+            <tr>
+              <td>Runtime</td>
+              <td><code>features/runtime/generation</code></td>
+              <td>Binds React UI, capability ports, and hosted runner reattachment to engine generation.</td>
+              <td><code>catalog/*</code>, <code>engine/generation</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Runtime</td>
+              <td><code>features/runtime/world-state</code></td>
+              <td>Live world-state inspection, editing, and snapshot synchronization.</td>
+              <td><code>catalog/*</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Runtime</td>
+              <td><code>features/runtime/visuals</code></td>
+              <td>Sprite overlays, expression display, and background staging controls.</td>
+              <td><code>catalog/sprites</code>, <code>engine/shared</code></td>
+            </tr>
+            <tr>
+              <td>Runtime</td>
+              <td><code>features/runtime/tracker</code></td>
+              <td>Session tracker UI and per-chat runtime state display.</td>
+              <td><code>catalog/chats</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/shared/chat-ui</code></td>
+              <td>
+                Shared transcript, message actions, speech controls, setup wizard, composer input, overlays, and Story
+                Continuity modal.
+              </td>
+              <td><code>runtime/*</code>, <code>catalog/*</code>, <code>engine/shared</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/shared/scene-ui</code></td>
+              <td>Shared active-scene and concluded-scene cards mounted by Conversation and Roleplay.</td>
+              <td><code>catalog/chats</code>, <code>engine/contracts</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/conversation</code></td>
+              <td>Conversation transcript, voice note player, voice call screen/ports, and autonomous bursts UI.</td>
+              <td><code>modes/shared/*</code>, <code>runtime/*</code>, <code>engine/modes/chat</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/roleplay</code></td>
+              <td>
+                Roleplay surface, HUD, campaigns panel, continuity director, world tick, coach, flesh-out, encounters,
+                scenes, and scene sound.
+              </td>
+              <td><code>modes/shared/*</code>, <code>runtime/*</code>, <code>engine/modes/roleplay</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/fanfic</code></td>
+              <td>
+                Fanfic request form, outline review, chapter reader, version controls, comments, and continue-as-chat
+                bridge.
+              </td>
+              <td><code>modes/shared/*</code>, <code>runtime/*</code>, <code>engine/modes/fanfic</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/trance</code></td>
+              <td>
+                Scripts mode setup, progressive beat player, backdrop, Web Audio ambience, voice playback, and exit
+                controls.
+              </td>
+              <td><code>modes/shared/*</code>, <code>runtime/*</code>, <code>engine/modes/trance</code></td>
+            </tr>
+            <tr>
+              <td>Modes</td>
+              <td><code>features/modes/router</code></td>
+              <td>Concrete mode switchboard and Home screen (including Pond koi ring and mode choices).</td>
+              <td><code>modes/{conversation,roleplay,fanfic,trance}</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/settings</code></td>
+              <td>
+                App settings panels, appearance/themes, TTS config card, managed fonts, extensions, and remote runtime
+                URL.
+              </td>
+              <td><code>modes/*</code>, <code>runtime/*</code>, <code>catalog/*</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/connections</code></td>
+              <td>Provider connection setup, secret entry, and local sidecar management UI.</td>
+              <td><code>catalog/connections</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/music</code></td>
+              <td>Music Player widget and source settings (including Spotify PKCE connection).</td>
+              <td><code>src/shared/api</code>, <code>engine/shared</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/deki</code></td>
+              <td>Deki-senpai chat surface, Pond scene, live workspace activity, and data/source approval cards.</td>
+              <td><code>engine/deki</code>, <code>src/shared/api/deki-api.ts</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/discovery</code></td>
+              <td>In-app Discover guide, searchable feature metadata registry, and action routing.</td>
+              <td><code>src/shared</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/plugins</code></td>
+              <td>Bundled opt-in core modules registry, settings UI, runtime mounting, and ME Notes notepad.</td>
+              <td><code>catalog/*</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/bot-browser</code></td>
+              <td>
+                Multi-provider character discovery browser (ChubAI, JannyAI, CharacterTavern, Pygmalion, Wyvern,
+                DataCat) and PNG card import.
+              </td>
+              <td><code>catalog/characters</code>, <code>src/shared/api</code></td>
+            </tr>
+            <tr>
+              <td>Shell</td>
+              <td><code>features/shell/imports</code>, <code>onboarding</code>, <code>notifications</code></td>
+              <td>Profile/card import flows, first-run onboarding helpers, and notification surfaces.</td>
+              <td><code>catalog/*</code>, <code>src/shared/api</code></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>App &amp; Shared Modules</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Path</th>
+              <th>Responsibility</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>src/app/shell</code></td>
+              <td>
+                Main window layout (<code>AppShell.tsx</code>), title bar, Pond desktop <code>NavRail.tsx</code>, and
+                panel routing.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/app/providers</code></td>
+              <td>
+                React Query provider, theme/font mounting, and custom extension runtime
+                (<code>extension-runtime.ts</code>, <code>extension-storage-api.ts</code>).
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/app/startup</code></td>
+              <td>Startup hydration effects, safe-mode handling, and runtime initialization.</td>
+            </tr>
+            <tr>
+              <td><code>src/shared/components</code></td>
+              <td>Generic reusable UI primitives and Pond icon set shared across features.</td>
+            </tr>
+            <tr>
+              <td><code>src/shared/hooks</code></td>
+              <td>Browser and UI utility hooks with no feature-specific ownership.</td>
+            </tr>
+            <tr>
+              <td><code>src/shared/lib</code></td>
+              <td>Frontend utilities (slash commands, sound playback, markdown/CSS sanitization helpers).</td>
+            </tr>
+            <tr>
+              <td><code>src/shared/stores</code></td>
+              <td>Zustand client UI stores (appearance/theme state, active panels, transient encounter state).</td>
+            </tr>
+            <tr>
+              <td><code>src/shared/types/generated</code></td>
+              <td>TypeScript DTO bindings exported from Rust domain crates.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Engine Modules (<code>src/engine</code> &amp; <code>src/runner</code>)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Path</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>src/engine/contracts</code></td>
+              <td>Domain types, Zod schemas, constants, and mode metadata shapes.</td>
+            </tr>
+            <tr>
+              <td><code>src/engine/core</code></td>
+              <td>Deterministic core utilities (results, IDs, clock, JSON helpers).</td>
+            </tr>
+            <tr>
+              <td><code>src/engine/capabilities</code></td>
+              <td>Capability port interfaces for storage, LLM, voice, assets, and integrations.</td>
+            </tr>
+            <tr>
+              <td><code>src/engine/shared</code></td>
+              <td>
+                Pure reusable logic (expression detection, voice-session state machine, carry-on, chat transcripts,
+                sound cues, music metadata).
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine/generation-core</code></td>
+              <td>
+                Prompt assembly, lorebook triggers, regex transforms, token budget estimates, and message building.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine/agents-runtime</code></td>
+              <td>Agent execution, tool calls, knowledge retrieval, and memory helpers.</td>
+            </tr>
+            <tr>
+              <td><code>src/engine/generation</code></td>
+              <td>
+                Generation lifecycle, persistence, helper connection picker, epistemic access, and story
+                consolidation/continuity.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine/deki</code></td>
+              <td>TypeScript request/response contract for Deki-senpai.</td>
+            </tr>
+            <tr>
+              <td><code>src/engine/modes/chat</code></td>
+              <td>
+                Conversation mode logic, autonomous bursts, voice notes, voice-call delivery tags, and sent-media
+                helpers.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine/modes/roleplay</code></td>
+              <td>
+                Roleplay scenes, campaigns, continuity director, world tick, coach, flesh-out, encounters, scene sound,
+                and staged starters.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine/modes/fanfic</code></td>
+              <td>
+                Fanfic prompt assembly, chapter refs, versions, extras, auto-polish, comments, batch runner rules, and
+                chat bridges.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/engine/modes/trance</code></td>
+              <td>
+                Scripts mode requests, pitches, single-call beat generation, share serialization, and chat-source
+                bridges.
+              </td>
+            </tr>
+            <tr>
+              <td><code>src/runner</code></td>
+              <td>
+                Hosted Node generation runner bundling engine orchestration with server adapters for background chat and
+                fanfic jobs.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Rust Modules &amp; Workspace Crates</h2>
+        <pre class="mermaid">
+flowchart TD
+  Host["src-tauri/src (Tauri lib.rs / app.rs &amp; de-koi-server HTTP runtime)"]
+  Commands["src-tauri/src/commands/storage/*"]
+  Core["crates/core"]
+  Security["crates/security"]
+  Storage["crates/storage"]
+  Assets["crates/assets"]
+  LLM["crates/llm"]
+  Integrations["crates/integrations"]
+  Sidecar["crates/sidecar"]
+
+  Host --&gt; Commands
+  Commands --&gt; Core
+  Commands --&gt; Security
+  Commands --&gt; Storage
+  Commands --&gt; Assets
+  Commands --&gt; LLM
+  Commands --&gt; Integrations
+  Commands --&gt; Sidecar
+        </pre>
+
+        <h2>Shared API Modules (<code>src/shared/api</code>)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Adapter Group</th>
+              <th>Representative Modules</th>
+              <th>Responsibility</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Transport Core</td>
+              <td><code>tauri-client.ts</code>, <code>remote-runtime.ts</code></td>
+              <td>Low-level Tauri IPC invoke/channel transport and allowlisted remote HTTP/SSE dispatch.</td>
+            </tr>
+            <tr>
+              <td>Storage &amp; Memory</td>
+              <td>
+                <code>storage-api.ts</code>, <code>plugin-memory-api.ts</code>, <code>story-continuity-api.ts</code>
+              </td>
+              <td>Collection CRUD, namespaced plugin memory, canonical memory, and story continuity inspection.</td>
+            </tr>
+            <tr>
+              <td>Generation &amp; Runner</td>
+              <td><code>llm-api.ts</code>, <code>generation-runner-api.ts</code>, <code>local-sidecar-api.ts</code></td>
+              <td>LLM streaming, provider requests, hosted runner jobs/reattach, and Local Model sidecar control.</td>
+            </tr>
+            <tr>
+              <td>Roleplay Specialized APIs</td>
+              <td>
+                <code>roleplay-continuity-director-api.ts</code>, <code>roleplay-world-tick-api.ts</code>,
+                <code>roleplay-coach-api.ts</code>, <code>roleplay-flesh-out-api.ts</code>
+              </td>
+              <td>Focused wrappers for Roleplay planning, time skips, scene coaching, and sketch expansion.</td>
+            </tr>
+            <tr>
+              <td>Media, Browser &amp; Integrations</td>
+              <td>
+                <code>sprite-api.ts</code>, <code>music-api.ts</code>, <code>bot-browser-command-api.ts</code>,
+                <code>deki-api.ts</code>
+              </td>
+              <td>
+                Sprite sheet generation/upload, Music Player/Spotify commands, Bot Browser proxied fetches, and
+                Deki-senpai streams/approvals.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Rust Command Modules (<code>src-tauri/src/commands/storage/*</code>)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Capability Area</th>
+              <th>Modules</th>
+              <th>What They Own</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Admin, Agents &amp; Tools</td>
+              <td><code>admin</code>, <code>agents</code>, <code>custom_tools</code></td>
+              <td>Administrative maintenance, agent persistence, and custom tool definitions/execution.</td>
+            </tr>
+            <tr>
+              <td>Bot Browser &amp; Snapshots</td>
+              <td><code>bot_browser/*</code>, <code>game_state_snapshots</code></td>
+              <td>Safe outbound character site requests, asset fetching, and structured state snapshots.</td>
+            </tr>
+            <tr>
+              <td>Core Library &amp; Knowledge</td>
+              <td>
+                <code>characters</code>, <code>chats</code>, <code>prompts</code>, <code>knowledge</code>,
+                <code>knowledge_edges</code>, <code>canonical_memory</code>
+              </td>
+              <td>
+                Character/chat lifecycle, prompt presets, knowledge sources, epistemic edges, and canonical memory
+                overlap rules.
+              </td>
+            </tr>
+            <tr>
+              <td>Media &amp; Managed Assets</td>
+              <td>
+                <code>avatars</code>, <code>backgrounds</code>, <code>entity_images</code>, <code>fonts</code>,
+                <code>gallery</code>, <code>lorebook_images</code>, <code>managed_thumbnails</code>,
+                <code>sprites</code>, <code>images/providers/*</code>
+              </td>
+              <td>
+                Managed media storage, thumbnail generation, font validation, sprite uploads, and multi-provider image
+                generation.
+              </td>
+            </tr>
+            <tr>
+              <td>Exports, Imports &amp; Profiles</td>
+              <td><code>exports</code>, <code>imports</code>, <code>profile</code></td>
+              <td>
+                Character card PNG/JSON imports, profile v1/v2 ZIP export and preflighted transactional import, and
+                backups.
+              </td>
+            </tr>
+            <tr>
+              <td>Generation, LLM &amp; Sidecar</td>
+              <td>
+                <code>generation</code>, <code>llm</code>, <code>http</code>, <code>sidecar</code>,
+                <code>translation</code>
+              </td>
+              <td>
+                Provider streaming transport, secret-backed HTTP requests, Local Model sidecar commands, and translation
+                calls.
+              </td>
+            </tr>
+            <tr>
+              <td>Integrations</td>
+              <td>
+                <code>integrations/*</code> (<code>music_spotify</code>, <code>music_settings</code>,
+                <code>tts_voice_note</code>)
+              </td>
+              <td>Spotify PKCE auth/playback, Music Player settings, TTS synthesis, and managed voice note storage.</td>
+            </tr>
+            <tr>
+              <td>Deki-senpai</td>
+              <td>
+                <code>deki.rs</code> &amp; <code>deki/*</code> (<code>data_cli</code>, <code>automation</code>,
+                <code>source_edit</code>, <code>memory_edit</code>, <code>approvals</code>, <code>events</code>,
+                <code>action_parser</code>)
+              </td>
+              <td>
+                Scoped codebase search/read, dry-run planning, approval-gated edits, and live workspace event streams.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <footer class="footer">
+          Next: see <a href="./extensions.html">Extensions</a> to author local CSS/JS packages, or
+          <a href="./impact-areas.html">Impact Areas</a> before cross-boundary changes.
+        </footer>
+      </main>
+    </div>
+    <script type="module" src="./shared.js"></script>
+  </body>
+</html>
