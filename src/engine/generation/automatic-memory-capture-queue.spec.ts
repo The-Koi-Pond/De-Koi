@@ -2073,5 +2073,34 @@ describe("automatic memory capture reasons on the reply", () => {
       expect(warn).toHaveBeenCalled();
       warn.mockRestore();
     });
+
+    it("does not warn when patching capture status returns 404 for a deleted reply", async () => {
+      const harness = queueStorage();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      await harness.enqueue();
+      (harness.storage as { patchMemoryCaptureMessageExtra: unknown }).patchMemoryCaptureMessageExtra = async (
+        _leaseId: string,
+        _messageId: string,
+        patch: Record<string, unknown>,
+      ) => {
+        const captureStatus = (patch.memoryCapture as Record<string, unknown> | undefined)?.status;
+        if (captureStatus === "failed" || captureStatus === "retryable") {
+          throw Object.assign(new Error("messages/assistant-1 was not found"), {
+            status: 404,
+            details: { code: "not_found", details: null, message: "messages/assistant-1 was not found" },
+          });
+        }
+        return {};
+      };
+      const llm = passingValueReviewLlm(async () => {
+        throw new Error("temporary failure");
+      });
+
+      const result = await processAutomaticMemoryCaptureQueue({ storage: harness.storage, llm });
+
+      expect(result.retryable).toBe(1);
+      expect(warn).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
   });
 });

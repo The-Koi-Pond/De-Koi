@@ -296,6 +296,15 @@ async function updateJob(
   return storage.update<JsonRecord>(MEMORY_CAPTURE_JOBS_COLLECTION, id, patch);
 }
 
+function isMessageNotFoundError(error: unknown): boolean {
+  const record = parseRecord(error);
+  const details = parseRecord(record.details);
+  const code = readString(record.code || details.code)
+    .trim()
+    .toLowerCase();
+  return record.status === 404 || code === "not_found";
+}
+
 async function patchMemoryCaptureStatus(
   storage: StorageGateway,
   job: JsonRecord,
@@ -948,6 +957,7 @@ export async function processAutomaticMemoryCaptureQueue(
           },
           leaseId,
         ).catch((statusError: unknown) => {
+          if (isMessageNotFoundError(statusError)) return;
           // The job row above already holds the failure; only the reply's status chip is out of date.
           console.warn("[memory-capture] could not mark the reply's capture status", statusError);
         });
