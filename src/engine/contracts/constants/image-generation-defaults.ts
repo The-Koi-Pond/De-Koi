@@ -9,46 +9,6 @@ import type {
 import { isRecord, readString } from "../../shared/value-readers";
 
 export const IMAGE_DEFAULTS_STORAGE_KEY = "imageGeneration";
-const IMAGE_GENERATION_DEFAULTS_VERSION = 1 as const;
-
-const IMAGE_DEFAULTS_SERVICES: ImageDefaultsService[] = ["automatic1111", "comfyui", "novelai"];
-
-const DEFAULT_AUTOMATIC1111_DEFAULTS: Automatic1111Defaults = {
-  promptPrefix: "",
-  negativePromptPrefix: "",
-  sampler: "Euler a",
-  scheduler: "",
-  steps: 20,
-  cfgScale: 7,
-  clipSkip: null,
-  restoreFaces: false,
-  denoisingStrength: 0.6,
-};
-
-const DEFAULT_COMFYUI_DEFAULTS: ComfyUiDefaults = {
-  promptPrefix: "",
-  negativePromptPrefix: "",
-  sampler: "euler_ancestral",
-  scheduler: "normal",
-  steps: 20,
-  cfgScale: 7,
-  denoisingStrength: 1,
-  clipSkip: null,
-  uploadPlaceholderOnMissingReference: false,
-};
-
-const DEFAULT_NOVELAI_DEFAULTS: NovelAiDefaults = {
-  promptPrefix: "",
-  negativePromptPrefix: "",
-  sampler: "k_euler_ancestral",
-  noiseSchedule: "karras",
-  steps: 28,
-  promptGuidance: 6,
-  promptGuidanceRescale: 0,
-  undesiredContentPreset: 0,
-  referenceStrength: 0.6,
-  referenceFidelity: 1,
-};
 
 export const SD_WEBUI_SAMPLER_OPTIONS = [
   { value: "", label: "Automatic / backend default" },
@@ -121,28 +81,181 @@ export interface NormalizeImageGenerationProfileResult {
   changed: boolean;
 }
 
+const MAX_SEED = 4_294_967_295;
+
+function createDefaultAutomatic1111Defaults(): Automatic1111Defaults {
+  return {
+    promptPrefix: "",
+    negativePromptPrefix: "",
+    sampler: "Euler a",
+    scheduler: "",
+    steps: 20,
+    cfgScale: 7,
+    clipSkip: null,
+    restoreFaces: false,
+    denoisingStrength: 0.6,
+  };
+}
+
+function createDefaultComfyUiDefaults(): ComfyUiDefaults {
+  return {
+    promptPrefix: "",
+    negativePromptPrefix: "",
+    sampler: "euler_ancestral",
+    scheduler: "normal",
+    steps: 20,
+    cfgScale: 7,
+    denoisingStrength: 1,
+    clipSkip: null,
+    uploadPlaceholderOnMissingReference: false,
+  };
+}
+
+function createDefaultNovelAiDefaults(): NovelAiDefaults {
+  return {
+    promptPrefix: "",
+    negativePromptPrefix: "",
+    sampler: "k_euler_ancestral",
+    noiseSchedule: "karras",
+    steps: 28,
+    promptGuidance: 6,
+    promptGuidanceRescale: 0,
+    undesiredContentPreset: 0,
+    referenceStrength: 0.6,
+    referenceFidelity: 1,
+  };
+}
+
+function parseFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const parsed = parseFiniteNumber(value);
+  if (parsed === null) return fallback;
+  return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const parsed = parseFiniteNumber(value);
+  if (parsed === null) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function clampNullableInt(value: unknown, min: number, max: number, fallback: number | null): number | null {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "string" && value.trim() === "") return fallback;
+  const parsed = parseFiniteNumber(value);
+  if (parsed === null) return fallback;
+  return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+function readBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function readTrimmedOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readPromptWording(value: unknown): ImagePromptWording | null {
+  return value === "tags" || value === "descriptive" ? value : null;
+}
+
+function normalizeAutomatic1111Block(raw: unknown): Automatic1111Defaults {
+  const defaults = createDefaultAutomatic1111Defaults();
+  if (!isRecord(raw)) return defaults;
+
+  return {
+    promptPrefix: readString(raw.promptPrefix, defaults.promptPrefix),
+    negativePromptPrefix: readString(raw.negativePromptPrefix, defaults.negativePromptPrefix),
+    sampler: readString(raw.sampler, defaults.sampler).trim(),
+    scheduler: readString(raw.scheduler, defaults.scheduler).trim(),
+    steps: clampInt(raw.steps, 1, 150, defaults.steps),
+    cfgScale: clampNumber(raw.cfgScale, 0, 30, defaults.cfgScale),
+    clipSkip: clampNullableInt(raw.clipSkip, 1, 12, defaults.clipSkip),
+    restoreFaces: readBoolean(raw.restoreFaces, defaults.restoreFaces),
+    denoisingStrength: clampNumber(raw.denoisingStrength, 0, 1, defaults.denoisingStrength),
+  };
+}
+
+function normalizeComfyUiBlock(raw: unknown): ComfyUiDefaults {
+  const defaults = createDefaultComfyUiDefaults();
+  if (!isRecord(raw)) return defaults;
+
+  return {
+    promptPrefix: readString(raw.promptPrefix, defaults.promptPrefix),
+    negativePromptPrefix: readString(raw.negativePromptPrefix, defaults.negativePromptPrefix),
+    sampler: readString(raw.sampler, defaults.sampler).trim(),
+    scheduler: readString(raw.scheduler, defaults.scheduler).trim(),
+    steps: clampInt(raw.steps, 1, 150, defaults.steps),
+    cfgScale: clampNumber(raw.cfgScale, 0, 30, defaults.cfgScale),
+    denoisingStrength: clampNumber(raw.denoisingStrength, 0, 1, defaults.denoisingStrength),
+    clipSkip: clampNullableInt(raw.clipSkip, 1, 12, defaults.clipSkip),
+    uploadPlaceholderOnMissingReference: readBoolean(
+      raw.uploadPlaceholderOnMissingReference,
+      defaults.uploadPlaceholderOnMissingReference,
+    ),
+  };
+}
+
+function normalizeNovelAiBlock(raw: unknown): NovelAiDefaults {
+  const defaults = createDefaultNovelAiDefaults();
+  if (!isRecord(raw)) return defaults;
+
+  const sampler = readString(raw.sampler, defaults.sampler).trim();
+  const noiseSchedule = readString(raw.noiseSchedule, defaults.noiseSchedule).trim();
+
+  return {
+    promptPrefix: readString(raw.promptPrefix, defaults.promptPrefix),
+    negativePromptPrefix: readString(raw.negativePromptPrefix, defaults.negativePromptPrefix),
+    sampler: sampler || defaults.sampler,
+    noiseSchedule: noiseSchedule || defaults.noiseSchedule,
+    steps: clampInt(raw.steps, 1, 150, defaults.steps),
+    promptGuidance: clampNumber(raw.promptGuidance, 0, 30, defaults.promptGuidance),
+    promptGuidanceRescale: clampNumber(raw.promptGuidanceRescale, 0, 1, defaults.promptGuidanceRescale),
+    undesiredContentPreset: clampInt(raw.undesiredContentPreset, 0, 4, defaults.undesiredContentPreset),
+    referenceStrength: clampNumber(raw.referenceStrength, 0, 1, defaults.referenceStrength),
+    referenceFidelity: clampNumber(raw.referenceFidelity, 0, 1, defaults.referenceFidelity),
+  };
+}
+
 export function imageSourceToDefaultsService(value: unknown): ImageDefaultsService | null {
   if (typeof value !== "string") return null;
   const normalized = value.trim().toLowerCase();
   if (normalized === "drawthings") return "automatic1111";
-  return isImageDefaultsService(normalized) ? normalized : null;
-}
-
-function isImageDefaultsService(value: unknown): value is ImageDefaultsService {
-  return typeof value === "string" && (IMAGE_DEFAULTS_SERVICES as string[]).includes(value);
+  if (normalized === "automatic1111" || normalized === "comfyui" || normalized === "novelai") {
+    return normalized;
+  }
+  return null;
 }
 
 export function createDefaultImageGenerationProfile(service: ImageDefaultsService): ImageGenerationDefaultsProfile {
-  const profile: ImageGenerationDefaultsProfile = {
-    version: IMAGE_GENERATION_DEFAULTS_VERSION,
+  const base: ImageGenerationDefaultsProfile = {
+    version: 1,
     service,
     seed: -1,
     styleProfileId: null,
   };
-  if (service === "automatic1111") profile.automatic1111 = { ...DEFAULT_AUTOMATIC1111_DEFAULTS };
-  if (service === "comfyui") profile.comfyui = { ...DEFAULT_COMFYUI_DEFAULTS };
-  if (service === "novelai") profile.novelai = { ...DEFAULT_NOVELAI_DEFAULTS };
-  return profile;
+
+  if (service === "automatic1111") {
+    return { ...base, automatic1111: createDefaultAutomatic1111Defaults() };
+  }
+  if (service === "comfyui") {
+    return { ...base, comfyui: createDefaultComfyUiDefaults() };
+  }
+  return { ...base, novelai: createDefaultNovelAiDefaults() };
 }
 
 export function normalizeImageGenerationProfile(
@@ -150,130 +263,62 @@ export function normalizeImageGenerationProfile(
   service: ImageDefaultsService,
 ): NormalizeImageGenerationProfileResult {
   if (!isRecord(rawProfile)) {
-    return { profile: createDefaultImageGenerationProfile(service), changed: true };
+    return {
+      profile: createDefaultImageGenerationProfile(service),
+      changed: true,
+    };
   }
 
-  const profile = createDefaultImageGenerationProfile(service);
-  profile.seed = readInteger(rawProfile.seed, -1, -1, 4_294_967_295);
-  profile.styleProfileId = readNullableString(rawProfile.styleProfileId);
   const promptWording = readPromptWording(rawProfile.promptWording);
-  if (promptWording) profile.promptWording = promptWording;
+  const base: ImageGenerationDefaultsProfile = {
+    version: 1,
+    service,
+    seed: clampInt(rawProfile.seed, -1, MAX_SEED, -1),
+    styleProfileId: readTrimmedOrNull(rawProfile.styleProfileId),
+  };
 
-  if (service === "automatic1111") {
-    profile.automatic1111 = normalizeAutomatic1111Defaults(rawProfile.automatic1111);
-  } else if (service === "comfyui") {
-    profile.comfyui = normalizeComfyUiDefaults(rawProfile.comfyui);
-  } else {
-    profile.novelai = normalizeNovelAiDefaults(rawProfile.novelai);
+  if (promptWording !== null) {
+    base.promptWording = promptWording;
   }
 
-  const changed = JSON.stringify(profile) !== JSON.stringify(rawProfile);
-  return { profile, changed };
+  let profile: ImageGenerationDefaultsProfile;
+  if (service === "automatic1111") {
+    profile = { ...base, automatic1111: normalizeAutomatic1111Block(rawProfile.automatic1111) };
+  } else if (service === "comfyui") {
+    profile = { ...base, comfyui: normalizeComfyUiBlock(rawProfile.comfyui) };
+  } else {
+    profile = { ...base, novelai: normalizeNovelAiBlock(rawProfile.novelai) };
+  }
+
+  return {
+    profile,
+    changed: JSON.stringify(profile) !== JSON.stringify(rawProfile),
+  };
 }
 
 export function sanitizeImageGenerationProfile(
-  profile: ImageGenerationDefaultsProfile,
+  profile: unknown,
   service: ImageDefaultsService,
 ): ImageGenerationDefaultsProfile {
   return normalizeImageGenerationProfile(profile, service).profile;
 }
 
-function normalizeAutomatic1111Defaults(rawDefaults: unknown): Automatic1111Defaults {
-  const raw = isRecord(rawDefaults) ? rawDefaults : {};
-  return {
-    promptPrefix: readString(raw.promptPrefix, DEFAULT_AUTOMATIC1111_DEFAULTS.promptPrefix),
-    negativePromptPrefix: readString(raw.negativePromptPrefix, DEFAULT_AUTOMATIC1111_DEFAULTS.negativePromptPrefix),
-    sampler: readString(raw.sampler, DEFAULT_AUTOMATIC1111_DEFAULTS.sampler),
-    scheduler: readString(raw.scheduler, DEFAULT_AUTOMATIC1111_DEFAULTS.scheduler),
-    steps: readInteger(raw.steps, DEFAULT_AUTOMATIC1111_DEFAULTS.steps, 1, 150),
-    cfgScale: readNumber(raw.cfgScale, DEFAULT_AUTOMATIC1111_DEFAULTS.cfgScale, 0, 30),
-    clipSkip: readNullableInteger(raw.clipSkip, DEFAULT_AUTOMATIC1111_DEFAULTS.clipSkip, 1, 12),
-    restoreFaces: readBoolean(raw.restoreFaces, DEFAULT_AUTOMATIC1111_DEFAULTS.restoreFaces),
-    denoisingStrength: readNumber(raw.denoisingStrength, DEFAULT_AUTOMATIC1111_DEFAULTS.denoisingStrength, 0, 1),
-  };
-}
-
-function normalizeComfyUiDefaults(rawDefaults: unknown): ComfyUiDefaults {
-  const raw = isRecord(rawDefaults) ? rawDefaults : {};
-  return {
-    promptPrefix: readString(raw.promptPrefix, DEFAULT_COMFYUI_DEFAULTS.promptPrefix),
-    negativePromptPrefix: readString(raw.negativePromptPrefix, DEFAULT_COMFYUI_DEFAULTS.negativePromptPrefix),
-    sampler: readString(raw.sampler, DEFAULT_COMFYUI_DEFAULTS.sampler),
-    scheduler: readString(raw.scheduler, DEFAULT_COMFYUI_DEFAULTS.scheduler),
-    steps: readInteger(raw.steps, DEFAULT_COMFYUI_DEFAULTS.steps, 1, 150),
-    cfgScale: readNumber(raw.cfgScale, DEFAULT_COMFYUI_DEFAULTS.cfgScale, 0, 30),
-    denoisingStrength: readNumber(raw.denoisingStrength, DEFAULT_COMFYUI_DEFAULTS.denoisingStrength, 0, 1),
-    clipSkip: readNullableInteger(raw.clipSkip, DEFAULT_COMFYUI_DEFAULTS.clipSkip, 1, 12),
-    uploadPlaceholderOnMissingReference: readBoolean(
-      raw.uploadPlaceholderOnMissingReference,
-      DEFAULT_COMFYUI_DEFAULTS.uploadPlaceholderOnMissingReference,
-    ),
-  };
-}
-
-function normalizeNovelAiDefaults(rawDefaults: unknown): NovelAiDefaults {
-  const raw = isRecord(rawDefaults) ? rawDefaults : {};
-  return {
-    promptPrefix: readString(raw.promptPrefix, DEFAULT_NOVELAI_DEFAULTS.promptPrefix),
-    negativePromptPrefix: readString(raw.negativePromptPrefix, DEFAULT_NOVELAI_DEFAULTS.negativePromptPrefix),
-    sampler: readString(raw.sampler, DEFAULT_NOVELAI_DEFAULTS.sampler),
-    noiseSchedule: readString(raw.noiseSchedule, DEFAULT_NOVELAI_DEFAULTS.noiseSchedule),
-    steps: readInteger(raw.steps, DEFAULT_NOVELAI_DEFAULTS.steps, 1, 150),
-    promptGuidance: readNumber(raw.promptGuidance, DEFAULT_NOVELAI_DEFAULTS.promptGuidance, 0, 30),
-    promptGuidanceRescale: readNumber(raw.promptGuidanceRescale, DEFAULT_NOVELAI_DEFAULTS.promptGuidanceRescale, 0, 1),
-    undesiredContentPreset: readInteger(
-      raw.undesiredContentPreset,
-      DEFAULT_NOVELAI_DEFAULTS.undesiredContentPreset,
-      0,
-      4,
-    ),
-    referenceStrength: readNumber(raw.referenceStrength, DEFAULT_NOVELAI_DEFAULTS.referenceStrength, 0, 1),
-    referenceFidelity: readNumber(raw.referenceFidelity, DEFAULT_NOVELAI_DEFAULTS.referenceFidelity, 0, 1),
-  };
-}
-
-function readPromptWording(value: unknown): ImagePromptWording | null {
-  return value === "tags" || value === "descriptive" ? value : null;
-}
-
-/** The connection's own Prompt wording, or null when it follows the app setting. */
 export function connectionImagePromptWording(connection: unknown): ImagePromptWording | null {
   if (!isRecord(connection)) return null;
-  let parameters: unknown = connection.defaultParameters;
-  if (typeof parameters === "string") {
+
+  let params: unknown = connection.defaultParameters;
+  if (typeof params === "string") {
     try {
-      parameters = JSON.parse(parameters);
+      params = JSON.parse(params);
     } catch {
       return null;
     }
   }
-  if (!isRecord(parameters)) return null;
-  const profile = parameters[IMAGE_DEFAULTS_STORAGE_KEY];
-  return isRecord(profile) ? readPromptWording(profile.promptWording) : null;
-}
 
-function readNullableString(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
-}
+  if (!isRecord(params)) return null;
 
-function readBoolean(value: unknown, fallback: boolean): boolean {
-  return typeof value === "boolean" ? value : fallback;
-}
+  const stored = params[IMAGE_DEFAULTS_STORAGE_KEY];
+  if (!isRecord(stored)) return null;
 
-function readNumber(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, value));
-}
-
-function readInteger(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.trunc(Math.min(max, Math.max(min, value)));
-}
-
-function readNullableInteger(value: unknown, fallback: number | null, min: number, max: number): number | null {
-  if (value === null || value === "" || value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.trunc(Math.min(max, Math.max(min, value)));
+  return readPromptWording(stored.promptWording);
 }

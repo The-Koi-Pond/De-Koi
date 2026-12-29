@@ -1,10 +1,6 @@
-// ──────────────────────────────────────────────
-// Regex Script Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
-import { patchSchema } from "./patch-schema";
 
-const regexPlacementSchema = z.enum(["ai_output", "user_input"]);
+import { patchSchema } from "./patch-schema";
 
 export const createRegexScriptSchema = z.object({
   characterId: z.string().nullable().default(null),
@@ -14,10 +10,9 @@ export const createRegexScriptSchema = z.object({
   findRegex: z.string().min(1),
   replaceString: z.string().default(""),
   trimStrings: z.array(z.string()).prefault([]),
-  placement: z.array(regexPlacementSchema).min(1),
+  placement: z.array(z.enum(["ai_output", "user_input"])).min(1),
   flags: z.string().default("gi"),
   promptOnly: z.boolean().default(false),
-  /** Where the replacement shows. Rows without one read `promptOnly`. */
   applyMode: z.enum(["prompt", "display", "both"]).optional(),
   order: z.number().int().default(0),
   minDepth: z.number().int().nullable().default(null),
@@ -27,6 +22,7 @@ export const createRegexScriptSchema = z.object({
 export const updateRegexScriptSchema = patchSchema(createRegexScriptSchema).extend({
   sortOrder: z.number().int().optional(),
 });
+
 export const reorderRegexScriptsSchema = z.object({
   scriptIds: z.array(z.string().min(1)),
 });

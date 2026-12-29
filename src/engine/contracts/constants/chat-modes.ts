@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Chat Mode Definitions
-// ──────────────────────────────────────────────
 import type { ChatMode } from "../types/chat.js";
 
 export interface ChatModeDefinition {
@@ -8,7 +5,6 @@ export interface ChatModeDefinition {
   name: string;
   description: string;
   icon: string;
-  /** Which agents are enabled by default for this mode */
   defaultAgents: string[];
 }
 

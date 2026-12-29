@@ -1,10 +1,5 @@
-// -----------------------------------------------------------------------------
-// Export/Import Envelope Types
-// -----------------------------------------------------------------------------
-
 import type { ChatMemoryKind, ChatMemoryScopeType, ChatMode } from "./chat.js";
 
-/** Supported export entity types. */
 export type ExportType =
   | "marinara_character"
   | "marinara_persona"
@@ -14,7 +9,6 @@ export type ExportType =
   | "marinara_memory_recall"
   | "marinara_profile";
 
-/** Wrapper envelope for exported data. */
 export interface ExportEnvelope<T = unknown> {
   type: ExportType;
   version: 1;
