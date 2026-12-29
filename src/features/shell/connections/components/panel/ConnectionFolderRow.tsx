@@ -133,7 +133,7 @@ export function ConnectionFolderRow({
 
         <div
           data-de-koi-action-group="connection-folder"
-          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100"
         >
           <button
             type="button"

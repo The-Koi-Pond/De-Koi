@@ -113,55 +113,57 @@ export function ConnectionRow({
         }
       }}
       className={cn(
-        "group flex items-center gap-2.5 rounded-xl border px-2.5 py-2 transition-colors",
+        "group relative flex flex-col gap-2 rounded-xl border px-2.5 py-2 transition-colors md:flex-row md:items-center md:gap-2.5",
         isEditing
           ? "border-[var(--primary)]/50 bg-[var(--primary)]/10"
           : "border-[var(--border)]/60 bg-[var(--card)]/60 hover:bg-[var(--accent)]/60",
       )}
     >
-      <button
-        type="button"
-        title={pictureActionLabel}
-        aria-label={pictureActionLabel}
-        onClick={(event) => {
-          event.stopPropagation();
-          onRequestImageUpload(conn.id);
-        }}
-        className={cn(
-          "relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br ring-1 ring-[var(--border)]/60",
-          badgeGradient,
-        )}
-      >
-        {imageUrl ? (
-          <img src={imageUrl} alt="" className="h-full w-full object-cover" />
-        ) : (
-          <Link size="0.9375rem" aria-hidden="true" />
-        )}
-        <span className="absolute inset-0 flex items-center justify-center bg-black/50 text-white opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100">
-          <Camera size="0.8125rem" aria-hidden="true" />
-        </span>
-        {isSelected && (
-          <span
-            aria-label="Active connection"
-            className="absolute -right-0.5 -bottom-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-white shadow"
-          >
-            <Check size="0.625rem" aria-hidden="true" />
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        <button
+          type="button"
+          title={pictureActionLabel}
+          aria-label={pictureActionLabel}
+          onClick={(event) => {
+            event.stopPropagation();
+            onRequestImageUpload(conn.id);
+          }}
+          className={cn(
+            "relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br ring-1 ring-[var(--border)]/60",
+            badgeGradient,
+          )}
+        >
+          {imageUrl ? (
+            <img src={imageUrl} alt="" className="h-full w-full object-cover" />
+          ) : (
+            <Link size="0.9375rem" aria-hidden="true" />
+          )}
+          <span className="absolute inset-0 flex items-center justify-center bg-black/50 text-white opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100">
+            <Camera size="0.8125rem" aria-hidden="true" />
           </span>
-        )}
-      </button>
+          {isSelected && (
+            <span
+              aria-label="Active connection"
+              className="absolute -right-0.5 -bottom-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-white shadow"
+            >
+              <Check size="0.625rem" aria-hidden="true" />
+            </span>
+          )}
+        </button>
 
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-xs font-medium text-[var(--foreground)]" title={conn.name}>
-          {conn.name}
-        </p>
-        <p className="truncate text-[0.6875rem] text-[var(--muted-foreground)]">
-          {conn.provider} • {conn.model || "No model set"}
-        </p>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-xs font-medium text-[var(--foreground)]" title={conn.name}>
+            {conn.name}
+          </p>
+          <p className="truncate text-[0.6875rem] text-[var(--muted-foreground)]">
+            {conn.provider} • {conn.model || "No model set"}
+          </p>
+        </div>
       </div>
 
       <div
         data-de-koi-action-group="connection"
-        className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+        className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 max-md:justify-end max-md:border-t max-md:border-[var(--border)]/30 max-md:pt-1.5 max-md:opacity-100 md:absolute md:right-2 md:top-1/2 md:-translate-y-1/2 md:rounded-lg md:bg-[var(--sidebar)] md:px-1 md:py-0.5 md:shadow-sm md:ring-1 md:ring-[var(--border)]"
       >
         <button
           type="button"

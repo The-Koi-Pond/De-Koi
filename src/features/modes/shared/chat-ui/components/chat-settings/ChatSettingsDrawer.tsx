@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Compass, Regex, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { createPortal } from "react-dom";
 import type { CharacterGroup } from "../../../../../../engine/contracts/types/character";
 import {
   getEffectiveMemoryRecallEnabled,
@@ -172,8 +173,8 @@ export function ChatSettingsDrawer(props: ChatSettingsDrawerProps) {
   if (!open) return null;
 
   if (contentReadyKey !== currentKey) {
-    return (
-      <div className="fixed inset-0 z-40 flex justify-end">
+    return createPortal(
+      <div className="fixed inset-0 z-50 flex justify-end">
         <div className="fixed inset-0 bg-black/40" onClick={onClose} aria-hidden="true" />
         <aside
           aria-label="Chat Settings"
@@ -194,7 +195,8 @@ export function ChatSettingsDrawer(props: ChatSettingsDrawerProps) {
             Preparing settings...
           </div>
         </aside>
-      </div>
+      </div>,
+      document.body,
     );
   }
 
@@ -680,8 +682,8 @@ function ChatSettingsDrawerBody({
   const presetChoices = useMemo(() => metadataChoiceSelections(metadata.presetChoices), [metadata.presetChoices]);
   const visionConnectionId = metadataString(metadata.visionConnectionId) || null;
 
-  return (
-    <div className="fixed inset-0 z-40 flex justify-end">
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex justify-end">
       <div className="fixed inset-0 bg-black/40" onClick={onClose} aria-hidden="true" />
       <aside
         aria-label="Chat Settings"
@@ -1057,6 +1059,7 @@ function ChatSettingsDrawerBody({
         prompt={firstMessagePrompt}
         onClose={() => setFirstMessagePrompt(null)}
       />
-    </div>
+    </div>,
+    document.body,
   );
 }

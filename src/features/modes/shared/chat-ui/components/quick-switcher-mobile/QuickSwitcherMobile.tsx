@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronUp, CircleUser, Link } from "lucide-react";
 import { cn } from "../../../../../../shared/lib/utils";
 import { useChatStore } from "../../../../../../shared/stores/chat.store";
@@ -72,9 +73,17 @@ export function QuickSwitcherMobile() {
       setOpen(false);
     };
 
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    };
+
     document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
     };
   }, [open]);
 
@@ -181,69 +190,71 @@ export function QuickSwitcherMobile() {
         <ChevronUp size="1rem" className={cn("transition-transform duration-200", open && "rotate-180")} />
       </button>
 
-      {open && (
-        <div
-          ref={menuRef}
-          className="fixed z-[9999] flex max-h-[400px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl"
-          style={
-            popoverCoords
-              ? { left: popoverCoords.left, top: popoverCoords.top, width: popoverCoords.width }
-              : { visibility: "hidden", left: 0, top: 0 }
-          }
-        >
-          <div className="grid grid-cols-2 border-b border-[var(--border)]">
-            <button
-              type="button"
-              onClick={() => setTab("connections")}
-              className={cn(
-                "flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium transition-colors",
-                tab === "connections"
-                  ? "border-b-2 border-[var(--primary)] bg-[var(--accent)]/40 text-[var(--foreground)]"
-                  : "text-[var(--muted-foreground)] hover:bg-[var(--accent)]/30 hover:text-[var(--foreground)]",
-              )}
-            >
-              <Link size="0.75rem" aria-hidden="true" />
-              <span>Connections</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("personas")}
-              className={cn(
-                "flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium transition-colors",
-                tab === "personas"
-                  ? "border-b-2 border-[var(--primary)] bg-[var(--accent)]/40 text-[var(--foreground)]"
-                  : "text-[var(--muted-foreground)] hover:bg-[var(--accent)]/30 hover:text-[var(--foreground)]",
-              )}
-            >
-              <CircleUser size="0.75rem" aria-hidden="true" />
-              <span>Personas</span>
-            </button>
-          </div>
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="fixed z-[9999] flex max-h-[min(400px,calc(100dvh-5rem))] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl"
+            style={
+              popoverCoords
+                ? { left: popoverCoords.left, top: popoverCoords.top, width: popoverCoords.width }
+                : { visibility: "hidden", left: 0, top: 0 }
+            }
+          >
+            <div className="grid grid-cols-2 border-b border-[var(--border)]">
+              <button
+                type="button"
+                onClick={() => setTab("connections")}
+                className={cn(
+                  "flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium transition-colors",
+                  tab === "connections"
+                    ? "border-b-2 border-[var(--primary)] bg-[var(--accent)]/40 text-[var(--foreground)]"
+                    : "text-[var(--muted-foreground)] hover:bg-[var(--accent)]/30 hover:text-[var(--foreground)]",
+                )}
+              >
+                <Link size="0.75rem" aria-hidden="true" />
+                <span>Connections</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("personas")}
+                className={cn(
+                  "flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium transition-colors",
+                  tab === "personas"
+                    ? "border-b-2 border-[var(--primary)] bg-[var(--accent)]/40 text-[var(--foreground)]"
+                    : "text-[var(--muted-foreground)] hover:bg-[var(--accent)]/30 hover:text-[var(--foreground)]",
+                )}
+              >
+                <CircleUser size="0.75rem" aria-hidden="true" />
+                <span>Personas</span>
+              </button>
+            </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-            {tab === "connections" ? (
-              <QuickSwitcherConnectionsTab
-                connections={visibleConnections}
-                activeConnectionId={activeConnectionId}
-                isRandom={isRandom}
-                onToggleRandom={handleToggleRandom}
-                onSelectConnection={handleSelectConnection}
-                onToggleRandomPool={handleToggleRandomPool}
-              />
-            ) : (
-              <QuickSwitcherPersonasTab
-                activePersonaId={activePersonaId}
-                sortedPersonas={sortedPersonas}
-                groups={groups}
-                ungrouped={ungrouped}
-                expandedGroups={expandedGroups}
-                onToggleGroup={handleToggleGroup}
-                onSelectPersona={handleSelectPersona}
-              />
-            )}
-          </div>
-        </div>
-      )}
+            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+              {tab === "connections" ? (
+                <QuickSwitcherConnectionsTab
+                  connections={visibleConnections}
+                  activeConnectionId={activeConnectionId}
+                  isRandom={isRandom}
+                  onToggleRandom={handleToggleRandom}
+                  onSelectConnection={handleSelectConnection}
+                  onToggleRandomPool={handleToggleRandomPool}
+                />
+              ) : (
+                <QuickSwitcherPersonasTab
+                  activePersonaId={activePersonaId}
+                  sortedPersonas={sortedPersonas}
+                  groups={groups}
+                  ungrouped={ungrouped}
+                  expandedGroups={expandedGroups}
+                  onToggleGroup={handleToggleGroup}
+                  onSelectPersona={handleSelectPersona}
+                />
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
