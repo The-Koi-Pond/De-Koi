@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import {
   FolderOpen,
   GitBranch,
@@ -249,168 +250,172 @@ export function ConversationMobileSheets({
         </div>
       )}
 
-      {toolsSheetOpen && (
-        <div className="fixed inset-0 z-40 md:hidden">
-          <div className="absolute inset-0 bg-black/40" onClick={() => closeAllSheets(false)} />
-          <div
-            ref={toolsSheetRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Tools"
-            className="relative z-10 border-b border-[var(--border)] bg-[var(--card)] p-4 pt-[max(1rem,env(safe-area-inset-top))] shadow-2xl"
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <span className="text-sm font-semibold text-[var(--foreground)]">Tools</span>
-              <button
-                type="button"
-                aria-label="Close Tools"
-                onClick={() => closeAllSheets(false)}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-              >
-                <X size="1rem" />
-              </button>
+      {toolsSheetOpen &&
+        createPortal(
+          <div className="fixed inset-0 z-[9980] md:hidden">
+            <div className="absolute inset-0 bg-black/40" onClick={() => closeAllSheets(false)} />
+            <div
+              ref={toolsSheetRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Tools"
+              className="relative z-10 max-h-[85dvh] overflow-y-auto border-b border-[var(--border)] bg-[var(--card)] p-4 pt-[max(1rem,env(safe-area-inset-top))] shadow-2xl"
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <span className="text-sm font-semibold text-[var(--foreground)]">Tools</span>
+                <button
+                  type="button"
+                  aria-label="Close Tools"
+                  onClick={() => closeAllSheets(false)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                >
+                  <X size="1rem" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {TOOLS_PANELS.map((item) => {
+                  const Icon = item.icon;
+                  const accent = SHELL_ACCENT_STYLES[item.accentRole];
+                  return (
+                    <button
+                      key={item.panel}
+                      type="button"
+                      onClick={() => {
+                        closeAllSheets(true);
+                        closeAllDetails();
+                        setSidebarOpen(false);
+                        openRightPanel(item.panel);
+                      }}
+                      className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--background)]/70 px-3 py-2.5 text-left text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+                    >
+                      <span className={cn("flex h-7 w-7 shrink-0 items-center justify-center rounded-lg", accent.icon)}>
+                        <Icon size="1rem" />
+                      </span>
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              {TOOLS_PANELS.map((item) => {
-                const Icon = item.icon;
-                const accent = SHELL_ACCENT_STYLES[item.accentRole];
-                return (
-                  <button
-                    key={item.panel}
-                    type="button"
-                    onClick={() => {
-                      closeAllSheets(true);
-                      closeAllDetails();
-                      setSidebarOpen(false);
-                      openRightPanel(item.panel);
-                    }}
-                    className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--background)]/70 px-3 py-2.5 text-left text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
-                  >
-                    <span className={cn("flex h-7 w-7 shrink-0 items-center justify-center rounded-lg", accent.icon)}>
-                      <Icon size="1rem" />
-                    </span>
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
-      {moreMenuOpen && (
-        <div className="fixed inset-0 z-40 md:hidden">
-          <div className="absolute inset-0 bg-black/40" onClick={() => closeAllSheets(false)} />
-          <div
-            ref={moreSheetRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="More options"
-            className="relative z-10 border-b border-[var(--border)] bg-[var(--card)] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl"
-          >
-            <div className="mb-2 flex items-center justify-between px-1">
-              <span className="text-sm font-semibold text-[var(--foreground)]">More options</span>
-              <button
-                type="button"
-                aria-label="Close More options"
-                onClick={() => closeAllSheets(false)}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-              >
-                <X size="1rem" />
-              </button>
-            </div>
-            <div className="flex flex-col gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSheets(true);
-                  onOpenMakeFrom();
-                }}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <Sparkles size="1rem" className="text-[var(--primary)]" />
-                <span>Make a fic, script &amp; more</span>
-              </button>
-
-              {chatGroupId && (
+      {moreMenuOpen &&
+        createPortal(
+          <div className="fixed inset-0 z-[9980] md:hidden">
+            <div className="absolute inset-0 bg-black/40" onClick={() => closeAllSheets(false)} />
+            <div
+              ref={moreSheetRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="More options"
+              className="relative z-10 max-h-[85dvh] overflow-y-auto border-b border-[var(--border)] bg-[var(--card)] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl"
+            >
+              <div className="mb-2 flex items-center justify-between px-1">
+                <span className="text-sm font-semibold text-[var(--foreground)]">More options</span>
+                <button
+                  type="button"
+                  aria-label="Close More options"
+                  onClick={() => closeAllSheets(false)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                >
+                  <X size="1rem" />
+                </button>
+              </div>
+              <div className="flex flex-col gap-1">
                 <button
                   type="button"
                   onClick={() => {
                     closeAllSheets(true);
-                    mobileBranchSelectorRef.current?.open();
+                    onOpenMakeFrom();
                   }}
                   className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
                 >
-                  <GitBranch size="1rem" className="text-[var(--muted-foreground)]" />
-                  <span>Branches</span>
+                  <Sparkles size="1rem" className="text-[var(--primary)]" />
+                  <span>Make a fic, script &amp; more</span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSheets(true);
-                  onSetSummaryOpen(true);
-                }}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <ScrollText size="1rem" className="text-[var(--muted-foreground)]" />
-                <span>Summary</span>
-              </button>
+                {chatGroupId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeAllSheets(true);
+                      mobileBranchSelectorRef.current?.open();
+                    }}
+                    className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
+                  >
+                    <GitBranch size="1rem" className="text-[var(--muted-foreground)]" />
+                    <span>Branches</span>
+                  </button>
+                )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSheets(true);
-                  onOpenWorldInfo();
-                }}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <Globe size="1rem" className="text-[var(--muted-foreground)]" />
-                <span>World Info</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSheets(true);
+                    onSetSummaryOpen(true);
+                  }}
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
+                >
+                  <ScrollText size="1rem" className="text-[var(--muted-foreground)]" />
+                  <span>Summary</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSheets(true);
-                  onOpenGallery();
-                }}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <Image size="1rem" className="text-[var(--muted-foreground)]" />
-                <span>Gallery</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSheets(true);
+                    onOpenWorldInfo();
+                  }}
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
+                >
+                  <Globe size="1rem" className="text-[var(--muted-foreground)]" />
+                  <span>World Info</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSheets(true);
-                  onOpenFiles();
-                }}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <FolderOpen size="1rem" className="text-[var(--muted-foreground)]" />
-                <span>Chat Files</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSheets(true);
+                    onOpenGallery();
+                  }}
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
+                >
+                  <Image size="1rem" className="text-[var(--muted-foreground)]" />
+                  <span>Gallery</span>
+                </button>
 
-              <div className="my-1 border-t border-[var(--border)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSheets(true);
+                    onOpenFiles();
+                  }}
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
+                >
+                  <FolderOpen size="1rem" className="text-[var(--muted-foreground)]" />
+                  <span>Chat Files</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSheets(true);
-                  onOpenSettings();
-                }}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <Settings size="1rem" className="text-[var(--muted-foreground)]" />
-                <span>Chat Settings</span>
-              </button>
+                <div className="my-1 border-t border-[var(--border)]" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSheets(true);
+                    onOpenSettings();
+                  }}
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-[var(--foreground)] hover:bg-[var(--accent)]"
+                >
+                  <Settings size="1rem" className="text-[var(--muted-foreground)]" />
+                  <span>Chat Settings</span>
+                </button>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {summaryOpen && isMobile && (
         <Suspense fallback={null}>

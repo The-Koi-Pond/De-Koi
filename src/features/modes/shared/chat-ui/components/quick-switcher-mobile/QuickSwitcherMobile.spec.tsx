@@ -173,7 +173,7 @@ describe("QuickSwitcherMobile", () => {
   }
 
   function findButtonByText(text: string): HTMLButtonElement | undefined {
-    return Array.from(container!.querySelectorAll<HTMLButtonElement>("button")).find((btn) =>
+    return Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find((btn) =>
       btn.textContent?.includes(text),
     );
   }
@@ -204,12 +204,14 @@ describe("QuickSwitcherMobile", () => {
     act(() => {
       trigger!.click();
     });
+    // Menu portals to document.body so backdrop-blur on the chat input box cannot trap fixed positioning
     expect(findButtonByText("Connections")).toBeDefined();
     expect(findButtonByText("Personas")).toBeDefined();
+    expect(container!.contains(findButtonByText("Connections")!)).toBe(false);
     expect(mockUseConnections).toHaveBeenLastCalledWith(true);
 
     // Verify all buttons have type="button"
-    for (const button of Array.from(container!.querySelectorAll("button"))) {
+    for (const button of Array.from(document.body.querySelectorAll("button"))) {
       expect(button.getAttribute("type")).toBe("button");
     }
 
@@ -404,11 +406,24 @@ describe("QuickSwitcherMobile", () => {
     act(() => {
       findTriggerButton()!.click();
     });
-    expect(container!.textContent).toContain("No connections found.");
+    expect(document.body.textContent).toContain("No connections found.");
 
     act(() => {
       findButtonByText("Personas")!.click();
     });
-    expect(container!.textContent).toContain("No personas found.");
+    expect(document.body.textContent).toContain("No personas found.");
+  });
+
+  it("closes the menu when Escape is pressed", () => {
+    renderSwitcher();
+    act(() => {
+      findTriggerButton()!.click();
+    });
+    expect(findButtonByText("Connections")).toBeDefined();
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(findButtonByText("Connections")).toBeUndefined();
   });
 });

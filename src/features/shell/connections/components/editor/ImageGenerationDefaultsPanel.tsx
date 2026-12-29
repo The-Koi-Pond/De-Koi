@@ -148,7 +148,7 @@ export function ImageGenerationDefaultsPanel({
 
           {service === "automatic1111" && (
             <div className="space-y-2.5">
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Steps</span>
                   <DraftNumberInput
@@ -199,7 +199,7 @@ export function ImageGenerationDefaultsPanel({
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Sampler</span>
                   <input
@@ -268,7 +268,7 @@ export function ImageGenerationDefaultsPanel({
 
           {service === "comfyui" && (
             <div className="space-y-2.5">
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Steps</span>
                   <DraftNumberInput
@@ -319,7 +319,7 @@ export function ImageGenerationDefaultsPanel({
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Sampler</span>
                   <input
@@ -388,7 +388,7 @@ export function ImageGenerationDefaultsPanel({
 
           {service === "novelai" && (
             <div className="space-y-2.5">
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Steps</span>
                   <DraftNumberInput
@@ -463,7 +463,7 @@ export function ImageGenerationDefaultsPanel({
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Sampler</span>
                   <input
