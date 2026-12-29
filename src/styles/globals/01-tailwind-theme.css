@@ -1,0 +1,66 @@
+/* Tailwind CSS v4 dark variant and @theme custom property mappings. */
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+
+  --color-y2k-pink: var(--y2k-pink);
+  --color-y2k-purple: var(--y2k-purple);
+  --color-y2k-blue: var(--y2k-blue);
+  --color-y2k-mint: var(--y2k-mint);
+  --color-y2k-peach: var(--y2k-peach);
+  --color-y2k-lavender: var(--y2k-lavender);
+  --color-y2k-yellow: var(--y2k-yellow);
+
+  --color-pastel-rose: var(--pastel-rose);
+  --color-pastel-lilac: var(--pastel-lilac);
+  --color-pastel-sky: var(--pastel-sky);
+  --color-pastel-mint: var(--pastel-mint);
+  --color-pastel-coral: var(--pastel-coral);
+  --color-pastel-peach: var(--pastel-peach);
+  --color-pastel-lavender: var(--pastel-lavender);
+  --color-pastel-periwinkle: var(--pastel-periwinkle);
+
+  --color-rgb-red: var(--rgb-red);
+  --color-rgb-orange: var(--rgb-orange);
+  --color-rgb-yellow: var(--rgb-yellow);
+  --color-rgb-green: var(--rgb-green);
+  --color-rgb-cyan: var(--rgb-cyan);
+  --color-rgb-blue: var(--rgb-blue);
+  --color-rgb-indigo: var(--rgb-indigo);
+  --color-rgb-violet: var(--rgb-violet);
+
+  --color-glow-primary: var(--glow-primary);
+  --color-glow-accent: var(--glow-accent);
+
+  --radius-sm: calc(var(--radius) - 0.25rem);
+  --radius-md: calc(var(--radius) - 0.125rem);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 0.25rem);
+
+  --font-y2k: var(--font-y2k);
+}

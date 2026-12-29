@@ -1,6 +1,7 @@
 # Global Stylesheets and SillyTavern Visual Theme — Behavior & Visual Contract
 
 Clean-room specification for replacing the 5 legacy stylesheet files in `src/styles/`:
+
 1. `src/styles/globals/00-mobile-world-widgets.css`
 2. `src/styles/globals/01-tailwind-theme.css`
 3. `src/styles/globals/02-theme-tokens.css`

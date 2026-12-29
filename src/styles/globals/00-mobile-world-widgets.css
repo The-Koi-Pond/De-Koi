@@ -1,0 +1,20 @@
+/* Mobile world and tracker widget equal-width sizing overrides. */
+
+@media (max-width: 767px) {
+  .world-widget {
+    min-width: 0 !important;
+    width: 0 !important;
+    max-width: none !important;
+    flex: 1 1 0% !important;
+    height: 2rem !important;
+  }
+
+  .world-widget > div {
+    width: 100%;
+  }
+
+  .world-widget > div > button {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+}
