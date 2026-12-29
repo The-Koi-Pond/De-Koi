@@ -37,6 +37,8 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
   openRef.current = open;
 
   const snapshotRef = useRef<SummaryDrafts>(EMPTY_DRAFTS);
+  const userEditedRef = useRef(false);
+  const userToggledExpandedRef = useRef(false);
   const [drafts, setDrafts] = useState<SummaryDrafts>(EMPTY_DRAFTS);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
@@ -44,11 +46,14 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    userEditedRef.current = false;
+    userToggledExpandedRef.current = false;
     setBackfillNotice(null);
     resetUpdateSummaries();
     resetBackfillSummaries();
 
-    const initializeDrafts = () => {
+    const initializeDrafts = (fromRefetch: boolean) => {
+      if (fromRefetch && userEditedRef.current) return;
       const latestChat = qc.getQueryData<Chat>(chatKeys.detail(chat.id));
       const fresh = extractSummaryDrafts(latestChat, chatRef.current);
       snapshotRef.current = fresh;
@@ -56,20 +61,24 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
       if (saveMomentDraft) {
         const nextDrafts = applySaveMomentSummaryDraft(fresh, saveMomentDraft);
         setDrafts(nextDrafts);
-        setExpandedIds(new Set([`day:${saveMomentDraft.dateKey}`]));
+        if (!fromRefetch || !userToggledExpandedRef.current) {
+          setExpandedIds(new Set([`day:${saveMomentDraft.dateKey}`]));
+        }
       } else {
         setDrafts(fresh);
-        setExpandedIds(new Set());
+        if (!fromRefetch || !userToggledExpandedRef.current) {
+          setExpandedIds(new Set());
+        }
       }
     };
 
-    initializeDrafts();
+    initializeDrafts(false);
 
     void qc
       .refetchQueries({ queryKey: chatKeys.detail(chat.id), exact: true })
       .then(() => {
         if (cancelled) return;
-        initializeDrafts();
+        initializeDrafts(true);
       })
       .catch(() => {
         // Keep the initial snapshot if refetching fails.
@@ -94,6 +103,7 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
     key: string,
     updater: (entry: DaySummaryEntry | WeekSummaryEntry) => DaySummaryEntry | WeekSummaryEntry,
   ) => {
+    userEditedRef.current = true;
     setDrafts((current) => {
       if (kind === "week") {
         const existing = current.weekSummaries[key] ?? { summary: "", keyDetails: [] };
@@ -117,6 +127,7 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
   };
 
   const handleToggleEntry = (id: string) => {
+    userToggledExpandedRef.current = true;
     setExpandedIds((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
@@ -126,6 +137,7 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
   };
 
   const handleToggleExpandAll = () => {
+    userToggledExpandedRef.current = true;
     if (allExpanded) {
       setExpandedIds(new Set());
     } else {
@@ -135,17 +147,18 @@ export function SummariesEditorModal({ chat, open, onClose, saveMomentDraft = nu
 
   const handleBackfill = () => {
     if (isDirty || backfillSummaries.isPending) return;
+    const targetChatId = chat.id;
     setBackfillNotice(null);
     backfillSummaries.mutate(
-      { chatId: chat.id, maxMissingDays: 14 },
+      { chatId: targetChatId, maxMissingDays: 14 },
       {
         onSuccess: (result) => {
           void qc
-            .refetchQueries({ queryKey: chatKeys.detail(chat.id), exact: true })
+            .refetchQueries({ queryKey: chatKeys.detail(targetChatId), exact: true })
             .catch(() => undefined)
             .finally(() => {
-              if (!openRef.current) return;
-              const latestChat = qc.getQueryData<Chat>(chatKeys.detail(chat.id));
+              if (!openRef.current || chatRef.current.id !== targetChatId) return;
+              const latestChat = qc.getQueryData<Chat>(chatKeys.detail(targetChatId));
               const fresh = extractSummaryDrafts(latestChat, chatRef.current);
               snapshotRef.current = fresh;
               setDrafts(fresh);

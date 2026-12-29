@@ -16,6 +16,10 @@ import {
   fanficMessageChars,
   FanficReplyParseError,
   parseFanficJsonReply,
+  parseFanficVerdicts,
+  readFanficFix,
+  resolveConfirmedFanficVerdicts,
+  stripFanficQuotes,
   FANFIC_CONNECTION_GONE,
   FANFIC_HELPER_MAX_TOKENS,
 } from "./llm-json";
@@ -158,27 +162,12 @@ function buildFanficVoiceVerifyMessages(args: {
 
 // ── Parsing ─────────────────────────────────────
 
-function readFix(value: unknown): FanficContinuityFix | null {
-  if (!isRecord(value)) return null;
-  const find = readString(value.find).trim();
-  const replace = readString(value.replace).trim();
-  if (!find || find === replace) return null;
-  return { find: find.slice(0, 1200), replace: replace.slice(0, 1600) };
-}
-
-function stripQuotes(text: string): string {
-  return text
-    .trim()
-    .replace(/^["“”]+|["“”]+$/g, "")
-    .trim();
-}
-
 export function parseFanficVoiceCheckReply(raw: string, names: readonly string[]): FanficVoiceIssue[] {
   const parsed = parseFanficJsonReply(raw);
   if (!parsed || !Array.isArray(parsed.issues)) throw new FanficVoiceCheckParseError("no issues list");
   return parsed.issues.map((item) => {
     if (!isRecord(item)) throw new FanficVoiceCheckParseError("an issue is not an object");
-    const quote = stripQuotes(readString(item.quote));
+    const quote = stripFanficQuotes(readString(item.quote));
     const explanation = readString(item.explanation).trim();
     if (!quote || !explanation) throw new FanficVoiceCheckParseError("an issue has no quote or explanation");
     const said = readString(item.character).trim().toLowerCase();
@@ -190,7 +179,7 @@ export function parseFanficVoiceCheckReply(raw: string, names: readonly string[]
       quote: quote.slice(0, 600),
       sheetPoint: readString(item.sheetPoint).trim().slice(0, 400),
       explanation: explanation.slice(0, 600),
-      fix: readFix(item.fix),
+      fix: readFanficFix(item.fix),
     };
   });
 }
@@ -200,26 +189,7 @@ function parseFanficVoiceVerdicts(
   raw: string,
   noteCount: number,
 ): { confirmed: Set<number>; sameAs: Map<number, number> } {
-  const parsed = parseFanficJsonReply(raw);
-  if (!parsed || !Array.isArray(parsed.verdicts)) throw new FanficVoiceCheckParseError("no verdicts list");
-  const confirmed = new Set<number>();
-  const sameAs = new Map<number, number>();
-  const ruled = new Set<number>();
-  for (const verdict of parsed.verdicts) {
-    if (!isRecord(verdict) || typeof verdict.outOfCharacter !== "boolean") {
-      throw new FanficVoiceCheckParseError("a verdict has no ruling");
-    }
-    const note = Number(verdict.note);
-    if (!Number.isInteger(note) || note < 1 || note > noteCount || ruled.has(note)) {
-      throw new FanficVoiceCheckParseError("a verdict names no note, or one twice");
-    }
-    ruled.add(note);
-    if (verdict.outOfCharacter) confirmed.add(note);
-    const earlier = Number(verdict.sameAs);
-    if (Number.isInteger(earlier) && earlier >= 1 && earlier < note) sameAs.set(note, earlier);
-  }
-  if (ruled.size !== noteCount) throw new FanficVoiceCheckParseError("not every note was ruled on");
-  return { confirmed, sameAs };
+  return parseFanficVerdicts(raw, noteCount, "outOfCharacter", (detail) => new FanficVoiceCheckParseError(detail));
 }
 
 /**
@@ -312,14 +282,14 @@ export async function checkFanficChapterVoice(
     deps.llm,
     {
       connectionId,
-      messages: buildFanficVoiceCheckMessages({ request: state.request, voices, target, previous }),
+      messages: frame,
       maxTokens: budget.replyTokens,
     },
     (raw) => parseFanficVoiceCheckReply(raw, names),
     signal,
   );
   const { grounded, dropped, repeats } = groundFanficVoiceIssues(candidates, target.content, names);
-  const confirmed: FanficVoiceIssue[] = [];
+  let confirmed: FanficVoiceIssue[] = [];
   let merged = 0;
   if (grounded.length > 0) {
     onPhase?.("verifying");
@@ -339,18 +309,9 @@ export async function checkFanficChapterVoice(
       (raw) => parseFanficVoiceVerdicts(raw, grounded.length),
       signal,
     );
-    grounded.forEach((issue, index) => {
-      const note = index + 1;
-      if (!verdicts.confirmed.has(note)) return;
-      const earlier = verdicts.sameAs.get(note);
-      const kept = earlier !== undefined && verdicts.confirmed.has(earlier) ? grounded[earlier - 1] : undefined;
-      if (kept) {
-        merged += 1;
-        kept.fix ??= issue.fix;
-        return;
-      }
-      confirmed.push(issue);
-    });
+    ({ confirmed, merged } = resolveConfirmedFanficVerdicts(grounded, verdicts, (kept, duplicate) => {
+      kept.fix ??= duplicate.fix;
+    }));
   }
   return {
     chapter: target.mainNumber,

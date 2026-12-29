@@ -114,6 +114,8 @@ interface ActiveChatSyncState {
   targetTab: ChatSidebarTab | null;
   targetFolderId: string | null;
   folderExpandRequested: boolean;
+  folderSynced: boolean;
+  scrolled: boolean;
 }
 
 function isNarrowViewport(): boolean {
@@ -211,6 +213,8 @@ export function ChatSidebar({
     targetTab: null,
     targetFolderId: null,
     folderExpandRequested: false,
+    folderSynced: false,
+    scrolled: false,
   });
 
   // Predictive preloading for visible chats
@@ -339,10 +343,19 @@ export function ChatSidebar({
     );
   }, [modeFolders]);
 
-  // Active-chat sync effect: align tab, clear filters (if external nav), expand folder, scroll into view
+  const updateFolder = updateFolderMut.mutate;
+
+  // Active-chat sync effect: align tab, clear filters (if external nav), expand folder once, scroll into view once
   useEffect(() => {
     if (!activeChatId) {
-      syncRef.current = { chatId: null, targetTab: null, targetFolderId: null, folderExpandRequested: false };
+      syncRef.current = {
+        chatId: null,
+        targetTab: null,
+        targetFolderId: null,
+        folderExpandRequested: false,
+        folderSynced: false,
+        scrolled: false,
+      };
       return;
     }
 
@@ -357,6 +370,8 @@ export function ChatSidebar({
         targetTab: activeChat.mode,
         targetFolderId: activeChat.folderId ?? null,
         folderExpandRequested: false,
+        folderSynced: !activeChat.folderId,
+        scrolled: false,
       };
 
       if (activeChat.mode !== activeTab) {
@@ -375,23 +390,29 @@ export function ChatSidebar({
       return;
     }
 
-    if (sync.targetFolderId) {
+    if (sync.targetFolderId && !sync.folderSynced) {
       const folder = folders.find((item) => item.id === sync.targetFolderId);
       if (folder?.collapsed) {
         if (!sync.folderExpandRequested) {
           sync.folderExpandRequested = true;
-          updateFolderMut.mutate({ id: folder.id, collapsed: false });
+          updateFolder({ id: folder.id, collapsed: false });
         }
         return;
       }
+      if (folder) {
+        sync.folderSynced = true;
+      }
     }
 
+    if (sync.scrolled) return;
+
     const timer = window.setTimeout(() => {
+      sync.scrolled = true;
       const row = navRef.current?.querySelector<HTMLElement>(`[data-chat-id="${CSS.escape(activeChatId)}"]`);
       row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [activeChatId, activeTab, chats, folders, onActiveTabChange, updateFolderMut]);
+  }, [activeChatId, activeTab, chats, folders, onActiveTabChange, updateFolder]);
 
   // Message search availability
   const trimmedSearch = searchQuery.trim();
@@ -592,7 +613,7 @@ export function ChatSidebar({
         clearFilters: clearAllFilters,
         connectServer: () => {
           const ui = useUIStore.getState();
-          ui.setSettingsTab("general");
+          ui.setSettingsTab("advanced");
           ui.openRightPanel("settings");
         },
         openConnections: () => {

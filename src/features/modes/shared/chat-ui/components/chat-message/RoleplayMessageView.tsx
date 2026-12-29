@@ -64,6 +64,7 @@ export interface SharedMessageViewProps {
   thinking: string | null;
   hiddenFromAIHeader: ReactNode;
   contentStyle: CSSProperties;
+  isHtmlContent: boolean;
   renderedContent: ReactNode;
   contentToCopy: string;
   quoteFormat: QuoteFormat;
@@ -147,6 +148,7 @@ export function RoleplayMessageView({
   thinking,
   hiddenFromAIHeader,
   contentStyle,
+  isHtmlContent,
   renderedContent,
   contentToCopy,
   quoteFormat,
@@ -245,7 +247,10 @@ export function RoleplayMessageView({
               onCancel={onCancelEdit}
             />
           ) : (
-            <div className="mari-message-content leading-relaxed" style={contentStyle}>
+            <div
+              className={cn("mari-message-content break-words", !isHtmlContent && "whitespace-pre-wrap")}
+              style={contentStyle}
+            >
               {isStreaming && !message.content ? (
                 <StreamingPendingIndicator chatId={message.chatId} />
               ) : isStreaming ? (

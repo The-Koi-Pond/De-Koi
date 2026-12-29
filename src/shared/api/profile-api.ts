@@ -98,7 +98,7 @@ async function exportProfile(format: ProfileExportFormat = "native"): Promise<Do
 
 async function importProfile<T>(envelope: unknown): Promise<T> {
   return invalidateRemoteManagedAssetObjectUrlsAfter(
-    invokeTauri<T>("profile_import", { envelope }),
+    invokeTauri<T>("profile_import", { envelope }, { timeoutMs: null }),
     PROFILE_IMPORT_MANAGED_ASSET_KINDS,
   );
 }
@@ -319,7 +319,7 @@ export type ManagedBackup = {
 };
 
 async function createBackup(): Promise<{ success: boolean; backupName: string }> {
-  return invokeTauri("backup_create");
+  return invokeTauri("backup_create", undefined, { timeoutMs: null });
 }
 
 async function listBackups(): Promise<ManagedBackup[]> {
@@ -331,7 +331,7 @@ async function deleteBackup(name: string): Promise<{ success: boolean; deleted: 
 }
 
 async function downloadBackup(name?: string): Promise<DownloadPayload> {
-  const value = await invokeTauri("backup_download", name ? { name } : undefined);
+  const value = await invokeTauri("backup_download", name ? { name } : undefined, { timeoutMs: null });
   return downloadPayloadFromApiValue(value, "de-koi-backup.zip", "application/zip");
 }
 

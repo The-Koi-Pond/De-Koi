@@ -372,6 +372,7 @@ fn normalize_legacy_built_in_agent_label(
 }
 
 pub(crate) fn normalize_agent_record_for_read(value: &mut Value) {
+    connection_secrets::redact_agent_row_for_export(value);
     let Some(object) = value.as_object_mut() else {
         return;
     };

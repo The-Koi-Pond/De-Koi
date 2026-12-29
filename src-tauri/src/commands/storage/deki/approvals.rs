@@ -439,17 +439,38 @@ fn validate_approval_id(id: &str) -> AppResult<&str> {
 /// The plan is recomputed and applied inside one exclusive storage section; if
 /// validation now fails or the operation hash differs from the one the user
 /// saw, nothing is written.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn approve(
     state: &AppState,
     owner: &DekiRuntimeOwner,
     session_id: &str,
     id: &str,
 ) -> AppResult<Value> {
+    approve_with_source_access(state, owner, session_id, id, true)
+}
+
+pub(super) fn approve_with_source_access(
+    state: &AppState,
+    owner: &DekiRuntimeOwner,
+    session_id: &str,
+    id: &str,
+    allow_source_edits: bool,
+) -> AppResult<Value> {
     let scope = DekiApprovalScope::new(owner, session_id)?;
     let id = validate_approval_id(id)?;
     let Some(pending) = take_pending(&scope, id)? else {
         return decision_value(id, "not_found", &scope);
     };
+    if pending.mutation.collection == super::source_edit::SOURCE_COLLECTION
+        && owner != &DekiRuntimeOwner::Embedded
+        && !allow_source_edits
+    {
+        restore_pending(pending)?;
+        return Err(AppError::new(
+            "admin_access_required",
+            "Admin access is required to approve remote repository source edits.",
+        ));
+    }
     match apply_if_unchanged(state, &pending) {
         Ok(ApplyOutcome::FailedWithoutWrite(error)) => {
             restore_pending(pending)?;

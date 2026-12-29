@@ -68,35 +68,44 @@ function profile(name: string, description: string): string {
   return text ? `${name}: ${text.length > PROFILE_MAX_CHARS ? `${text.slice(0, PROFILE_MAX_CHARS)}…` : text}` : name;
 }
 
-const RULES = [
-  "You turn a chat, roleplay or hypnosis session into a request for a fanfic that retells its story as prose. The person who had the chat wants it written up as a fic, the way they would request one on AO3. Read the whole chat and fill in the request for them. A hypnosis session (a character guiding the user's character into trance, in parts) is retold as the scene it was: the two of them, what the guide said and did to them, and how it felt.",
-  "",
-  "Reply with one JSON object and nothing else:",
-  "{",
-  '  "fandom": the canon the characters come from when they are from an existing work, else "Original Work",',
-  '  "existingCanon": true when the fandom is an existing work worth looking up, else false,',
-  '  "characters": every character who matters, by name, the user\'s character included,',
-  '  "relationships": the relationships the chat actually built, "A/B" for romantic, "A & B" for platonic,',
-  `  "rating": one of ${FANFIC_RATINGS.map((value) => `"${value}"`).join(", ")}, for what the chat actually contains,`,
-  `  "warnings": any of ${FANFIC_WARNINGS.map((value) => `"${value}"`).join(", ")} that the chat contains, else [],`,
-  '  "tags": up to 10 tropes and tags, as on AO3,',
-  `  "setting": one of ${FANFIC_SETTINGS.map((value) => `"${value}"`).join(", ")} relative to the fandom ("canon" for Original Work),`,
-  '  "settingNotes": only when the setting isn\'t "canon": what is different from canon, else "",',
-  `  "pov": one of ${FANFIC_POVS.map((value) => `"${value}"`).join(", ")}, the one this story reads best in,`,
-  '  "povCharacter": whose point of view, when it is one character\'s,',
-  `  "chapterCount": 1 for a short chat, more when it has distinct stages, at most ${MAX_CHAPTERS},`,
-  '  "prompt": the story to write',
-  "}",
-  "",
-  "The prompt is the heart of it. Open with a line or two on the world and on who the user's character is and what the chat established about them: the fic has no other record of them. Then retell what happened in the chat in order: how it starts, the turning points, the choices the characters made, how it ends or where it stopped. Name what has to carry over: key lines, promises, secrets, running jokes. Retell it; don't continue past where the chat stopped. Plain sentences, at most 4,000 characters.",
-  "Keep to what the chat shows. Don't invent events, and don't soften or heighten it: the rating and warnings follow what is actually there.",
-].join("\n");
+function rulesForSource(scriptStyle?: string): string {
+  const intro =
+    scriptStyle === "scene"
+      ? "You turn a scripted scene into a request for a fanfic that retells its story as prose. The person who played the script wants it written up as a fic, the way they would request one on AO3. Read the whole transcript and fill in the request for them, keeping the scene's actual characters, tone, dialogue, and beats (do not add hypnosis or trance elements unless the transcript itself has them)."
+      : scriptStyle === "unwind"
+        ? "You turn a guided relaxation session into a request for a fanfic that retells it as prose. The person who played the session wants it written up as a fic, the way they would request one on AO3. Read the whole transcript and fill in the request for them as the calm, grounding scene it was (do not add hypnosis or trance framing unless the transcript itself has it)."
+        : "You turn a chat, roleplay or hypnosis session into a request for a fanfic that retells its story as prose. The person who had the chat wants it written up as a fic, the way they would request one on AO3. Read the whole chat and fill in the request for them. A hypnosis session (a character guiding the user's character into trance, in parts) is retold as the scene it was: the two of them, what the guide said and did to them, and how it felt.";
+  return [
+    intro,
+    "",
+    "Reply with one JSON object and nothing else:",
+    "{",
+    '  "fandom": the canon the characters come from when they are from an existing work, else "Original Work",',
+    '  "existingCanon": true when the fandom is an existing work worth looking up, else false,',
+    '  "characters": every character who matters, by name, the user\'s character included,',
+    '  "relationships": the relationships the chat actually built, "A/B" for romantic, "A & B" for platonic,',
+    `  "rating": one of ${FANFIC_RATINGS.map((value) => `"${value}"`).join(", ")}, for what the chat actually contains,`,
+    `  "warnings": any of ${FANFIC_WARNINGS.map((value) => `"${value}"`).join(", ")} that the chat contains, else [],`,
+    '  "tags": up to 10 tropes and tags, as on AO3,',
+    `  "setting": one of ${FANFIC_SETTINGS.map((value) => `"${value}"`).join(", ")} relative to the fandom ("canon" for Original Work),`,
+    '  "settingNotes": only when the setting isn\'t "canon": what is different from canon, else "",',
+    `  "pov": one of ${FANFIC_POVS.map((value) => `"${value}"`).join(", ")}, the one this story reads best in,`,
+    '  "povCharacter": whose point of view, when it is one character\'s,',
+    `  "chapterCount": 1 for a short chat, more when it has distinct stages, at most ${MAX_CHAPTERS},`,
+    '  "prompt": the story to write',
+    "}",
+    "",
+    "The prompt is the heart of it. Open with a line or two on the world and on who the user's character is and what the chat established about them: the fic has no other record of them. Then retell what happened in the chat in order: how it starts, the turning points, the choices the characters made, how it ends or where it stopped. Name what has to carry over: key lines, promises, secrets, running jokes. Retell it; don't continue past where the chat stopped. Plain sentences, at most 4,000 characters.",
+    "Keep to what the chat shows. Don't invent events, and don't soften or heighten it: the rating and warnings follow what is actually there.",
+  ].join("\n");
+}
 
 function buildMessages(input: {
   chatName: string;
   characters: string[];
   persona: string;
   summary: string;
+  scriptStyle?: string;
   transcript: { text: string; left: number };
 }): LlmMessage[] {
   const parts = [
@@ -108,7 +117,7 @@ function buildMessages(input: {
     "Write the request now.",
   ];
   return [
-    { role: "system", content: RULES },
+    { role: "system", content: rulesForSource(input.scriptStyle) },
     { role: "user", content: parts.filter(Boolean).join("\n\n") },
   ];
 }
@@ -198,11 +207,17 @@ export async function startFanficFromChat(
   }
 
   const connection = await draftConnection(deps.storage, chat);
+  const metadata = parseRecord(chat.metadata);
+  const scriptStyle =
+    mode === "trance"
+      ? readString(parseRecord(parseRecord(metadata.trance).request).style).trim() || undefined
+      : undefined;
   const frame = {
     chatName: readString(chat.name),
     characters: characters.map((character) => profile(character.name, character.description)),
     persona: profile(personaName, persona?.description ?? ""),
-    summary: readString(parseRecord(chat.metadata).summary),
+    summary: readString(metadata.summary),
+    scriptStyle,
   };
   const budget = fanficCallBudget(effectiveMaxContext(connection.row, {}), {
     maxReplyTokens: FANFIC_HELPER_MAX_TOKENS,

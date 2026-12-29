@@ -4,6 +4,7 @@ import type { LlmGateway, LlmMessage } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import { CONVERSATION_STATUS_STYLE_REFERENCE } from "../../../contracts/constants/conversation-prompt";
 import { parseJsonArray, parseJsonObject } from "../../../core/json";
+import { loadConnectionRow } from "../../../generation/helper-connection";
 import { chatConnectionRule, noteHelperRun, resolveHelperRoute } from "../../../generation/helper-runs";
 import {
   getAvailabilityDecision,
@@ -385,7 +386,7 @@ function typingStyleFromCharacter(characterData: JsonRecord, recentReplies: stri
 async function resolveConnection(storage: StorageGateway, chat: JsonRecord): Promise<JsonRecord | null> {
   const chatConnectionId = readString(chat.connectionId);
   if (chatConnectionId && chatConnectionId !== "random") {
-    return (await storage.get<JsonRecord>("connections", chatConnectionId)) ?? null;
+    return (await loadConnectionRow(storage, chatConnectionId)) ?? null;
   }
   const connections = await storage.list<JsonRecord>("connections");
   if (chatConnectionId === "random") {

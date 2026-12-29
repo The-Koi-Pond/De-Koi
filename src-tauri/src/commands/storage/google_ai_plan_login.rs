@@ -158,6 +158,14 @@ pub(crate) fn auth_status(state: &AppState) -> AppResult<Value> {
 }
 
 pub(crate) async fn fresh_access_token(state: &AppState, force_refresh: bool) -> AppResult<String> {
+    fresh_access_token_replacing(state, force_refresh, None).await
+}
+
+pub(crate) async fn fresh_access_token_replacing(
+    state: &AppState,
+    force_refresh: bool,
+    rejected_token: Option<&str>,
+) -> AppResult<String> {
     let _guard = refresh_lock().lock().await;
     let cred = load_credential(state)?.ok_or_else(|| {
         AppError::new(
@@ -166,7 +174,12 @@ pub(crate) async fn fresh_access_token(state: &AppState, force_refresh: bool) ->
         )
     })?;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if !force_refresh && cred.expires_ms > now_ms + TOKEN_REFRESH_MARGIN_MS {
+    let unexpired = cred.expires_ms > now_ms + TOKEN_REFRESH_MARGIN_MS;
+    if unexpired
+        && (!force_refresh
+            || rejected_token
+                .is_some_and(|rejected| !rejected.is_empty() && cred.access_token != rejected))
+    {
         return Ok(cred.access_token);
     }
     let refreshed = google_ai_plan_refresh_token(&cred).await?;
@@ -361,7 +374,10 @@ pub(crate) async fn finish(state: &AppState, login_id: &str, input: &str) -> App
     match exchanged {
         Ok(cred) => {
             let email = cred.email.clone();
-            save_credential(state, &cred)?;
+            {
+                let _guard = refresh_lock().lock().await;
+                save_credential(state, &cred)?;
+            }
             let mut map = logins();
             if let Some(login) = map.get_mut(login_id) {
                 login.outcome = Outcome::Done(email.clone());

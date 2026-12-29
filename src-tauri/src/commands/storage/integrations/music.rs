@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::process::Command;
 
 fn read_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value
@@ -105,15 +104,39 @@ fn yt_dlp_candidate(entry: &Value, index: usize) -> Option<Value> {
     }))
 }
 
-fn yt_dlp_search(query: &str, limit: usize) -> AppResult<(Vec<Value>, Option<Value>)> {
+const YT_DLP_SEARCH_TIMEOUT_SECS: u64 = 20;
+
+async fn yt_dlp_search(query: &str, limit: usize) -> AppResult<(Vec<Value>, Option<Value>)> {
     let search = format!("ytsearch{}:{}", limit.clamp(1, 10), query.trim());
-    let output = Command::new("yt-dlp")
+    let mut command = tokio::process::Command::new("yt-dlp");
+    command
         .arg("--dump-single-json")
         .arg("--flat-playlist")
         .arg("--playlist-end")
         .arg(limit.clamp(1, 10).to_string())
         .arg(search)
-        .output();
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x08000000);
+    }
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(YT_DLP_SEARCH_TIMEOUT_SECS),
+        command.output(),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            return Ok((
+                Vec::new(),
+                Some(provider_error(
+                    "music_ytdlp_timeout",
+                    "yt-dlp search timed out".to_owned(),
+                )),
+            ));
+        }
+    };
 
     let output = match output {
         Ok(output) => output,
@@ -180,7 +203,7 @@ fn status() -> Value {
     })
 }
 
-fn search_candidates(body: Value) -> AppResult<Value> {
+async fn search_candidates(body: Value) -> AppResult<Value> {
     let query = read_string(&body, "query")
         .unwrap_or_default()
         .trim()
@@ -205,7 +228,7 @@ fn search_candidates(body: Value) -> AppResult<Value> {
 
     let query_is_direct_url = youtube_video_id(&query).is_some();
     if candidates.len() < limit && !query.is_empty() && !query_is_direct_url {
-        let (found, error) = yt_dlp_search(&query, limit - candidates.len())?;
+        let (found, error) = yt_dlp_search(&query, limit - candidates.len()).await?;
         if let Some(error) = error {
             provider_error = error;
         }
@@ -257,9 +280,9 @@ pub(crate) async fn music_call(
     let action = rest.first().copied().unwrap_or("status");
     match (method, action) {
         ("GET", "status") | ("POST", "status") => Ok(status()),
-        ("POST", "search-candidates") => search_candidates(body),
+        ("POST", "search-candidates") => search_candidates(body).await,
         ("POST", "play") => play(body),
-        ("POST", "fresh-pick") => search_candidates(body),
+        ("POST", "fresh-pick") => search_candidates(body).await,
         ("POST", "pause") => Ok(json!({ "provider": "youtube", "state": "paused" })),
         ("POST", "stop") => Ok(json!({ "provider": "youtube", "state": "stopped" })),
         ("POST", "volume") => volume(body),

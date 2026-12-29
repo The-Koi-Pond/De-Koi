@@ -26,6 +26,8 @@ export function useRoleplayCoach(chatId: string | null) {
   const [stored, setStored] = useState<{ chatId: string; state: RoleplayCoachCardState } | null>(null);
   const request = useRef<AbortController | null>(null);
   const lastPrevious = useRef<string | null>(null);
+  const activeChatIdRef = useRef<string | null>(chatId);
+  activeChatIdRef.current = chatId;
   const updateMetadata = useUpdateChatMetadata();
 
   useEffect(
@@ -79,10 +81,14 @@ export function useRoleplayCoach(chatId: string | null) {
   const saveBrief = useCallback(
     (brief: string, getDraft: () => string) => {
       if (!chatId) return;
+      const targetChatId = chatId;
       saveMetadata(
-        { id: chatId, [COACH_BRIEF_KEY]: brief.trim() },
+        { id: targetChatId, [COACH_BRIEF_KEY]: brief.trim() },
         {
-          onSuccess: () => run(getDraft(), null),
+          onSuccess: () => {
+            if (activeChatIdRef.current !== targetChatId) return;
+            run(getDraft(), null);
+          },
           onError: (error) =>
             toast.error(toUserMessage(error, { fallback: "Couldn't save your coach brief. Try again." })),
         },

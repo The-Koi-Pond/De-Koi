@@ -306,4 +306,19 @@ describe("checkImageRevisions", () => {
     expect(result.revision).toBe(OLD_REVISION);
     expect(result.message).toContain("override");
   });
+
+  it("rejects flag-like or non-40-hex image revisions", () => {
+    for (const bad of ["--upload-pack=sh", "deadbeef", "g".repeat(40)]) {
+      const result = checkImageRevisions({
+        currentRevision: CURRENT_REVISION,
+        images: [
+          { image: SERVER_IMAGE, revision: bad },
+          { image: WEB_IMAGE, revision: bad },
+        ],
+        isAncestor: ancestry,
+      });
+
+      expect(result.ok).toBe(false);
+    }
+  });
 });

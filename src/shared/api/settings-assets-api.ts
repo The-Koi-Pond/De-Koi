@@ -15,7 +15,11 @@ export const fontsApi = {
   openFolder: () => invokeTauri("fonts_open_folder"),
   folderCapability: (): "supported" | "unsupported" | "error" => {
     try {
-      return remoteRuntimeTarget() === null ? "supported" : "unsupported";
+      if (remoteRuntimeTarget() !== null) return "unsupported";
+      if (typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        return "unsupported";
+      }
+      return "supported";
     } catch {
       return "error";
     }

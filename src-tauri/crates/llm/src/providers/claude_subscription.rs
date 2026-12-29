@@ -1540,7 +1540,19 @@ pub(crate) async fn complete_claude_subscription_rich(
         Some(workspace),
     )?;
     let mut stdout = String::new();
-    while let Some(line) = running.next_line().await {
+    let read_timeout = provider_non_stream_read_timeout();
+    loop {
+        let next = tokio::time::timeout(read_timeout, running.next_line())
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "claude_subscription_timeout",
+                    "Claude Code timed out before finishing the response.",
+                )
+            })?;
+        let Some(line) = next else {
+            break;
+        };
         stdout.push_str(&line?);
     }
     let exit = running.finish()?;
@@ -1635,7 +1647,22 @@ pub(crate) async fn stream_claude_subscription(
         report_restarts,
         ..ClaudeSubscriptionStreamState::default()
     };
-    while let Some(line) = stream.next_line().await {
+    let mut line_timeout = provider_response_headers_timeout()
+        .max(provider_stream_idle_timeout("claude_subscription"));
+    let idle_timeout = provider_stream_idle_timeout("claude_subscription");
+    loop {
+        let next = tokio::time::timeout(line_timeout, stream.next_line())
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "claude_subscription_timeout",
+                    "Claude Code stopped streaming before finishing the response.",
+                )
+            })?;
+        let Some(line) = next else {
+            break;
+        };
+        line_timeout = idle_timeout;
         process_claude_subscription_stream_line(&line?, &mut state, emit)?;
     }
     let exit = stream.finish()?;

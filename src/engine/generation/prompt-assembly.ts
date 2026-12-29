@@ -158,6 +158,7 @@ interface GenerationCharacterPublicProfile {
 }
 
 export interface GenerationPersonaContext {
+  id?: string;
   name: string;
   description: string;
   avatarUrl?: string;
@@ -618,6 +619,7 @@ function loadPersonaContext(record: JsonRecord): GenerationPersonaContext {
   const data = dataRecord(record);
   const personaStats = personaStatsContext(data.personaStats ?? record.personaStats);
   return {
+    id: readString(record.id).trim() || undefined,
     name: field(data, "name") || field(record, "name") || "User",
     description: personaDescriptionWithActiveAltDescriptions(data, record),
     avatarUrl:
@@ -4403,11 +4405,10 @@ export async function assembleGenerationPrompt(
   const canonicalMemoryCharacters = sourceSensitiveGroupTarget
     ? characters.filter((character) => character.id === sourceSensitiveGroupTarget)
     : characters;
+  const canonicalPersonaId = readString(input.chat.personaId).trim() || persona?.id?.trim() || "";
   const canonicalEpistemicSubjects = epistemicSubjectsForGeneration({
     impersonate: input.request.impersonate === true,
-    persona: readString(input.chat.personaId).trim()
-      ? { id: readString(input.chat.personaId).trim(), name: persona?.name }
-      : null,
+    persona: canonicalPersonaId ? { id: canonicalPersonaId, name: persona?.name } : null,
     characters: canonicalMemoryCharacters,
   });
   let embeddingSource =

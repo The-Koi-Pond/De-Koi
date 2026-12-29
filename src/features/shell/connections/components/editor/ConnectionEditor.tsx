@@ -109,6 +109,11 @@ export function ConnectionEditor() {
 
   const savedFlashTimerRef = useRef<number | null>(null);
   const lastHydratedConnRef = useRef<string | null>(null);
+  const hydratedConnIdRef = useRef<string | null>(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const connectionDetailIdRef = useRef<string | null>(connectionDetailId);
+  connectionDetailIdRef.current = connectionDetailId;
 
   useEffect(() => {
     setEditorDirty(dirty);
@@ -122,23 +127,33 @@ export function ConnectionEditor() {
     setRemoteModels([]);
     setFetchMessage(null);
     setFetchError(null);
+    setTestConnectionResult(null);
+    setTestMessageResult(null);
+    setTestImageResult(null);
+    setDiagnoseResult(null);
   }, [connectionDetailId]);
 
   useEffect(() => {
     if (!conn) {
       lastHydratedConnRef.current = null;
+      hydratedConnIdRef.current = null;
       return;
     }
     const connSignature = JSON.stringify(conn);
-    if (lastHydratedConnRef.current === connSignature) return;
+    const connId = typeof conn.id === "string" ? conn.id : null;
+    const sameConnection = hydratedConnIdRef.current === connId;
+    if (sameConnection && (lastHydratedConnRef.current === connSignature || dirtyRef.current)) return;
     lastHydratedConnRef.current = connSignature;
+    hydratedConnIdRef.current = connId;
     setDraft(hydrateConnectionDraft(conn));
     setDirty(false);
     setSaveError(null);
-    setTestConnectionResult(null);
-    setTestMessageResult(null);
-    setTestImageResult(null);
-    setDiagnoseResult(null);
+    if (!sameConnection) {
+      setTestConnectionResult(null);
+      setTestMessageResult(null);
+      setTestImageResult(null);
+      setDiagnoseResult(null);
+    }
   }, [conn]);
 
   useEffect(
@@ -331,12 +346,15 @@ export function ConnectionEditor() {
 
   const handleFetchModels = async () => {
     if (!connectionDetailId) return;
+    const targetId = connectionDetailId;
     setFetchError(null);
     setFetchMessage(null);
     if (!(await ensureSaved())) return;
+    if (connectionDetailIdRef.current !== targetId) return;
 
-    fetchModels.mutate(connectionDetailId, {
+    fetchModels.mutate(targetId, {
       onSuccess: (data) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         const list: ConnectionModelMetadata[] = (data?.models ?? []).map((item) => ({
           id: item.id,
           name: item.name,
@@ -354,6 +372,7 @@ export function ConnectionEditor() {
         }
       },
       onError: (error) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setFetchError(toUserMessage(error, { fallback: "Couldn't fetch models from provider." }));
       },
     });
@@ -361,19 +380,23 @@ export function ConnectionEditor() {
 
   const handleTestConnection = async () => {
     if (!connectionDetailId) return;
+    const targetId = connectionDetailId;
     if (!(await ensureSaved())) return;
+    if (connectionDetailIdRef.current !== targetId) return;
     setTestConnectionResult(null);
-    testConnection.mutate(connectionDetailId, {
+    testConnection.mutate(targetId, {
       onSuccess: (result) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setTestConnectionResult(result);
         if (result.success && setupIntent && !setupIntent.completed) {
-          markConnectionTested(connectionDetailId);
+          markConnectionTested(targetId);
           closeConnectionDetail();
           closeRightPanel();
           restoreSetupJourneyFocus("connection");
         }
       },
       onError: (error) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setTestConnectionResult({
           success: false,
           message: toUserMessage(error, { fallback: "Connection test failed." }),
@@ -385,10 +408,13 @@ export function ConnectionEditor() {
 
   const handleTestMessage = async () => {
     if (!connectionDetailId) return;
+    const targetId = connectionDetailId;
     if (!(await ensureSaved())) return;
+    if (connectionDetailIdRef.current !== targetId) return;
     setTestMessageResult(null);
-    testMessage.mutate(connectionDetailId, {
+    testMessage.mutate(targetId, {
       onSuccess: (result) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setTestMessageResult({
           success: result.success,
           response: result.response,
@@ -396,6 +422,7 @@ export function ConnectionEditor() {
         });
       },
       onError: (error) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setTestMessageResult({
           success: false,
           error: toUserMessage(error, { fallback: "Test message failed." }),
@@ -406,13 +433,17 @@ export function ConnectionEditor() {
 
   const handleTestImage = async () => {
     if (!connectionDetailId) return;
+    const targetId = connectionDetailId;
     if (!(await ensureSaved())) return;
+    if (connectionDetailIdRef.current !== targetId) return;
     setTestImageResult(null);
-    testImageGeneration.mutate(connectionDetailId, {
+    testImageGeneration.mutate(targetId, {
       onSuccess: (result) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setTestImageResult(result);
       },
       onError: (error) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setTestImageResult({
           success: false,
           error: toUserMessage(error, { fallback: "Test image generation failed." }),
@@ -423,13 +454,17 @@ export function ConnectionEditor() {
 
   const handleDiagnoseRouting = async () => {
     if (!connectionDetailId) return;
+    const targetId = connectionDetailId;
     if (!(await ensureSaved())) return;
+    if (connectionDetailIdRef.current !== targetId) return;
     setDiagnoseResult(null);
-    diagnoseClaude.mutate(connectionDetailId, {
+    diagnoseClaude.mutate(targetId, {
       onSuccess: (result) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setDiagnoseResult(result);
       },
       onError: (error) => {
+        if (connectionDetailIdRef.current !== targetId) return;
         setDiagnoseResult({
           success: false,
           requestedModel: draft?.model ?? "",

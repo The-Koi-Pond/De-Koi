@@ -1221,4 +1221,31 @@ describe("ChatMessage", () => {
       expect(styles).not.toContain("</style");
     }
   });
+
+  it("paints roleplay text stroke behind glyph fills and preserves plain-text newlines", () => {
+    useUIStore.setState({
+      textStrokeWidth: 0.5,
+      textStrokeColor: "#000000",
+    });
+
+    root = createRoot(container!);
+    act(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient!}>
+          <ChatMessage
+            message={{ ...message, id: "msg-stroke", content: "First paragraph.\n\nSecond paragraph." }}
+            characterMap={characterMap}
+            chatMode="roleplay"
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    const contentEl = container!.querySelector(".mari-message-content") as HTMLElement | null;
+    expect(contentEl).not.toBeNull();
+    expect(contentEl!.style.paintOrder).toBe("stroke fill");
+    expect(contentEl!.style.lineHeight).toBe("1.5");
+    expect(contentEl!.className).toContain("whitespace-pre-wrap");
+    expect(contentEl!.className).toContain("break-words");
+  });
 });

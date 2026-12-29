@@ -371,7 +371,10 @@ export class PresetOverviewHarness {
     process.on("unhandledRejection", this.onUnhandled);
   }
 
+  private disposed = false;
+
   private async guarded(run: () => void | Promise<void>) {
+    if (this.disposed) return;
     try {
       await act(run);
     } catch (error) {
@@ -379,11 +382,16 @@ export class PresetOverviewHarness {
     }
   }
 
-  /** 10 rounds of `act` around a real `setTimeout(0)` plus the queued animation frames. */
+  /** Flushes queued microtasks, timers, and animation frames without burning 10 Windows timer ticks. */
   async settle() {
+    const flushTick = () =>
+      new Promise<void>((resolve) =>
+        typeof setImmediate === "function" ? setImmediate(resolve) : realSetTimeout(resolve, 0),
+      );
     for (let round = 0; round < 10; round += 1) {
+      if (this.disposed) return;
       await this.guarded(async () => {
-        await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+        await (round === 0 ? new Promise<void>((resolve) => realSetTimeout(resolve, 0)) : flushTick());
         this.clock.runFrames();
       });
     }
@@ -409,8 +417,13 @@ export class PresetOverviewHarness {
 
   /** Releases held ops, unmounts, empties the page and returns rejections that came after unmounting. */
   async unmount(): Promise<string[]> {
+    this.disposed = true;
     fakePresetOverviewApis.releaseAll();
-    await this.guarded(() => this.root?.unmount());
+    try {
+      await act(() => this.root?.unmount());
+    } catch (error) {
+      if (!this.renderErrors.includes(error)) this.renderErrors.push(error);
+    }
     this.host?.remove();
     document.body.replaceChildren();
     const before = this.unhandled.length;

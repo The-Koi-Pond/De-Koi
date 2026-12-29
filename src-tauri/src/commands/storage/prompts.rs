@@ -1104,7 +1104,7 @@ fn json_embedding_array(value: &Value) -> Option<Vec<f64>> {
 }
 
 fn embedding_base_url(connection: &Value, fallback: &str) -> String {
-    connection
+    let raw = connection
         .get("embeddingBaseUrl")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1116,9 +1116,13 @@ fn embedding_base_url(connection: &Value, fallback: &str) -> String {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
         })
-        .unwrap_or(fallback)
-        .trim_end_matches('/')
-        .to_string()
+        .unwrap_or(fallback);
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string().trim_end_matches('/').to_string();
+    }
+    raw.trim_end_matches('/').to_string()
 }
 
 /// Mirrors the LLM provider client's connect timeout

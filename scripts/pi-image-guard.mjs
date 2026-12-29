@@ -6,10 +6,13 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_IMAGES = ["ghcr.io/the-koi-pond/de-koi-server:prealpha", "ghcr.io/the-koi-pond/de-koi-web:prealpha"];
 const DEFAULT_CONTAINERS = ["de-koi-server", "de-koi-web"];
 
+const FULL_HEX_REVISION_RE = /^[0-9a-f]{40}$/;
+
 function normalizeRevision(value) {
-  return String(value ?? "")
+  const trimmed = String(value ?? "")
     .trim()
     .toLowerCase();
+  return FULL_HEX_REVISION_RE.test(trimmed) ? trimmed : "";
 }
 
 function ancestryFailureDetails(value) {
@@ -273,6 +276,7 @@ function getCurrentRevision() {
 }
 
 function hasCommit(revision) {
+  if (!FULL_HEX_REVISION_RE.test(revision)) return false;
   return runStatus("git", ["cat-file", "-e", `${revision}^{commit}`]) === 0;
 }
 
@@ -281,11 +285,14 @@ function ancestryFailure(code, reason) {
 }
 
 function ensureCommit(revision) {
+  if (!FULL_HEX_REVISION_RE.test(revision)) {
+    return ancestryFailure("invalid_revision", `invalid commit revision ${revision}`);
+  }
   if (hasCommit(revision)) {
     return { ok: true };
   }
 
-  const fetchStatus = runStatus("git", ["fetch", "--quiet", "origin", revision]);
+  const fetchStatus = runStatus("git", ["fetch", "--quiet", "origin", "--", revision]);
   if (hasCommit(revision)) {
     return { ok: true };
   }

@@ -98,6 +98,12 @@ async function tranceChatName(
   return `${names[0]}, ${names[1]} & ${names.length - 2} more - Script`;
 }
 
+/** Deduplicates trimmed character IDs, falling back to `[fallbackId]` when `characterIds` is empty. */
+export function normalizeTranceCharacterIds(characterIds: readonly string[] | undefined, fallbackId: string): string[] {
+  const source = characterIds?.length ? characterIds : [fallbackId];
+  return Array.from(new Set(source.map((id) => id.trim()).filter(Boolean)));
+}
+
 /**
  * Saves a submitted request as one unit: the chat's connection, characters, optional persona (and app-made name),
  * then a fresh `metadata.trance` with no script (so a new one gets written). If that write fails, the chat's
@@ -115,11 +121,7 @@ export async function saveTranceRequest(storage: StorageGateway, input: SaveTran
       : [],
     personaId: readString(chat.personaId).trim() || null,
   };
-  const nextCharacterIds = Array.from(
-    new Set(
-      (input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean),
-    ),
-  );
+  const nextCharacterIds = normalizeTranceCharacterIds(input.characterIds, input.characterId);
   const nextPersonaId = input.personaId !== undefined ? readString(input.personaId).trim() || null : previous.personaId;
   const existing = readTranceState(parseRecord(chat.metadata));
   const state: TranceState = { ...createTranceState(input.request), runs: existing?.runs ?? [] };

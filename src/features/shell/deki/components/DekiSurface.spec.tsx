@@ -1088,6 +1088,7 @@ describe("DekiSurface concurrent sessions", () => {
         role: "assistant",
         content: "Reply with a sidebar ping",
       }),
+      "session-1",
     );
   });
 });

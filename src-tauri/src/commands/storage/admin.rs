@@ -41,25 +41,29 @@ fn execute_expunge_scope(
     cleared_collections: &mut Vec<String>,
 ) -> AppResult<()> {
     match scope {
-        "chats" => clear_collections(
-            state,
-            &[
-                "chats",
-                "chat-folders",
-                "messages",
-                "message-swipes",
-                "gallery",
-                "agent-runs",
-                "agent-memory",
-                "memory-capture-jobs",
-                "story-consolidation-jobs",
-                "memory-maintenance-jobs",
-                "background-jobs",
-                "game-state-snapshots",
-            ],
-            cleared_collections,
-        )
-        .and_then(|()| clear_voice_notes(state))?,
+        "chats" => {
+            clear_collections(
+                state,
+                &[
+                    "chats",
+                    "chat-folders",
+                    "messages",
+                    "message-swipes",
+                    "gallery",
+                    "agent-runs",
+                    "agent-memory",
+                    "memory-capture-jobs",
+                    "story-consolidation-jobs",
+                    "memory-maintenance-jobs",
+                    "background-jobs",
+                    "game-state-snapshots",
+                ],
+                cleared_collections,
+            )?;
+            clear_scoped_memory_state(state, &["chat"], true)?;
+            clear_npc_avatars(state)?;
+            clear_voice_notes(state)?;
+        }
         "characters" => {
             let characters = state.storage.list("characters")?;
             let versions = state.storage.list("character-versions")?;
@@ -74,6 +78,7 @@ fn execute_expunge_scope(
                 ],
                 cleared_collections,
             )?;
+            clear_scoped_memory_state(state, &["character", "group"], false)?;
             for record in characters {
                 avatars::remove_character_avatar_file_if_unreferenced(state, &record);
                 if let Some(id) = record.get("id").and_then(Value::as_str) {
@@ -95,6 +100,7 @@ fn execute_expunge_scope(
                 &["personas", "persona-groups", "persona-gallery"],
                 cleared_collections,
             )?;
+            clear_scoped_memory_state(state, &["persona"], false)?;
             for record in personas {
                 avatars::remove_avatar_file_preserving_persona_snapshots(
                     state, "personas", &record,
@@ -139,6 +145,11 @@ fn execute_expunge_scope(
                 &["connections", "connection-folders"],
                 cleared_collections,
             )?;
+            state.storage.delete_where_matching("app-settings", |row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(connection_secrets::is_reserved_app_settings_id)
+            })?;
             for record in connections {
                 entity_images::remove_entity_image_file(state, "connections", &record);
             }
@@ -295,8 +306,91 @@ fn gallery_file_rows_snapshot(state: &AppState, collection: &str) -> AppResult<V
 
 fn remove_gallery_files_from_snapshot(state: &AppState, rows: &[Value]) {
     for row in rows {
+        if let Some(filename) = row.get("filename").and_then(Value::as_str) {
+            managed_thumbnails::remove_managed_thumbnail_files(
+                state,
+                managed_thumbnails::ManagedThumbnailKind::Gallery,
+                filename,
+            );
+        }
         media_uploads::remove_managed_record_file(state, "gallery", row, "filePath", "filename");
     }
+}
+
+fn row_nested_kind<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
+    row.get(field)
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("kind"))
+        .and_then(Value::as_str)
+}
+
+fn row_has_chat_provenance(row: &Value) -> bool {
+    row.get("chatId")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty())
+        || row
+            .pointer("/provenance/chatId")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn clear_scoped_memory_state(
+    state: &AppState,
+    scope_kinds: &[&str],
+    clear_chat_provenance: bool,
+) -> AppResult<()> {
+    let mut removed_memory_ids = std::collections::HashSet::new();
+    let canonical_rows = state.storage.list("canonical-memories")?;
+    for row in &canonical_rows {
+        let matches_scope =
+            row_nested_kind(row, "scope").is_some_and(|kind| scope_kinds.contains(&kind));
+        if matches_scope || (clear_chat_provenance && row_has_chat_provenance(row)) {
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                removed_memory_ids.insert(id.to_string());
+            }
+        }
+    }
+    if !removed_memory_ids.is_empty() {
+        state
+            .storage
+            .delete_where_matching("canonical-memories", |row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| removed_memory_ids.contains(id))
+            })?;
+    }
+    state
+        .storage
+        .delete_where_matching("memory-index-rows", |row| {
+            row.get("memoryId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| removed_memory_ids.contains(id))
+                || row_nested_kind(row, "scope").is_some_and(|kind| scope_kinds.contains(&kind))
+                || (clear_chat_provenance
+                    && row
+                        .get("chatId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty()))
+        })?;
+    state
+        .storage
+        .delete_where_matching("memory-knowledge-edges", |row| {
+            row_nested_kind(row, "holder").is_some_and(|kind| scope_kinds.contains(&kind))
+                || row
+                    .get("memoryId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| removed_memory_ids.contains(id))
+                || (clear_chat_provenance && row_has_chat_provenance(row))
+        })?;
+    Ok(())
+}
+
+fn clear_npc_avatars(state: &AppState) -> AppResult<()> {
+    let dir = state.data_dir.join("avatars").join("npc");
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    Ok(())
 }
 
 fn clear_collections(
@@ -338,6 +432,14 @@ fn clear_runtime_media(state: &AppState) -> AppResult<()> {
         }
         fs::create_dir_all(&path)?;
     }
+    for cache_dir in [
+        state.data_dir.join(".avatar-thumbnails"),
+        state.data_dir.join(".managed-thumbnails"),
+    ] {
+        if cache_dir.exists() {
+            fs::remove_dir_all(&cache_dir)?;
+        }
+    }
     Ok(())
 }
 
@@ -354,6 +456,7 @@ fn clear_full_wipe_only_data(state: &AppState) -> AppResult<()> {
         "entity-images",
         "gallery",
         "lorebooks/images",
+        "runner",
     ] {
         let path = state.data_dir.join(relative);
         if path.exists() {
@@ -841,5 +944,130 @@ mod tests {
             json!(["connections", "media"])
         );
         assert_eq!(retry_receipt["remainingScopes"], json!([]));
+    }
+
+    #[test]
+    fn admin_clear_all_and_expunge_clear_runner_reserved_settings_and_scoped_memory() {
+        let clear_state = test_state("clear-all-runner-dir");
+        let runner_push = clear_state.data_dir.join("runner/push.json");
+        std::fs::create_dir_all(runner_push.parent().unwrap()).unwrap();
+        std::fs::write(&runner_push, b"{\"subs\":[]}").unwrap();
+
+        admin_clear_all(&clear_state, json!({ "confirm": true })).expect("clear all should pass");
+        assert!(
+            !runner_push.exists(),
+            "full wipe should remove hosted runner state"
+        );
+
+        let conn_state = test_state("expunge-connections-reserved-settings");
+        conn_state
+            .storage
+            .upsert_with_id(
+                "app-settings",
+                "music-spotify-account",
+                json!({ "id": "music-spotify-account", "refreshTokenEncrypted": "v2:secret" }),
+            )
+            .unwrap();
+        conn_state
+            .storage
+            .upsert_with_id(
+                "app-settings",
+                "google-ai-plan-auth",
+                json!({ "id": "google-ai-plan-auth", "refreshTokenEncrypted": "v2:secret" }),
+            )
+            .unwrap();
+        conn_state
+            .storage
+            .upsert_with_id(
+                "app-settings",
+                "ui-preferences",
+                json!({ "id": "ui-preferences", "theme": "dark" }),
+            )
+            .unwrap();
+
+        admin_expunge(
+            &conn_state,
+            json!({ "confirm": true, "scopes": ["connections"] }),
+        )
+        .expect("connections expunge should pass");
+        assert!(conn_state
+            .storage
+            .get("app-settings", "music-spotify-account")
+            .unwrap()
+            .is_none());
+        assert!(conn_state
+            .storage
+            .get("app-settings", "google-ai-plan-auth")
+            .unwrap()
+            .is_none());
+        assert!(conn_state
+            .storage
+            .get("app-settings", "ui-preferences")
+            .unwrap()
+            .is_some());
+
+        let chat_state = test_state("expunge-chats-scoped-memory");
+        let npc_avatar = chat_state.data_dir.join("avatars/npc/guard.png");
+        std::fs::create_dir_all(npc_avatar.parent().unwrap()).unwrap();
+        std::fs::write(&npc_avatar, b"png").unwrap();
+        chat_state
+            .storage
+            .upsert_with_id(
+                "canonical-memories",
+                "mem-chat",
+                json!({ "id": "mem-chat", "scope": { "kind": "chat", "id": "chat-1" } }),
+            )
+            .unwrap();
+        chat_state
+            .storage
+            .upsert_with_id(
+                "canonical-memories",
+                "mem-char",
+                json!({ "id": "mem-char", "scope": { "kind": "character", "id": "char-1" } }),
+            )
+            .unwrap();
+        chat_state
+            .storage
+            .upsert_with_id(
+                "memory-index-rows",
+                "idx-chat",
+                json!({ "id": "idx-chat", "memoryId": "mem-chat", "scopeKind": "chat", "scopeId": "chat-1" }),
+            )
+            .unwrap();
+        chat_state
+            .storage
+            .upsert_with_id(
+                "memory-knowledge-edges",
+                "edge-chat",
+                json!({ "id": "edge-chat", "memoryId": "mem-chat" }),
+            )
+            .unwrap();
+
+        admin_expunge(&chat_state, json!({ "confirm": true, "scopes": ["chats"] }))
+            .expect("chats expunge should pass");
+        assert!(
+            !npc_avatar.exists(),
+            "chat expunge should remove NPC avatars"
+        );
+        assert!(chat_state
+            .storage
+            .get("canonical-memories", "mem-chat")
+            .unwrap()
+            .is_none());
+        assert!(chat_state
+            .storage
+            .get("canonical-memories", "mem-char")
+            .unwrap()
+            .is_some());
+        assert!(chat_state
+            .storage
+            .get("memory-index-rows", "idx-chat")
+            .unwrap()
+            .is_none());
+        assert!(chat_state
+            .storage
+            .get("memory-knowledge-edges", "edge-chat")
+            .unwrap()
+            .is_none());
     }
 }

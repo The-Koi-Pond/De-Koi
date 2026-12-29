@@ -25,8 +25,9 @@ export const localSidecarApi = {
     invokeTauri<LocalSidecarStatusResponse>("local_sidecar_download_custom", { body }),
   cancelDownload: () => invokeTauri<{ ok: boolean }>("local_sidecar_download_cancel"),
   deleteModel: () => invokeTauri<LocalSidecarStatusResponse>("local_sidecar_delete_model"),
-  start: () => invokeTauri<LocalSidecarStatusResponse>("local_sidecar_start"),
+  start: () => invokeTauri<LocalSidecarStatusResponse>("local_sidecar_start", undefined, { timeoutMs: null }),
   stop: () => invokeTauri<LocalSidecarStatusResponse>("local_sidecar_stop"),
-  restart: () => invokeTauri<LocalSidecarStatusResponse>("local_sidecar_restart"),
-  testMessage: () => invokeTauri<LocalSidecarTestMessageResult>("local_sidecar_test_message"),
+  restart: () => invokeTauri<LocalSidecarStatusResponse>("local_sidecar_restart", undefined, { timeoutMs: null }),
+  testMessage: () =>
+    invokeTauri<LocalSidecarTestMessageResult>("local_sidecar_test_message", undefined, { timeoutMs: null }),
 };

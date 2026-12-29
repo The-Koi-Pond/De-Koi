@@ -58,7 +58,11 @@ pub fn spawn_storage_event_stream() -> mpsc::Receiver<Result<Event, Infallible>>
         }
         loop {
             let mut collections = BTreeSet::new();
-            match changes.recv().await {
+            let first = tokio::select! {
+                _ = tx.closed() => return,
+                received = changes.recv() => received,
+            };
+            match first {
                 Ok(collection) => {
                     collections.insert(collection);
                 }
@@ -69,7 +73,11 @@ pub fn spawn_storage_event_stream() -> mpsc::Receiver<Result<Event, Infallible>>
             }
             let deadline = Instant::now() + COALESCE_WINDOW;
             loop {
-                match tokio::time::timeout_at(deadline, changes.recv()).await {
+                let next = tokio::select! {
+                    _ = tx.closed() => return,
+                    received = tokio::time::timeout_at(deadline, changes.recv()) => received,
+                };
+                match next {
                     Ok(Ok(collection)) => {
                         collections.insert(collection);
                     }

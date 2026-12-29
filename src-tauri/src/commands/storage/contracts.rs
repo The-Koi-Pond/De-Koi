@@ -23,6 +23,7 @@ pub(crate) enum DeleteCleanup {
     ClearLorebookReferences,
     ClearPresetFolder,
     DeleteCharacterGallery,
+    DeleteCharacterVersions,
     DeleteLorebookChildren,
     DeleteMessageTrackerSnapshots,
     DeletePersonaGallery,
@@ -251,6 +252,7 @@ const LOREBOOK_LIBRARY_FOLDER_CLEANUP: &[DeleteCleanup] =
     &[DeleteCleanup::ClearLorebookLibraryFolder];
 const PRESET_FOLDER_CLEANUP: &[DeleteCleanup] = &[DeleteCleanup::ClearPresetFolder];
 const CHARACTER_CLEANUP: &[DeleteCleanup] = &[
+    DeleteCleanup::DeleteCharacterVersions,
     DeleteCleanup::RemoveOwnedMedia,
     DeleteCleanup::DeleteCharacterGallery,
 ];

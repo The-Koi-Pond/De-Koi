@@ -134,7 +134,7 @@ export const spriteApi = {
     const owner = spriteOwnerArgs(characterId, options);
     return resolveSpriteResponse(
       await invalidateRemoteManagedAssetObjectUrlsAfter(
-        invokeTauri<T>("sprite_cleanup_saved", { ...owner, body }),
+        invokeTauri<T>("sprite_cleanup_saved", { ...owner, body }, { timeoutMs: null }),
         "sprite",
       ),
       owner.characterId,

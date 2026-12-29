@@ -25,6 +25,8 @@ export interface UserQuickReplyVisibilityContext {
 export interface BuildUserQuickReplyMenuEntriesContext extends UserQuickReplyVisibilityContext {
   actions: UserQuickReplyActionConfig[];
   draft: string;
+  /** Optional live draft getter so `onSelect` always uses the latest textarea text even if memoized. */
+  getDraft?: () => string;
   quoteFormat: QuoteFormat;
   isStreaming: boolean;
   hasPendingAttachments: boolean;
@@ -108,8 +110,15 @@ export function buildUserQuickReplyMenuEntries(
         disabled: !!disabledReason,
         ...(disabledReason ? { disabledReason } : {}),
         onSelect: async () => {
-          if (disabledReason) return;
-          await context.executeCommand(resolved.commandLine, `${action.label} failed`);
+          const liveDraft = context.getDraft ? context.getDraft() : context.draft;
+          const liveResolved = context.getDraft
+            ? resolveUserQuickReplyCommand(action, { draft: liveDraft, quoteFormat: context.quoteFormat })
+            : resolved;
+          const liveDisabledReason = context.getDraft
+            ? getDisabledReason(liveResolved, { ...context, draft: liveDraft })
+            : disabledReason;
+          if (liveDisabledReason) return;
+          await context.executeCommand(liveResolved.commandLine, `${action.label} failed`);
         },
       };
     });

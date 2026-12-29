@@ -120,7 +120,16 @@ export function createDebouncedUiStorage() {
       }
     };
 
-    trackPendingUiStorageFlush(flush);
+    const cancel = () => {
+      pendingName = null;
+      pendingValue = null;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    trackPendingUiStorageFlush(flush, cancel);
     if (typeof window !== "undefined") {
       window.addEventListener("beforeunload", flush);
       document.addEventListener("visibilitychange", () => {

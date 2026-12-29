@@ -399,6 +399,10 @@ function convertStandaloneRulesToHr(html: string): string {
   );
 }
 
+export function hasMeaningfulHtmlTag(text: string): boolean {
+  return MEANINGFUL_HTML_TAG_RE.test(text);
+}
+
 export function renderMessageContent(
   text: string,
   messageId: string,

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../../../shared/api/api-errors";
 import { importApi } from "../../../../shared/api/import-api";
@@ -85,6 +85,8 @@ export function useSTBulkImportController() {
   const [cardCheck, setCardCheck] = useState<STBulkCardCheck | null>(null);
   // Bumped on reset and each import, so a slow check can't land on a newer import.
   const cardCheckRun = useRef(0);
+  const importAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => importAbortRef.current?.abort(), []);
   const [progress, setProgress] = useState<STBulkImportProgress | null>(null);
   const [error, setError] = useState("");
   const [characterTagImportMode, setCharacterTagImportMode] = useState<STBulkTagImportMode>("all");
@@ -100,6 +102,8 @@ export function useSTBulkImportController() {
   }, []);
 
   const reset = useCallback(() => {
+    importAbortRef.current?.abort();
+    importAbortRef.current = null;
     setPhase("input");
     setScanResult(null);
     setFolderToken(null);
@@ -196,7 +200,11 @@ export function useSTBulkImportController() {
     }
     try {
       const data = await importApi.pickDirectory<DirectoryListResult & { cancelled?: boolean }>();
-      if (data && !data.cancelled) {
+      if (data?.cancelled) {
+        setPicking(false);
+        return;
+      }
+      if (data) {
         if (!data.success || !data.path) {
           setError(`Unable to list directories${data.error ? `: ${data.error}` : ""}`);
           setShowFolderBrowser(true);
@@ -239,6 +247,9 @@ export function useSTBulkImportController() {
 
   const importSelected = useCallback(async () => {
     if (!folderPath.trim()) return;
+    importAbortRef.current?.abort();
+    const controller = new AbortController();
+    importAbortRef.current = controller;
     setPhase("importing");
     setProgress(null);
     setError("");
@@ -250,7 +261,8 @@ export function useSTBulkImportController() {
         options: { ...selection, characterTagImportMode },
       };
       let data: STBulkImportResult | null = null;
-      for await (const event of importApi.stBulkRunEvents(payload)) {
+      for await (const event of importApi.stBulkRunEvents(payload, controller.signal)) {
+        if (controller.signal.aborted) return;
         if (event.type === "progress") {
           const nextProgress = normalizeImportProgress(event.data);
           if (nextProgress) setProgress(nextProgress);
@@ -265,7 +277,9 @@ export function useSTBulkImportController() {
           throw new Error(typeof errorData?.error === "string" ? errorData.error : "Import failed");
         }
       }
+      if (controller.signal.aborted) return;
       data ??= normalizeImportResult(await importApi.stBulkRun<unknown>(payload));
+      if (controller.signal.aborted) return;
       if (!data) throw new Error("The import sent back no result");
       if (data.success) {
         setImportResult(data);
@@ -277,8 +291,11 @@ export function useSTBulkImportController() {
         setPhase("preview");
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setError(describeImportError(err, "Import failed"));
       setPhase("preview");
+    } finally {
+      if (importAbortRef.current === controller) importAbortRef.current = null;
     }
   }, [characterTagImportMode, checkImportedCards, folderPath, folderToken, queryClient, selection]);
 

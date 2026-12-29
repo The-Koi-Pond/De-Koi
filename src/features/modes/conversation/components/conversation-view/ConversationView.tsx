@@ -146,6 +146,7 @@ export function ConversationView({
   useEffect(() => {
     setVoiceCallChatId(null);
     setSummaryOpen(false);
+    setMakeFromOpen(false);
     setProfilePopover(null);
     setActiveActionMessageId(null);
     setToolsSheetOpen(false);

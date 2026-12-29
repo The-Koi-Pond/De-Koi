@@ -10,6 +10,8 @@ export interface LoadedEpistemicContext {
   holderEdges: KnowledgeEdge[];
 }
 
+const ANONYMOUS_IMPERSONATE_SUBJECT_ID = "__impersonate_anonymous__";
+
 export function epistemicSubjectsForGeneration(input: {
   impersonate: boolean;
   persona?: { id: string; name?: string | null } | null;
@@ -17,7 +19,11 @@ export function epistemicSubjectsForGeneration(input: {
 }): EpistemicSubject[] {
   if (input.impersonate) {
     const id = input.persona?.id?.trim() ?? "";
-    return id ? [{ kind: "persona", id, name: input.persona?.name?.trim() || undefined }] : [];
+    // Fail closed for classified memories when impersonating without a persona: keeping a synthetic persona subject
+    // ensures epistemic filtering stays enabled instead of falling back to unfiltered visibility.
+    return id
+      ? [{ kind: "persona", id, name: input.persona?.name?.trim() || undefined }]
+      : [{ kind: "persona", id: ANONYMOUS_IMPERSONATE_SUBJECT_ID }];
   }
   return input.characters
     .map((character) => ({

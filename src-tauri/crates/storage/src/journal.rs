@@ -404,7 +404,7 @@ pub(crate) fn append_collection_mutation(
     Ok(())
 }
 
-fn journal_paths(collections_dir: &Path) -> AppResult<Vec<(String, PathBuf)>> {
+pub(crate) fn journal_paths(collections_dir: &Path) -> AppResult<Vec<(String, PathBuf)>> {
     let mut journals = Vec::new();
     for entry in fs::read_dir(collections_dir)? {
         let entry = entry?;

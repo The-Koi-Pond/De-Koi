@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { chatKeys, useChat } from "../../../catalog/chats/index";
 import type { TranceAfter, TranceState } from "../../../../engine/contracts/types/trance";
@@ -90,8 +90,8 @@ export function useTranceRecordRun(chatId: string) {
 }
 
 /** Saves the written session as a .trance.json file a friend can open in their own De-Koi. */
-export function shareTranceSession(state: TranceState, guideName: string) {
-  const share = buildTranceShare(state, guideName, new Date());
+export function shareTranceSession(state: TranceState, guideName: string, guideNames?: readonly string[]) {
+  const share = buildTranceShare(state, guideName, new Date(), guideNames);
   triggerDownload({
     blob: new Blob([JSON.stringify(share, null, 2)], { type: "application/json" }),
     filename: tranceShareFilename(share),
@@ -119,6 +119,7 @@ export function useOpenSharedTrance(chatId: string) {
 /** Session ideas (or a preview of chosen settings) before anything is written. Nothing is saved; `stop` drops the call. */
 export function useTrancePitches() {
   const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
   const mutation = useMutation({
     meta: { handlesOwnErrors: true },
     mutationFn: (input: SuggestTranceInput): Promise<TrancePitch[]> => {

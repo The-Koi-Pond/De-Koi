@@ -138,10 +138,20 @@ pub async fn dispatch(state: &AppState, request: InvokeRequest) -> AppResult<Val
     dispatch_for_runtime_owner(state, request, deki::DekiRuntimeOwner::Embedded).await
 }
 
+#[cfg(test)]
 pub(crate) async fn dispatch_for_runtime_owner(
     state: &AppState,
     request: InvokeRequest,
     runtime_owner: deki::DekiRuntimeOwner,
+) -> AppResult<Value> {
+    dispatch_for_runtime_owner_with_source_access(state, request, runtime_owner, true).await
+}
+
+pub(crate) async fn dispatch_for_runtime_owner_with_source_access(
+    state: &AppState,
+    request: InvokeRequest,
+    runtime_owner: deki::DekiRuntimeOwner,
+    allow_source_edits: bool,
 ) -> AppResult<Value> {
     let command = request.command.as_str();
     let args = Arc::new(args_object(request.args)?);
@@ -1489,7 +1499,13 @@ pub(crate) async fn dispatch_for_runtime_owner(
         "local_sidecar_restart" => sidecar::restart(state).await,
         "local_sidecar_test_message" => sidecar::test_message(state).await,
         "deki_prompt" | "professor_mari_prompt" => {
-            deki::deki_prompt(state, optional_value(&args, "request"), &runtime_owner).await
+            deki::deki_prompt_with_source_access(
+                state,
+                optional_value(&args, "request"),
+                &runtime_owner,
+                allow_source_edits,
+            )
+            .await
         }
         "deki_workspace_status" => {
             deki::deki_workspace_status(
@@ -1509,11 +1525,12 @@ pub(crate) async fn dispatch_for_runtime_owner(
             .await
         }
         "deki_workspace_approve" => {
-            deki::deki_workspace_approve(
+            deki::deki_workspace_approve_with_source_access(
                 state,
                 &runtime_owner,
                 required_string(&args, "sessionId")?.to_string(),
                 required_string(&args, "id")?.to_string(),
+                allow_source_edits,
             )
             .await
         }

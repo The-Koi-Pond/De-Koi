@@ -3,7 +3,9 @@
 {$DE_KOI_DOMAIN} {
 	# The browser asks for this login once, then sends it with every request. de-koi-web passes it on to the
 	# server, which checks the same BASIC_AUTH_USER/BASIC_AUTH_PASS.
-	basic_auth {
+	# Exempt /spotify/callback so Spotify's OAuth redirect reaches de-koi-server without Basic Auth credentials.
+	@protected not path /spotify/callback
+	basic_auth @protected {
 		{$BASIC_AUTH_USER} {$DE_KOI_CADDY_PASSWORD_HASH}
 	}
 	reverse_proxy de-koi-web:80 {

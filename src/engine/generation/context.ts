@@ -1,5 +1,6 @@
 import type { ChatMessageListOptions, ChatTranscriptPort, StorageGateway } from "../capabilities/storage";
 import { generationParameterSources, mergeStoredGenerationParameters } from "./generate-route-utils";
+import { loadConnectionRow } from "./helper-connection";
 import { boolish, isRecord, readString, type JsonRecord } from "./runtime-records";
 
 const GENERATION_MESSAGE_FIELDS = [
@@ -81,11 +82,11 @@ export async function resolveGenerationConnection(
 
   const requested = readString(input.connectionId).trim();
   if (requested === "random") return randomConnection();
-  if (requested) return requireRecord(await storage.get("connections", requested), "Connection");
+  if (requested) return requireRecord(await loadConnectionRow(storage, requested), "Connection");
 
   const chatConnection = readString(chat.connectionId).trim();
   if (chatConnection === "random") return randomConnection();
-  if (chatConnection) return requireRecord(await storage.get("connections", chatConnection), "Chat connection");
+  if (chatConnection) return requireRecord(await loadConnectionRow(storage, chatConnection), "Chat connection");
 
   const connections = await enabledConnections();
   const selected =

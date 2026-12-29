@@ -35,6 +35,7 @@ import {
   fanficMessageChars,
   FanficWindowTooSmallError,
   parseFanficJsonReply,
+  readFanficFix,
   type FanficCallBudget,
   FANFIC_CONNECTION_GONE,
   FANFIC_HELPER_MAX_TOKENS,
@@ -215,14 +216,6 @@ function buildFanficChapterVerifyMessages(args: {
 
 // ── Parsing ─────────────────────────────────────
 
-function readFix(value: unknown): FanficContinuityFix | null {
-  if (!isRecord(value)) return null;
-  const find = readString(value.find).trim();
-  const replace = readString(value.replace).trim();
-  if (!find || find === replace) return null;
-  return { find: find.slice(0, 1200), replace: replace.slice(0, 1600) };
-}
-
 /**
  * Candidates for the checked chapter; a broken entry makes the whole reply a bad reply (retried). With `labels` (the
  * chapters the judge read, in order), earlierChapter is the place among them of the chapter the judge named.
@@ -238,7 +231,7 @@ export function parseFanficChapterContinuityReply(
     // earlierChapter reads as 0 when it's missing or names the ledger; grounding settles which chapter holds it.
     ...readFanficContinuityIssue(item, raw, labels),
     laterChapter: chapter,
-    fix: readFix(isRecord(item) ? item.fix : null),
+    fix: readFanficFix(isRecord(item) ? item.fix : null),
   }));
 }
 

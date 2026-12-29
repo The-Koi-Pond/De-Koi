@@ -234,18 +234,53 @@ fn font_file(state: &AppState, filename: &str) -> AppResult<Value> {
 
 fn open_fonts_folder(state: &AppState) -> AppResult<Value> {
     let root = fonts_root(state)?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        return Err(AppError::new(
+            "unsupported_platform",
+            "Opening a local folder is not supported on this device. Upload font files instead.",
+        ));
+    }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(&root).spawn();
+        std::process::Command::new("explorer")
+            .arg(&root)
+            .spawn()
+            .map_err(|error| {
+                AppError::new(
+                    "open_folder_failed",
+                    format!("Could not open fonts folder: {error}"),
+                )
+            })?;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&root).spawn();
+        std::process::Command::new("open")
+            .arg(&root)
+            .spawn()
+            .map_err(|error| {
+                AppError::new(
+                    "open_folder_failed",
+                    format!("Could not open fonts folder: {error}"),
+                )
+            })?;
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    ))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(&root).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(&root)
+            .spawn()
+            .map_err(|error| {
+                AppError::new(
+                    "open_folder_failed",
+                    format!("Could not open fonts folder: {error}"),
+                )
+            })?;
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Ok(json!({ "ok": true, "path": root.to_string_lossy() }))
 }
 

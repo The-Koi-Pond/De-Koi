@@ -32,6 +32,9 @@ import {
   completeFanficJson,
   FanficReplyParseError,
   parseFanficJsonReply,
+  parseFanficVerdicts,
+  resolveConfirmedFanficVerdicts,
+  stripFanficQuotes,
 } from "./llm-json";
 import { fanficCanonLine, fanficChapterLayout } from "./chapter-refs";
 import { renderFanficRequestForPrompt } from "./prompts";
@@ -459,11 +462,7 @@ function readChapter(value: unknown, labels?: readonly string[]): number {
 
 /** A quote without the quotation marks the judge may wrap it in, so it shows as one quote. */
 function readQuote(value: unknown): string {
-  return readString(value)
-    .trim()
-    .replace(/^["“”]+|["“”]+$/g, "")
-    .trim()
-    .slice(0, 400);
+  return stripFanficQuotes(readString(value)).slice(0, 400);
 }
 
 /**
@@ -513,26 +512,12 @@ export interface FanficContinuityVerdicts {
  * bad reply (retried) rather than a quiet rejection.
  */
 export function parseFanficContinuityVerdicts(raw: string, noteCount: number): FanficContinuityVerdicts {
-  const parsed = parseFanficJsonReply(raw);
-  if (!parsed || !Array.isArray(parsed.verdicts)) throw new FanficQualityParseError("continuity check", raw);
-  const confirmed = new Set<number>();
-  const sameAs = new Map<number, number>();
-  const ruled = new Set<number>();
-  for (const verdict of parsed.verdicts) {
-    if (!isRecord(verdict) || typeof verdict.contradiction !== "boolean") {
-      throw new FanficQualityParseError("continuity check", raw);
-    }
-    const note = Number(verdict.note);
-    if (!Number.isInteger(note) || note < 1 || note > noteCount || ruled.has(note)) {
-      throw new FanficQualityParseError("continuity check", raw);
-    }
-    ruled.add(note);
-    if (verdict.contradiction) confirmed.add(note);
-    const earlier = Number(verdict.sameAs);
-    if (Number.isInteger(earlier) && earlier >= 1 && earlier < note) sameAs.set(note, earlier);
-  }
-  if (ruled.size !== noteCount) throw new FanficQualityParseError("continuity check", raw);
-  return { confirmed, sameAs };
+  return parseFanficVerdicts(
+    raw,
+    noteCount,
+    "contradiction",
+    () => new FanficQualityParseError("continuity check", raw),
+  );
 }
 
 /**
@@ -543,19 +528,7 @@ export function confirmedFanficContinuityIssues<T extends FanficContinuityIssue>
   issues: T[],
   verdicts: FanficContinuityVerdicts,
 ): { confirmed: T[]; merged: number } {
-  const confirmed: T[] = [];
-  let merged = 0;
-  issues.forEach((issue, index) => {
-    const note = index + 1;
-    if (!verdicts.confirmed.has(note)) return;
-    const earlier = verdicts.sameAs.get(note);
-    if (earlier !== undefined && verdicts.confirmed.has(earlier)) {
-      merged += 1;
-      return;
-    }
-    confirmed.push(issue);
-  });
-  return { confirmed, merged };
+  return resolveConfirmedFanficVerdicts(issues, verdicts);
 }
 
 // ── Grounding ──────────────────────────────────

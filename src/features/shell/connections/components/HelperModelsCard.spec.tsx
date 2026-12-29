@@ -19,9 +19,11 @@ const connectionWrites = vi.hoisted(() => ({
 }));
 
 vi.mock("../../../catalog/connections", async (importOriginal) => {
-  const { HelperRunText } = await importOriginal<typeof import("../../../catalog/connections")>();
+  const { HelperRunText, isSyntheticConnection } =
+    await importOriginal<typeof import("../../../catalog/connections")>();
   return {
     HelperRunText,
+    isSyntheticConnection,
     useConnections: () => ({ data: connections }),
     useHelperRuns: () => ({ data: helperRuns.current }),
     useDuplicateConnection: () => ({ mutateAsync: connectionWrites.duplicate }),

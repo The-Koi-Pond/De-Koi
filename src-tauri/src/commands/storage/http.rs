@@ -12,30 +12,69 @@ const GIPHY_API_KEY_ENCRYPTED_FIELD: &str = "apiKeyEncrypted";
 const GIPHY_API_KEY_FIELD: &str = "apiKey";
 const GIPHY_API_KEY_MAX_LEN: usize = 256;
 
+const MAX_JSON_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 pub(crate) async fn http_json(url: &str) -> AppResult<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| AppError::new("http_client_error", error.to_string()))?;
-    let response = client
-        .get(url)
-        .header("accept", "application/json")
-        .send()
-        .await
-        .map_err(|error| AppError::new("upstream_request_failed", error.to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        return Err(AppError::with_details(
-            "upstream_request_failed",
-            format!("Upstream returned {status}"),
-            json!({ "body": text.chars().take(500).collect::<String>() }),
-        ));
+    let mut current_url = validate_binary_fetch_url(url)?;
+    for redirects_followed in 0..=MAX_BINARY_REDIRECTS {
+        let resolved_addresses = binary_fetch_resolved_addresses(&current_url).await?;
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
+        if let (Some(host), Some(addresses)) =
+            (current_url.host_str(), resolved_addresses.as_deref())
+        {
+            client_builder = client_builder.resolve_to_addrs(host, addresses);
+        }
+        let response = client_builder
+            .build()
+            .map_err(|error| AppError::new("http_client_error", error.to_string()))?
+            .get(current_url.clone())
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|error| AppError::new("upstream_request_failed", error.to_string()))?;
+        if response.status().is_redirection()
+            && response.headers().contains_key(reqwest::header::LOCATION)
+        {
+            if redirects_followed == MAX_BINARY_REDIRECTS {
+                return Err(AppError::invalid_input(
+                    "Remote URL exceeded redirect limit",
+                ));
+            }
+            current_url = redirected_binary_fetch_url(&current_url, &response)?;
+            continue;
+        }
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| AppError::new("upstream_json_error", error.to_string()))?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_JSON_RESPONSE_BYTES {
+                return Err(AppError::new(
+                    "upstream_json_error",
+                    "Upstream JSON response exceeded maximum allowed size",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
+            return Err(AppError::with_details(
+                "upstream_request_failed",
+                format!("Upstream returned {status}"),
+                json!({ "body": text.chars().take(500).collect::<String>() }),
+            ));
+        }
+        return serde_json::from_slice::<Value>(&body)
+            .map_err(|error| AppError::new("upstream_json_error", error.to_string()));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| AppError::new("upstream_json_error", error.to_string()))
+    Err(AppError::invalid_input(
+        "Remote URL exceeded redirect limit",
+    ))
 }
 
 pub(crate) async fn http_binary(url: &str, fallback_mime: &str) -> AppResult<Value> {

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { LlmGateway } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import type { RoleplayContinuityDirectorState } from "../../../contracts/types/roleplay-continuity-director";
+import { loadConnectionRow } from "../../../generation/helper-connection";
 import { parseRecord, readString, type JsonRecord } from "../../../generation/runtime-records";
 import { generateStructured } from "../../../generation/structured-generation";
 import { validateContinuityDirectorBeat, validateContinuityDirectorText } from "./continuity-director-safety";
@@ -208,9 +209,9 @@ async function runRefresh(
 
   const connectionId = initialState.connectionId ?? source.writerConnectionId;
   if (initialState.connectionId) {
-    const explicitConnection = await capabilities.storage
-      .get<JsonRecord>("connections", initialState.connectionId)
-      .catch(() => null);
+    const explicitConnection = await loadConnectionRow(capabilities.storage, initialState.connectionId).catch(
+      () => null,
+    );
     if (!explicitConnection) {
       return {
         ok: false,

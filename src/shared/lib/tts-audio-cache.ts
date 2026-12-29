@@ -190,6 +190,32 @@ async function getCachedTTSAudioBlob(key: string): Promise<Blob | null> {
  * made for any of the keys is shared. `signal` is this caller's own: aborting it rejects only this call (with an
  * AbortError), and `create`'s signal aborts once every caller waiting for the line has given up.
  */
+/** Clear in-memory and IndexedDB cached TTS voice lines (used on full privacy wipe). */
+export async function clearTTSAudioCache(): Promise<void> {
+  memoryCache.clear();
+  for (const line of new Set(inFlight.values())) {
+    forgetPendingLine(line);
+    line.controller.abort();
+  }
+  const existingDbPromise = dbPromise;
+  dbPromise = null;
+  if (existingDbPromise) {
+    const db = await existingDbPromise.catch(() => null);
+    db?.close();
+  }
+  if (typeof indexedDB === "undefined") return;
+  await new Promise<void>((resolve) => {
+    try {
+      const request = indexedDB.deleteDatabase(DB_NAME);
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+      request.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function getOrCreateCachedTTSAudioBlob(
   key: string,
   create: (signal: AbortSignal) => Promise<Blob>,

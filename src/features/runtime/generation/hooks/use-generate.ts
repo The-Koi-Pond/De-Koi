@@ -100,7 +100,11 @@ const RETRY_REQUEST_KEYS = [
 ] as const;
 
 function argsHaveUserMessage(args: GenerateArgs): boolean {
-  return readString(args.message).trim().length > 0 || (Array.isArray(args.attachments) && args.attachments.length > 0);
+  return (
+    readString(args.userMessage).trim().length > 0 ||
+    readString(args.message).trim().length > 0 ||
+    (Array.isArray(args.attachments) && args.attachments.length > 0)
+  );
 }
 
 /**
@@ -1417,7 +1421,9 @@ export async function* runReplyOnRunner(
     return;
   }
   const sendsMessage =
-    readString(input.userMessage).trim() !== "" || (Array.isArray(input.attachments) && input.attachments.length > 0);
+    readString(input.userMessage).trim() !== "" ||
+    readString(input.message).trim() !== "" ||
+    (Array.isArray(input.attachments) && input.attachments.length > 0);
   if (!sendsMessage) {
     yield* followRunnerReply(started.jobId, signal);
     return;

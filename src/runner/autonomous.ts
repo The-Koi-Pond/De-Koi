@@ -36,12 +36,15 @@ export interface AutonomousSchedulerDeps {
 
 const POLL_INTERVAL_MS = 30_000;
 const FIRST_POLL_DELAY_MS = 20_000;
+const MAX_FAILURE_BACKOFF_MS = 30 * 60_000;
 
 interface ChatRow {
   id?: unknown;
   name?: unknown;
   mode?: unknown;
   metadata?: unknown;
+  updatedAt?: unknown;
+  lastActivityAt?: unknown;
 }
 
 function metadataOf(chat: ChatRow): Record<string, unknown> {
@@ -55,6 +58,11 @@ function metadataOf(chat: ChatRow): Record<string, unknown> {
   return chat.metadata && typeof chat.metadata === "object" ? (chat.metadata as Record<string, unknown>) : {};
 }
 
+function activityStampOf(chat: ChatRow): string {
+  const value = chat.lastActivityAt ?? chat.updatedAt;
+  return typeof value === "string" ? value : "";
+}
+
 async function characterName(characterId: string): Promise<string> {
   const row = await storageApi.get<{ name?: unknown; data?: { name?: unknown } }>("characters", characterId);
   const name = row?.data?.name ?? row?.name;
@@ -65,11 +73,26 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pending = new Set<string>();
+  const failureBackoff = new Map<string, { failures: number; retryAfter: number; activityStamp: string }>();
 
-  const runFor = async (chat: { id: string; name: string }, characterId: string, lockedAt: number) => {
+  const recordFailure = (chatId: string, activityStamp: string) => {
+    const previous = failureBackoff.get(chatId)?.failures ?? 0;
+    const failures = Math.min(previous + 1, 10);
+    const delayMs = Math.min(MAX_FAILURE_BACKOFF_MS, POLL_INTERVAL_MS * 2 ** failures);
+    failureBackoff.set(chatId, { failures, retryAfter: Date.now() + delayMs, activityStamp });
+  };
+
+  const runFor = async (
+    chat: { id: string; name: string },
+    characterId: string,
+    lockedAt: number,
+    activityStamp: string,
+  ) => {
+    let attempted = false;
     let saved = false;
     try {
       if (stopped || deps.runningForChat(chat.id)) return;
+      attempted = true;
       const job = deps.startJob({
         chatId: chat.id,
         connectionId: null,
@@ -79,6 +102,7 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
       });
       saved = await deps.waitForJob(job);
       if (saved) {
+        failureBackoff.delete(chat.id);
         // Count the send so the next poll waits out the follow-up cooldown instead of texting again.
         recordAssistantActivity(chat.id, characterId);
         await chatCommandApi.markAutonomousUnread(chat.id, { characterId });
@@ -87,11 +111,14 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
           { id: characterId, name: await characterName(characterId) },
           { media: sentMediaFromEvents(job.events) },
         );
+      } else {
+        recordFailure(chat.id, activityStamp);
       }
     } catch (error) {
+      if (attempted) recordFailure(chat.id, activityStamp);
       console.warn(`[runner] texting first in chat ${chat.id} failed`, error);
     } finally {
-      if (!saved) recordAssistantActivity(chat.id);
+      if (attempted && !saved) recordAssistantActivity(chat.id);
       clearGenerationInProgress(chat.id, lockedAt);
       pending.delete(chat.id);
     }
@@ -105,10 +132,20 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
         const chats = (await storageApi.list<ChatRow>("chats", { filters: { mode: "conversation" } })).filter(
           (chat) => typeof chat.id === "string" && metadataOf(chat).autonomousMessages === true,
         );
+        const now = Date.now();
         for (const row of chats) {
           if (stopped) return;
           const chat = { id: row.id as string, name: typeof row.name === "string" ? row.name : "" };
           if (pending.has(chat.id) || deps.runningForChat(chat.id)) continue;
+          const activityStamp = activityStampOf(row);
+          const backoff = failureBackoff.get(chat.id);
+          if (backoff) {
+            if (activityStamp && backoff.activityStamp && activityStamp !== backoff.activityStamp) {
+              failureBackoff.delete(chat.id);
+            } else if (now < backoff.retryAfter) {
+              continue;
+            }
+          }
           try {
             const result = await checkConversationAutonomous(storageApi, { chatId: chat.id, userStatus });
             const characterId = result.shouldTrigger ? result.characterIds[0] : undefined;
@@ -117,8 +154,9 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
             if (stopped || pending.has(chat.id) || deps.runningForChat(chat.id)) continue;
             const lockedAt = markGenerationInProgress(chat.id);
             pending.add(chat.id);
-            setTimeout(() => void runFor(chat, characterId, lockedAt), Math.max(0, delay.delayMs));
+            setTimeout(() => void runFor(chat, characterId, lockedAt, activityStamp), Math.max(0, delay.delayMs));
           } catch (chatError) {
+            recordFailure(chat.id, activityStamp);
             console.warn(`[runner] texting-first check failed for chat ${chat.id}; will retry`, chatError);
           }
         }

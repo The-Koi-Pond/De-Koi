@@ -10,6 +10,10 @@ describe("ttsApi.speak", () => {
     invoke.mockResolvedValue({ audioBase64: btoa("voice") });
     const controller = new AbortController();
     await ttsApi.speak({ text: "hi" }, controller.signal);
-    expect(invoke).toHaveBeenCalledWith("tts_speak", { input: { text: "hi" } }, { signal: controller.signal });
+    expect(invoke).toHaveBeenCalledWith(
+      "tts_speak",
+      { input: { text: "hi" } },
+      { signal: controller.signal, timeoutMs: null },
+    );
   });
 });

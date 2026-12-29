@@ -208,7 +208,7 @@ function tranceReplyTokens(targetBeats: number): number {
   return Math.min(REPLY_TOKEN_CAP, Math.max(REPLY_TOKEN_FLOOR, Math.round((targetBeats + 8) * TOKENS_PER_BEAT)));
 }
 
-function cardFromContext(character: {
+export function toTranceCharacterCard(character: {
   name: string;
   description: string;
   personality?: string;
@@ -314,7 +314,7 @@ export async function generateTranceScript(
   const characters = await loadCharacters(deps.storage, chat);
   if (characters.length === 0) throw userFacingError(TRANCE_NO_CHARACTER);
 
-  const cards = characters.map(cardFromContext);
+  const cards = characters.map(toTranceCharacterCard);
   const targetBeats = tranceTargetBeats(state.request.minutes);
   const maxTokens = tranceReplyTokens(targetBeats);
   const shape = pickTranceShape(options.random);
@@ -333,8 +333,9 @@ export async function generateTranceScript(
     }),
     loadChosenTrancePersona(deps.storage, readString(chat.personaId)),
   ]);
-  const call = (retry?: { previous: string; note: string }) =>
-    untilAborted(
+  const call = (retry?: { previous: string; note: string }) => {
+    signal?.throwIfAborted();
+    return untilAborted(
       deps.llm.complete(
         {
           connectionId,
@@ -346,6 +347,7 @@ export async function generateTranceScript(
       ),
       signal,
     );
+  };
 
   let raw = await call();
   let parsed: ParsedTranceReply;

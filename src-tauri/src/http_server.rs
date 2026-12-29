@@ -1,4 +1,4 @@
-use crate::http_dispatch::{dispatch_for_runtime_owner, InvokeRequest};
+use crate::http_dispatch::{dispatch_for_runtime_owner_with_source_access, InvokeRequest};
 use crate::state::AppState;
 use crate::storage_commands::{
     avatars, connection_secrets, deki, entity_images, fonts, imports, integrations, llm,
@@ -134,14 +134,26 @@ impl HealthQuery {
 }
 
 pub async fn serve(state: AppState, addr: SocketAddr) -> Result<(), std::io::Error> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_listener(state, listener, std::future::pending()).await
+}
+
+pub async fn serve_listener<F>(
+    state: AppState,
+    listener: tokio::net::TcpListener,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // Before any client loads, so a moved Spotify sign-in finds the Music Player switched on.
     integrations::migrate_legacy_spotify_sign_in(&state);
     cleanup_stale_profile_uploads(&state);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
 }
 
@@ -770,7 +782,16 @@ async fn invoke(
         }
         return response;
     }
-    match dispatch_for_runtime_owner(&state.app, request, runtime_owner).await {
+    let allow_source_edits =
+        env_value("ADMIN_SECRET").is_none() || caller_has_admin_access(addr.ip(), &headers);
+    match dispatch_for_runtime_owner_with_source_access(
+        &state.app,
+        request,
+        runtime_owner,
+        allow_source_edits,
+    )
+    .await
+    {
         Ok(value) => {
             request_log(format!(
                 "invoke {command} ok in {}ms{entity_note}",
@@ -1228,7 +1249,8 @@ async fn deki_prompt_stream(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Sse<KeepAliveStream<ReceiverStream<Result<Event, Infallible>>>>, HttpError> {
-    require_admin_access_for_command("deki_prompt", &headers, addr.ip())?;
+    let allow_source_edits =
+        env_value("ADMIN_SECRET").is_none() || caller_has_admin_access(addr.ip(), &headers);
     let request = deki_stream_prompt_request(&body)?;
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_EVENT_CHANNEL_CAPACITY);
     tokio::spawn(async move {
@@ -1242,8 +1264,14 @@ async fn deki_prompt_stream(
             let _ = event_tx.try_send(Ok(Event::default().data(event.to_string())));
         });
         let session = json!({ "sessionId": request.get("sessionId").cloned() });
-        let result =
-            deki::deki_prompt_with_events(&state.app, request, &runtime_owner, events).await;
+        let result = deki::deki_prompt_with_events_and_source_access(
+            &state.app,
+            request,
+            &runtime_owner,
+            events,
+            allow_source_edits,
+        )
+        .await;
         let payload = match result {
             Ok(response) => {
                 request_log(format!(
@@ -1659,7 +1687,9 @@ fn require_admin_access_for_sidecar_llm_request(
     headers: &HeaderMap,
     ip: IpAddr,
 ) -> Result<(), AppError> {
-    if llm_request_uses_sidecar_connection(state, body)? {
+    if llm_request_uses_sidecar_connection(state, body)?
+        || (inline_request_targets_local_provider(body) && env_value("ADMIN_SECRET").is_some())
+    {
         require_admin_access_for_command("local_sidecar_start", headers, ip)
     } else {
         Ok(())
@@ -1672,7 +1702,9 @@ fn require_admin_access_for_sidecar_embedding_request(
     headers: &HeaderMap,
     ip: IpAddr,
 ) -> Result<(), AppError> {
-    if sidecar_embeddings_endpoint_uses_sidecar(state, body)? {
+    if sidecar_embeddings_endpoint_uses_sidecar(state, body)?
+        || (inline_request_targets_local_provider(body) && env_value("ADMIN_SECRET").is_some())
+    {
         require_admin_access_for_command("local_sidecar_start", headers, ip)
     } else {
         Ok(())
@@ -1690,6 +1722,7 @@ fn is_local_image_source_name(source: &str) -> bool {
             | "invokeai"
             | "swarmui"
             | "fooocus"
+            | "codex_subscription"
     )
 }
 
@@ -1702,15 +1735,62 @@ fn value_targets_local_or_private_url(value: Option<&Value>) -> bool {
 }
 
 fn payload_targets_local_image_source(payload: &Value) -> bool {
-    ["imageGenerationSource", "imageService", "service", "model"]
+    let explicit_match = ["imageGenerationSource", "imageService", "service", "model"]
         .into_iter()
         .filter_map(|key| payload.get(key).and_then(Value::as_str))
-        .any(is_local_image_source_name)
+        .any(is_local_image_source_name);
+    if explicit_match {
+        return true;
+    }
+    if payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("image_generation"))
+    {
+        let inferred = crate::storage_commands::images::image_generation_source(payload);
+        if is_local_image_source_name(&inferred) {
+            return true;
+        }
+    }
+    false
+}
+
+fn connection_payload_targets_local_provider(payload: &Value) -> bool {
+    let local_base = value_targets_local_or_private_url(payload.get("baseUrl"))
+        || value_targets_local_or_private_url(payload.get("base_url"))
+        || value_targets_local_or_private_url(payload.get("embeddingBaseUrl"))
+        || value_targets_local_or_private_url(payload.get("embedding_base_url"));
+    let is_local_provider =
+        payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .is_some_and(|provider| {
+                matches!(
+                    provider.trim().to_ascii_lowercase().as_str(),
+                    "ollama" | "sidecar" | "local" | "codex_subscription"
+                )
+            });
+    local_base || is_local_provider || payload_targets_local_image_source(payload)
+}
+
+fn inline_request_targets_local_provider(body: &Value) -> bool {
+    if let Some(connection) = request_connection_object(body) {
+        if connection_payload_targets_local_provider(connection) {
+            return true;
+        }
+    }
+    connection_payload_targets_local_provider(body)
 }
 
 fn invoke_request_targets_local_provider(state: &AppState, request: &InvokeRequest) -> bool {
     let args = request.args.as_ref().unwrap_or(&Value::Null);
     match request.command.as_str() {
+        "llm_complete" => args
+            .get("request")
+            .is_some_and(inline_request_targets_local_provider),
+        "llm_embed" => args
+            .get("body")
+            .is_some_and(inline_request_targets_local_provider),
         "tts_update_config" => {
             let body = args
                 .get("config")
@@ -1731,15 +1811,13 @@ fn invoke_request_targets_local_provider(state: &AppState, request: &InvokeReque
                 .or_else(|| args.get("patch"))
                 .or_else(|| args.get("payload"))
                 .unwrap_or(&Value::Null);
-            let local_base = value_targets_local_or_private_url(payload.get("baseUrl"))
-                || value_targets_local_or_private_url(payload.get("embeddingBaseUrl"));
-            if local_base || payload_targets_local_image_source(payload) {
+            if connection_payload_targets_local_provider(payload) {
                 return true;
             }
             if request.command == "storage_update" {
                 if let Some(id) = args.get("id").and_then(Value::as_str) {
                     if let Ok(Some(existing)) = state.storage.get("connections", id) {
-                        if payload_targets_local_image_source(&existing) {
+                        if connection_payload_targets_local_provider(&existing) {
                             return true;
                         }
                     }
@@ -1907,11 +1985,20 @@ async fn llm_stream(
         let stream_id = body.stream_id.clone();
         let started = Instant::now();
         request_log(format!("llm_stream {stream_id} started"));
+        let disconnect_tx = tx.clone();
         let mut backlog = LlmSseBacklog::new(tx);
-        let result = llm::llm_stream_events(&state.app, body.stream_id, body.request, |event| {
-            backlog.enqueue(event)
-        })
-        .await;
+        let result = tokio::select! {
+            _ = disconnect_tx.closed() => {
+                request_log(format!(
+                    "llm_stream {stream_id} client disconnected in {}ms",
+                    started.elapsed().as_millis()
+                ));
+                return;
+            }
+            result = llm::llm_stream_events(&state.app, body.stream_id, body.request, |event| {
+                backlog.enqueue(event)
+            }) => result,
+        };
 
         match result {
             Ok(()) => match backlog.flush().await {

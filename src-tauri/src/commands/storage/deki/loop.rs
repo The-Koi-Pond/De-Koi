@@ -55,6 +55,7 @@ pub(super) struct DekiJsonRuntimeInput<'a> {
     pub(super) web_research_grants: Vec<super::commands::web::DekiWebResearchGrant>,
     pub(super) cancellation: DekiRuntimeCancellation,
     pub(super) events: DekiEventSink,
+    pub(super) allow_source_edits: bool,
 }
 
 pub(super) struct DekiJsonRuntimeOutput {
@@ -291,6 +292,7 @@ pub(super) async fn run_json_command_runtime(
                     approval_scope: &input.approval_scope,
                     chat_access_grants: &input.chat_access_grants,
                     web_research_grants: &input.web_research_grants,
+                    allow_source_edits: input.allow_source_edits,
                 },
                 command_state: &mut command_state,
                 budget: &budget,

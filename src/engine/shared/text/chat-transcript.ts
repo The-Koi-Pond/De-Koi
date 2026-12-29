@@ -63,14 +63,15 @@ export function tranceSessionLines(metadata: unknown, names: { guide: string; li
   const rawScript = parseRecord(trance.script);
   const rawBeats = Array.isArray(rawScript.beats) && rawScript.beats.length > 0 ? (rawScript.beats as unknown[]) : null;
   const entries = rawBeats ?? (Array.isArray(rawScript.lines) ? (rawScript.lines as unknown[]) : []);
-  const parts: Array<{ phase: string; text: string[] }> = [];
+  const parts: Array<{ phase: string; speaker: string; text: string[] }> = [];
   for (const raw of entries) {
     const item = parseRecord(raw);
     const text = readString(item.text).trim();
     if (!text) continue;
     const phase = readString(item.phase);
-    if (parts.at(-1)?.phase === phase) parts.at(-1)!.text.push(text);
-    else parts.push({ phase, text: [text] });
+    const speaker = readString(item.speaker).trim() || names.guide;
+    if (parts.at(-1)?.phase === phase && parts.at(-1)?.speaker === speaker) parts.at(-1)!.text.push(text);
+    else parts.push({ phase, speaker, text: [text] });
   }
   if (parts.length === 0) return [];
   const say = (role: string, name: string, content: string): TranscriptLine => ({ role, name, content, note: false });
@@ -94,7 +95,7 @@ export function tranceSessionLines(metadata: unknown, names: { guide: string; li
     ...parts.map((part) =>
       say(
         "assistant",
-        part.phase ? `${names.guide} (${part.phase})` : names.guide,
+        part.phase ? `${part.speaker} (${part.phase})` : part.speaker,
         part.text.join(rawBeats ? "\n\n" : " "),
       ),
     ),

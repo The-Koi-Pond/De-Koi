@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp, Check, CirclePause, CircleX, Loader2, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
 import { toast } from "sonner";
+import { filterLanguageGenerationConnections } from "../../../../shared/lib/connection-filters";
 import { toUserMessage } from "../../../../shared/lib/error-message";
 
 import type {
@@ -352,7 +353,7 @@ export function RoleplayContinuityDirectorModal({ chatId, open, onClose }: Rolep
                   className="h-9 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2.5 text-xs text-[var(--foreground)] outline-none focus:ring-1 focus:ring-[var(--ring)]"
                 >
                   <option value="">Use chat model</option>
-                  {(connections.data ?? []).map((connection) => (
+                  {filterLanguageGenerationConnections(connections.data).map((connection) => (
                     <option key={connection.id} value={connection.id}>
                       {connection.name || connection.id}
                     </option>

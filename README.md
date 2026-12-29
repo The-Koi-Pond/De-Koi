@@ -1,6 +1,6 @@
 # De-Koi
 
-**Local-first AI chat, roleplay, and fanfic.** Run it on your desktop, on a Raspberry Pi, or on a server you own, and
+**Local-first AI chat, roleplay, fanfic, and scripts.** Run it on your desktop, on a Raspberry Pi, or on a server you own, and
 open it from your phone. Bring your own model: a hosted API, your Claude or ChatGPT subscription, or a local model
 De-Koi downloads and runs for you.
 
@@ -23,7 +23,7 @@ De-Koi downloads and runs for you.
 > pre-release build, or hosted network service, you should also have access to
 > the exact corresponding source code for that version.
 
-## Three ways to write with AI
+## Four ways to write with AI
 
 ### Conversation
 
@@ -56,7 +56,13 @@ ledger of who knows what, check that characters sound like themselves, run an ed
 scenes, let the outline re-plan itself after each chapter, rewrite any passage you select, listen to it read aloud,
 and save it as HTML or Markdown.
 
-### And around all three
+### Scripts
+
+Direct-to-you character scripts read beat by beat in three styles: **Scene** (ASMR-style monologue or multi-character
+scene with stage cues), **Unwind** (bedtime/comfort pacing), or **Trance** (guided hypnosis with built-in exits). Read
+progressively with optional voice and ambience, share `.trance.json` files, or carry a script into a chat or fic.
+
+### And around all four
 
 - **Any model.** OpenAI, Anthropic, Google Gemini and Vertex AI, Mistral, Cohere, OpenRouter, NanoGPT, xAI, any
   OpenAI-compatible endpoint, your Claude or ChatGPT subscription, or the built-in local model.

@@ -463,8 +463,10 @@ impl FileStorage {
             .lock
             .write()
             .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
-        append_journal::recover(&self.root.join("collections"))?;
-        self.flush_dirty_collections(FlushKind::Shutdown)
+        let collections_dir = self.root.join("collections");
+        append_journal::recover(&collections_dir)?;
+        self.flush_dirty_collections(FlushKind::Shutdown)?;
+        self.compact_pending_collection_journals_locked(&collections_dir, None)
     }
 
     pub fn begin_foreground_activity(&self) {
@@ -569,7 +571,7 @@ impl FileStorage {
             return Ok(());
         }
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(());
         }
         let file = fs::File::open(path)?;
@@ -1592,36 +1594,20 @@ impl FileStorage {
         // materialized. Readers can keep using the authoritative dirty cache,
         // so this potentially slow disk work must stay outside the global lock.
         self.flush_dirty_collections_for(FlushKind::Shutdown, &target_collections)?;
-        // Record-local journal patches deliberately keep large cold collections
-        // out of the cache. Materialize those journals before an atomic rewrite so
-        // its prepared rows include every acknowledged mutation and the replacement
-        // retires the earlier journal just like the dirty-cache path does.
-        let collections_dir = self.root.join("collections");
-        let mut journaled_targets = Vec::new();
-        for collection in &target_collections {
-            if collection_journal_exists(&collections_dir, collection)? {
-                journaled_targets.push(collection);
-            }
-        }
-        if journaled_targets
-            .iter()
-            .any(|collection| append_journal::checkpoint_tracks(collection))
-        {
-            append_journal::recover(&collections_dir)?;
-        }
-        for collection in journaled_targets {
-            recover_collection_journal_if_present(&collections_dir, collection)?;
-        }
-        // Load the rows and capture each collection's file stamp under the SAME
-        // write lock, so the conflict baseline reflects exactly the bytes the rows
-        // were read from. Sampling the stamp after the lock is released would let a
-        // concurrent writer slip in between the read and the stamp, baking its change
-        // into the baseline and hiding it from the commit-time conflict check.
+        // Compact any remaining cold record-local journals, load the rows, and
+        // capture each collection's file stamp under the SAME write lock so
+        // concurrent readers never observe an uncompacted journal alongside a
+        // swapped primary file and the conflict baseline matches the loaded bytes.
         let (mut entries, original_stamps) = {
             let _guard = self
                 .lock
                 .write()
                 .map_err(|_| AppError::new("lock_error", "Storage lock poisoned"))?;
+            let collections_dir = self.root.join("collections");
+            self.compact_pending_collection_journals_locked(
+                &collections_dir,
+                Some(&target_collections),
+            )?;
 
             let mut loaded = Vec::with_capacity(collections.len());
             let mut original_stamps = Vec::with_capacity(collections.len());
@@ -2033,6 +2019,61 @@ impl FileStorage {
             .unwrap_or(0)
     }
 
+    fn has_pending_collection_journals(&self) -> bool {
+        let collections_dir = self.root.join("collections");
+        collections_dir.exists()
+            && journal_paths(&collections_dir)
+                .map(|journals| !journals.is_empty())
+                .unwrap_or(false)
+    }
+
+    fn compact_pending_collection_journals_locked(
+        &self,
+        collections_dir: &Path,
+        targets: Option<&HashSet<String>>,
+    ) -> AppResult<()> {
+        if !collections_dir.exists() {
+            return Ok(());
+        }
+        let pending_journals = journal_paths(collections_dir)?
+            .into_iter()
+            .filter(|(collection, _)| targets.is_none_or(|allowed| allowed.contains(collection)))
+            .collect::<Vec<_>>();
+        if pending_journals.is_empty() {
+            return Ok(());
+        }
+        let touches_tracked = pending_journals
+            .iter()
+            .any(|(collection, _)| append_journal::checkpoint_tracks(collection));
+        if touches_tracked {
+            append_journal::recover(collections_dir)?;
+            append_journal::invalidate_checkpoint(collections_dir)?;
+        }
+        for (collection, _) in &pending_journals {
+            recover_collection_journal_if_present(collections_dir, collection)?;
+            self.invalidate_read_indexes_for_collection(collection)?;
+            {
+                let mut cache = self
+                    .cache
+                    .write()
+                    .map_err(|_| AppError::new("lock_error", "Storage cache lock poisoned"))?;
+                cache.collections.remove(collection);
+            }
+            if collection == "chats" {
+                let path = self.collection_path(collection)?;
+                let source_stamp = chat_summary_source_stamp(&path)?;
+                let rows = parse_collection_file(collection, &path)?;
+                rebuild_chat_summary_read_model(&self.root, source_stamp.as_deref(), &rows)?;
+            } else if collection == "messages" {
+                clear_message_read_model(&self.root)?;
+            }
+        }
+        if touches_tracked {
+            append_journal::prepare_known_checkpoint(collections_dir)?;
+        }
+        Ok(())
+    }
+
     fn deferred_flush_eligible_dirty_count(&self) -> usize {
         self.cache
             .read()
@@ -2291,7 +2332,7 @@ impl FileStorage {
             return Ok(());
         }
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(());
         }
         let file = fs::File::open(path)?;
@@ -2311,19 +2352,15 @@ impl FileStorage {
             Vec::new()
         } else {
             let raw = fs::read_to_string(&path)?;
-            if raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                parse_collection_rows(collection, &raw).or_else(|error| {
-                    let collections_dir = self.root.join("collections");
-                    if recover_collection_journal_if_present(&collections_dir, collection)? {
-                        let recovered = fs::read_to_string(&path)?;
-                        parse_collection_rows(collection, &recovered)
-                    } else {
-                        self.recover_collection_after_read_error(collection, &path, error)
-                    }
-                })?
-            }
+            parse_collection_rows(collection, &raw).or_else(|error| {
+                let collections_dir = self.root.join("collections");
+                if recover_collection_journal_if_present(&collections_dir, collection)? {
+                    let recovered = fs::read_to_string(&path)?;
+                    parse_collection_rows(collection, &recovered)
+                } else {
+                    self.recover_collection_after_read_error(collection, &path, error)
+                }
+            })?
         };
         apply_pending_collection_mutations(&self.root.join("collections"), collection, &mut rows)?;
         Ok(rows)
@@ -2335,11 +2372,7 @@ impl FileStorage {
             Vec::new()
         } else {
             let raw = fs::read_to_string(&path)?;
-            if raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                parse_collection_rows(collection, &raw)?
-            }
+            parse_collection_rows(collection, &raw)?
         };
         apply_pending_collection_mutations(&self.root.join("collections"), collection, &mut rows)?;
         Ok(rows)
@@ -2411,7 +2444,7 @@ impl FileStorage {
         }
 
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(Vec::new());
         }
 
@@ -2491,7 +2524,7 @@ impl FileStorage {
             return Ok(rows);
         }
 
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(Vec::new());
         }
 
@@ -2590,7 +2623,7 @@ impl FileStorage {
         }
 
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(Vec::new());
         }
 
@@ -2683,7 +2716,7 @@ impl FileStorage {
         }
 
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(Vec::new());
         }
 
@@ -2845,7 +2878,7 @@ impl FileStorage {
             None => {}
         }
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(None);
         }
         match self.indexed_row_by_id_from_disk(collection, id, recover_on_fallback) {
@@ -2906,7 +2939,7 @@ impl FileStorage {
         }
 
         let path = self.collection_path(collection)?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(None);
         }
 
@@ -3097,7 +3130,7 @@ impl FileStorage {
         }
 
         let path = self.collection_path("messages")?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
         }
@@ -3159,7 +3192,7 @@ impl FileStorage {
             return Ok(rows.into_iter().filter(|row| in_chat(row)).collect());
         }
         let path = self.collection_path("messages")?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
         }
@@ -3235,7 +3268,7 @@ impl FileStorage {
                 .collect());
         }
         let path = self.collection_path("messages")?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             let _ = clear_message_read_model(&self.root);
             return Ok(Vec::new());
         }
@@ -3296,7 +3329,7 @@ impl FileStorage {
             return Ok(rows.len());
         }
         let path = self.collection_path("messages")?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(0);
         }
         if let Some(count) = count_pretty_messages_for_chat(&path, chat_id)? {
@@ -3355,7 +3388,7 @@ impl FileStorage {
             return Ok(rows);
         }
         let path = self.collection_path("messages")?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(Vec::new());
         }
 
@@ -3443,7 +3476,7 @@ impl FileStorage {
         }
 
         let path = self.collection_path("messages")?;
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             return Ok(Vec::new());
         }
 
@@ -3744,7 +3777,7 @@ impl FileStorage {
             append_journal::recover(&collections_dir)?;
             append_journal::invalidate_checkpoint(&collections_dir)?;
         }
-        if !path.exists() || fs::metadata(&path)?.len() == 0 {
+        if !path.exists() {
             self.write_collection_immediate(collection, std::slice::from_ref(record))?;
             return Ok(());
         }
@@ -4265,7 +4298,9 @@ impl FileStorage {
 
 impl Drop for FileStorage {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.cache) == 1 && self.dirty_collection_count() > 0 {
+        if Arc::strong_count(&self.cache) == 1
+            && (self.dirty_collection_count() > 0 || self.has_pending_collection_journals())
+        {
             let _ = self.flush();
         }
     }
@@ -10796,6 +10831,90 @@ mod tests {
         assert!(storage.is_collection_cached("messages").unwrap());
         assert!(storage.is_collection_cached("message-swipes").unwrap());
         assert!(!storage.is_collection_cached("characters").unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flush_compacts_uncached_pending_collection_journal() {
+        let root = temp_storage_root("flush-compacts-cold-journal");
+        let collections = root.join("collections");
+        let writer = FileStorage::new(&root).unwrap();
+        writer
+            .replace_all(
+                "characters",
+                vec![json!({ "id": "char-1", "name": "Original" })],
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let storage = FileStorage::new(&root).unwrap();
+        assert!(!storage.is_collection_cached("characters").unwrap());
+        storage
+            .upsert_with_id(
+                "characters",
+                "char-2",
+                json!({ "id": "char-2", "name": "Journaled" }),
+            )
+            .unwrap();
+        let journal = collections.join("characters.pending.jsonl");
+        assert!(
+            journal.exists(),
+            "uncached upsert should append to pending collection journal"
+        );
+
+        storage.flush().unwrap();
+
+        assert!(
+            !journal.exists(),
+            "flush should compact and remove pending collection journal"
+        );
+        let rows = parse_collection_file("characters", &collections.join("characters.json"))
+            .expect("compacted primary file should parse");
+        assert_eq!(rows.len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zero_byte_collection_file_recovers_from_backup_or_fails_closed() {
+        let root = temp_storage_root("zero-byte-collection-recovery");
+        let collections = root.join("collections");
+        let writer = FileStorage::new(&root).unwrap();
+        writer
+            .replace_all(
+                "characters",
+                vec![json!({ "id": "char-1", "name": "Initial" })],
+            )
+            .unwrap();
+        writer
+            .replace_all(
+                "characters",
+                vec![json!({ "id": "char-1", "name": "Preserved" })],
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let primary = collections.join("characters.json");
+        let backup = collections.join("characters.json.bak");
+        assert!(backup.exists());
+
+        // Case 1: 0-byte primary with intact backup recovers backup rows.
+        fs::write(&primary, b"").unwrap();
+        let recovered = FileStorage::new(&root).unwrap();
+        let rows = recovered.list("characters").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "Initial");
+        drop(recovered);
+
+        // Case 2: 0-byte primary with no backup fails closed instead of returning empty data.
+        fs::write(&primary, b"").unwrap();
+        fs::remove_file(&backup).unwrap();
+        let unrecoverable = FileStorage::new(&root).unwrap();
+        let error = unrecoverable
+            .list("characters")
+            .expect_err("zero-byte collection with no backup must fail closed");
+        assert_eq!(error.code, "storage_collection_recovery_required");
         fs::remove_dir_all(root).unwrap();
     }
 }

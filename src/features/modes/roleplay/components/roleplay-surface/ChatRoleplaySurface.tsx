@@ -44,6 +44,8 @@ import {
   AuthorNotesButton,
   CampaignChip,
   ContinuityDirectorReviewEntryPoint,
+  MobileRoleplayAuthorNotesOverlay,
+  MobileRoleplaySummaryOverlay,
   RP_TOOLBAR_BUTTON_ACTIVE_CLASS,
   RP_TOOLBAR_BUTTON_CLASS,
   RpToolbarButton,
@@ -227,9 +229,14 @@ export function ChatRoleplaySurface({
     setAddonsReady(false);
     setToolsSheetOpen(false);
     setMoreMenuOpen(false);
+    setMakeFromThisOpen(false);
+    setContinuityDirectorOpen(false);
+    setCampaignOpen(false);
+    setWorldTickOpen(false);
     setSummaryOpen(false);
     setAuthorNotesOpen(false);
     setWorldInfoModalOpen(false);
+    setSummaryDraft(null);
     setProfilePopover(null);
     const timer = window.setTimeout(() => setAddonsReady(true), ADDONS_READY_DELAY_MS);
     return () => window.clearTimeout(timer);
@@ -645,6 +652,9 @@ export function ChatRoleplaySurface({
           open={moreMenuOpen}
           onClose={() => setMoreMenuOpen(false)}
           moreMenuBtnRef={moreMenuBtnRef}
+          activeChatId={activeChatId}
+          activeChatName={chat?.name}
+          groupId={chat?.groupId}
           campaignName={campaignName}
           hasBranches={Boolean(chat?.groupId)}
           connectedChatId={connectedChatId}
@@ -664,6 +674,23 @@ export function ChatRoleplaySurface({
           onOpenGallery={onOpenGallery}
           onOpenFiles={onOpenFiles}
           onOpenSettings={onOpenSettings}
+        />
+
+        <MobileRoleplaySummaryOverlay
+          open={summaryOpen}
+          chatId={activeChatId}
+          summary={typeof chatMeta.summary === "string" && chatMeta.summary.trim() ? chatMeta.summary : null}
+          contextSize={summaryContextSize}
+          totalMessageCount={totalMessageCount}
+          onContextSizeChange={onSummaryContextSizeChange}
+          onClose={() => setSummaryOpen(false)}
+        />
+
+        <MobileRoleplayAuthorNotesOverlay
+          open={authorNotesOpen}
+          chatId={activeChatId}
+          chatMeta={chatMeta}
+          onClose={() => setAuthorNotesOpen(false)}
         />
 
         <ActiveWorldInfoModal

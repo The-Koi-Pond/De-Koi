@@ -5,7 +5,8 @@ de-koi.example.duckdns.org {
     encode zstd gzip
 
     # Generate the hash with: caddy hash-password
-    basic_auth {
+    @protected not path /spotify/callback
+    basic_auth @protected {
         {$DE_KOI_BASIC_USER} {$DE_KOI_BASIC_HASH}
     }
 
@@ -13,6 +14,10 @@ de-koi.example.duckdns.org {
         reverse_proxy 127.0.0.1:8787 {
             header_up Authorization {http.request.header.Authorization}
         }
+    }
+
+    handle /spotify/callback {
+        reverse_proxy 127.0.0.1:8787
     }
 
     handle /api/* {

@@ -204,6 +204,9 @@ export function createRunnerServer(
       })
       .then((counts) => {
         if (counts.failed) console.warn(`[runner] ${counts.failed} notification(s) failed to send`);
+      })
+      .catch((error) => {
+        console.warn("[runner] push notification failed:", error);
       });
   };
 
@@ -285,13 +288,25 @@ export function createRunnerServer(
         }
         // A reply that finished with no screen following it: tell the phone (texting-first jobs notify themselves).
         const replyCharacter = savedReplyCharacterId(job);
-        if (job.status === "done" && !watched && replyCharacter !== undefined && !job.autonomous) {
-          if (isFanficJobInput(input)) {
-            // A run that ends on a finished chapter ran out of planned ones; one cut off just has a new chapter.
-            const allWritten = input.fanficBatch === true && fanficWriteSavedFinished(job.events);
-            notify(chatId, await chatName(chatId), allWritten ? "all-chapters" : "chapter");
-          } else {
-            notify(chatId, await characterName(replyCharacter), "replied", sentMediaFromEvents(job.events));
+        if (
+          job.status === "done" &&
+          !watched &&
+          replyCharacter !== undefined &&
+          !job.autonomous &&
+          features.push &&
+          features.push.count > 0 &&
+          !someoneWatching()
+        ) {
+          try {
+            if (isFanficJobInput(input)) {
+              // A run that ends on a finished chapter ran out of planned ones; one cut off just has a new chapter.
+              const allWritten = input.fanficBatch === true && fanficWriteSavedFinished(job.events);
+              notify(chatId, await chatName(chatId), allWritten ? "all-chapters" : "chapter");
+            } else {
+              notify(chatId, await characterName(replyCharacter), "replied", sentMediaFromEvents(job.events));
+            }
+          } catch (notifyError) {
+            console.warn(`[runner] couldn't send notification for chat ${chatId}:`, notifyError);
           }
         }
       } catch (error) {
@@ -308,7 +323,9 @@ export function createRunnerServer(
         }
         if (!cancelled) {
           // The code lets the screen offer the right fix (for example Open Connections for a provider failure).
-          const code = (error as { code?: unknown } | null)?.code;
+          const rawCode = (error as { code?: unknown } | null)?.code;
+          const detailsCode = (error as { details?: { code?: unknown } | null } | null)?.details?.code;
+          const code = typeof rawCode === "string" && rawCode ? rawCode : detailsCode;
           registry.push(job, {
             type: "error",
             data: {

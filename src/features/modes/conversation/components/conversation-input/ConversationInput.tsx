@@ -291,6 +291,7 @@ export function ConversationInput({
       activeChatId,
       actions: userQuickReplyActions,
       draft: getDraftValue(),
+      getDraft: getDraftValue,
       quoteFormat,
       isStreaming: isActuallyGenerating,
       hasPendingAttachments: attachments.length > 0 || isReadingAttachments,
