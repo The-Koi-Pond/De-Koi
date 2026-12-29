@@ -2,7 +2,7 @@
 // Modal: AI Persona Maker
 // Streams persona generation and lets user review/edit before saving.
 // ──────────────────────────────────────────────
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useMemo } from "react";
 import { Modal } from "../../../../../shared/components/ui/Modal";
 import { useConnections } from "../../../connections/index";
 import { useCreatePersona } from "../../hooks/use-personas";
@@ -11,6 +11,7 @@ import { Sparkles, Loader2, Wand2, CheckCircle, AlertCircle, ChevronDown, User, 
 import { DekiWorkingWindow } from "../../../../../shared/components/ui/DekiWorkingWindow";
 import { generatePersonaMaker } from "../../../../../engine/generation/makers";
 import { llmApi } from "../../../../../shared/api/llm-api";
+import { filterLanguageGenerationConnections } from "../../../../../shared/lib/connection-filters";
 import { toUserMessage } from "../../../../../shared/lib/error-message";
 
 interface Props {
@@ -49,7 +50,10 @@ export function PersonaMakerModal({ open, onClose }: Props) {
   const [saving, setSaving] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
-  const connections = (rawConnections ?? []) as ConnectionRow[];
+  const connections = useMemo(
+    () => filterLanguageGenerationConnections(rawConnections as ConnectionRow[] | undefined) as ConnectionRow[],
+    [rawConnections],
+  );
 
   if (!connectionId && connections.length > 0) {
     setConnectionId(connections[0].id);

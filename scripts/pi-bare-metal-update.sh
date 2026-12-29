@@ -355,7 +355,20 @@ systemctl enable --now de-koi-server.service
 systemctl restart de-koi-server.service
 
 if command -v curl >/dev/null 2>&1; then
-  curl -fsS http://127.0.0.1:8787/health >/dev/null
+  healthy=false
+  attempt=1
+  while [ "$attempt" -le 15 ]; do
+    if curl -fsS http://127.0.0.1:8787/health >/dev/null; then
+      healthy=true
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  if [ "$healthy" != true ]; then
+    echo "De-Koi bare-metal runtime did not pass http://127.0.0.1:8787/health after 15 attempts." >&2
+    exit 1
+  fi
 fi
 
 echo "De-Koi bare-metal runtime installed at $install_root/current"

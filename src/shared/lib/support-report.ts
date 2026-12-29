@@ -1,6 +1,7 @@
 import { APP_VERSION } from "../../engine/contracts/constants/defaults";
 import { SUPPORT_LINKS } from "../config/support-links";
 import { openExternalUrl } from "../api/external-link-api";
+import { redactSensitiveValue } from "./sensitive-data-redaction";
 
 type SupportReportSource = "crash-screen" | "health-diagnostics" | "help-hub" | "query-error" | "discover";
 
@@ -49,6 +50,7 @@ export function buildSupportReportText({
   appVersion = APP_VERSION,
   platform = getBrowserPlatformInfo(),
 }: SupportReportInput): string {
+  const safeReportText = String(redactSensitiveValue(reportText));
   return [
     "De-Koi support report",
     `Source: ${source}`,
@@ -57,7 +59,7 @@ export function buildSupportReportText({
     `Language: ${platform.language}`,
     `User agent: ${platform.userAgent}`,
     "",
-    reportText,
+    safeReportText,
   ].join("\n");
 }
 
@@ -89,15 +91,16 @@ export function buildBugReportUrl({
     `- OS: ${platform.os}`,
   ];
   if (includeReportText) {
+    const safeReportText = String(redactSensitiveValue(reportText));
     const maxInlineReportLength = 3500;
-    const inlineReport = reportText.slice(0, maxInlineReportLength);
+    const inlineReport = safeReportText.slice(0, maxInlineReportLength);
     body.push(
       "",
       "## Support report",
       "",
       "```text",
       inlineReport,
-      reportText.length > maxInlineReportLength
+      safeReportText.length > maxInlineReportLength
         ? "[Report truncated by De-Koi because automatic copy was unavailable.]"
         : "",
       "```",

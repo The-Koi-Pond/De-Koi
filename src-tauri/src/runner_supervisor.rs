@@ -38,15 +38,18 @@ pub fn loopback_runtime_url(addr: SocketAddr) -> String {
 
 /// Spawns the supervisor when `DE_KOI_RUNNER_SCRIPT` points at an existing file. Returns whether it started.
 pub fn spawn_if_configured(addr: SocketAddr) -> bool {
-    let Some(script) = std::env::var_os("DE_KOI_RUNNER_SCRIPT").map(PathBuf::from) else {
-        return false;
-    };
+    spawn_supervised_if_configured(addr).is_some()
+}
+
+/// Spawns the supervisor and returns its task handle so callers can cancel and drop the child cleanly on shutdown.
+pub fn spawn_supervised_if_configured(addr: SocketAddr) -> Option<tokio::task::JoinHandle<()>> {
+    let script = std::env::var_os("DE_KOI_RUNNER_SCRIPT").map(PathBuf::from)?;
     if !script.is_file() {
         eprintln!(
             "[runner] DE_KOI_RUNNER_SCRIPT={} does not exist; replies keep running in the browser tab",
             script.display()
         );
-        return false;
+        return None;
     }
     let node = std::env::var("DE_KOI_NODE_BIN").unwrap_or_else(|_| "node".to_string());
     let runtime_url =
@@ -56,8 +59,7 @@ pub fn spawn_if_configured(addr: SocketAddr) -> bool {
             .ok()
             .as_deref(),
     );
-    tokio::spawn(supervise(node, script, runtime_url, heap_mb));
-    true
+    Some(tokio::spawn(supervise(node, script, runtime_url, heap_mb)))
 }
 
 async fn supervise(node: String, script: PathBuf, runtime_url: String, heap_mb: u32) {

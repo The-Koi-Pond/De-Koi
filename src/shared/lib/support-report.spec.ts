@@ -9,6 +9,7 @@ vi.mock("../api/external-link-api", () => ({
   openExternalUrl: openExternalUrlMock,
 }));
 
+import { redactSensitiveValue } from "./sensitive-data-redaction";
 import { buildBugReportUrl, buildSupportReportText, openBugReport } from "./support-report";
 
 function setClipboard(value: unknown) {
@@ -110,5 +111,46 @@ describe("support report helpers", () => {
     expect(body).toContain("could not be copied automatically");
     expect(body).toContain("Fetch failed");
     expect(openExternalUrlMock).toHaveBeenCalledWith(url);
+  });
+
+  it("redacts bearer tokens, webhook URLs, provider keys, and JWTs from support reports", () => {
+    const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.c2lnbmF0dXJlMTIzNDU2";
+    const rawReport = [
+      "Authorization: Bearer supersecretbearertoken12345",
+      "standalone Bearer anothersecretvalue12345",
+      "https://discord.com/api/webhooks/123456789/supersecrettoken",
+      "sk-test1234567890abcdef1234",
+      "AIzaSyTestKey1234567890abcdef",
+      fakeJwt,
+    ].join("\n");
+
+    const report = buildSupportReportText({
+      source: "health-diagnostics",
+      appVersion: "1.15.0",
+      platform: {
+        os: "Windows",
+        userAgent: "Mozilla/5.0 Windows",
+        language: "en-US",
+      },
+      reportText: rawReport,
+    });
+
+    for (const leaked of [
+      "supersecretbearertoken12345",
+      "anothersecretvalue12345",
+      "123456789/supersecrettoken",
+      "sk-test1234567890abcdef1234",
+      "AIzaSyTestKey1234567890abcdef",
+      fakeJwt,
+    ]) {
+      expect(report).not.toContain(leaked);
+    }
+
+    const redacted = redactSensitiveValue({
+      webhookUrl: "https://discord.com/api/webhooks/12345/secret",
+      nested: "Authorization: Basic dXNlcjpwYXNzMTIzNDU2",
+    }) as Record<string, string>;
+    expect(redacted.webhookUrl).toBe("[redacted]");
+    expect(redacted.nested).not.toContain("dXNlcjpwYXNzMTIzNDU2");
   });
 });

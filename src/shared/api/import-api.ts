@@ -96,25 +96,27 @@ export const importApi = {
       Array.isArray(payload) || payload instanceof FormData
         ? await filesPayload(payload, CHARACTER_IMPORT_LIMIT)
         : await filePayload(payload, CHARACTER_IMPORT_LIMIT);
-    return invalidateRemoteManagedAssetObjectUrlsAfter(invokeTauri<T>("import_st_character_batch", { body }), [
-      "avatar",
-      "avatar-thumbnail",
-      "gallery",
-      "sprite",
-    ]);
+    return invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_st_character_batch", { body }, { timeoutMs: null }),
+      ["avatar", "avatar-thumbnail", "gallery", "sprite"],
+    );
   },
   stCharacterInspect: async <T>(payload: File[] | FormData) =>
     invokeTauri<T>("import_st_character_inspect", { body: await filesPayload(payload, CHARACTER_IMPORT_LIMIT) }),
   stChat: async <T>(file: File) =>
     invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_chat", { body: await filePayload(file, CHAT_IMPORT_LIMIT) }),
+      invokeTauri<T>("import_st_chat", { body: await filePayload(file, CHAT_IMPORT_LIMIT) }, { timeoutMs: null }),
       ["avatar", "avatar-thumbnail", "background", "gallery"],
     ),
   stChatIntoGroup: async <T>(chatId: string, file: File) =>
     invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_chat_into_group", {
-        body: await filePayload({ file, fields: { chatId } }, CHAT_IMPORT_LIMIT),
-      }),
+      invokeTauri<T>(
+        "import_st_chat_into_group",
+        {
+          body: await filePayload({ file, fields: { chatId } }, CHAT_IMPORT_LIMIT),
+        },
+        { timeoutMs: null },
+      ),
       ["avatar", "avatar-thumbnail", "background", "gallery"],
     ),
   stPreset: <T>(payload: unknown) => invokeTauri<T>("import_st_preset", { payload }),
@@ -123,10 +125,10 @@ export const importApi = {
       invokeTauri<T>("import_st_lorebook", { payload }, { timeoutMs: null }),
       "lorebook",
     ),
-  stBulkScan: <T>(payload: unknown) => invokeTauri<T>("import_st_bulk_scan", { payload }),
+  stBulkScan: <T>(payload: unknown) => invokeTauri<T>("import_st_bulk_scan", { payload }, { timeoutMs: null }),
   stBulkRun: <T>(payload: unknown) =>
     invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_bulk_run", { payload }),
+      invokeTauri<T>("import_st_bulk_run", { payload }, { timeoutMs: null }),
       IMPORT_MANAGED_ASSET_KINDS,
     ),
   stBulkRunEvents: async function* (

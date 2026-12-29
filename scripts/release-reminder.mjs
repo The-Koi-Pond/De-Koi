@@ -137,8 +137,8 @@ export function renderIssue({ repository, release, changes, decision }) {
     "",
     "## How to release",
     "",
-    `1. Bump the version in \`package.json\`, \`src-tauri/Cargo.toml\` (and \`Cargo.lock\`) and \`src-tauri/tauri.conf.json\`, then merge it.`,
-    `2. Run [Release](https://github.com/${repository}/actions/workflows/release.yml) on \`main\` and paste the notes below.`,
+    `1. Open or review the rolling \`release/next\` PR (or run [Prepare Release PR](${docs}/release-update-strategy.md#cutting-a-release)) that bumps the version in \`package.json\`, \`src-tauri/Cargo.toml\` (and \`Cargo.lock\`), \`src-tauri/tauri.conf.json\`, and \`src/engine/contracts/constants/defaults.ts\`, then merge it to \`main\`.`,
+    `2. Merging the release PR triggers [Release](https://github.com/${repository}/actions/workflows/release.yml) automatically to build installers, the Android APK, and \`latest.json\` into a draft GitHub release.`,
     `3. Check the draft against the [release checklist](${docs}/release-readiness-checklist.md), then publish it.`,
     "",
     `Full steps: [Cutting a release](${docs}/release-update-strategy.md#cutting-a-release). This issue closes itself once nothing is waiting.`,
@@ -186,7 +186,7 @@ function numberFromEnv(value, fallback) {
   return number;
 }
 
-function github({ token, apiUrl, repository }) {
+export function github({ token, apiUrl, repository }) {
   return async function request(method, route, body) {
     const response = await fetch(`${apiUrl}/repos/${repository}${route}`, {
       method,
@@ -206,7 +206,7 @@ function github({ token, apiUrl, repository }) {
   };
 }
 
-async function loadCommits(request, tag, branch) {
+export async function loadCommits(request, tag, branch) {
   const commits = [];
   for (let page = 1; ; page += 1) {
     const compare = await request("GET", `/compare/${tag}...${branch}?per_page=100&page=${page}`);

@@ -55,7 +55,10 @@ pub(crate) fn parse_collection_rows(collection: &str, raw: &str) -> AppResult<Ve
 pub(crate) fn parse_collection_file(collection: &str, path: &Path) -> AppResult<Vec<Value>> {
     let raw = fs::read_to_string(path)?;
     if raw.trim().is_empty() {
-        return Ok(Vec::new());
+        return Err(AppError::new(
+            "storage_parse_error",
+            format!("Collection {collection} file is empty"),
+        ));
     }
     parse_collection_rows(collection, &raw)
 }
@@ -124,7 +127,7 @@ pub(crate) fn can_append_to_collection_file(path: &Path) -> AppResult<bool> {
         return Ok(false);
     }
     if metadata.len() == 0 {
-        return Ok(true);
+        return Ok(false);
     }
     if looks_nul_filled(path) {
         return Ok(false);
@@ -181,9 +184,7 @@ pub(crate) fn append_to_collection_file_in_place(path: &Path, rows: &[Value]) ->
         return Ok(false);
     }
     if metadata.len() == 0 {
-        fs::write(path, serde_json::to_vec_pretty(rows)?)?;
-        sync_file(path)?;
-        return Ok(true);
+        return Ok(false);
     }
     if looks_nul_filled(path) {
         return Ok(false);

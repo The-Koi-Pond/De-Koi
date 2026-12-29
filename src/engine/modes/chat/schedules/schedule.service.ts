@@ -3,6 +3,7 @@ import type { StorageGateway } from "../../../capabilities/storage";
 import type { LorebookEntry } from "../../../contracts/types/lorebook";
 import { parseJsonArray, parseJsonObject } from "../../../core/json";
 import { loadLorebookEntriesForActivationBatch } from "../../../generation/active-lorebook-scanner";
+import { loadConnectionRow } from "../../../generation/helper-connection";
 import { chatConnectionRule, noteHelperRun, resolveHelperRoute } from "../../../generation/helper-runs";
 import { boolish } from "../../../generation/runtime-records";
 import type { BaseLLMProvider, ChatMessage } from "../../../generation-core/llm/base-provider.js";
@@ -1292,7 +1293,7 @@ async function resolveScheduleConnection(storage: StorageGateway, chatConnection
     return selected;
   }
   if (chatConnectionId) {
-    const connection = await storage.get<JsonRecord>("connections", chatConnectionId);
+    const connection = await loadConnectionRow(storage, chatConnectionId);
     if (!connection) throw new Error("Configured connection not found");
     return connection;
   }

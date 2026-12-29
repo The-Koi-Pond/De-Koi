@@ -205,39 +205,110 @@ pub(crate) fn resolve_image_mime(
     }
 }
 
+const MAX_IMAGE_BINARY_BYTES: usize = 25 * 1024 * 1024;
+const MAX_IMAGE_BINARY_REDIRECTS: usize = 5;
+
+async fn resolve_public_https_addresses(
+    url: &reqwest::Url,
+) -> AppResult<Vec<std::net::SocketAddr>> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::invalid_input("Image URL is missing a host"))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| AppError::new("upstream_request_failed", error.to_string()))?
+        .collect::<Vec<_>>();
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|addr| marinara_security::is_local_or_reserved_ip(addr.ip()))
+    {
+        return Err(AppError::invalid_input(
+            "Image URL resolved to a disallowed local or reserved address",
+        ));
+    }
+    Ok(addresses)
+}
+
 pub(crate) async fn image_binary(
     url: &str,
     fallback_mime: &str,
     allowed_hosts: &[(&str, bool)],
 ) -> AppResult<Value> {
-    let parsed = parse_allowed_https_url(url, allowed_hosts)?;
-    let client = pooled_http_client(60)?;
-    let response = apply_headers(client.get(parsed), &[header("Accept", "image/*,*/*")])
+    let mut current_url = parse_allowed_https_url(url, allowed_hosts)?;
+    for redirects_followed in 0..=MAX_IMAGE_BINARY_REDIRECTS {
+        let resolved = resolve_public_https_addresses(&current_url).await?;
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(host) = current_url.host_str() {
+            client_builder = client_builder.resolve_to_addrs(host, &resolved);
+        }
+        let client = client_builder
+            .build()
+            .map_err(|error| AppError::new("http_client_error", error.to_string()))?;
+        let response = apply_headers(
+            client.get(current_url.clone()),
+            &[header("Accept", "image/*,*/*")],
+        )
         .send()
         .await
         .map_err(|error| AppError::new("upstream_request_failed", error.to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(AppError::new(
-            "upstream_request_failed",
-            format!("Upstream returned {status}"),
-        ));
+        if response.status().is_redirection()
+            && response.headers().contains_key(reqwest::header::LOCATION)
+        {
+            if redirects_followed == MAX_IMAGE_BINARY_REDIRECTS {
+                return Err(AppError::invalid_input("Image URL exceeded redirect limit"));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    AppError::invalid_input("Image redirect is missing a valid Location header")
+                })?;
+            let next_url = current_url.join(location).map_err(|error| {
+                AppError::invalid_input(format!("Image redirect URL is invalid: {error}"))
+            })?;
+            current_url = parse_allowed_https_url(next_url.as_str(), allowed_hosts)?;
+            continue;
+        }
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::new(
+                "upstream_request_failed",
+                format!("Upstream returned {status}"),
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let mut bytes = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| AppError::new("upstream_body_error", error.to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BINARY_BYTES {
+                return Err(AppError::new(
+                    "upstream_body_error",
+                    "Upstream image exceeded maximum allowed size",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mime_type = resolve_image_mime(&content_type, &bytes, fallback_mime)?;
+        return Ok(json!({
+            "base64": general_purpose::STANDARD.encode(&bytes),
+            "mimeType": mime_type
+        }));
     }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| AppError::new("upstream_body_error", error.to_string()))?;
-    let mime_type = resolve_image_mime(&content_type, &bytes, fallback_mime)?;
-    Ok(json!({
-        "base64": general_purpose::STANDARD.encode(&bytes),
-        "mimeType": mime_type
-    }))
+    Err(AppError::invalid_input("Image URL exceeded redirect limit"))
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {

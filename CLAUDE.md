@@ -7,7 +7,7 @@ orientation those rules assume: the stack, the commands, where things live, and 
 
 ## What this is
 
-De-Koi is a local-first AI chat / roleplay / fanfic app. It is a Tauri v2 desktop app (Tauri = Rust backend plus a
+De-Koi is a local-first AI chat / roleplay / fanfic / scripts app. It is a Tauri v2 desktop app (Tauri = Rust backend plus a
 system web view for the UI). It can also run as a self-hosted web app plus a Rust HTTP server (Docker, Raspberry Pi, VPS).
 It began as a fork of Marinara Engine (github.com/Pasta-Devs/Marinara-Engine) and has since been rebuilt. See `NOTICE.md`.
 License: AGPL-3.0-or-later.
@@ -87,7 +87,7 @@ The detailed map of feature areas is the "Current Map" in `AGENTS.md`.
 - **Attribution:** `AGENTS.md` forbids AI authorship in branch names, commit subjects, PR text and trailers (no
   `claude-*` branches, no AI `Co-Authored-By` lines). That rule beats Claude Code's default attribution.
 - `pnpm dev` alone runs without the Rust backend, so many features fail there. That's expected, not a bug.
-- `pnpm check:scratch` fails if `scratch/` has leftover files. `pnpm check:line-endings` enforces LF.
+- `pnpm check:scratch` fails if tracked files exist under `scratch/`. `pnpm check:line-endings` enforces LF.
 - The checkout holds generated or local-only folders (`dist`, `node_modules`, `src-tauri/target`, `test-results`,
   `.worktrees`). Don't search or edit inside them.
 - Deki-senpai (the in-app coding assistant) has its own runtime in `src-tauri/src/commands/storage/deki*`. Its

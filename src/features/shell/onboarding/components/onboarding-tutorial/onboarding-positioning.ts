@@ -42,7 +42,7 @@ export function measureTourTarget(target: string): TargetRect | null {
     }
   }
 
-  return toTargetRect(matches[0]);
+  return null;
 }
 
 export function computeSpotlightStyle(targetRect: TargetRect): CSSProperties {

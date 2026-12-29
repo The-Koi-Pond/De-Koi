@@ -6,18 +6,25 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, FilePath as DialogFilePath};
+use tauri_plugin_fs::FsExt;
 
 const SAVE_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PENDING_SAVE_TOKENS: usize = 64;
 
 #[derive(Debug, Clone)]
+enum SaveDestination {
+    Path(PathBuf),
+    ContentUri { url: tauri::Url, temp_path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
 struct PendingSaveTarget {
-    target_path: PathBuf,
+    destination: SaveDestination,
     expires_at: Instant,
     session_id: Option<String>,
 }
@@ -70,6 +77,28 @@ fn issue_save_token(target_path: PathBuf) -> Result<String, AppError> {
         ));
     }
     reject_symlink_path(&target_path, "Save destination")?;
+    insert_save_target(SaveDestination::Path(target_path))
+}
+
+fn issue_content_uri_save_token(url: tauri::Url) -> Result<String, AppError> {
+    if url.scheme() != "content" {
+        return Err(AppError::invalid_input(
+            "Only content:// save URIs are supported",
+        ));
+    }
+    let mut nonce = [0u8; 16];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| AppError::new("io_error", "Failed to generate temporary save path"))?;
+    let temp_name = format!(
+        "de-koi-save-{}.tmp",
+        general_purpose::URL_SAFE_NO_PAD.encode(nonce)
+    );
+    let temp_path = std::env::temp_dir().join(temp_name);
+    insert_save_target(SaveDestination::ContentUri { url, temp_path })
+}
+
+fn insert_save_target(destination: SaveDestination) -> Result<String, AppError> {
     let mut raw = [0u8; 32];
     SysRng
         .try_fill_bytes(&mut raw)
@@ -92,7 +121,7 @@ fn issue_save_token(target_path: PathBuf) -> Result<String, AppError> {
     targets.insert(
         token.clone(),
         PendingSaveTarget {
-            target_path,
+            destination,
             expires_at: now + SAVE_TOKEN_TTL,
             session_id: None,
         },
@@ -104,7 +133,7 @@ fn resolve_save_target_for_write(
     token: &str,
     session_id: &str,
     should_append: bool,
-) -> Result<PathBuf, AppError> {
+) -> Result<SaveDestination, AppError> {
     let now = Instant::now();
     let mut targets = PENDING_SAVE_TARGETS
         .lock()
@@ -129,10 +158,10 @@ fn resolve_save_target_for_write(
             ));
         }
     }
-    Ok(entry.target_path.clone())
+    Ok(entry.destination.clone())
 }
 
-fn consume_save_token(token: &str, session_id: &str) -> Result<PathBuf, AppError> {
+fn consume_save_token(token: &str, session_id: &str) -> Result<SaveDestination, AppError> {
     let now = Instant::now();
     let mut targets = PENDING_SAVE_TARGETS
         .lock()
@@ -151,7 +180,7 @@ fn consume_save_token(token: &str, session_id: &str) -> Result<PathBuf, AppError
     }
     targets
         .remove(token)
-        .map(|entry| entry.target_path)
+        .map(|entry| entry.destination)
         .ok_or_else(|| AppError::invalid_input("Save token is unknown, expired, or already used"))
 }
 
@@ -302,14 +331,33 @@ pub async fn local_file_save_pick(
     let Some(selected) = rx.await.ok().flatten() else {
         return Ok(json!({ "cancelled": true }));
     };
-    let target_path = selected.into_path().map_err(|error| {
-        AppError::invalid_input(format!("Selected save path is invalid: {error}"))
-    })?;
-    let filename = target_path
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let save_token = issue_save_token(target_path)?;
+    let (save_token, filename) = match selected {
+        DialogFilePath::Url(url) if url.scheme() == "content" => {
+            let fallback_name = default_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let uri_name = url
+                .path_segments()
+                .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+                .map(|segment| segment.rsplit('/').next().unwrap_or(segment).to_string());
+            let filename = uri_name.or(fallback_name).unwrap_or_default();
+            let token = issue_content_uri_save_token(url)?;
+            (token, filename)
+        }
+        other => {
+            let target_path = other.into_path().map_err(|error| {
+                AppError::invalid_input(format!("Selected save path is invalid: {error}"))
+            })?;
+            let filename = target_path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let token = issue_save_token(target_path)?;
+            (token, filename)
+        }
+    };
     Ok(json!({
         "cancelled": false,
         "saveToken": save_token,
@@ -317,8 +365,40 @@ pub async fn local_file_save_pick(
     }))
 }
 
-#[tauri::command]
-pub fn local_file_save(
+fn commit_temp_to_content_uri(
+    app: &tauri::AppHandle,
+    temp_path: &Path,
+    url: &tauri::Url,
+) -> Result<(), AppError> {
+    let mut source = fs::File::open(temp_path).map_err(AppError::from)?;
+    let mut options = tauri_plugin_fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    let mut destination = app
+        .fs()
+        .open(tauri_plugin_fs::FilePath::Url(url.clone()), options)
+        .map_err(|error| {
+            AppError::new(
+                "io_error",
+                format!("Could not open selected save destination: {error}"),
+            )
+        })?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut buffer).map_err(AppError::from)?;
+        if count == 0 {
+            break;
+        }
+        destination
+            .write_all(&buffer[..count])
+            .map_err(AppError::from)?;
+    }
+    destination.flush().map_err(AppError::from)?;
+    let _ = fs::remove_file(temp_path);
+    Ok(())
+}
+
+fn local_file_save_inner(
+    app: Option<&tauri::AppHandle>,
     save_token: String,
     base64: String,
     session_id: String,
@@ -328,9 +408,14 @@ pub fn local_file_save(
     let token = ensure_save_token(&save_token)?;
     let session_id = ensure_session_id(&session_id)?;
     let should_append = append.unwrap_or(false);
-    let target_path = resolve_save_target_for_write(token, session_id, should_append)?;
-    reject_symlink_path(&target_path, "Save destination")?;
-    let temp_path = temp_save_path(&target_path, session_id)?;
+    let destination = resolve_save_target_for_write(token, session_id, should_append)?;
+    let temp_path = match &destination {
+        SaveDestination::Path(target_path) => {
+            reject_symlink_path(target_path, "Save destination")?;
+            temp_save_path(target_path, session_id)?
+        }
+        SaveDestination::ContentUri { temp_path, .. } => temp_path.clone(),
+    };
     let bytes = general_purpose::STANDARD
         .decode(base64.trim())
         .map_err(|error| {
@@ -344,18 +429,46 @@ pub fn local_file_save(
     file.flush().map_err(AppError::from)?;
     drop(file);
     if complete.unwrap_or(false) {
-        commit_temp_save(&temp_path, &target_path, session_id)?;
+        match &destination {
+            SaveDestination::Path(target_path) => {
+                commit_temp_save(&temp_path, target_path, session_id)?;
+            }
+            SaveDestination::ContentUri { url, .. } => {
+                let app = app.ok_or_else(|| {
+                    AppError::new(
+                        "io_error",
+                        "Cannot write content:// save destination without Tauri app handle",
+                    )
+                })?;
+                commit_temp_to_content_uri(app, &temp_path, url)?;
+            }
+        }
         let _ = consume_save_token(token, session_id);
     }
     Ok(json!({ "saved": true }))
 }
 
 #[tauri::command]
+pub fn local_file_save(
+    app: tauri::AppHandle,
+    save_token: String,
+    base64: String,
+    session_id: String,
+    append: Option<bool>,
+    complete: Option<bool>,
+) -> Result<Value, AppError> {
+    local_file_save_inner(Some(&app), save_token, base64, session_id, append, complete)
+}
+
+#[tauri::command]
 pub fn local_file_save_cleanup(save_token: String, session_id: String) -> Result<Value, AppError> {
     let token = ensure_save_token(&save_token)?;
     let session_id = ensure_session_id(&session_id)?;
-    let target_path = consume_save_token(token, session_id)?;
-    let expected_temp_path = temp_save_path(&target_path, session_id)?;
+    let destination = consume_save_token(token, session_id)?;
+    let expected_temp_path = match destination {
+        SaveDestination::Path(target_path) => temp_save_path(&target_path, session_id)?,
+        SaveDestination::ContentUri { temp_path, .. } => temp_path,
+    };
     reject_symlink_path(&expected_temp_path, "Temporary save file")?;
     match fs::remove_file(&expected_temp_path) {
         Ok(()) => Ok(json!({ "cleaned": true })),
@@ -389,13 +502,23 @@ mod tests {
         TempRoot(root)
     }
 
+    fn local_file_save_for_test(
+        save_token: String,
+        base64: String,
+        session_id: String,
+        append: Option<bool>,
+        complete: Option<bool>,
+    ) -> Result<Value, AppError> {
+        local_file_save_inner(None, save_token, base64, session_id, append, complete)
+    }
+
     #[test]
     fn chunked_save_commits_exact_bytes_on_final_chunk_and_consumes_token() {
         let root = temp_root("commit");
         let target = root.0.join("export.bin");
         let token = issue_save_token(target.clone()).expect("token should issue");
 
-        local_file_save(
+        local_file_save_for_test(
             token.clone(),
             general_purpose::STANDARD.encode(b"abc"),
             "session-1".to_string(),
@@ -408,7 +531,7 @@ mod tests {
             "destination should not exist before commit"
         );
 
-        local_file_save(
+        local_file_save_for_test(
             token.clone(),
             general_purpose::STANDARD.encode(b"def"),
             "session-1".to_string(),
@@ -428,7 +551,7 @@ mod tests {
             "temp file should be renamed away"
         );
 
-        let reuse_error = local_file_save(
+        let reuse_error = local_file_save_for_test(
             token,
             general_purpose::STANDARD.encode(b"again"),
             "session-1".to_string(),
@@ -446,7 +569,7 @@ mod tests {
         fs::write(&target, b"original").expect("original destination should be written");
         let token = issue_save_token(target.clone()).expect("token should issue");
 
-        local_file_save(
+        local_file_save_for_test(
             token.clone(),
             general_purpose::STANDARD.encode(b"partial"),
             "session-2".to_string(),
@@ -476,7 +599,7 @@ mod tests {
         let target = root.0.join("export.bin");
         let token = issue_save_token(target.clone()).expect("token should issue");
 
-        let unknown_err = local_file_save(
+        let unknown_err = local_file_save_for_test(
             "not-a-real-token".to_string(),
             general_purpose::STANDARD.encode(b"x"),
             "session-a".to_string(),
@@ -486,7 +609,7 @@ mod tests {
         .expect_err("unknown token must fail");
         assert_eq!(unknown_err.code, "invalid_input");
 
-        local_file_save(
+        local_file_save_for_test(
             token.clone(),
             general_purpose::STANDARD.encode(b"abc"),
             "session-a".to_string(),
@@ -510,7 +633,7 @@ mod tests {
         fs::write(&target, b"original").expect("original destination should be written");
         let token = issue_save_token(target.clone()).expect("token should issue");
 
-        local_file_save(
+        local_file_save_for_test(
             token,
             general_purpose::STANDARD.encode(b"replacement"),
             "session-3".to_string(),

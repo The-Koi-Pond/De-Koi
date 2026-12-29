@@ -52,7 +52,7 @@ function profile(name: string, description: string): string {
 function buildMessages(args: {
   sourceName: string;
   /** What the source is, as the prompt names it. */
-  from: "texting chat" | "roleplay" | "hypnosis session";
+  from: "texting chat" | "roleplay" | "hypnosis session" | "guided relaxation session" | "scripted scene";
   target: CarryOnMode;
   cast: string[];
   user: string;
@@ -62,29 +62,41 @@ function buildMessages(args: {
 }): LlmMessage[] {
   const { from, target, cast, user } = args;
   const castList = cast.join(", ");
-  const trance = from === "hypnosis session";
+  const isScript = from === "hypnosis session" || from === "guided relaxation session" || from === "scripted scene";
+  const isHypnosis = from === "hypnosis session";
+  const isUnwind = from === "guided relaxation session";
   const rules = [
-    trance
+    isHypnosis
       ? `${cast[0]} guided ${user} through the hypnosis session "${args.sourceName}". You are setting up a texting chat between them for afterwards, so they can talk it over. ${user} is the user; the AI plays ${cast[0]}.`
-      : `You are carrying the ${from} "${args.sourceName}" on as a ${target === "roleplay" ? "roleplay, where they are together in person" : "texting chat"}. ${user} is the user's own character; the AI plays ${castList}.`,
+      : isUnwind
+        ? `${cast[0]} guided ${user} through the relaxation session "${args.sourceName}". You are setting up a texting chat between them for afterwards, so they can talk it over. ${user} is the user; the AI plays ${cast[0]}.`
+        : from === "scripted scene"
+          ? `${cast[0]} just shared the scripted scene "${args.sourceName}" with ${user}. You are setting up a texting chat between them for afterwards, so they can talk it over. ${user} is the user; the AI plays ${cast[0]}.`
+          : `You are carrying the ${from} "${args.sourceName}" on as a ${target === "roleplay" ? "roleplay, where they are together in person" : "texting chat"}. ${user} is the user's own character; the AI plays ${castList}.`,
     "Keep to what the source shows: don't invent history, and don't soften or heighten it.",
     "",
     "Reply with one JSON object and nothing else:",
     "{",
-    trance
+    isHypnosis
       ? `  "storySoFar": a recap of the session for the chat's memory: what it was for, the images, phrases and suggestions ${cast[0]} used, how it ended, and how ${user} felt before and said it went after. Facts only, no prose style, at most ${RECAP_MAX_CHARS - 1000} characters,`
-      : `  "storySoFar": a recap of the ${from} for the new chat's memory: what happened, in order, in plain past-tense sentences; then where things stand now: where everyone is, what each of them knows, their promises, running jokes and open threads. Facts only, no prose style, at most ${RECAP_MAX_CHARS - 1000} characters,`,
-    trance
+      : isUnwind
+        ? `  "storySoFar": a recap of the relaxation session for the chat's memory: what it focused on, the calming images and grounding moments ${cast[0]} used, how it ended, and how ${user} felt before and said it went after. Facts only, no prose style, at most ${RECAP_MAX_CHARS - 1000} characters,`
+        : from === "scripted scene"
+          ? `  "storySoFar": a recap of the scripted scene for the chat's memory: who was there, what happened in order, the key lines and beats, how it ended, and how ${user} reacted after. Facts only, no prose style, at most ${RECAP_MAX_CHARS - 1000} characters,`
+          : `  "storySoFar": a recap of the ${from} for the new chat's memory: what happened, in order, in plain past-tense sentences; then where things stand now: where everyone is, what each of them knows, their promises, running jokes and open threads. Facts only, no prose style, at most ${RECAP_MAX_CHARS - 1000} characters,`,
+    isHypnosis
       ? `  "opening": ${cast[0]}'s first text to ${user} after the session: checking in on how they feel now and inviting them to talk it over, in ${cast[0]}'s own voice, the way they would type on a phone. One to three short texts separated by blank lines. No narration, no actions, and no new hypnosis.`
-      : target === "roleplay"
-        ? `  "opening": the roleplay's first message, written for ${castList}: a scene where they are with ${user} in person, picking up from where the texts left off (a plan they made, a meeting, or a little later), in the tone they have built. Third-person narration with dialogue, like a roleplay reply, two to four paragraphs. Give ${user} something to react to, and never write ${user}'s actions, words or thoughts.`
-        : `  "opening": ${cast[0]}'s first text to ${user}, sent some time after the roleplay's latest scene (or right after, when that fits): one to three short texts separated by blank lines, in ${cast[0]}'s own voice, the way they would type on a phone. No narration and no actions.`,
+      : isScript
+        ? `  "opening": ${cast[0]}'s first text to ${user} after the ${isUnwind ? "session" : "scene"}: checking in on how they feel now and inviting them to talk it over, in ${cast[0]}'s own voice, the way they would type on a phone. One to three short texts separated by blank lines. No narration and no actions.`
+        : target === "roleplay"
+          ? `  "opening": the roleplay's first message, written for ${castList}: a scene where they are with ${user} in person, picking up from where the texts left off (a plan they made, a meeting, or a little later), in the tone they have built. Third-person narration with dialogue, like a roleplay reply, two to four paragraphs. Give ${user} something to react to, and never write ${user}'s actions, words or thoughts.`
+          : `  "opening": ${cast[0]}'s first text to ${user}, sent some time after the roleplay's latest scene (or right after, when that fits): one to three short texts separated by blank lines, in ${cast[0]}'s own voice, the way they would type on a phone. No narration and no actions.`,
     "}",
   ].join("\n");
   const sections = [
     `## Who is in it\n${args.profiles.join("\n\n")}`,
     args.summary.trim() ? `## Earlier, in summary\n${args.summary.trim()}` : "",
-    `## The ${from}${trance ? ", in order" : ", oldest first"}${args.transcript.left > 0 ? ` (the first ${args.transcript.left} messages are left out; the summary covers them when there is one)` : ""}\n${args.transcript.text}`,
+    `## The ${from}${isScript ? ", in order" : ", oldest first"}${args.transcript.left > 0 ? ` (the first ${args.transcript.left} messages are left out; the summary covers them when there is one)` : ""}\n${args.transcript.text}`,
   ].filter(Boolean);
   return [
     { role: "system", content: rules },
@@ -150,10 +162,17 @@ export async function carryChatOn(
   const connectionId = await sourceConnectionId(deps.storage, chat);
   const sourceName = readString(chat.name).trim() || "Untitled";
   const metadata = parseRecord(chat.metadata);
+  const scriptStyle = readString(parseRecord(parseRecord(metadata.trance).request).style).trim();
+  const scriptSourceLabel =
+    scriptStyle === "scene"
+      ? "scripted scene"
+      : scriptStyle === "unwind"
+        ? "guided relaxation session"
+        : "hypnosis session";
   const messagesFor = (transcript: { text: string; left: number }) =>
     buildMessages({
       sourceName,
-      from: fromTrance ? "hypnosis session" : target === "roleplay" ? "texting chat" : "roleplay",
+      from: fromTrance ? scriptSourceLabel : target === "roleplay" ? "texting chat" : "roleplay",
       target,
       cast: cast.map((character) => character.name),
       user,
@@ -168,6 +187,7 @@ export async function carryChatOn(
   const request = { connectionId, messages: messagesFor(fitTranscript(lines, budget)) };
   let setup: { storySoFar: string; opening: string } | null = null;
   for (let attempt = 0; !setup; attempt += 1) {
+    options.signal?.throwIfAborted();
     const raw = await untilAborted(
       deps.llm.complete({ ...request, parameters: { maxTokens: REPLY_TOKENS } }, options.signal, {
         cancelOnAbort: true,

@@ -171,6 +171,9 @@ pub(super) fn apply_delete_cleanup(
             contracts::DeleteCleanup::DeleteCharacterGallery => {
                 delete_character_gallery(state, id)?
             }
+            contracts::DeleteCleanup::DeleteCharacterVersions => {
+                delete_character_versions(state, id)?
+            }
             contracts::DeleteCleanup::DeletePersonaGallery => delete_persona_gallery(state, id)?,
             contracts::DeleteCleanup::DeleteLorebookChildren => {
                 delete_lorebook_children(state, id)?
@@ -764,6 +767,23 @@ pub(super) fn unfile_records_in_folder(
         .collect::<Vec<_>>();
     if !patches.is_empty() {
         state.storage.patch_many(collection, patches)?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_character_versions(
+    state: &AppState,
+    character_id: &str,
+) -> Result<(), AppError> {
+    let mut filters = Map::new();
+    filters.insert(
+        "characterId".to_string(),
+        Value::String(character_id.to_string()),
+    );
+    let rows = state.storage.list_where("character-versions", &filters)?;
+    state.storage.delete_where("character-versions", &filters)?;
+    for row in &rows {
+        characters::remove_character_version_avatar_file(state, row);
     }
     Ok(())
 }

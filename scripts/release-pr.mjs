@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { summarizeChanges } from "./release-reminder.mjs";
+import { github, loadCommits, summarizeChanges } from "./release-reminder.mjs";
 
 export const RELEASE_BRANCH = "release/next";
 const MARKER = "release-pr";
@@ -100,6 +100,16 @@ export function updateCargoLockVersion(text, version) {
   return next;
 }
 
+export function updateAppVersionConstant(text, version) {
+  let replaced = false;
+  const next = text.replace(/(export const APP_VERSION\s*=\s*")(\d+\.\d+\.\d+)(")/, (_match, prefix, _old, suffix) => {
+    replaced = true;
+    return `${prefix}${version}${suffix}`;
+  });
+  if (!replaced) throw new Error("could not find APP_VERSION constant in defaults.ts");
+  return next;
+}
+
 export function bumpVersionFiles(rootDir, version) {
   parseSemver(version);
   const targets = [
@@ -107,6 +117,7 @@ export function bumpVersionFiles(rootDir, version) {
     { rel: "src-tauri/tauri.conf.json", update: updateJsonVersion },
     { rel: "src-tauri/Cargo.toml", update: updateCargoTomlVersion },
     { rel: "src-tauri/Cargo.lock", update: updateCargoLockVersion },
+    { rel: "src/engine/contracts/constants/defaults.ts", update: updateAppVersionConstant },
   ];
   const touched = [];
   for (const target of targets) {
@@ -184,51 +195,6 @@ export function renderReleasePr({ repository, release, version, changes }) {
     title: `Bump De-Koi to ${version}`,
     body,
   };
-}
-
-function github({ token, apiUrl, repository }) {
-  return async function request(method, route, body) {
-    const response = await fetch(`${apiUrl}/repos/${repository}${route}`, {
-      method,
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${token}`,
-        "x-github-api-version": "2022-11-28",
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (response.status === 404 && method === "GET") return null;
-    if (!response.ok) {
-      throw new Error(`${method} ${route} failed: ${response.status} ${await response.text()}`);
-    }
-    return response.status === 204 ? null : response.json();
-  };
-}
-
-async function loadCommits(request, tag, branch) {
-  const commits = [];
-  for (let page = 1; ; page += 1) {
-    const compare = await request("GET", `/compare/${tag}...${branch}?per_page=100&page=${page}`);
-    if (!compare) throw new Error(`could not compare ${tag} with ${branch}`);
-    commits.push(...compare.commits);
-    if (compare.commits.length < 100 || commits.length >= compare.total_commits) break;
-  }
-
-  const detailed = [];
-  for (const commit of commits) {
-    if (commit.parents.length > 1) continue;
-    const full = await request("GET", `/commits/${commit.sha}`);
-    const files = full.files ?? [];
-    detailed.push({
-      sha: commit.sha,
-      subject: commit.commit.message.split("\n")[0],
-      date: commit.commit.committer.date,
-      files: files.map((file) => file.filename),
-      editedFiles: files.filter((file) => file.status !== "added").map((file) => file.filename),
-    });
-  }
-  return detailed;
 }
 
 function git(cwd, args) {

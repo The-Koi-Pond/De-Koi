@@ -459,9 +459,9 @@ pub(in crate::storage_commands::deki) fn extract_deki_web_page_text(
         body.as_str()
     };
     let text = strip_deki_html(&decode_deki_html_entities(source));
-    let combined = if title.trim().is_empty() {
+    let combined = if title.trim().is_empty() || text.contains(title.trim()) {
         text
-    } else if text.trim().is_empty() || text.contains(title.trim()) {
+    } else if text.trim().is_empty() {
         title
     } else {
         format!("{}\n\n{}", title.trim(), text.trim())
@@ -1035,5 +1035,17 @@ mod tests {
         assert!(api_url
             .as_str()
             .contains("titles=Danny_Johnson_alias_Jed_Olsen"));
+    }
+
+    #[test]
+    fn deki_web_page_text_prefixes_title_only_when_body_omits_it() {
+        let missing_title_in_body = "<html><head><title>Circus Lore</title></head><body><p>A velvet tent at dusk.</p></body></html>";
+        let with_prefix = extract_deki_web_page_text(missing_title_in_body, 400);
+        assert!(with_prefix.starts_with("Circus Lore\n\n"));
+        assert!(with_prefix.contains("A velvet tent at dusk."));
+
+        let repeated_title_in_body = "<html><head><title>Circus Lore</title></head><body><h1>Circus Lore</h1><p>A velvet tent at dusk.</p></body></html>";
+        let without_duplicate = extract_deki_web_page_text(repeated_title_in_body, 400);
+        assert_eq!(without_duplicate.matches("Circus Lore").count(), 1);
     }
 }

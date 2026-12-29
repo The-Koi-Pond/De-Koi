@@ -168,7 +168,7 @@ Deletes may trigger collection-specific cleanup in Rust command code.
 
 | Trigger collection         | Cleanup behavior                                                                                                           |
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `characters`               | Remove owned managed media when applicable. Delete character gallery rows and files.                                       |
+| `characters`               | DeleteCharacterVersions Remove owned managed media when applicable. Delete character gallery rows and files.               |
 | `character-versions`       | Remove owned managed media when applicable.                                                                                |
 | `personas`                 | Remove owned managed media when applicable. Delete persona gallery rows and files.                                         |
 | `lorebooks`                | Delete lorebook entries and folders. Clear references to the deleted lorebook. Remove owned managed media when applicable. |

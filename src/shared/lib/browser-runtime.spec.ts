@@ -34,6 +34,33 @@ describe("clearBrowserRuntimeCaches", () => {
     expect(window.localStorage.getItem("de-koi-settings")).toBe("keep-me");
   });
 
+  it("preserves the /push-sw.js service worker while unregistering other workers", async () => {
+    const unregisterPush = vi.fn().mockResolvedValue(true);
+    const unregisterLegacy = vi.fn().mockResolvedValue(true);
+
+    await clearBrowserRuntimeCaches({
+      serviceWorker: {
+        getRegistrations: vi.fn().mockResolvedValue([
+          {
+            active: { scriptURL: "https://de-koi.example/push-sw.js" },
+            unregister: unregisterPush,
+          },
+          {
+            active: { scriptURL: "https://de-koi.example/legacy-cache-sw.js" },
+            unregister: unregisterLegacy,
+          },
+        ]),
+      },
+      cacheStorage: {
+        keys: vi.fn().mockResolvedValue([]),
+        delete: vi.fn(),
+      },
+    });
+
+    expect(unregisterPush).not.toHaveBeenCalled();
+    expect(unregisterLegacy).toHaveBeenCalledOnce();
+  });
+
   it("tolerates missing or inaccessible browser runtime APIs", async () => {
     await expect(
       clearBrowserRuntimeCaches({

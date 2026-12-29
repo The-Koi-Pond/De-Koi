@@ -238,8 +238,14 @@ async fn attach_google_ai_plan_token(
     force_refresh: bool,
 ) -> AppResult<()> {
     if request.connection.provider == "google_ai_plan" {
-        request.connection.api_key =
-            google_ai_plan_login::fresh_access_token(state, force_refresh).await?;
+        let rejected_token = (force_refresh && !request.connection.api_key.is_empty())
+            .then_some(request.connection.api_key.as_str());
+        request.connection.api_key = google_ai_plan_login::fresh_access_token_replacing(
+            state,
+            force_refresh,
+            rejected_token,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -794,12 +800,31 @@ pub(crate) async fn connection_diagnose_claude_subscription(
     let model = connection
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_string();
     let fast_mode = connection
         .get("claudeFastMode")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    marinara_llm::diagnose_claude_subscription_model(model, fast_mode)
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::task::spawn_blocking(move || {
+            marinara_llm::diagnose_claude_subscription_model(&model, fast_mode)
+        }),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "claude_subscription_timeout",
+            "Claude Code diagnosis timed out.",
+        )
+    })?
+    .map_err(|error| {
+        AppError::new(
+            "claude_subscription_io_error",
+            format!("Claude Code diagnosis did not finish: {error}"),
+        )
+    })?
 }
 
 #[derive(Debug)]
@@ -1984,9 +2009,6 @@ async fn validate_model_url_resolution(
     policy: ProviderUrlPolicy,
     allow_loopback: bool,
 ) -> AppResult<Option<Vec<SocketAddr>>> {
-    if policy.allow_private_or_reserved {
-        return Ok(None);
-    }
     let Some(host) = url.host_str() else {
         return Err(provider_url_not_allowed_error(
             url.as_str(),
@@ -1997,7 +2019,9 @@ async fn validate_model_url_resolution(
         return Ok(None);
     }
     if let Some(address) = provider_host_ip(host) {
-        if is_forbidden_provider_resolved_ip(address, policy.allow_private_or_reserved) {
+        if marinara_security::is_link_local_ip(address)
+            || is_forbidden_provider_resolved_ip(address, policy.allow_private_or_reserved)
+        {
             return Err(provider_url_not_allowed_error(
                 url.as_str(),
                 policy.flag_name,
@@ -2030,7 +2054,8 @@ fn validate_provider_resolved_addresses(
             redact_sensitive_text(url.host_str().unwrap_or("<missing>"))
         )))
     } else if addresses.iter().any(|address| {
-        is_forbidden_provider_resolved_ip(address.ip(), policy.allow_private_or_reserved)
+        marinara_security::is_link_local_ip(address.ip())
+            || is_forbidden_provider_resolved_ip(address.ip(), policy.allow_private_or_reserved)
     }) {
         Err(provider_url_not_allowed_error(
             url.as_str(),

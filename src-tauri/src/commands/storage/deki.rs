@@ -315,6 +315,22 @@ pub(crate) async fn deki_prompt(
     deki_prompt_with_events(state, body, runtime_owner, DekiEventSink::none()).await
 }
 
+pub(crate) async fn deki_prompt_with_source_access(
+    state: &AppState,
+    body: Value,
+    runtime_owner: &DekiRuntimeOwner,
+    allow_source_edits: bool,
+) -> AppResult<Value> {
+    deki_prompt_with_events_and_source_access(
+        state,
+        body,
+        runtime_owner,
+        DekiEventSink::none(),
+        allow_source_edits,
+    )
+    .await
+}
+
 /// Runs one Deki turn and reports live workspace activity to `events`. The
 /// returned value is the same final response `deki_prompt` returns.
 pub(crate) async fn deki_prompt_with_events(
@@ -322,6 +338,16 @@ pub(crate) async fn deki_prompt_with_events(
     body: Value,
     runtime_owner: &DekiRuntimeOwner,
     events: DekiEventSink,
+) -> AppResult<Value> {
+    deki_prompt_with_events_and_source_access(state, body, runtime_owner, events, true).await
+}
+
+pub(crate) async fn deki_prompt_with_events_and_source_access(
+    state: &AppState,
+    body: Value,
+    runtime_owner: &DekiRuntimeOwner,
+    events: DekiEventSink,
+    allow_source_edits: bool,
 ) -> AppResult<Value> {
     let input: DekiPromptRequest = serde_json::from_value(body.clone())
         .map_err(|error| AppError::invalid_input(error.to_string()))?;
@@ -382,6 +408,7 @@ pub(crate) async fn deki_prompt_with_events(
         web_research_grants: input.web_research_grants.clone(),
         cancellation: runtime_guard.cancellation(),
         events,
+        allow_source_edits,
     })
     .await?;
     let (content, action) = action_parser::deki_response_content_and_action(&response.content)?;
@@ -430,12 +457,28 @@ pub(crate) async fn deki_workspace_approve(
     session_id: String,
     id: String,
 ) -> AppResult<Value> {
+    deki_workspace_approve_with_source_access(state, runtime_owner, session_id, id, true).await
+}
+
+pub(crate) async fn deki_workspace_approve_with_source_access(
+    state: &AppState,
+    runtime_owner: &DekiRuntimeOwner,
+    session_id: String,
+    id: String,
+    allow_source_edits: bool,
+) -> AppResult<Value> {
     // The approval holds an exclusive storage section while it re-checks and
     // writes, so it runs on a blocking thread rather than an async worker.
     let state = state.clone();
     let runtime_owner = runtime_owner.clone();
     tokio::task::spawn_blocking(move || {
-        approvals::approve(&state, &runtime_owner, &session_id, &id)
+        approvals::approve_with_source_access(
+            &state,
+            &runtime_owner,
+            &session_id,
+            &id,
+            allow_source_edits,
+        )
     })
     .await
     .map_err(|error| AppError::new("task_join_error", error.to_string()))?

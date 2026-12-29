@@ -161,4 +161,25 @@ describe("epistemic memory access", () => {
       ]),
     ).toBe("Alice has heard but disbelieves: The duke is a traitor.");
   });
+
+  it("fails closed on classified memories when impersonating without a persona", () => {
+    const subjects = epistemicSubjectsForGeneration({
+      impersonate: true,
+      persona: null,
+      characters: [
+        { id: "alice", name: "Alice" },
+        { id: "bob", name: "Bob" },
+      ],
+    });
+    expect(subjects).toHaveLength(1);
+    expect(subjects[0]?.kind).toBe("persona");
+
+    const access = resolveEpistemicAccess({
+      memoryId: "memory-1",
+      edges: [edge({ holder: { kind: "character", id: "alice" } })],
+      subjects,
+      groups: [],
+    });
+    expect(access).toMatchObject({ admitted: false, classified: true, reason: "missing_edge" });
+  });
 });

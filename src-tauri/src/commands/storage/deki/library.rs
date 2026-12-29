@@ -206,12 +206,15 @@ pub(super) fn items(state: &AppState, requests: Vec<LibraryItemRequest>) -> AppR
         if id.is_empty() {
             return Err(AppError::invalid_input("Library item id is required"));
         }
-        let Some(record) = state.storage.get(library_type.entity, id)? else {
+        let Some(mut record) = state.storage.get(library_type.entity, id)? else {
             return Err(AppError::not_found(format!(
                 "{} record '{id}' was not found",
                 library_type.overview_type
             )));
         };
+        if library_type.entity == "agents" {
+            super::super::connection_secrets::redact_agent_row_for_export(&mut record);
+        }
         let mut item = Map::new();
         item.insert("type".to_string(), json!(library_type.overview_type));
         item.insert("entity".to_string(), json!(library_type.entity));

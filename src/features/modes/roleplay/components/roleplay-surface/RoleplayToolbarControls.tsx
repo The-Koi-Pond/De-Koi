@@ -251,6 +251,90 @@ export function ToolbarMenu({
   );
 }
 
+export function MobileRoleplaySummaryOverlay({
+  open,
+  chatId,
+  summary,
+  contextSize,
+  totalMessageCount,
+  onContextSizeChange,
+  onClose,
+}: {
+  open: boolean;
+  chatId: string;
+  summary: string | null;
+  contextSize: number;
+  totalMessageCount: number;
+  onContextSizeChange: (size: number) => void;
+  onClose: () => void;
+}) {
+  const isMobile = useIsMobile();
+  if (!isMobile || !open) return null;
+  return (
+    <Suspense fallback={null}>
+      <SummaryPopover
+        chatId={chatId}
+        summary={summary}
+        contextSize={contextSize}
+        totalMessageCount={totalMessageCount}
+        onContextSizeChange={onContextSizeChange}
+        onClose={onClose}
+      />
+    </Suspense>
+  );
+}
+
+export function MobileRoleplayAuthorNotesOverlay({
+  open,
+  chatId,
+  chatMeta,
+  onClose,
+}: {
+  open: boolean;
+  chatId: string;
+  chatMeta: Record<string, unknown>;
+  onClose: () => void;
+}) {
+  const isMobile = useIsMobile();
+  useEffect(() => {
+    if (!isMobile || !open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [isMobile, onClose, open]);
+
+  if (!isMobile || !open) return null;
+  return createPortal(
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-sm rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <Suspense fallback={null}>
+          <AuthorNotesPanel chatId={chatId} chatMeta={chatMeta} isMobile onClose={onClose} />
+        </Suspense>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function useControllableOpen(controlledOpen: boolean | undefined, onOpenChange?: (open: boolean) => void) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : internalOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (isControlled) onOpenChange?.(next);
+      else setInternalOpen(next);
+    },
+    [isControlled, onOpenChange],
+  );
+  return [open, setOpen] as const;
+}
+
 export function SummaryButton({
   chatId,
   summary,
@@ -268,16 +352,8 @@ export function SummaryButton({
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
-  const [internalOpen, setInternalOpen] = useState(false);
-  const isControlled = controlledOpen !== undefined;
-  const open = isControlled ? controlledOpen : internalOpen;
-  const setOpen = useCallback(
-    (next: boolean) => {
-      if (isControlled) onOpenChange?.(next);
-      else setInternalOpen(next);
-    },
-    [isControlled, onOpenChange],
-  );
+  const isMobile = useIsMobile();
+  const [open, setOpen] = useControllableOpen(controlledOpen, onOpenChange);
 
   return (
     <div className="relative">
@@ -289,7 +365,7 @@ export function SummaryButton({
       >
         <ScrollText size="0.875rem" aria-hidden="true" />
       </RpToolbarButton>
-      {open && (
+      {open && !isMobile && (
         <Suspense fallback={null}>
           <SummaryPopover
             chatId={chatId}
@@ -317,16 +393,7 @@ export function AuthorNotesButton({
   onOpenChange?: (open: boolean) => void;
 }) {
   const isMobile = useIsMobile();
-  const [internalOpen, setInternalOpen] = useState(false);
-  const isControlled = controlledOpen !== undefined;
-  const open = isControlled ? controlledOpen : internalOpen;
-  const setOpen = useCallback(
-    (next: boolean) => {
-      if (isControlled) onOpenChange?.(next);
-      else setInternalOpen(next);
-    },
-    [isControlled, onOpenChange],
-  );
+  const [open, setOpen] = useControllableOpen(controlledOpen, onOpenChange);
   const containerRef = useRef<HTMLDivElement>(null);
   const hasNotes = typeof chatMeta.authorNotes === "string" && chatMeta.authorNotes.trim().length > 0;
 
@@ -360,31 +427,13 @@ export function AuthorNotesButton({
       >
         <PenLine size="0.875rem" aria-hidden="true" />
       </RpToolbarButton>
-      {open &&
-        (isMobile ? (
-          createPortal(
-            <div
-              className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4"
-              onClick={() => setOpen(false)}
-            >
-              <div
-                className="w-full max-w-sm rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-2xl"
-                onClick={(event) => event.stopPropagation()}
-              >
-                <Suspense fallback={null}>
-                  <AuthorNotesPanel chatId={chatId} chatMeta={chatMeta} isMobile onClose={() => setOpen(false)} />
-                </Suspense>
-              </div>
-            </div>,
-            document.body,
-          )
-        ) : (
-          <div className="absolute right-0 top-full z-50 mt-2 w-80 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3.5 shadow-2xl">
-            <Suspense fallback={null}>
-              <AuthorNotesPanel chatId={chatId} chatMeta={chatMeta} isMobile={false} onClose={() => setOpen(false)} />
-            </Suspense>
-          </div>
-        ))}
+      {open && !isMobile && (
+        <div className="absolute right-0 top-full z-50 mt-2 w-80 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3.5 shadow-2xl">
+          <Suspense fallback={null}>
+            <AuthorNotesPanel chatId={chatId} chatMeta={chatMeta} isMobile={false} onClose={() => setOpen(false)} />
+          </Suspense>
+        </div>
+      )}
     </div>
   );
 }

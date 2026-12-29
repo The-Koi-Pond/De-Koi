@@ -50,6 +50,7 @@ export function ConversationMessageView({
   thinking,
   hiddenFromAIHeader,
   contentStyle,
+  isHtmlContent,
   renderedContent,
   contentToCopy,
   quoteFormat,
@@ -226,7 +227,10 @@ export function ConversationMessageView({
                   onCancel={onCancelEdit}
                 />
               ) : (
-                <div className="mari-message-content leading-relaxed" style={contentStyle}>
+                <div
+                  className={cn("mari-message-content break-words", !isHtmlContent && "whitespace-pre-wrap")}
+                  style={contentStyle}
+                >
                   {isStreaming && !message.content ? (
                     <StreamingPendingIndicator chatId={message.chatId} />
                   ) : isStreaming ? (

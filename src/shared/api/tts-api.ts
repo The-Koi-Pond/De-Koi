@@ -104,7 +104,7 @@ export const ttsApi = {
    */
   speak: async (input: TtsSpeakInput, signal?: AbortSignal): Promise<Blob> => {
     throwIfAborted(signal);
-    const response = await invokeTauri<TtsSpeakResponse>("tts_speak", { input }, { signal });
+    const response = await invokeTauri<TtsSpeakResponse>("tts_speak", { input }, { signal, timeoutMs: null });
     throwIfAborted(signal);
     if (!isTtsSpeakResponse(response)) {
       throw new Error(ttsFailureMessage(response));
@@ -121,7 +121,7 @@ export const ttsApi = {
   },
   /** Speak a character's voice note and keep the audio as a managed file of the chat (replays without a new request). */
   voiceNote: async (input: TtsVoiceNoteInput): Promise<TtsVoiceNoteFile> => {
-    const response = await invokeTauri<Record<string, unknown>>("tts_voice_note", { input });
+    const response = await invokeTauri<Record<string, unknown>>("tts_voice_note", { input }, { timeoutMs: null });
     const url = optionalString(response?.url);
     const filename = optionalString(response?.filename);
     if (!url || !filename) throw new Error(ttsFailureMessage(response));
@@ -135,7 +135,7 @@ export const ttsApi = {
     const response = await invokeTauri<{ text?: unknown }>(
       "stt_transcribe",
       { input: { audioBase64, mimeType: audio.type || "audio/webm" } },
-      { signal },
+      { signal, timeoutMs: null },
     );
     return typeof response?.text === "string" ? response.text.trim() : "";
   },

@@ -992,6 +992,7 @@ describe("multi-character and optional persona scripts", () => {
       return origGet(entity, id);
     }) as typeof base.storage.get;
     base.storage.list = (async <T = unknown>(entity: StorageEntity): Promise<T[]> => {
+      if (entity === "characters") return [...charMap.values()] as T[];
       if (entity === "personas") return [...personaMap.values()] as T[];
       return origList(entity);
     }) as typeof base.storage.list;
@@ -1139,5 +1140,30 @@ describe("multi-character and optional persona scripts", () => {
     expect(capturedUser).toContain("### Harlequin");
     expect(capturedUser).toContain("## The listener (persona)");
     expect(capturedUser).toContain("### Chai");
+  });
+
+  it("preserves multi-character cast names in shared scripts and uses Script as untitled filename fallback", async () => {
+    const { storage, chats } = multiStorage(null, { name: "New Script", characterIds: [] });
+    const baseState: TranceState = {
+      ...createTranceState(defaultTranceRequest()),
+      script: {
+        beats: [{ text: "Pierrot: Come closer." }, { text: "Harlequin: Stay." }],
+        lines: [],
+        exits: { gentle: [], calm: [] },
+        connectionId: "conn",
+        createdAt: "2026-12-27T00:00:00Z",
+      },
+    };
+    const share = buildTranceShare(baseState, "Pierrot & Harlequin", new Date("2026-12-27T01:00:00Z"), [
+      "Pierrot",
+      "Harlequin",
+    ]);
+
+    expect(share.guideNames).toEqual(["Pierrot", "Harlequin"]);
+    expect(tranceShareFilename(share)).toBe("Pierrot & Harlequin - Script.trance.json");
+
+    const parsed = parseTranceShare(JSON.parse(JSON.stringify(share)));
+    await openSharedTrance(storage, "s1", parsed);
+    expect(chats.get("s1")!.characterIds).toEqual(["pierrot", "harlequin"]);
   });
 });

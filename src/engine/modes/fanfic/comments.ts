@@ -61,7 +61,7 @@ async function readFic(storage: StorageGateway, ficChatId: string): Promise<{ ch
 async function threadConnectionId(storage: StorageGateway, fic: JsonRecord, chapter: JsonRecord): Promise<string> {
   const models = readFanficVersion(chapter.extra)?.models ?? [];
   const writer = readString(models[models.length - 1]?.connectionId).trim();
-  if (writer && isRecord(await storage.get("connections", writer).catch(() => null))) return writer;
+  if (writer && isRecord(await loadConnectionRow(storage, writer).catch(() => null))) return writer;
   const own = readString(fic.connectionId).trim();
   if (!own) throw userFacingError("Pick a model connection for this fic first.");
   return own;
@@ -308,6 +308,7 @@ export async function draftFanficCommentNotes(
     throw userFacingError("Wait for the author's reply before using the thread.");
   }
   const connectionId = await notesConnectionId(deps.storage, chat, context.thread.ficChatId);
+  options.signal?.throwIfAborted();
   const raw = await untilAborted(
     deps.llm.complete(
       {

@@ -10,6 +10,7 @@ import {
   renderReleaseNotes,
   renderReleasePr,
   shouldOpenReleasePr,
+  updateAppVersionConstant,
   updateCargoLockVersion,
   updateCargoTomlVersion,
   updateJsonVersion,
@@ -98,12 +99,17 @@ test("version file updaters replace only the root package version", () => {
     updateCargoLockVersion(lock, "1.15.0"),
     '[[package]]\nname = "other"\nversion = "1.14.1"\n\n[[package]]\nname = "de-koi"\nversion = "1.15.0"\ndependencies = []\n',
   );
+  assert.equal(
+    updateAppVersionConstant('export const APP_VERSION = "1.14.1";\n', "1.15.0"),
+    'export const APP_VERSION = "1.15.0";\n',
+  );
 });
 
-test("bumpVersionFiles updates all four release version files on disk", () => {
+test("bumpVersionFiles updates all five release version files on disk", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "de-koi-release-pr-"));
   try {
     fs.mkdirSync(path.join(dir, "src-tauri"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "src", "engine", "contracts", "constants"), { recursive: true });
     fs.writeFileSync(path.join(dir, "package.json"), '{\n  "name": "de-koi",\n  "version": "1.14.1"\n}\n');
     fs.writeFileSync(
       path.join(dir, "src-tauri", "tauri.conf.json"),
@@ -111,6 +117,10 @@ test("bumpVersionFiles updates all four release version files on disk", () => {
     );
     fs.writeFileSync(path.join(dir, "src-tauri", "Cargo.toml"), '[package]\nname = "de-koi"\nversion = "1.14.1"\n');
     fs.writeFileSync(path.join(dir, "src-tauri", "Cargo.lock"), '[[package]]\nname = "de-koi"\nversion = "1.14.1"\n');
+    fs.writeFileSync(
+      path.join(dir, "src", "engine", "contracts", "constants", "defaults.ts"),
+      'export const APP_VERSION = "1.14.1";\n',
+    );
 
     const touched = bumpVersionFiles(dir, "1.15.0");
     assert.deepEqual(touched, [
@@ -118,11 +128,16 @@ test("bumpVersionFiles updates all four release version files on disk", () => {
       "src-tauri/tauri.conf.json",
       "src-tauri/Cargo.toml",
       "src-tauri/Cargo.lock",
+      "src/engine/contracts/constants/defaults.ts",
     ]);
     assert.match(fs.readFileSync(path.join(dir, "package.json"), "utf8"), /"version": "1\.15\.0"/);
     assert.match(fs.readFileSync(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"), /"version": "1\.15\.0"/);
     assert.match(fs.readFileSync(path.join(dir, "src-tauri", "Cargo.toml"), "utf8"), /version = "1\.15\.0"/);
     assert.match(fs.readFileSync(path.join(dir, "src-tauri", "Cargo.lock"), "utf8"), /version = "1\.15\.0"/);
+    assert.match(
+      fs.readFileSync(path.join(dir, "src", "engine", "contracts", "constants", "defaults.ts"), "utf8"),
+      /export const APP_VERSION = "1\.15\.0"/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

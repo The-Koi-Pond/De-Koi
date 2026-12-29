@@ -15,6 +15,7 @@ export function STBulkImportModal({ open, onClose }: STBulkImportModalProps) {
   const controller = useSTBulkImportController();
 
   const handleClose = useCallback(() => {
+    if (controller.phase === "importing") return;
     controller.reset();
     onClose();
   }, [controller, onClose]);

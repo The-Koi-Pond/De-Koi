@@ -6,16 +6,47 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const CODE_SEARCH_SKIP_DIRS: &[&str] = &[
+    ".claude",
     ".codex",
+    ".docker-marinara-data",
     ".git",
     ".next",
+    ".pi",
+    ".playwright-mcp",
     ".pnpm-store",
     ".turbo",
+    ".worktrees",
     "build",
     "coverage",
     "dist",
+    "dist-runner",
     "node_modules",
+    "playwright-report",
+    "pr-evidence",
+    "scratch",
+    "secrets",
     "target",
+    "test-results",
+    "worktrees",
+];
+const CODE_SEARCH_ALLOWED_DOT_SEGMENTS: &[&str] = &[
+    ".cargo",
+    ".dependency-cruiser.cjs",
+    ".editorconfig",
+    ".eslintignore",
+    ".eslintrc",
+    ".eslintrc.cjs",
+    ".eslintrc.js",
+    ".eslintrc.json",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    ".nvmrc",
+    ".prettierignore",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".puppeteerrc.cjs",
+    ".vscode",
 ];
 const CODE_SEARCH_SKIP_PATH_PREFIXES: &[&str] = &["packages/server/data", "src-tauri/gen"];
 const CODE_SEARCH_ALLOWED_EXTENSIONS: &[&str] = &[
@@ -179,27 +210,49 @@ pub(super) fn parse_deki_code_command(args: Value) -> AppResult<DekiCodeCommand>
     super::parse_command_args("deki_code", Value::Object(object)).map(DekiCodeCommand::Read)
 }
 
+#[allow(dead_code)]
 pub(super) fn read_repo_file(args: ReadRepoFileArgs) -> AppResult<Value> {
-    read_deki_code_file(ReadDekiCodeFileArgs {
-        path: args.path,
-        start_line: args.start_line,
-        end_line: args.end_line,
-    })
+    read_repo_file_excluding(args, None)
 }
 
+pub(super) fn read_repo_file_excluding(
+    args: ReadRepoFileArgs,
+    excluded_dir: Option<&Path>,
+) -> AppResult<Value> {
+    read_deki_code_file_excluding(
+        ReadDekiCodeFileArgs {
+            path: args.path,
+            start_line: args.start_line,
+            end_line: args.end_line,
+        },
+        excluded_dir,
+    )
+}
+
+#[allow(dead_code)]
 pub(super) fn search_code(args: SearchTextArgs) -> AppResult<Value> {
+    search_code_excluding(args, None)
+}
+
+pub(super) fn search_code_excluding(
+    args: SearchTextArgs,
+    excluded_dir: Option<&Path>,
+) -> AppResult<Value> {
     let query = args
         .query
         .map(|query| query.trim().to_string())
         .filter(|query| !query.is_empty())
         .ok_or_else(|| AppError::invalid_input("Search query is required"))?;
-    search_deki_code(SearchDekiCodeArgs {
-        query,
-        path: args.path,
-        max_results: args.max_results,
-        context_lines: args.context_lines,
-        regex: args.regex,
-    })
+    search_deki_code(
+        SearchDekiCodeArgs {
+            query,
+            path: args.path,
+            max_results: args.max_results,
+            context_lines: args.context_lines,
+            regex: args.regex,
+        },
+        excluded_dir,
+    )
 }
 
 /// Most outline entries one call returns.
@@ -208,8 +261,16 @@ const OUTLINE_MAX_ENTRIES: usize = 400;
 /// The declarations in a source file with their line numbers (functions,
 /// types, impls, modules, constants; exported or top-level for TypeScript and
 /// JavaScript), so a large file can be navigated before reading a range.
+#[allow(dead_code)]
 pub(super) fn outline_repo_file(args: OutlineArgs) -> AppResult<Value> {
-    let (_root, target, display_path) = resolve_repo_file(&args.path)?;
+    outline_repo_file_excluding(args, None)
+}
+
+pub(super) fn outline_repo_file_excluding(
+    args: OutlineArgs,
+    excluded_dir: Option<&Path>,
+) -> AppResult<Value> {
+    let (_root, target, display_path) = resolve_repo_file_excluding(&args.path, excluded_dir)?;
     if !target.is_file() {
         return Err(AppError::not_found(format!("{display_path} was not found")));
     }
@@ -258,12 +319,30 @@ fn outline_entries(content: &str) -> (Vec<Value>, bool) {
     (entries, false)
 }
 
+#[allow(dead_code)]
 pub(super) fn read_deki_code_file(args: ReadDekiCodeFileArgs) -> AppResult<Value> {
-    read_code_file(&args.path, args.start_line, args.end_line)
+    read_deki_code_file_excluding(args, None)
 }
 
+pub(super) fn read_deki_code_file_excluding(
+    args: ReadDekiCodeFileArgs,
+    excluded_dir: Option<&Path>,
+) -> AppResult<Value> {
+    read_code_file(&args.path, args.start_line, args.end_line, excluded_dir)
+}
+
+#[allow(dead_code)]
 pub(super) fn list_repo_path(args: ListRepoPathArgs) -> AppResult<Value> {
-    let (_root, target, display_path) = resolve_runtime_repo_path(args.path.as_deref())?;
+    list_repo_path_excluding(args, None)
+}
+
+pub(super) fn list_repo_path_excluding(
+    args: ListRepoPathArgs,
+    excluded_dir: Option<&Path>,
+) -> AppResult<Value> {
+    let excluded = canonical_excluded_dir(excluded_dir);
+    let (_root, target, display_path) =
+        resolve_runtime_repo_path(args.path.as_deref(), excluded.as_deref())?;
     if !target.is_dir() {
         return Err(AppError::invalid_input(format!(
             "{display_path} is not a directory"
@@ -291,6 +370,9 @@ pub(super) fn list_repo_path(args: ListRepoPathArgs) -> AppResult<Value> {
             continue;
         }
         let entry_path = entry.path();
+        if path_is_inside_excluded(&entry_path, excluded.as_deref()) {
+            continue;
+        }
         let relative = display_child_path(&display_path, &entry_path);
         if is_skipped_relative_path(Path::new(&relative)) {
             continue;
@@ -322,7 +404,16 @@ pub(super) fn list_repo_path(args: ListRepoPathArgs) -> AppResult<Value> {
     }))
 }
 
+#[allow(dead_code)]
 pub(super) fn find_repo_paths(args: FindRepoPathArgs) -> AppResult<Value> {
+    find_repo_paths_excluding(args, None)
+}
+
+pub(super) fn find_repo_paths_excluding(
+    args: FindRepoPathArgs,
+    excluded_dir: Option<&Path>,
+) -> AppResult<Value> {
+    let excluded = canonical_excluded_dir(excluded_dir);
     let query = args
         .query
         .map(|query| query.trim().to_ascii_lowercase())
@@ -333,9 +424,17 @@ pub(super) fn find_repo_paths(args: FindRepoPathArgs) -> AppResult<Value> {
         .unwrap_or(FIND_DEFAULT_LIMIT)
         .clamp(1, FIND_MAX_LIMIT);
     let scan_limit = max_results.saturating_add(1);
-    let (root, start, display_path) = resolve_runtime_repo_path(args.path.as_deref())?;
+    let (root, start, display_path) =
+        resolve_runtime_repo_path(args.path.as_deref(), excluded.as_deref())?;
     let mut results = Vec::new();
-    find_repo_paths_inner(&root, &start, &query, scan_limit, &mut results)?;
+    find_repo_paths_inner(
+        &root,
+        &start,
+        excluded.as_deref(),
+        &query,
+        scan_limit,
+        &mut results,
+    )?;
     let (results, truncated) = finish_limited_results(results, max_results);
     Ok(json!({
         "query": query,
@@ -345,7 +444,8 @@ pub(super) fn find_repo_paths(args: FindRepoPathArgs) -> AppResult<Value> {
     }))
 }
 
-fn search_deki_code(args: SearchDekiCodeArgs) -> AppResult<Value> {
+fn search_deki_code(args: SearchDekiCodeArgs, excluded_dir: Option<&Path>) -> AppResult<Value> {
+    let excluded = canonical_excluded_dir(excluded_dir);
     let query = args.query.trim();
     if query.is_empty() {
         return Err(AppError::invalid_input("Search query is required"));
@@ -356,7 +456,8 @@ fn search_deki_code(args: SearchDekiCodeArgs) -> AppResult<Value> {
         .context_lines
         .unwrap_or(0)
         .min(SEARCH_MAX_CONTEXT_LINES);
-    let (root, start, display_root) = resolve_runtime_repo_path(args.path.as_deref())?;
+    let (root, start, display_root) =
+        resolve_runtime_repo_path(args.path.as_deref(), excluded.as_deref())?;
     if !start.exists() {
         return Err(AppError::not_found(format!("{display_root} was not found")));
     }
@@ -375,15 +476,14 @@ fn search_deki_code(args: SearchDekiCodeArgs) -> AppResult<Value> {
             &mut results,
         )?;
     } else {
-        search_code_dir(
-            &root,
-            &start,
-            &matcher,
-            scan_limit,
+        let search = CodeSearchParams {
+            root: &root,
+            excluded_dir: excluded.as_deref(),
+            matcher: &matcher,
+            max_results: scan_limit,
             context_lines,
-            &mut searched_files,
-            &mut results,
-        )?;
+        };
+        search_code_dir(&search, &start, &mut searched_files, &mut results)?;
     }
     let (results, truncated) = finish_limited_results(results, max_results);
 
@@ -401,8 +501,9 @@ fn read_code_file(
     path: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
+    excluded_dir: Option<&Path>,
 ) -> AppResult<Value> {
-    let (_root, target, display_path) = resolve_repo_file(path)?;
+    let (_root, target, display_path) = resolve_repo_file_excluding(path, excluded_dir)?;
     if !target.is_file() {
         return Err(AppError::not_found(format!("{display_path} was not found")));
     }
@@ -490,10 +591,40 @@ fn read_window(
     Ok(window)
 }
 
+fn canonical_excluded_dir(excluded_dir: Option<&Path>) -> Option<PathBuf> {
+    excluded_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+fn path_is_inside_excluded(path: &Path, excluded_dir: Option<&Path>) -> bool {
+    let Some(excluded) = excluded_dir else {
+        return false;
+    };
+    if path.starts_with(excluded) {
+        return true;
+    }
+    fs::canonicalize(path)
+        .ok()
+        .is_some_and(|canonical| canonical.starts_with(excluded))
+}
+
 pub(in crate::storage_commands::deki) fn resolve_repo_file(
     path: &str,
 ) -> AppResult<(PathBuf, PathBuf, String)> {
     resolve_repo_file_in(super::super::deki_repo_root()?, path)
+}
+
+fn resolve_repo_file_excluding(
+    path: &str,
+    excluded_dir: Option<&Path>,
+) -> AppResult<(PathBuf, PathBuf, String)> {
+    let excluded = canonical_excluded_dir(excluded_dir);
+    let (root, resolved, display_path) = resolve_repo_file(path)?;
+    if path_is_inside_excluded(&resolved, excluded.as_deref()) {
+        return Err(AppError::invalid_input(
+            "That path is not available to Deki-senpai",
+        ));
+    }
+    Ok((root, resolved, display_path))
 }
 
 /// [`resolve_repo_file`] against an explicit repository root.
@@ -527,7 +658,10 @@ pub(in crate::storage_commands::deki) fn resolve_repo_file_in(
     Ok((canonical_root, resolved, display_path))
 }
 
-fn resolve_runtime_repo_path(path: Option<&str>) -> AppResult<(PathBuf, PathBuf, String)> {
+fn resolve_runtime_repo_path(
+    path: Option<&str>,
+    excluded_dir: Option<&Path>,
+) -> AppResult<(PathBuf, PathBuf, String)> {
     let root = super::super::deki_repo_root()?;
     let canonical_root = fs::canonicalize(&root).unwrap_or(root);
     let path = path
@@ -544,6 +678,11 @@ fn resolve_runtime_repo_path(path: Option<&str>) -> AppResult<(PathBuf, PathBuf,
         ));
     }
     let resolved = assert_inside_dir(&canonical_root, &relative)?;
+    if path_is_inside_excluded(&resolved, excluded_dir) {
+        return Err(AppError::invalid_input(
+            "That path is not available to Deki-senpai",
+        ));
+    }
     let canonical_rel = resolved
         .strip_prefix(&canonical_root)
         .map_err(|_| AppError::invalid_input("That path is not available to Deki-senpai"))?;
@@ -556,16 +695,21 @@ fn resolve_runtime_repo_path(path: Option<&str>) -> AppResult<(PathBuf, PathBuf,
     Ok((canonical_root, resolved, display_path))
 }
 
-fn search_code_dir(
-    root: &Path,
-    dir: &Path,
-    matcher: &LineMatcher,
+struct CodeSearchParams<'a> {
+    root: &'a Path,
+    excluded_dir: Option<&'a Path>,
+    matcher: &'a LineMatcher,
     max_results: usize,
     context_lines: usize,
+}
+
+fn search_code_dir(
+    params: &CodeSearchParams<'_>,
+    dir: &Path,
     searched_files: &mut usize,
     results: &mut Vec<Value>,
 ) -> AppResult<()> {
-    if results.len() >= max_results {
+    if results.len() >= params.max_results {
         return Ok(());
     }
     let mut entries = fs::read_dir(dir)?
@@ -573,7 +717,7 @@ fn search_code_dir(
         .collect::<Vec<_>>();
     entries.sort_by_key(|entry| entry.path());
     for entry in entries {
-        if results.len() >= max_results {
+        if results.len() >= params.max_results {
             break;
         }
         let path = entry.path();
@@ -581,30 +725,22 @@ fn search_code_dir(
             Ok(value) => value,
             Err(_) => continue,
         };
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || path_is_inside_excluded(&path, params.excluded_dir) {
             continue;
         }
-        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let relative = path.strip_prefix(params.root).unwrap_or(&path);
         if is_skipped_relative_path(relative) {
             continue;
         }
         if file_type.is_dir() {
-            search_code_dir(
-                root,
-                &path,
-                matcher,
-                max_results,
-                context_lines,
-                searched_files,
-                results,
-            )?;
+            search_code_dir(params, &path, searched_files, results)?;
         } else if file_type.is_file() {
             search_code_file(
-                root,
+                params.root,
                 &path,
-                matcher,
-                max_results,
-                context_lines,
+                params.matcher,
+                params.max_results,
+                params.context_lines,
                 searched_files,
                 results,
             )?;
@@ -686,6 +822,7 @@ fn search_context(lines: &[&str], match_index: usize, context_lines: usize) -> V
 fn find_repo_paths_inner(
     root: &Path,
     dir: &Path,
+    excluded_dir: Option<&Path>,
     query_lower: &str,
     max_results: usize,
     results: &mut Vec<Value>,
@@ -709,6 +846,9 @@ fn find_repo_paths_inner(
             continue;
         }
         let path = entry.path();
+        if path_is_inside_excluded(&path, excluded_dir) {
+            continue;
+        }
         let relative = path.strip_prefix(root).unwrap_or(&path);
         if is_skipped_relative_path(relative) {
             continue;
@@ -732,7 +872,7 @@ fn find_repo_paths_inner(
             }));
         }
         if file_type.is_dir() {
-            find_repo_paths_inner(root, &path, query_lower, max_results, results)?;
+            find_repo_paths_inner(root, &path, excluded_dir, query_lower, max_results, results)?;
         }
     }
     Ok(())
@@ -801,6 +941,10 @@ fn is_skipped_relative_path(path: &Path) -> bool {
         CODE_SEARCH_SKIP_DIRS
             .iter()
             .any(|skip| segment.eq_ignore_ascii_case(skip))
+            || (segment.starts_with('.')
+                && !CODE_SEARCH_ALLOWED_DOT_SEGMENTS
+                    .iter()
+                    .any(|allowed| segment.eq_ignore_ascii_case(allowed)))
     })
 }
 

@@ -19,6 +19,36 @@ const CODEX_CLI_PATH_ENV: &str = "CODEX_CLI_PATH";
 const DEFAULT_CODEX_IMAGEGEN_MODEL: &str = "gpt-5.5";
 const CODEX_IMAGEGEN_MODEL_ENV: &str = "CODEX_IMAGEGEN_MODEL";
 
+const CODEX_SCRUBBED_ENV_VARS: &[&str] = &[
+    "ADMIN_SECRET",
+    "BASIC_AUTH_USER",
+    "BASIC_AUTH_PASS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "DE_KOI_GOOGLE_AI_PLAN_CLIENT_SECRET",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+];
+
+struct EphemeralCodexWorkspace {
+    path: PathBuf,
+}
+
+impl EphemeralCodexWorkspace {
+    fn create() -> AppResult<Self> {
+        let dir = env::temp_dir().join(format!("de-koi-codex-img-{}", marinara_core::new_id()));
+        fs::create_dir_all(&dir).map_err(AppError::io)?;
+        Ok(Self { path: dir })
+    }
+}
+
+impl Drop for EphemeralCodexWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 pub(crate) async fn generate_codex_subscription_image(
     prompt: &str,
     width: u64,
@@ -40,11 +70,23 @@ pub(crate) async fn generate_codex_subscription_image(
         negative_prompt,
         transparent_background,
     );
-    let cwd = env::current_dir().map_err(AppError::io)?;
-    let args = codex_exec_args(&cwd, request);
+    let workspace = EphemeralCodexWorkspace::create()?;
+    let args = codex_exec_args(&workspace.path, request);
+    let mut command = Command::new(codex_cli_executable());
+    command
+        .args(args)
+        .current_dir(&workspace.path)
+        .kill_on_drop(true);
+    for key in CODEX_SCRUBBED_ENV_VARS {
+        command.env_remove(key);
+    }
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x08000000);
+    }
     let output = tokio::time::timeout(
         Duration::from_secs(CODEX_IMAGEGEN_TIMEOUT_SECS),
-        Command::new(codex_cli_executable()).args(args).output(),
+        command.output(),
     )
     .await
     .map_err(|_| {

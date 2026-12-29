@@ -97,7 +97,7 @@ type DekiSurfaceProps = {
   sessionId: string | null;
   onCreateSession?: () => void | Promise<void>;
   onSessionsChanged?: () => void | Promise<void>;
-  onAssistantMessagePersisted?: (assistant: DekiMessage) => void;
+  onAssistantMessagePersisted?: (assistant: DekiMessage, sessionId: string | null) => void;
 };
 
 type SessionApprovalState = {
@@ -142,6 +142,10 @@ export function DekiSurface({
   const theme = useUIStore((state) => state.theme);
   const convoGradient = useUIStore((state) => state.convoGradient);
   const openRightPanel = useUIStore((state) => state.openRightPanel);
+  const onAssistantMessagePersistedRef = useRef(onAssistantMessagePersisted);
+  onAssistantMessagePersistedRef.current = onAssistantMessagePersisted;
+  const onSessionsChangedRef = useRef(onSessionsChanged);
+  onSessionsChangedRef.current = onSessionsChanged;
 
   const { data: rawConnections } = useConnections();
   const { data: rawPersonas } = usePersonaSummaries();
@@ -554,8 +558,8 @@ export function DekiSurface({
               setMessages(normalizeDekiMessagesForSurface(messagesWithAssistant));
               triggerHappyHop();
             }
-            onAssistantMessagePersisted?.(assistant);
-            void onSessionsChanged?.();
+            onAssistantMessagePersistedRef.current?.(assistant, params.targetSessionId);
+            void onSessionsChangedRef.current?.();
           },
           onWorkspaceEvent: (event) => {
             if (liveRunIdsRef.current[key] !== runId) return;
@@ -591,8 +595,6 @@ export function DekiSurface({
     [
       chatAccessGrants,
       isVisibleSession,
-      onAssistantMessagePersisted,
-      onSessionsChanged,
       refreshWorkspaceApprovals,
       selectedConnection,
       selectedPersona,

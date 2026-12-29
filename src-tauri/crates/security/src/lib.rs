@@ -207,6 +207,22 @@ pub fn is_local_or_reserved_ip(address: IpAddr) -> bool {
     }
 }
 
+pub fn is_link_local_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [a, b, _, _] = address.octets();
+            a == 169 && b == 254
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = embedded_ipv4(address) {
+                let [a, b, _, _] = mapped.octets();
+                return a == 169 && b == 254;
+            }
+            (address.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn is_forbidden_provider_resolved_ip(address: IpAddr, allow_private_or_reserved: bool) -> bool {
     !allow_private_or_reserved && is_local_or_reserved_ip(address)
 }
@@ -677,5 +693,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    #[test]
+    fn link_local_ip_covers_ipv4_ipv6_and_mapped_addresses() {
+        for link_local in ["169.254.169.254", "fe80::1", "::ffff:169.254.169.254"] {
+            let ip: IpAddr = link_local.parse().expect("valid IP");
+            assert!(
+                is_link_local_ip(ip),
+                "expected {link_local} to be classified as link-local"
+            );
+        }
+        for non_link_local in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "8.8.8.8",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = non_link_local.parse().expect("valid IP");
+            assert!(
+                !is_link_local_ip(ip),
+                "expected {non_link_local} not to be classified as link-local"
+            );
+        }
     }
 }

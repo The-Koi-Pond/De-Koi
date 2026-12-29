@@ -3,7 +3,7 @@ import { useUIStore } from "../../../../shared/stores/ui.store";
 // Error codes raised by provider transport (src-tauri/crates/llm) and the
 // connection checks. Their messages already name the fix; this only decides
 // whether to offer a shortcut to Connections.
-const PROVIDER_ERROR_CODE = /^(llm_|models_|connection_|openai_chatgpt_|claude_subscription_)/;
+const PROVIDER_ERROR_CODE = /^(llm_|models_|connection_|openai_chatgpt_|claude_subscription_|google_ai_plan_)/;
 
 function readCode(value: unknown): string {
   if (!value || typeof value !== "object") return "";

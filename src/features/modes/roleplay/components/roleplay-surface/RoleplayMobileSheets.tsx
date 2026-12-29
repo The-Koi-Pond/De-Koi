@@ -15,6 +15,7 @@ import {
 import { SHELL_ACCENT_STYLES, TOOLS_PANELS } from "../../../../../shared/components/mobile-shell-actions";
 import { cn } from "../../../../../shared/lib/utils";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { ChatBranchSelector, type ChatBranchSelectorHandle } from "../../../shared/chat-ui/index";
 import { ContinuityDirectorReviewEntryPoint, WorldTickEntryPoint } from "./RoleplayToolbarControls";
 
 function MobileOptionRow({
@@ -119,6 +120,9 @@ export interface RoleplayMobileMoreSheetProps {
   open: boolean;
   onClose: () => void;
   moreMenuBtnRef: RefObject<HTMLButtonElement | null>;
+  activeChatId: string;
+  activeChatName?: string | null;
+  groupId?: string | null;
   campaignName: string | null;
   hasBranches: boolean;
   connectedChatId: string | null;
@@ -144,6 +148,9 @@ export function RoleplayMobileMoreSheet({
   open,
   onClose,
   moreMenuBtnRef,
+  activeChatId,
+  activeChatName,
+  groupId,
   campaignName,
   hasBranches,
   connectedChatId,
@@ -165,6 +172,7 @@ export function RoleplayMobileMoreSheet({
   onOpenSettings,
 }: RoleplayMobileMoreSheetProps) {
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const mobileBranchSelectorRef = useRef<ChatBranchSelectorHandle>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -238,11 +246,32 @@ export function RoleplayMobileMoreSheet({
             onClick={() => runAndClose(onOpenMakeFromThis)}
           />
           {hasBranches && (
-            <MobileOptionRow
-              icon={<GitBranch size="0.875rem" aria-hidden="true" />}
-              label="Branches"
-              onClick={onToggleBranches}
-            />
+            <div className="relative">
+              <MobileOptionRow
+                icon={<GitBranch size="0.875rem" aria-hidden="true" />}
+                label="Branches"
+                onClick={() => {
+                  if (mobileBranchSelectorRef.current) {
+                    mobileBranchSelectorRef.current.toggle();
+                  } else {
+                    onToggleBranches();
+                  }
+                }}
+              />
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-0 overflow-visible">
+                <ChatBranchSelector
+                  ref={mobileBranchSelectorRef}
+                  activeChatId={activeChatId}
+                  activeChatName={activeChatName}
+                  groupId={groupId}
+                  variant="roleplay"
+                  compact
+                  triggerAriaHidden
+                  triggerTabIndex={-1}
+                  className="opacity-0"
+                />
+              </div>
+            </div>
           )}
           {connectedChatId && (
             <MobileOptionRow

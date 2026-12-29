@@ -8,8 +8,9 @@ This is the bare-metal equivalent of the Pi container pair:
 
 - `de-koi-server` runs as a local Rust API service on `127.0.0.1:8787`.
 - The built React web shell is served as static files.
-- Caddy or nginx proxies `/health` and `/api/` to `127.0.0.1:8787`.
+- Caddy or nginx proxies `/health`, `/spotify/callback`, and `/api/` to `127.0.0.1:8787`.
 - Your reverse proxy owns HTTPS and full-page auth.
+- Note: the bare-metal package omits the Node hosted generation runner (`dist-runner`), so server-side background replies (continuing when the browser tab closes), server-side texts-first polling, and Web Push notifications require the Docker container setup (`docs/pi.md` or `docs/vds.md`).
 
 Do not build De-Koi on the Pi for normal updates. Use the prebuilt
 `De-Koi-PreAlpha-pi-bare-metal-arm64-*.tar.gz` release asset.

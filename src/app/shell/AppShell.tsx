@@ -635,18 +635,20 @@ export function AppShell() {
     [markDekiSessionsRead],
   );
 
-  const handleDekiAssistantMessage = useCallback(
-    (sessionId: string | null) => {
-      if (!sessionId || (dekiOpen && activeDekiSessionId === sessionId)) return;
-      setUnreadDekiSessionIds((current) => {
-        if (current.has(sessionId)) return current;
-        const next = new Set(current);
-        next.add(sessionId);
-        return next;
-      });
-    },
-    [activeDekiSessionId, dekiOpen],
-  );
+  const dekiOpenRef = useRef(dekiOpen);
+  dekiOpenRef.current = dekiOpen;
+  const activeDekiSessionIdRef = useRef(activeDekiSessionId);
+  activeDekiSessionIdRef.current = activeDekiSessionId;
+
+  const handleDekiAssistantMessage = useCallback((sessionId: string | null) => {
+    if (!sessionId || (dekiOpenRef.current && activeDekiSessionIdRef.current === sessionId)) return;
+    setUnreadDekiSessionIds((current) => {
+      if (current.has(sessionId)) return current;
+      const next = new Set(current);
+      next.add(sessionId);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (dekiOpen) markDekiSessionRead(activeDekiSessionId);
@@ -1723,7 +1725,7 @@ export function AppShell() {
                   sessionId={activeDekiSessionId}
                   onCreateSession={createDekiSession}
                   onSessionsChanged={refreshDekiSessions}
-                  onAssistantMessagePersisted={() => handleDekiAssistantMessage(activeDekiSessionId)}
+                  onAssistantMessagePersisted={(_assistant, sessionId) => handleDekiAssistantMessage(sessionId)}
                 />
               </MountOnceWhenOpened>
               <MountOnceWhenOpened

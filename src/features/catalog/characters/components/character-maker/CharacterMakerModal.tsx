@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Loader2, Sparkles, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import type { CharacterGroup } from "../../../../../engine/contracts/types/character";
@@ -7,6 +7,7 @@ import { generateCharacterMaker } from "../../../../../engine/generation/makers"
 import { llmApi } from "../../../../../shared/api/llm-api";
 import { DekiWorkingWindow } from "../../../../../shared/components/ui/DekiWorkingWindow";
 import { Modal } from "../../../../../shared/components/ui/Modal";
+import { filterLanguageGenerationConnections } from "../../../../../shared/lib/connection-filters";
 import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import { useConnections } from "../../../connections";
@@ -22,7 +23,6 @@ import { CharacterMakerGeneratedPreview } from "../CharacterMakerGeneratedPrevie
 import { CharacterMakerFormFields } from "./CharacterMakerFormFields";
 import { buildCharacterMakerLorebookEntryPayload, buildCharacterMakerPayload } from "./character-maker-payload";
 
-const EMPTY_CONNECTIONS: ConnectionRow[] = [];
 const EMPTY_GROUPS: CharacterGroup[] = [];
 const EMPTY_LOREBOOKS: Lorebook[] = [];
 
@@ -43,7 +43,10 @@ export function CharacterMakerModal({ open, onClose }: CharacterMakerModalProps)
   const enableStreaming = useUIStore((s) => s.enableStreaming);
 
   const { data: connectionsData } = useConnections();
-  const connections = (connectionsData as ConnectionRow[] | undefined) ?? EMPTY_CONNECTIONS;
+  const connections = useMemo(
+    () => filterLanguageGenerationConnections(connectionsData as ConnectionRow[] | undefined) as ConnectionRow[],
+    [connectionsData],
+  );
   const { data: groupsData } = useCharacterGroups();
   const groups = (groupsData as CharacterGroup[] | undefined) ?? EMPTY_GROUPS;
   const { data: lorebooksData } = useLorebooks();

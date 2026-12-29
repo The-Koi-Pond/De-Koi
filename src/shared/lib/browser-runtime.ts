@@ -1,6 +1,25 @@
+type ServiceWorkerLike = {
+  scriptURL?: string;
+};
+
 type ServiceWorkerRegistrationLike = {
+  active?: ServiceWorkerLike | null;
+  waiting?: ServiceWorkerLike | null;
+  installing?: ServiceWorkerLike | null;
   unregister: () => Promise<boolean>;
 };
+
+function isPushServiceWorkerRegistration(registration: ServiceWorkerRegistrationLike): boolean {
+  const urls = [registration.active?.scriptURL, registration.waiting?.scriptURL, registration.installing?.scriptURL];
+  return urls.some((scriptUrl) => {
+    if (!scriptUrl) return false;
+    try {
+      return new URL(scriptUrl, "http://localhost").pathname.endsWith("/push-sw.js");
+    } catch {
+      return scriptUrl.endsWith("/push-sw.js");
+    }
+  });
+}
 
 type ServiceWorkerContainerLike = {
   getRegistrations: () => Promise<readonly ServiceWorkerRegistrationLike[]>;
@@ -64,7 +83,11 @@ export async function clearBrowserRuntimeCaches({
     } catch {
       registrations = [];
     }
-    await Promise.allSettled(registrations.map((registration) => registration.unregister()));
+    await Promise.allSettled(
+      registrations
+        .filter((registration) => !isPushServiceWorkerRegistration(registration))
+        .map((registration) => registration.unregister()),
+    );
   }
 
   if (cacheStorage) {

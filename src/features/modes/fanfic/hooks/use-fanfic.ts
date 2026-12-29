@@ -448,6 +448,7 @@ export function useFanficQuality(chatId: string) {
   const queryClient = useQueryClient();
   const [phase, setPhase] = useState<FanficQualityPhase | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
+  useEffect(() => () => controllerRef.current?.abort(), [chatId]);
   const refresh = () => queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
   const run = useMutation({
     meta: { handlesOwnErrors: true },

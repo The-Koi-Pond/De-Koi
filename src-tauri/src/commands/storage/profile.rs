@@ -1098,6 +1098,11 @@ fn profile_collections_import_plan(
         if collection == "extensions" {
             disable_imported_extension_rows(&mut rows);
         }
+        if collection == "agents" {
+            for row in &mut rows {
+                connection_secrets::redact_agent_row_for_export(row);
+            }
+        }
         if collection == "regex-scripts" {
             drop_unsafe_regex_scripts(&mut rows);
         }

@@ -71,12 +71,60 @@ pub(crate) fn parse_google_service_account_key(
         .filter(|value| !value.is_empty())
         .unwrap_or(GOOGLE_OAUTH_TOKEN_URL)
         .to_string();
+    validate_google_vertex_token_uri(&token_uri)?;
     Ok(Some(GoogleServiceAccountKey {
         client_email,
         private_key,
         private_key_id,
         token_uri,
     }))
+}
+
+fn validate_google_vertex_token_uri(raw: &str) -> AppResult<()> {
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        AppError::invalid_input("Google Vertex service account token_uri must be a valid HTTPS URL")
+    })?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let allowed_host = matches!(
+        host.as_str(),
+        "oauth2.googleapis.com" | "www.googleapis.com" | "accounts.google.com"
+    );
+    let valid_path = parsed.path().ends_with("/token") && !parsed.path().contains("..");
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port().is_some()
+        || !allowed_host
+        || !valid_path
+    {
+        return Err(AppError::invalid_input(
+            "Google Vertex service account token_uri must target an official Google OAuth HTTPS token endpoint",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_google_model_name(model: &str) -> AppResult<()> {
+    let trimmed = model.trim();
+    let candidate = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+    let valid = !candidate.is_empty()
+        && candidate != "."
+        && candidate != ".."
+        && !candidate.contains("..")
+        && !candidate.bytes().any(|byte| {
+            matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'%' | b':')
+                || byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::invalid_input(
+            "Google model name contains invalid URL path characters",
+        ))
+    }
 }
 
 pub(crate) fn looks_like_google_bearer_token(credential: &str) -> bool {
@@ -486,6 +534,7 @@ pub(crate) fn google_generate_body(request: &LlmRequest) -> Value {
 }
 
 pub(crate) async fn complete_google_rich(request: LlmRequest) -> AppResult<LlmCompletion> {
+    validate_google_model_name(&request.connection.model)?;
     let url = google_endpoint(&request, "generateContent", false);
     let body = google_generate_body(&request);
     log_prompt_connection_request("google.generateContent", &url, &request, &body);
@@ -558,6 +607,7 @@ pub(crate) async fn stream_google(
     request: LlmRequest,
     emit: &mut (impl FnMut(Value) -> AppResult<()> + Send),
 ) -> AppResult<()> {
+    validate_google_model_name(&request.connection.model)?;
     let url = google_endpoint(&request, "streamGenerateContent", true);
     let body = google_generate_body(&request);
     log_prompt_connection_request("google.streamGenerateContent", &url, &request, &body);
@@ -701,4 +751,65 @@ pub(crate) fn ensure_google_finish_reason_allows_complete(reason: &str) -> AppRe
         ),
         json!({ "finishReason": reason }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_google_model_name, validate_google_vertex_token_uri};
+
+    #[test]
+    fn validate_google_model_name_rejects_traversal_and_url_syntax() {
+        for good in [
+            "gemini-2.5-pro",
+            "models/gemini-2.5-flash",
+            "gemini-2.0-flash-exp",
+        ] {
+            assert!(
+                validate_google_model_name(good).is_ok(),
+                "expected model '{good}' to be accepted"
+            );
+        }
+        for bad in [
+            "",
+            "models/",
+            "../v1beta/files",
+            "models/../../secret",
+            "gemini?key=leak",
+            "gemini#frag",
+            "gemini:generateContent",
+            "a\\b",
+        ] {
+            assert!(
+                validate_google_model_name(bad).is_err(),
+                "expected model '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_google_vertex_token_uri_allows_only_official_https_token_endpoints() {
+        for good in [
+            "https://oauth2.googleapis.com/token",
+            "https://www.googleapis.com/oauth2/v4/token",
+            "https://accounts.google.com/o/oauth2/token",
+        ] {
+            assert!(
+                validate_google_vertex_token_uri(good).is_ok(),
+                "expected token_uri '{good}' to be accepted"
+            );
+        }
+        for bad in [
+            "http://oauth2.googleapis.com/token",
+            "https://evil.example/token",
+            "https://oauth2.googleapis.com:8443/token",
+            "https://oauth2.googleapis.com/other",
+            "https://oauth2.googleapis.com/token?x=1",
+            "https://user@oauth2.googleapis.com/token",
+        ] {
+            assert!(
+                validate_google_vertex_token_uri(bad).is_err(),
+                "expected token_uri '{bad}' to be rejected"
+            );
+        }
+    }
 }

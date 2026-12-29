@@ -1,5 +1,5 @@
 use super::super::{
-    game_state_snapshots, message_swipes, new_id, now_iso,
+    connection_secrets, game_state_snapshots, message_swipes, new_id, now_iso,
     shared::{
         agent_run_config_info_from_rows, materialize_message_swipe_fields, non_negative_i64_value,
         normalize_agent_run_row_fields, normalize_legacy_text_array_fields,
@@ -547,7 +547,32 @@ fn legacy_profile_import_plan(
         let processed_rows = rows.len();
         super::drop_null_profile_rows(&mut rows);
         match *collection {
-            "app-settings" => normalize_legacy_app_settings(&mut rows),
+            "app-settings" => {
+                normalize_legacy_app_settings(&mut rows);
+                rows.retain(|row| {
+                    !row.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(connection_secrets::is_reserved_app_settings_id)
+                });
+                if mode == ProfileImportMode::Commit {
+                    let existing_reserved =
+                        state
+                            .storage
+                            .list("app-settings")?
+                            .into_iter()
+                            .filter(|row| {
+                                row.get("id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(connection_secrets::is_reserved_app_settings_id)
+                            });
+                    rows.extend(existing_reserved);
+                }
+            }
+            "agents" => {
+                for row in &mut rows {
+                    connection_secrets::redact_agent_row_for_export(row);
+                }
+            }
             "regex-scripts" => super::drop_unsafe_regex_scripts(&mut rows),
             "characters" => normalize_legacy_character_data(&mut rows),
             "character-versions" if mode == ProfileImportMode::Commit => {

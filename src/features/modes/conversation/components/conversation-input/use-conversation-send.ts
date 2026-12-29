@@ -241,7 +241,8 @@ export function useConversationSend({
       illustrate: ({ forMessageId, guidance }) =>
         retryAgents(chatId, ["illustrator"], {
           forMessageId,
-          ...(guidance ? { guidance } : {}),
+          illustratorManualRequest: true,
+          ...(guidance ? { illustratorGuidance: guidance } : {}),
         }),
       characters: chatCharacters?.map((c) => ({ id: c.id, name: c.name })),
     }),
@@ -358,16 +359,20 @@ export function useConversationSend({
 
       let userMessageAccepted = false;
       try {
-        await generate({
+        const generated = await generate({
           chatId,
           connectionId: null,
-          message: processed,
+          userMessage: processed,
           ...(attachmentsSnapshot.length > 0 ? { attachments: attachmentsSnapshot } : {}),
           ...(mentioned.length > 0 ? { mentionedCharacterNames: mentioned } : {}),
           onUserMessageAccepted: () => {
             userMessageAccepted = true;
           },
         });
+        if (generated === false && !userMessageAccepted) {
+          setTextareaValue(raw, { focus: true });
+          restoreAttachments(chatId, attachmentsSnapshot);
+        }
       } catch (error) {
         if (!userMessageAccepted) {
           setTextareaValue(raw, { focus: true });

@@ -258,6 +258,18 @@ pub fn run() {
         .setup(|app| {
             let state = app::build_state(app.handle())
                 .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+            let asset_scope = app.asset_protocol_scope();
+            for default_data_root in &state.default_data_roots {
+                let backgrounds_dir = default_data_root.join("backgrounds");
+                if backgrounds_dir.is_dir() {
+                    if let Err(error) = asset_scope.allow_directory(&backgrounds_dir, true) {
+                        log::warn!(
+                            "Failed to allow built-in backgrounds asset directory '{}': {error}",
+                            backgrounds_dir.display()
+                        );
+                    }
+                }
+            }
             app.manage(state);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             center_main_window_on_primary_monitor(app);

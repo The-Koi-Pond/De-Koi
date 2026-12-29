@@ -217,6 +217,9 @@ export function worldFor(recording: Recording, scenario: Pick<Scenario, "world">
 // ── Clock ─────────────────────────────────────────────────────────────────────
 
 const realSetTimeout = globalThis.setTimeout;
+const realSetImmediate = typeof globalThis.setImmediate === "function" ? globalThis.setImmediate : null;
+const flushMacrotask = () =>
+  new Promise<void>((resolve) => (realSetImmediate ? realSetImmediate(resolve) : realSetTimeout(resolve, 0)));
 const realClearTimeout = globalThis.clearTimeout;
 const realRequestAnimationFrame = globalThis.requestAnimationFrame;
 const realCancelAnimationFrame = globalThis.cancelAnimationFrame;
@@ -544,7 +547,10 @@ export class SectionsHarness {
     process.on("unhandledRejection", this.onUnhandled);
   }
 
+  private disposed = false;
+
   private async guarded(run: () => void | Promise<void>) {
+    if (this.disposed) return;
     try {
       await act(run);
     } catch (error) {
@@ -552,11 +558,16 @@ export class SectionsHarness {
     }
   }
 
-  /** 10 rounds of `act` around a real `setTimeout(0)` plus the queued animation frames. */
+  /** 10 macrotask rounds of `act` plus queued animation frames (uses setImmediate for inner ticks on Windows). */
   async settle() {
     for (let round = 0; round < 10; round += 1) {
+      if (this.disposed) return;
       await this.guarded(async () => {
-        await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+        if (round === 0) {
+          await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+        } else {
+          await flushMacrotask();
+        }
         this.clock.runFrames();
       });
     }
@@ -582,12 +593,20 @@ export class SectionsHarness {
 
   /** Releases held ops, unmounts, empties the page and returns rejections that came after unmounting. */
   async unmount(): Promise<string[]> {
+    this.disposed = true;
     fakePresetSectionsApis.releaseAll();
-    await this.guarded(() => this.root?.unmount());
+    try {
+      await act(() => {
+        this.root?.unmount();
+      });
+    } catch (error) {
+      if (!this.renderErrors.includes(error)) this.renderErrors.push(error);
+    }
     this.host?.remove();
     document.body.replaceChildren();
     const before = this.unhandled.length;
-    for (let round = 0; round < 4; round += 1) await new Promise((resolve) => realSetTimeout(resolve, 0));
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    for (let round = 0; round < 3; round += 1) await flushMacrotask();
     const after = this.unhandled.slice(before);
     this.queryClient.clear();
     this.clock.uninstall();

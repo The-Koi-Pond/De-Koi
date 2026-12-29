@@ -4,7 +4,7 @@ import type { z } from "zod";
 import type { LlmGateway, LlmMessage } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import { resolveGenerationConnection } from "../../../generation/context";
-import { noteHelperPick, pickHelperConnection } from "../../../generation/helper-connection";
+import { loadConnectionRow, noteHelperPick, pickHelperConnection } from "../../../generation/helper-connection";
 import { chatConnectionRule, noteHelperRun, resolveHelperRoute } from "../../../generation/helper-runs";
 import { readString, type JsonRecord } from "../../../generation/runtime-records";
 import { generateStructured } from "../../../generation/structured-generation";
@@ -70,8 +70,13 @@ export async function campaignPlanningConnection(
     chatConnectionId?: unknown;
   },
 ): Promise<string> {
+  let planningConnectionId = input.planningConnectionId?.trim() || null;
+  if (input.job === "replan" && planningConnectionId) {
+    const existing = await loadConnectionRow(storage, planningConnectionId).catch(() => null);
+    if (!existing) planningConnectionId = null;
+  }
   const pickInput = {
-    connectionId: input.planningConnectionId,
+    connectionId: planningConnectionId,
     job: input.job,
     chatId: input.chatId,
     missing: NO_CONNECTION,

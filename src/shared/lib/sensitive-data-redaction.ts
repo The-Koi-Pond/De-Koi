@@ -18,10 +18,12 @@ function sensitiveKey(key: string): boolean {
     normalized === "accesstoken" ||
     normalized === "refreshtoken" ||
     normalized === "adminsecret" ||
+    normalized === "webhookurl" ||
     normalized.endsWith("apikey") ||
     normalized.endsWith("password") ||
     normalized.endsWith("secret") ||
-    normalized.endsWith("token")
+    normalized.endsWith("token") ||
+    normalized.endsWith("webhookurl")
   );
 }
 
@@ -45,6 +47,9 @@ function redactUrl(value: string): string | null {
     const url = new URL(value);
     url.username = "";
     url.password = "";
+    if (/^\/api\/webhooks\/[^/]+\/[^/]+/i.test(url.pathname)) {
+      url.pathname = "/api/webhooks/[redacted]/[redacted]";
+    }
     for (const key of Array.from(url.searchParams.keys())) {
       if (sensitiveUrlParam(key)) {
         url.searchParams.set(key, SECRET_REPLACEMENT);
@@ -54,6 +59,10 @@ function redactUrl(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+function redactEmbeddedUrls(value: string): string {
+  return value.replace(/https?:\/\/[^\s"'<>|)}\]]+/gi, (match) => redactUrl(match) ?? match);
 }
 
 function looksLikeEncodedBlob(value: string): boolean {
@@ -74,10 +83,20 @@ function redactStack(value: string): string {
 }
 
 function redactInlineSecrets(value: string): string {
-  return value.replace(
-    /\b(api[_-]?key|authorization|password|secret|token)\s*[:=]\s*[^\s,;]+/gi,
-    (_match, key: string) => `${key}=${SECRET_REPLACEMENT}`,
-  );
+  return value
+    .replace(/\b(authorization)\s*[:=]\s*(bearer|basic)\s+[^\s,;]+/gi, (_match, key: string, scheme: string) => {
+      return `${key}=${scheme} ${SECRET_REPLACEMENT}`;
+    })
+    .replace(/\b(bearer)\s+[A-Za-z0-9._~+/=-]{12,}/gi, (_match, scheme: string) => `${scheme} ${SECRET_REPLACEMENT}`)
+    .replace(
+      /\b(api[_-]?key|authorization|password|secret|token)\s*[:=]\s*[^\s,;]+/gi,
+      (_match, key: string) => `${key}=${SECRET_REPLACEMENT}`,
+    )
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,})\b/g,
+      SECRET_REPLACEMENT,
+    )
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, SECRET_REPLACEMENT);
 }
 
 function redactString(value: string, key?: string): string {
@@ -86,7 +105,7 @@ function redactString(value: string, key?: string): string {
   if (url) return url;
   if (looksLikeEncodedBlob(value)) return ENCODED_REPLACEMENT;
 
-  let next = redactInlineSecrets(redactLocalPaths(value));
+  let next = redactInlineSecrets(redactEmbeddedUrls(redactLocalPaths(value)));
   if (key?.toLowerCase() === "stack") {
     next = redactStack(next);
   }

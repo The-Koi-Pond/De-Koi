@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Loader2, Wand2 } from "lucide-react";
 import type { Lorebook } from "../../../../../../engine/contracts/types/lorebook";
@@ -7,6 +7,7 @@ import { llmApi } from "../../../../../../shared/api/llm-api";
 import { storageApi } from "../../../../../../shared/api/storage-api";
 import { DekiWorkingWindow } from "../../../../../../shared/components/ui/DekiWorkingWindow";
 import { Modal } from "../../../../../../shared/components/ui/Modal";
+import { filterLanguageGenerationConnections } from "../../../../../../shared/lib/connection-filters";
 import { toUserMessage } from "../../../../../../shared/lib/error-message";
 import { useUIStore } from "../../../../../../shared/stores/ui.store";
 import { useConnections, type ConnectionSummary } from "../../../../connections";
@@ -25,7 +26,6 @@ import {
   type GeneratedLorebookPayload,
 } from "./lorebook-maker-helpers";
 
-const EMPTY_CONNECTIONS: ConnectionSummary[] = [];
 const EMPTY_LOREBOOKS: Lorebook[] = [];
 
 function isAbortError(error: unknown): boolean {
@@ -46,7 +46,10 @@ export function LorebookMakerModal({ open, onClose }: LorebookMakerModalProps) {
   const enableStreaming = useUIStore((s) => s.enableStreaming);
 
   const { data: connectionsData } = useConnections();
-  const connections = connectionsData ?? EMPTY_CONNECTIONS;
+  const connections = useMemo(
+    () => filterLanguageGenerationConnections(connectionsData) as ConnectionSummary[],
+    [connectionsData],
+  );
   const { data: lorebooksData } = useLorebooks();
   const lorebooks = lorebooksData ?? EMPTY_LOREBOOKS;
   const createLorebook = useCreateLorebook();

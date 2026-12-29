@@ -35,7 +35,7 @@ import type {
 } from "../../types";
 import { hasGenerationReplayDetails } from "../GenerationReplayDetailsModal";
 import { formatGenerationDuration, formatGenerationLabel, formatMessageTime } from "./chat-message-generation";
-import { renderMessageContent } from "./chat-message-html";
+import { hasMeaningfulHtmlTag, renderMessageContent } from "./chat-message-html";
 import { ConversationMessageView } from "./ConversationMessageView";
 import {
   HiddenFromAIBadge,
@@ -358,6 +358,8 @@ function ChatMessageInner({
     scopedRegexMode,
   ]);
 
+  const isHtmlContent = useMemo(() => !isSystem && hasMeaningfulHtmlTag(processedText), [isSystem, processedText]);
+
   const renderedContent = useMemo(
     () => (isSystem ? null : renderMessageContent(processedText, message.id, ui.quoteFormat, isStreaming)),
     [isStreaming, isSystem, message.id, processedText, ui.quoteFormat],
@@ -565,12 +567,14 @@ function ChatMessageInner({
   const contentStyle = useMemo<CSSProperties>(() => {
     const style: CSSProperties = {
       fontSize: `${ui.chatFontSize}px`,
+      lineHeight: 1.5,
     };
     if (ui.chatFontColor) {
       style.color = ui.chatFontColor;
     }
     if (ui.textStrokeWidth > 0) {
       style.WebkitTextStroke = `${ui.textStrokeWidth}px ${ui.textStrokeColor || "#000000"}`;
+      style.paintOrder = "stroke fill";
     }
     return style;
   }, [ui.chatFontColor, ui.chatFontSize, ui.textStrokeColor, ui.textStrokeWidth]);
@@ -622,7 +626,8 @@ function ChatMessageInner({
       <RoleplayNarratorView
         messageId={message.id}
         renderedContent={renderedContent}
-        chatFontSize={ui.chatFontSize}
+        isHtmlContent={isHtmlContent}
+        contentStyle={contentStyle}
         genLabel={genLabel}
         hiddenFromAIHeader={hiddenFromAIHeader}
         isHiddenCollapsed={isHiddenCollapsed}
@@ -673,6 +678,7 @@ function ChatMessageInner({
     thinking,
     hiddenFromAIHeader,
     contentStyle,
+    isHtmlContent,
     renderedContent,
     contentToCopy: message.content,
     quoteFormat: ui.quoteFormat,

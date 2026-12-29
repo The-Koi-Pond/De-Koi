@@ -2189,19 +2189,23 @@ fn owned_chat_ids(state: &AppState, owner_chat_id: &str) -> AppResult<Vec<String
 
 /// Background work queued per chat (memory jobs, Director refreshes). Once the chat is gone these jobs can only fail against its
 /// missing messages, and every worker pass re-reads the whole collection.
-const CHAT_SCOPED_MEMORY_JOB_COLLECTIONS: [&str; 3] = [
+const CHAT_SCOPED_MEMORY_JOB_COLLECTIONS: [&str; 4] = [
     "memory-capture-jobs",
     "memory-maintenance-jobs",
     "background-jobs",
+    "story-consolidation-jobs",
 ];
 
 fn memory_job_chat_id(job: &Value) -> Option<&str> {
-    job.get("chatId").and_then(Value::as_str).or_else(|| {
-        let scope = job.get("target")?.get("scope")?;
-        (scope.get("kind").and_then(Value::as_str) == Some("chat"))
-            .then(|| scope.get("id").and_then(Value::as_str))
-            .flatten()
-    })
+    job.get("chatId")
+        .and_then(Value::as_str)
+        .or_else(|| job.get("ownerChatId").and_then(Value::as_str))
+        .or_else(|| {
+            let scope = job.get("target")?.get("scope")?;
+            (scope.get("kind").and_then(Value::as_str) == Some("chat"))
+                .then(|| scope.get("id").and_then(Value::as_str))
+                .flatten()
+        })
 }
 
 fn delete_memory_jobs_for_chats(
@@ -2248,6 +2252,13 @@ fn delete_gallery_for_chats(state: &AppState, chat_ids: &HashSet<String>) -> App
             .and_then(Value::as_str)
             .is_some_and(|chat_id| chat_ids.contains(chat_id))
     }) {
+        if let Some(filename) = row.get("filename").and_then(Value::as_str) {
+            super::managed_thumbnails::remove_managed_thumbnail_files(
+                state,
+                super::managed_thumbnails::ManagedThumbnailKind::Gallery,
+                filename,
+            );
+        }
         remove_managed_record_file(state, "gallery", row, "filePath", "filename");
     }
     for chat_id in chat_ids {

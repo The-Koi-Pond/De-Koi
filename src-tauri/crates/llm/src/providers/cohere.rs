@@ -218,7 +218,6 @@ pub(crate) async fn stream_cohere(
 pub(crate) fn cohere_delta_text(value: &Value) -> Option<String> {
     value
         .pointer("/delta/message/content/text")
-        .or_else(|| value.pointer("/delta/message/content/thinking"))
         .or_else(|| value.pointer("/delta/message/content"))
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -295,11 +294,19 @@ pub(crate) fn process_cohere_sse_block(
     let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
     match event_type {
         "content-delta" => {
-            if value
+            let is_thinking = value
                 .pointer("/delta/message/content/type")
                 .and_then(Value::as_str)
                 == Some("thinking")
-            {
+                || value
+                    .pointer("/delta/message/content/thinking")
+                    .and_then(Value::as_str)
+                    .is_some()
+                || value
+                    .pointer("/delta/message/thinking")
+                    .and_then(Value::as_str)
+                    .is_some();
+            if is_thinking {
                 if let Some(thinking) =
                     cohere_event_thinking_text(&value).filter(|text| !text.is_empty())
                 {

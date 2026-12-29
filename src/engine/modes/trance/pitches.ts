@@ -29,7 +29,8 @@ import {
   type TranceCharacterCard,
   type TrancePersonaCard,
 } from "./prompts";
-import { loadChosenTrancePersona } from "./script";
+import { loadChosenTrancePersona, toTranceCharacterCard } from "./script";
+import { normalizeTranceCharacterIds } from "./session";
 import { loadTranceSourceContext, renderTranceSource, type TranceSourceContext } from "./source";
 import {
   TRANCE_CATEGORY_LABELS,
@@ -270,21 +271,10 @@ export async function suggestTrancePitches(
 ): Promise<TrancePitch[]> {
   const connectionId = input.connectionId.trim();
   if (!connectionId) throw userFacingError(TRANCE_PITCH_NO_CONNECTION);
-  const requestedIds = Array.from(
-    new Set(
-      (input.characterIds?.length ? input.characterIds : [input.characterId]).map((id) => id.trim()).filter(Boolean),
-    ),
-  );
+  const requestedIds = normalizeTranceCharacterIds(input.characterIds, input.characterId);
   const characters = await loadCharacters(deps.storage, { characterIds: requestedIds });
   if (characters.length === 0) throw userFacingError(TRANCE_PITCH_NO_CHARACTER);
-  const cards: TranceCharacterCard[] = characters.map((character) => ({
-    name: character.name,
-    description: character.description,
-    personality: character.personality,
-    scenario: character.scenario,
-    mesExample: character.mesExample,
-    systemPrompt: character.systemPrompt,
-  }));
+  const cards: TranceCharacterCard[] = characters.map(toTranceCharacterCard);
   const sourceChatId = input.sourceChatId?.trim() || null;
   const maxTokens = sourceChatId ? SOURCE_REPLY_TOKENS : REPLY_TOKENS;
   const [source, lore, persona] = await Promise.all([
@@ -310,6 +300,7 @@ export async function suggestTrancePitches(
   ]);
   const messages = buildTrancePitchMessages(input, cards, source, lore, persona);
   for (let attempt = 0; ; attempt += 1) {
+    signal?.throwIfAborted();
     const raw = await untilAborted(
       deps.llm.complete({ connectionId, messages, parameters: { maxTokens, temperature: 1 } }, signal, {
         cancelOnAbort: true,

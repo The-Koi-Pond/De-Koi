@@ -37,5 +37,5 @@ export const lorebookCommandApi = {
       "lorebook",
     ),
   vectorize: <T = unknown>(id: string, body: LorebookVectorizeInput) =>
-    invokeTauri<T>("lorebook_vectorize", { id, body }),
+    invokeTauri<T>("lorebook_vectorize", { id, body }, { timeoutMs: null }),
 };

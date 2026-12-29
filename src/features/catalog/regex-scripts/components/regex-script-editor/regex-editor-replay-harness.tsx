@@ -139,6 +139,8 @@ export class EditorHarness {
     process.on("unhandledRejection", this.onUnhandled);
   }
 
+  private disposed = false;
+
   async mount() {
     this.host = document.createElement("div");
     document.body.appendChild(this.host);
@@ -154,6 +156,7 @@ export class EditorHarness {
   }
 
   async unmount() {
+    this.disposed = true;
     act(() => this.root?.unmount());
     this.host?.remove();
     this.queryClient.clear();
@@ -270,12 +273,14 @@ export class EditorHarness {
 
   /** Runs a step and returns what the recorder would have recorded after it. */
   async record(step: Step): Promise<StepResult> {
+    if (this.disposed) return { step, error: "Harness was unmounted" };
     try {
       await this.run(step);
     } catch (error) {
       if (error instanceof ControlNotFound) return { step, error: error.message };
       throw error;
     }
+    if (this.disposed) return { step, error: "Harness was unmounted" };
     return { step, ...this.snapshot() };
   }
 
@@ -325,10 +330,17 @@ export class EditorHarness {
   }
 }
 
+const flushMacrotask = () =>
+  new Promise<void>((resolve) => (typeof setImmediate === "function" ? setImmediate(resolve) : setTimeout(resolve, 0)));
+
 /** Lets queries, mutations and React Query's batched notifications finish. */
 export async function settle() {
   await act(async () => {
-    for (let turn = 0; turn < 10; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let wave = 0; wave < 3; wave += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await flushMacrotask();
+      await flushMacrotask();
+    }
   });
 }
 

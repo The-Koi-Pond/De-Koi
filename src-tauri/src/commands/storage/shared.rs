@@ -132,9 +132,6 @@ pub(crate) async fn validate_provider_url_resolution(
     allow_private_or_reserved: bool,
     allow_flag: &str,
 ) -> AppResult<Option<Vec<std::net::SocketAddr>>> {
-    if allow_private_or_reserved {
-        return Ok(None);
-    }
     let Some(host) = url.host_str() else {
         return Err(provider_url_not_allowed_error(url.as_str(), allow_flag));
     };
@@ -147,7 +144,11 @@ pub(crate) async fn validate_provider_url_resolution(
         .unwrap_or(host)
         .parse::<std::net::IpAddr>()
     {
-        if marinara_security::is_forbidden_provider_resolved_ip(address, allow_private_or_reserved)
+        if marinara_security::is_link_local_ip(address)
+            || marinara_security::is_forbidden_provider_resolved_ip(
+                address,
+                allow_private_or_reserved,
+            )
         {
             return Err(provider_url_not_allowed_error(url.as_str(), allow_flag));
         }
@@ -171,10 +172,11 @@ pub(crate) async fn validate_provider_url_resolution(
         )));
     }
     if addresses.iter().any(|address| {
-        marinara_security::is_forbidden_provider_resolved_ip(
-            address.ip(),
-            allow_private_or_reserved,
-        )
+        marinara_security::is_link_local_ip(address.ip())
+            || marinara_security::is_forbidden_provider_resolved_ip(
+                address.ip(),
+                allow_private_or_reserved,
+            )
     }) {
         return Err(provider_url_not_allowed_error(url.as_str(), allow_flag));
     }

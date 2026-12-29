@@ -32,23 +32,33 @@ export interface TranceShareFile {
   version: typeof TRANCE_SHARE_VERSION;
   exportedAt: string;
   guideName: string;
+  /** Individual cast names when a script includes multiple characters. */
+  guideNames?: string[];
   request: TranceRequest;
   script: Pick<TranceScript, "beats" | "lines" | "exits" | "createdAt">;
 }
 
 export interface SharedTrance {
   guideName: string;
+  guideNames?: string[];
   request: TranceRequest;
   script: TranceScript;
 }
 
-export function buildTranceShare(state: TranceState, guideName: string, now: Date): TranceShareFile {
+export function buildTranceShare(
+  state: TranceState,
+  guideName: string,
+  now: Date,
+  guideNames?: readonly string[],
+): TranceShareFile {
   if (!state.script) throw new TranceShareError("This session hasn't been written yet, so there's nothing to share.");
+  const cleanedGuideNames = (guideNames ?? []).map((name) => name.trim().slice(0, 120)).filter(Boolean);
   return {
     type: TRANCE_SHARE_TYPE,
     version: TRANCE_SHARE_VERSION,
     exportedAt: now.toISOString(),
     guideName: guideName.trim(),
+    ...(cleanedGuideNames.length > 1 ? { guideNames: cleanedGuideNames } : {}),
     // What the sharer's own chat held stays private; the script already carries what it drew on.
     request: { ...state.request, moods: [], moodNote: "", basis: "" },
     script: {
@@ -62,7 +72,7 @@ export function buildTranceShare(state: TranceState, guideName: string, now: Dat
 
 /** "Jester - Stage Fright.trance.json": the guide and the session's title when it has one. */
 export function tranceShareFilename(share: TranceShareFile): string {
-  const title = share.request.pitch?.title ?? "Trance";
+  const title = share.request.pitch?.title ?? "Script";
   const base = [share.guideName, title]
     .filter(Boolean)
     .join(" - ")
@@ -71,7 +81,7 @@ export function tranceShareFilename(share: TranceShareFile): string {
     .join("")
     .replace(/[<>:"/\\|?*]+/g, "_")
     .trim();
-  return `${base || "Trance"}.trance.json`;
+  return `${base || "Script"}.trance.json`;
 }
 
 /** Reads a shared session file. Throws a message meant for the person when the file isn't one. */
@@ -85,24 +95,62 @@ export function parseTranceShare(value: unknown): SharedTrance {
   const script = normalizeTranceScript({ ...parseRecord(value.script), connectionId: null });
   if (!script) throw new TranceShareError("That shared script has no lines to play.");
   const request = { ...normalizeTranceRequest(value.request), moods: [], moodNote: "", basis: "" };
-  return { guideName: readString(value.guideName).trim().slice(0, 120), request, script };
+  const guideNames = Array.isArray(value.guideNames)
+    ? value.guideNames.map((entry) => readString(entry).trim().slice(0, 120)).filter(Boolean)
+    : [];
+  return {
+    guideName: readString(value.guideName).trim().slice(0, 120),
+    ...(guideNames.length > 0 ? { guideNames } : {}),
+    request,
+    script,
+  };
 }
 
-/** The library card with the guide's exact name (ignoring case), so its voice and colors come along. */
-async function findGuideCharacter(storage: StorageGateway, guideName: string): Promise<string | null> {
-  const wanted = guideName.trim().toLowerCase();
-  if (!wanted) return null;
+/** Library cards matching the script's guide(s) by exact name (case-insensitive), preserving order. */
+async function findGuideCharacters(
+  storage: StorageGateway,
+  guideName: string,
+  guideNames?: readonly string[],
+): Promise<string[]> {
   const rows = await storage.list<Record<string, unknown>>("characters", {
     fields: ["id", "data"],
     fieldSelections: { data: ["name"] },
   });
-  const match = rows.find((row) => readString(parseRecord(row.data).name).trim().toLowerCase() === wanted);
-  return match ? readString(match.id) || null : null;
+  const byLowerName = new Map<string, string>();
+  for (const row of rows) {
+    const id = readString(row.id);
+    const name = readString(parseRecord(row.data).name).trim().toLowerCase();
+    if (id && name && !byLowerName.has(name)) byLowerName.set(name, id);
+  }
+  const matchNames = (names: readonly string[]) => {
+    const matched: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of names) {
+      const id = byLowerName.get(raw.trim().toLowerCase());
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        matched.push(id);
+      }
+    }
+    return matched;
+  };
+  if (guideNames && guideNames.length > 0) {
+    const matched = matchNames(guideNames);
+    if (matched.length > 0) return matched;
+  }
+  const exact = guideName.trim() ? matchNames([guideName]) : [];
+  if (exact.length > 0) return exact;
+  // Legacy multi-character share formatted as "A & B" or "A, B & C".
+  const split = guideName
+    .split(/\s*,\s*|\s+&\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return split.length > 1 ? matchNames(split) : [];
 }
 
 /**
- * Puts a shared session into an empty trance chat, ready to play. A card in this library with the guide's name
- * becomes the chat's character; otherwise the chat has none and shows the guide's name.
+ * Puts a shared session into an empty trance chat, ready to play. Matching cards in this library
+ * become the chat's characters; otherwise the chat has none and shows the guide's name.
  */
 export async function openSharedTrance(
   storage: StorageGateway,
@@ -115,7 +163,7 @@ export async function openSharedTrance(
   if (readTranceState(parseRecord(chat.metadata))) {
     throw new TranceShareError("This script already has settings. Start a new script to open a shared one.");
   }
-  const characterId = await findGuideCharacter(storage, shared.guideName);
+  const characterIds = await findGuideCharacters(storage, shared.guideName, shared.guideNames);
   const state: TranceState = {
     version: 1,
     request: shared.request,
@@ -124,7 +172,7 @@ export async function openSharedTrance(
     ...(shared.guideName ? { guideName: shared.guideName } : {}),
   };
   await storage.update("chats", chatId, {
-    characterIds: characterId ? [characterId] : [],
+    characterIds,
     ...(shared.guideName && isAppMadeTranceName(readString(chat.name)) ? { name: `${shared.guideName} - Script` } : {}),
   });
   await storage.patchChatMetadata(chatId, { trance: state });

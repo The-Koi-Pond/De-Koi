@@ -1128,6 +1128,17 @@ pub(crate) fn process_openai_sse_block(
             provider_unreadable_reply_message(error),
         )
     })?;
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let redacted = redact_sensitive_json(error.clone());
+        return Err(AppError::with_details(
+            "llm_provider_error",
+            provider_stream_error_message(
+                "The provider",
+                provider_error_text(&redacted).as_deref(),
+            ),
+            redacted,
+        ));
+    }
     if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
         emit(json!({ "type": "usage", "data": usage }))?;
     }
@@ -1152,6 +1163,12 @@ pub(crate) fn process_openai_sse_block(
             .and_then(Value::as_str)
             .filter(|reason| !reason.is_empty())
         {
+            if reason.eq_ignore_ascii_case("error") {
+                return Err(AppError::new(
+                    "llm_provider_error",
+                    provider_stream_error_message("The provider", None),
+                ));
+            }
             emit(json!({
                 "type": "provider_metadata",
                 "data": { "finishReason": reason },

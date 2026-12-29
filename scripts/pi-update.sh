@@ -4,7 +4,7 @@ set -eu
 compose_file="${DE_KOI_PI_COMPOSE_FILE:-docker-compose.pi.yml}"
 trusted_lan_file="${DE_KOI_PI_TRUSTED_LAN_COMPOSE_FILE:-docker-compose.pi.trusted-lan.yml}"
 env_file="${DE_KOI_PI_ENV_FILE:-}"
-url="${DE_KOI_PI_HEALTH_URL:-http://127.0.0.1:7860/}"
+url="${DE_KOI_PI_HEALTH_URL:-http://127.0.0.1:7860/health}"
 extra_compose_files="${DE_KOI_PI_EXTRA_COMPOSE_FILES:-}"
 trusted_lan=false
 
@@ -79,7 +79,20 @@ echo "Post-update: verifying the running De-Koi Pi image batch..."
 DE_KOI_PI_CHECK_CURRENT_ONLY=1 node scripts/pi-image-guard.mjs
 
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSI "$url" >/dev/null
+  healthy=false
+  attempt=1
+  while [ "$attempt" -le 15 ]; do
+    if curl -fsSI "$url" >/dev/null; then
+      healthy=true
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+  if [ "$healthy" != true ]; then
+    echo "De-Koi failed health check at $url after 15 attempts. Previous Pi images were retained." >&2
+    exit 1
+  fi
   echo "De-Koi is reachable at $url"
   if ! node scripts/pi-image-cleanup.mjs cleanup "$previous_pi_image_ids"; then
     echo "WARNING: Previous Pi images were retained because exact cleanup could not be proven safe." >&2

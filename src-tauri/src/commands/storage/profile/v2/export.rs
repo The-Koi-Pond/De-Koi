@@ -150,6 +150,7 @@ fn export_profile_v2_artifact_with_options(
             });
             Ok(())
         })?;
+        asset_rows.sort_by(|left, right| left.path.cmp(&right.path));
 
         let index_bytes = serde_json::to_vec(&asset_rows)?;
         zip.start_file("assets/index.json", zip_options())

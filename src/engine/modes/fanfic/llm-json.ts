@@ -3,7 +3,7 @@
 // ──────────────────────────────────────────────
 import type { LlmGateway, LlmMessage } from "../../capabilities/llm";
 import { extractLeadingThinkingBlocks } from "../../generation-core/llm/inline-thinking";
-import { isRecord, type JsonRecord } from "../../generation/runtime-records";
+import { isRecord, readString, type JsonRecord } from "../../generation/runtime-records";
 import { parseGameJsonish } from "../../shared/parsing-jsonish";
 import { untilAborted } from "../../shared/until-aborted";
 
@@ -97,6 +97,7 @@ export async function completeFanficJson<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
+    signal?.throwIfAborted();
     const raw = await untilAborted(
       llm.complete(
         {
@@ -117,4 +118,85 @@ export async function completeFanficJson<T>(
 }
 
 export const FANFIC_NO_CONNECTION = "Pick a connection for this fic first.";
+
+/** Strips surrounding straight or curly quotes from a quoted passage. */
+export function stripFanficQuotes(text: string): string {
+  return text
+    .trim()
+    .replace(/^["“”]+|["“”]+$/g, "")
+    .trim();
+}
+
+export interface FanficTextFix {
+  find: string;
+  replace: string;
+}
+
+/** Parses an optional `{ find, replace }` suggestion from a check reply. */
+export function readFanficFix(value: unknown): FanficTextFix | null {
+  if (!isRecord(value)) return null;
+  const find = readString(value.find).trim();
+  const replace = readString(value.replace).trim();
+  if (!find || find === replace) return null;
+  return { find: find.slice(0, 1200), replace: replace.slice(0, 1600) };
+}
+
+export interface FanficVerdictResult {
+  confirmed: Set<number>;
+  sameAs: Map<number, number>;
+}
+
+/**
+ * Parses a second-read verdict reply where every note 1..noteCount must receive a boolean ruling under `rulingField`
+ * and an optional `sameAs` back-reference to an earlier note.
+ */
+export function parseFanficVerdicts(
+  raw: string,
+  noteCount: number,
+  rulingField: string,
+  onError: (detail: string) => Error,
+): FanficVerdictResult {
+  const parsed = parseFanficJsonReply(raw);
+  if (!parsed || !Array.isArray(parsed.verdicts)) throw onError("no verdicts list");
+  const confirmed = new Set<number>();
+  const sameAs = new Map<number, number>();
+  const ruled = new Set<number>();
+  for (const verdict of parsed.verdicts) {
+    if (!isRecord(verdict) || typeof verdict[rulingField] !== "boolean") {
+      throw onError("a verdict has no ruling");
+    }
+    const note = Number(verdict.note);
+    if (!Number.isInteger(note) || note < 1 || note > noteCount || ruled.has(note)) {
+      throw onError("a verdict names no note, or one twice");
+    }
+    ruled.add(note);
+    if (verdict[rulingField]) confirmed.add(note);
+    const earlier = Number(verdict.sameAs);
+    if (Number.isInteger(earlier) && earlier >= 1 && earlier < note) sameAs.set(note, earlier);
+  }
+  if (ruled.size !== noteCount) throw onError("not every note was ruled on");
+  return { confirmed, sameAs };
+}
+
+/** Keeps confirmed items and folds `sameAs` duplicates into earlier confirmed items. */
+export function resolveConfirmedFanficVerdicts<T>(
+  items: readonly T[],
+  verdicts: FanficVerdictResult,
+  onMerge?: (kept: T, duplicate: T) => void,
+): { confirmed: T[]; merged: number } {
+  const confirmed: T[] = [];
+  let merged = 0;
+  items.forEach((item, index) => {
+    const note = index + 1;
+    if (!verdicts.confirmed.has(note)) return;
+    const earlier = verdicts.sameAs.get(note);
+    if (earlier !== undefined && verdicts.confirmed.has(earlier)) {
+      merged += 1;
+      onMerge?.(items[earlier - 1]!, item);
+      return;
+    }
+    confirmed.push(item);
+  });
+  return { confirmed, merged };
+}
 export const FANFIC_CONNECTION_GONE = "That connection no longer exists. Pick another connection for this fic.";

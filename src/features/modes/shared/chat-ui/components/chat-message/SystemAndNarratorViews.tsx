@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactNode } from "react";
+import type { CSSProperties, MouseEvent, ReactNode } from "react";
 import { Check, Trash2 } from "lucide-react";
 import { cn } from "../../../../../../shared/lib/utils";
 
@@ -54,7 +54,8 @@ export function SystemMessageView({
 interface RoleplayNarratorViewProps {
   messageId: string;
   renderedContent: ReactNode;
-  chatFontSize: number;
+  isHtmlContent: boolean;
+  contentStyle: CSSProperties;
   genLabel: string | null;
   hiddenFromAIHeader: ReactNode;
   isHiddenCollapsed: boolean;
@@ -68,7 +69,8 @@ interface RoleplayNarratorViewProps {
 export function RoleplayNarratorView({
   messageId,
   renderedContent,
-  chatFontSize,
+  isHtmlContent,
+  contentStyle,
   genLabel,
   hiddenFromAIHeader,
   isHiddenCollapsed,
@@ -130,7 +132,10 @@ export function RoleplayNarratorView({
         </div>
 
         {!isHiddenCollapsed && (
-          <div className="mari-message-content italic leading-relaxed" style={{ fontSize: `${chatFontSize}px` }}>
+          <div
+            className={cn("mari-message-content break-words italic", !isHtmlContent && "whitespace-pre-wrap")}
+            style={contentStyle}
+          >
             {renderedContent}
           </div>
         )}

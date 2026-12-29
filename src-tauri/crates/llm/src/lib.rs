@@ -2029,15 +2029,20 @@ fn openai_chatgpt_auth_metadata(auth_json: &Value, access_token: &str) -> ChatGp
     }
 }
 
-async fn load_openai_chatgpt_auth() -> AppResult<ChatGptAuth> {
-    let path = codex_auth_file_path();
-    let raw = fs::read_to_string(&path).map_err(|error| {
+static OPENAI_CHATGPT_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn openai_chatgpt_refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    OPENAI_CHATGPT_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn read_openai_chatgpt_auth_file(path: &Path) -> AppResult<(Value, String)> {
+    let raw = fs::read_to_string(path).map_err(|error| {
         AppError::new(
             "openai_chatgpt_auth_missing",
             openai_chatgpt_auth_missing_message(&error),
         )
     })?;
-    let mut auth_json: Value = serde_json::from_str(&raw)
+    let auth_json: Value = serde_json::from_str(&raw)
         .map_err(|error| AppError::new("openai_chatgpt_auth_error", error.to_string()))?;
     let tokens = auth_json
         .get("tokens")
@@ -2048,31 +2053,46 @@ async fn load_openai_chatgpt_auth() -> AppResult<ChatGptAuth> {
                 "Codex auth is not ChatGPT OAuth. Run `codex login`.",
             )
         })?;
-    let mut access_token = string_value(tokens.get("access_token")).ok_or_else(|| {
+    let access_token = string_value(tokens.get("access_token")).ok_or_else(|| {
         AppError::new(
             "openai_chatgpt_auth_error",
             "Codex ChatGPT auth does not contain an access token. Run `codex login`.",
         )
     })?;
-    let should_refresh = openai_chatgpt_auth_should_refresh(&auth_json, &access_token);
-    if should_refresh {
-        let tokens = auth_json
-            .get_mut("tokens")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                AppError::new(
-                    "openai_chatgpt_auth_error",
-                    "Codex auth is not ChatGPT OAuth. Run `codex login`.",
-                )
-            })?;
-        let refresh_token = string_value(tokens.get("refresh_token"))
-            .ok_or_else(openai_chatgpt_refresh_token_error)?;
-        let refreshed = refresh_openai_chatgpt_auth(&refresh_token).await?;
-        if let Some(next_access_token) = apply_openai_chatgpt_refreshed_tokens(tokens, &refreshed) {
-            access_token = next_access_token;
+    Ok((auth_json, access_token))
+}
+
+async fn load_openai_chatgpt_auth() -> AppResult<ChatGptAuth> {
+    let path = codex_auth_file_path();
+    let (mut auth_json, mut access_token) = read_openai_chatgpt_auth_file(&path)?;
+    if openai_chatgpt_auth_should_refresh(&auth_json, &access_token) {
+        let _guard = openai_chatgpt_refresh_lock().lock().await;
+        // Re-read inside the single-flight lock so concurrent callers reuse a
+        // refresh completed while they were waiting instead of reusing a rotated token.
+        let (latest_json, latest_token) = read_openai_chatgpt_auth_file(&path)?;
+        auth_json = latest_json;
+        access_token = latest_token;
+        if openai_chatgpt_auth_should_refresh(&auth_json, &access_token) {
+            let tokens = auth_json
+                .get_mut("tokens")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    AppError::new(
+                        "openai_chatgpt_auth_error",
+                        "Codex auth is not ChatGPT OAuth. Run `codex login`.",
+                    )
+                })?;
+            let refresh_token = string_value(tokens.get("refresh_token"))
+                .ok_or_else(openai_chatgpt_refresh_token_error)?;
+            let refreshed = refresh_openai_chatgpt_auth(&refresh_token).await?;
+            if let Some(next_access_token) =
+                apply_openai_chatgpt_refreshed_tokens(tokens, &refreshed)
+            {
+                access_token = next_access_token;
+            }
+            auth_json["last_refresh"] = Value::String(chrono_like_now_iso());
+            persist_openai_chatgpt_auth(&path, &auth_json)?;
         }
-        auth_json["last_refresh"] = Value::String(chrono_like_now_iso());
-        persist_openai_chatgpt_auth(&path, &auth_json)?;
     }
     let metadata = openai_chatgpt_auth_metadata(&auth_json, &access_token);
     Ok(ChatGptAuth {
@@ -2170,10 +2190,47 @@ fn persist_openai_chatgpt_auth(path: &Path, auth_json: &Value) -> AppResult<()> 
             format!("Failed to serialize Codex ChatGPT auth refresh: {error}"),
         )
     })?;
-    fs::write(path, format!("{serialized}\n")).map_err(|error| {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("auth.json");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        marinara_core::new_id()
+    ));
+    let mut temp_file = fs::File::create(&temp_path).map_err(|error| {
         AppError::new(
             "openai_chatgpt_auth_error",
-            format!("Failed to update local Codex auth.json credential file: {error}"),
+            format!("Failed to create temporary Codex auth file: {error}"),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = temp_file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    if let Err(error) =
+        std::io::Write::write_all(&mut temp_file, format!("{serialized}\n").as_bytes())
+            .and_then(|()| temp_file.sync_all())
+    {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AppError::new(
+            "openai_chatgpt_auth_error",
+            format!("Failed to write temporary Codex auth file: {error}"),
+        ));
+    }
+    drop(temp_file);
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&temp_path, path).map_err(|error| {
+        let _ = fs::remove_file(&temp_path);
+        AppError::new(
+            "openai_chatgpt_auth_error",
+            format!("Failed to replace local Codex auth.json credential file: {error}"),
         )
     })
 }

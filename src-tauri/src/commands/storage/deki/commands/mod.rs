@@ -211,6 +211,7 @@ pub(super) struct DekiCommandContext<'a> {
     pub(super) approval_scope: &'a DekiApprovalScope,
     pub(super) chat_access_grants: &'a [super::chat_access::DekiChatAccessGrant],
     pub(super) web_research_grants: &'a [web::DekiWebResearchGrant],
+    pub(super) allow_source_edits: bool,
 }
 
 pub(super) async fn execute(
@@ -279,7 +280,9 @@ async fn run_command(
         approval_scope,
         chat_access_grants,
         web_research_grants,
+        allow_source_edits,
     } = context;
+    let excluded_data_dir = state.data_dir.clone();
     match command {
         DekiCommand::Data(command) => {
             if command.is_mutation() {
@@ -292,23 +295,37 @@ async fn run_command(
                 &mut turn_state.pending_approvals,
             )
         }
-        DekiCommand::Read(args) => off_runtime(move || code::read_repo_file(args)).await,
-        DekiCommand::Grep(args) | DekiCommand::SearchCode(args) => {
-            off_runtime(move || code::search_code(args)).await
+        DekiCommand::Read(args) => {
+            off_runtime(move || code::read_repo_file_excluding(args, Some(&excluded_data_dir)))
+                .await
         }
-        DekiCommand::Find(args) => off_runtime(move || code::find_repo_paths(args)).await,
-        DekiCommand::Ls(args) => off_runtime(move || code::list_repo_path(args)).await,
-        DekiCommand::Outline(args) => off_runtime(move || code::outline_repo_file(args)).await,
+        DekiCommand::Grep(args) | DekiCommand::SearchCode(args) => {
+            off_runtime(move || code::search_code_excluding(args, Some(&excluded_data_dir))).await
+        }
+        DekiCommand::Find(args) => {
+            off_runtime(move || code::find_repo_paths_excluding(args, Some(&excluded_data_dir)))
+                .await
+        }
+        DekiCommand::Ls(args) => {
+            off_runtime(move || code::list_repo_path_excluding(args, Some(&excluded_data_dir)))
+                .await
+        }
+        DekiCommand::Outline(args) => {
+            off_runtime(move || code::outline_repo_file_excluding(args, Some(&excluded_data_dir)))
+                .await
+        }
         DekiCommand::ReadLibrary(args) => read_deki_library(state, args),
         DekiCommand::ReadLibraryItems(args) => read_deki_library_items(state, args),
         DekiCommand::DekiCode(code::DekiCodeCommand::Search(args)) => {
-            off_runtime(move || code::search_code(args)).await
+            off_runtime(move || code::search_code_excluding(args, Some(&excluded_data_dir))).await
         }
         DekiCommand::DekiCode(code::DekiCodeCommand::Read(args)) => {
-            off_runtime(move || code::read_deki_code_file(args)).await
+            off_runtime(move || code::read_deki_code_file_excluding(args, Some(&excluded_data_dir)))
+                .await
         }
         DekiCommand::ReadCodeFile(args) => {
-            off_runtime(move || code::read_deki_code_file(args)).await
+            off_runtime(move || code::read_deki_code_file_excluding(args, Some(&excluded_data_dir)))
+                .await
         }
         DekiCommand::ReadChats(args) => read_deki_chats(state, chat_access_grants, args),
         DekiCommand::ReadChatMessages(args) => {
@@ -323,6 +340,14 @@ async fn run_command(
             Ok(output)
         }
         DekiCommand::EditFile(args) => {
+            if approval_scope.owner != super::status::DekiRuntimeOwner::Embedded
+                && !allow_source_edits
+            {
+                return Err(AppError::new(
+                    "admin_access_required",
+                    "Admin access is required to plan remote repository source edits.",
+                ));
+            }
             turn_state.reserve_data_mutation()?;
             data_cli::execute(
                 state,

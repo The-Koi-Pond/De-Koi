@@ -4,6 +4,7 @@ import { Route } from "lucide-react";
 import { toast } from "sonner";
 import {
   HelperRunText,
+  isSyntheticConnection,
   useConnections,
   useDuplicateConnection,
   useHelperRuns,
@@ -87,7 +88,12 @@ function CheapHelperSetup({
   const update = useUpdateConnection();
   const candidates = connections.filter((connection) => {
     const provider = readString(connection.provider);
-    return provider !== "image_generation" && provider !== "sidecar" && readString(connection.model).trim();
+    return (
+      !isSyntheticConnection({ id: readString(connection.id), synthetic: connection.synthetic === true }) &&
+      provider !== "image_generation" &&
+      provider !== "sidecar" &&
+      readString(connection.model).trim()
+    );
   });
   const [picked, setPicked] = useState("");
   const sourceId = picked || readString(candidates[0]?.id);

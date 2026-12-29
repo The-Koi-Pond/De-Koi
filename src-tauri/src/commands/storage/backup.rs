@@ -402,6 +402,22 @@ fn redacted_profile_json_bytes(path: &Path) -> AppResult<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(&value)?)
 }
 
+fn mask_connections_value(value: &mut Value) {
+    match value {
+        Value::Array(rows) => {
+            for row in rows {
+                connection_secrets::mask_connection_for_read(row);
+                mask_backup_connection_secret_fields(row);
+            }
+        }
+        Value::Object(_) => {
+            connection_secrets::mask_connection_for_read(value);
+            mask_backup_connection_secret_fields(value);
+        }
+        _ => {}
+    }
+}
+
 fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
     if let Some(collections) = value
         .get_mut("data")
@@ -409,6 +425,11 @@ fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
         .and_then(|data| data.get_mut("collections"))
         .and_then(Value::as_object_mut)
     {
+        for key in ["connections", "api_connections"] {
+            if let Some(connections) = collections.get_mut(key) {
+                mask_connections_value(connections);
+            }
+        }
         for key in ["custom-tools", "custom_tools"] {
             if let Some(tools) = collections.get_mut(key) {
                 custom_tools::redact_custom_tool_webhook_urls(tools);
@@ -422,8 +443,10 @@ fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
         if let Some(chats) = collections.get_mut("chats") {
             connection_secrets::redact_chats_value_for_export(chats);
         }
-        if let Some(agents) = collections.get_mut("agents") {
-            connection_secrets::redact_agents_value_for_export(agents);
+        for key in ["agents", "agent_configs"] {
+            if let Some(agents) = collections.get_mut(key) {
+                connection_secrets::redact_agents_value_for_export(agents);
+            }
         }
     }
 
@@ -435,6 +458,11 @@ fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
         .and_then(|file_storage| file_storage.get_mut("tables"))
         .and_then(Value::as_object_mut)
     {
+        for key in ["connections", "api_connections"] {
+            if let Some(connections) = tables.get_mut(key) {
+                mask_connections_value(connections);
+            }
+        }
         for key in ["custom_tools", "custom-tools"] {
             if let Some(tools) = tables.get_mut(key) {
                 custom_tools::redact_custom_tool_webhook_urls(tools);
@@ -448,8 +476,10 @@ fn redact_profile_custom_tool_webhook_urls(value: &mut Value) {
         if let Some(chats) = tables.get_mut("chats") {
             connection_secrets::redact_chats_value_for_export(chats);
         }
-        if let Some(agents) = tables.get_mut("agents") {
-            connection_secrets::redact_agents_value_for_export(agents);
+        for key in ["agents", "agent_configs"] {
+            if let Some(agents) = tables.get_mut(key) {
+                connection_secrets::redact_agents_value_for_export(agents);
+            }
         }
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -285,6 +285,7 @@ struct HuggingFaceTreeEntry {
 #[derive(Debug, Clone, Deserialize)]
 struct HuggingFaceLfsInfo {
     size: Option<u64>,
+    oid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +293,7 @@ struct CustomModelEntry {
     path: String,
     filename: String,
     size_bytes: Option<u64>,
+    sha256: Option<String>,
     quantization_label: Option<String>,
     download_url: String,
 }
@@ -963,12 +965,47 @@ fn configured(config: &LocalSidecarConfig) -> bool {
         .is_some_and(|value| !value.trim().is_empty())
 }
 
+fn is_allowed_sidecar_executable_name(executable: &str) -> bool {
+    let trimmed = executable.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            matches!(lower.as_str(), "llama-server" | "llama-server.exe")
+        })
+}
+
 fn validate_executable_path(executable: &str) -> AppResult<()> {
+    if !is_allowed_sidecar_executable_name(executable) {
+        return Err(AppError::invalid_input(
+            "Configured sidecar executable must be a llama-server binary",
+        ));
+    }
     let looks_like_path =
         executable.contains('/') || executable.contains('\\') || executable.contains(':');
     if looks_like_path && !Path::new(executable).is_file() {
         return Err(AppError::invalid_input(
             "Configured sidecar executable path does not exist",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_gguf_magic_header(path: &str) -> AppResult<()> {
+    let mut file = File::open(path).map_err(|_| {
+        AppError::invalid_input("Configured sidecar model path could not be opened")
+    })?;
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).map_err(|_| {
+        AppError::invalid_input("Configured sidecar model file is not a valid GGUF file")
+    })?;
+    if &header != b"GGUF" {
+        return Err(AppError::invalid_input(
+            "Configured sidecar model file does not have a valid GGUF header",
         ));
     }
     Ok(())
@@ -1350,12 +1387,66 @@ fn partial_content_total(response: &reqwest::Response, expected_start: u64) -> A
     Ok(total)
 }
 
+fn is_trusted_sidecar_download_url(parsed: &reqwest::Url) -> bool {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+            | "huggingface.co"
+            | "cdn-lfs.huggingface.co"
+            | "cdn-lfs-us-1.huggingface.co"
+            | "cdn-lfs-eu-1.huggingface.co"
+    ) || lower.ends_with(".githubusercontent.com")
+        || lower.ends_with(".hf.co")
+        || lower.ends_with(".huggingface.co")
+}
+
+async fn download_url_to_trusted_path(
+    url: &str,
+    destination: &Path,
+    phase: &str,
+    label: &str,
+    cancel: watch::Receiver<bool>,
+) -> AppResult<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|error| {
+        AppError::invalid_input(format!("Invalid sidecar download URL: {error}"))
+    })?;
+    if !is_trusted_sidecar_download_url(&parsed) {
+        return Err(AppError::invalid_input(
+            "Refusing sidecar download from untrusted host or non-HTTPS URL",
+        ));
+    }
+    download_url_to_path_inner(url, destination, phase, label, cancel, true).await
+}
+
+#[cfg(test)]
 async fn download_url_to_path(
     url: &str,
     destination: &Path,
     phase: &str,
     label: &str,
+    cancel: watch::Receiver<bool>,
+) -> AppResult<()> {
+    download_url_to_path_inner(url, destination, phase, label, cancel, false).await
+}
+
+async fn download_url_to_path_inner(
+    url: &str,
+    destination: &Path,
+    phase: &str,
+    label: &str,
     mut cancel: watch::Receiver<bool>,
+    enforce_trusted_hosts: bool,
 ) -> AppResult<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
@@ -1384,7 +1475,7 @@ async fn download_url_to_path(
     }
 
     let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("Too many redirects while downloading sidecar artifact");
             }
@@ -1395,6 +1486,9 @@ async fn download_url_to_path(
                 && attempt.url().scheme() != "https"
             {
                 return attempt.error("Refusing insecure HTTP redirect from HTTPS download URL");
+            }
+            if enforce_trusted_hosts && !is_trusted_sidecar_download_url(attempt.url()) {
+                return attempt.error("Refusing sidecar download redirect to untrusted host");
             }
             attempt.follow()
         }))
@@ -1717,10 +1811,18 @@ fn custom_model_entry_from_tree_entry(
     let filename = Path::new(&path)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())?;
+    let sha256 = entry
+        .lfs
+        .as_ref()
+        .and_then(|lfs| lfs.oid.as_deref())
+        .map(str::trim)
+        .filter(|oid| oid.len() == 64 && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_string);
     Some(CustomModelEntry {
         download_url: huggingface_download_url(repo, branch, &path),
         quantization_label: extract_quantization_label(&filename),
         size_bytes: entry.size.or_else(|| entry.lfs.and_then(|lfs| lfs.size)),
+        sha256,
         path,
         filename,
     })
@@ -1832,7 +1934,7 @@ async fn download_curated_model_inner(
     let model = curated_model_for_quantization(quantization)?;
     let destination = model_path_inside_models_dir(state, model.filename)?;
     if !destination.exists() {
-        download_url_to_path(
+        download_url_to_trusted_path(
             model.download_url,
             &destination,
             "model",
@@ -1874,7 +1976,7 @@ async fn download_custom_model_inner(
     let relative_path = managed_custom_model_relative_path(&repo, &selected.path);
     let destination = model_path_inside_models_dir(state, &relative_path)?;
     if !destination.exists() {
-        download_url_to_path(
+        download_url_to_trusted_path(
             &selected.download_url,
             &destination,
             "model",
@@ -1882,6 +1984,19 @@ async fn download_custom_model_inner(
             cancel,
         )
         .await?;
+    }
+    if let Some(expected_sha256) = selected.sha256.as_deref() {
+        let path_owned = destination.clone();
+        let expected_owned = expected_sha256.to_string();
+        let verification = tokio::task::spawn_blocking(move || {
+            verify_file_sha256_sync(&path_owned, &expected_owned)
+        })
+        .await
+        .map_err(|error| AppError::new("sidecar_download_failed", error.to_string()))?;
+        if let Err(error) = verification {
+            let _ = fs::remove_file(&destination);
+            return Err(error);
+        }
     }
 
     let mut process = SIDECAR_PROCESS.lock().await;
@@ -2262,13 +2377,40 @@ fn find_executable_recursive(root: &Path, name: &str) -> AppResult<PathBuf> {
         })
 }
 
+const MAX_RUNTIME_ARCHIVE_ENTRIES: usize = 2_048;
+const MAX_RUNTIME_ARCHIVE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn copy_capped_archive_entry<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    extracted_total: &mut u64,
+) -> AppResult<()> {
+    let remaining = MAX_RUNTIME_ARCHIVE_TOTAL_BYTES.saturating_sub(*extracted_total);
+    let copied = io::copy(&mut reader.take(remaining.saturating_add(1)), writer)?;
+    if copied > remaining {
+        return Err(AppError::new(
+            "sidecar_runtime_error",
+            "Runtime archive exceeded maximum allowed uncompressed size",
+        ));
+    }
+    *extracted_total = extracted_total.saturating_add(copied);
+    Ok(())
+}
+
 fn extract_runtime_archive(archive_path: &Path, extract_dir: &Path) -> AppResult<()> {
     fs::create_dir_all(extract_dir)?;
     let archive = archive_path.to_string_lossy();
+    let mut extracted_total = 0u64;
     if archive.ends_with(".zip") {
         let file = File::open(archive_path)?;
         let mut zip = zip::ZipArchive::new(file)
             .map_err(|error| AppError::new("sidecar_runtime_error", error.to_string()))?;
+        if zip.len() > MAX_RUNTIME_ARCHIVE_ENTRIES {
+            return Err(AppError::new(
+                "sidecar_runtime_error",
+                "Runtime ZIP contained too many entries",
+            ));
+        }
         for index in 0..zip.len() {
             let mut entry = zip
                 .by_index(index)
@@ -2291,7 +2433,7 @@ fn extract_runtime_archive(archive_path: &Path, extract_dir: &Path) -> AppResult
                     fs::create_dir_all(parent)?;
                 }
                 let mut outfile = File::create(&outpath)?;
-                io::copy(&mut entry, &mut outfile)?;
+                copy_capped_archive_entry(&mut entry, &mut outfile, &mut extracted_total)?;
             }
         }
         return Ok(());
@@ -2301,10 +2443,18 @@ fn extract_runtime_archive(archive_path: &Path, extract_dir: &Path) -> AppResult
         let file = File::open(archive_path)?;
         let decoder = GzDecoder::new(file);
         let mut archive = tar::Archive::new(decoder);
+        let mut entry_count = 0usize;
         for entry in archive
             .entries()
             .map_err(|error| AppError::new("sidecar_runtime_error", error.to_string()))?
         {
+            entry_count += 1;
+            if entry_count > MAX_RUNTIME_ARCHIVE_ENTRIES {
+                return Err(AppError::new(
+                    "sidecar_runtime_error",
+                    "Runtime tar.gz contained too many entries",
+                ));
+            }
             let mut entry =
                 entry.map_err(|error| AppError::new("sidecar_runtime_error", error.to_string()))?;
             let entry_type = entry.header().entry_type();
@@ -2332,7 +2482,7 @@ fn extract_runtime_archive(archive_path: &Path, extract_dir: &Path) -> AppResult
                     fs::create_dir_all(parent)?;
                 }
                 let mut outfile = File::create(&outpath)?;
-                io::copy(&mut entry, &mut outfile)?;
+                copy_capped_archive_entry(&mut entry, &mut outfile, &mut extracted_total)?;
             } else {
                 return Err(AppError::invalid_input(
                     "Runtime tar.gz contained an unsupported entry type",
@@ -2473,7 +2623,7 @@ async fn install_runtime_inner(
 
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_dir_all(&final_dir);
-    download_url_to_path(
+    download_url_to_trusted_path(
         &asset.browser_download_url,
         &archive_path,
         "runtime",
@@ -2497,7 +2647,7 @@ async fn install_runtime_inner(
         {
             let dependency_filename = safe_release_asset_filename(&dependency_asset.name)?;
             let dependency_path = runtime_root.join(&dependency_filename);
-            download_url_to_path(
+            download_url_to_trusted_path(
                 &dependency_asset.browser_download_url,
                 &dependency_path,
                 "runtime",
@@ -2613,7 +2763,9 @@ impl SidecarProcessState {
                 "Enable Local Model before using the sidecar connection",
             ));
         }
-        let model_path = match validate_model_path(&config) {
+        let model_path = match validate_model_path(&config)
+            .and_then(|path| verify_gguf_magic_header(&path).map(|()| path))
+        {
             Ok(path) => path,
             Err(error) => {
                 self.status = "server_error".to_string();
@@ -4530,6 +4682,7 @@ mod tests {
                 path: "alpha/model.gguf".to_string(),
                 filename: "model.gguf".to_string(),
                 size_bytes: None,
+                sha256: None,
                 quantization_label: None,
                 download_url: "https://example.test/alpha/model.gguf".to_string(),
             },
@@ -4537,6 +4690,7 @@ mod tests {
                 path: "beta/model.gguf".to_string(),
                 filename: "model.gguf".to_string(),
                 size_bytes: None,
+                sha256: None,
                 quantization_label: None,
                 download_url: "https://example.test/beta/model.gguf".to_string(),
             },
@@ -4582,6 +4736,56 @@ mod tests {
         let err =
             verify_file_sha256_sync(&file, &"0".repeat(64)).expect_err("wrong digest must fail");
         assert_eq!(err.code, "sidecar_download_corrupt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_executable_gguf_and_download_url_guards_reject_untrusted_inputs() {
+        let dir =
+            std::env::temp_dir().join(format!("marinara-sidecar-guards-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_exe = dir.join("cmd.exe");
+        fs::write(&bad_exe, b"not llama").unwrap();
+        let exe_err = validate_executable_path(bad_exe.to_str().unwrap())
+            .expect_err("non-llama-server executable must be rejected");
+        assert_eq!(exe_err.code, "invalid_input");
+
+        let valid_gguf = dir.join("valid.gguf");
+        fs::write(&valid_gguf, b"GGUF\x03\x00\x00\x00").unwrap();
+        assert!(verify_gguf_magic_header(valid_gguf.to_str().unwrap()).is_ok());
+
+        let invalid_gguf = dir.join("fake.gguf");
+        fs::write(&invalid_gguf, b"NOT_GGUF").unwrap();
+        let gguf_err = verify_gguf_magic_header(invalid_gguf.to_str().unwrap())
+            .expect_err("non-GGUF file must be rejected");
+        assert_eq!(gguf_err.code, "invalid_input");
+
+        for allowed in [
+            "https://github.com/ggml-org/llama.cpp/releases/download/b1/llama.zip",
+            "https://objects.githubusercontent.com/release/asset.zip",
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+            "https://cas-bridge.xethub.hf.co/file.gguf",
+        ] {
+            let parsed = reqwest::Url::parse(allowed).unwrap();
+            assert!(
+                is_trusted_sidecar_download_url(&parsed),
+                "expected trusted sidecar URL {allowed} to pass"
+            );
+        }
+        for blocked in [
+            "http://github.com/ggml-org/llama.cpp/releases/download/b1/llama.zip",
+            "https://evil.example/model.gguf",
+            "https://127.0.0.1/model.gguf",
+            "https://huggingface.co.evil.example/model.gguf",
+        ] {
+            let parsed = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                !is_trusted_sidecar_download_url(&parsed),
+                "expected untrusted sidecar URL {blocked} to fail"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

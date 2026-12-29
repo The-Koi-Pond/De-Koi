@@ -380,7 +380,7 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
             {stage === "ready" && state && (
               <button
                 type="button"
-                onClick={() => shareTranceSession(state, guideName)}
+                onClick={() => shareTranceSession(state, guideName, castNames)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)]"
               >
                 <Share2 size="0.875rem" aria-hidden="true" />
