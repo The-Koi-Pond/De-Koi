@@ -1,30 +1,13 @@
 import { execFile } from "node:child_process";
 import { access, readdir, readFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-async function collectFiles(root) {
-  const entries = await readdir(root, { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    const path = `${root}/${entry.name}`;
-    if (entry.isDirectory()) {
-      files.push(...(await collectFiles(path)));
-    } else {
-      files.push(path);
-    }
-  }
-  return files;
-}
-
-const baseRequiredDocs = [
-  "AGENTS.md",
-  "README.md",
-  "package.json",
-  "src/shared/README.md",
-  "src/shared/api/README.md",
+const DEVELOPER_HTML_FILES = [
   "docs/developer/index.html",
   "docs/developer/getting-started.html",
   "docs/developer/run-build.html",
@@ -32,47 +15,9 @@ const baseRequiredDocs = [
   "docs/developer/modules.html",
   "docs/developer/extensions.html",
   "docs/developer/impact-areas.html",
-  "docs/developer/docs.css",
-  "docs/developer/shared.js",
-  "docs/database-schema.md",
-  "docs/legacy-database-schema.md",
 ];
 
-const expectedSkillFiles = [
-  "skills/de-koi-architecture-guard/SKILL.md",
-  "skills/de-koi-mode-separation/SKILL.md",
-  "skills/de-koi-bugfix-discipline/SKILL.md",
-  "skills/de-koi-getting-started/SKILL.md",
-  "skills/de-koi-agent-workflow/SKILL.md",
-];
-
-const skillDocs = (await collectFiles("skills")).filter(
-  (path) =>
-    path.endsWith("/SKILL.md") ||
-    path.endsWith("/agents/openai.yaml") ||
-    (path.includes("/references/") && path.endsWith(".md")),
-);
-
-const requiredDocs = [...new Set([...baseRequiredDocs, ...expectedSkillFiles, ...skillDocs])].sort();
-
-await Promise.all(requiredDocs.map((path) => access(path)));
-
-try {
-  await execFileAsync(process.execPath, ["scripts/generate-storage-schema.mjs", "--check"], {
-    windowsHide: true,
-  });
-  await execFileAsync(process.execPath, ["scripts/generate-legacy-storage-schema.mjs", "--check", "--skip-missing"], {
-    windowsHide: true,
-  });
-} catch (error) {
-  const output = [error.stdout, error.stderr].filter(Boolean).join("\n").trim();
-  throw new Error(output || error.message);
-}
-
-const htmlDocs = requiredDocs.filter((path) => path.endsWith(".html"));
-const htmlByPath = new Map(await Promise.all(htmlDocs.map(async (path) => [path, await readFile(path, "utf8")])));
-
-const expectedLinks = [
+const DEVELOPER_NAV_LINKS = [
   "./index.html",
   "./getting-started.html",
   "./run-build.html",
@@ -82,111 +27,258 @@ const expectedLinks = [
   "./impact-areas.html",
 ];
 
-for (const [path, html] of htmlByPath) {
-  for (const link of expectedLinks) {
-    if (!html.includes(`href="${link}"`)) {
-      throw new Error(`${path} is missing navigation link ${link}.`);
+const CORE_SKILL_FILES = [
+  "skills/de-koi-architecture-guard/SKILL.md",
+  "skills/de-koi-mode-separation/SKILL.md",
+  "skills/de-koi-bugfix-discipline/SKILL.md",
+  "skills/de-koi-getting-started/SKILL.md",
+  "skills/de-koi-agent-workflow/SKILL.md",
+];
+
+const STATIC_REQUIRED_FILES = [
+  "AGENTS.md",
+  "README.md",
+  "package.json",
+  "src/shared/README.md",
+  "src/shared/api/README.md",
+  ...DEVELOPER_HTML_FILES,
+  "docs/developer/docs.css",
+  "docs/developer/shared.js",
+  "docs/database-schema.md",
+  "docs/legacy-database-schema.md",
+  ...CORE_SKILL_FILES,
+];
+
+const RUN_BUILD_REQUIRED_COMMANDS = ["pnpm install", "pnpm tauri dev", "pnpm tauri build", "pnpm docs:dev"];
+
+const FORBIDDEN_STALE_SNIPPETS = [
+  "This repository is an active refactor branch.",
+  "Use the `refactor` branch copy of this documentation",
+  "Pre-Alpha Platform Builds</strong> from GitHub Actions on the\n          <code>refactor</code> branch",
+  "Engine --> API",
+  "Final-shape Tauri command wrappers live here once real commands exist.",
+];
+
+const EXPECTED_DOCS_DEV_SCRIPT = "node scripts/run-vite.mjs docs/developer --host 127.0.0.1 --port 4174";
+const MIN_MERMAID_DIAGRAMS = 6;
+const MIN_SKILL_DESCRIPTION_LENGTH = 40;
+
+async function fileExists(filePath) {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function collectSkillFiles(dirPath, collected = []) {
+  if (!(await fileExists(dirPath))) return collected;
+  const entries = await readdir(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      await collectSkillFiles(fullPath, collected);
+    } else if (entry.isFile()) {
+      const relPath = path.relative(repoRoot, fullPath).replaceAll("\\", "/");
+      if (
+        relPath.endsWith("/SKILL.md") ||
+        relPath.endsWith("/agents/openai.yaml") ||
+        (relPath.includes("/references/") && relPath.endsWith(".md"))
+      ) {
+        collected.push(relPath);
+      }
+    }
+  }
+  return collected;
+}
+
+function unquoteYamlScalar(raw) {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function parseSkillFrontmatter(source) {
+  const normalized = source.replace(/\r\n/g, "\n");
+  const match = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (!match) return null;
+
+  const frontmatter = match[1];
+  const nameMatch = frontmatter.match(/^name:\s*(.+)$/m);
+  const descMatch = frontmatter.match(/^description:\s*(.+)$/m);
+
+  return {
+    name: nameMatch ? unquoteYamlScalar(nameMatch[1]) : "",
+    description: descMatch ? unquoteYamlScalar(descMatch[1]) : "",
+  };
+}
+
+function isExternalOrIgnoredLink(target) {
+  return (
+    target.startsWith("#") ||
+    target.startsWith("http://") ||
+    target.startsWith("https://") ||
+    target.startsWith("mailto:") ||
+    target.startsWith("data:") ||
+    target.startsWith("javascript:")
+  );
+}
+
+async function runSchemaCheck(scriptRelPath, args, failures) {
+  try {
+    await execFileAsync(process.execPath, [path.join(repoRoot, scriptRelPath), ...args], {
+      cwd: repoRoot,
+      windowsHide: true,
+    });
+  } catch (error) {
+    const stderr = typeof error?.stderr === "string" ? error.stderr.trim() : "";
+    const stdout = typeof error?.stdout === "string" ? error.stdout.trim() : "";
+    const detail = stderr || stdout || (error instanceof Error ? error.message : String(error));
+    failures.push(`${scriptRelPath} ${args.join(" ")} failed: ${detail}`);
+  }
+}
+
+async function main() {
+  const failures = [];
+  const discoveredSkillFiles = await collectSkillFiles(path.join(repoRoot, "skills"));
+  const requiredFiles = [...new Set([...STATIC_REQUIRED_FILES, ...discoveredSkillFiles.sort()])];
+
+  for (const relPath of requiredFiles) {
+    const fullPath = path.join(repoRoot, relPath);
+    if (!(await fileExists(fullPath))) {
+      failures.push(`Missing required documentation or guidance file: ${relPath}`);
     }
   }
 
-  const assetRefs = [...html.matchAll(/\b(?:href|src)="([^"]+)"/g)].map((match) => match[1]);
-  for (const ref of assetRefs) {
-    if (ref.startsWith("http://") || ref.startsWith("https://") || ref.startsWith("#") || ref.startsWith("mailto:")) {
+  await runSchemaCheck("scripts/generate-storage-schema.mjs", ["--check"], failures);
+  await runSchemaCheck("scripts/generate-legacy-storage-schema.mjs", ["--check", "--skip-missing"], failures);
+
+  let mermaidDiagramCount = 0;
+
+  for (const relPath of DEVELOPER_HTML_FILES) {
+    const fullPath = path.join(repoRoot, relPath);
+    if (!(await fileExists(fullPath))) continue;
+
+    const html = await readFile(fullPath, "utf8");
+
+    for (const navLink of DEVELOPER_NAV_LINKS) {
+      if (!html.includes(`href="${navLink}"`)) {
+        failures.push(`${relPath} is missing sibling navigation link href="${navLink}".`);
+      }
+    }
+
+    const htmlDir = path.dirname(fullPath);
+    for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
+      const target = match[1].trim();
+      if (!target || isExternalOrIgnoredLink(target)) continue;
+
+      const cleanTarget = target.split(/[?#]/, 1)[0];
+      if (!cleanTarget) continue;
+
+      const resolvedTarget = path.resolve(htmlDir, cleanTarget);
+      if (!(await fileExists(resolvedTarget))) {
+        failures.push(`${relPath} references missing local asset/link: ${target}`);
+      }
+    }
+
+    const mermaidMatches = html.match(/class="mermaid"/g);
+    mermaidDiagramCount += mermaidMatches ? mermaidMatches.length : 0;
+  }
+
+  if (mermaidDiagramCount < MIN_MERMAID_DIAGRAMS) {
+    failures.push(
+      `Expected at least ${MIN_MERMAID_DIAGRAMS} Mermaid diagrams across docs/developer/*.html, found ${mermaidDiagramCount}.`,
+    );
+  }
+
+  const runBuildPath = path.join(repoRoot, "docs/developer/run-build.html");
+  if (await fileExists(runBuildPath)) {
+    const runBuildHtml = await readFile(runBuildPath, "utf8");
+    for (const command of RUN_BUILD_REQUIRED_COMMANDS) {
+      if (!runBuildHtml.includes(command)) {
+        failures.push(`docs/developer/run-build.html must document command: ${command}`);
+      }
+    }
+  }
+
+  const agentsPath = path.join(repoRoot, "AGENTS.md");
+  if (await fileExists(agentsPath)) {
+    const agentsContent = await readFile(agentsPath, "utf8");
+    if (!agentsContent.includes("pnpm check:docs")) {
+      failures.push("AGENTS.md must reference `pnpm check:docs`.");
+    }
+  }
+
+  for (const relPath of CORE_SKILL_FILES) {
+    const fullPath = path.join(repoRoot, relPath);
+    if (!(await fileExists(fullPath))) continue;
+
+    const skillContent = await readFile(fullPath, "utf8");
+    const frontmatter = parseSkillFrontmatter(skillContent);
+    if (!frontmatter) {
+      failures.push(`${relPath} is missing YAML frontmatter.`);
       continue;
     }
-
-    const target = resolve(dirname(path), ref);
-    await access(target);
-  }
-}
-
-const allHtml = [...htmlByPath.values()].join("\n");
-const mermaidBlocks = allHtml.match(/class="mermaid"/g)?.length ?? 0;
-if (mermaidBlocks < 6) {
-  throw new Error(`Expected at least 6 Mermaid diagrams, found ${mermaidBlocks}.`);
-}
-
-const runBuild = htmlByPath.get("docs/developer/run-build.html") ?? "";
-for (const command of ["pnpm install", "pnpm tauri dev", "pnpm tauri build", "pnpm docs:dev"]) {
-  if (!runBuild.includes(command)) {
-    throw new Error(`Run/build docs are missing command: ${command}`);
-  }
-}
-
-const agents = await readFile("AGENTS.md", "utf8");
-if (!agents.includes("pnpm check:docs")) {
-  throw new Error("AGENTS.md must include the docs/skills verification command.");
-}
-
-for (const skillFile of expectedSkillFiles) {
-  const skillText = await readFile(skillFile, "utf8");
-  const frontmatter = skillText.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!frontmatter) {
-    throw new Error(`${skillFile} must declare skill metadata frontmatter.`);
-  }
-
-  const name = frontmatter[1]
-    .match(/^name:\s*(.+)$/m)?.[1]
-    ?.trim()
-    .replace(/^["']|["']$/g, "");
-  const description = frontmatter[1]
-    .match(/^description:\s*(.+)$/m)?.[1]
-    ?.trim()
-    .replace(/^["']|["']$/g, "");
-  if (!name || !description) {
-    throw new Error(`${skillFile} must declare both name and description metadata.`);
-  }
-  if (description.length < 40) {
-    throw new Error(`${skillFile} description metadata is too terse to be discoverable.`);
-  }
-}
-
-const guidanceDocs = requiredDocs.filter((path) => path.endsWith(".md") || path.endsWith(".html"));
-const guidanceByPath = new Map(
-  await Promise.all(guidanceDocs.map(async (path) => [path, await readFile(path, "utf8")])),
-);
-const forbiddenGuidance = [
-  {
-    snippet: "This repository is an active refactor branch.",
-    reason: "main is the active De-Koi development line",
-  },
-  {
-    snippet: "Use the `refactor` branch copy of this documentation",
-    reason: "current development docs should point at main",
-  },
-  {
-    snippet: "Pre-Alpha Platform Builds</strong> from GitHub Actions on the\n          <code>refactor</code> branch",
-    reason: "manual pre-alpha platform builds now dispatch from main",
-  },
-  {
-    snippet: "Engine --> API",
-    reason: "engine code must receive capability ports instead of importing shared API adapters",
-  },
-  {
-    snippet: "Final-shape Tauri command wrappers live here once real commands exist.",
-    reason: "shared API wrappers are real architecture now, not a future placeholder",
-  },
-];
-for (const [path, text] of guidanceByPath) {
-  for (const { snippet, reason } of forbiddenGuidance) {
-    if (text.includes(snippet)) {
-      throw new Error(`${path} contains stale guidance "${snippet}": ${reason}.`);
+    if (!frontmatter.name) {
+      failures.push(`${relPath} frontmatter must declare a non-empty name.`);
+    }
+    if (frontmatter.description.length < MIN_SKILL_DESCRIPTION_LENGTH) {
+      failures.push(
+        `${relPath} frontmatter description must be at least ${MIN_SKILL_DESCRIPTION_LENGTH} characters (got ${frontmatter.description.length}).`,
+      );
     }
   }
+
+  for (const relPath of requiredFiles) {
+    if (!relPath.endsWith(".md") && !relPath.endsWith(".html")) continue;
+    const fullPath = path.join(repoRoot, relPath);
+    if (!(await fileExists(fullPath))) continue;
+
+    const normalizedContent = (await readFile(fullPath, "utf8")).replace(/\r\n/g, "\n");
+    for (const snippet of FORBIDDEN_STALE_SNIPPETS) {
+      if (normalizedContent.includes(snippet)) {
+        failures.push(`${relPath} contains stale guidance snippet: ${JSON.stringify(snippet)}`);
+      }
+    }
+  }
+
+  const sharedApiReadmePath = path.join(repoRoot, "src/shared/api/README.md");
+  if (await fileExists(sharedApiReadmePath)) {
+    const sharedApiReadme = await readFile(sharedApiReadmePath, "utf8");
+    if (!sharedApiReadme.includes("Engine code must not import this folder")) {
+      failures.push('src/shared/api/README.md must state "Engine code must not import this folder".');
+    }
+  }
+
+  const packageJsonPath = path.join(repoRoot, "package.json");
+  if (await fileExists(packageJsonPath)) {
+    const pkg = JSON.parse(await readFile(packageJsonPath, "utf8"));
+    const scripts = pkg.scripts ?? {};
+    if (scripts["docs:dev"] !== EXPECTED_DOCS_DEV_SCRIPT) {
+      failures.push(
+        `package.json scripts["docs:dev"] must equal ${JSON.stringify(EXPECTED_DOCS_DEV_SCRIPT)}, got ${JSON.stringify(scripts["docs:dev"])}.`,
+      );
+    }
+    if (Object.hasOwn(scripts, "docs")) {
+      failures.push('package.json must not define a "docs" script (use "docs:dev" instead).');
+    }
+  }
+
+  if (failures.length > 0) {
+    console.error("Documentation check failed:");
+    for (const failure of failures) {
+      console.error(`- ${failure}`);
+    }
+    process.exit(1);
+  }
+
+  console.log(`Checked ${requiredFiles.length} docs and repo guidance files.`);
 }
 
-const sharedApiReadme = guidanceByPath.get("src/shared/api/README.md") ?? "";
-if (!sharedApiReadme.includes("Engine code must not import this folder")) {
-  throw new Error("src/shared/api/README.md must state the engine/shared API boundary.");
-}
-
-const packageJson = JSON.parse(await readFile("package.json", "utf8"));
-const expectedDocsDev = "node scripts/run-vite.mjs docs/developer --host 127.0.0.1 --port 4174";
-if (packageJson.scripts?.["docs:dev"] !== expectedDocsDev) {
-  throw new Error("package.json must expose the expected pnpm docs:dev command.");
-}
-if (packageJson.scripts?.docs) {
-  throw new Error("Do not add a docs script; pnpm docs collides with package documentation behavior.");
-}
-
-console.log(`Checked ${requiredDocs.length} docs and repo guidance files.`);
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+});

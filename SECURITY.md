@@ -2,101 +2,52 @@
 
 ## Supported Versions
 
-De-Koi is in beta. Only the latest state of the `main` branch and the latest
-published release are supported. Older releases and unsigned pre-alpha test
-builds do not receive security backports — please update before reporting an
-issue.
+Security fixes are maintained for the active `main` branch and the latest published release.
 
-| Version                 | Supported          |
-| ----------------------- | ------------------ |
-| `main` / latest release | :white_check_mark: |
-| Older builds            | :x:                |
+| Version / Channel         | Supported |
+| ------------------------- | --------- |
+| `main` branch             | Yes       |
+| Latest published release  | Yes       |
+| Older releases            | No        |
+| Unsigned pre-alpha builds | No        |
 
 ## Reporting a Vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues,
-discussions, or pull request comments.**
+Do not open a public GitHub issue, discussion, or pull request for a suspected security vulnerability.
 
-Instead:
+Report vulnerabilities privately through one of these channels:
 
-1. **GitHub Security Advisories (preferred, if available to you):** Go to the
-   repository's **Security** tab and use **"Report a vulnerability"** to open
-   a private advisory. Note that on a private repository this option may not
-   be available to all collaborators — if you don't see it, use direct
-   contact below.
-2. **Direct contact:** Message a maintainer privately and ask for a private
-   channel before sharing any details. The security contact is
-   [@Romuromylus](https://github.com/Romuromylus); as backup, any
-   organization owner: [@cha1latte](https://github.com/cha1latte),
-   [@Decidetto](https://github.com/Decidetto),
-   [@munimunigamer](https://github.com/munimunigamer),
-   [@Xelvanis](https://github.com/Xelvanis). Reports through either path get
-   an acknowledgement within 7 days (see "What to Expect" below).
+1. **GitHub Security Advisories (preferred):** Use the repository's **Security -> Advisories -> Report a vulnerability** form when enabled.
+2. **Direct maintainer contact:** Reach out privately to `@Romuromylus` (primary security contact). If unavailable, contact the organization owners (`@cha1latte`, `@Decidetto`, `@munimunigamer`, or `@Xelvanis`) as backup contacts.
 
-When reporting, please include as much of the following as you can:
+Include clear reproduction steps, affected files or endpoints, impact assessment, and any proof-of-concept payloads (with real credentials redacted).
 
-- A description of the vulnerability and its impact.
-- Steps to reproduce, ideally a minimal proof of concept.
-- The affected component (UI, Tauri/Rust backend, LLM integration, storage,
-  import/export, etc.) and the build or commit you tested against.
-- Any suggested fix or mitigation, if you have one.
+## Response Expectations
 
-## What to Expect
-
-- **Acknowledgement** of your report within **7 days**.
-- An assessment of the report and, if confirmed, a fix plan within **30 days**.
-- Credit in the release notes for the fix, unless you prefer to remain
-  anonymous.
+- **Acknowledgement:** Within 7 days of receiving a report.
+- **Assessment and remediation plan:** Within 30 days, including severity triage and expected fix timeline.
+- **Credit:** Reporters are credited in release notes once a fix ships, unless anonymity is requested.
 
 ## Scope
 
-De-Koi is a local-first desktop application. Reports we are especially
-interested in:
+### In Scope
 
-- Path traversal or arbitrary file read/write outside the app's data
-  directories (imports, exports, assets, character cards, archives).
-- Command or code execution triggered by untrusted content (imported cards,
-  lorebooks, presets, chat files, themes, extensions).
-- Decompression/parsing issues in imported archives (zip bombs, malformed
-  files causing crashes or memory exhaustion).
-- Leakage of API keys or other secrets (logs, exports, backups, network
-  requests).
-- Server-side request forgery (SSRF) or unsafe URL fetching in integrations.
-- Injection issues in rendered content (XSS in the webview, prompt-injection
-  paths that cross a privilege boundary, e.g. untrusted content driving file
-  or network actions).
+- Path traversal or unauthorized reads/writes outside managed application data roots.
+- Arbitrary code or command execution triggered by untrusted character cards, lorebooks, themes, imports, or model output.
+- Archive decompression bugs, zip-slip paths, or zip-bomb resource exhaustion during imports and backups.
+- Secret, API key, or OAuth token leakage across logs, exports, error messages, or unauthenticated routes.
+- Server-side request forgery (SSRF) or unsafe URL fetching in backend or hostable server paths.
+- Cross-site scripting (XSS) or prompt injection that crosses trust or privilege boundaries.
 
-Out of scope:
+### Out of Scope
 
-- Issues that require an attacker to already have full control of the user's
-  machine or local user account.
-- Vulnerabilities in third-party LLM providers or APIs themselves.
-- Denial of service that only affects the attacker's own local instance.
-- Findings from automated scanners without a demonstrated impact.
+- Attacks requiring pre-existing compromise of the user's local machine or operating system account.
+- Vulnerabilities isolated to third-party LLM providers, external websites, or upstream services outside De-Koi's control.
+- Self-inflicted denial of service (for example, pasting oversized local input into your own browser session).
+- Automated scanner output without a concrete exploit path or demonstrated security impact.
 
-## Dependencies
+## Dependencies and Advisory Waivers
 
-Dependency updates and vulnerability alerts are handled via Dependabot
-(see `.github/dependabot.yml`). If you find a vulnerable dependency with a
-concrete exploit path in De-Koi, report it through the channels above rather
-than only flagging the dependency version.
-
-Patched transitive versions are pinned through `pnpm.overrides` in
-`package.json` until the parent packages pick them up. `pnpm audit --prod`
-must stay clean; the shipped app has no known vulnerable dependency.
-
-### Advisory Waivers
-
-A waiver is only for an advisory with no patched release, in a dependency that
-never ships in the app. Each one names its exposure and the condition that
-ends it. Re-check this list whenever Dependabot reports a new version.
-
-- **`extract-zip@2.0.1`**: GHSA-7pqw-9j4j-h8q3 and GHSA-jmr9-qjv8-65gv
-  (symlink path traversal and arbitrary file write).
-  - Exposure: dev-only. `@puppeteer/browsers` (via `@lhci/cli`, `impeccable`,
-    and `@size-limit/preset-app`) uses it to unpack the Chrome for Testing
-    archive it downloads over HTTPS from Google during install and in CI. An
-    attack needs a malicious archive from that source. It is not in the Vite
-    bundle, the Tauri binary, or the server images.
-  - Why waived: no release of `extract-zip` fixes it.
-  - Remove when: `extract-zip` ships a fix, or `@puppeteer/browsers` drops it.
+- Routine non-major dependency updates are tracked via Dependabot across npm, Cargo, GitHub Actions, and Docker.
+- Transitive JavaScript advisories in production dependencies are pinned through `pnpm.overrides` so `pnpm audit --prod` remains clean.
+- **Active dev-only advisory waiver:** `extract-zip@2.0.1` (`GHSA-7pqw-9j4j-h8q3`, `GHSA-jmr9-qjv8-65gv`) is currently reachable only in development tooling through `@puppeteer/browsers` (pulled in by `@lhci/cli`, `impeccable`, and `@size-limit/preset-app`). It is not bundled in shipped De-Koi desktop, web, or server runtimes and will be removed as soon as upstream releases a patched dependency or the tooling dependency is dropped.

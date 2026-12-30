@@ -1,74 +1,79 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const repoRoot = fileURLToPath(new URL("..", import.meta.url));
-const viteBin = join(repoRoot, "node_modules", "vite", "bin", "vite.js");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const viteBin = path.resolve(repoRoot, "node_modules/vite/bin/vite.js");
+const args = process.argv.slice(2);
 
-function supportsVite(nodeVersion) {
-  const [major = 0, minor = 0] = nodeVersion.split(".").map((part) => Number.parseInt(part, 10));
-  return major > 22 || (major === 22 && minor >= 12) || (major === 20 && minor >= 19);
+function isSupportedNodeVersion(version) {
+  const [majorRaw, minorRaw] = String(version).replace(/^v/, "").split(".");
+  const major = Number(majorRaw);
+  const minor = Number(minorRaw);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return false;
+  if (major > 22) return true;
+  if (major === 22) return minor >= 12;
+  if (major === 20) return minor >= 19;
+  return false;
 }
 
-function readNodeVersion(command) {
-  const result = spawnSync(command, ["-p", "process.versions.node"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-
-  if (result.status !== 0) {
-    return null;
-  }
-
-  return result.stdout.trim();
-}
-
-function findModernNode() {
-  if (supportsVite(process.versions.node)) {
-    return { command: process.execPath, args: [viteBin] };
+function findCompatibleNodeBinary() {
+  if (isSupportedNodeVersion(process.versions.node)) {
+    return process.execPath;
   }
 
   const candidates = [
     process.env.DE_KOI_NODE,
     process.env.MARINARA_NODE,
     "/opt/homebrew/opt/node@24/bin/node",
-    "/usr/local/opt/node@24/bin/node",
     "/opt/homebrew/opt/node@22/bin/node",
+    "/usr/local/opt/node@24/bin/node",
     "/usr/local/opt/node@22/bin/node",
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
   ].filter(Boolean);
 
   for (const candidate of candidates) {
-    if (!existsSync(candidate)) {
-      continue;
-    }
-
-    const version = readNodeVersion(candidate);
-    if (version && supportsVite(version)) {
-      return { command: candidate, args: [viteBin] };
+    if (!existsSync(candidate)) continue;
+    const probe = spawnSync(candidate, ["-p", "process.versions.node"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (probe.status === 0 && isSupportedNodeVersion(probe.stdout.trim())) {
+      return candidate;
     }
   }
 
-  const npxBin = process.platform === "win32" ? "npx.cmd" : "npx";
-  return { command: npxBin, args: ["-y", "node@22", viteBin], shell: process.platform === "win32" };
+  return null;
 }
 
-const runner = findModernNode();
-const child = spawn(runner.command, [...runner.args, ...process.argv.slice(2)], {
-  shell: runner.shell,
-  stdio: "inherit",
-});
-
-child.on("error", (error) => {
-  console.error(error.message);
-  process.exit(1);
-});
-
-child.on("exit", (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-    return;
+function run() {
+  if (!existsSync(viteBin)) {
+    console.error(`Local Vite binary not found at ${viteBin}. Run "pnpm install" first.`);
+    process.exit(1);
   }
 
-  process.exit(code ?? 1);
-});
+  const nodeBinary = findCompatibleNodeBinary();
+  const result = nodeBinary
+    ? spawnSync(nodeBinary, [viteBin, ...args], {
+        stdio: "inherit",
+      })
+    : spawnSync(process.platform === "win32" ? "npx.cmd" : "npx", ["-y", "node@22", viteBin, ...args], {
+        stdio: "inherit",
+        shell: process.platform === "win32",
+      });
+
+  if (result.error) {
+    console.error(`Failed to launch Vite: ${result.error.message}`);
+    process.exit(1);
+  }
+
+  if (result.signal) {
+    process.kill(process.pid, result.signal);
+  }
+
+  process.exit(result.status ?? 1);
+}
+
+run();

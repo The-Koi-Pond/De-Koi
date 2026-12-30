@@ -7,21 +7,22 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Dependencies and build outputs
 node_modules
 dist
 dist-ssr
+dist-runner/
 *.local
 *.tsbuildinfo
+
+# Local uncommitted test harnesses and tool reports
 *.test.ts
 *.test.tsx
 .eslint-reports/
-
-# Local pnpm store and per-user agent settings (not for committing)
 .pnpm-store/
-.claude/settings.local.json
+/test-results/
 
-
-# Local environment and app/runtime data
+# Environment and local runtime state
 .env
 .env.bak-*
 .marinara-legacy-profile-import.json
@@ -29,15 +30,13 @@ dist-ssr
 /scratch/
 packages/
 
-# Rust / Tauri
+# Rust and Tauri
 target/
 src-tauri/target/
 src-tauri/.tauri/
 src-tauri/gen/schemas/
 
-# Tauri Android generated build outputs and local signing files.
-# Keep src-tauri/gen/android itself tracked; Tauri/plugin changes can require
-# edits to the Android manifest, Gradle files, and resources.
+# Android generated build artifacts and signing material (keep src-tauri/gen/android tracked)
 src-tauri/gen/android/.gradle/
 src-tauri/gen/android/app/src/main/assets/
 src-tauri/gen/android/**/build/
@@ -49,18 +48,19 @@ src-tauri/gen/android/**/key.properties
 src-tauri/gen/android/**/keystore.properties
 src-tauri/gen/android/**/*.jks
 src-tauri/gen/android/**/*.keystore
-# Release signing material never belongs in the repo, wherever it lands.
 *.jks
 *.keystore
 *.p12
 *.pfx
 
-# Local session artifacts
-/.pi/
+# Local session and scratch directories
+.claude/settings.local.json
 /.claude/
+/.pi/
 /mobile-rework/
+/.codex-cargo*/
 
-# Editor directories and files
+# Editor and OS files
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
@@ -71,10 +71,4 @@ src-tauri/gen/android/**/*.keystore
 *.njsproj
 *.sln
 *.sw?
-# Codex local build/proof artifacts
-/.codex-cargo*/
 *~[0-9]*
-dist-runner/
-
-# Playwright run output
-/test-results/

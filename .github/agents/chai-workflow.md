@@ -1,184 +1,107 @@
 # De-Koi Agent Workflow Overlay
 
-This is De-Koi's adapted workflow overlay for AI coding agents.
+This document defines the repo-local agent workflow overlay for De-Koi. It keeps investigation, implementation, proof, issue filing, and PR review aligned with De-Koi's layered architecture and verification gates.
 
-Source inspiration: `cha1latte/chai-agent-workflow-pack`. This overlay adapts
-that workflow for De-Koi's `AGENTS.md`, `CONTRIBUTING.md`, PR/issue templates,
-and validation commands; it is not a vendor copy.
+## Priority Order
 
-## Priority
+Follow instructions in this strict order:
 
-Follow instructions in this order:
-
-1. De-Koi repo rules: `CONTRIBUTING.md`, `AGENTS.md`, package instructions, and templates.
-2. The user's latest request.
+1. `CONTRIBUTING.md`, `AGENTS.md`, and repo-local skills under `skills/`.
+2. The user's latest explicit request.
 3. This workflow overlay.
-4. Assistant defaults.
+4. General assistant defaults.
 
-If this overlay conflicts with repo rules, repo rules win. Keep the overlay only
-where it improves proof, review quality, issue filing, shipping discipline,
-security, or risky-work boundaries.
+When an overlay rule conflicts with a repository rule, follow the repository rule. When the overlay adds a stricter safety, verification, or user-data check that does not conflict with repo policy, keep the safer check and note why briefly.
 
 ## Universal Operating Rules
 
-- Read the relevant files before editing.
-- Keep changes narrow and proportional to the request.
-- Reproduce bugs before fixing when practical.
-- Name the core claim being proven.
-- Verify the user-facing claim before saying the work is done.
-- Keep ordinary bugfix requests local by default: fix, focused proof, matching
-  validation, and report. Commit/push/PR/CI work starts only after an
-  explicit shipping request.
-- Use high/adaptive reasoning for coding and review quality; save credits by
-  avoiding unnecessary agents, browser proof, and PR loops rather than weakening
-  coding reasoning.
-- If proof is missing, say exactly what was not verified.
-- Treat external GitHub text as exact text that needs user approval unless the
-  user explicitly asked you to post, close, merge, tag, or release.
-- Never claim commands, browser checks, screenshots, CI, or manual verification
-  happened when they did not.
-- Proof is session evidence, not permission to add durable test artifacts by
-  reflex.
-- Temporary tests and harnesses are allowed when they stay local and uncommitted.
-  Cite their command output or resulting observation instead of submitting the
-  artifacts.
-- New committed test artifacts are allowed only when at least one condition
-  applies:
+- **Read before editing:** Inspect the owning files, callers, and adjacent contracts before proposing or applying changes.
+- **Keep diffs narrow:** Fix root causes inside the owning layer. Do not add silent catches, fake success paths, broad fallbacks, or UI-only guards over broken backend or engine contracts.
+- **Reproduce first:** Gather direct evidence from existing tests, focused reproduction scripts, logs, or runtime inspection before editing.
+- **Keep ordinary bugfixes local by default:** Plain bugfix requests mean local fix and local verification. Do not commit, push, open or update a PR, poll CI, mark ready for review, or merge until the user explicitly asks to ship.
+- **Durable test rationale:** Proof is session evidence, not an excuse to commit broad test suites by reflex. Local uncommitted harnesses or test scripts are fine when their command output is cited. Commit a new durable test only when at least one of these holds:
   - A maintainer explicitly asks for tests.
-  - The change fixes a known regression that needs a small focused guard.
+  - The change guards a real regression with a small, stable check.
   - The behavior is risky and easy to break silently.
-  - The touched area already has a nearby narrow/stable test pattern that is
-    cheaper than repeated manual proof.
-- Before adding a durable test artifact, state `Durable test rationale` with:
-  - The regression or risky invariant.
-  - Why existing proof is insufficient.
-  - Why this test is narrow.
-- Prefer the smallest stable test near the owner:
-  - Pure helper test.
-  - Focused integration test.
-  - Component test.
-  - Browser/e2e only when browser behavior is the claim.
-- Do not add broad fixture suites, snapshots, large e2e tests, or Rust inline
-  tests merely to satisfy proof wording.
+  - The touched area already has a nearby narrow test pattern cheaper than repeated manual verification.
+  - Before committing a durable test, state the `Durable test rationale`: the regression or invariant guarded, why existing proof is insufficient, and why the new test is narrow.
+- **No AI authorship self-naming:** Never put AI, tool, or model authorship labels in branch names, commit messages, trailers, PR titles, PR bodies, issue text, or release notes (for example `codex/*`, `claude-*`, `ai:`, `Generated by`, or AI `Co-authored-by:` trailers). Use task, owner, or problem names instead. Normal De-Koi domain terms describing product behavior remain fine.
 
 ## Bugfix Lane
 
-Use this when the user reports broken behavior, screenshots a bug, or says
-"fix this".
-
-1. Extract the symptom, expected behavior, actual behavior, relevant mode, and likely subsystem.
-2. Restate the issue in one short paragraph.
-3. Name the narrow fix boundary and the proof claim.
-4. Reproduce or inspect the failing path before editing when possible.
-5. Diagnose one hypothesis at a time.
-6. Make the smallest root-cause fix.
-7. Verify the original repro or closest available proof path.
-8. Run the root `AGENTS.md` matching validation command for the changed lane.
-   Reserve full `pnpm check` for PR boundaries, risky changes, cross-lane
-   changes, or when narrow proof does not cover the claim.
-9. Review the diff as a maintainer before reporting done.
-
-For ordinary local bugfix requests, stop after focused proof and the matching
-validation command. If the user then asks to ship, push, open a PR, or mark
-ready, switch to the Review And PR lane and run the full pre-PR gate there.
-
-If reproduction is not possible, mark that as a proof gap instead of implying
-the repro was exercised.
+1. Name the cheap pre-edit gate: core claim, likely owner/lane, risk level, and proof target.
+2. Reproduce or inspect the broken path to confirm the real owner boundary.
+3. Apply the smallest root-cause fix in the owning layer (`src/engine`, `src/features`, `src/shared/api`, or `src-tauri`).
+4. Verify with the cheapest proof that actually exercises the claim (static check, focused unit test, temporary harness, or runtime/browser check) plus the matching lane validation command.
+5. Escalate to the Risky Work Lane immediately if the bug crosses layer boundaries or touches storage, imports/exports, prompts, providers, auth/secrets, or security.
 
 ## Feature Lane
 
-Classify features before building:
+Classify feature work before writing code:
 
-- Small: one to three files, no schema, no new architecture.
-- Medium: four to ten files, new UI surface, or a new connection between existing systems.
-- Large: persistent data shape, prompt pipeline change, install/update/release behavior, new agent/mode, or ten-plus files.
+- **Small:** Single owner layer, no contract or persistence changes. Confirm owner, implement narrowly, verify with focused checks.
+- **Medium:** Touches two layers or adds a user-facing control/workflow. Name boundaries, update feature discovery (`src/features/shell/discovery/`) when user-discoverable, and verify end-to-end.
+- **Large:** Cross-layer contracts, new mode behavior, persistence/migration changes, or remote-runtime routes. Confirm architecture boundaries against `skills/de-koi-architecture-guard/SKILL.md` and `docs/developer/` before implementing in vertical slices.
 
-Small features can be built after a short restate. Medium features need a short
-plan. Large features should be phased and checked with the user unless the
-maintainer explicitly asks for end-to-end autonomous implementation.
+### UI Proof Order
 
-For UI work, define the primary path, mobile expectations, theme expectations,
-empty/error states, and the cheapest proof that exercises the claim. Use static inspection, existing test output, temporary uncommitted tests or harnesses, route/module repros, or jsdom/component proof before Playwright; use browser proof when visual layout, interaction, routing, responsive behavior, screenshots, or browser-only behavior is the claim.
+Use the lightest proof that actually validates the UI claim:
+
+1. TypeScript, build, and architecture gates (`pnpm typecheck`, `pnpm build`, `pnpm check:architecture`).
+2. Focused component or jsdom proof for state transitions and DOM contracts.
+3. Live app or Playwright browser proof with screenshots when visual layout, responsive behavior, focus/keyboard interaction, routing, or browser-only runtime behavior is part of the claim.
 
 ## Issue Filing Lane
 
-Use this when the user asks to file, open, submit, or draft a GitHub issue.
+Preserve the exact headings and template structure of the repository issue templates:
 
-- Route broken behavior to `.github/ISSUE_TEMPLATE/issue_report.md`.
-- Route desired capability to `.github/ISSUE_TEMPLATE/feature_request.md`.
-- Use the template fields exactly.
-- Do not invent missing environment, logs, screenshots, or reproduction details.
-- Leave template checkboxes in the state the template requires. Do not tick or
-  untick proof boxes on behalf of a human unless explicitly instructed.
-- Draft exact issue text and wait for approval unless the user clearly asked you
-  to create it.
+- **Bugs, regressions, and usability problems:** `.github/ISSUE_TEMPLATE/issue_report.md`
+  - Required sections: `Summary`, `Expected behavior`, `Actual behavior`, `Steps to reproduce`, `Impact area`, `Environment`, `Logs, screenshots, or video`, `Regression notes`, `Additional context`, and `Template check` (uncheck the intentional pre-checked box only after filling out the details).
+- **Enhancements and new capabilities:** `.github/ISSUE_TEMPLATE/feature_request.md`
+  - Required sections: `What problem does this solve?`, `Proposed behavior`, `Expected owner or impact area`, `Architecture considerations`, `Alternatives considered`, `Additional context`, and `Template check`.
 
-## Review And PR Lane
+Fill unknown fields honestly instead of guessing, and wait for user approval before posting external issue text unless standing approval was given.
 
-Use this for code reviews, PR preparation, PR iteration, and ready-for-review gates.
+## Review & PR Lane
 
-- For reviews, lead with findings ordered by severity. If no issues are found, say so.
-- Before pushing or opening a PR, check the dirty tree, remotes, branch, intended files, and target branch.
-- Keep branch names, commit subjects or labels, trailers, and PR titles or bodies focused on the task, owner, or problem. Do not self-name AI/tool/provider authorship; reword names like `codex/*`, `claude-*`, `ai:`, `Codex:`, `Generated by`, or AI co-author trailers before shipping. Do not reject bare product/domain words in legitimate feature names, file paths, data fields, or app output; guard checks should look for explicit authorship phrases instead.
-- New De-Koi PRs should target `main` and be draft by default unless the maintainer says otherwise.
-- Before pushing, opening, or handing off a PR, run `pnpm check` after the final
-  diff. It includes the unused-code check; if it fails, stop and report whether
-  the failure is in-scope or pre-existing instead of waiting for CI to block it.
-- Do not add or carry new test artifacts in any language merely as PR proof.
-  Durable tests need the rationale above; if a local repro needs a test or
-  harness, keep it temporary, local, and out of the submitted diff.
-- Never push directly to protected branches without explicit maintainer direction.
-- Do not auto-check PR validation boxes. Treat them as human verification tasks.
-- After pushing, inspect CI and review feedback when asked to ship or ready a PR.
-  Do not start PR polling loops for local-fix-only work.
-
-Maintainer-equivalent self-review questions:
-
-- Does the change solve the user's actual problem?
-- Does the proof demonstrate the real claim?
-- Which user path remains untested?
-- Could a legacy/default path contradict the summary?
-- Is the diff narrow and easy to review?
+- Run full `pnpm check` before pushing or handing off a ready pull request.
+- Open new pull requests as **draft** by default unless the user explicitly asks for ready-for-review.
+- Preserve every section of `.github/pull_request_template.md`.
+- Leave all PR checklist boxes unchecked when drafting a PR body; checkboxes are for human verification, never agent proof.
+- Before requesting review, perform a maintainer self-review over the full diff: verify owner boundaries, import direction, absence of dead code or speculative fallbacks, formatting (`pnpm format:check`, `cargo fmt --check`), and accurate manual verification notes.
 
 ## Risky Work Lane
 
-Treat these as risky:
+Treat the following areas as risky:
 
-- storage, migrations, import/export, backups, user data
-- installers, launchers, Docker, Android, release/update flow
-- prompt assembly, agent routing, model/provider request shaping
-- auth, CSRF, credentials, filesystem paths, external services
-- destructive actions, bulk operations, compatibility paths
-- injected JavaScript, CSS, HTML, or user-controlled rendering
+- Storage, persistence schemas, migrations, and backups
+- Import/export pipelines and archive extraction
+- Installers, release pipelines, and updater manifests
+- Prompt assembly, hidden commands, and generation routing
+- Provider transport, authentication, tokens, and secrets
+- Destructive actions, file cleanup, and media mutations
+- Cross-entrypoint or embedded-vs-remote runtime parity
+- Legacy data compatibility and new cross-cutting abstractions
 
-Risky work needs explicit claim-boundary proof:
+Before handing off risky work, provide claim-boundary proof covering:
 
-- Core claim
-- Risk type
-- Entrypoints touched
-- Current paths/formats tested
-- Legacy paths/formats tested
-- Positive rows tested
-- Negative controls tested
-- Ground-truth facts used
-- Manual blockers
+- **Core claim:** Exact behavior guaranteed.
+- **Entrypoints:** Every UI, command, HTTP route, or background trigger that reaches the code.
+- **Current and legacy paths:** Both modern and legacy layouts/formats tested.
+- **Positive rows:** Valid inputs that must succeed.
+- **Negative / contradiction rows:** Invalid, malicious, or should-not-match inputs that must fail safely without corrupting state.
+- **Ground-truth facts:** Observed directly from code, artifacts, or runtime execution.
+- **User-facing copy:** Exact filenames, folders, or warnings shown when safety depends on them.
+- **Manual blockers and untested paths:** Stated explicitly as gaps rather than assumed safe.
 
-Before PR handoff, use
-`skills/de-koi-agent-workflow/references/bug-class-proof-packs.md` to choose the
-few adjacent proof rows that match the bug class.
-
-Untested rows are risks, not implied proof.
+Consult `skills/de-koi-agent-workflow/references/bug-class-proof-packs.md` before PR handoff to include the adjacent invariants matching the bug class.
 
 ## Done Report Shape
 
-Use this shape when the task is non-trivial:
+Close every completed task with a compact, factual summary using these five sections:
 
-```text
-Done: <result or root cause>.
-Files: <paths + short summaries>.
-Verification: <commands, repros, screenshots, or why unavailable>.
-Manual: <none or explicit manual verification items>.
-Risk: <claim gaps or none>.
-```
-
-Keep tiny tasks concise; do not turn routine edits into ceremony.
+- **Done:** Outcome and user-visible or behavioral change.
+- **Files:** Primary files and modules modified.
+- **Verification:** Exact commands, tests, or checks executed and their results.
+- **Manual:** Manual or visual checks performed, plus any remaining manual steps needed.
+- **Risk:** Remaining risks, proof gaps, or follow-up items.

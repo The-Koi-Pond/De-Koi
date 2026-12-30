@@ -1,3 +1,5 @@
+# Cargo-deny dependency, advisory, ban, source, and license policy for De-Koi.
+
 [graph]
 all-features = true
 
@@ -5,15 +7,13 @@ all-features = true
 version = 2
 yanked = "warn"
 unmaintained = "workspace"
-# tauri-plugin-devtools 2.2 no longer pulls in h2 0.3.27 (RUSTSEC-2026-0258) or
-# ringbuf < 0.5.2 (RUSTSEC-2026-0293); scripts/check-rust-advisory-boundaries.mjs
-# keeps both out of every build graph.
-# Temporary: RUSTSEC-2026-0543 says chrono is unmaintained (no vulnerability, no
-# safe upgrade). Remove this waiver when #1719 replaces chrono.
-# Temporary: RUSTSEC-2026-0724 (zbus 5 stops reading a D-Bus connection on an unknown
-# header field; Linux only). Fixed in zbus 6.9, but tauri-plugin-notification 2.8.1 and
-# tauri-plugin-opener 2.7.3 still require zbus 5. Remove when both move to zbus 6.
-ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0724"]
+# Temporary waivers for transitive dependencies tracked upstream:
+# - RUSTSEC-2026-0543: chrono unmaintained advisory (#1719)
+# - RUSTSEC-2026-0724: Linux-only zbus 5 transitive dependency pulled in by Tauri plugins
+ignore = [
+  "RUSTSEC-2026-0543",
+  "RUSTSEC-2026-0724",
+]
 
 [bans]
 multiple-versions = "warn"

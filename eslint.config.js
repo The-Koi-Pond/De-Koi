@@ -4,15 +4,25 @@ import importX from "eslint-plugin-import-x";
 import reactHooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
 
-const sourceFiles = ["src/**/*.{js,jsx,mjs,cjs,ts,tsx}"];
-const tsSourceFiles = ["src/**/*.{ts,tsx}"];
-const typeScriptRecommendedConfigs = tseslint.configs.recommended.slice(1).map((config) => ({
-  ...config,
-  name: `marinara/${config.name}`,
-  files: tsSourceFiles,
-}));
+const engineRestrictedPaths = [
+  { name: "react", message: "src/engine must remain React-free." },
+  { name: "react-dom", message: "src/engine must remain React-free." },
+  { name: "zustand", message: "src/engine must not import Zustand." },
+  { name: "@tauri-apps/api", message: "src/engine must not import @tauri-apps/api directly." },
+];
 
-export default tseslint.config(
+const engineRestrictedPatterns = [
+  {
+    group: ["@tauri-apps/api/*"],
+    message: "src/engine must not import @tauri-apps/api directly.",
+  },
+  {
+    group: ["@/shared/api/*", "../../shared/api/*", "../../../shared/api/*"],
+    message: "src/engine must depend on capability ports rather than src/shared/api adapters.",
+  },
+];
+
+export default [
   {
     linterOptions: {
       reportUnusedDisableDirectives: false,
@@ -50,17 +60,14 @@ export default tseslint.config(
       "react-hooks": reactHooks,
     },
     settings: {
-      "import-x/resolver-next": [
-        {
-          name: "eslint-import-resolver-typescript",
-          options: {
-            project: "tsconfig.json",
-          },
+      "import-x/resolver": {
+        typescript: {
+          project: "./tsconfig.json",
         },
-      ],
+      },
       "boundaries/elements": [
         { type: "app", pattern: "src/app/**" },
-        { type: "features", pattern: "src/features/*/**" },
+        { type: "features", pattern: "src/features/**" },
         { type: "engine", pattern: "src/engine/**" },
         { type: "shared", pattern: "src/shared/**" },
       ],
@@ -74,7 +81,7 @@ export default tseslint.config(
           patterns: [
             {
               group: ["@/features/*/components/*", "@/features/*/hooks/*", "@/features/*/stores/*"],
-              message: "Import feature code through an explicit public API instead of private internals.",
+              message: "Import from a feature package's public entrypoint instead of its private internals.",
             },
           ],
         },
@@ -89,12 +96,12 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ["@/features/*", "../features/*", "../../features/*", "../../../features/*"],
-              message: "Shared code is a lower layer and must not import feature implementations.",
+              group: ["@/features", "@/features/*", "../features/*", "../../features/*", "../../../features/*"],
+              message: "src/shared must not import from src/features.",
             },
             {
-              group: ["@/app/*", "../app/*", "../../app/*", "../../../app/*"],
-              message: "Shared code must not import app composition code.",
+              group: ["@/app", "@/app/*", "../app/*", "../../app/*", "../../../app/*"],
+              message: "src/shared must not import from src/app.",
             },
           ],
         },
@@ -107,18 +114,8 @@ export default tseslint.config(
       "no-restricted-imports": [
         "error",
         {
-          paths: [
-            { name: "react", message: "Engine code must stay UI-framework independent." },
-            { name: "react-dom", message: "Engine code must stay UI-framework independent." },
-            { name: "zustand", message: "Engine code must not depend on UI stores." },
-            { name: "@tauri-apps/api", message: "Engine code must use capability ports, not Tauri directly." },
-          ],
-          patterns: [
-            {
-              group: ["@tauri-apps/api/*", "@/shared/api/*", "../../shared/api/*", "../../../shared/api/*"],
-              message: "Engine code must use capability ports, not concrete shared API adapters.",
-            },
-          ],
+          paths: engineRestrictedPaths,
+          patterns: engineRestrictedPatterns,
         },
       ],
     },
@@ -129,10 +126,19 @@ export default tseslint.config(
       "no-restricted-imports": [
         "error",
         {
+          paths: engineRestrictedPaths,
           patterns: [
+            ...engineRestrictedPatterns,
             {
-              group: ["@/engine/modes/roleplay/*", "@/engine/modes/game/*", "../roleplay/*", "../game/*"],
-              message: "Chat mode must not import roleplay or game internals.",
+              group: [
+                "@/engine/modes/roleplay/*",
+                "@/engine/modes/game/*",
+                "../roleplay/*",
+                "../game/*",
+                "../../roleplay/*",
+                "../../game/*",
+              ],
+              message: "src/engine/modes/chat must not import roleplay or game mode modules.",
             },
           ],
         },
@@ -145,10 +151,19 @@ export default tseslint.config(
       "no-restricted-imports": [
         "error",
         {
+          paths: engineRestrictedPaths,
           patterns: [
+            ...engineRestrictedPatterns,
             {
-              group: ["@/engine/modes/chat/*", "@/engine/modes/game/*", "../chat/*", "../game/*"],
-              message: "Roleplay mode must not import chat or game internals.",
+              group: [
+                "@/engine/modes/chat/*",
+                "@/engine/modes/game/*",
+                "../chat/*",
+                "../game/*",
+                "../../chat/*",
+                "../../game/*",
+              ],
+              message: "src/engine/modes/roleplay must not import chat or game mode modules.",
             },
           ],
         },
@@ -161,10 +176,19 @@ export default tseslint.config(
       "no-restricted-imports": [
         "error",
         {
+          paths: engineRestrictedPaths,
           patterns: [
+            ...engineRestrictedPatterns,
             {
-              group: ["@/engine/modes/chat/*", "@/engine/modes/roleplay/*", "../chat/*", "../roleplay/*"],
-              message: "Game mode must not import chat or roleplay internals.",
+              group: [
+                "@/engine/modes/chat/*",
+                "@/engine/modes/roleplay/*",
+                "../chat/*",
+                "../roleplay/*",
+                "../../chat/*",
+                "../../roleplay/*",
+              ],
+              message: "src/engine/modes/game must not import chat or roleplay mode modules.",
             },
           ],
         },
@@ -172,16 +196,15 @@ export default tseslint.config(
     },
   },
   {
-    name: "marinara/js-recommended",
-    files: sourceFiles,
-    rules: {
-      ...js.configs.recommended.rules,
-    },
+    files: ["src/**/*.{js,jsx,mjs,cjs,ts,tsx}"],
+    rules: js.configs.recommended.rules,
   },
-  ...typeScriptRecommendedConfigs,
+  ...tseslint.configs.recommended.slice(1).map((config) => ({
+    ...config,
+    files: ["src/**/*.{ts,tsx}"],
+  })),
   {
-    name: "marinara/typescript-pragmatic-relaxations",
-    files: tsSourceFiles,
+    files: ["src/**/*.{ts,tsx}"],
     rules: {
       "@typescript-eslint/no-empty-object-type": "off",
       "@typescript-eslint/no-explicit-any": "off",
@@ -200,8 +223,7 @@ export default tseslint.config(
     },
   },
   {
-    name: "marinara/app-mutation-wrapper",
-    files: tsSourceFiles,
+    files: ["src/**/*.{ts,tsx}"],
     ignores: ["src/shared/hooks/use-mutation.ts", "src/**/*.{spec,test}.{ts,tsx}"],
     rules: {
       "@typescript-eslint/no-restricted-imports": [
@@ -211,11 +233,11 @@ export default tseslint.config(
             {
               name: "@tanstack/react-query",
               importNames: ["useMutation"],
-              message: "Use useMutation from src/shared/hooks/use-mutation so failed mutate() calls reach the user.",
+              message: "Use src/shared/hooks/use-mutation instead of importing useMutation directly.",
             },
           ],
         },
       ],
     },
   },
-);
+];

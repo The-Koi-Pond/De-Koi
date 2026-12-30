@@ -34,7 +34,7 @@ jobs:
             echo "::error::Pre-alpha platform builds are manual-only and may only run from the main branch. Selected branch: ${GITHUB_REF_NAME}"
             exit 1
           fi
-          echo "Building pre-alpha artifacts from ${GITHUB_REF_NAME}."
+          echo "Building pre-alpha platform artifacts from ${GITHUB_REF_NAME}."
 
   create-prealpha-release:
     name: Create draft pre-release
@@ -57,7 +57,7 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           short_sha="${GITHUB_SHA::7}"
           tag_name="prealpha-de-koi-v${version}-run${GITHUB_RUN_NUMBER}-attempt${GITHUB_RUN_ATTEMPT}-${short_sha}"
-          release_name="De-Koi Pre-Alpha Test Build v${version} #${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          release_name="${PREALPHA_PRODUCT_NAME} Build v${version} #${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           {
             echo "version=${version}"
             echo "tag_name=${tag_name}"
@@ -76,65 +76,58 @@ jobs:
           EXTRA_RELEASE_NOTES: ${{ inputs.extra_release_notes }}
         with:
           script: |
-            const extraNotes = (process.env.EXTRA_RELEASE_NOTES || '').trim();
-            const branch = context.ref.replace('refs/heads/', '');
+            const extraNotes = (process.env.EXTRA_RELEASE_NOTES || "").trim();
+            const branch = context.ref.replace("refs/heads/", "");
             const bodyLines = [
-              '# ⚠️ DE-KOI PRE-ALPHA TEST BUILD — EXPECT BREAKAGE ⚠️',
-              '',
-              'This is a **manual De-Koi pre-alpha test build** for team testing. It is marked as a **GitHub pre-release** and forced to **not be the latest release**.',
-              '',
-              '## 🚨 Read before downloading',
-              '',
-              '- **Almost everything may be broken.** Expect crashes, missing behavior, unfinished UI, incomplete migration paths, broken imports/exports, provider/runtime issues, and platform-specific failures.',
-              '- **Use throwaway data only.** Back up existing De-Koi data before launching this build. Do not use this for real saves, production stories, or important chats.',
-              '- **Unsigned and unnotarized.** Windows SmartScreen, Linux package trust warnings, and Android debug-build warnings are expected.',
-              '- **No stable-update promise.** These artifacts do not publish updater metadata and should not be treated as an official update channel.',
-              '- **Built only from the `main` branch.** This workflow does not publish from other development branches, mark itself as latest, or publish stable updater metadata.',
-              '- **macOS is intentionally excluded for now.** macOS builds are paused until we have a macOS user on the dev team.',
-              '- **iOS is intentionally excluded for now.** iOS needs Apple signing/provisioning/TestFlight planning before CI distribution.',
-              '',
-              '## Included artifacts when the workflow succeeds',
-              '',
-              '- Windows x64 desktop Tauri bundles, unsigned, using the pre-alpha app identity.',
-              '- Linux x64 desktop Tauri bundles, unsigned, using the pre-alpha app identity.',
-              '- Android arm64 debug APK, debug-signed by Android tooling, using `com.de_koi.prealpha` as the test application id.',
-              '- Raspberry Pi OS Lite ARM64 bare-metal web/runtime tarball for Caddy or nginx deployment.',
-              '',
-              '## Build identity',
-              '',
-              '- App label: **De-Koi Pre-Alpha**',
-              '- Desktop Tauri identifier: `com.de-koi.prealpha`',
-              '- Android application id: `com.de_koi.prealpha`',
+              "# DE-KOI PRE-ALPHA TEST BUILD - EXPECT BREAKAGE",
+              "",
+              "This is a **manual De-Koi pre-alpha test build** for team testing across desktop, Android, and Raspberry Pi bare-metal targets. It is marked as a **GitHub pre-release** and forced to **not be the latest release**.",
+              "",
+              "## Read before downloading",
+              "",
+              "- **Almost everything may be broken.** Expect crashes, missing behavior, unfinished UI, incomplete migration paths, broken imports/exports, provider/runtime issues, and platform-specific failures.",
+              "- **Use throwaway data only.** Back up existing De-Koi data before launching this build. Do not use this for real saves, production stories, or important chats.",
+              "- **Unsigned test artifacts.** Desktop installers and Android debug APKs are unsigned and will trigger OS security prompts. These builds do not publish updater metadata or an official update channel.",
+              "- **Built only from the `main` branch.** This workflow never publishes from other branches and never marks itself as latest.",
+              "",
+              "## Included artifacts when the workflow succeeds",
+              "",
+              "- Windows x64 unsigned desktop installer bundle.",
+              "- Linux x64 unsigned desktop packages.",
+              "- Android ARM64 debug APK (`com.de_koi.prealpha`).",
+              "- Raspberry Pi OS Lite ARM64 bare-metal web/runtime tarball and `.sha256` checksum.",
+              "",
+              "## Build identity",
+              "",
+              `- Product: \`${process.env.PREALPHA_PRODUCT_NAME}\``,
               `- Source branch: \`${branch}\``,
               `- Source commit: \`${context.sha}\``,
               `- Version: \`${process.env.APP_VERSION}\``,
               `- Short SHA: \`${process.env.SHORT_SHA}\``,
-              '',
-              '## License And Source',
-              '',
-              'De-Koi is an unofficial project that began as a fork of Marinara Engine. It is a separate project and is not an official Marinara Engine release, support channel, or distribution.',
-              '',
-              'De-Koi is not sponsored by, endorsed by, or released on behalf of Marinara Engine, Spicy Marinara, Pasta Devs, or the Marinara Engine project.',
-              '',
-              'De-Koi is licensed under the GNU Affero General Public License version 3. The corresponding source code for this build is available from this repository at the source commit listed above.',
-              '',
-              'See `LICENSE.txt` and `NOTICE.md` in the repository for license, attribution, source, and other notices.',
-              '',
+              "",
+              "## License And Source",
+              "",
+              "De-Koi is an unofficial project that began as a fork of Marinara Engine. It is a separate project and is not an official Marinara Engine release, support channel, or distribution.",
+              "",
+              "De-Koi is not sponsored by, endorsed by, or released on behalf of Marinara Engine, Spicy Marinara, Pasta Devs, or the Marinara Engine project.",
+              "",
+              "De-Koi is licensed under the GNU Affero General Public License version 3 (AGPL-3.0-or-later). The corresponding source code for this build is available from this repository at the source commit listed above.",
+              "",
+              "See `LICENSE.txt` and `NOTICE.md` in the repository for license, attribution, source, and other notices.",
+              "",
             ];
 
             if (extraNotes) {
-              bodyLines.push('## Operator notes', '', extraNotes, '');
+              bodyLines.push("## Operator notes", "", extraNotes, "");
             }
 
             bodyLines.push(
-              '## Tester guidance',
-              '',
-              '1. Download only the artifact for your platform from the assets below.',
-              '2. Install/run it only on a machine or profile where data loss is acceptable.',
-              '3. Report issues with platform, artifact name, source commit, and logs/screenshots when possible.',
+              "## Tester guidance",
+              "",
+              "1. Download only the artifact for your test platform from the assets below.",
+              "2. Run it only with throwaway data where data loss is acceptable.",
+              "3. Report issues with artifact name, source commit, and logs or screenshots when possible.",
             );
-
-            const body = bodyLines.join('\n');
 
             const { data } = await github.rest.repos.createRelease({
               owner: context.repo.owner,
@@ -142,14 +135,14 @@ jobs:
               tag_name: process.env.TAG_NAME,
               target_commitish: context.sha,
               name: process.env.RELEASE_NAME,
-              body,
+              body: bodyLines.join("\n"),
               draft: true,
               prerelease: true,
-              make_latest: 'false',
+              make_latest: "false",
             });
 
-            core.setOutput('release_id', String(data.id));
-            core.setOutput('release_url', data.html_url);
+            core.setOutput("release_id", String(data.id));
+            core.setOutput("release_url", data.html_url);
 
   build-desktop:
     name: Desktop ${{ matrix.asset_slug }}
@@ -204,24 +197,20 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            rpm \
             fakeroot \
             dpkg-dev
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build and upload unsigned pre-alpha desktop bundle
+      - name: Build and upload unsigned desktop bundles
         uses: tauri-apps/tauri-action@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DE_KOI_SOURCE_COMMIT: ${{ github.sha }}
         with:
           releaseId: ${{ needs.create-prealpha-release.outputs.release_id }}
-          releaseDraft: true
-          prerelease: true
           includeUpdaterJson: false
-          updaterJsonPreferNsis: true
-          tauriScript: pnpm tauri
           assetNamePattern: "De-Koi-PreAlpha-${{ matrix.asset_slug }}_[version]_[arch][setup][ext]"
           args: "--ci --no-sign --config ${{ env.PREALPHA_CONFIG }} --target ${{ matrix.rust_target }}"
 
@@ -272,33 +261,31 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build pre-alpha Android debug APK
+      - name: Build Android debug APK
+        shell: bash
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           DE_KOI_ANDROID_APPLICATION_ID: ${{ env.PREALPHA_ANDROID_APPLICATION_ID }}
           DE_KOI_ANDROID_APP_NAME: ${{ env.PREALPHA_ANDROID_APP_NAME }}
-        # Keep Android on the generated source package from tauri.conf.json; Gradle applies the pre-alpha app id/name.
+          DE_KOI_SOURCE_COMMIT: ${{ github.sha }}
         run: pnpm tauri android build --debug --apk --ci --target "${PREALPHA_ANDROID_TAURI_TARGET}"
 
-      - name: Collect Android release assets
+      - name: Collect Android artifacts
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          while IFS= read -r -d '' file; do
-            base="$(basename "${file}" | tr ' ' '-' | tr -cd '[:alnum:]._+-')"
-            base="${base//universal-/}"
-            cp "${file}" "release-assets/De-Koi-PreAlpha-android-arm64-debug-${base}"
-          done < <(find src-tauri/gen/android/app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) -print0)
-
-          echo "Collected assets:"
-          find release-assets -maxdepth 1 -type f -print
-          asset_count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          if [ "${asset_count}" -eq 0 ]; then
-            echo "::error::No Android release assets were produced."
+          mapfile -t artifacts < <(find src-tauri/gen/android/app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) | sort)
+          if [ "${#artifacts[@]}" -eq 0 ]; then
+            echo "::error::No Android .apk or .aab artifacts were produced."
             exit 1
           fi
+          for artifact in "${artifacts[@]}"; do
+            base="$(basename "${artifact}")"
+            cp "${artifact}" "release-assets/De-Koi-PreAlpha-android-arm64-debug-${base}"
+          done
+          ls -la release-assets
 
       - name: Upload Android workflow artifact
         uses: actions/upload-artifact@v7
@@ -404,7 +391,7 @@ jobs:
               release_id: Number(process.env.RELEASE_ID),
               draft: false,
               prerelease: true,
-              make_latest: 'false',
+              make_latest: "false",
             });
 
       - name: Release URL

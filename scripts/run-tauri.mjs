@@ -1,46 +1,51 @@
-import { spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const home = homedir();
-const cargoHome = process.env.CARGO_HOME || (home ? join(home, ".cargo") : "");
-const cargoBin = cargoHome ? join(cargoHome, "bin") : "";
-const localTauriCli = join(process.cwd(), "node_modules", "@tauri-apps", "cli", "tauri.js");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tauriCliBin = path.resolve(repoRoot, "node_modules/@tauri-apps/cli/tauri.js");
 
-const env = { ...process.env };
-const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") || "PATH";
-const tauriArgs = process.argv.slice(2);
-const isTauriDev = tauriArgs[0] === "dev";
-const autoDevtoolsEnv = "DE_KOI_TAURI_AUTO_DEVTOOLS";
-const legacyAutoDevtoolsEnv = "MARINARA_TAURI_AUTO_DEVTOOLS";
-const webview2DebugArg = "--remote-debugging-port=9222";
-const devtoolsFeature = "devtools";
+function prependCargoBinToPath(env) {
+  const cargoHome = env.CARGO_HOME || path.join(os.homedir(), ".cargo");
+  const cargoBinDir = path.join(cargoHome, "bin");
+  if (!existsSync(cargoBinDir)) return;
 
-function splitCargoFeatures(value) {
-  return value.split(/[,\s]+/).filter(Boolean);
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  const currentPath = env[pathKey] ?? "";
+  const entries = currentPath ? currentPath.split(path.delimiter) : [];
+  const normalizeEntry = (entry) => (process.platform === "win32" ? entry.toLowerCase() : entry);
+  const targetNormalized = normalizeEntry(path.resolve(cargoBinDir));
+  const alreadyPresent = entries.some((entry) => entry && normalizeEntry(path.resolve(entry)) === targetNormalized);
+
+  if (!alreadyPresent) {
+    env[pathKey] = currentPath ? `${cargoBinDir}${path.delimiter}${currentPath}` : cargoBinDir;
+  }
 }
 
-function hasCargoFeature(args, feature) {
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--") {
-      return false;
-    }
+function splitFeatureList(value) {
+  return value
+    .split(/[,\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function hasDevtoolsFeature(tauriArgs) {
+  for (let index = 0; index < tauriArgs.length; index += 1) {
+    const arg = tauriArgs[index];
     if (arg === "--features" || arg === "-f") {
-      for (let featureIndex = index + 1; featureIndex < args.length; featureIndex += 1) {
-        const value = args[featureIndex];
-        if (!value || value.startsWith("-")) {
-          break;
-        }
-        if (splitCargoFeatures(value).includes(feature)) {
-          return true;
-        }
+      const next = tauriArgs[index + 1];
+      if (next && splitFeatureList(next).includes("devtools")) {
+        return true;
       }
-      continue;
-    }
-    if (arg.startsWith("--features=")) {
-      if (splitCargoFeatures(arg.slice("--features=".length)).includes(feature)) {
+      index += 1;
+    } else if (arg.startsWith("--features=")) {
+      if (splitFeatureList(arg.slice("--features=".length)).includes("devtools")) {
+        return true;
+      }
+    } else if (arg.startsWith("-f=")) {
+      if (splitFeatureList(arg.slice("-f=".length)).includes("devtools")) {
         return true;
       }
     }
@@ -48,71 +53,71 @@ function hasCargoFeature(args, feature) {
   return false;
 }
 
-function insertBeforeRunnerArgs(args, values) {
+function injectDevtoolsFeature(args) {
   const separatorIndex = args.indexOf("--");
+  const tauriArgs = separatorIndex === -1 ? args : args.slice(0, separatorIndex);
+  if (hasDevtoolsFeature(tauriArgs)) return args;
+
+  const updated = [...args];
   if (separatorIndex === -1) {
-    args.push(...values);
-    return;
+    updated.push("--features", "devtools");
+  } else {
+    updated.splice(separatorIndex, 0, "--features", "devtools");
   }
-  args.splice(separatorIndex, 0, ...values);
+  return updated;
 }
 
-if (cargoBin && existsSync(cargoBin)) {
-  env[pathKey] = [cargoBin, env[pathKey]].filter(Boolean).join(delimiter);
+function run() {
+  if (!existsSync(tauriCliBin)) {
+    console.error(`Local @tauri-apps/cli binary not found at ${tauriCliBin}. Run "pnpm install" first.`);
+    process.exit(1);
+  }
+
+  const env = { ...process.env };
+  prependCargoBinToPath(env);
+
+  let args = process.argv.slice(2);
+  if (args[0] === "dev") {
+    const autoDevtools = env.DE_KOI_TAURI_AUTO_DEVTOOLS === "1" || env.MARINARA_TAURI_AUTO_DEVTOOLS === "1";
+
+    if (autoDevtools) {
+      env.DE_KOI_TAURI_AUTO_DEVTOOLS = "1";
+      args = injectDevtoolsFeature(args);
+
+      if (process.platform === "win32") {
+        const existingArgs = env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS ?? "";
+        if (!/--remote-debugging-port(?:=|\s|$)/i.test(existingArgs)) {
+          env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = existingArgs
+            ? `${existingArgs} --remote-debugging-port=9222`
+            : "--remote-debugging-port=9222";
+        }
+        console.log("[run-tauri] WebView2 remote debugging enabled on port 9222.");
+      }
+    }
+
+    if (process.platform === "linux") {
+      console.log("[run-tauri] Linux WebKitGTK: right-click inside the window and choose Inspect for Web Inspector.");
+    } else if (process.platform === "darwin") {
+      console.log("[run-tauri] macOS: attach Safari Web Inspector from Safari's Develop menu.");
+    }
+  }
+
+  const result = spawnSync(process.execPath, [tauriCliBin, ...args], {
+    env,
+    shell: false,
+    stdio: "inherit",
+  });
+
+  if (result.error) {
+    console.error(`Failed to launch Tauri CLI: ${result.error.message}`);
+    process.exit(1);
+  }
+
+  if (result.signal) {
+    process.kill(process.pid, result.signal);
+  }
+
+  process.exit(result.status ?? 1);
 }
 
-if (isTauriDev) {
-  const autoDevtoolsRequested = env[autoDevtoolsEnv] === "1" || env[legacyAutoDevtoolsEnv] === "1";
-
-  if (autoDevtoolsRequested) {
-    env[autoDevtoolsEnv] = "1";
-  }
-
-  if (autoDevtoolsRequested && !hasCargoFeature(tauriArgs, devtoolsFeature)) {
-    insertBeforeRunnerArgs(tauriArgs, ["--features", devtoolsFeature]);
-  }
-
-  if (
-    autoDevtoolsRequested &&
-    process.platform === "win32" &&
-    !env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS?.includes("--remote-debugging-port=")
-  ) {
-    env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, webview2DebugArg]
-      .filter(Boolean)
-      .join(" ");
-    console.info("[tauri dev] WebView2 debugging enabled at http://127.0.0.1:9222");
-  }
-
-  if (process.platform === "linux") {
-    console.info("[tauri dev] WebKitGTK inspection enabled through the native Web Inspector.");
-  }
-
-  if (process.platform === "darwin") {
-    console.info("[tauri dev] WebKit inspection enabled through Safari Web Inspector.");
-  }
-}
-
-if (!existsSync(localTauriCli)) {
-  console.error("Missing local @tauri-apps/cli. Run `pnpm install` first.");
-  process.exit(1);
-}
-
-const child = spawn(process.execPath, [localTauriCli, ...tauriArgs], {
-  env,
-  shell: false,
-  stdio: "inherit",
-});
-
-child.on("error", (error) => {
-  console.error(error.message);
-  process.exit(1);
-});
-
-child.on("exit", (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-    return;
-  }
-
-  process.exit(code ?? 1);
-});
+run();

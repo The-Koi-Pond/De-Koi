@@ -1,22 +1,25 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const DEFAULT_PREVIEW_PORT = 4175;
-
-function resolvePreviewPort(value: string | undefined): number {
-  if (value === undefined || value.trim() === "") {
-    return DEFAULT_PREVIEW_PORT;
+function resolvePreviewPort(): number {
+  const raw = process.env.PLAYWRIGHT_PORT;
+  if (raw === undefined || raw.trim() === "") {
+    return 4175;
   }
 
-  const port = Number(value);
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid PLAYWRIGHT_PORT "${raw}": must be an integer between 1 and 65535.`);
+  }
 
+  const port = Number(trimmed);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`PLAYWRIGHT_PORT must be an integer from 1 to 65535. Received: ${value}`);
+    throw new Error(`Invalid PLAYWRIGHT_PORT "${raw}": must be an integer between 1 and 65535.`);
   }
 
   return port;
 }
 
-const previewPort = resolvePreviewPort(process.env.PLAYWRIGHT_PORT);
+const previewPort = resolvePreviewPort();
 const previewUrl = `http://127.0.0.1:${previewPort}`;
 
 export default defineConfig({
