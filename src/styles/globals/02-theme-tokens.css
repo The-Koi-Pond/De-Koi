@@ -1,9 +1,5 @@
-/* Default dark/light theme tokens and light-mode overrides. */
+/* Default dark and light theme semantic tokens, decorative palettes, glass tokens, and light overrides. */
 
-/* ─────────────────────────────────────────────
-   2. DARK THEME VARIABLES
-   Default color tokens, palette, and font.
-   ───────────────────────────────────────────── */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
@@ -36,13 +32,16 @@
   --convo-background: #0b1c23;
   --rp-assistant-bubble-rgb: 16, 33, 41;
   --rp-user-bubble-rgb: 24, 44, 52;
+
   --de-koi-reading-surface: var(--background);
   --de-koi-reading-ink: var(--foreground);
   --de-koi-surface-raised: var(--card);
   --de-koi-text-secondary: var(--muted-foreground);
   --de-koi-reading-measure: 68ch;
+
   --glow-primary: rgba(255, 137, 87, 0.16);
   --glow-accent: rgba(82, 225, 218, 0.12);
+
   --tracker-card-neutral-surface-top: color-mix(
     in srgb,
     color-mix(in srgb, var(--secondary) 66%, var(--accent) 34%) 91%,
@@ -142,9 +141,6 @@
   --mobile-navbar-height: 3.5rem;
 }
 
-/* ─────────────────────────────────────────────
-   3. LIGHT THEME VARIABLES
-   ───────────────────────────────────────────── */
 [data-theme="light"] {
   color-scheme: light;
 
@@ -154,8 +150,6 @@
   --card-foreground: #243238;
   --popover: #fffdf8;
   --popover-foreground: #243238;
-  /* Primary and muted ink are tuned to keep 4.5:1 on --background, --secondary,
-     and white button text. */
   --primary: #a8441b;
   --primary-foreground: #ffffff;
   --secondary: #e8efeb;
@@ -179,6 +173,7 @@
   --rp-user-bubble-rgb: 234, 240, 235;
   --glow-primary: rgba(173, 75, 28, 0.1);
   --glow-accent: rgba(95, 178, 168, 0.08);
+
   --tracker-card-neutral-surface-top: color-mix(in srgb, var(--card) 84%, var(--accent) 16%);
   --tracker-card-neutral-surface-bottom: color-mix(in srgb, var(--secondary) 86%, var(--primary) 14%);
   --tracker-card-neutral-material: color-mix(in srgb, var(--secondary) 88%, var(--primary) 12%);
@@ -194,9 +189,9 @@
   --tracker-card-nameplate-base-bottom: color-mix(in srgb, var(--secondary) 92%, var(--card-foreground) 8%);
   --tracker-card-nameplate-text-base: color-mix(in srgb, var(--card-foreground) 94%, var(--primary) 6%);
 
-  --glass-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.64) 0%, rgba(232, 239, 233, 0.68) 100%);
+  --glass-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.64), rgba(232, 239, 233, 0.68));
   --glass-border: rgba(0, 0, 0, 0.06);
-  --glass-strong-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.78) 0%, rgba(232, 239, 233, 0.78) 100%);
+  --glass-strong-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.78), rgba(232, 239, 233, 0.78));
   --glass-strong-border: rgba(0, 0, 0, 0.08);
   --glass-strong-shadow: 0 4px 16px rgba(0, 0, 0, 0.06), inset 0 1px rgba(255, 255, 255, 0.5);
 
@@ -219,16 +214,14 @@
   --y2k-yellow: #d4a94a;
 }
 
-/* ─────────────────────────────────────────────
-   4. LIGHT THEME — COMPONENT OVERRIDES
-   ───────────────────────────────────────────── */
+/* Light theme component overrides */
 [data-theme="light"] .glass {
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.64) 0%, rgba(232, 239, 233, 0.68) 100%);
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.64), rgba(232, 239, 233, 0.68));
   border: 1px solid rgba(0, 0, 0, 0.06);
 }
 
 [data-theme="light"] .glass-strong {
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.78) 0%, rgba(232, 239, 233, 0.78) 100%);
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.78), rgba(232, 239, 233, 0.78));
   border: 1px solid rgba(0, 0, 0, 0.08);
   box-shadow:
     0 4px 16px rgba(0, 0, 0, 0.06),
@@ -257,9 +250,7 @@
   border-color: rgba(0, 0, 0, 0.15);
 }
 
-[data-theme="light"] .retro-scanlines::after {
-  opacity: 0;
-}
+[data-theme="light"] .retro-scanlines::after,
 [data-theme="light"] .noise-bg::before {
   opacity: 0;
 }
@@ -267,8 +258,9 @@
 [data-theme="light"] ::-webkit-scrollbar-track {
   background: var(--scrollbar-track);
 }
+
 [data-theme="light"] ::-webkit-scrollbar-thumb {
-  background: linear-gradient(180deg, var(--y2k-pink) 0%, var(--y2k-purple) 100%);
+  background: linear-gradient(180deg, var(--y2k-pink), var(--y2k-purple));
   border-color: rgba(0, 0, 0, 0.1);
 }
 

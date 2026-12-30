@@ -1,10 +1,9 @@
-/* Base reset, body, cursors, scrollbars, app chrome, title bar, and core shell controls. */
+/* Base reset, typography, koi pond backdrop, desktop/mobile shell chrome, markdown content, cursors, and scrollbars. */
 
-/* ─────────────────────────────────────────────
-   5. BASE RESET & BODY
-   ───────────────────────────────────────────── */
+/* 1. Reset, focus, inputs, and range sliders */
 * {
   cursor: var(--cursor-pink), auto;
+  -webkit-tap-highlight-color: transparent;
 }
 
 @layer base {
@@ -22,8 +21,8 @@ input,
 select,
 textarea {
   cursor: var(--cursor-pink), auto;
-  -webkit-user-select: text;
   user-select: text;
+  -webkit-user-select: text;
   -webkit-touch-callout: default;
 }
 
@@ -35,8 +34,8 @@ input[type="range"] {
   --range-track-height: 0.25rem;
   --range-thumb-size: 0.875rem;
   --range-thumb-shadow: 0 0 0 0.1875rem color-mix(in srgb, var(--background) 70%, transparent);
-  -webkit-appearance: none;
   appearance: none;
+  -webkit-appearance: none;
   height: 1rem;
   background: transparent;
   accent-color: var(--range-fill-color);
@@ -56,8 +55,8 @@ input[type="range"]::-webkit-slider-runnable-track {
 }
 
 input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none;
   appearance: none;
+  -webkit-appearance: none;
   width: var(--range-thumb-size);
   height: var(--range-thumb-size);
   margin-top: calc((var(--range-track-height) - var(--range-thumb-size)) / 2);
@@ -66,6 +65,7 @@ input[type="range"]::-webkit-slider-thumb {
   background: var(--range-thumb-color);
   box-shadow: var(--range-thumb-shadow);
   opacity: 0;
+  transform: scale(0.95);
   transition:
     opacity 120ms ease-out,
     transform 120ms ease-out;
@@ -80,6 +80,7 @@ input[type="range"]:active::-webkit-slider-thumb {
 
 input[type="range"]::-moz-range-track {
   height: var(--range-track-height);
+  border: 0;
   border-radius: 9999px;
   background: var(--range-track-color);
 }
@@ -98,6 +99,7 @@ input[type="range"]::-moz-range-thumb {
   background: var(--range-thumb-color);
   box-shadow: var(--range-thumb-shadow);
   opacity: 0;
+  transform: scale(0.95);
   transition:
     opacity 120ms ease-out,
     transform 120ms ease-out;
@@ -114,10 +116,7 @@ input[type="range"]:disabled {
   opacity: 0.55;
 }
 
-* {
-  -webkit-tap-highlight-color: transparent;
-}
-
+/* 2. Root sizing, straight quotes font, body, and koi pond backdrop */
 html,
 body,
 #root {
@@ -145,8 +144,8 @@ body,
 
 body {
   background:
-    radial-gradient(ellipse at 50% -12%, rgba(12, 52, 68, 0.72) 0%, rgba(3, 10, 18, 0.94) 48%, #01050a 100%),
-    radial-gradient(ellipse at 14% 88%, rgba(255, 137, 87, 0.14), transparent 34%),
+    radial-gradient(ellipse at 50% 0%, rgba(16, 108, 120, 0.34), transparent 58%),
+    radial-gradient(circle at 14% 88%, rgba(255, 137, 87, 0.14), transparent 44%),
     linear-gradient(180deg, #03111b 0%, #01050a 100%);
   color: var(--foreground);
   font-family: var(--font-y2k);
@@ -158,29 +157,22 @@ body {
   position: relative;
   isolation: isolate;
   background:
-    radial-gradient(ellipse at 18% 18%, rgba(82, 225, 218, 0.11), transparent 34%),
-    radial-gradient(ellipse at 86% 68%, rgba(255, 137, 87, 0.12), transparent 38%),
-    radial-gradient(ellipse at 50% 46%, rgba(7, 20, 24, 0.9) 0%, rgba(4, 10, 14, 0.97) 68%, #020508 100%);
+    radial-gradient(ellipse at 50% 10%, rgba(22, 126, 138, 0.28), transparent 62%),
+    radial-gradient(circle at 18% 82%, rgba(255, 137, 87, 0.14), transparent 46%),
+    radial-gradient(circle at 84% 78%, rgba(82, 225, 218, 0.12), transparent 48%),
+    linear-gradient(180deg, #04131d 0%, #02090f 100%);
 }
 
 .koi-pond-surface::before {
   content: "";
   position: absolute;
   inset: 0;
-  z-index: 0;
   pointer-events: none;
+  z-index: 0;
   background:
-    radial-gradient(circle at 18% 27%, rgba(82, 225, 218, 0.3), transparent 31%),
-    radial-gradient(circle at 78% 34%, rgba(255, 137, 87, 0.42), transparent 34%),
-    linear-gradient(
-      135deg,
-      rgba(255, 137, 87, 0.48),
-      rgba(255, 192, 97, 0.24) 31%,
-      rgba(82, 225, 218, 0.3) 68%,
-      rgba(164, 93, 61, 0.36)
-    );
-  opacity: 0.58;
-  filter: drop-shadow(0 0 18px rgba(255, 137, 87, 0.1)) drop-shadow(0 0 26px rgba(82, 225, 218, 0.08));
+    radial-gradient(circle at 30% 35%, rgba(255, 153, 107, 0.65), transparent 52%),
+    radial-gradient(circle at 72% 62%, rgba(82, 225, 218, 0.6), transparent 54%),
+    linear-gradient(135deg, rgba(255, 137, 87, 0.55), rgba(82, 225, 218, 0.55));
   -webkit-mask-image: url("/koi-bg.svg");
   mask-image: url("/koi-bg.svg");
   -webkit-mask-position: center 50%;
@@ -189,30 +181,19 @@ body {
   mask-repeat: no-repeat;
   -webkit-mask-size: min(1280px, 132vw) auto;
   mask-size: min(1280px, 132vw) auto;
+  opacity: 0.58;
+  filter: drop-shadow(0 0 18px rgba(255, 137, 87, 0.22)) drop-shadow(0 0 28px rgba(82, 225, 218, 0.18));
 }
 
 .koi-pond-surface::after {
   content: "";
   position: absolute;
   inset: 0;
-  z-index: 0;
   pointer-events: none;
+  z-index: 0;
   background:
-    radial-gradient(
-      ellipse at 50% 45%,
-      rgba(3, 7, 10, 0.76) 0%,
-      rgba(4, 10, 14, 0.64) 38%,
-      rgba(5, 13, 17, 0.34) 68%,
-      rgba(2, 5, 8, 0.64) 100%
-    ),
-    linear-gradient(
-      90deg,
-      rgba(2, 5, 8, 0.68) 0%,
-      rgba(2, 5, 8, 0.12) 23%,
-      rgba(2, 5, 8, 0.12) 77%,
-      rgba(2, 5, 8, 0.68) 100%
-    ),
-    linear-gradient(180deg, rgba(2, 5, 8, 0.1) 0%, rgba(2, 5, 8, 0.02) 42%, rgba(2, 5, 8, 0.42) 100%);
+    radial-gradient(ellipse at 50% 42%, transparent 32%, rgba(2, 8, 13, 0.72) 100%),
+    linear-gradient(180deg, rgba(2, 8, 13, 0.12) 0%, rgba(1, 5, 10, 0.56) 100%);
 }
 
 .koi-pond-surface > * {
@@ -220,19 +201,17 @@ body {
   z-index: 1;
 }
 
-/* Light theme: the same pond as shallow water over rice paper. The dark
-   gradients above would otherwise sit under light-theme ink. */
 [data-theme="light"] body {
   background:
-    radial-gradient(ellipse at 50% -12%, rgba(95, 178, 168, 0.16) 0%, transparent 52%),
-    radial-gradient(ellipse at 14% 88%, rgba(173, 75, 28, 0.08), transparent 34%), var(--background);
+    radial-gradient(ellipse at 50% 0%, rgba(95, 178, 168, 0.14), transparent 58%),
+    radial-gradient(circle at 14% 88%, rgba(173, 75, 28, 0.08), transparent 44%), var(--background);
 }
 
 [data-theme="light"] .koi-pond-surface {
   background:
-    radial-gradient(ellipse at 18% 18%, rgba(95, 178, 168, 0.14), transparent 34%),
-    radial-gradient(ellipse at 86% 68%, rgba(173, 75, 28, 0.08), transparent 38%),
-    radial-gradient(ellipse at 50% 46%, #fbf8f1 0%, #f4f0e6 68%, #ece6d8 100%);
+    radial-gradient(ellipse at 50% 8%, rgba(95, 178, 168, 0.14), transparent 58%),
+    radial-gradient(circle at 18% 82%, rgba(173, 75, 28, 0.08), transparent 46%),
+    radial-gradient(circle at 50% 45%, #fbf8f1 0%, #f4f0e6 58%, #ece6d8 100%);
 }
 
 [data-theme="light"] .koi-pond-surface::before {
@@ -242,13 +221,8 @@ body {
 
 [data-theme="light"] .koi-pond-surface::after {
   background:
-    radial-gradient(
-      ellipse at 50% 45%,
-      rgba(250, 246, 238, 0.7) 0%,
-      rgba(250, 246, 238, 0.42) 46%,
-      rgba(250, 246, 238, 0) 100%
-    ),
-    linear-gradient(180deg, transparent 60%, rgba(95, 178, 168, 0.08) 100%);
+    radial-gradient(ellipse at 50% 45%, rgba(250, 246, 238, 0.7) 0%, transparent 68%),
+    linear-gradient(180deg, transparent 58%, rgba(95, 178, 168, 0.1) 100%);
 }
 
 @media (max-width: 640px) {
@@ -261,33 +235,35 @@ body {
   }
 }
 
+/* 3. App chrome, titlebar, mobile topbar, and window controls */
 .mari-app-chrome {
   background:
     linear-gradient(
       180deg,
-      color-mix(in srgb, var(--sidebar) 84%, transparent),
-      color-mix(in srgb, var(--card) 72%, transparent)
+      color-mix(in srgb, var(--sidebar) 88%, transparent),
+      color-mix(in srgb, var(--card) 74%, transparent)
     ),
     var(--sidebar);
   backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
   border-bottom: 1px solid color-mix(in srgb, var(--sidebar-border) 58%, transparent);
   box-shadow:
-    0 1px 0 color-mix(in srgb, var(--foreground) 5%, transparent) inset,
-    0 12px 32px rgba(0, 0, 0, 0.28);
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 24px rgba(0, 0, 0, 0.28);
 }
 
 [data-theme="light"] .mari-app-chrome {
   box-shadow:
-    0 1px 0 color-mix(in srgb, var(--foreground) 5%, transparent) inset,
-    0 6px 18px rgba(26, 42, 46, 0.08);
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 4px 14px rgba(0, 0, 0, 0.06);
 }
 
 .mari-topbar,
 .mari-window-titlebar {
   background: transparent;
   backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   user-select: none;
-  -webkit-user-select: none;
 }
 
 .mari-window-titlebar {
@@ -343,42 +319,6 @@ body {
   padding: 0;
 }
 
-.mari-chat-title-controls svg,
-.mari-panel-nav svg {
-  display: block;
-}
-
-.mari-titlebar-action {
-  transition:
-    color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    filter 160ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.mari-titlebar-action:hover {
-  filter: drop-shadow(0 0.08rem 0.12rem color-mix(in srgb, var(--background) 36%, transparent))
-    drop-shadow(0 0 0.28rem currentColor);
-}
-
-.mari-titlebar-action svg,
-.mari-titlebar-action img {
-  transform-origin: 50% 56%;
-  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.mari-titlebar-action:hover svg,
-.mari-titlebar-action:hover img {
-  transform: translateY(-1px) rotate(-8deg) scale(1.12);
-}
-
-.mari-titlebar-action-active {
-  filter: drop-shadow(0 0 0.12rem currentColor);
-}
-
-.mari-titlebar-action:active svg,
-.mari-titlebar-action:active img {
-  transform: translateY(0) rotate(-8deg) scale(0.98);
-}
-
 .mari-title-home-button {
   -webkit-app-region: no-drag;
   display: inline-flex;
@@ -389,25 +329,59 @@ body {
   padding: 0;
 }
 
+.mari-chat-title-controls svg,
+.mari-panel-nav svg {
+  display: block;
+}
+
+.mari-titlebar-action {
+  transition:
+    color 160ms ease,
+    filter 160ms ease;
+}
+
+.mari-titlebar-action:hover {
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--primary) 42%, transparent));
+}
+
+.mari-titlebar-action svg,
+.mari-titlebar-action img {
+  transform-origin: 50% 56%;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mari-titlebar-action:hover svg,
+.mari-titlebar-action:hover img {
+  transform: translateY(-1px) rotate(-8deg) scale(1.12);
+}
+
+.mari-titlebar-action:active svg,
+.mari-titlebar-action:active img {
+  transform: scale(0.98);
+}
+
+.mari-titlebar-action-active {
+  filter: drop-shadow(0 0 6px color-mix(in srgb, currentColor 38%, transparent));
+}
+
 .mari-mobile-topbar-button,
 .mari-mobile-topbar-tools {
   display: inline-flex;
-  min-width: max(2.55rem, 44px);
-  height: max(2.55rem, 44px);
   align-items: center;
   justify-content: center;
   gap: 0.35rem;
-  border: 1px solid color-mix(in srgb, var(--border) 38%, transparent);
+  min-width: max(2.55rem, 44px);
+  height: max(2.55rem, 44px);
   border-radius: 0.95rem;
-  background: color-mix(in srgb, var(--card) 78%, var(--background));
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: color-mix(in srgb, var(--card) 72%, transparent);
   color: var(--muted-foreground);
-  box-shadow: none;
   touch-action: manipulation;
   transition:
-    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 120ms ease;
 }
 
 .mari-mobile-topbar-tools {
@@ -421,8 +395,8 @@ body {
 .mari-mobile-topbar-button:hover,
 .mari-mobile-topbar-tools:hover,
 .mari-mobile-topbar-button-active {
-  border-color: color-mix(in srgb, var(--primary) 42%, transparent);
-  background: color-mix(in srgb, var(--primary) 15%, var(--card));
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: color-mix(in srgb, var(--primary) 14%, var(--card));
   color: var(--primary);
 }
 
@@ -432,8 +406,7 @@ body {
 }
 
 .mari-mobile-topbar-button:focus-visible,
-.mari-mobile-topbar-tools:focus-visible,
-.mari-mobile-tools-item:focus-visible {
+.mari-mobile-topbar-tools:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--primary) 72%, transparent);
   outline-offset: 2px;
 }
@@ -441,14 +414,18 @@ body {
 .mari-mobile-topbar-button img {
   width: 1.8rem;
   height: 1.8rem;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 22%, transparent);
+  border-radius: 9999px;
+  object-fit: cover;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 35%, transparent);
 }
 
 .mari-titlebar-avatar-icon,
 .mari-mobile-topbar-button .mari-titlebar-avatar-icon {
   width: 0.95rem;
   height: 0.95rem;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 20%, transparent);
+  border-radius: 9999px;
+  object-fit: cover;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent);
 }
 
 .mari-mobile-topbar-button svg,
@@ -463,28 +440,25 @@ body {
 
 .mari-mobile-topbar-title {
   display: inline-flex;
+  flex: 1 1 0%;
   min-width: 0;
   height: max(2.55rem, 44px);
-  flex: 1 1 auto;
   align-items: center;
   justify-content: flex-start;
-  gap: 0.55rem;
-  overflow: hidden;
-  border: 1px solid transparent;
-  border-radius: 0.95rem;
-  background: transparent;
-  padding: 0 0.45rem;
   text-align: left;
-  box-shadow: none;
+  border-radius: 0.95rem;
+  border: 1px solid transparent;
+  background: transparent;
+  touch-action: manipulation;
   transition:
-    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform 120ms ease;
 }
 
 .mari-mobile-topbar-title:hover {
-  border-color: color-mix(in srgb, var(--border) 30%, transparent);
-  background: color-mix(in srgb, var(--card) 54%, transparent);
+  border-color: color-mix(in srgb, var(--border) 60%, transparent);
+  background: color-mix(in srgb, var(--card) 68%, transparent);
 }
 
 .mari-mobile-topbar-title:active {
@@ -497,36 +471,51 @@ body {
 }
 
 .mari-mobile-topbar-home {
-  width: max(2.55rem, 44px);
-  min-width: max(2.55rem, 44px);
-  flex: 0 0 max(2.55rem, 44px);
-  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  border-color: color-mix(in srgb, var(--border) 38%, transparent);
-  background: color-mix(in srgb, var(--card) 78%, var(--background));
-  padding: 0;
+  width: max(2.55rem, 44px);
+  height: max(2.55rem, 44px);
+  margin-right: auto;
+  border-radius: 0.95rem;
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: color-mix(in srgb, var(--card) 72%, transparent);
+  touch-action: manipulation;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform 120ms ease;
 }
 
 .mari-mobile-topbar-home:hover,
+.mari-mobile-topbar-home:active,
 .mari-mobile-topbar-home[aria-current="page"] {
-  border-color: color-mix(in srgb, var(--primary) 36%, transparent);
-  background: color-mix(in srgb, var(--primary) 13%, var(--card));
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: color-mix(in srgb, var(--primary) 14%, var(--card));
+}
+
+.mari-mobile-topbar-home:active {
+  transform: scale(0.97);
+}
+
+.mari-mobile-topbar-home:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary) 72%, transparent);
+  outline-offset: 2px;
 }
 
 .mari-mobile-home-mark {
   display: inline-flex;
-  width: 2rem;
-  height: 2rem;
   align-items: center;
   justify-content: center;
-  border-radius: 0.45rem;
+  width: 2rem;
+  height: 2rem;
 }
 
 .mari-mobile-home-mark img {
   width: 1.8rem;
   height: 1.8rem;
   border-radius: 0.25rem;
-  filter: drop-shadow(0 0 0.25rem color-mix(in srgb, var(--primary) 24%, transparent));
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--primary) 28%, transparent));
 }
 
 .mari-mobile-tools-menu {
@@ -535,48 +524,53 @@ body {
   right: 0;
   z-index: 70;
   display: grid;
-  width: min(20rem, calc(100vw - 1rem));
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(20rem, calc(100vw - 1rem));
   gap: 0.45rem;
   padding: 0.6rem;
-  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   border-radius: 1.15rem;
-  background: color-mix(in srgb, var(--card) 96%, var(--background));
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background: color-mix(in srgb, var(--card) 94%, var(--background));
   box-shadow:
-    0 1rem 2.5rem color-mix(in srgb, var(--background) 82%, transparent),
-    inset 0 1px color-mix(in srgb, var(--foreground) 9%, transparent);
+    0 18px 42px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .mari-mobile-tools-item {
   display: inline-flex;
-  min-width: 0;
-  min-height: 2.6rem;
   align-items: center;
-  justify-content: flex-start;
-  gap: 0.55rem;
-  border: 1px solid color-mix(in srgb, var(--border) 34%, transparent);
+  gap: 0.5rem;
+  min-height: 2.6rem;
+  padding: 0.5rem 0.7rem;
   border-radius: 0.85rem;
-  background: color-mix(in srgb, var(--secondary) 66%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  background: color-mix(in srgb, var(--secondary) 72%, transparent);
   color: var(--foreground);
-  padding: 0 0.7rem;
   font-size: 0.75rem;
   font-weight: 650;
-  box-shadow: none;
+  text-align: left;
+  touch-action: manipulation;
   transition:
-    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 120ms ease;
 }
 
 .mari-mobile-tools-item:hover,
 .mari-mobile-tools-item-active {
-  border-color: color-mix(in srgb, var(--primary) 36%, transparent);
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
   background: color-mix(in srgb, var(--primary) 14%, var(--secondary));
   color: var(--primary);
 }
 
 .mari-mobile-tools-item:active {
   transform: scale(0.98);
+}
+
+.mari-mobile-tools-item:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary) 72%, transparent);
+  outline-offset: 2px;
 }
 
 @media (max-width: 380px) {
@@ -591,66 +585,82 @@ body {
     padding-right: 0.25rem;
   }
 
-  .mari-topbar .mari-chat-title-controls {
+  .mari-chat-title-controls {
     gap: 0.125rem;
   }
 
-  .mari-topbar .mari-panel-nav {
+  .mari-panel-nav {
     gap: 0;
   }
 
-  .mari-topbar .mari-chat-title-controls button,
-  .mari-topbar .mari-panel-nav button {
+  .mari-chat-title-controls button,
+  .mari-panel-nav button {
     width: 1.625rem;
   }
 }
 
+@media (max-width: 767px) {
+  .mari-window-titlebar,
+  .mari-title-brand,
+  .mari-window-controls {
+    display: none;
+  }
+}
+
 .mari-chat-title-divider {
-  display: block;
   width: 1px;
   height: 1rem;
+  border-radius: 9999px;
   margin-left: 0.25rem;
   margin-right: 0.5rem;
-  border-radius: 9999px;
   background: color-mix(in srgb, var(--border) 50%, transparent);
 }
 
 .mari-window-actions-divider {
-  display: block;
   width: 1px;
   height: 1rem;
+  border-radius: 9999px;
   margin-left: 0.5rem;
   margin-right: 0.25rem;
-  border-radius: 9999px;
   background: color-mix(in srgb, var(--border) 55%, transparent);
 }
 
 .mari-panel-nav-divider {
-  display: block;
   width: 1px;
   height: 0.875rem;
-  margin-inline: 0.25rem;
   border-radius: 9999px;
+  margin-inline: 0.25rem;
   background: color-mix(in srgb, var(--border) 48%, transparent);
 }
 
+@keyframes mari-control-wiggle {
+  0%,
+  100% {
+    transform: translateY(-1px) rotate(-7deg) scale(1.16);
+  }
+  35% {
+    transform: translateY(-1px) rotate(8deg) scale(1.16);
+  }
+  70% {
+    transform: translateY(-1px) rotate(-4deg) scale(1.16);
+  }
+}
+
 .mari-window-control {
-  --mari-control-fg: var(--foreground);
+  --mari-control-fg: var(--muted-foreground);
   display: inline-flex;
-  width: 1.875rem;
-  height: 1.875rem;
   align-items: center;
   justify-content: center;
+  width: 1.875rem;
+  height: 1.875rem;
+  padding: 0;
   border: 0;
-  border-radius: 0.375rem;
   background: transparent;
   color: var(--mari-control-fg);
-  filter: drop-shadow(0 0.08rem 0.12rem color-mix(in srgb, var(--background) 42%, transparent));
   transition:
-    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    filter 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+    color 160ms ease,
+    filter 160ms ease,
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .mari-window-control-minimize {
@@ -666,10 +676,7 @@ body {
 }
 
 .mari-window-control:hover {
-  background: transparent;
-  color: var(--mari-control-fg);
-  filter: drop-shadow(0 0.08rem 0.12rem color-mix(in srgb, var(--background) 36%, transparent))
-    drop-shadow(0 0 0.45rem currentColor);
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--mari-control-fg) 55%, transparent));
   transform: translateY(-1px) rotate(-8deg) scale(1.16);
 }
 
@@ -677,32 +684,18 @@ body {
   transform: translateY(-1px) rotate(8deg) scale(1.16);
 }
 
-.mari-window-control:active {
-  transform: translateY(0) scale(0.96);
+.mari-window-control-close:hover {
+  animation: mari-control-wiggle 420ms ease-in-out;
 }
 
-.mari-window-control-close:hover {
-  animation: mari-control-wiggle 420ms cubic-bezier(0.16, 1, 0.3, 1);
+.mari-window-control:active {
+  transform: scale(0.96);
 }
 
 .mari-window-control-mac {
   width: 1rem;
   height: 1rem;
-  color: var(--mari-control-fg);
-}
-
-.mari-window-control-mac svg {
-  opacity: 0.85;
-  transition: opacity 120ms ease-out;
-}
-
-.mari-window-controls:hover .mari-window-control-mac svg,
-.mari-window-control-mac:focus-visible svg {
-  opacity: 0.8;
-}
-
-.mari-window-control-mac.mari-window-control-close {
-  --mari-control-fg: color-mix(in srgb, var(--y2k-pink) 82%, var(--foreground));
+  border-radius: 9999px;
 }
 
 .mari-window-control-mac.mari-window-control-minimize {
@@ -713,18 +706,33 @@ body {
   --mari-control-fg: color-mix(in srgb, var(--y2k-mint) 76%, var(--foreground));
 }
 
-.mari-window-control-mac:hover {
-  color: var(--mari-control-fg);
-  filter: saturate(1.12) brightness(1.04);
+.mari-window-control-mac.mari-window-control-close {
+  --mari-control-fg: color-mix(in srgb, var(--y2k-pink) 82%, var(--foreground));
+}
+
+.mari-window-control-mac svg {
+  opacity: 0.85;
+  transition: opacity 140ms ease;
+}
+
+.mari-window-control-mac:hover,
+.mari-window-control-mac:focus-visible {
+  filter: saturate(1.15) brightness(1.08);
+  transform: none;
+  animation: none;
+}
+
+.mari-window-control-mac:hover svg,
+.mari-window-control-mac:focus-visible svg {
+  opacity: 0.8;
 }
 
 .mari-title-brand {
   position: relative;
   z-index: 1;
   display: inline-flex;
-  max-width: min(20rem, 46vw);
   align-items: center;
-  justify-content: flex-start;
+  max-width: min(20rem, 46vw);
   gap: 0.28rem;
   padding-left: 0.15rem;
 }
@@ -732,9 +740,14 @@ body {
 .mari-title-icon {
   width: 0.8rem;
   height: 0.8rem;
-  flex: 0 0 auto;
   border-radius: 0.18rem;
-  filter: drop-shadow(0 0 0.25rem color-mix(in srgb, var(--primary) 22%, transparent));
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--primary) 35%, transparent));
+}
+
+.mari-title-brand-compact .mari-title-icon,
+.mari-title-home-button .mari-title-icon {
+  width: 1.125rem;
+  height: 1.125rem;
 }
 
 .mari-title-word {
@@ -743,7 +756,7 @@ body {
   line-height: 1;
   letter-spacing: 0.04em;
   text-transform: lowercase;
-  text-shadow: 0 1px color-mix(in srgb, var(--background) 58%, transparent);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
 }
 
 .mari-title-word-marinara {
@@ -754,74 +767,37 @@ body {
   color: color-mix(in srgb, var(--y2k-blue) 82%, var(--foreground));
 }
 
-.mari-title-brand-compact .mari-title-icon,
-.mari-title-home-button .mari-title-icon {
-  width: 1.125rem;
-  height: 1.125rem;
-}
-
-@media (max-width: 767px) {
-  .mari-window-titlebar {
-    display: none;
-  }
-
-  .mari-title-brand {
-    display: none;
-  }
-
-  .mari-window-controls {
-    display: none;
-  }
-}
-
-@keyframes mari-control-wiggle {
-  0%,
-  100% {
-    transform: translateY(-1px) rotate(-7deg) scale(1.08);
-  }
-  35% {
-    transform: translateY(-1px) rotate(8deg) scale(1.1);
-  }
-  70% {
-    transform: translateY(-1px) rotate(-4deg) scale(1.08);
-  }
-}
-
-/* Tailwind v4 preflight does not restore italic/bold for semantic elements.
-   Explicit rules ensure *italic* and **bold** markdown renders correctly
-   across all browsers (fixes Opera GX and others). */
+/* 4. Markdown and chat message content */
 em,
 i {
   font-style: italic;
 }
+
 b,
 strong {
   font-weight: bolder;
 }
 
-/* Chat message narration text color */
 .mari-message-content {
   color: var(--foreground);
 }
 
-/* Hide <style> text inside inline SVGs (browser renders CSS text as visible SVG content) */
 .mari-message-content svg style {
   display: none;
 }
 
-/* Images inside chat messages */
 .mari-message-content img {
   max-width: 100%;
   border-radius: 0.5rem;
   margin: 0.25rem 0;
 }
+
 @media (min-width: 640px) {
   .mari-message-content img {
     max-width: 28rem;
   }
 }
 
-/* Markdown heading sizes inside chat messages — mirrors Discord / ST sizing */
 .mari-message-content h1.mari-md-heading,
 .mari-message-content h2.mari-md-heading,
 .mari-message-content h3.mari-md-heading,
@@ -832,31 +808,33 @@ strong {
   line-height: 1.3;
   margin: 0.25em 0;
 }
+
 .mari-message-content h1.mari-md-heading {
   font-size: 1.5rem;
 }
+
 .mari-message-content h2.mari-md-heading {
   font-size: 1.25rem;
 }
+
 .mari-message-content h3.mari-md-heading {
   font-size: 1.125rem;
 }
+
 .mari-message-content h4.mari-md-heading {
   font-size: 1rem;
-  font-weight: 700;
 }
+
 .mari-message-content h5.mari-md-heading {
   font-size: 0.875rem;
-  font-weight: 700;
 }
+
 .mari-message-content h6.mari-md-heading {
   font-size: 0.8125rem;
-  font-weight: 700;
   color: var(--muted-foreground);
 }
 
-/* Inline code */
-.mari-message-content .mari-md-inline-code {
+.mari-md-inline-code {
   font-family: "Consolas", "Monaco", "Courier New", monospace;
   font-size: 0.85em;
   background: rgba(255, 255, 255, 0.06);
@@ -867,14 +845,12 @@ strong {
   word-break: break-word;
 }
 
-/* Strikethrough */
-.mari-message-content .mari-md-strikethrough {
+.mari-md-strikethrough {
   text-decoration: line-through;
   opacity: 0.7;
 }
 
-/* Fenced code blocks */
-.mari-message-content .mari-md-codeblock {
+.mari-md-codeblock {
   position: relative;
   font-family: "Consolas", "Monaco", "Courier New", monospace;
   font-size: 0.85em;
@@ -888,26 +864,26 @@ strong {
   white-space: pre;
   color: #d4d4d4;
 }
-.mari-message-content .mari-md-codeblock code {
+
+.mari-md-codeblock code {
   background: none;
   border: none;
   padding: 0;
   font-size: inherit;
   color: inherit;
 }
-.mari-message-content .mari-md-codeblock-lang {
+
+.mari-md-codeblock-lang {
   position: absolute;
-  top: 0;
-  right: 0;
+  top: 0.35em;
+  right: 0.6em;
   font-size: 0.7em;
   color: rgba(255, 255, 255, 0.3);
-  padding: 0.25em 0.6em;
   pointer-events: none;
   text-transform: lowercase;
 }
 
-/* Blockquotes */
-.mari-message-content .mari-md-blockquote {
+.mari-md-blockquote {
   border: 1px solid var(--border);
   border-radius: 0.5rem;
   padding: 0.5em 0.75em;
@@ -917,83 +893,88 @@ strong {
   font-style: italic;
 }
 
-/* Unordered lists */
-.mari-message-content .mari-md-ul {
-  list-style: disc;
+.mari-md-ul {
+  list-style-type: disc;
   padding-left: 1.5em;
   margin: 0.35em 0;
 }
-.mari-message-content .mari-md-ul .mari-md-ul {
-  list-style: circle;
+
+.mari-md-ul .mari-md-ul {
+  list-style-type: circle;
   margin: 0.1em 0;
 }
 
-/* Ordered lists */
-.mari-message-content .mari-md-ol {
-  list-style: decimal;
+.mari-md-ol {
+  list-style-type: decimal;
   padding-left: 1.5em;
   margin: 0.35em 0;
 }
-.mari-message-content .mari-md-ol .mari-md-ol {
+
+.mari-md-ol .mari-md-ol,
+.mari-md-ul .mari-md-ol,
+.mari-md-ol .mari-md-ul {
   margin: 0.1em 0;
 }
 
-/* List items */
-.mari-message-content .mari-md-ul li,
-.mari-message-content .mari-md-ol li {
+.mari-md-ul li,
+.mari-md-ol li {
   margin: 0.15em 0;
 }
 
-/* Tables */
-.mari-message-content .mari-md-table-wrapper {
+.mari-md-table-wrapper {
   overflow-x: auto;
   margin: 0.5em 0;
 }
-.mari-message-content .mari-md-table {
+
+.mari-md-table {
   border-collapse: collapse;
   font-size: 0.9em;
   width: auto;
   min-width: 200px;
 }
-.mari-message-content .mari-md-table th,
-.mari-message-content .mari-md-table td {
+
+.mari-md-table th,
+.mari-md-table td {
   border: 1px solid rgba(255, 255, 255, 0.1);
   padding: 0.4em 0.75em;
   text-align: left;
 }
-.mari-message-content .mari-md-table th {
+
+.mari-md-table th {
   background: rgba(255, 255, 255, 0.06);
   font-weight: 600;
   color: #e8e6e3;
 }
-.mari-message-content .mari-md-table tbody tr:nth-child(even) {
+
+.mari-md-table tbody tr:nth-child(even) {
   background: rgba(255, 255, 255, 0.02);
 }
-.mari-message-content .mari-md-table tbody tr:hover {
+
+.mari-md-table tbody tr:hover {
   background: rgba(255, 255, 255, 0.04);
 }
 
-/* Highlighted text */
-.mari-message-content .mari-md-highlight {
+.mari-md-highlight {
   background: rgba(250, 204, 21, 0.15);
+  color: #facc15;
   border-radius: 2px;
   padding: 0 0.1em;
-  color: #facc15;
 }
 
-/* Task lists */
-.mari-message-content .mari-md-task-list {
+.mari-md-task-list {
   list-style: none;
   padding-left: 0.25em;
   margin: 0.35em 0;
 }
-.mari-message-content li.mari-md-task-item {
-  list-style-type: none;
+
+li.mari-md-task-item {
   display: flex;
   align-items: baseline;
   gap: 0.4em;
+  list-style-type: none;
 }
-.mari-message-content .mari-md-checkbox {
+
+.mari-md-checkbox {
   width: 0.9em;
   height: 0.9em;
   accent-color: rgb(139, 92, 246);
@@ -1003,9 +984,7 @@ strong {
   vertical-align: middle;
 }
 
-/* ─────────────────────────────────────────────
-   6. CUSTOM CURSORS
-   ───────────────────────────────────────────── */
+/* 5. Custom cursors, scrollbars, and hit slop */
 a,
 button,
 input[type="color"] {
@@ -1023,23 +1002,18 @@ input[type="color"] {
 .cursor-progress,
 label[class*="cursor-pointer"],
 summary[class*="cursor-pointer"],
-[class*="cursor-pointer"] {
-  cursor: var(--cursor-pink), auto !important;
-}
-.cursor-not-allowed,
-.cursor-not-allowed *,
-.disabled\:cursor-not-allowed:disabled,
-.disabled\:cursor-not-allowed:disabled * {
-  /* Cascade to descendants so child icons/spans don't pick up the universal *{cursor} rule. */
-  cursor: not-allowed !important;
-}
+[class*="cursor-pointer"],
 .active\:cursor-grabbing:active {
   cursor: var(--cursor-pink), auto !important;
 }
 
-/* ─────────────────────────────────────────────
-   7. SCROLLBARS
-   ───────────────────────────────────────────── */
+.cursor-not-allowed,
+.cursor-not-allowed *,
+.disabled\:cursor-not-allowed:disabled,
+.disabled\:cursor-not-allowed:disabled * {
+  cursor: not-allowed !important;
+}
+
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--y2k-pink) transparent;
@@ -1054,13 +1028,13 @@ summary[class*="cursor-pointer"],
 }
 
 ::-webkit-scrollbar-thumb {
-  background: linear-gradient(180deg, var(--y2k-pink) 0%, var(--y2k-purple) 100%);
+  background: linear-gradient(180deg, var(--y2k-pink), var(--y2k-purple));
   border: 2px solid var(--scrollbar-border);
   border-radius: 0.5rem;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: linear-gradient(180deg, var(--primary) 0%, var(--secondary-foreground) 100%);
+  background: linear-gradient(180deg, var(--primary), var(--secondary-foreground));
 }
 
 .mari-tracker-panel-scroll {
@@ -1077,10 +1051,10 @@ summary[class*="cursor-pointer"],
 }
 
 .mari-tracker-panel-scroll::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--primary) 44%, transparent);
-  background-clip: padding-box;
   border: 0.1875rem solid transparent;
   border-radius: 999px;
+  background: color-mix(in srgb, var(--primary) 44%, transparent);
+  background-clip: padding-box;
 }
 
 .mari-tracker-panel-scroll::-webkit-scrollbar-thumb:hover {
@@ -1088,7 +1062,6 @@ summary[class*="cursor-pointer"],
   background-clip: padding-box;
 }
 
-/* Invisible expanded pointer/touch hit target without shifting visual layout. */
 .hit-slop {
   position: relative;
 }
