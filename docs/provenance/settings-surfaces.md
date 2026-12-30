@@ -8,6 +8,7 @@ You may extract internal helper sub-components into sibling files inside `src/fe
 ## 1. Exports & Static Test Contracts
 
 `SettingsSurfaces.tsx` MUST export these 6 React components (no required props):
+
 1. `export function GeneralSettings()`
 2. `export function AppearanceSettings()`
 3. `export function ThemesSettings()`
@@ -16,6 +17,7 @@ You may extract internal helper sub-components into sibling files inside `src/fe
 6. `export function AdvancedSettings()`
 
 ### Static test assertions (MUST pass unmodified)
+
 - `src/features/shell/settings/lib/settings-destinations.spec.ts` reads `SettingsSurfaces.tsx` directly and requires these exact `id` attributes inside `SettingsSurfaces.tsx`:
   - `id="settings-destination-image-settings"` (inside `GeneralSettings`)
   - `id="settings-destination-fonts"` (inside `AppearanceSettings`)
@@ -27,6 +29,7 @@ You may extract internal helper sub-components into sibling files inside `src/fe
   - Place `export function AdvancedSettings` as the LAST export in `SettingsSurfaces.tsx` and keep those strings out of it.
 
 ### Portals / Z-Index / Mobile (`390x844`) Contract
+
 - All cards, grids, inputs, sliders, color inputs, and action rows must stay inside container width (`min-w-0`, responsive `sm:` / `max-sm:flex-col` grids, `flex-wrap`) with zero horizontal overflow at `390x844`.
 - Dialogs (`ExtensionRemovalDialog`, `ExtensionActivationDialog`) render cleanly without being clipped by parent `overflow` or trapped behind headers.
 - All scroll-target destinations include `scroll-mt-4` so destination jumping does not hide the section heading under sticky headers.
