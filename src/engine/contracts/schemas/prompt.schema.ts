@@ -33,8 +33,8 @@ export const generationParametersSchema = z.object({
 const choiceOptionSchema = z.object({
   id: z.string().min(1),
   label: z.string(),
-  value: z.string(),
   description: z.string().optional(),
+  value: z.string(),
   isDefault: z.boolean().optional(),
 });
 
@@ -45,12 +45,12 @@ const choiceVisibilityRuleSchema = z.object({
 
 export const createChoiceBlockSchema = z.object({
   presetId: z.string().min(1),
-  variableName: z.string().trim().min(1),
-  question: z.string().default(""),
+  variableName: z.string().trim().min(1).max(100),
+  question: z.string().min(1).max(500),
   options: z.array(choiceOptionSchema).default([]),
   multiSelect: z.boolean().default(false),
-  randomPick: z.boolean().optional(),
-  separator: z.string().optional(),
+  separator: z.string().max(20).default(", "),
+  randomPick: z.boolean().default(false),
   visibilityRule: choiceVisibilityRuleSchema.nullable().optional(),
   sortOrder: z.number().int().optional(),
 });
