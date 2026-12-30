@@ -1,23 +1,28 @@
-use base64::{engine::general_purpose, Engine as _};
-use image::{imageops::FilterType, ImageFormat, ImageReader, Limits};
-use marinara_core::{now_iso, AppError, AppResult};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::imageops::FilterType;
+use image::{ImageFormat, ImageReader, Limits};
+use marinara_core::{new_id, now_iso, AppError, AppResult};
 use marinara_security::{assert_inside_dir, assert_relative_safe_path};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
-const MANAGED_GAME_ASSET_CATEGORIES: &[&str] =
+pub const MANAGED_GAME_ASSET_CATEGORIES: &[&str] =
     &["music", "sfx", "ambient", "sprites", "backgrounds"];
-const MAX_TEXT_ASSET_BYTES: usize = 10 * 1024 * 1024;
-const MAX_MEDIA_ASSET_BYTES: usize = 75 * 1024 * 1024;
+
+pub const MAX_TEXT_ASSET_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_MEDIA_ASSET_BYTES: usize = 75 * 1024 * 1024;
+
 const GENERATED_BACKGROUND_WIDTH: u32 = 1280;
 const GENERATED_BACKGROUND_HEIGHT: u32 = 720;
 const MAX_GENERATED_BACKGROUND_DIMENSION: u32 = 8192;
 const MAX_GENERATED_BACKGROUND_PIXELS: u64 = 50_000_000;
 const MAX_GENERATED_BACKGROUND_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const GENERATED_BACKGROUND_RESIZE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
 const RASTER_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "avif"];
 const SPRITE_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "avif", "svg"];
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "ogg", "wav", "flac", "m4a", "aac", "opus", "webm"];
@@ -31,13 +36,15 @@ pub struct AssetService {
     root: PathBuf,
 }
 
+type ManifestEntries = (Vec<Value>, Map<String, Value>, HashSet<String>);
+type TransferPlan = (PathBuf, fs::Metadata, PathBuf, String);
+
 impl AssetService {
     pub fn new(root: impl Into<PathBuf>) -> AppResult<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
-        Ok(Self {
-            root: root.canonicalize()?,
-        })
+        let root = fs::canonicalize(&root)?;
+        Ok(Self { root })
     }
 
     pub fn root(&self) -> &Path {
@@ -45,244 +52,421 @@ impl AssetService {
     }
 
     pub fn seed_missing_from(&self, seed_root: &Path) -> AppResult<()> {
-        if !seed_root.exists() {
+        let meta = match fs::symlink_metadata(seed_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             return Ok(());
         }
-        copy_missing(seed_root, &self.root)
+        seed_dir_recursive(seed_root, &self.root)
     }
 
     pub fn absolute_path(&self, path: &str) -> AppResult<PathBuf> {
-        assert_inside_dir(&self.root, &assert_relative_safe_path(path)?)
+        let normalized = path.replace('\\', "/");
+        let relative = assert_relative_safe_path(&normalized)?;
+        let resolved = assert_inside_dir(&self.root, &relative)?;
+        reject_symlink_components(&self.root, &relative)?;
+        Ok(resolved)
     }
 
     pub fn absolute_path_string(&self, path: &str) -> AppResult<String> {
-        Ok(self.absolute_path(path)?.to_string_lossy().to_string())
+        Ok(self.absolute_path(path)?.to_string_lossy().into_owned())
     }
 
     pub fn list(&self, subfolder: Option<&str>) -> AppResult<Vec<Value>> {
-        let dir = match subfolder {
-            Some(path) if !path.trim().is_empty() => self.absolute_path(path)?,
-            _ => self.root.clone(),
+        let dir = match subfolder.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(sub) => self.absolute_path(sub)?,
+            None => self.root.clone(),
         };
-        if !dir.exists() {
+
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Ok(Vec::new());
         }
-        let mut rows = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if should_skip_asset_entry(&path) {
+
+        let mut entries: Vec<(bool, String, Value)> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if should_skip_entry_name(&name) {
                 continue;
             }
-            rows.push(self.entry_to_json(path)?);
+            let entry_path = entry.path();
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            if !is_dir && !meta.is_file() {
+                continue;
+            }
+            let item = build_list_entry(&self.root, &entry_path, &name, &meta);
+            entries.push((is_dir, name, item));
         }
-        sort_asset_rows(&mut rows);
-        Ok(rows)
+
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(entries.into_iter().map(|(_, _, item)| item).collect())
     }
 
     pub fn tree(&self) -> AppResult<Value> {
-        self.node_for_path(&self.root, "game-assets")
+        let root_meta = fs::symlink_metadata(&self.root)?;
+        let root_descriptions = self.read_root_meta();
+        let children = self.build_tree_children(&self.root, &root_descriptions)?;
+
+        Ok(json!({
+            "name": "game-assets",
+            "path": "",
+            "type": "folder",
+            "children": children,
+            "size": 0,
+            "modified": system_time_iso(root_meta.modified()),
+            "absolutePath": self.root.to_string_lossy(),
+        }))
     }
 
     pub fn manifest(&self) -> AppResult<Value> {
-        let mut assets = Map::new();
-        let mut by_category: Map<String, Value> = Map::new();
-        let mut count = 0usize;
-        self.collect_manifest_entries(&self.root, &mut assets, &mut by_category, &mut count)?;
+        let (assets, by_category, _) = self.collect_manifest_entries()?;
         Ok(json!({
             "scannedAt": now_iso(),
-            "count": count,
+            "count": assets.len(),
             "root": self.root.to_string_lossy(),
             "assets": assets,
-            "byCategory": by_category
+            "byCategory": by_category,
         }))
     }
 
     pub fn manifest_with_backgrounds(&self, backgrounds: &AssetService) -> AppResult<Value> {
-        let mut assets = Map::new();
-        let mut by_category: Map<String, Value> = Map::new();
-        let mut count = 0usize;
-        self.collect_manifest_entries(&self.root, &mut assets, &mut by_category, &mut count)?;
-        backgrounds.collect_user_background_entries(
-            backgrounds.root(),
-            &mut assets,
-            &mut by_category,
-            &mut count,
-        )?;
+        let (mut assets, mut by_category, mut seen_tags) = self.collect_manifest_entries()?;
+        let mut background_files = Vec::new();
+        collect_files_recursive(backgrounds.root(), &mut background_files)?;
+        background_files.sort_by(|a, b| {
+            relative_slash_path(backgrounds.root(), a)
+                .cmp(&relative_slash_path(backgrounds.root(), b))
+        });
+
+        for file_path in background_files {
+            let Some(ext_lower) = lowercase_extension(&file_path) else {
+                continue;
+            };
+            if !RASTER_IMAGE_EXTENSIONS.contains(&ext_lower.as_str()) {
+                continue;
+            }
+            let rel = relative_slash_path(backgrounds.root(), &file_path);
+            if rel.is_empty() {
+                continue;
+            }
+            let stem_path = strip_extension_from_rel(&rel);
+            let stem_path_colon = stem_path.replace('/', ":");
+            let tag = format!("backgrounds:user:{stem_path_colon}");
+            if !seen_tags.insert(tag.clone()) {
+                continue;
+            }
+
+            let name = file_path
+                .file_stem()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let subcategory = match rel.rsplit_once('/') {
+                Some((dir, _)) if !dir.is_empty() => format!("user/{dir}"),
+                _ => "user".to_string(),
+            };
+            let entry = json!({
+                "tag": tag,
+                "category": "backgrounds",
+                "subcategory": subcategory,
+                "name": name,
+                "path": format!("__user_bg__/{rel}"),
+                "absolutePath": file_path.to_string_lossy(),
+                "ext": format!(".{ext_lower}"),
+                "managedSource": "backgrounds",
+            });
+            assets.push(entry.clone());
+            if let Some(Value::Array(list)) = by_category.get_mut("backgrounds") {
+                list.push(entry);
+            }
+        }
+
         Ok(json!({
             "scannedAt": now_iso(),
-            "count": count,
+            "count": assets.len(),
             "root": self.root.to_string_lossy(),
             "backgroundRoot": backgrounds.root().to_string_lossy(),
             "assets": assets,
-            "byCategory": by_category
+            "byCategory": by_category,
         }))
     }
 
     pub fn set_folder_description(&self, path: &str, description: &str) -> AppResult<Value> {
-        let folder = self.absolute_path(path)?;
-        if !folder.exists() {
-            return Err(AppError::not_found("Asset folder was not found"));
+        let dir = self.absolute_path(path)?;
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset folder was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
         }
-        if !folder.is_dir() {
+        if !meta.is_dir() {
             return Err(AppError::invalid_input("Asset path is not a folder"));
         }
-        let rel = self.relative_string(&folder);
-        let description = description.trim();
-        let meta_path = self.root.join("meta.json");
-        let mut meta = read_root_folder_metadata(&meta_path);
-        if description.is_empty() {
-            meta.remove(&rel);
+
+        let rel = relative_slash_path(&self.root, &dir);
+        let trimmed = description.trim().to_string();
+        let mut root_meta = self.read_root_meta();
+        if trimmed.is_empty() {
+            root_meta.remove(&rel);
         } else {
-            meta.insert(rel.clone(), Value::String(description.to_string()));
+            root_meta.insert(rel.clone(), Value::String(trimmed.clone()));
         }
-        if meta.is_empty() {
-            remove_metadata_file_if_present(&meta_path)?;
-        } else {
-            fs::write(&meta_path, serde_json::to_vec_pretty(&Value::Object(meta))?)?;
+        self.write_root_meta(&root_meta)?;
+
+        if !rel.is_empty() {
+            clean_legacy_folder_description(&dir)?;
         }
-        remove_folder_metadata_description(&folder)?;
-        Ok(json!({ "path": path, "description": description }))
+
+        Ok(json!({
+            "path": rel,
+            "description": trimmed,
+        }))
     }
 
     pub fn read_text(&self, path: &str) -> AppResult<String> {
-        let path = self.absolute_path(path)?;
-        ensure_text_asset_path(&path)?;
-        let metadata = fs::metadata(&path)?;
-        if metadata.len() > MAX_TEXT_ASSET_BYTES as u64 {
+        let target = self.absolute_path(path)?;
+        if !is_text_asset_path(&target) {
+            return Err(AppError::invalid_input(
+                "Only text asset files can be edited as text",
+            ));
+        }
+
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset file was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
+        }
+        if !meta.is_file() {
+            return Err(AppError::invalid_input("Asset path is not a file"));
+        }
+        if meta.len() > MAX_TEXT_ASSET_BYTES as u64 {
             return Err(AppError::invalid_input("Text asset is too large to read"));
         }
-        Ok(fs::read_to_string(path)?)
+
+        let bytes = fs::read(&target)?;
+        if bytes.len() > MAX_TEXT_ASSET_BYTES {
+            return Err(AppError::invalid_input("Text asset is too large to read"));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| AppError::invalid_input("Text asset must be valid UTF-8"))
     }
 
     pub fn write_text(&self, path: &str, content: &str) -> AppResult<()> {
-        let path = self.absolute_path(path)?;
-        ensure_text_asset_path(&path)?;
+        let target = self.absolute_path(path)?;
+        if !is_text_asset_path(&target) {
+            return Err(AppError::invalid_input(
+                "Only text asset files can be edited as text",
+            ));
+        }
         if content.len() > MAX_TEXT_ASSET_BYTES {
             return Err(AppError::invalid_input("Text asset is too large to write"));
         }
-        if let Some(parent) = path.parent() {
+
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::invalid_input("Symlinks are not allowed"));
+            }
+            if meta.is_dir() {
+                return Err(AppError::invalid_input("Asset path is a folder"));
+            }
+        }
+
+        if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, content)?;
-        Ok(())
+        assert_inside_dir(&self.root, &target)?;
+        write_file_atomically(&target, content.as_bytes())
     }
 
     pub fn create_folder(&self, path: &str) -> AppResult<()> {
-        let folder = self.absolute_path(path)?;
-        if folder.exists() {
+        let target = self.absolute_path(path)?;
+        if target == self.root || fs::symlink_metadata(&target).is_ok() {
             return Err(AppError::conflict("Asset folder already exists"));
         }
-        fs::create_dir_all(folder)?;
+        fs::create_dir_all(&target)?;
         Ok(())
     }
 
     pub fn remove_folder(&self, path: &str, recursive: bool) -> AppResult<()> {
-        let path = self.absolute_path(path)?;
-        let rel = self.relative_string(&path);
-        ensure_removable_asset_path(&rel)?;
-        if !path.exists() {
-            return Err(AppError::not_found("Asset folder was not found"));
+        let target = self.absolute_path(path)?;
+        let rel = relative_slash_path(&self.root, &target);
+        if rel.is_empty() || target == self.root {
+            return Err(AppError::invalid_input(
+                "Game asset root folder cannot be deleted",
+            ));
         }
-        if !path.is_dir() {
+        if is_top_level_managed_category(&rel) {
+            return Err(AppError::invalid_input(
+                "Managed game asset category folders cannot be deleted",
+            ));
+        }
+
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset folder was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
+        }
+        if !meta.is_dir() {
             return Err(AppError::invalid_input("Asset path is not a folder"));
         }
+
         if recursive {
-            fs::remove_dir_all(&path)?;
+            fs::remove_dir_all(&target)?;
         } else {
-            fs::remove_dir(&path)?;
+            fs::remove_dir(&target)?;
         }
-        remove_root_folder_metadata_subtree(&self.root, &rel)?;
+        self.prune_root_meta_subtree(&rel)?;
         Ok(())
     }
 
     pub fn remove_file(&self, path: &str) -> AppResult<()> {
-        let path = self.absolute_path(path)?;
-        let rel = self.relative_string(&path);
-        ensure_removable_asset_path(&rel)?;
-        if !path.exists() {
-            return Err(AppError::not_found("Asset file was not found"));
+        let target = self.absolute_path(path)?;
+        let rel = relative_slash_path(&self.root, &target);
+        if rel.is_empty() || target == self.root {
+            return Err(AppError::invalid_input(
+                "Game asset root folder cannot be deleted",
+            ));
         }
-        if !path.is_file() {
+        if is_top_level_managed_category(&rel) {
+            return Err(AppError::invalid_input(
+                "Managed game asset category folders cannot be deleted",
+            ));
+        }
+
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset file was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
+        }
+        if !meta.is_file() {
             return Err(AppError::invalid_input("Asset path is not a file"));
         }
-        fs::remove_file(path)?;
+
+        fs::remove_file(&target)?;
         Ok(())
     }
 
     pub fn rename(&self, path: &str, new_name: &str) -> AppResult<Value> {
-        if new_name.contains('/') || new_name.contains('\\') || new_name.trim().is_empty() {
+        if new_name.trim().is_empty() || new_name.contains('/') || new_name.contains('\\') {
             return Err(AppError::invalid_input("Invalid asset name"));
         }
-        let sanitized_name = sanitize_filename(new_name)?;
+        let sanitized = sanitize_filename(new_name)
+            .ok_or_else(|| AppError::invalid_input("Invalid asset name"))?;
+
         let source = self.absolute_path(path)?;
-        let target = assert_inside_dir(
-            &self.root,
-            &source
-                .parent()
-                .ok_or_else(|| AppError::invalid_input("Asset has no parent folder"))?
-                .join(sanitized_name),
-        )?;
-        if target.exists() {
+        let old_rel = relative_slash_path(&self.root, &source);
+        if old_rel.is_empty() || source == self.root {
+            return Err(AppError::invalid_input(
+                "Game asset root folder cannot be renamed",
+            ));
+        }
+        if is_top_level_managed_category(&old_rel) {
+            return Err(AppError::invalid_input(
+                "Managed game asset category folders cannot be renamed",
+            ));
+        }
+
+        let meta = match fs::symlink_metadata(&source) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
+        }
+
+        let parent = source
+            .parent()
+            .ok_or_else(|| AppError::invalid_input("Asset path has no parent directory"))?;
+        let candidate = parent.join(&sanitized);
+        let target = assert_inside_dir(&self.root, &candidate)?;
+        if fs::symlink_metadata(&target).is_ok() {
             return Err(AppError::conflict("Asset already exists"));
         }
-        let source_is_dir = source.is_dir();
-        let source_rel = self.relative_string(&source);
+
+        let is_dir = meta.is_dir();
         fs::rename(&source, &target)?;
-        if source_is_dir {
-            move_root_folder_metadata_subtree(
-                &self.root,
-                &source_rel,
-                &self.relative_string(&target),
-            )?;
+        let new_rel = relative_slash_path(&self.root, &target);
+        if is_dir {
+            self.move_root_meta_subtree(&old_rel, &new_rel)?;
         }
-        Ok(json!({ "path": self.relative_string(&target) }))
+
+        Ok(json!({ "path": new_rel }))
     }
 
     pub fn copy_to_folder(&self, path: &str, target_folder: &str) -> AppResult<Value> {
-        let source = self.absolute_path(path)?;
-        let target_dir = self.absolute_path(target_folder)?;
-        if source.is_dir() && target_dir.starts_with(&source) {
-            return Err(AppError::invalid_input(
-                "Cannot copy a folder into itself or one of its subfolders",
-            ));
-        }
-        fs::create_dir_all(&target_dir)?;
+        let (source, source_meta, dest_dir, _) =
+            self.prepare_transfer(path, target_folder, false)?;
         let file_name = source
             .file_name()
-            .ok_or_else(|| AppError::invalid_input("Asset has no filename"))?;
-        let target = unique_target_path(&target_dir.join(file_name))?;
-        if source.is_dir() {
-            copy_missing(&source, &target)?;
+            .ok_or_else(|| AppError::invalid_input("Invalid asset path"))?;
+        let target = unique_target_path(&dest_dir.join(file_name), source_meta.is_dir())?;
+        let target = assert_inside_dir(&self.root, &target)?;
+
+        if source_meta.is_dir() {
+            copy_dir_recursive(&source, &target)?;
         } else {
             fs::copy(&source, &target)?;
         }
-        Ok(json!({ "path": self.relative_string(&target) }))
+
+        Ok(json!({ "path": relative_slash_path(&self.root, &target) }))
     }
 
     pub fn move_to_folder(&self, path: &str, target_folder: &str) -> AppResult<Value> {
-        let source = self.absolute_path(path)?;
-        let target_dir = self.absolute_path(target_folder)?;
-        if source.is_dir() && target_dir.starts_with(&source) {
-            return Err(AppError::invalid_input(
-                "Cannot move a folder into itself or one of its subfolders",
-            ));
+        let (source, source_meta, dest_dir, old_rel) =
+            self.prepare_transfer(path, target_folder, true)?;
+        if source.parent() == Some(dest_dir.as_path()) {
+            return Ok(json!({ "path": old_rel }));
         }
-        fs::create_dir_all(&target_dir)?;
+
         let file_name = source
             .file_name()
-            .ok_or_else(|| AppError::invalid_input("Asset has no filename"))?;
-        let target = unique_target_path(&target_dir.join(file_name))?;
-        let source_is_dir = source.is_dir();
-        let source_rel = self.relative_string(&source);
+            .ok_or_else(|| AppError::invalid_input("Invalid asset path"))?;
+        let target = unique_target_path(&dest_dir.join(file_name), source_meta.is_dir())?;
+        let target = assert_inside_dir(&self.root, &target)?;
+
         fs::rename(&source, &target)?;
-        if source_is_dir {
-            move_root_folder_metadata_subtree(
-                &self.root,
-                &source_rel,
-                &self.relative_string(&target),
-            )?;
+        let new_rel = relative_slash_path(&self.root, &target);
+        if source_meta.is_dir() {
+            self.move_root_meta_subtree(&old_rel, &new_rel)?;
         }
-        Ok(json!({ "path": self.relative_string(&target) }))
+
+        Ok(json!({ "path": new_rel }))
     }
 
     pub fn write_upload(
@@ -294,576 +478,869 @@ impl AssetService {
         if !MANAGED_GAME_ASSET_CATEGORIES.contains(&category) {
             return Err(AppError::invalid_input("Invalid game asset category"));
         }
-        let original_name = file
+
+        let raw_name = file
             .get("name")
             .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| AppError::invalid_input("Uploaded file is missing a name"))?;
-        let name = sanitize_filename(original_name)?;
-        let is_text_upload = is_text_asset_path(Path::new(&name));
-        ensure_upload_extension(category, &name)?;
-        let safe_subcategory = subcategory
-            .filter(|value| !value.trim().is_empty())
-            .map(assert_relative_safe_path)
-            .transpose()?;
-        let base64 = file
+        let base_name = raw_name.rsplit(['/', '\\']).next().unwrap_or(raw_name);
+        let sanitized_name = sanitize_filename(base_name)
+            .ok_or_else(|| AppError::invalid_input("Invalid asset name"))?;
+
+        let ext = lowercase_extension(Path::new(&sanitized_name)).unwrap_or_default();
+        let is_text = !ext.is_empty() && TEXT_EXTENSIONS.contains(&ext.as_str());
+        let is_allowed_media = !ext.is_empty()
+            && allowed_media_extensions_for_category(category).contains(&ext.as_str());
+        if !is_text && !is_allowed_media {
+            return Err(AppError::invalid_input(format!(
+                "Can't upload .{ext} files to {category}"
+            )));
+        }
+
+        let active_subcategory = subcategory.filter(|value| !value.trim().is_empty());
+        let dest_dir = match active_subcategory {
+            Some(sub) => {
+                let normalized_sub = sub.replace('\\', "/");
+                let safe_sub = assert_relative_safe_path(&normalized_sub)?;
+                let relative = PathBuf::from(category).join(safe_sub);
+                let resolved = assert_inside_dir(&self.root, &relative)?;
+                reject_symlink_components(&self.root, &relative)?;
+                resolved
+            }
+            None => self.absolute_path(category)?,
+        };
+
+        let raw_base64 = file
             .get("base64")
             .and_then(Value::as_str)
             .ok_or_else(|| AppError::invalid_input("Uploaded file is missing base64 data"))?;
-        let mut bytes = general_purpose::STANDARD.decode(base64).map_err(|error| {
-            AppError::invalid_input(format!("Invalid upload encoding: {error}"))
-        })?;
-        if is_text_upload && bytes.len() > MAX_TEXT_ASSET_BYTES {
-            return Err(AppError::invalid_input("Text asset is too large to upload"));
-        }
-        if is_text_upload && std::str::from_utf8(&bytes).is_err() {
-            return Err(AppError::invalid_input(
-                "Text asset upload must be valid UTF-8",
-            ));
-        }
-        if !is_text_upload && bytes.len() > MAX_MEDIA_ASSET_BYTES {
-            return Err(AppError::invalid_input("Uploaded file is too large"));
-        }
-        if should_resize_generated_background_upload(category, subcategory, &name) {
-            bytes = cover_resize_generated_background(&name, &bytes)?;
-        }
+        let base64_payload = strip_data_url_prefix(raw_base64.trim());
+        let bytes = STANDARD
+            .decode(base64_payload)
+            .map_err(|_| AppError::invalid_input("Invalid base64 upload payload"))?;
 
-        let mut rel = PathBuf::from(category);
-        if let Some(subcategory) = safe_subcategory {
-            rel.push(subcategory);
-        }
-        let dir = assert_inside_dir(&self.root, &rel)?;
-        fs::create_dir_all(&dir)?;
-        let target = unique_target_path(&dir.join(name))?;
-        fs::write(&target, bytes)?;
-        let item = self.entry_to_json(target)?;
-        Ok(json!({ "uploaded": true, "item": item }))
+        let final_bytes = if is_text {
+            if bytes.len() > MAX_TEXT_ASSET_BYTES {
+                return Err(AppError::invalid_input("Text asset is too large to upload"));
+            }
+            if std::str::from_utf8(&bytes).is_err() {
+                return Err(AppError::invalid_input(
+                    "Text asset upload must be valid UTF-8",
+                ));
+            }
+            bytes
+        } else {
+            if bytes.len() > MAX_MEDIA_ASSET_BYTES {
+                return Err(AppError::invalid_input("Uploaded file is too large"));
+            }
+            if category == "backgrounds" && is_generated_background_subcategory(subcategory) {
+                resize_generated_background(&bytes, &ext)?
+            } else {
+                bytes
+            }
+        };
+
+        fs::create_dir_all(&dest_dir)?;
+        let target = unique_target_path(&dest_dir.join(&sanitized_name), false)?;
+        let target = assert_inside_dir(&self.root, &target)?;
+        write_file_atomically(&target, &final_bytes)?;
+
+        let meta = fs::symlink_metadata(&target)?;
+        let stored_name = target
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or(sanitized_name);
+        let item = build_list_entry(&self.root, &target, &stored_name, &meta);
+
+        Ok(json!({
+            "uploaded": true,
+            "item": item,
+        }))
     }
 
     pub fn delete_many(&self, paths: &[String]) -> Value {
         let mut succeeded = Vec::new();
         let mut failed = Vec::new();
+
         for path in paths {
-            match self.remove_file(path) {
+            let result = match self.absolute_path(path) {
+                Ok(resolved) => match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.is_dir() => self.remove_folder(path, true),
+                    _ => self.remove_file(path),
+                },
+                Err(error) => Err(error),
+            };
+            match result {
                 Ok(()) => succeeded.push(Value::String(path.clone())),
-                Err(error) => failed.push(json!({ "path": path, "error": error.message })),
+                Err(error) => failed.push(json!({
+                    "path": path,
+                    "error": error.message,
+                })),
             }
         }
-        json!({ "succeeded": succeeded, "failed": failed })
+
+        json!({
+            "succeeded": succeeded,
+            "failed": failed,
+        })
     }
 
     pub fn copy_many(&self, paths: &[String], target_folder: &str) -> Value {
-        self.transfer_many(paths, target_folder, false)
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
+
+        for path in paths {
+            match self.copy_to_folder(path, target_folder) {
+                Ok(result) => {
+                    let next_path = result
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(path)
+                        .to_string();
+                    succeeded.push(Value::String(next_path));
+                }
+                Err(error) => failed.push(json!({
+                    "path": path,
+                    "error": error.message,
+                })),
+            }
+        }
+
+        json!({
+            "succeeded": succeeded,
+            "failed": failed,
+            "targetFolder": target_folder,
+        })
     }
 
     pub fn move_many(&self, paths: &[String], target_folder: &str) -> Value {
-        self.transfer_many(paths, target_folder, true)
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
+
+        for path in paths {
+            match self.move_to_folder(path, target_folder) {
+                Ok(result) => {
+                    let next_path = result
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(path)
+                        .to_string();
+                    succeeded.push(Value::String(next_path));
+                }
+                Err(error) => failed.push(json!({
+                    "path": path,
+                    "error": error.message,
+                })),
+            }
+        }
+
+        json!({
+            "succeeded": succeeded,
+            "failed": failed,
+            "targetFolder": target_folder,
+        })
     }
 
     pub fn file_info(&self, path: &str) -> AppResult<Value> {
-        let absolute = self.absolute_path(path)?;
-        let metadata = fs::metadata(&absolute)?;
-        let name = absolute
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string());
-        let (width, height) = image_dimensions_for(&absolute);
-        let mut info = json!({
-            "name": name,
-            "path": self.relative_string(&absolute),
-            "absolutePath": absolute.to_string_lossy(),
-            "size": if metadata.is_file() { metadata.len() } else { 0 },
-            "format": absolute.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase()),
-            "modified": system_time_iso(metadata.modified().ok()),
-            "created": system_time_iso(metadata.created().ok())
-        });
-        if let Some(width) = width {
-            info["width"] = json!(width);
-        }
-        if let Some(height) = height {
-            info["height"] = json!(height);
-        }
-        Ok(info)
-    }
-
-    fn transfer_many(&self, paths: &[String], target_folder: &str, move_files: bool) -> Value {
-        let mut succeeded = Vec::new();
-        let mut failed = Vec::new();
-        for path in paths {
-            let result = if move_files {
-                self.move_to_folder(path, target_folder)
-            } else {
-                self.copy_to_folder(path, target_folder)
-            };
-            match result {
-                Ok(_) => succeeded.push(Value::String(path.clone())),
-                Err(error) => failed.push(json!({ "path": path, "error": error.message })),
+        let target = self.absolute_path(path)?;
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset file was not found"));
             }
-        }
-        json!({ "succeeded": succeeded, "failed": failed, "targetFolder": target_folder })
-    }
-
-    fn node_for_path(&self, path: &Path, root_name: &str) -> AppResult<Value> {
-        let metadata = fs::metadata(path)?;
-        let rel = self.relative_string(path);
-        let name = if rel.is_empty() {
-            root_name.to_string()
-        } else {
-            path.file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| root_name.to_string())
+            Err(error) => return Err(error.into()),
         };
-        if metadata.is_dir() {
-            let description = self.folder_description(path);
-            let mut children = Vec::new();
-            for entry in fs::read_dir(path)? {
-                let child_path = entry?.path();
-                if should_skip_asset_entry(&child_path)
-                    || child_path.file_name().and_then(|name| name.to_str()) == Some("meta.json")
-                {
-                    continue;
-                }
-                children.push(self.node_for_path(&child_path, root_name)?);
-            }
-            sort_asset_rows(&mut children);
-            let mut node = json!({
-                "name": name,
-                "path": rel,
-                "type": "folder",
-                "children": children,
-                "size": 0,
-                "modified": system_time_iso(metadata.modified().ok()),
-                "absolutePath": path.to_string_lossy()
-            });
-            if is_native_asset_folder(&rel) {
-                node["native"] = Value::Bool(true);
-            }
-            if let Some(description) = description {
-                node["description"] = Value::String(description);
-            }
-            return Ok(node);
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
         }
-        self.entry_to_json(path.to_path_buf())
-    }
+        if !meta.is_file() {
+            return Err(AppError::invalid_input("Asset path is not a file"));
+        }
 
-    fn entry_to_json(&self, path: PathBuf) -> AppResult<Value> {
-        let metadata = fs::metadata(&path)?;
-        let rel = self.relative_string(&path);
-        let name = path
+        let name = target
             .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| rel.clone());
-        let ext = path
-            .extension()
-            .map(|ext| format!(".{}", ext.to_string_lossy().to_ascii_lowercase()))
+            .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Ok(json!({
-            "path": rel,
-            "absolutePath": path.to_string_lossy(),
-            "name": name,
-            "type": if metadata.is_dir() { "folder" } else { "file" },
-            "isDirectory": metadata.is_dir(),
-            "ext": ext,
-            "size": if metadata.is_file() { metadata.len() } else { 0 },
-            "modified": system_time_iso(metadata.modified().ok())
-        }))
+        let rel = relative_slash_path(&self.root, &target);
+        let ext_lower = lowercase_extension(&target);
+        let format_value = ext_lower
+            .as_deref()
+            .map(|ext| Value::String(ext.to_string()))
+            .unwrap_or(Value::Null);
+        let modified = system_time_iso(meta.modified());
+        let created = system_time_iso(meta.created().or_else(|_| meta.modified()));
+
+        let mut object = Map::new();
+        object.insert("name".to_string(), Value::String(name));
+        object.insert("path".to_string(), Value::String(rel));
+        object.insert(
+            "absolutePath".to_string(),
+            Value::String(target.to_string_lossy().into_owned()),
+        );
+        object.insert("size".to_string(), Value::from(meta.len()));
+        object.insert("format".to_string(), format_value);
+        object.insert("modified".to_string(), Value::String(modified));
+        object.insert("created".to_string(), Value::String(created));
+
+        if ext_lower
+            .as_deref()
+            .is_some_and(|ext| RASTER_IMAGE_EXTENSIONS.contains(&ext))
+        {
+            if let Ok((width, height)) = image::image_dimensions(&target) {
+                object.insert("width".to_string(), Value::from(width));
+                object.insert("height".to_string(), Value::from(height));
+            }
+        }
+
+        Ok(Value::Object(object))
     }
 
-    fn collect_manifest_entries(
+    fn prepare_transfer(
         &self,
-        path: &Path,
-        assets: &mut Map<String, Value>,
-        by_category: &mut Map<String, Value>,
-        count: &mut usize,
-    ) -> AppResult<()> {
-        if !path.exists() {
-            return Ok(());
+        path: &str,
+        target_folder: &str,
+        is_move: bool,
+    ) -> AppResult<TransferPlan> {
+        let source = self.absolute_path(path)?;
+        let old_rel = relative_slash_path(&self.root, &source);
+        if old_rel.is_empty() || source == self.root {
+            return Err(AppError::invalid_input(
+                "Game asset root folder cannot be transferred",
+            ));
         }
-        for entry in fs::read_dir(path)? {
-            let path = entry?.path();
-            if should_skip_asset_entry(&path) {
+        if is_move && is_top_level_managed_category(&old_rel) {
+            return Err(AppError::invalid_input(
+                "Managed game asset category folders cannot be moved",
+            ));
+        }
+
+        let source_meta = match fs::symlink_metadata(&source) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Asset was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if source_meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
+        }
+
+        let dest_dir = if target_folder.trim().is_empty() {
+            self.root.clone()
+        } else {
+            self.absolute_path(target_folder)?
+        };
+        let dest_meta = match fs::symlink_metadata(&dest_dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::not_found("Target folder was not found"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if dest_meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input("Symlinks are not allowed"));
+        }
+        if !dest_meta.is_dir() {
+            return Err(AppError::invalid_input("Target path is not a folder"));
+        }
+
+        if source_meta.is_dir() && (dest_dir == source || dest_dir.starts_with(&source)) {
+            return Err(AppError::invalid_input(
+                "Cannot copy or move a folder into itself",
+            ));
+        }
+
+        Ok((source, source_meta, dest_dir, old_rel))
+    }
+
+    fn build_tree_children(
+        &self,
+        dir: &Path,
+        root_descriptions: &Map<String, Value>,
+    ) -> AppResult<Vec<Value>> {
+        let mut items: Vec<(bool, String, Value)> = Vec::new();
+
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if should_skip_entry_name(&name) {
                 continue;
             }
-            if path.is_dir() {
-                self.collect_manifest_entries(&path, assets, by_category, count)?;
+            let entry_path = entry.path();
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
                 continue;
             }
-            let rel = self.relative_string(&path);
-            let segments: Vec<&str> = rel.split('/').collect();
-            let Some(category) = segments.first().copied() else {
+
+            let rel = relative_slash_path(&self.root, &entry_path);
+            let modified = system_time_iso(meta.modified());
+
+            if meta.is_dir() {
+                let children = self.build_tree_children(&entry_path, root_descriptions)?;
+                let mut node = Map::new();
+                node.insert("name".to_string(), Value::String(name.clone()));
+                node.insert("path".to_string(), Value::String(rel.clone()));
+                node.insert("type".to_string(), Value::String("folder".to_string()));
+                node.insert("children".to_string(), Value::Array(children));
+                node.insert("size".to_string(), Value::from(0));
+                node.insert("modified".to_string(), Value::String(modified));
+                node.insert(
+                    "absolutePath".to_string(),
+                    Value::String(entry_path.to_string_lossy().into_owned()),
+                );
+                if is_top_level_managed_category(&rel) {
+                    node.insert("native".to_string(), Value::Bool(true));
+                }
+                if let Some(description) =
+                    resolve_folder_description(&rel, &entry_path, root_descriptions)
+                {
+                    node.insert("description".to_string(), Value::String(description));
+                }
+                items.push((true, name, Value::Object(node)));
+            } else if meta.is_file() {
+                let ext = lowercase_extension(&entry_path)
+                    .map(|value| format!(".{value}"))
+                    .unwrap_or_default();
+                let node = json!({
+                    "name": name,
+                    "path": rel,
+                    "type": "file",
+                    "ext": ext,
+                    "size": meta.len(),
+                    "modified": modified,
+                    "absolutePath": entry_path.to_string_lossy(),
+                });
+                items.push((false, name, node));
+            }
+        }
+
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(items.into_iter().map(|(_, _, value)| value).collect())
+    }
+
+    fn collect_manifest_entries(&self) -> AppResult<ManifestEntries> {
+        let mut by_category = Map::new();
+        for category in MANAGED_GAME_ASSET_CATEGORIES {
+            by_category.insert((*category).to_string(), Value::Array(Vec::new()));
+        }
+
+        let mut files = Vec::new();
+        collect_files_recursive(&self.root, &mut files)?;
+        files.sort_by(|a, b| {
+            relative_slash_path(&self.root, a).cmp(&relative_slash_path(&self.root, b))
+        });
+
+        let mut assets = Vec::new();
+        let mut seen_tags = HashSet::new();
+
+        for file_path in files {
+            let rel = relative_slash_path(&self.root, &file_path);
+            let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+            if segments.len() < 2 {
+                continue;
+            }
+            let category = segments[0];
+            if !MANAGED_GAME_ASSET_CATEGORIES.contains(&category) {
+                continue;
+            }
+            let Some(ext_lower) = lowercase_extension(&file_path) else {
                 continue;
             };
-            if !MANAGED_GAME_ASSET_CATEGORIES.contains(&category) || segments.len() < 2 {
+            if !allowed_media_extensions_for_category(category).contains(&ext_lower.as_str()) {
                 continue;
             }
-            if !is_supported_manifest_asset(category, &path) {
-                continue;
-            }
-            let stem_path = rel
-                .rsplit_once('.')
-                .map(|(stem, _)| stem)
-                .unwrap_or(rel.as_str())
-                .to_string();
-            let tag = manifest_tag_for_asset(&segments, &stem_path);
-            let ext = path
-                .extension()
-                .map(|ext| format!(".{}", ext.to_string_lossy().to_ascii_lowercase()))
+
+            let name = file_path
+                .file_stem()
+                .map(|value| value.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let subcategory = if segments.len() > 2 {
                 segments[1..segments.len() - 1].join("/")
             } else {
                 String::new()
             };
-            let name = path
-                .file_stem()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| tag.clone());
-            let value = json!({
+            let stem_path = strip_extension_from_rel(&rel);
+            let tag = build_manifest_tag(category, &segments, &name, &stem_path);
+            seen_tags.insert(tag.clone());
+
+            let entry = json!({
                 "tag": tag,
                 "category": category,
                 "subcategory": subcategory,
                 "name": name,
                 "path": rel,
-                "absolutePath": path.to_string_lossy(),
-                "ext": ext
+                "absolutePath": file_path.to_string_lossy(),
+                "ext": format!(".{ext_lower}"),
             });
-            by_category
-                .entry(category.to_string())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-                .expect("by_category entry is always an array")
-                .push(value.clone());
-            assets.insert(tag, value);
-            *count += 1;
+            assets.push(entry.clone());
+            if let Some(Value::Array(list)) = by_category.get_mut(category) {
+                list.push(entry);
+            }
         }
-        Ok(())
+
+        Ok((assets, by_category, seen_tags))
     }
 
-    fn collect_user_background_entries(
-        &self,
-        path: &Path,
-        assets: &mut Map<String, Value>,
-        by_category: &mut Map<String, Value>,
-        count: &mut usize,
-    ) -> AppResult<()> {
-        if !path.exists() {
+    fn root_meta_path(&self) -> PathBuf {
+        self.root.join("meta.json")
+    }
+
+    fn read_root_meta(&self) -> Map<String, Value> {
+        let meta_path = self.root_meta_path();
+        let Ok(meta) = fs::symlink_metadata(&meta_path) else {
+            return Map::new();
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Map::new();
+        }
+        let Ok(raw) = fs::read_to_string(&meta_path) else {
+            return Map::new();
+        };
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
+    }
+
+    fn write_root_meta(&self, map: &Map<String, Value>) -> AppResult<()> {
+        let meta_path = self.root_meta_path();
+        if map.is_empty() {
+            if let Ok(meta) = fs::symlink_metadata(&meta_path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    fs::remove_file(&meta_path)?;
+                }
+            }
             return Ok(());
         }
-        for entry in fs::read_dir(path)? {
-            let path = entry?.path();
-            if should_skip_asset_entry(&path) {
-                continue;
-            }
-            if path.is_dir() {
-                self.collect_user_background_entries(&path, assets, by_category, count)?;
-                continue;
-            }
-            if !RASTER_IMAGE_EXTENSIONS.contains(&path_extension(&path).as_str()) {
-                continue;
-            }
-            let rel = self.relative_string(&path);
-            let stem_path = rel
-                .rsplit_once('.')
-                .map(|(stem, _)| stem)
-                .unwrap_or(rel.as_str());
-            let tag = format!("backgrounds:user:{}", stem_path.replace('/', ":"));
-            if assets.contains_key(&tag) {
-                continue;
-            }
-            let ext = path
-                .extension()
-                .map(|ext| format!(".{}", ext.to_string_lossy().to_ascii_lowercase()))
-                .unwrap_or_default();
-            let segments: Vec<&str> = rel.split('/').collect();
-            let subcategory = if segments.len() > 1 {
-                format!("user/{}", segments[..segments.len() - 1].join("/"))
-            } else {
-                "user".to_string()
-            };
-            let name = path
-                .file_stem()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| tag.clone());
-            let value = json!({
-                "tag": tag,
-                "category": "backgrounds",
-                "subcategory": subcategory,
-                "name": name,
-                "path": format!("__user_bg__/{rel}"),
-                "absolutePath": path.to_string_lossy(),
-                "ext": ext,
-                "managedSource": "backgrounds"
-            });
-            by_category
-                .entry("backgrounds".to_string())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-                .expect("by_category entry is always an array")
-                .push(value.clone());
-            assets.insert(tag, value);
-            *count += 1;
+        let bytes = serde_json::to_vec_pretty(&Value::Object(map.clone()))?;
+        write_file_atomically(&meta_path, &bytes)
+    }
+
+    fn prune_root_meta_subtree(&self, rel: &str) -> AppResult<()> {
+        let mut map = self.read_root_meta();
+        if map.is_empty() {
+            return Ok(());
+        }
+        let prefix = format!("{rel}/");
+        let before = map.len();
+        map.retain(|key, _| key != rel && !key.starts_with(&prefix));
+        if map.len() != before {
+            self.write_root_meta(&map)?;
         }
         Ok(())
     }
 
-    fn relative_string(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_string()
-    }
-
-    fn folder_description(&self, path: &Path) -> Option<String> {
-        let rel = self.relative_string(path);
-        root_folder_description(&self.root.join("meta.json"), &rel)
-            .or_else(|| folder_metadata_description(path))
-    }
-}
-
-fn root_folder_description(meta_path: &Path, rel: &str) -> Option<String> {
-    read_root_folder_metadata(meta_path)
-        .get(rel)
-        .and_then(folder_metadata_entry_description)
-}
-
-fn folder_metadata_description(path: &Path) -> Option<String> {
-    let meta = fs::read_to_string(path.join("meta.json")).ok()?;
-    let value: Value = serde_json::from_str(&meta).ok()?;
-    folder_metadata_entry_description(&value)
-}
-
-fn folder_metadata_entry_description(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .or_else(|| value.get("description").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn read_root_folder_metadata(meta_path: &Path) -> Map<String, Value> {
-    fs::read_to_string(meta_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn remove_metadata_file_if_present(meta_path: &Path) -> AppResult<()> {
-    match fs::remove_file(meta_path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn remove_folder_metadata_description(folder: &Path) -> AppResult<()> {
-    let meta_path = folder.join("meta.json");
-    let Ok(raw) = fs::read_to_string(&meta_path) else {
-        return Ok(());
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return Ok(());
-    };
-    let Some(mut meta) = value.as_object().cloned() else {
-        return remove_metadata_file_if_present(&meta_path);
-    };
-    meta.remove("description");
-    if meta.is_empty() {
-        remove_metadata_file_if_present(&meta_path)
-    } else {
-        fs::write(&meta_path, serde_json::to_vec_pretty(&Value::Object(meta))?)?;
-        Ok(())
-    }
-}
-
-fn remove_root_folder_metadata_subtree(root: &Path, rel: &str) -> AppResult<()> {
-    if rel.is_empty() {
-        return Ok(());
-    }
-    let meta_path = root.join("meta.json");
-    let mut meta = read_root_folder_metadata(&meta_path);
-    if meta.is_empty() {
-        return Ok(());
-    }
-    let prefix = format!("{rel}/");
-    let keys: Vec<String> = meta
-        .keys()
-        .filter(|key| *key == rel || key.starts_with(&prefix))
-        .cloned()
-        .collect();
-    if keys.is_empty() {
-        return Ok(());
-    }
-    for key in keys {
-        meta.remove(&key);
-    }
-    write_root_folder_metadata(&meta_path, meta)
-}
-
-fn move_root_folder_metadata_subtree(root: &Path, old_rel: &str, new_rel: &str) -> AppResult<()> {
-    if old_rel.is_empty() || old_rel == new_rel {
-        return Ok(());
-    }
-    let meta_path = root.join("meta.json");
-    let mut meta = read_root_folder_metadata(&meta_path);
-    if meta.is_empty() {
-        return Ok(());
-    }
-    let prefix = format!("{old_rel}/");
-    let keys: Vec<String> = meta
-        .keys()
-        .filter(|key| *key == old_rel || key.starts_with(&prefix))
-        .cloned()
-        .collect();
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let mut moved = Vec::new();
-    for key in keys {
-        if let Some(value) = meta.remove(&key) {
-            let next_key = if key == old_rel {
-                new_rel.to_string()
-            } else {
-                format!(
-                    "{new_rel}/{}",
-                    key.strip_prefix(&prefix).unwrap_or(key.as_str())
-                )
-            };
-            moved.push((next_key, value));
+    fn move_root_meta_subtree(&self, old_rel: &str, new_rel: &str) -> AppResult<()> {
+        let map = self.read_root_meta();
+        if map.is_empty() {
+            return Ok(());
         }
-    }
-    for (key, value) in moved {
-        meta.insert(key, value);
-    }
-    write_root_folder_metadata(&meta_path, meta)
-}
+        let old_prefix = format!("{old_rel}/");
+        let mut changed = false;
+        let mut next = Map::new();
 
-fn write_root_folder_metadata(meta_path: &Path, meta: Map<String, Value>) -> AppResult<()> {
-    if meta.is_empty() {
-        remove_metadata_file_if_present(meta_path)
-    } else {
-        fs::write(meta_path, serde_json::to_vec_pretty(&Value::Object(meta))?)?;
+        for (key, value) in map {
+            if key == old_rel {
+                next.insert(new_rel.to_string(), value);
+                changed = true;
+            } else if let Some(suffix) = key.strip_prefix(&old_prefix) {
+                next.insert(format!("{new_rel}/{suffix}"), value);
+                changed = true;
+            } else {
+                next.insert(key, value);
+            }
+        }
+
+        if changed {
+            self.write_root_meta(&next)?;
+        }
         Ok(())
     }
 }
 
-fn path_extension(path: &Path) -> String {
-    path.extension()
-        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
+fn should_skip_entry_name(name: &str) -> bool {
+    name.starts_with('.') || name == "manifest.json" || name == "meta.json"
+}
+
+fn is_top_level_managed_category(rel: &str) -> bool {
+    !rel.contains('/') && MANAGED_GAME_ASSET_CATEGORIES.contains(&rel)
+}
+
+fn allowed_media_extensions_for_category(category: &str) -> &'static [&'static str] {
+    match category {
+        "music" | "sfx" | "ambient" => AUDIO_EXTENSIONS,
+        "sprites" => SPRITE_IMAGE_EXTENSIONS,
+        "backgrounds" => RASTER_IMAGE_EXTENSIONS,
+        _ => &[],
+    }
 }
 
 fn is_text_asset_path(path: &Path) -> bool {
-    let extension = path_extension(path);
-    TEXT_EXTENSIONS.contains(&extension.as_str())
+    lowercase_extension(path)
+        .as_deref()
+        .is_some_and(|ext| TEXT_EXTENSIONS.contains(&ext))
 }
 
-fn ensure_text_asset_path(path: &Path) -> AppResult<()> {
-    if is_text_asset_path(path) {
-        Ok(())
-    } else {
-        Err(AppError::invalid_input(
-            "Only text asset files can be edited as text",
-        ))
+fn lowercase_extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+}
+
+fn relative_slash_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn strip_extension_from_rel(rel: &str) -> String {
+    match rel.rsplit_once('.') {
+        Some((stem, _)) => {
+            if let Some(last_slash) = rel.rfind('/') {
+                if stem.len() > last_slash + 1 {
+                    return stem.to_string();
+                }
+            } else if !stem.is_empty() {
+                return stem.to_string();
+            }
+            rel.to_string()
+        }
+        None => rel.to_string(),
     }
 }
 
-fn ensure_removable_asset_path(path: &str) -> AppResult<()> {
-    let normalized = path
-        .trim()
-        .trim_matches(|ch| ch == '/' || ch == '\\')
-        .replace('\\', "/");
-    if normalized.is_empty() {
-        return Err(AppError::invalid_input(
-            "Game asset root folder cannot be deleted",
-        ));
-    }
-    if is_native_asset_folder(&normalized) {
-        return Err(AppError::invalid_input(
-            "Managed game asset category folders cannot be deleted",
-        ));
-    }
-    Ok(())
-}
-
-fn manifest_tag_for_asset(segments: &[&str], stem_path: &str) -> String {
-    if segments.first().copied() == Some("music") && segments.len() == 3 {
+fn build_manifest_tag(category: &str, segments: &[&str], name: &str, stem_path: &str) -> String {
+    if category == "music" && segments.len() == 3 {
         let state = segments[1];
-        if let Some(intensity) = default_music_intensity_for_state(state) {
-            let name = stem_path.rsplit('/').next().unwrap_or(stem_path);
+        let intensity = match state {
+            "exploration" => Some("tense"),
+            "dialogue" => Some("calm"),
+            "combat" => Some("intense"),
+            "travel_rest" => Some("calm"),
+            _ => None,
+        };
+        if let Some(intensity) = intensity {
             return format!("music:{state}:custom:{intensity}:{name}");
         }
     }
     stem_path.replace('/', ":")
 }
 
-fn default_music_intensity_for_state(state: &str) -> Option<&'static str> {
-    match state {
-        "exploration" => Some("tense"),
-        "dialogue" => Some("calm"),
-        "combat" => Some("intense"),
-        "travel_rest" => Some("calm"),
-        _ => None,
-    }
+fn system_time_iso(time: Result<SystemTime, std::io::Error>) -> String {
+    time.ok()
+        .map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339())
+        .unwrap_or_else(now_iso)
 }
 
-fn ensure_upload_extension(category: &str, filename: &str) -> AppResult<()> {
-    let extension = path_extension(Path::new(filename));
-    let allowed = match category {
-        "music" | "sfx" | "ambient" => AUDIO_EXTENSIONS,
-        "sprites" => SPRITE_IMAGE_EXTENSIONS,
-        "backgrounds" => RASTER_IMAGE_EXTENSIONS,
-        _ => {
-            return Err(AppError::invalid_input(format!(
-                "Can't upload .{extension} files to {category}"
-            )))
+fn build_list_entry(root: &Path, entry_path: &Path, name: &str, meta: &fs::Metadata) -> Value {
+    let is_dir = meta.is_dir();
+    let ext = if is_dir {
+        String::new()
+    } else {
+        lowercase_extension(entry_path)
+            .map(|value| format!(".{value}"))
+            .unwrap_or_default()
+    };
+    let size = if is_dir { 0 } else { meta.len() };
+    json!({
+        "path": relative_slash_path(root, entry_path),
+        "absolutePath": entry_path.to_string_lossy(),
+        "name": name,
+        "type": if is_dir { "folder" } else { "file" },
+        "isDirectory": is_dir,
+        "ext": ext,
+        "size": size,
+        "modified": system_time_iso(meta.modified()),
+    })
+}
+
+fn reject_symlink_components(root: &Path, relative: &Path) -> AppResult<()> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        if let Component::Normal(segment) = component {
+            current.push(segment);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(AppError::invalid_input("Symlinks are not allowed"));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn seed_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            match fs::symlink_metadata(&dst_path) {
+                Ok(dst_meta) => {
+                    if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
+                        continue;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    fs::create_dir_all(&dst_path)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            seed_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() && fs::symlink_metadata(&dst_path).is_err() {
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<()> {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_entry_name(&name) {
+            continue;
+        }
+        let entry_path = entry.path();
+        let meta = match fs::symlink_metadata(&entry_path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files_recursive(&entry_path, out)?;
+        } else if meta.is_file() {
+            out.push(entry_path);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_folder_description(
+    rel: &str,
+    dir: &Path,
+    root_descriptions: &Map<String, Value>,
+) -> Option<String> {
+    if let Some(description) = root_descriptions
+        .get(rel)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(description.to_string());
+    }
+    read_legacy_folder_description(dir)
+}
+
+fn read_legacy_folder_description(dir: &Path) -> Option<String> {
+    let meta_path = dir.join("meta.json");
+    let meta = fs::symlink_metadata(&meta_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn clean_legacy_folder_description(dir: &Path) -> AppResult<()> {
+    let legacy_path = dir.join("meta.json");
+    let meta = match fs::symlink_metadata(&legacy_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(());
+    }
+    let Ok(raw) = fs::read_to_string(&legacy_path) else {
+        return Ok(());
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    if map.remove("description").is_none() {
+        return Ok(());
+    }
+    if map.is_empty() {
+        fs::remove_file(&legacy_path)?;
+    } else {
+        let bytes = serde_json::to_vec_pretty(&Value::Object(map))?;
+        write_file_atomically(&legacy_path, &bytes)?;
+    }
+    Ok(())
+}
+
+fn sanitize_filename(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ' ') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn unique_target_path(candidate: &Path, is_dir: bool) -> AppResult<PathBuf> {
+    if fs::symlink_metadata(candidate).is_err() {
+        return Ok(candidate.to_path_buf());
+    }
+
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| AppError::invalid_input("Asset path has no parent directory"))?;
+    let file_name = candidate
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid_input("Invalid asset name"))?;
+
+    let (stem, ext) = if is_dir {
+        (file_name, None)
+    } else {
+        match (
+            candidate.file_stem().and_then(|value| value.to_str()),
+            candidate.extension().and_then(|value| value.to_str()),
+        ) {
+            (Some(stem), Some(ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+            _ => (file_name, None),
         }
     };
-    if allowed.contains(&extension.as_str()) || TEXT_EXTENSIONS.contains(&extension.as_str()) {
-        Ok(())
-    } else {
-        Err(AppError::invalid_input(format!(
-            "Can't upload .{extension} files to {category}"
-        )))
+
+    for index in 1..=9999 {
+        let next_name = match ext {
+            Some(ext) => format!("{stem}-{index}.{ext}"),
+            None => format!("{stem}-{index}"),
+        };
+        let next_path = parent.join(next_name);
+        if fs::symlink_metadata(&next_path).is_err() {
+            return Ok(next_path);
+        }
     }
+
+    Err(AppError::conflict("Could not allocate unique asset path"))
 }
 
-fn is_supported_manifest_asset(category: &str, path: &Path) -> bool {
-    let extension = path_extension(path);
-    match category {
-        "music" | "sfx" | "ambient" => AUDIO_EXTENSIONS.contains(&extension.as_str()),
-        "sprites" => SPRITE_IMAGE_EXTENSIONS.contains(&extension.as_str()),
-        "backgrounds" => RASTER_IMAGE_EXTENSIONS.contains(&extension.as_str()),
-        _ => false,
+fn strip_data_url_prefix(value: &str) -> &str {
+    if value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        if let Some((_, payload)) = value.split_once(',') {
+            return payload;
+        }
     }
+    value
 }
 
-fn should_resize_generated_background_upload(
-    category: &str,
-    subcategory: Option<&str>,
-    filename: &str,
-) -> bool {
-    category == "backgrounds"
-        && !is_text_asset_path(Path::new(filename))
-        && subcategory
-            .map(|value| value.split(['/', '\\']).any(|part| part == "generated"))
-            .unwrap_or(false)
+fn is_generated_background_subcategory(subcategory: Option<&str>) -> bool {
+    subcategory.is_some_and(|sub| sub.split(['/', '\\']).any(|segment| segment == "generated"))
 }
 
-fn cover_resize_generated_background(filename: &str, bytes: &[u8]) -> AppResult<Vec<u8>> {
-    let format = generated_background_resize_format(filename)?;
-    let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
-        .into_dimensions()
-        .map_err(|error| {
-            AppError::invalid_input(format!(
-                "Generated background dimensions could not be read: {error}"
-            ))
+fn resize_generated_background(bytes: &[u8], ext: &str) -> AppResult<Vec<u8>> {
+    if !GENERATED_BACKGROUND_RESIZE_EXTENSIONS.contains(&ext) {
+        return Err(AppError::invalid_input(
+            "Generated background uploads support PNG, JPEG, and WebP",
+        ));
+    }
+
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| {
+            AppError::invalid_input("Generated background uploads support PNG, JPEG, and WebP")
         })?;
+    let detected_format = reader.format().ok_or_else(|| {
+        AppError::invalid_input("Generated background uploads support PNG, JPEG, and WebP")
+    })?;
+    if !matches!(
+        detected_format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
+    ) {
+        return Err(AppError::invalid_input(
+            "Generated background uploads support PNG, JPEG, and WebP",
+        ));
+    }
+
+    let (width, height) = reader.into_dimensions().map_err(|_| {
+        AppError::invalid_input("Generated background uploads support PNG, JPEG, and WebP")
+    })?;
     let pixels = u64::from(width) * u64::from(height);
-    if width > MAX_GENERATED_BACKGROUND_DIMENSION
+    if width == 0
+        || height == 0
+        || width > MAX_GENERATED_BACKGROUND_DIMENSION
         || height > MAX_GENERATED_BACKGROUND_DIMENSION
         || pixels > MAX_GENERATED_BACKGROUND_PIXELS
     {
@@ -871,1175 +1348,786 @@ fn cover_resize_generated_background(filename: &str, bytes: &[u8]) -> AppResult<
             "Generated background dimensions are too large",
         ));
     }
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(generated_background_decode_limits());
-    let image = reader.decode().map_err(|error| {
-        AppError::invalid_input(format!(
-            "Generated background could not be decoded: {error}"
-        ))
-    })?;
-    let resized = image.resize_to_fill(
-        GENERATED_BACKGROUND_WIDTH,
-        GENERATED_BACKGROUND_HEIGHT,
-        FilterType::Lanczos3,
-    );
-    let mut output = Vec::new();
-    resized
-        .write_to(&mut Cursor::new(&mut output), format)
-        .map_err(|error| {
-            AppError::new(
-                "generated_background_resize_error",
-                format!("Generated background could not be resized: {error}"),
-            )
-        })?;
-    Ok(output)
-}
 
-fn generated_background_resize_format(filename: &str) -> AppResult<ImageFormat> {
-    let extension = path_extension(Path::new(filename));
-    if !GENERATED_BACKGROUND_RESIZE_EXTENSIONS.contains(&extension.as_str()) {
-        return Err(AppError::invalid_input(
-            "Generated background uploads support PNG, JPEG, and WebP",
-        ));
-    }
-    match extension.as_str() {
-        "png" => Ok(ImageFormat::Png),
-        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
-        "webp" => Ok(ImageFormat::WebP),
-        _ => unreachable!("generated background resize extension list drifted"),
-    }
-}
-
-fn generated_background_decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_GENERATED_BACKGROUND_DIMENSION);
     limits.max_image_height = Some(MAX_GENERATED_BACKGROUND_DIMENSION);
     limits.max_alloc = Some(MAX_GENERATED_BACKGROUND_ALLOC_BYTES);
-    limits
-}
 
-fn sanitize_filename(name: &str) -> AppResult<String> {
-    let sanitized = name
-        .trim()
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            ch if ch.is_control() => '_',
-            ch => ch,
-        })
-        .collect::<String>()
-        .trim_matches('.')
-        .trim()
-        .to_string();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        return Err(AppError::invalid_input("Invalid uploaded filename"));
-    }
-    Ok(sanitized)
-}
+    let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), detected_format);
+    decode_reader.limits(limits);
+    let decoded = decode_reader.decode().map_err(|error| {
+        AppError::invalid_input(format!("Could not decode generated background: {error}"))
+    })?;
 
-fn should_skip_asset_entry(path: &Path) -> bool {
-    if fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return true;
-    }
+    let resized = decoded.resize_to_fill(
+        GENERATED_BACKGROUND_WIDTH,
+        GENERATED_BACKGROUND_HEIGHT,
+        FilterType::Lanczos3,
+    );
 
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.starts_with('.') || name == "manifest.json" || name == "meta.json")
-        .unwrap_or(false)
-}
-
-fn is_native_asset_folder(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.contains('/')
-        && MANAGED_GAME_ASSET_CATEGORIES
-            .iter()
-            .any(|category| category.eq_ignore_ascii_case(rel))
-}
-
-fn system_time_iso(value: Option<SystemTime>) -> String {
-    value
-        .map(chrono::DateTime::<chrono::Utc>::from)
-        .map(|date| date.to_rfc3339())
-        .unwrap_or_else(now_iso)
-}
-
-fn image_dimensions_for(path: &Path) -> (Option<u32>, Option<u32>) {
-    if !RASTER_IMAGE_EXTENSIONS.contains(&path_extension(path).as_str()) {
-        return (None, None);
-    }
-    image::image_dimensions(path)
-        .map(|(width, height)| (Some(width), Some(height)))
-        .unwrap_or((None, None))
-}
-
-fn copy_missing(source: &Path, target: &Path) -> AppResult<()> {
-    if fs::symlink_metadata(source)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return Ok(());
-    }
-
-    if source.is_dir() {
-        fs::create_dir_all(target)?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            copy_missing(&entry.path(), &target.join(entry.file_name()))?;
+    let output_format = match ext {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        _ => {
+            return Err(AppError::invalid_input(
+                "Generated background uploads support PNG, JPEG, and WebP",
+            ));
         }
-        return Ok(());
-    }
-    if !target.exists() {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+    };
+
+    let mut encoded = Vec::new();
+    match output_format {
+        ImageFormat::Jpeg => {
+            resized
+                .to_rgb8()
+                .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Jpeg)
+                .map_err(|error| {
+                    AppError::invalid_input(format!(
+                        "Could not encode generated background: {error}"
+                    ))
+                })?;
         }
-        fs::copy(source, target)?;
+        ImageFormat::Png | ImageFormat::WebP => {
+            resized
+                .write_to(&mut Cursor::new(&mut encoded), output_format)
+                .map_err(|error| {
+                    AppError::invalid_input(format!(
+                        "Could not encode generated background: {error}"
+                    ))
+                })?;
+        }
+        _ => unreachable!(),
     }
-    Ok(())
+
+    Ok(encoded)
 }
 
-fn unique_target_path(target: &Path) -> AppResult<PathBuf> {
-    if !target.exists() {
-        return Ok(target.to_path_buf());
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::invalid_input("Asset path is missing a parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let filename = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid_input("Asset path is missing a file name"))?;
+    let tmp = parent.join(format!(".{filename}.tmp-{}", new_id()));
+    let write_result = (|| -> AppResult<()> {
+        fs::write(&tmp, bytes)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let parent = target.parent().unwrap_or_else(|| Path::new(""));
-    let stem = target
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "asset".to_string());
-    let ext = target
-        .extension()
-        .map(|ext| format!(".{}", ext.to_string_lossy()))
-        .unwrap_or_default();
-    for index in 1..10_000 {
-        let candidate = parent.join(format!("{stem}-{index}{ext}"));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(AppError::invalid_input(
-        "Could not find an available filename",
-    ))
-}
-
-fn sort_asset_rows(rows: &mut [Value]) {
-    rows.sort_by(|a, b| {
-        let a_dir = a
-            .get("type")
-            .and_then(Value::as_str)
-            .map(|kind| kind == "folder")
-            .or_else(|| a.get("isDirectory").and_then(Value::as_bool))
-            .unwrap_or(false);
-        let b_dir = b
-            .get("type")
-            .and_then(Value::as_str)
-            .map(|kind| kind == "folder")
-            .or_else(|| b.get("isDirectory").and_then(Value::as_bool))
-            .unwrap_or(false);
-        b_dir.cmp(&a_dir).then_with(|| {
-            let a_name = a.get("name").and_then(Value::as_str).unwrap_or("");
-            let b_name = b.get("name").and_then(Value::as_str).unwrap_or("");
-            a_name.cmp(b_name)
-        })
-    });
+    write_result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ensure_upload_extension, AssetService, AUDIO_EXTENSIONS,
-        MAX_GENERATED_BACKGROUND_DIMENSION, MAX_TEXT_ASSET_BYTES, RASTER_IMAGE_EXTENSIONS,
-        SPRITE_IMAGE_EXTENSIONS, TEXT_EXTENSIONS,
-    };
-    use base64::{engine::general_purpose, Engine as _};
-    use image::{ImageFormat, Rgba, RgbaImage};
-    use serde_json::{json, Value};
-    use std::fs;
-    #[cfg(windows)]
-    use std::io;
-    use std::io::Cursor;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::*;
+    use image::{DynamicImage, Rgb, RgbImage};
 
-    #[cfg(unix)]
-    fn symlink_dir(source: &std::path::Path, target: &std::path::Path) -> bool {
-        std::os::unix::fs::symlink(source, target).expect("create test directory symlink");
-        true
-    }
+    struct TempDir(PathBuf);
 
-    #[cfg(windows)]
-    fn symlink_dir(source: &std::path::Path, target: &std::path::Path) -> bool {
-        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-
-        match std::os::windows::fs::symlink_dir(source, target) {
-            Ok(()) => true,
-            Err(error)
-                if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
-                    || matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-                    ) =>
-            {
-                false
-            }
-            Err(error) => panic!("create test directory symlink: {error}"),
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("marinara-assets-{label}-{}", new_id()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
         }
     }
 
-    fn temp_root(name: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "marinara-assets-{name}-{}-{nonce}",
-            std::process::id()
-        ))
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
-    fn png_upload_file(name: &str, width: u32, height: u32) -> Value {
-        let image = RgbaImage::from_pixel(width, height, Rgba([255, 0, 0, 255]));
+    fn encode_image_bytes(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([24, 96, 180])));
         let mut bytes = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-            .expect("test image should encode");
-        json!({
-            "name": name,
-            "base64": general_purpose::STANDARD.encode(bytes),
-        })
+        img.write_to(&mut Cursor::new(&mut bytes), format)
+            .expect("encode test image");
+        bytes
     }
 
-    fn text_upload_file(name: &str, content: &[u8]) -> Value {
-        json!({
-            "name": name,
-            "base64": general_purpose::STANDARD.encode(content),
-        })
-    }
-
-    fn uploaded_asset_path(root: &Path, uploaded: &Value) -> PathBuf {
-        let relative = uploaded
-            .get("item")
-            .and_then(|item| item.get("path"))
-            .and_then(Value::as_str)
-            .expect("upload should return item path");
-        root.join(relative)
-    }
-
-    #[test]
-    fn writes_text_assets_inside_root() {
-        let root = temp_root("write-inside-root");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        service
-            .write_text("notes/session.md", "session notes")
-            .expect("write text asset");
-
-        assert_eq!(
-            fs::read_to_string(root.join("notes/session.md")).expect("read written asset"),
-            "session notes"
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_paths_that_escape_root_through_symlinked_directory() {
-        let sandbox = temp_root("symlink-escape");
-        let root = sandbox.join("game-assets");
-        let outside = sandbox.join("outside");
-        fs::create_dir_all(root.join("music")).expect("create asset category");
-        fs::create_dir_all(&outside).expect("create outside directory");
-        fs::write(outside.join("secret.txt"), "outside").expect("write outside file");
-        if !symlink_dir(&outside, &root.join("music/escape")) {
-            let _ = fs::remove_dir_all(sandbox);
-            return;
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
         }
-
-        let service = AssetService::new(&root).expect("create asset service");
-
-        assert!(service.read_text("music/escape/secret.txt").is_err());
-        assert!(service
-            .write_text("music/escape/new.txt", "outside")
-            .is_err());
-        assert!(!outside.join("new.txt").exists());
-
-        let _ = fs::remove_dir_all(sandbox);
+        !crc
     }
 
-    #[test]
-    fn accepts_client_advertised_game_asset_upload_extensions() {
-        for (category, extensions) in [
-            ("music", AUDIO_EXTENSIONS),
-            ("sfx", AUDIO_EXTENSIONS),
-            ("ambient", AUDIO_EXTENSIONS),
-            ("backgrounds", RASTER_IMAGE_EXTENSIONS),
-            ("sprites", SPRITE_IMAGE_EXTENSIONS),
-        ] {
-            for extension in extensions {
-                let filename = format!("asset.{extension}");
-                assert!(
-                    ensure_upload_extension(category, &filename).is_ok(),
-                    "{category} should accept {filename}"
-                );
+    fn png_with_declared_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = encode_image_bytes(4, 4, ImageFormat::Png);
+        // PNG IHDR width is at bytes 16..20, height at bytes 20..24, CRC32 over 12..29 at 29..33.
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = png_crc32(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    fn try_create_file_symlink(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(original, link) {
+                Ok(()) => true,
+                Err(error)
+                    if error.kind() == ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(1314) =>
+                {
+                    false
+                }
+                Err(error) => panic!("unexpected symlink_file error: {error}"),
+            }
+        }
+    }
+
+    fn try_create_dir_symlink(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(original, link) {
+                Ok(()) => true,
+                Err(error)
+                    if error.kind() == ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(1314) =>
+                {
+                    false
+                }
+                Err(error) => panic!("unexpected symlink_dir error: {error}"),
             }
         }
     }
 
     #[test]
-    fn accepts_text_asset_extensions_for_managed_category_uploads() {
-        for category in ["music", "sfx", "ambient", "sprites", "backgrounds"] {
-            for extension in TEXT_EXTENSIONS {
-                let filename = format!("asset.{extension}");
-                assert!(
-                    ensure_upload_extension(category, &filename).is_ok(),
-                    "{category} should accept text upload {filename}"
-                );
-            }
-        }
-    }
+    fn text_and_media_uploads_enforce_extensions_utf8_and_limits() {
+        let dir = TempDir::new("uploads");
+        let service = AssetService::new(&dir.0).expect("init service");
 
-    #[test]
-    fn rejects_svg_background_uploads() {
-        let error = ensure_upload_extension("backgrounds", "wall.svg")
-            .expect_err("background SVG uploads should stay sprite-only");
+        // Invalid category rejected.
+        let err = service
+            .write_upload(
+                "invalid",
+                None,
+                &json!({ "name": "note.txt", "base64": STANDARD.encode("hi") }),
+            )
+            .expect_err("invalid category");
+        assert_eq!(err.message, "Invalid game asset category");
 
-        assert_eq!(error.code, "invalid_input");
-        assert!(error
-            .message
-            .contains("Can't upload .svg files to backgrounds"));
-    }
+        // Disallowed extension rejected with exact message.
+        let err = service
+            .write_upload(
+                "music",
+                None,
+                &json!({ "name": "photo.png", "base64": STANDARD.encode(b"data") }),
+            )
+            .expect_err("png not allowed in music");
+        assert_eq!(err.message, "Can't upload .png files to music");
 
-    #[test]
-    fn uploads_text_assets_through_managed_category_uploads() {
-        let root = temp_root("text-upload-parity");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        for category in ["music", "sfx", "ambient", "sprites", "backgrounds"] {
-            let subcategory = if category == "backgrounds" {
-                "generated/notes"
-            } else {
-                "notes"
-            };
-            let uploaded = service
-                .write_upload(
-                    category,
-                    Some(subcategory),
-                    &text_upload_file("readme.md", b"legacy notes"),
-                )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "{category} text upload should be accepted: {}",
-                        error.message
-                    )
-                });
-            let path = uploaded_asset_path(&root, &uploaded);
-
-            assert_eq!(
-                fs::read_to_string(path).expect("text upload should write readable content"),
-                "legacy notes"
-            );
-        }
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_text_uploads_above_text_asset_limit() {
-        let root = temp_root("text-upload-size-limit");
-        let service = AssetService::new(&root).expect("create asset service");
-        let content = vec![b'a'; MAX_TEXT_ASSET_BYTES + 1];
-
-        let error = service
+        // Valid text upload allowed in any managed category.
+        let res = service
             .write_upload(
                 "music",
                 Some("notes"),
-                &text_upload_file("too-large.txt", &content),
+                &json!({ "name": "credits.md", "base64": STANDARD.encode("# Credits\n") }),
             )
-            .expect_err("oversized text upload should reject");
+            .expect("text upload");
+        assert_eq!(res["uploaded"], true);
+        assert_eq!(res["item"]["path"], "music/notes/credits.md");
+        assert_eq!(
+            service
+                .read_text("music/notes/credits.md")
+                .expect("read uploaded text"),
+            "# Credits\n"
+        );
 
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("Text asset is too large to upload"));
-        assert!(!root.join("music/notes/too-large.txt").exists());
+        // Duplicate filename allocates unique -1 suffix.
+        let dup = service
+            .write_upload(
+                "music",
+                Some("notes"),
+                &json!({ "name": "credits.md", "base64": STANDARD.encode("v2") }),
+            )
+            .expect("duplicate upload");
+        assert_eq!(dup["item"]["path"], "music/notes/credits-1.md");
 
-        let _ = fs::remove_dir_all(root);
-    }
+        // Invalid UTF-8 rejected for text uploads.
+        let err = service
+            .write_upload(
+                "music",
+                None,
+                &json!({ "name": "bad.txt", "base64": STANDARD.encode([0xff_u8, 0xfe_u8]) }),
+            )
+            .expect_err("invalid utf8");
+        assert_eq!(err.message, "Text asset upload must be valid UTF-8");
 
-    #[test]
-    fn rejects_text_uploads_that_are_not_utf8() {
-        let root = temp_root("text-upload-invalid-utf8");
-        let service = AssetService::new(&root).expect("create asset service");
+        // Oversized text upload rejected.
+        let oversized_text = vec![b'a'; MAX_TEXT_ASSET_BYTES + 1];
+        let err = service
+            .write_upload(
+                "sfx",
+                None,
+                &json!({ "name": "huge.txt", "base64": STANDARD.encode(&oversized_text) }),
+            )
+            .expect_err("oversized text");
+        assert_eq!(err.message, "Text asset is too large to upload");
 
-        let error = service
+        // Valid media uploads (SVG allowed in sprites, audio in music).
+        let svg = service
             .write_upload(
                 "sprites",
-                Some("notes"),
-                &text_upload_file("broken.md", &[0xff, 0xfe, 0xfd]),
+                Some("icons"),
+                &json!({ "name": "star.svg", "base64": STANDARD.encode("<svg></svg>") }),
             )
-            .expect_err("invalid UTF-8 text upload should reject");
+            .expect("svg sprite upload");
+        assert_eq!(svg["item"]["path"], "sprites/icons/star.svg");
 
-        assert_eq!(error.code, "invalid_input");
-        assert!(error
-            .message
-            .contains("Text asset upload must be valid UTF-8"));
-        assert!(!root.join("sprites/notes/broken.md").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn cover_resizes_generated_background_uploads_to_vn_canvas() {
-        let root = temp_root("generated-background-cover");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let uploaded = service
+        let audio = service
             .write_upload(
-                "backgrounds",
-                Some("generated"),
-                &png_upload_file("square-scene.png", 512, 512),
+                "music",
+                Some("exploration"),
+                &json!({ "name": "forest.mp3", "base64": STANDARD.encode(b"ID3fake") }),
             )
-            .expect("generated background should upload");
-        let path = uploaded_asset_path(&root, &uploaded);
+            .expect("mp3 upload");
+        assert_eq!(audio["item"]["path"], "music/exploration/forest.mp3");
 
-        assert_eq!(
-            image::image_dimensions(path).expect("background should decode"),
-            (1280, 720)
-        );
+        // Non-text file cannot be read or written via text APIs.
+        let err = service
+            .read_text("music/exploration/forest.mp3")
+            .expect_err("non-text read rejected");
+        assert_eq!(err.message, "Only text asset files can be edited as text");
 
-        let _ = fs::remove_dir_all(root);
+        let err = service
+            .write_text("music/exploration/forest.mp3", "nope")
+            .expect_err("non-text write rejected");
+        assert_eq!(err.message, "Only text asset files can be edited as text");
+
+        // Oversized write_text rejected.
+        let big_str = "x".repeat(MAX_TEXT_ASSET_BYTES + 1);
+        let err = service
+            .write_text("music/notes/big.txt", &big_str)
+            .expect_err("oversized write_text");
+        assert_eq!(err.message, "Text asset is too large to write");
+
+        // Oversized read_text rejected.
+        fs::write(
+            service.root().join("music/notes/too-big.txt"),
+            vec![b'a'; MAX_TEXT_ASSET_BYTES + 1],
+        )
+        .expect("write oversized file");
+        let err = service
+            .read_text("music/notes/too-big.txt")
+            .expect_err("oversized read_text");
+        assert_eq!(err.message, "Text asset is too large to read");
     }
 
     #[test]
-    fn cover_resizes_nested_generated_background_uploads_to_vn_canvas() {
-        let root = temp_root("nested-generated-background-cover");
-        let service = AssetService::new(&root).expect("create asset service");
+    fn generated_background_upload_cover_resizes_and_enforces_bounds_and_formats() {
+        let dir = TempDir::new("gen-bg");
+        let service = AssetService::new(&dir.0).expect("init service");
 
-        for (subcategory, filename) in [
-            ("foo/generated", "nested-after.png"),
-            ("generated/foo", "nested-before.png"),
+        // PNG, JPEG, and WebP uploaded to generated subcategory are cover-resized to 1280x720.
+        for (name, format) in [
+            ("vista.png", ImageFormat::Png),
+            ("sunset.jpg", ImageFormat::Jpeg),
+            ("forest.webp", ImageFormat::WebP),
         ] {
-            let uploaded = service
-                .write_upload(
-                    "backgrounds",
-                    Some(subcategory),
-                    &png_upload_file(filename, 512, 512),
-                )
-                .unwrap_or_else(|error| {
-                    panic!("{subcategory}/{filename} should resize: {}", error.message)
-                });
-            let path = uploaded_asset_path(&root, &uploaded);
-
-            assert_eq!(
-                image::image_dimensions(path).expect("background should decode"),
-                (1280, 720)
-            );
-        }
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_unsafe_generated_background_subcategories_before_decode() {
-        let root = temp_root("unsafe-generated-subcategory");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let error = service
-            .write_upload(
-                "backgrounds",
-                Some("generated/../escape"),
-                &text_upload_file("bad-scene.png", b"not an image"),
-            )
-            .expect_err("unsafe generated subcategory should reject before image decode");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("Path escapes are not allowed here"));
-        assert!(!root.join("backgrounds/generated").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn does_not_resize_generated_illustration_uploads() {
-        let root = temp_root("generated-illustration-size");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let uploaded = service
-            .write_upload(
-                "backgrounds",
-                Some("illustrations"),
-                &png_upload_file("square-illustration.png", 512, 512),
-            )
-            .expect("generated illustration should upload");
-        let path = uploaded_asset_path(&root, &uploaded);
-
-        assert_eq!(
-            image::image_dimensions(path).expect("illustration should decode"),
-            (512, 512)
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn does_not_resize_whitespace_wrapped_generated_subcategory() {
-        let root = temp_root("whitespace-generated-size");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let uploaded = service
-            .write_upload(
-                "backgrounds",
-                Some(" generated "),
-                &png_upload_file("spacey-generated.png", 512, 512),
-            )
-            .expect("noncanonical generated subcategory should upload");
-        let path = uploaded_asset_path(&root, &uploaded);
-
-        assert_eq!(
-            image::image_dimensions(path).expect("background should decode"),
-            (512, 512)
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_oversized_generated_background_dimensions_before_decode() {
-        let root = temp_root("generated-background-too-large");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let error = service
-            .write_upload(
-                "backgrounds",
-                Some("generated"),
-                &png_upload_file(
-                    "oversized-scene.png",
-                    MAX_GENERATED_BACKGROUND_DIMENSION + 1,
-                    1,
-                ),
-            )
-            .expect_err("oversized generated background should reject");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error
-            .message
-            .contains("Generated background dimensions are too large"));
-        assert!(!root
-            .join("backgrounds/generated/oversized-scene.png")
-            .exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_generated_background_resize_formats_without_enabled_codecs() {
-        let root = temp_root("generated-background-unsupported-codec");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        for extension in ["gif", "avif"] {
-            let filename = format!("unsupported-scene.{extension}");
-            let error = service
+            let raw = encode_image_bytes(640, 480, format);
+            let res = service
                 .write_upload(
                     "backgrounds",
                     Some("generated"),
-                    &png_upload_file(&filename, 512, 512),
+                    &json!({ "name": name, "base64": STANDARD.encode(&raw) }),
                 )
-                .expect_err("unsupported generated background resize format should reject");
-
-            assert_eq!(error.code, "invalid_input");
-            assert!(error
-                .message
-                .contains("Generated background uploads support PNG, JPEG, and WebP"));
-            assert!(!root.join("backgrounds/generated").join(&filename).exists());
+                .unwrap_or_else(|e| panic!("upload {name} failed: {e}"));
+            let rel = res["item"]["path"].as_str().expect("path string");
+            let info = service.file_info(rel).expect("file_info");
+            assert_eq!(info["width"], 1280, "width for {name}");
+            assert_eq!(info["height"], 720, "height for {name}");
         }
 
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn does_not_resize_manual_background_uploads() {
-        let root = temp_root("manual-background-size");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let uploaded = service
+        // Nested generated segment also triggers cover-resize.
+        let nested_raw = encode_image_bytes(200, 300, ImageFormat::Png);
+        let nested_res = service
             .write_upload(
                 "backgrounds",
-                Some("custom"),
-                &png_upload_file("manual-square.png", 512, 512),
+                Some("chapter1/generated/night"),
+                &json!({ "name": "moon.png", "base64": STANDARD.encode(&nested_raw) }),
             )
-            .expect("manual background should upload");
-        let path = uploaded_asset_path(&root, &uploaded);
+            .expect("nested generated upload");
+        let nested_info = service
+            .file_info(nested_res["item"]["path"].as_str().expect("path"))
+            .expect("nested info");
+        assert_eq!(nested_info["width"], 1280);
+        assert_eq!(nested_info["height"], 720);
 
+        // Whitespace-padded " generated " segment must NOT match exact "generated" segment.
+        let unresized_raw = encode_image_bytes(320, 200, ImageFormat::Png);
+        let padded_res = service
+            .write_upload(
+                "backgrounds",
+                Some(" generated "),
+                &json!({ "name": "keep.png", "base64": STANDARD.encode(&unresized_raw) }),
+            )
+            .expect("padded subcategory upload");
+        let padded_info = service
+            .file_info(padded_res["item"]["path"].as_str().expect("path"))
+            .expect("padded info");
+        assert_eq!(padded_info["width"], 320);
+        assert_eq!(padded_info["height"], 200);
+
+        // Unsupported format (.gif) in generated subcategory is rejected.
+        let err = service
+            .write_upload(
+                "backgrounds",
+                Some("generated"),
+                &json!({ "name": "anim.gif", "base64": STANDARD.encode(b"GIF89a") }),
+            )
+            .expect_err("gif rejected for generated background");
         assert_eq!(
-            image::image_dimensions(path).expect("manual background should decode"),
-            (512, 512)
+            err.message,
+            "Generated background uploads support PNG, JPEG, and WebP"
         );
 
-        let _ = fs::remove_dir_all(root);
+        // Corrupt bytes pretending to be PNG in generated subcategory rejected.
+        let err = service
+            .write_upload(
+                "backgrounds",
+                Some("generated"),
+                &json!({ "name": "fake.png", "base64": STANDARD.encode(b"not an image") }),
+            )
+            .expect_err("corrupt png rejected");
+        assert_eq!(
+            err.message,
+            "Generated background uploads support PNG, JPEG, and WebP"
+        );
+
+        // Header dimension > 8192 rejected before decoding pixels.
+        let too_wide = png_with_declared_dimensions(8193, 100);
+        let err = service
+            .write_upload(
+                "backgrounds",
+                Some("generated"),
+                &json!({ "name": "wide.png", "base64": STANDARD.encode(&too_wide) }),
+            )
+            .expect_err("width > 8192 rejected");
+        assert_eq!(err.message, "Generated background dimensions are too large");
+
+        // Header pixel count > 50_000_000 (e.g. 8000x7000 = 56M) rejected before decoding.
+        let too_many_pixels = png_with_declared_dimensions(8000, 7000);
+        let err = service
+            .write_upload(
+                "backgrounds",
+                Some("generated"),
+                &json!({ "name": "dense.png", "base64": STANDARD.encode(&too_many_pixels) }),
+            )
+            .expect_err("pixels > 50M rejected");
+        assert_eq!(err.message, "Generated background dimensions are too large");
+
+        // Unsafe subcategory traversal is rejected BEFORE image decoding (even with garbage payload).
+        let err = service
+            .write_upload(
+                "backgrounds",
+                Some("../escape/generated"),
+                &json!({ "name": "bad.png", "base64": "!!!not-base64!!!" }),
+            )
+            .expect_err("traversal rejected before decode");
+        assert_eq!(err.message, "Path escapes are not allowed here");
     }
 
     #[test]
-    fn accepts_client_advertised_text_asset_extensions() {
-        let root = temp_root("text-extension-parity");
-        let service = AssetService::new(&root).expect("create asset service");
+    fn symlink_escapes_and_hidden_files_are_rejected_or_skipped() {
+        let sandbox = TempDir::new("symlink");
+        let root_dir = sandbox.0.join("assets");
+        let outside_dir = sandbox.0.join("outside");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let secret_file = outside_dir.join("secret.txt");
+        fs::write(&secret_file, "top-secret").expect("write secret");
 
-        for extension in [
-            "txt", "md", "markdown", "json", "jsonl", "yaml", "yml", "csv", "log", "js", "ts",
-            "tsx", "css", "html",
-        ] {
-            let path = format!("notes/file.{extension}");
-            service
-                .write_text(&path, "editable")
-                .unwrap_or_else(|error| panic!("{path} should be editable: {}", error.message));
-            assert_eq!(
-                service
-                    .read_text(&path)
-                    .unwrap_or_else(|error| panic!("{path} should be readable: {}", error.message)),
-                "editable"
-            );
+        let service = AssetService::new(&root_dir).expect("init service");
+        service
+            .create_folder("music/sub")
+            .expect("create music/sub");
+
+        // Path traversal rejected.
+        assert!(service.absolute_path("../outside/secret.txt").is_err());
+        assert!(service.absolute_path("..\\outside\\secret.txt").is_err());
+        assert!(service.absolute_path("/etc/passwd").is_err());
+
+        // Dotfiles, manifest.json, and meta.json are skipped in list() and tree().
+        fs::write(service.root().join("music/.hidden.mp3"), b"x").expect("dotfile");
+        fs::write(service.root().join("music/manifest.json"), b"{}").expect("manifest");
+        fs::write(service.root().join("music/meta.json"), b"{}").expect("meta");
+        fs::write(service.root().join("music/real.mp3"), b"audio").expect("real");
+
+        let listed = service.list(Some("music")).expect("list music");
+        let names: Vec<&str> = listed
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["sub", "real.mp3"]);
+
+        // Symlink tests (executed whenever OS permissions permit symlink creation).
+        let file_link = service.root().join("music/escape.txt");
+        if try_create_file_symlink(&secret_file, &file_link) {
+            assert!(service.absolute_path("music/escape.txt").is_err());
+            assert!(service.read_text("music/escape.txt").is_err());
+            assert!(service.remove_file("music/escape.txt").is_err());
+            let listed_after = service.list(Some("music")).expect("list skips symlink");
+            assert!(listed_after.iter().all(|item| item["name"] != "escape.txt"));
         }
 
-        let _ = fs::remove_dir_all(root);
-    }
+        let dir_link = service.root().join("backgrounds_link");
+        if try_create_dir_symlink(&outside_dir, &dir_link) {
+            assert!(service
+                .absolute_path("backgrounds_link/secret.txt")
+                .is_err());
+            let tree = service.tree().expect("tree skips symlink dir");
+            let children = tree["children"].as_array().expect("tree children");
+            assert!(children
+                .iter()
+                .all(|node| node["name"] != "backgrounds_link"));
+        }
 
-    #[test]
-    fn text_assets_allow_legacy_ten_mb_contract_floor() {
-        let root = temp_root("text-size-contract");
-        let service = AssetService::new(&root).expect("create asset service");
-        let content = "a".repeat(1_000_001);
-
-        service
-            .write_text("notes/large.txt", &content)
-            .expect("text assets above old 1 MB cap should write");
-        assert_eq!(
-            service
-                .read_text("notes/large.txt")
-                .expect("text assets above old 1 MB cap should read")
-                .len(),
-            content.len()
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn create_folder_rejects_existing_asset_paths() {
-        let root = temp_root("create-folder-conflict");
-        fs::create_dir_all(root.join("music/existing")).expect("create existing folder");
-        fs::write(root.join("music/file.mp3"), b"").expect("write existing file");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let folder_error = service
-            .create_folder("music/existing")
-            .expect_err("existing folder should conflict");
-        assert_eq!(folder_error.code, "conflict");
-        let file_error = service
-            .create_folder("music/file.mp3")
-            .expect_err("existing file should conflict");
-        assert_eq!(file_error.code, "conflict");
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn deletes_require_existing_matching_asset_path_types() {
-        let root = temp_root("delete-type-contract");
-        fs::create_dir_all(root.join("music/folder")).expect("create folder");
-        fs::write(root.join("music/theme.mp3"), b"").expect("write file");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let missing_file = service
-            .remove_file("music/missing.mp3")
-            .expect_err("missing file should reject");
-        assert_eq!(missing_file.code, "not_found");
-        let folder_as_file = service
-            .remove_file("music/folder")
-            .expect_err("folder should not delete through file command");
-        assert_eq!(folder_as_file.code, "invalid_input");
-        let file_as_folder = service
-            .remove_folder("music/theme.mp3", false)
-            .expect_err("file should not delete through folder command");
-        assert_eq!(file_as_folder.code, "invalid_input");
-        let missing_folder = service
-            .remove_folder("music/missing", false)
-            .expect_err("missing folder should reject");
-        assert_eq!(missing_folder.code, "not_found");
+        // seed_missing_from copies missing files, preserves existing, skips symlinks.
+        let seed_dir = sandbox.0.join("seed");
+        fs::create_dir_all(seed_dir.join("music")).expect("create seed music");
+        fs::write(seed_dir.join("music/real.mp3"), b"overwrite-attempt").expect("seed existing");
+        fs::write(seed_dir.join("music/seeded.mp3"), b"new-audio").expect("seed new");
+        let seed_link = seed_dir.join("music/linked.txt");
+        let created_seed_link = try_create_file_symlink(&secret_file, &seed_link);
 
         service
-            .remove_file("music/theme.mp3")
-            .expect("matching file delete should succeed");
+            .seed_missing_from(&seed_dir)
+            .expect("seed missing files");
+        assert_eq!(
+            fs::read(service.root().join("music/real.mp3")).expect("read existing"),
+            b"audio"
+        );
+        assert_eq!(
+            fs::read(service.root().join("music/seeded.mp3")).expect("read seeded"),
+            b"new-audio"
+        );
+        if created_seed_link {
+            assert!(fs::symlink_metadata(service.root().join("music/linked.txt")).is_err());
+        }
+    }
+
+    #[test]
+    fn folder_metadata_crud_rename_move_delete_and_legacy_cleanup() {
+        let dir = TempDir::new("folder-meta");
+        let service = AssetService::new(&dir.0).expect("init service");
         service
-            .remove_folder("music/folder", false)
-            .expect("matching folder delete should succeed");
+            .create_folder("music/tavern/night")
+            .expect("create nested");
+        service
+            .create_folder("music/archive")
+            .expect("create archive");
 
-        let _ = fs::remove_dir_all(root);
-    }
+        // Conflict when creating existing folder.
+        let err = service
+            .create_folder("music/tavern")
+            .expect_err("duplicate folder");
+        assert_eq!(err.code, "conflict");
+        assert_eq!(err.message, "Asset folder already exists");
 
-    #[test]
-    fn bulk_delete_reports_missing_and_wrong_type_paths_as_failed() {
-        let root = temp_root("bulk-delete-contract");
-        fs::create_dir_all(root.join("music/folder")).expect("create folder");
-        fs::write(root.join("music/theme.mp3"), b"").expect("write file");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let result = service.delete_many(&[
-            "music/theme.mp3".to_string(),
-            "music/folder".to_string(),
-            "music/missing.mp3".to_string(),
-        ]);
-        let succeeded = result
-            .get("succeeded")
-            .and_then(Value::as_array)
-            .expect("bulk delete succeeded list");
-        let failed = result
-            .get("failed")
-            .and_then(Value::as_array)
-            .expect("bulk delete failed list");
-
-        assert_eq!(succeeded, &[json!("music/theme.mp3")]);
-        assert_eq!(failed.len(), 2);
-        assert!(root.join("music/folder").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rename_rejects_existing_target_name() {
-        let root = temp_root("rename-conflict");
-        fs::create_dir_all(root.join("music")).expect("create music folder");
-        fs::write(root.join("music/source.mp3"), b"source").expect("write source");
-        fs::write(root.join("music/target.mp3"), b"target").expect("write target");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let error = service
-            .rename("music/source.mp3", "target.mp3")
-            .expect_err("rename target conflict should reject");
-
-        assert_eq!(error.code, "conflict");
-        assert_eq!(
-            fs::read(root.join("music/source.mp3")).expect("source should remain"),
-            b"source"
-        );
-        assert_eq!(
-            fs::read(root.join("music/target.mp3")).expect("target should remain"),
-            b"target"
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bulk_transfer_successes_are_original_path_strings() {
-        let root = temp_root("bulk-transfer-contract");
-        fs::create_dir_all(root.join("music")).expect("create music folder");
-        fs::create_dir_all(root.join("sfx")).expect("create sfx folder");
-        fs::create_dir_all(root.join("ambient")).expect("create ambient folder");
-        fs::write(root.join("music/move.mp3"), b"move").expect("write move source");
-        fs::write(root.join("music/copy.mp3"), b"copy").expect("write copy source");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let move_result = service.move_many(&["music/move.mp3".to_string()], "ambient");
-        let copy_result = service.copy_many(&["music/copy.mp3".to_string()], "sfx");
-
-        assert_eq!(
-            move_result
-                .get("succeeded")
-                .and_then(Value::as_array)
-                .expect("move succeeded list"),
-            &[json!("music/move.mp3")]
-        );
-        assert_eq!(
-            copy_result
-                .get("succeeded")
-                .and_then(Value::as_array)
-                .expect("copy succeeded list"),
-            &[json!("music/copy.mp3")]
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn manifest_only_includes_supported_category_asset_files() {
-        let root = temp_root("manifest-extension-filter");
-        fs::create_dir_all(root.join("music/combat")).expect("create music folder");
-        fs::create_dir_all(root.join("sprites")).expect("create sprites folder");
-        fs::create_dir_all(root.join("backgrounds")).expect("create backgrounds folder");
-        fs::write(root.join("music/combat/theme.mp3"), b"").expect("write music asset");
-        fs::write(root.join("music/combat/notes.txt"), b"not an audio asset")
-            .expect("write unsupported music file");
-        fs::write(root.join("music/combat/meta.json"), b"{}").expect("write folder metadata");
-        fs::write(root.join("sprites/hero.svg"), b"<svg />").expect("write sprite asset");
-        fs::write(root.join("backgrounds/vector.svg"), b"<svg />")
-            .expect("write unsupported background file");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let manifest = service.manifest().expect("read manifest");
-        let assets = manifest
-            .get("assets")
-            .and_then(Value::as_object)
-            .expect("manifest assets");
-
-        assert!(assets.contains_key("music:combat:custom:intense:theme"));
-        assert!(assets.contains_key("sprites:hero"));
-        assert!(!assets.values().any(|entry| {
-            entry.get("path").and_then(Value::as_str) == Some("music/combat/notes.txt")
-        }));
-        assert!(!assets.values().any(|entry| {
-            entry.get("path").and_then(Value::as_str) == Some("music/combat/meta.json")
-        }));
-        assert!(!assets.values().any(|entry| {
-            entry.get("path").and_then(Value::as_str) == Some("backgrounds/vector.svg")
-        }));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn tree_reads_legacy_root_folder_metadata_descriptions() {
-        let root = temp_root("legacy-root-folder-meta");
-        fs::create_dir_all(root.join("music")).expect("create music folder");
+        // Legacy per-folder meta.json is read as fallback in tree().
         fs::write(
-            root.join("meta.json"),
-            serde_json::to_vec(&json!({ "music": "Legacy music folder" }))
-                .expect("encode legacy metadata"),
+            service.root().join("music/tavern/meta.json"),
+            r#"{"description":"Old tavern vibe","keepMe":true}"#,
         )
-        .expect("write legacy root metadata");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let tree = service.tree().expect("read tree");
-        let music = tree
-            .get("children")
-            .and_then(Value::as_array)
-            .expect("root children")
+        .expect("write legacy meta");
+        let tree = service.tree().expect("tree with legacy");
+        let music_node = tree["children"]
+            .as_array()
+            .expect("children")
             .iter()
-            .find(|child| child.get("path").and_then(Value::as_str) == Some("music"))
-            .expect("music folder node");
-
-        assert_eq!(
-            music.get("description").and_then(Value::as_str),
-            Some("Legacy music folder")
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn folder_description_updates_root_metadata_without_creating_missing_folders() {
-        let root = temp_root("folder-description-root-meta");
-        fs::create_dir_all(root.join("music")).expect("create music folder");
-        fs::write(
-            root.join("music/meta.json"),
-            serde_json::to_vec(&json!({ "description": "Stale per-folder description" }))
-                .expect("encode folder metadata"),
-        )
-        .expect("write old folder metadata");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        service
-            .set_folder_description("music", "  Score cues  ")
-            .expect("set folder description");
-        let meta: Value =
-            serde_json::from_slice(&fs::read(root.join("meta.json")).expect("read root metadata"))
-                .expect("decode root metadata");
-        assert_eq!(
-            meta.get("music").and_then(Value::as_str),
-            Some("Score cues")
-        );
-
-        service
-            .set_folder_description("music", " ")
-            .expect("clear folder description");
-        assert!(
-            !root.join("meta.json").exists(),
-            "empty root metadata file should be removed"
-        );
-        let tree = service
-            .tree()
-            .expect("read tree after clearing description");
-        let music = tree
-            .get("children")
-            .and_then(Value::as_array)
-            .expect("root children")
-            .iter()
-            .find(|child| child.get("path").and_then(Value::as_str) == Some("music"))
-            .expect("music folder node");
-        assert!(
-            music.get("description").is_none(),
-            "cleared description should not fall back to stale per-folder metadata"
-        );
-
-        let missing = service
-            .set_folder_description("music/missing", "Nope")
-            .expect_err("missing folder description should reject");
-        assert_eq!(missing.code, "not_found");
-        assert!(!root.join("music/missing").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn folder_lifecycle_keeps_root_metadata_on_current_folder_paths() {
-        let root = temp_root("folder-metadata-lifecycle");
-        fs::create_dir_all(root.join("music/zone/boss")).expect("create removable subtree");
-        fs::create_dir_all(root.join("music/scene/deep")).expect("create movable subtree");
-        fs::create_dir_all(root.join("ambient")).expect("create target folder");
-        fs::write(
-            root.join("meta.json"),
-            serde_json::to_vec(&json!({
-                "music": "Music root",
-                "music/zone": "Deleted folder",
-                "music/zone/boss": "Deleted child",
-                "music/scene": "Scene folder",
-                "music/scene/deep": "Scene child"
-            }))
-            .expect("encode root metadata"),
-        )
-        .expect("write root metadata");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        service
-            .remove_folder("music/zone", true)
-            .expect("delete described folder subtree");
-        fs::create_dir_all(root.join("music/zone")).expect("recreate deleted folder");
-        let tree = service.tree().expect("read tree after recreate");
-        let music = tree
-            .get("children")
-            .and_then(Value::as_array)
-            .expect("root children")
-            .iter()
-            .find(|child| child.get("path").and_then(Value::as_str) == Some("music"))
-            .expect("music folder node");
-        let recreated = music
-            .get("children")
-            .and_then(Value::as_array)
+            .find(|n| n["name"] == "music")
+            .expect("music node");
+        assert_eq!(music_node["native"], true);
+        let tavern_node = music_node["children"]
+            .as_array()
             .expect("music children")
             .iter()
-            .find(|child| child.get("path").and_then(Value::as_str) == Some("music/zone"))
-            .expect("recreated folder node");
-        assert!(recreated.get("description").is_none());
+            .find(|n| n["name"] == "tavern")
+            .expect("tavern node");
+        assert_eq!(tavern_node["description"], "Old tavern vibe");
+
+        // set_folder_description stores in root meta.json and removes legacy "description" key only.
+        let updated = service
+            .set_folder_description("music/tavern", "  Cozy fireplace tracks  ")
+            .expect("set description");
+        assert_eq!(updated["path"], "music/tavern");
+        assert_eq!(updated["description"], "Cozy fireplace tracks");
 
         service
-            .rename("music/scene", "renamed")
-            .expect("rename described folder subtree");
-        let renamed_meta: Value =
-            serde_json::from_slice(&fs::read(root.join("meta.json")).expect("read root metadata"))
-                .expect("decode root metadata");
-        assert_eq!(
-            renamed_meta.get("music/renamed").and_then(Value::as_str),
-            Some("Scene folder")
-        );
-        assert_eq!(
-            renamed_meta
-                .get("music/renamed/deep")
-                .and_then(Value::as_str),
-            Some("Scene child")
-        );
-        assert!(renamed_meta.get("music/zone").is_none());
-        assert!(renamed_meta.get("music/zone/boss").is_none());
-        assert!(renamed_meta.get("music/scene").is_none());
-        assert!(renamed_meta.get("music/scene/deep").is_none());
+            .set_folder_description("music/tavern/night", "Late night")
+            .expect("set child description");
 
-        service
-            .move_to_folder("music/renamed", "ambient")
-            .expect("move described folder subtree");
-        let moved_meta: Value =
-            serde_json::from_slice(&fs::read(root.join("meta.json")).expect("read root metadata"))
-                .expect("decode root metadata");
-        assert_eq!(
-            moved_meta.get("ambient/renamed").and_then(Value::as_str),
-            Some("Scene folder")
-        );
-        assert_eq!(
-            moved_meta
-                .get("ambient/renamed/deep")
-                .and_then(Value::as_str),
-            Some("Scene child")
-        );
-        assert_eq!(
-            moved_meta.get("music").and_then(Value::as_str),
-            Some("Music root")
-        );
-        assert!(moved_meta.get("music/renamed").is_none());
-        assert!(moved_meta.get("music/renamed/deep").is_none());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn manifest_infers_structured_tags_for_shallow_music_files() {
-        let root = temp_root("shallow-music-tags");
-        fs::create_dir_all(root.join("music/combat")).expect("create music folder");
-        fs::write(root.join("music/combat/battle-epic.mp3"), b"").expect("write music asset");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let manifest = service.manifest().expect("read manifest");
-        let assets = manifest
-            .get("assets")
-            .and_then(serde_json::Value::as_object)
-            .expect("manifest assets");
-
-        assert!(assets.contains_key("music:combat:custom:intense:battle-epic"));
-        assert!(!assets.contains_key("music:combat:battle-epic"));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn manifest_bridges_managed_backgrounds_as_user_background_tags() {
-        let sandbox = temp_root("managed-background-bridge");
-        let game_root = sandbox.join("game-assets");
-        let background_root = sandbox.join("backgrounds");
-        fs::create_dir_all(&game_root).expect("create game asset root");
-        fs::create_dir_all(&background_root).expect("create background root");
-        fs::write(background_root.join("moonlit_lake.jpg"), b"").expect("write background");
-        let game_assets = AssetService::new(&game_root).expect("create game assets");
-        let backgrounds = AssetService::new(&background_root).expect("create backgrounds");
-
-        let plain_manifest = game_assets.manifest().expect("read plain manifest");
-        assert!(plain_manifest
-            .get("assets")
-            .and_then(serde_json::Value::as_object)
-            .expect("plain assets")
-            .get("backgrounds:user:moonlit_lake")
-            .is_none());
-
-        let merged_manifest = game_assets
-            .manifest_with_backgrounds(&backgrounds)
-            .expect("read merged manifest");
-        let entry = merged_manifest
-            .get("assets")
-            .and_then(|assets| assets.get("backgrounds:user:moonlit_lake"))
-            .expect("bridged background entry");
-
-        assert_eq!(
-            entry.get("path").and_then(serde_json::Value::as_str),
-            Some("__user_bg__/moonlit_lake.jpg")
-        );
-        assert_eq!(
-            entry.get("category").and_then(serde_json::Value::as_str),
-            Some("backgrounds")
-        );
-        assert_eq!(
-            entry
-                .get("managedSource")
-                .and_then(serde_json::Value::as_str),
-            Some("backgrounds")
-        );
-
-        let _ = fs::remove_dir_all(sandbox);
-    }
-
-    #[test]
-    fn managed_background_bridge_does_not_overwrite_explicit_game_asset_tags() {
-        let sandbox = temp_root("managed-background-bridge-collision");
-        let game_root = sandbox.join("game-assets");
-        let background_root = sandbox.join("backgrounds");
-        fs::create_dir_all(game_root.join("backgrounds/user"))
-            .expect("create game background folder");
-        fs::create_dir_all(&background_root).expect("create background root");
-        fs::write(game_root.join("backgrounds/user/moonlit_lake.jpg"), b"")
-            .expect("write game background");
-        fs::write(background_root.join("moonlit_lake.jpg"), b"").expect("write managed background");
-        let game_assets = AssetService::new(&game_root).expect("create game assets");
-        let backgrounds = AssetService::new(&background_root).expect("create backgrounds");
-
-        let merged_manifest = game_assets
-            .manifest_with_backgrounds(&backgrounds)
-            .expect("read merged manifest");
-        let entry = merged_manifest
-            .get("assets")
-            .and_then(|assets| assets.get("backgrounds:user:moonlit_lake"))
-            .expect("background entry");
-
-        assert_eq!(
-            entry.get("path").and_then(serde_json::Value::as_str),
-            Some("backgrounds/user/moonlit_lake.jpg")
-        );
-
-        let _ = fs::remove_dir_all(sandbox);
-    }
-
-    #[test]
-    fn rejects_root_and_native_category_folder_deletion() {
-        let root = temp_root("delete-guards");
-        fs::create_dir_all(root.join("music")).expect("create music folder");
-        fs::write(root.join("music/theme.mp3"), b"").expect("write music asset");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        let root_error = service
-            .remove_folder("", true)
-            .expect_err("root folder deletion should be rejected");
-        assert_eq!(root_error.code, "invalid_input");
-        assert!(root.exists());
-
-        let category_error = service
-            .remove_folder("music", true)
-            .expect_err("native category deletion should be rejected");
-        assert_eq!(category_error.code, "invalid_input");
-        assert!(root.join("music/theme.mp3").exists());
-
-        service
-            .remove_file("music/theme.mp3")
-            .expect("files inside managed categories remain deletable");
-        assert!(!root.join("music/theme.mp3").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_normalized_root_case_insensitive_category_deletion_self_nesting_and_preserves_metadata_prefix(
-    ) {
-        let root = temp_root("delete-nesting-meta-guards");
-        fs::create_dir_all(root.join("music/sub")).expect("create music subfolder");
-        fs::write(root.join("music/sub/track.mp3"), b"mp3").expect("write track");
-        let service = AssetService::new(&root).expect("create asset service");
-
-        for protected in [".", "./music", "MUSIC", "Music"] {
-            let err = service
-                .remove_folder(protected, true)
-                .expect_err("normalized root or native category must be rejected");
-            assert_eq!(err.code, "invalid_input", "failed on {protected}");
-        }
-        assert!(root.join("music/sub/track.mp3").exists());
-
-        assert!(
-            service.copy_to_folder("music/sub", "music/sub").is_err(),
-            "copying folder into itself must fail"
-        );
-        assert!(
-            service
-                .copy_to_folder("music/sub", "music/sub/nested")
-                .is_err(),
-            "copying folder into descendant must fail"
-        );
-        assert!(
-            service.move_to_folder("music/sub", "music/sub").is_err(),
-            "moving folder into itself must fail"
-        );
-        assert!(
-            service
-                .move_to_folder("music/sub", "music/sub/nested")
-                .is_err(),
-            "moving folder into descendant must fail"
-        );
-
-        let meta_path = root.join("meta.json");
-        fs::write(
-            &meta_path,
-            serde_json::to_vec_pretty(&json!({
-                "a": "root a",
-                "a/a/c": "nested repeated segment"
-            }))
-            .unwrap(),
+        let legacy_after: Value = serde_json::from_str(
+            &fs::read_to_string(service.root().join("music/tavern/meta.json")).expect("legacy"),
         )
-        .expect("write root metadata");
-        super::move_root_folder_metadata_subtree(&root, "a", "b").expect("move metadata subtree");
-        let moved: Value = serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
-        assert_eq!(moved.get("b"), Some(&json!("root a")));
-        assert_eq!(moved.get("b/a/c"), Some(&json!("nested repeated segment")));
-        assert!(moved.get("b/c").is_none());
+        .expect("parse legacy");
+        assert!(legacy_after.get("description").is_none());
+        assert_eq!(legacy_after["keepMe"], true);
 
-        let _ = fs::remove_dir_all(root);
+        // Renaming folder moves root meta.json subtree.
+        let err = service
+            .rename("music/tavern", "bad/name")
+            .expect_err("slash rejected");
+        assert_eq!(err.message, "Invalid asset name");
+
+        let renamed = service
+            .rename("music/tavern", "inn")
+            .expect("rename tavern -> inn");
+        assert_eq!(renamed["path"], "music/inn");
+
+        let root_meta: Value = serde_json::from_str(
+            &fs::read_to_string(service.root().join("meta.json")).expect("root meta"),
+        )
+        .expect("parse root meta");
+        assert!(root_meta.get("music/tavern").is_none());
+        assert_eq!(root_meta["music/inn"], "Cozy fireplace tracks");
+        assert_eq!(root_meta["music/inn/night"], "Late night");
+
+        // Moving folder into itself or subfolder is rejected.
+        assert!(service.move_to_folder("music/inn", "music/inn").is_err());
+        assert!(service
+            .move_to_folder("music/inn", "music/inn/night")
+            .is_err());
+        assert!(service
+            .copy_to_folder("music/inn", "music/inn/night")
+            .is_err());
+
+        // Moving folder updates root meta.json subtree.
+        let moved = service
+            .move_to_folder("music/inn", "music/archive")
+            .expect("move inn -> archive");
+        assert_eq!(moved["path"], "music/archive/inn");
+
+        let root_meta_moved: Value = serde_json::from_str(
+            &fs::read_to_string(service.root().join("meta.json")).expect("root meta"),
+        )
+        .expect("parse root meta");
+        assert_eq!(
+            root_meta_moved["music/archive/inn"],
+            "Cozy fireplace tracks"
+        );
+        assert_eq!(root_meta_moved["music/archive/inn/night"], "Late night");
+
+        // Root and managed category folders cannot be deleted.
+        let err = service.remove_folder("", true).expect_err("root protected");
+        assert_eq!(err.message, "Game asset root folder cannot be deleted");
+        let err = service
+            .remove_folder("music", true)
+            .expect_err("managed category protected");
+        assert_eq!(
+            err.message,
+            "Managed game asset category folders cannot be deleted"
+        );
+
+        // Deleting folder prunes root meta.json subtree and deletes empty root meta.json.
+        service
+            .remove_folder("music/archive/inn", true)
+            .expect("remove moved folder");
+        assert!(!service.root().join("meta.json").exists());
+    }
+
+    #[test]
+    fn manifest_music_tags_and_user_backgrounds_match_spec() {
+        let game_dir = TempDir::new("manifest-game");
+        let bg_dir = TempDir::new("manifest-bg");
+        let assets = AssetService::new(&game_dir.0).expect("init game assets");
+        let backgrounds = AssetService::new(&bg_dir.0).expect("init backgrounds");
+
+        // Create categorized game assets.
+        for (rel, bytes) in [
+            ("music/exploration/forest.mp3", b"a".as_slice()),
+            ("music/dialogue/tavern.ogg", b"a".as_slice()),
+            ("music/combat/boss.wav", b"a".as_slice()),
+            ("music/travel_rest/camp.flac", b"a".as_slice()),
+            ("music/other/theme.mp3", b"a".as_slice()),
+            ("music/exploration/deep/cave.mp3", b"a".as_slice()),
+            ("sfx/click.wav", b"a".as_slice()),
+            ("sprites/hero/idle.svg", b"<svg/>".as_slice()),
+            ("backgrounds/user/castle.png", b"img".as_slice()),
+            ("backgrounds/forest.jpg", b"img".as_slice()),
+            ("music/notes.txt", b"ignored text".as_slice()),
+            ("stray.png", b"ignored top-level".as_slice()),
+        ] {
+            let full = assets.root().join(rel);
+            fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            fs::write(full, bytes).expect("write asset");
+        }
+
+        // Create user backgrounds (including one colliding with backgrounds:user:castle).
+        for (rel, bytes) in [
+            ("castle.png", b"dup".as_slice()),
+            ("sunset.webp", b"img".as_slice()),
+            ("night/harbor.jpg", b"img".as_slice()),
+            ("readme.txt", b"ignored".as_slice()),
+        ] {
+            let full = backgrounds.root().join(rel);
+            fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            fs::write(full, bytes).expect("write bg");
+        }
+
+        let manifest = assets.manifest().expect("manifest");
+        let tags: Vec<&str> = manifest["assets"]
+            .as_array()
+            .expect("assets array")
+            .iter()
+            .filter_map(|entry| entry["tag"].as_str())
+            .collect();
+        assert_eq!(manifest["count"], tags.len());
+        assert!(tags.contains(&"music:exploration:custom:tense:forest"));
+        assert!(tags.contains(&"music:dialogue:custom:calm:tavern"));
+        assert!(tags.contains(&"music:combat:custom:intense:boss"));
+        assert!(tags.contains(&"music:travel_rest:custom:calm:camp"));
+        assert!(tags.contains(&"music:other:theme"));
+        assert!(tags.contains(&"music:exploration:deep:cave"));
+        assert!(tags.contains(&"sfx:click"));
+        assert!(tags.contains(&"sprites:hero:idle"));
+        assert!(tags.contains(&"backgrounds:user:castle"));
+        assert!(tags.contains(&"backgrounds:forest"));
+        assert!(!tags
+            .iter()
+            .any(|tag| tag.contains("notes") || tag.contains("stray")));
+
+        let combined = assets
+            .manifest_with_backgrounds(&backgrounds)
+            .expect("manifest with backgrounds");
+        assert_eq!(
+            combined["backgroundRoot"],
+            backgrounds.root().to_string_lossy().as_ref()
+        );
+        let combined_assets = combined["assets"].as_array().expect("combined assets");
+        // Duplicate backgrounds:user:castle was skipped (still only 1 entry).
+        let castle_entries: Vec<&Value> = combined_assets
+            .iter()
+            .filter(|entry| entry["tag"] == "backgrounds:user:castle")
+            .collect();
+        assert_eq!(castle_entries.len(), 1);
+        assert!(castle_entries[0].get("managedSource").is_none());
+
+        let sunset = combined_assets
+            .iter()
+            .find(|entry| entry["tag"] == "backgrounds:user:sunset")
+            .expect("sunset entry");
+        assert_eq!(sunset["path"], "__user_bg__/sunset.webp");
+        assert_eq!(sunset["subcategory"], "user");
+        assert_eq!(sunset["managedSource"], "backgrounds");
+
+        let harbor = combined_assets
+            .iter()
+            .find(|entry| entry["tag"] == "backgrounds:user:night:harbor")
+            .expect("harbor entry");
+        assert_eq!(harbor["path"], "__user_bg__/night/harbor.jpg");
+        assert_eq!(harbor["subcategory"], "user/night");
+        assert_eq!(harbor["managedSource"], "backgrounds");
+    }
+
+    #[test]
+    fn bulk_copy_move_delete_and_file_info_work_with_partial_failures() {
+        let dir = TempDir::new("bulk");
+        let service = AssetService::new(&dir.0).expect("init service");
+        service.create_folder("sfx/src").expect("src");
+        service.create_folder("sfx/dest").expect("dest");
+        service.create_folder("sfx/archive").expect("archive");
+
+        service
+            .write_text("sfx/src/a.txt", "alpha")
+            .expect("write a");
+        service
+            .write_text("sfx/src/b.txt", "beta")
+            .expect("write b");
+
+        // copy_many handles both valid paths and invalid/missing paths.
+        let copied = service.copy_many(
+            &[
+                "sfx/src/a.txt".to_string(),
+                "sfx/src/missing.txt".to_string(),
+            ],
+            "sfx/dest",
+        );
+        assert_eq!(copied["targetFolder"], "sfx/dest");
+        assert_eq!(copied["succeeded"], json!(["sfx/dest/a.txt"]));
+        assert_eq!(copied["failed"].as_array().expect("failed").len(), 1);
+        assert_eq!(copied["failed"][0]["path"], "sfx/src/missing.txt");
+
+        // Copying again into same folder allocates unique -1 suffix.
+        let copied_again = service
+            .copy_to_folder("sfx/src/a.txt", "sfx/dest")
+            .expect("copy unique");
+        assert_eq!(copied_again["path"], "sfx/dest/a-1.txt");
+
+        // move_many moves valid files and reports failures for missing ones.
+        let moved = service.move_many(
+            &[
+                "sfx/src/b.txt".to_string(),
+                "sfx/src/does-not-exist.txt".to_string(),
+            ],
+            "sfx/archive",
+        );
+        assert_eq!(moved["targetFolder"], "sfx/archive");
+        assert_eq!(moved["succeeded"], json!(["sfx/archive/b.txt"]));
+        assert_eq!(moved["failed"].as_array().expect("failed").len(), 1);
+        assert!(service.read_text("sfx/src/b.txt").is_err());
+        assert_eq!(
+            service.read_text("sfx/archive/b.txt").expect("moved file"),
+            "beta"
+        );
+
+        // file_info returns metadata without width/height for non-images, and with width/height for images.
+        let text_info = service.file_info("sfx/archive/b.txt").expect("text info");
+        assert_eq!(text_info["name"], "b.txt");
+        assert_eq!(text_info["format"], "txt");
+        assert_eq!(text_info["size"], 4);
+        assert!(text_info.get("width").is_none());
+
+        let png = encode_image_bytes(32, 16, ImageFormat::Png);
+        fs::write(service.root().join("sfx/archive/icon.png"), png).expect("write png");
+        let img_info = service.file_info("sfx/archive/icon.png").expect("img info");
+        assert_eq!(img_info["format"], "png");
+        assert_eq!(img_info["width"], 32);
+        assert_eq!(img_info["height"], 16);
+
+        // delete_many handles files, folders, and reports failures for protected categories.
+        let deleted = service.delete_many(&[
+            "sfx/dest/a.txt".to_string(),
+            "sfx/archive".to_string(),
+            "sfx".to_string(),
+        ]);
+        assert_eq!(
+            deleted["succeeded"],
+            json!(["sfx/dest/a.txt", "sfx/archive"])
+        );
+        assert_eq!(deleted["failed"].as_array().expect("failed").len(), 1);
+        assert_eq!(deleted["failed"][0]["path"], "sfx");
     }
 }

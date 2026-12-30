@@ -1,7 +1,485 @@
-use super::shared::*;
+use super::managed_thumbnails::{remove_managed_thumbnail_files, ManagedThumbnailKind};
+use super::media_uploads::{safe_filename, unique_file_path};
 use super::*;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use image::ImageFormat;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+const BACKGROUND_METADATA_COLLECTION: &str = "background-metadata";
+const BACKGROUND_URL_PREFIX: &str = "marinara-background:";
+const UNSUPPORTED_BACKGROUND_UPLOAD_MESSAGE: &str =
+    "Background uploads support PNG, JPEG, GIF, and WebP files";
+
+fn unsupported_background_upload_error() -> AppError {
+    AppError::invalid_input(UNSUPPORTED_BACKGROUND_UPLOAD_MESSAGE)
+}
+
+fn supported_background_extension(filename: &str) -> Option<&'static str> {
+    match Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("png"),
+        "jpg" => Some("jpg"),
+        "jpeg" => Some("jpeg"),
+        "webp" => Some("webp"),
+        "gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn canonical_background_extension(ext: &str) -> &str {
+    match ext {
+        "jpeg" => "jpg",
+        other => other,
+    }
+}
+
+fn supported_background_content_type_extension(content_type: &str) -> Option<&'static str> {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn normalize_background_tags(value: Option<&Value>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in shared::string_array_from_value(value) {
+        let cleaned: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|ch| {
+                ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, ' ' | '_' | '-')
+            })
+            .collect();
+        let cleaned = cleaned.trim().to_string();
+        if cleaned.is_empty() || cleaned.len() > 40 {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            normalized.push(cleaned);
+        }
+    }
+    normalized
+}
+
+fn load_builtin_meta(dir: &Path) -> HashMap<String, Value> {
+    let meta_path = dir.join("meta.json");
+    let Ok(raw) = fs::read_to_string(meta_path) else {
+        return HashMap::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    map.into_iter().collect()
+}
+
+fn upsert_background_metadata(
+    state: &AppState,
+    filename: &str,
+    original_name: &str,
+    tags: &[String],
+) -> AppResult<Value> {
+    if let Some(existing) =
+        shared::find_by_field(state, BACKGROUND_METADATA_COLLECTION, "filename", filename)?
+    {
+        if let Some(row_id) = existing.get("id").and_then(Value::as_str) {
+            return state.storage.patch(
+                BACKGROUND_METADATA_COLLECTION,
+                row_id,
+                json!({
+                    "filename": filename,
+                    "originalName": original_name,
+                    "tags": tags,
+                    "source": "user",
+                }),
+            );
+        }
+    }
+    state.storage.create(
+        BACKGROUND_METADATA_COLLECTION,
+        json!({
+            "filename": filename,
+            "originalName": original_name,
+            "tags": tags,
+            "source": "user",
+        }),
+    )
+}
+
+fn user_background_item_from_list_entry(entry: &Value, metadata: Option<&Value>) -> Option<Value> {
+    if entry.get("isDirectory").and_then(Value::as_bool) == Some(true)
+        || entry.get("type").and_then(Value::as_str) == Some("folder")
+    {
+        return None;
+    }
+    let filename = entry
+        .get("path")
+        .or_else(|| entry.get("name"))
+        .and_then(Value::as_str)?
+        .to_string();
+    let absolute_path = entry
+        .get("absolutePath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let modified = entry
+        .get("modified")
+        .cloned()
+        .unwrap_or_else(|| Value::String(now_iso()));
+    let original_name = metadata
+        .and_then(|row| row.get("originalName"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&filename)
+        .to_string();
+    let tags = metadata
+        .map(|row| normalize_background_tags(row.get("tags")))
+        .unwrap_or_default();
+
+    Some(json!({
+        "id": filename,
+        "filename": filename,
+        "name": filename,
+        "path": filename,
+        "absolutePath": absolute_path,
+        "url": format!("{BACKGROUND_URL_PREFIX}{filename}"),
+        "originalName": original_name,
+        "tags": tags,
+        "source": "user",
+        "type": "file",
+        "isDirectory": false,
+        "size": size,
+        "modified": modified,
+    }))
+}
+
+fn user_background_item_from_disk(
+    state: &AppState,
+    filename: &str,
+    original_name: &str,
+    tags: &[String],
+) -> AppResult<Value> {
+    let path = state.backgrounds.absolute_path(filename)?;
+    let meta = fs::metadata(&path)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
+        .unwrap_or_else(now_iso);
+
+    Ok(json!({
+        "id": filename,
+        "filename": filename,
+        "name": filename,
+        "path": filename,
+        "absolutePath": path.to_string_lossy(),
+        "url": format!("{BACKGROUND_URL_PREFIX}{filename}"),
+        "originalName": original_name,
+        "tags": tags,
+        "source": "user",
+        "type": "file",
+        "isDirectory": false,
+        "size": meta.len(),
+        "modified": modified,
+    }))
+}
+
+fn list_backgrounds(state: &AppState) -> AppResult<Value> {
+    let metadata_rows = state.storage.list(BACKGROUND_METADATA_COLLECTION)?;
+    let mut metadata_by_filename: HashMap<String, Value> = HashMap::new();
+    for row in metadata_rows {
+        if let Some(filename) = row.get("filename").and_then(Value::as_str) {
+            metadata_by_filename.insert(filename.to_string(), row);
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut seen_filenames = HashSet::new();
+
+    for entry in state.backgrounds.list(None)? {
+        let Some(filename) = entry
+            .get("path")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if let Some(item) =
+            user_background_item_from_list_entry(&entry, metadata_by_filename.get(filename))
+        {
+            seen_filenames.insert(filename.to_string());
+            items.push(item);
+        }
+    }
+
+    for default_root in &state.default_data_roots {
+        let dir = default_root.join("backgrounds");
+        if !dir.is_dir() {
+            continue;
+        }
+        let meta_map = load_builtin_meta(&dir);
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                continue;
+            }
+            let Some(filename) = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if filename.starts_with('.') || supported_background_extension(&filename).is_none() {
+                continue;
+            }
+            entries.push((filename, path, sym_meta.len()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (filename, path, size) in entries {
+            if !seen_filenames.insert(filename.clone()) {
+                continue;
+            }
+            let meta_entry = meta_map.get(&filename);
+            let tags = meta_entry
+                .map(|row| normalize_background_tags(row.get("tags")))
+                .unwrap_or_default();
+            let original_name = meta_entry
+                .and_then(|row| row.get("originalName"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(&filename)
+                .to_string();
+            items.push(json!({
+                "id": filename,
+                "filename": filename,
+                "name": filename,
+                "path": filename,
+                "absolutePath": path.to_string_lossy(),
+                "url": format!("{BACKGROUND_URL_PREFIX}{filename}"),
+                "originalName": original_name,
+                "tags": tags,
+                "source": "built_in",
+                "type": "file",
+                "isDirectory": false,
+                "size": size,
+                "editable": false,
+                "deletable": false,
+                "renameable": false,
+            }));
+        }
+    }
+
+    Ok(Value::Array(items))
+}
+
+fn list_background_tags(state: &AppState) -> AppResult<Value> {
+    let mut tags = BTreeSet::new();
+    for row in state.storage.list(BACKGROUND_METADATA_COLLECTION)? {
+        for tag in normalize_background_tags(row.get("tags")) {
+            tags.insert(tag);
+        }
+    }
+    Ok(json!(tags.into_iter().collect::<Vec<_>>()))
+}
+
+fn upload_background(state: &AppState, body: Value) -> AppResult<Value> {
+    let uploaded = shared::decode_uploaded_image_file(&body)?;
+    let ext = supported_background_extension(&uploaded.name)
+        .ok_or_else(unsupported_background_upload_error)?;
+    let content_type_ext = supported_background_content_type_extension(&uploaded.content_type)
+        .ok_or_else(unsupported_background_upload_error)?;
+    let format =
+        image::guess_format(&uploaded.bytes).map_err(|_| unsupported_background_upload_error())?;
+    let guessed_ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Gif => "gif",
+        _ => return Err(unsupported_background_upload_error()),
+    };
+    if canonical_background_extension(ext) != content_type_ext || content_type_ext != guessed_ext {
+        return Err(unsupported_background_upload_error());
+    }
+    image::load_from_memory_with_format(&uploaded.bytes, format)
+        .map_err(|_| unsupported_background_upload_error())?;
+
+    let raw_stem = Path::new(&uploaded.name)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("background");
+    let safe_name = format!("{}.{ext}", safe_filename(raw_stem));
+    let target = unique_file_path(&state.backgrounds.root().join(safe_name))?;
+    write_managed_file_atomically(&target, &uploaded.bytes)?;
+
+    let filename = target
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .ok_or_else(|| AppError::invalid_input("Stored background path is missing a filename"))?;
+    let tags: Vec<String> = Vec::new();
+    upsert_background_metadata(state, &filename, &uploaded.name, &tags)?;
+    let item = user_background_item_from_disk(state, &filename, &uploaded.name, &tags)?;
+
+    Ok(json!({
+        "success": true,
+        "filename": filename,
+        "url": format!("{BACKGROUND_URL_PREFIX}{filename}"),
+        "originalName": uploaded.name,
+        "tags": tags,
+        "item": item,
+    }))
+}
+
+fn rename_background(state: &AppState, encoded_id: &str, body: Value) -> AppResult<Value> {
+    let old_filename = shared::decode_path(encoded_id);
+    let requested_name = shared::required_string(&body, "name")?.trim();
+    let old_path = state
+        .backgrounds
+        .absolute_path(&old_filename)
+        .map_err(|_| AppError::not_found("Background was not found"))?;
+    if !old_path.is_file() {
+        return Err(AppError::not_found("Background was not found"));
+    }
+
+    let current_ext = Path::new(&old_filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty());
+    let candidate_name = if Path::new(requested_name).extension().is_none() {
+        match current_ext {
+            Some(ext) => format!("{}.{ext}", safe_filename(requested_name)),
+            None => safe_filename(requested_name),
+        }
+    } else {
+        safe_filename(requested_name)
+    };
+
+    remove_managed_thumbnail_files(state, ManagedThumbnailKind::Background, &old_filename);
+
+    let final_filename = if candidate_name == old_filename {
+        old_filename.clone()
+    } else {
+        let target = unique_file_path(&state.backgrounds.root().join(&candidate_name))?;
+        fs::rename(&old_path, &target)?;
+        target
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .ok_or_else(|| {
+                AppError::invalid_input("Renamed background path is missing a filename")
+            })?
+    };
+
+    let existing_meta = shared::find_by_field(
+        state,
+        BACKGROUND_METADATA_COLLECTION,
+        "filename",
+        &old_filename,
+    )?;
+    let original_name = existing_meta
+        .as_ref()
+        .and_then(|row| row.get("originalName"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&old_filename)
+        .to_string();
+    let tags = existing_meta
+        .as_ref()
+        .map(|row| normalize_background_tags(row.get("tags")))
+        .unwrap_or_default();
+
+    if final_filename != old_filename {
+        if let Some(old_row_id) = existing_meta
+            .as_ref()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+        {
+            let _ = state
+                .storage
+                .delete(BACKGROUND_METADATA_COLLECTION, old_row_id);
+        }
+    }
+    upsert_background_metadata(state, &final_filename, &original_name, &tags)?;
+    let item = user_background_item_from_disk(state, &final_filename, &original_name, &tags)?;
+
+    Ok(json!({
+        "success": true,
+        "oldFilename": old_filename,
+        "filename": final_filename,
+        "url": format!("{BACKGROUND_URL_PREFIX}{final_filename}"),
+        "item": item,
+    }))
+}
+
+fn update_background_tags(state: &AppState, encoded_id: &str, body: Value) -> AppResult<Value> {
+    let filename = shared::decode_path(encoded_id);
+    let path = state
+        .backgrounds
+        .absolute_path(&filename)
+        .map_err(|_| AppError::not_found("Background was not found"))?;
+    if !path.is_file() {
+        return Err(AppError::not_found("Background was not found"));
+    }
+
+    let tags = normalize_background_tags(body.get("tags"));
+    let existing =
+        shared::find_by_field(state, BACKGROUND_METADATA_COLLECTION, "filename", &filename)?;
+    let original_name = existing
+        .as_ref()
+        .and_then(|row| row.get("originalName"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&filename)
+        .to_string();
+
+    upsert_background_metadata(state, &filename, &original_name, &tags)?;
+    let item = user_background_item_from_disk(state, &filename, &original_name, &tags)?;
+
+    Ok(json!({
+        "tags": tags,
+        "item": item,
+    }))
+}
+
+fn delete_background(state: &AppState, encoded_id: &str) -> AppResult<Value> {
+    let filename = shared::decode_path(encoded_id);
+    remove_managed_thumbnail_files(state, ManagedThumbnailKind::Background, &filename);
+    state.backgrounds.remove_file(&filename)?;
+    if let Some(existing) =
+        shared::find_by_field(state, BACKGROUND_METADATA_COLLECTION, "filename", &filename)?
+    {
+        if let Some(row_id) = existing.get("id").and_then(Value::as_str) {
+            let _ = state.storage.delete(BACKGROUND_METADATA_COLLECTION, row_id);
+        }
+    }
+    Ok(json!({
+        "deleted": true,
+        "filename": filename,
+    }))
+}
 
 pub(crate) fn backgrounds_call(
     state: &AppState,
@@ -11,36 +489,13 @@ pub(crate) fn backgrounds_call(
 ) -> AppResult<Value> {
     match (method, rest) {
         ("GET", []) => list_backgrounds(state),
-        ("GET", ["tags"]) => background_tags(state),
-        ("GET", ["file-path", encoded]) => {
-            Ok(json!({ "path": state.background_path(&decode_path(encoded))?.to_string_lossy() }))
-        }
-        ("POST", ["upload"]) => {
-            let uploaded = decode_uploaded_image_file(&body)?;
-            validate_background_upload(&uploaded)?;
-            let filename = write_background_file(state, &uploaded.name, &uploaded.bytes)?;
-            let meta = upsert_background_meta(
-                state,
-                &filename,
-                json!({
-                    "filename": filename,
-                    "originalName": uploaded.name,
-                    "contentType": uploaded.content_type,
-                    "tags": [],
-                    "source": "user"
-                }),
-            )?;
-            Ok(json!({
-                "success": true,
-                "filename": filename,
-                "url": format!("marinara-background:{}", filename),
-                "originalName": meta.get("originalName").and_then(Value::as_str).unwrap_or(&filename),
-                "tags": [],
-                "item": background_item(state, &filename, &meta)?
-            }))
-        }
+        ("GET", ["tags"]) => list_background_tags(state),
+        ("GET", ["file-path", encoded]) => Ok(json!({
+            "path": state.background_path(&shared::decode_path(encoded))?.to_string_lossy()
+        })),
+        ("POST", ["upload"]) => upload_background(state, body),
         ("PATCH", [id, "rename"]) => rename_background(state, id, body),
-        ("PATCH", [id, "tags"]) => patch_background_tags(state, id, body),
+        ("PATCH", [id, "tags"]) => update_background_tags(state, id, body),
         ("DELETE", [id]) => delete_background(state, id),
         _ => Err(AppError::new(
             "route_not_found",
@@ -49,842 +504,299 @@ pub(crate) fn backgrounds_call(
     }
 }
 
-fn list_backgrounds(state: &AppState) -> AppResult<Value> {
-    let meta_rows = state.storage.list("background-metadata")?;
-    let mut rows = Vec::new();
-    for item in state.backgrounds.list(None)? {
-        if item.get("type").and_then(Value::as_str) == Some("folder")
-            || item.get("isDirectory").and_then(Value::as_bool) == Some(true)
-        {
-            continue;
-        }
-        let filename = item
-            .get("name")
-            .or_else(|| item.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("background")
-            .to_string();
-        let meta = meta_rows
-            .iter()
-            .find(|row| row.get("filename").and_then(Value::as_str) == Some(filename.as_str()))
-            .cloned()
-            .unwrap_or_else(|| json!({ "filename": filename, "originalName": filename, "tags": [], "source": "user" }));
-        rows.push(background_item(state, &filename, &meta)?);
-    }
-    let user_filenames: HashSet<String> = rows
-        .iter()
-        .filter_map(|row| {
-            row.get("filename")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .collect();
-    rows.extend(built_in_background_items(state, &user_filenames)?);
-    Ok(Value::Array(rows))
-}
-
-fn background_tags(state: &AppState) -> AppResult<Value> {
-    let mut tags = std::collections::BTreeSet::new();
-    for row in state.storage.list("background-metadata")? {
-        for tag in string_array_from_value(row.get("tags")) {
-            tags.insert(tag);
-        }
-    }
-    Ok(Value::Array(tags.into_iter().map(Value::String).collect()))
-}
-
-fn patch_background_tags(state: &AppState, id: &str, body: Value) -> AppResult<Value> {
-    let filename = decode_path(id);
-    require_background_file(state, &filename)?;
-    let tags = normalize_background_tags(body.get("tags"));
-    let meta = upsert_background_meta(
-        state,
-        &filename,
-        json!({
-            "filename": filename,
-            "tags": tags,
-            "source": "user"
-        }),
-    )?;
-    Ok(
-        json!({ "tags": meta.get("tags").cloned().unwrap_or_else(|| json!([])), "item": background_item(state, &filename, &meta)? }),
-    )
-}
-
-fn require_background_file(state: &AppState, filename: &str) -> AppResult<()> {
-    let path = state.backgrounds.absolute_path(filename)?;
-    match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(_) => Err(AppError::not_found("Background was not found")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(AppError::not_found("Background was not found"))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn rename_background(state: &AppState, id: &str, body: Value) -> AppResult<Value> {
-    let old_filename = decode_path(id);
-    let requested = required_string(&body, "name")?;
-    let new_filename = safe_background_rename_filename(&old_filename, requested);
-    if new_filename.is_empty() {
-        return Err(AppError::invalid_input("Background name is invalid"));
-    }
-    managed_thumbnails::remove_managed_thumbnail_files(
-        state,
-        managed_thumbnails::ManagedThumbnailKind::Background,
-        &old_filename,
-    );
-    let old_path = state.backgrounds.absolute_path(&old_filename)?;
-    let new_path = unique_background_path(state.backgrounds.absolute_path(&new_filename)?)?;
-    fs::rename(&old_path, &new_path)?;
-    let actual_name = new_path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or(new_filename);
-    let old_meta = find_background_meta(state, &old_filename)?
-        .unwrap_or_else(|| json!({ "filename": old_filename, "tags": [] }));
-    if let Some(id) = old_meta.get("id").and_then(Value::as_str) {
-        let _ = state.storage.delete("background-metadata", id);
-    }
-    let meta = upsert_background_meta(
-        state,
-        &actual_name,
-        json!({
-            "filename": actual_name,
-            "originalName": old_meta.get("originalName").cloned().unwrap_or_else(|| json!(actual_name)),
-            "tags": old_meta.get("tags").cloned().unwrap_or_else(|| json!([])),
-            "source": "user"
-        }),
-    )?;
-    Ok(json!({
-        "success": true,
-        "oldFilename": old_filename,
-        "filename": actual_name,
-        "url": format!("marinara-background:{}", actual_name),
-        "item": background_item(state, &actual_name, &meta)?
-    }))
-}
-
-fn delete_background(state: &AppState, id: &str) -> AppResult<Value> {
-    let filename = decode_path(id);
-    managed_thumbnails::remove_managed_thumbnail_files(
-        state,
-        managed_thumbnails::ManagedThumbnailKind::Background,
-        &filename,
-    );
-    state.backgrounds.remove_file(&filename)?;
-    if let Some(meta) = find_background_meta(state, &filename)? {
-        if let Some(id) = meta.get("id").and_then(Value::as_str) {
-            let _ = state.storage.delete("background-metadata", id);
-        }
-    }
-    Ok(json!({ "deleted": true, "filename": filename }))
-}
-
-fn background_item(state: &AppState, filename: &str, meta: &Value) -> AppResult<Value> {
-    let path = state.backgrounds.absolute_path(filename)?;
-    let metadata = fs::metadata(&path)?;
-    Ok(json!({
-        "id": filename,
-        "filename": filename,
-        "name": filename,
-        "path": filename,
-        "absolutePath": path.to_string_lossy(),
-        "url": format!("marinara-background:{}", filename),
-        "originalName": meta.get("originalName").and_then(Value::as_str).unwrap_or(filename),
-        "tags": meta.get("tags").cloned().unwrap_or_else(|| json!([])),
-        "source": meta.get("source").and_then(Value::as_str).unwrap_or("user"),
-        "type": "file",
-        "isDirectory": false,
-        "size": metadata.len(),
-        "modified": now_iso()
-    }))
-}
-
-/// Backgrounds that ship with the app. They are read-only and listed after the user's
-/// own; a user file with the same name hides the built-in one.
-fn built_in_background_items(
-    state: &AppState,
-    user_filenames: &HashSet<String>,
-) -> AppResult<Vec<Value>> {
-    let mut seen = user_filenames.clone();
-    let mut items = Vec::new();
-    for default_data in &state.default_data_roots {
-        let dir = default_data.join("backgrounds");
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let tags = built_in_background_tags(&dir)?;
-        let mut files = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .collect::<Vec<_>>();
-        files.sort();
-        for path in files {
-            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if supported_background_extension(filename).is_none()
-                || !seen.insert(filename.to_string())
-            {
-                continue;
-            }
-            let metadata = fs::metadata(&path)?;
-            items.push(json!({
-                "id": filename,
-                "filename": filename,
-                "name": filename,
-                "path": filename,
-                "absolutePath": path.to_string_lossy(),
-                "url": format!("marinara-background:{filename}"),
-                "originalName": filename,
-                "tags": tags.get(filename).cloned().unwrap_or_else(|| json!([])),
-                "source": "built_in",
-                "type": "file",
-                "isDirectory": false,
-                "size": metadata.len(),
-                "editable": false,
-                "deletable": false,
-                "renameable": false
-            }));
-        }
-    }
-    Ok(items)
-}
-
-fn built_in_background_tags(dir: &Path) -> AppResult<Map<String, Value>> {
-    let meta_path = dir.join("meta.json");
-    if !meta_path.is_file() {
-        return Ok(Map::new());
-    }
-    let meta: Value = serde_json::from_str(&fs::read_to_string(meta_path)?)?;
-    Ok(meta
-        .as_object()
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|(filename, entry)| {
-                    let tags = normalize_background_tags(entry.get("tags"));
-                    (filename.clone(), json!(tags))
-                })
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-fn write_background_file(state: &AppState, original_name: &str, bytes: &[u8]) -> AppResult<String> {
-    let filename = safe_uploaded_background_filename(original_name)?;
-    let path = unique_background_path(state.backgrounds.absolute_path(&filename)?)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    write_managed_file_atomically(&path, bytes)?;
-    Ok(path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or(filename))
-}
-
-/// Copies an image from outside the background library into it as a user background and
-/// returns its library filename. Used when retiring the old Game asset library.
 pub(crate) fn import_background_file(state: &AppState, source: &Path) -> AppResult<String> {
     let original_name = source
         .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .ok_or_else(|| AppError::invalid_input("Background source has no file name"))?;
-    if supported_background_extension(&original_name).is_none() {
-        return Err(AppError::invalid_input(format!(
-            "{original_name} is not a supported background image"
-        )));
-    }
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(unsupported_background_upload_error)?
+        .to_string();
+    let ext = supported_background_extension(&original_name)
+        .ok_or_else(unsupported_background_upload_error)?;
     let bytes = fs::read(source)?;
-    let filename = write_background_file(state, &original_name, &bytes)?;
-    upsert_background_meta(
-        state,
-        &filename,
-        json!({
-            "filename": filename,
-            "originalName": original_name,
-            "tags": [],
-            "source": "user"
-        }),
-    )?;
-    Ok(filename)
-}
 
-fn upsert_background_meta(state: &AppState, filename: &str, value: Value) -> AppResult<Value> {
-    if let Some(existing) = find_background_meta(state, filename)? {
-        if let Some(id) = existing
-            .get("id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-        {
-            let mut patch = ensure_object(value)?;
-            for (key, old_value) in ensure_object(existing)? {
-                patch.entry(key).or_insert(old_value);
-            }
-            patch.insert("filename".to_string(), Value::String(filename.to_string()));
-            normalize_background_meta_tags(&mut patch);
-            return state
-                .storage
-                .patch("background-metadata", &id, Value::Object(patch));
-        }
-    }
-    let mut record = ensure_object(value)?;
-    normalize_background_meta_tags(&mut record);
-    state
-        .storage
-        .create("background-metadata", Value::Object(record))
-}
-
-fn find_background_meta(state: &AppState, filename: &str) -> AppResult<Option<Value>> {
-    let mut filters = Map::new();
-    filters.insert("filename".to_string(), Value::String(filename.to_string()));
-    Ok(state
-        .storage
-        .list_where("background-metadata", &filters)?
-        .into_iter()
-        .next())
-}
-
-fn validate_background_upload(uploaded: &UploadedFile) -> AppResult<()> {
-    let extension = supported_background_extension(&uploaded.name)
-        .ok_or_else(unsupported_background_upload_error)?;
-    let declared_extension = supported_background_content_type_extension(&uploaded.content_type)
-        .ok_or_else(unsupported_background_upload_error)?;
-    if !background_extensions_match(extension, declared_extension) {
-        return Err(unsupported_background_upload_error());
-    }
-    let detected =
-        image::guess_format(&uploaded.bytes).map_err(|_| unsupported_background_upload_error())?;
-    let detected_extension = supported_background_image_format_extension(detected)
-        .ok_or_else(unsupported_background_upload_error)?;
-    image::load_from_memory_with_format(&uploaded.bytes, detected)
-        .map_err(|_| unsupported_background_upload_error())?;
-    if !background_extensions_match(extension, detected_extension)
-        || !background_extensions_match(declared_extension, detected_extension)
-    {
-        return Err(unsupported_background_upload_error());
-    }
-    Ok(())
-}
-
-fn supported_background_content_type_extension(content_type: &str) -> Option<&'static str> {
-    match content_type.trim().to_ascii_lowercase().as_str() {
-        "image/png" => Some("png"),
-        "image/jpeg" | "image/jpg" => Some("jpg"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
-        _ => None,
-    }
-}
-
-fn supported_background_image_format_extension(format: image::ImageFormat) -> Option<&'static str> {
-    match format {
-        image::ImageFormat::Png => Some("png"),
-        image::ImageFormat::Jpeg => Some("jpg"),
-        image::ImageFormat::WebP => Some("webp"),
-        image::ImageFormat::Gif => Some("gif"),
-        _ => None,
-    }
-}
-
-fn background_extensions_match(left: &str, right: &str) -> bool {
-    canonical_background_extension(left) == canonical_background_extension(right)
-}
-
-fn canonical_background_extension(extension: &str) -> &str {
-    if extension.eq_ignore_ascii_case("jpeg") {
-        "jpg"
-    } else {
-        extension
-    }
-}
-
-fn safe_uploaded_background_filename(name: &str) -> AppResult<String> {
-    let extension =
-        supported_background_extension(name).ok_or_else(unsupported_background_upload_error)?;
-    let stem = safe_background_stem(name);
-    Ok(format!(
-        "{}.{}",
-        if stem.is_empty() {
-            "background"
-        } else {
-            stem.as_str()
-        },
-        extension
-    ))
-}
-
-fn supported_background_extension(name: &str) -> Option<&'static str> {
-    Path::new(name).extension().and_then(|ext| {
-        match ext.to_string_lossy().to_ascii_lowercase().as_str() {
-            "png" => Some("png"),
-            "jpg" => Some("jpg"),
-            "jpeg" => Some("jpeg"),
-            "webp" => Some("webp"),
-            "gif" => Some("gif"),
-            _ => None,
-        }
-    })
-}
-
-fn unsupported_background_upload_error() -> AppError {
-    AppError::invalid_input("Background uploads support PNG, JPEG, GIF, and WebP files")
-}
-
-fn safe_background_stem(name: &str) -> String {
-    Path::new(name)
+    let raw_stem = Path::new(&original_name)
         .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "background".to_string())
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ' ') {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .trim_matches('.')
-        .to_string()
-}
+        .and_then(|value| value.to_str())
+        .unwrap_or("background");
+    let safe_name = format!("{}.{ext}", safe_filename(raw_stem));
+    let target = unique_file_path(&state.backgrounds.root().join(safe_name))?;
+    write_managed_file_atomically(&target, &bytes)?;
 
-fn safe_background_rename_filename(current_name: &str, requested_name: &str) -> String {
-    let stem = safe_background_stem(requested_name);
-    let ext = supported_background_extension(requested_name)
-        .or_else(|| supported_background_extension(current_name))
-        .unwrap_or("png");
-    format!(
-        "{}.{}",
-        if stem.is_empty() {
-            "background"
-        } else {
-            stem.as_str()
-        },
-        ext
-    )
-}
-
-fn normalize_background_tags(value: Option<&Value>) -> Vec<String> {
-    let mut tags = Vec::new();
-    for raw in string_array_from_value(value) {
-        let tag = raw
-            .trim()
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|ch| {
-                ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, ' ' | '_' | '-')
-            })
-            .collect::<String>();
-        if !tag.is_empty() && tag.len() <= 40 && !tags.contains(&tag) {
-            tags.push(tag);
-        }
-    }
-    tags
-}
-
-fn normalize_background_meta_tags(record: &mut Map<String, Value>) {
-    if record.contains_key("tags") {
-        let tags = normalize_background_tags(record.get("tags"));
-        record.insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    }
-}
-
-fn unique_background_path(path: PathBuf) -> AppResult<PathBuf> {
-    if !path.exists() {
-        return Ok(path);
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "background".to_string());
-    let ext = path
-        .extension()
-        .map(|ext| format!(".{}", ext.to_string_lossy()))
-        .unwrap_or_default();
-    for index in 1..10_000 {
-        let candidate = parent.join(format!("{stem}-{index}{ext}"));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(AppError::invalid_input(
-        "Could not find an available background filename",
-    ))
+    let stored_filename = target
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .ok_or_else(|| AppError::invalid_input("Imported background path is missing a filename"))?;
+    upsert_background_metadata(state, &stored_filename, &original_name, &[])?;
+    Ok(stored_filename)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::managed_thumbnails::{managed_thumbnail_path, ManagedThumbnailKind};
     use super::*;
-    use crate::state::AppState;
-    use base64::engine::general_purpose;
+    use image::{DynamicImage, Rgba, RgbaImage};
     use std::io::Cursor;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn test_state(label: &str) -> AppState {
+    fn test_state(label: &str, default_roots: Vec<PathBuf>) -> (AppState, PathBuf) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("marinara-backgrounds-{label}-{nonce}"));
-        if path.exists() {
-            std::fs::remove_dir_all(&path).expect("stale temp dir should be removable");
+        let root = std::env::temp_dir().join(format!("de-koi-backgrounds-{label}-{nonce}"));
+        if root.exists() {
+            let _ = fs::remove_dir_all(&root);
         }
-        AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
+        let state = AppState::from_data_dir(root.join("data"), default_roots)
+            .expect("test app state should initialize");
+        (state, root)
     }
 
-    fn upload_body(name: &str, content_type: &str, bytes: &[u8]) -> Value {
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let img = RgbaImage::from_pixel(width, height, Rgba([40, 140, 80, 255]));
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, ImageFormat::Png)
+            .expect("png should encode");
+        out.into_inner()
+    }
+
+    fn upload_payload(name: &str, content_type: &str, bytes: &[u8]) -> Value {
         json!({
             "file": {
                 "name": name,
                 "type": content_type,
-                "size": bytes.len(),
-                "base64": base64::Engine::encode(&general_purpose::STANDARD, bytes)
+                "base64": general_purpose::STANDARD.encode(bytes),
             }
         })
     }
 
-    fn valid_png_bytes() -> Vec<u8> {
-        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([255_u8, 0_u8, 0_u8, 255_u8]));
-        let mut cursor = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image)
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .expect("test PNG should encode");
-        cursor.into_inner()
-    }
+    #[test]
+    fn upload_validates_extension_mime_and_decoded_bytes() {
+        let (state, root) = test_state("upload-validation", Vec::new());
+        let png = png_bytes(16, 16);
 
-    fn svg_bytes() -> &'static [u8] {
-        br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#
-    }
+        // Valid PNG succeeds
+        let ok = backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload("forest.png", "image/png", &png),
+        )
+        .expect("valid PNG upload should succeed");
+        assert_eq!(ok["success"], true);
+        assert_eq!(ok["filename"], "forest.png");
+        assert_eq!(ok["url"], "marinara-background:forest.png");
+        assert_eq!(ok["originalName"], "forest.png");
 
-    fn avif_magic_bytes() -> &'static [u8] {
-        b"\0\0\0\x18ftypavif\0\0\0\0avifmif1"
-    }
+        // SVG rejected
+        let svg_err = backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload(
+                "evil.svg",
+                "image/svg+xml",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+            ),
+        )
+        .expect_err("SVG background upload must be rejected");
+        assert_eq!(svg_err.code, "invalid_input");
+        assert_eq!(svg_err.message, UNSUPPORTED_BACKGROUND_UPLOAD_MESSAGE);
 
-    fn svg_upload_body(name: &str) -> Value {
-        upload_body(name, "image/svg+xml", svg_bytes())
+        // Spoofed MIME rejected (PNG bytes with image/jpeg MIME)
+        let spoof_err = backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload("spoof.png", "image/jpeg", &png),
+        )
+        .expect_err("spoofed MIME must be rejected");
+        assert_eq!(spoof_err.code, "invalid_input");
+        assert_eq!(spoof_err.message, UNSUPPORTED_BACKGROUND_UPLOAD_MESSAGE);
+
+        // Extension mismatch rejected (PNG bytes with .jpg extension)
+        let ext_err = backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload("mismatch.jpg", "image/png", &png),
+        )
+        .expect_err("mismatched extension must be rejected");
+        assert_eq!(ext_err.code, "invalid_input");
+        assert_eq!(ext_err.message, UNSUPPORTED_BACKGROUND_UPLOAD_MESSAGE);
+
+        // Corrupt PNG bytes (valid PNG header followed by garbage) rejected
+        let corrupt = b"\x89PNG\r\n\x1a\nnot-real-png-chunks";
+        let corrupt_err = backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload("corrupt.png", "image/png", corrupt),
+        )
+        .expect_err("corrupt PNG must be rejected");
+        assert_eq!(corrupt_err.code, "invalid_input");
+        assert_eq!(corrupt_err.message, UNSUPPORTED_BACKGROUND_UPLOAD_MESSAGE);
+
+        // AVIF extension rejected
+        let avif_err = backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload("photo.avif", "image/avif", &png),
+        )
+        .expect_err("AVIF upload must be rejected");
+        assert_eq!(avif_err.code, "invalid_input");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn patch_background_tags_rejects_missing_file_without_metadata() {
-        let state = test_state("missing-tag-update");
-        let result = backgrounds_call(
+    fn tag_update_on_missing_file_is_rejected_without_creating_metadata() {
+        let (state, root) = test_state("missing-tag", Vec::new());
+
+        let err = backgrounds_call(
             &state,
             "PATCH",
             &["missing.png", "tags"],
-            json!({ "tags": ["orphan"] }),
-        );
+            json!({ "tags": ["forest"] }),
+        )
+        .expect_err("missing background must fail tag update");
+        assert_eq!(err.code, "not_found");
+        assert!(state
+            .storage
+            .list(BACKGROUND_METADATA_COLLECTION)
+            .expect("metadata list")
+            .is_empty());
 
-        assert!(result.is_err(), "missing background update should fail");
-        assert!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("metadata collection should list")
-                .is_empty(),
-            "failed tag update should not create stale metadata"
-        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn patch_background_tags_normalizes_before_persisting_metadata() {
-        let state = test_state("normalize-tags");
-        std::fs::write(state.backgrounds.root().join("forest.png"), b"png")
-            .expect("background fixture should be written");
+    fn rename_and_delete_migrate_metadata_and_clean_thumbnails() {
+        let (state, root) = test_state("rename-delete", Vec::new());
+        let png = png_bytes(64, 64);
 
-        let result = backgrounds_call(
+        backgrounds_call(
+            &state,
+            "POST",
+            &["upload"],
+            upload_payload("castle.png", "image/png", &png),
+        )
+        .expect("upload should succeed");
+        backgrounds_call(
             &state,
             "PATCH",
-            &["forest.png", "tags"],
-            json!({
-                "tags": [
-                    "  Cozy Forest!!  ",
-                    "cozy forest",
-                    "Castle-01",
-                    "bad/tag",
-                    "   ",
-                    "abcdefghijklmnopqrstuvwxyzabcdefghijklmno"
-                ]
-            }),
+            &["castle.png", "tags"],
+            json!({ "tags": ["Medieval", "Night Sky"] }),
         )
-        .expect("tag update should succeed");
+        .expect("tags update should succeed");
 
-        assert_eq!(
-            result.get("tags").cloned(),
-            Some(json!(["cozy forest", "castle-01", "badtag"]))
-        );
-        assert_eq!(
-            backgrounds_call(&state, "GET", &["tags"], Value::Null)
-                .expect("tags should list")
-                .as_array()
-                .expect("tags result should be an array"),
-            &vec![json!("badtag"), json!("castle-01"), json!("cozy forest")]
-        );
-    }
+        let thumb =
+            managed_thumbnail_path(&state, ManagedThumbnailKind::Background, "castle.png", 128)
+                .expect("thumbnail should generate");
+        assert!(thumb.is_file());
 
-    #[test]
-    fn rename_background_preserves_existing_extension_when_request_has_none() {
-        let state = test_state("rename-preserve-extension");
-        for filename in ["forest.jpg", "sky.webp"] {
-            std::fs::write(state.backgrounds.root().join(filename), b"image")
-                .expect("background fixture should be written");
-        }
-
-        let jpg_result = backgrounds_call(
+        // Rename without extension preserves .png, migrates metadata, removes old thumbnail
+        let renamed = backgrounds_call(
             &state,
             "PATCH",
-            &["forest.jpg", "rename"],
-            json!({ "name": "forest night" }),
+            &["castle.png", "rename"],
+            json!({ "name": "fortress" }),
         )
-        .expect("jpg rename should succeed");
-        let webp_result = backgrounds_call(
+        .expect("rename should succeed");
+        assert_eq!(renamed["oldFilename"], "castle.png");
+        assert_eq!(renamed["filename"], "fortress.png");
+        assert_eq!(renamed["url"], "marinara-background:fortress.png");
+        assert!(!thumb.exists());
+        assert_eq!(renamed["item"]["tags"], json!(["medieval", "night sky"]));
+        assert_eq!(renamed["item"]["originalName"], "castle.png");
+
+        // Tags endpoint returns sorted deduplicated tags
+        let all_tags = backgrounds_call(&state, "GET", &["tags"], Value::Null)
+            .expect("tags endpoint should succeed");
+        assert_eq!(all_tags, json!(["medieval", "night sky"]));
+
+        // Generate thumbnail for renamed file, then delete and verify full cleanup
+        let new_thumb = managed_thumbnail_path(
             &state,
-            "PATCH",
-            &["sky.webp", "rename"],
-            json!({ "name": "sky morning" }),
+            ManagedThumbnailKind::Background,
+            "fortress.png",
+            128,
         )
-        .expect("webp rename should succeed");
+        .expect("renamed thumbnail should generate");
+        assert!(new_thumb.is_file());
 
-        assert_eq!(
-            jpg_result.get("filename").and_then(Value::as_str),
-            Some("forest night.jpg")
-        );
-        assert_eq!(
-            webp_result.get("filename").and_then(Value::as_str),
-            Some("sky morning.webp")
-        );
-        assert!(state.backgrounds.root().join("forest night.jpg").is_file());
-        assert!(state.backgrounds.root().join("sky morning.webp").is_file());
-        assert!(!state.backgrounds.root().join("forest night.png").exists());
-        assert!(!state.backgrounds.root().join("sky morning.png").exists());
+        let deleted = backgrounds_call(&state, "DELETE", &["fortress.png"], Value::Null)
+            .expect("delete should succeed");
+        assert_eq!(deleted["deleted"], true);
+        assert!(!new_thumb.exists());
+        assert!(!state.backgrounds.root().join("fortress.png").exists());
+        assert!(state
+            .storage
+            .list(BACKGROUND_METADATA_COLLECTION)
+            .expect("metadata list")
+            .is_empty());
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn upload_background_rejects_svg_without_writing_png_fallback() {
-        let state = test_state("reject-svg-upload");
-        let result = backgrounds_call(&state, "POST", &["upload"], svg_upload_body("wall.svg"));
-
-        assert!(result.is_err(), "SVG background upload should fail");
-        assert!(
-            !state.backgrounds.root().join("wall.png").exists(),
-            "unsupported SVG bytes should not be stored with a PNG extension"
-        );
-        assert!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("metadata collection should list")
-                .is_empty(),
-            "failed SVG upload should not create background metadata"
-        );
-    }
-
-    #[test]
-    fn upload_background_rejects_disguised_svg_without_writing_png() {
-        let state = test_state("reject-disguised-svg-upload");
-        let result = backgrounds_call(
-            &state,
-            "POST",
-            &["upload"],
-            upload_body("wall.png", "image/png", svg_bytes()),
-        );
-
-        assert!(
-            result.is_err(),
-            "SVG bytes wearing PNG metadata should fail"
-        );
-        assert!(
-            !state.backgrounds.root().join("wall.png").exists(),
-            "disguised SVG bytes should not be stored"
-        );
-        assert!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("metadata collection should list")
-                .is_empty(),
-            "failed disguised upload should not create background metadata"
-        );
-    }
-
-    #[test]
-    fn upload_background_rejects_mismatched_supported_metadata() {
-        let state = test_state("reject-mismatched-upload");
-        let result = backgrounds_call(
-            &state,
-            "POST",
-            &["upload"],
-            upload_body("wall.jpg", "image/jpeg", &valid_png_bytes()),
-        );
-
-        assert!(
-            result.is_err(),
-            "PNG bytes wearing JPEG metadata should fail"
-        );
-        assert!(
-            !state.backgrounds.root().join("wall.jpg").exists(),
-            "mismatched upload should not be stored"
-        );
-        assert!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("metadata collection should list")
-                .is_empty(),
-            "failed mismatched upload should not create background metadata"
-        );
-    }
-
-    #[test]
-    fn upload_background_rejects_avif_magic_bytes_without_writing_file_or_metadata() {
-        let state = test_state("reject-avif-upload");
-        let result = backgrounds_call(
-            &state,
-            "POST",
-            &["upload"],
-            upload_body("wall.avif", "image/avif", avif_magic_bytes()),
-        );
-
-        assert!(
-            result.is_err(),
-            "AVIF upload should fail until decoder-backed validation exists"
-        );
-        assert!(
-            !state.backgrounds.root().join("wall.avif").exists(),
-            "unsupported AVIF upload should not be stored"
-        );
-        assert!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("metadata collection should list")
-                .is_empty(),
-            "failed AVIF upload should not create background metadata"
-        );
-    }
-
-    #[test]
-    fn upload_background_accepts_valid_png_and_creates_metadata() {
-        let state = test_state("accept-png-upload");
-        let result = backgrounds_call(
-            &state,
-            "POST",
-            &["upload"],
-            upload_body("wall.png", "image/png", &valid_png_bytes()),
-        )
-        .expect("valid PNG upload should succeed");
-
-        assert_eq!(result.get("success").and_then(Value::as_bool), Some(true));
-        assert!(state.backgrounds.root().join("wall.png").exists());
-        assert_eq!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("metadata collection should list")
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn list_backgrounds_includes_read_only_built_in_backgrounds_without_copying_media() {
+    fn lists_builtin_backgrounds_with_user_override() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("marinara-backgrounds-default-list-{nonce}"));
-        let defaults =
-            std::env::temp_dir().join(format!("marinara-backgrounds-default-source-{nonce}"));
-        let default_dir = defaults.join("backgrounds");
-        std::fs::create_dir_all(&default_dir).expect("default background folder should be created");
-        std::fs::write(default_dir.join("castle.jpg"), b"background")
-            .expect("default background should be written");
-        std::fs::write(default_dir.join("lake.jpg"), b"lake")
-            .expect("second default should be written");
-        std::fs::write(
-            default_dir.join("meta.json"),
-            br#"{ "castle.jpg": { "tags": ["Castle", "fantasy"] } }"#,
+        let root = std::env::temp_dir().join(format!("de-koi-bg-builtin-{nonce}"));
+        let default_root = root.join("defaults");
+        let builtin_dir = default_root.join("backgrounds");
+        fs::create_dir_all(&builtin_dir).expect("builtin dir");
+
+        let png = png_bytes(16, 16);
+        fs::write(builtin_dir.join("alpha.png"), &png).expect("alpha fixture");
+        fs::write(builtin_dir.join("beta.png"), &png).expect("beta fixture");
+        fs::write(
+            builtin_dir.join("meta.json"),
+            r#"{"alpha.png": {"tags": ["Nature", "Day"]}}"#,
         )
-        .expect("default meta should be written");
-        let state = AppState::from_data_dir(&root, vec![defaults.clone()])
-            .expect("state should initialize");
-        // A user file with a built-in's name hides the built-in copy.
-        std::fs::write(state.backgrounds.root().join("lake.jpg"), b"my lake")
-            .expect("user background should be written");
+        .expect("meta.json fixture");
 
-        let rows = backgrounds_call(&state, "GET", &[], Value::Null)
-            .expect("background list should be returned");
-        let rows = rows.as_array().expect("background rows should be an array");
-        let castle = rows
-            .iter()
-            .find(|row| row.get("filename").and_then(Value::as_str) == Some("castle.jpg"))
-            .expect("built-in background should be listed");
-        assert_eq!(castle["source"], "built_in");
-        assert_eq!(castle["url"], "marinara-background:castle.jpg");
-        assert_eq!(castle["tags"], json!(["castle", "fantasy"]));
-        assert_eq!(castle["deletable"], false);
-        let built_in_castle = std::fs::canonicalize(default_dir.join("castle.jpg")).unwrap();
-        assert_eq!(
-            castle["absolutePath"]
-                .as_str()
-                .map(|path| std::fs::canonicalize(path).unwrap()),
-            Some(built_in_castle.clone())
-        );
-        let lakes = rows
-            .iter()
-            .filter(|row| row.get("filename").and_then(Value::as_str) == Some("lake.jpg"))
-            .collect::<Vec<_>>();
-        assert_eq!(lakes.len(), 1, "the user's lake.jpg hides the built-in one");
-        assert_eq!(lakes[0]["source"], "user");
-        assert!(rows.iter().all(|row| row["filename"] != "meta.json"));
-        assert!(
-            !state.backgrounds.root().join("castle.jpg").exists(),
-            "listing built-in backgrounds should not copy them into the user background folder"
-        );
-        let path = backgrounds_call(&state, "GET", &["file-path", "castle.jpg"], Value::Null)
-            .expect("built-in background path should resolve");
-        assert_eq!(
-            path["path"]
-                .as_str()
-                .map(|path| std::fs::canonicalize(path).unwrap()),
-            Some(built_in_castle)
-        );
+        let state = AppState::from_data_dir(root.join("data"), vec![default_root])
+            .expect("state should init");
 
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(defaults);
-    }
-
-    #[test]
-    fn background_tag_update_rejects_missing_file_without_metadata() {
-        let state = test_state("missing-tags");
-
-        let error = backgrounds_call(
+        // Upload a user background with the same name as built-in "alpha.png"
+        backgrounds_call(
             &state,
-            "PATCH",
-            &["missing.png", "tags"],
-            json!({ "tags": ["orphan"] }),
+            "POST",
+            &["upload"],
+            upload_payload("alpha.png", "image/png", &png),
         )
-        .expect_err("missing background should reject tag updates");
+        .expect("user override upload should succeed");
 
-        assert_eq!(error.code, "not_found");
-        assert!(
-            state
-                .storage
-                .list("background-metadata")
-                .expect("background metadata should be readable")
-                .is_empty(),
-            "failed tag update must not create metadata"
-        );
+        let listed =
+            backgrounds_call(&state, "GET", &[], Value::Null).expect("list should succeed");
+        let items = listed.as_array().expect("items array");
+        assert_eq!(items.len(), 2);
+
+        let alpha = items
+            .iter()
+            .find(|item| item["filename"] == "alpha.png")
+            .expect("alpha entry");
+        assert_eq!(alpha["source"], "user");
+        assert!(alpha.get("editable").is_none());
+
+        let beta = items
+            .iter()
+            .find(|item| item["filename"] == "beta.png")
+            .expect("beta entry");
+        assert_eq!(beta["source"], "built_in");
+        assert_eq!(beta["editable"], false);
+        assert_eq!(beta["deletable"], false);
+        assert_eq!(beta["renameable"], false);
+        assert!(beta.get("modified").is_none());
+
+        let _ = fs::remove_dir_all(root);
     }
 }

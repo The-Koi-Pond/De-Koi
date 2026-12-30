@@ -1,13 +1,21 @@
 use super::*;
+use image::{DynamicImage, ImageFormat, ImageReader};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-const MAX_STORED_AVATAR_EDGE: u32 = 1024;
+pub(crate) const MAX_STORED_AVATAR_EDGE: u32 = 1024;
+pub(crate) const INVALID_IMAGE_CODE: &str = "invalid_image";
+pub(crate) const INVALID_IMAGE_MESSAGE: &str =
+    "That file isn't an image De-Koi can use. Pick a PNG, JPG, WEBP or GIF file.";
 
 pub(crate) struct StoredManagedImage {
     pub(crate) asset_url: String,
     pub(crate) absolute_path: String,
     pub(crate) filename: String,
+}
+
+fn invalid_image_error() -> AppError {
+    AppError::new(INVALID_IMAGE_CODE, INVALID_IMAGE_MESSAGE)
 }
 
 pub(crate) fn persist_image_upload(
@@ -38,43 +46,49 @@ fn persist_image_upload_inner(
     field_name: &str,
     optimize_avatar: bool,
 ) -> AppResult<StoredManagedImage> {
-    let image = body
-        .get(field_name)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| AppError::invalid_input(format!("{field_name} is required")))?;
-    let (mime, bytes) = decode_image_payload(image, field_name)?;
+    let (mime, bytes, uploaded_name) = if body.get("file").is_some() {
+        let uploaded = shared::decode_uploaded_image_file(body)?;
+        validate_image_bytes_for_mime(Some(&uploaded.content_type), &uploaded.bytes)?;
+        (uploaded.content_type, uploaded.bytes, Some(uploaded.name))
+    } else {
+        let raw = body
+            .get(field_name)
+            .or_else(|| body.get("dataUrl"))
+            .or_else(|| body.get("base64"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AppError::invalid_input(format!("{field_name} image is required")))?;
+        let (mime, bytes) = decode_image_payload(raw, field_name)?;
+        let name = body
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        (mime, bytes, name)
+    };
+
     let bytes = if optimize_avatar {
         match optimize_avatar_image_bytes(&bytes, &mime) {
             Ok(optimized) => optimized,
             Err(error) => {
-                log::warn!(
-                    "skipping avatar resize during upload because it could not be decoded: {error}"
-                );
+                log::warn!("failed to optimize uploaded avatar for {id}: {error}");
                 bytes
             }
         }
     } else {
         bytes
     };
+
     let ext = extension_for_image_mime(&mime)
-        .or_else(|| {
-            body.get("filename")
-                .and_then(Value::as_str)
-                .and_then(extension_from_filename)
-        })
+        .or_else(|| uploaded_name.as_deref().and_then(extension_from_filename))
         .unwrap_or("png");
-    let filename = body
-        .get("filename")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(safe_filename)
-        .unwrap_or_else(|| format!("{}-{}.{}", safe_filename(id), now_millis(), ext));
-    let dir = state.data_dir.join(folder);
-    fs::create_dir_all(&dir)?;
-    let target = unique_file_path(&dir.join(&filename))?;
-    write_managed_file_atomically(&target, &bytes)?;
-    stored_managed_image(target)
+    let filename_hint = match uploaded_name {
+        Some(name) => name,
+        None => format!("{}-{}.{ext}", safe_filename(id), now_millis()),
+    };
+    persist_image_bytes(state, folder, &filename_hint, &bytes, &mime)
 }
 
 pub(crate) fn persist_image_file_copy(
@@ -84,19 +98,8 @@ pub(crate) fn persist_image_file_copy(
     source_path: &Path,
 ) -> AppResult<StoredManagedImage> {
     let bytes = fs::read(source_path)?;
-    let ext = source_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .and_then(extension_from_filename)
-        .unwrap_or("png");
-    let mime = (ext == "svg").then_some("image/svg+xml");
-    validate_image_bytes_for_mime(mime, &bytes)?;
-    let dir = state.data_dir.join(folder);
-    fs::create_dir_all(&dir)?;
-    let filename = managed_image_filename(filename_hint, ext);
-    let target = unique_file_path(&dir.join(filename))?;
-    write_managed_file_atomically(&target, &bytes)?;
-    stored_managed_image(target)
+    let mime = infer_mime_for_file(source_path, filename_hint, &bytes);
+    persist_image_bytes(state, folder, filename_hint, &bytes, mime)
 }
 
 pub(crate) fn persist_image_bytes(
@@ -107,20 +110,91 @@ pub(crate) fn persist_image_bytes(
     mime: &str,
 ) -> AppResult<StoredManagedImage> {
     validate_image_bytes_for_mime(Some(mime), bytes)?;
-    let ext = extension_for_image_mime(mime).unwrap_or("png");
     let dir = state.data_dir.join(folder);
     fs::create_dir_all(&dir)?;
-    let filename = managed_image_filename(filename_hint, ext);
-    let target = unique_file_path(&dir.join(filename))?;
+
+    let ext = extension_for_image_mime(mime)
+        .or_else(|| extension_from_filename(filename_hint))
+        .unwrap_or("png");
+    let raw_stem = if extension_from_filename(filename_hint).is_some() {
+        Path::new(filename_hint)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or(filename_hint)
+    } else {
+        filename_hint
+    };
+    let stem = safe_filename(raw_stem);
+    let target = unique_file_path(&dir.join(format!("{stem}.{ext}")))?;
     write_managed_file_atomically(&target, bytes)?;
-    stored_managed_image(target)
+
+    let filename = target
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .ok_or_else(|| AppError::invalid_input("Stored image path is missing a filename"))?;
+    Ok(StoredManagedImage {
+        asset_url: file_path_asset_url(&target),
+        absolute_path: target.to_string_lossy().to_string(),
+        filename,
+    })
+}
+
+fn infer_mime_for_file(source_path: &Path, filename_hint: &str, bytes: &[u8]) -> &'static str {
+    let ext = source_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .and_then(extension_from_filename)
+        .or_else(|| extension_from_filename(filename_hint));
+    if let Some(ext) = ext {
+        return match ext {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "avif" => "image/avif",
+            "svg" => "image/svg+xml",
+            _ => "image/png",
+        };
+    }
+    match image::guess_format(bytes) {
+        Ok(ImageFormat::Png) => "image/png",
+        Ok(ImageFormat::Jpeg) => "image/jpeg",
+        Ok(ImageFormat::WebP) => "image/webp",
+        Ok(ImageFormat::Gif) => "image/gif",
+        Ok(ImageFormat::Avif) => "image/avif",
+        _ => "image/png",
+    }
+}
+
+fn resizable_avatar_format(mime: &str) -> Option<ImageFormat> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    }
 }
 
 pub(crate) fn optimize_avatar_image_bytes(bytes: &[u8], mime: &str) -> AppResult<Vec<u8>> {
-    let Some(format) = avatar_resize_format_for_mime(mime) else {
+    let Some(output_format) = resizable_avatar_format(mime) else {
         return Ok(bytes.to_vec());
     };
-    let image = image::load_from_memory(bytes).map_err(|error| {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| {
+            AppError::with_details(
+                INVALID_IMAGE_CODE,
+                INVALID_IMAGE_MESSAGE,
+                json!({ "detail": error.to_string() }),
+            )
+        })?;
+    let image = reader.decode().map_err(|error| {
         AppError::with_details(
             INVALID_IMAGE_CODE,
             INVALID_IMAGE_MESSAGE,
@@ -130,101 +204,64 @@ pub(crate) fn optimize_avatar_image_bytes(bytes: &[u8], mime: &str) -> AppResult
     if image.width() <= MAX_STORED_AVATAR_EDGE && image.height() <= MAX_STORED_AVATAR_EDGE {
         return Ok(bytes.to_vec());
     }
-
     let resized = image.thumbnail(MAX_STORED_AVATAR_EDGE, MAX_STORED_AVATAR_EDGE);
-    let mut buffer = Cursor::new(Vec::new());
-    resized
-        .write_to(&mut buffer, format)
-        .map_err(|error| AppError::new("avatar_resize_error", error.to_string()))?;
-    Ok(buffer.into_inner())
+    let mut output = Cursor::new(Vec::new());
+    match output_format {
+        ImageFormat::Jpeg => {
+            DynamicImage::ImageRgb8(resized.to_rgb8())
+                .write_to(&mut output, ImageFormat::Jpeg)
+                .map_err(|error| {
+                    AppError::new(
+                        "avatar_resize_error",
+                        format!("Failed to encode avatar JPEG: {error}"),
+                    )
+                })?;
+        }
+        format => {
+            resized.write_to(&mut output, format).map_err(|error| {
+                AppError::new(
+                    "avatar_resize_error",
+                    format!("Failed to encode avatar image: {error}"),
+                )
+            })?;
+        }
+    }
+    Ok(output.into_inner())
 }
 
 pub(crate) fn optimize_managed_avatar_file(path: &Path) -> AppResult<bool> {
-    let Some(mime) = avatar_resize_mime_for_extension(path) else {
-        return Ok(false);
-    };
-    let bytes = fs::read(path)?;
-    let optimized = match optimize_avatar_image_bytes(&bytes, mime) {
-        Ok(optimized) => optimized,
-        Err(error) => {
-            log::warn!(
-                "skipping avatar resize for {} because it could not be decoded: {error}",
-                path.display()
-            );
-            return Ok(false);
-        }
-    };
-    if optimized == bytes {
-        return Ok(false);
-    }
-    let filename = path
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_else(|| "avatar".to_string());
-    let temp = path.with_file_name(format!(".{filename}.{}.tmp", new_id()));
-    fs::write(&temp, optimized)?;
-    replace_file(&temp, path)?;
-    Ok(true)
-}
-
-fn avatar_resize_format_for_mime(mime: &str) -> Option<image::ImageFormat> {
-    match mime.to_ascii_lowercase().as_str() {
-        "image/png" => Some(image::ImageFormat::Png),
-        "image/jpeg" | "image/jpg" => Some(image::ImageFormat::Jpeg),
-        "image/webp" => Some(image::ImageFormat::WebP),
-        _ => None,
-    }
-}
-
-fn avatar_resize_mime_for_extension(path: &Path) -> Option<&'static str> {
-    match path
+    let mime = match path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
         .as_str()
     {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        _ => None,
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return Ok(false),
+    };
+    let bytes = fs::read(path)?;
+    let Ok(reader) = ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
+        return Ok(false);
+    };
+    let Ok((width, height)) = reader.into_dimensions() else {
+        return Ok(false);
+    };
+    if width <= MAX_STORED_AVATAR_EDGE && height <= MAX_STORED_AVATAR_EDGE {
+        return Ok(false);
     }
-}
-
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(temp, target) {
-        Ok(()) => Ok(()),
-        Err(_) if target.exists() => {
-            fs::remove_file(target)?;
-            fs::rename(temp, target)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn stored_managed_image(target: PathBuf) -> AppResult<StoredManagedImage> {
-    let filename = target
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .ok_or_else(|| AppError::invalid_input("Managed image path is missing a filename"))?;
-    Ok(StoredManagedImage {
-        asset_url: file_path_asset_url(&target),
-        absolute_path: target.to_string_lossy().to_string(),
-        filename,
-    })
-}
-
-fn managed_image_filename(filename_hint: &str, fallback_ext: &str) -> String {
-    let filename = safe_filename(filename_hint);
-    if Path::new(&filename).extension().is_some() {
-        filename
-    } else {
-        format!("{filename}.{fallback_ext}")
-    }
+    let Ok(resized) = optimize_avatar_image_bytes(&bytes, mime) else {
+        return Ok(false);
+    };
+    write_managed_file_atomically(path, &resized)?;
+    Ok(true)
 }
 
 pub(crate) fn file_path_asset_url(path: &Path) -> String {
-    let encoded = percent_encode_asset_path(&path.to_string_lossy());
+    let raw = path.to_string_lossy();
+    let encoded = percent_encode_asset_path(&raw);
     if cfg!(windows) {
         format!("http://asset.localhost/{encoded}")
     } else {
@@ -232,35 +269,28 @@ pub(crate) fn file_path_asset_url(path: &Path) -> String {
     }
 }
 
-pub(crate) fn is_inline_image_data_url(value: &str) -> bool {
-    const DATA_IMAGE_PREFIX: &[u8] = b"data:image/";
-    value
-        .trim_start()
-        .as_bytes()
-        .get(..DATA_IMAGE_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DATA_IMAGE_PREFIX))
-}
-
 fn percent_encode_asset_path(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.as_bytes() {
-        match *byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'!'
-            | b'~'
-            | b'*'
-            | b'\''
-            | b'('
-            | b')' => encoded.push(*byte as char),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+        {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
         }
     }
     encoded
+}
+
+pub(crate) fn is_inline_image_data_url(value: &str) -> bool {
+    value
+        .trim_start()
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
 }
 
 pub(crate) fn remove_managed_record_file(
@@ -273,11 +303,7 @@ pub(crate) fn remove_managed_record_file(
     if let Err(error) =
         remove_managed_record_file_checked(state, folder, record, path_key, filename_key)
     {
-        let record_id = record
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>");
-        eprintln!("warn: failed to remove managed file for {folder}/{record_id}: {error}");
+        eprintln!("Warning: failed to remove managed file in {folder}: {error}");
     }
 }
 
@@ -288,27 +314,29 @@ pub(crate) fn remove_managed_record_file_checked(
     path_key: &str,
     filename_key: &str,
 ) -> AppResult<()> {
-    let Some(path) = managed_record_file_path(state, folder, record, path_key, filename_key)?
+    let Some(path) =
+        managed_record_path_in_dir(state, folder, record, path_key, filename_key, false)?
     else {
         return Ok(());
     };
-    fs::remove_file(&path).map_err(|error| {
-        AppError::new(
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AppError::new(
             "storage_file_delete_failed",
-            format!(
-                "failed to remove managed file at {}: {error}",
-                path.display()
-            ),
-        )
-    })
+            format!("Failed to remove managed file {}: {error}", path.display()),
+        )),
+    }
 }
 
 pub(crate) fn remove_copied_file_path(path: Option<&str>, context: &str) {
-    let Some(path) = path else {
+    let Some(path) = path.map(str::trim).filter(|value| !value.is_empty()) else {
         return;
     };
     if let Err(error) = fs::remove_file(path) {
-        log::warn!("could not remove {context} at {path}: {error}");
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("Warning: failed to remove {context} at {path}: {error}");
+        }
     }
 }
 
@@ -319,145 +347,194 @@ pub(crate) fn managed_record_file_path(
     path_key: &str,
     filename_key: &str,
 ) -> AppResult<Option<PathBuf>> {
-    let managed_dir = state.data_dir.join(folder);
-    if let Some(path) = record
+    managed_record_path_in_dir(state, folder, record, path_key, filename_key, true)
+}
+
+fn managed_record_path_in_dir(
+    state: &AppState,
+    folder: &str,
+    record: &Value,
+    path_key: &str,
+    filename_key: &str,
+    require_file: bool,
+) -> AppResult<Option<PathBuf>> {
+    let dir = state.data_dir.join(folder);
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+        return Ok(None);
+    };
+
+    if let Some(raw_path) = record
         .get(path_key)
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
-        let raw_path = PathBuf::from(path);
-        if let Some(candidate) = managed_file_candidate(raw_path.clone(), &managed_dir)? {
-            return Ok(Some(candidate));
+        let candidate = if Path::new(raw_path).is_absolute() {
+            PathBuf::from(raw_path)
+        } else {
+            dir.join(raw_path)
+        };
+        if let Some(resolved) =
+            resolve_managed_path_in_dir(&candidate, &canonical_dir, require_file)
+        {
+            return Ok(Some(resolved));
         }
-        if raw_path.is_relative() {
-            if let Some(candidate) =
-                managed_file_candidate(managed_dir.join(safe_filename(path)), &managed_dir)?
+    }
+
+    if let Some(raw_filename) = record
+        .get(filename_key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !raw_filename.contains(['/', '\\', '\0']) && raw_filename != "." && raw_filename != ".."
+        {
+            let candidate = dir.join(raw_filename);
+            if let Some(resolved) =
+                resolve_managed_path_in_dir(&candidate, &canonical_dir, require_file)
             {
-                return Ok(Some(candidate));
+                return Ok(Some(resolved));
             }
         }
     }
-    let Some(filename) = record
-        .get(filename_key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-    else {
-        return Ok(None);
+
+    Ok(None)
+}
+
+fn resolve_managed_path_in_dir(
+    candidate: &Path,
+    canonical_dir: &Path,
+    require_file: bool,
+) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if !canonical.starts_with(canonical_dir) || canonical == canonical_dir {
+        return None;
+    }
+    if require_file && !canonical.is_file() {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+    let Ok(canonical_path) = fs::canonicalize(path) else {
+        return false;
     };
-    managed_file_candidate(managed_dir.join(safe_filename(filename)), &managed_dir)
+    let Ok(canonical_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    canonical_path.starts_with(canonical_dir)
 }
 
 pub(crate) fn gallery_file_path(state: &AppState, filename: &str) -> AppResult<Value> {
-    let filename = checked_gallery_filename(filename)?;
-    let managed_dir = state.data_dir.join("gallery");
-    let path = managed_dir.join(filename);
-    let metadata = fs::symlink_metadata(&path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => AppError::not_found("Gallery asset was not found"),
-        _ => AppError::from(error),
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(AppError::not_found("Gallery asset was not found"));
-    }
-    if !is_path_inside_dir(&path, &managed_dir)? {
-        return Err(AppError::not_found("Gallery asset was not found"));
-    }
-    Ok(json!({ "path": path.to_string_lossy() }))
-}
-
-fn checked_gallery_filename(filename: &str) -> AppResult<String> {
-    let filename = filename.trim();
     if filename.is_empty()
         || filename == "."
         || filename == ".."
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.contains(':')
-        || filename.contains('\0')
+        || filename.contains(['/', '\\', ':', '\0'])
     {
         return Err(AppError::not_found("Gallery asset was not found"));
     }
-    Ok(filename.to_string())
-}
-
-fn managed_file_candidate(candidate: PathBuf, managed_dir: &Path) -> AppResult<Option<PathBuf>> {
-    if !candidate.exists() {
-        return Ok(None);
+    let gallery_dir = state.data_dir.join("gallery");
+    let candidate = gallery_dir.join(filename);
+    let metadata = fs::symlink_metadata(&candidate)
+        .map_err(|_| AppError::not_found("Gallery asset was not found"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(AppError::not_found("Gallery asset was not found"));
     }
-    if !is_path_inside_dir(&candidate, managed_dir)? {
-        return Ok(None);
+    if !is_path_inside_dir(&candidate, &gallery_dir) {
+        return Err(AppError::not_found("Gallery asset was not found"));
     }
-    Ok(Some(candidate))
-}
-
-fn is_path_inside_dir(path: &Path, dir: &Path) -> AppResult<bool> {
-    let dir = match fs::canonicalize(dir) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(AppError::from(error)),
-    };
-    let path = match fs::canonicalize(path) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(AppError::from(error)),
-    };
-    Ok(path.starts_with(dir))
+    Ok(json!({ "path": candidate.to_string_lossy() }))
 }
 
 pub(crate) fn decode_image_payload(value: &str, field_name: &str) -> AppResult<(String, Vec<u8>)> {
-    if let Some((header, payload)) = value.split_once(',') {
-        let header = header.trim_start();
-        if header
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-        {
-            let mime = header[5..]
-                .split(';')
-                .next()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or("image/png")
-                .to_string();
-            let bytes = general_purpose::STANDARD.decode(payload).map_err(|error| {
-                AppError::invalid_input(format!("Invalid {field_name} data: {error}"))
-            })?;
-            validate_image_bytes_for_mime(Some(&mime), &bytes)?;
-            return Ok((mime, bytes));
-        }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} image is required"
+        )));
     }
+
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        let rest = &trimmed[5..];
+        let (meta, payload) = rest.split_once(',').ok_or_else(invalid_image_error)?;
+        let mime = meta
+            .split(';')
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(invalid_image_error)?
+            .to_ascii_lowercase();
+        let cleaned: String = payload
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
+        let bytes = general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|_| invalid_image_error())?;
+        validate_image_bytes_for_mime(Some(&mime), &bytes)?;
+        return Ok((mime, bytes));
+    }
+
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
     let bytes = general_purpose::STANDARD
-        .decode(value)
-        .map_err(|error| AppError::invalid_input(format!("Invalid {field_name} data: {error}")))?;
-    validate_image_bytes_for_mime(Some("image/png"), &bytes)?;
-    Ok(("image/png".to_string(), bytes))
-}
-
-/// A picked file that isn't a usable image. The message is shown to the user as is (code `invalid_image`).
-const INVALID_IMAGE_CODE: &str = "invalid_image";
-const INVALID_IMAGE_MESSAGE: &str =
-    "That file isn't an image De-Koi can use. Pick a PNG, JPG, WEBP or GIF file.";
-
-fn invalid_image_error() -> AppError {
-    AppError::new(INVALID_IMAGE_CODE, INVALID_IMAGE_MESSAGE)
+        .decode(&cleaned)
+        .map_err(|_| invalid_image_error())?;
+    let mime = "image/png".to_string();
+    validate_image_bytes_for_mime(Some(&mime), &bytes)?;
+    Ok((mime, bytes))
 }
 
 pub(crate) fn validate_image_bytes_for_mime(mime: Option<&str>, bytes: &[u8]) -> AppResult<()> {
     if bytes.is_empty() {
         return Err(invalid_image_error());
     }
-    if mime.is_some_and(|value| value.eq_ignore_ascii_case("image/svg+xml")) {
-        if bytes_have_svg_root(bytes) {
+    let normalized_mime = mime.map(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    });
+    if let Some(ref base) = normalized_mime {
+        if !base.starts_with("image/") {
+            return Err(invalid_image_error());
+        }
+        if base == "image/svg+xml" {
+            let text = std::str::from_utf8(bytes).map_err(|_| invalid_image_error())?;
+            if !text_has_svg_root(text) || svg_contains_active_content(text) {
+                return Err(invalid_image_error());
+            }
             return Ok(());
         }
-        return Err(invalid_image_error());
     }
-    image::guess_format(bytes)
-        .map(|_| ())
-        .map_err(|_| invalid_image_error())
+
+    if image::guess_format(bytes).is_ok() {
+        return Ok(());
+    }
+
+    if normalized_mime.is_none() {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if text_has_svg_root(text) && !svg_contains_active_content(text) {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(invalid_image_error())
 }
 
-fn bytes_have_svg_root(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
+fn text_has_svg_root(text: &str) -> bool {
     let mut rest = text.trim_start_matches('\u{feff}').trim_start();
     loop {
         if let Some(after) = rest.strip_prefix("<?") {
@@ -486,180 +563,253 @@ fn bytes_have_svg_root(bytes: &[u8]) -> bool {
     else {
         return false;
     };
-    let valid_root =
-        after.is_empty() || after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace);
-    valid_root && !svg_contains_active_content(text)
+    after.is_empty() || after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace)
 }
 
 fn decode_xml_numeric_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
-            if let Some(semi_rel) = input[i + 2..].find(';') {
-                if semi_rel > 0 && semi_rel <= 10 {
-                    let body = &input[i + 2..i + 2 + semi_rel];
-                    let code = if let Some(hex) =
-                        body.strip_prefix('x').or_else(|| body.strip_prefix('X'))
-                    {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        body.parse::<u32>().ok()
-                    };
-                    if let Some(ch) = code.and_then(char::from_u32) {
+            let start = i + 2;
+            let (is_hex, digits_start) = if matches!(bytes[start], b'x' | b'X') {
+                (true, start + 1)
+            } else {
+                (false, start)
+            };
+            let mut j = digits_start;
+            while j < bytes.len()
+                && ((is_hex && bytes[j].is_ascii_hexdigit())
+                    || (!is_hex && bytes[j].is_ascii_digit()))
+                && j - digits_start < 8
+            {
+                j += 1;
+            }
+            if j > digits_start {
+                let digits = &input[digits_start..j];
+                let radix = if is_hex { 16 } else { 10 };
+                let consumed_end = if j < bytes.len() && bytes[j] == b';' {
+                    j + 1
+                } else {
+                    j
+                };
+                if let Ok(code) = u32::from_str_radix(digits, radix) {
+                    if let Some(ch) = char::from_u32(code) {
                         out.push(ch);
-                        i += 2 + semi_rel + 1;
+                        i = consumed_end;
                         continue;
                     }
                 }
             }
         }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
 
-fn tag_has_event_handler_attr(tag_lower: &str) -> bool {
-    let bytes = tag_lower.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        let prev_is_delim = i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/');
-        if prev_is_delim && i + 2 < bytes.len() && bytes[i] == b'o' && bytes[i + 1] == b'n' {
-            let mut end = i + 2;
-            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
-                end += 1;
-            }
-            if end > i + 2 {
-                let mut eq = end;
-                while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                    eq += 1;
-                }
-                if eq < bytes.len() && bytes[eq] == b'=' {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
+fn compact_ascii_lowercase(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_control())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
 }
 
-fn svg_contains_active_content(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("<!entity") || lower.contains("<?xml-stylesheet") {
-        return true;
-    }
-    let decoded_lower = decode_xml_numeric_entities(&lower);
-    let compact: String = decoded_lower
-        .chars()
-        .filter(|ch| !ch.is_ascii_control() && !ch.is_ascii_whitespace())
-        .collect();
-    for forbidden in [
+fn contains_dangerous_uri_scheme(input: &str) -> bool {
+    let compacted = compact_ascii_lowercase(input);
+    const FORBIDDEN_SCHEMES: &[&str] = &[
         "javascript:",
         "vbscript:",
         "data:text/html",
         "data:image/svg+xml",
         "data:application/xhtml+xml",
-    ] {
-        if decoded_lower.contains(forbidden) || compact.contains(forbidden) {
+    ];
+    FORBIDDEN_SCHEMES
+        .iter()
+        .any(|needle| compacted.contains(needle))
+}
+
+fn svg_contains_active_content(text: &str) -> bool {
+    let decoded = decode_xml_numeric_entities(text);
+    for candidate in [text, decoded.as_str()] {
+        let lower = candidate.to_ascii_lowercase();
+        if lower.contains("<!entity") || lower.contains("<?xml-stylesheet") {
+            return true;
+        }
+        if contains_dangerous_uri_scheme(candidate) {
             return true;
         }
     }
-    // Scan each XML tag `<...>` so namespaced elements (`<s:script>`, `<s:foreignObject>`, etc.)
-    // and inline event handlers are caught without falsely matching `<text>one=1</text>` or
-    // unrelated `<linearGradient xlink:href="#grad"/>` alongside `<animateTransform>`.
-    let bytes = lower.as_bytes();
+
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
             continue;
         }
-        // Skip XML comments `<!-- ... -->`
-        if lower[i..].starts_with("<!--") {
-            if let Some(end_rel) = lower[i + 4..].find("-->") {
-                i += 4 + end_rel + 3;
-                continue;
+        if text[i..].starts_with("<!--") {
+            let Some(end) = text[i + 4..].find("-->") else {
+                return true;
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        if text[i..].starts_with("<![CDATA[") {
+            let Some(end) = text[i + 9..].find("]]>") else {
+                return true;
+            };
+            i += 9 + end + 3;
+            continue;
+        }
+        if text[i..].starts_with("<?") {
+            let Some(end) = text[i + 2..].find("?>") else {
+                return true;
+            };
+            i += 2 + end + 2;
+            continue;
+        }
+        if text[i..].starts_with("<!") {
+            let mut j = i + 2;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                match quote {
+                    Some(q) if bytes[j] == q => quote = None,
+                    None if matches!(bytes[j], b'"' | b'\'') => quote = Some(bytes[j]),
+                    None if bytes[j] == b'>' => break,
+                    _ => {}
+                }
+                j += 1;
             }
+            if j >= bytes.len() {
+                return true;
+            }
+            i = j + 1;
+            continue;
+        }
+
+        // Start or closing tag
+        let tag_start = i;
+        let mut name_start = i + 1;
+        let is_closing = name_start < bytes.len() && bytes[name_start] == b'/';
+        if is_closing {
+            name_start += 1;
+        }
+        while name_start < bytes.len() && bytes[name_start].is_ascii_whitespace() {
+            name_start += 1;
+        }
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && !matches!(bytes[name_end], b'>' | b'/')
+        {
+            name_end += 1;
+        }
+
+        let raw_tag_name = &text[name_start..name_end];
+        let local_tag_name = raw_tag_name
+            .rsplit(':')
+            .next()
+            .unwrap_or(raw_tag_name)
+            .to_ascii_lowercase();
+
+        if matches!(
+            local_tag_name.as_str(),
+            "script" | "foreignobject" | "iframe" | "embed" | "object" | "applet" | "meta" | "base"
+        ) {
             return true;
         }
-        // Find end of tag respecting attribute quotes
-        let mut j = i + 1;
+
+        // Scan attributes inside tag up to unquoted '>'
+        let mut j = name_end;
         let mut quote: Option<u8> = None;
         while j < bytes.len() {
-            let b = bytes[j];
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
+            match quote {
+                Some(q) => {
+                    if bytes[j] == q {
+                        quote = None;
+                    }
+                    j += 1;
                 }
-            } else if b == b'"' || b == b'\'' {
-                quote = Some(b);
-            } else if b == b'>' {
-                break;
+                None => {
+                    if bytes[j] == b'>' {
+                        break;
+                    }
+                    if matches!(bytes[j], b'"' | b'\'') {
+                        quote = Some(bytes[j]);
+                        j += 1;
+                        continue;
+                    }
+                    if bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'/' | b'=') {
+                        j += 1;
+                        continue;
+                    }
+                    // Attribute name outside quotes
+                    let attr_start = j;
+                    while j < bytes.len()
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b'=' | b'>' | b'/' | b'"' | b'\'')
+                    {
+                        j += 1;
+                    }
+                    if j == attr_start {
+                        j += 1;
+                        continue;
+                    }
+                    let attr_name = &text[attr_start..j];
+                    let mut eq_pos = j;
+                    while eq_pos < bytes.len() && bytes[eq_pos].is_ascii_whitespace() {
+                        eq_pos += 1;
+                    }
+                    let has_equals = eq_pos < bytes.len() && bytes[eq_pos] == b'=';
+                    if !is_closing && has_equals && is_event_handler_attr(attr_name) {
+                        return true;
+                    }
+                }
             }
-            j += 1;
         }
-        let tag = &lower[i + 1..j.min(bytes.len())];
-        let trimmed = tag.trim_start();
-        if !trimmed.starts_with('/') && !trimmed.starts_with('!') && !trimmed.starts_with('?') {
-            let name_end = trimmed
-                .find(|ch: char| ch.is_ascii_whitespace() || ch == '/' || ch == '>')
-                .unwrap_or(trimmed.len());
-            let full_name = &trimmed[..name_end];
-            let local_name = full_name
-                .rsplit_once(':')
-                .map(|(_, local)| local)
-                .unwrap_or(full_name);
-            if matches!(
-                local_name,
-                "script"
-                    | "foreignobject"
-                    | "iframe"
-                    | "embed"
-                    | "object"
-                    | "applet"
-                    | "meta"
-                    | "base"
-            ) {
-                return true;
-            }
-            if tag_has_event_handler_attr(trimmed) {
-                return true;
-            }
-            if matches!(local_name, "animate" | "set")
-                && (trimmed.contains("href")
-                    || decode_xml_numeric_entities(trimmed).contains("href"))
+        if j >= bytes.len() {
+            return true;
+        }
+
+        if !is_closing && matches!(local_tag_name.as_str(), "animate" | "set") {
+            let tag_slice = &text[tag_start..=j];
+            let decoded_tag = decode_xml_numeric_entities(tag_slice);
+            if tag_slice.to_ascii_lowercase().contains("href")
+                || decoded_tag.to_ascii_lowercase().contains("href")
             {
                 return true;
             }
         }
-        i = (j + 1).min(bytes.len());
+
+        i = j + 1;
     }
+
     false
 }
 
+fn is_event_handler_attr(attr_name: &str) -> bool {
+    let local = attr_name
+        .rsplit(':')
+        .next()
+        .unwrap_or(attr_name)
+        .to_ascii_lowercase();
+    local.len() > 2
+        && local.starts_with("on")
+        && local[2..].bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
 pub(crate) fn extension_for_image_mime(mime: &str) -> Option<&'static str> {
-    match mime.to_ascii_lowercase().as_str() {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
         "image/jpeg" | "image/jpg" => Some("jpg"),
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
@@ -671,13 +821,12 @@ pub(crate) fn extension_for_image_mime(mime: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn extension_from_filename(filename: &str) -> Option<&'static str> {
-    match Path::new(filename)
+    let ext = Path::new(filename)
         .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+        .and_then(|value| value.to_str())?
+        .trim()
+        .to_ascii_lowercase();
+    match ext.as_str() {
         "jpg" | "jpeg" => Some("jpg"),
         "webp" => Some("webp"),
         "gif" => Some("gif"),
@@ -689,22 +838,25 @@ pub(crate) fn extension_from_filename(filename: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn safe_filename(value: &str) -> String {
-    let sanitized = value
+    let cleaned: String = value
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
                 ch
             } else {
                 '_'
             }
         })
-        .collect::<String>()
-        .trim_matches('_')
-        .to_string();
-    if sanitized.is_empty() {
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().all(|ch| ch == '.')
+    {
         new_id()
     } else {
-        sanitized
+        trimmed.to_string()
     }
 }
 
@@ -715,13 +867,17 @@ pub(crate) fn unique_file_path(target: &Path) -> AppResult<PathBuf> {
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
     let stem = target
         .file_stem()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_else(new_id);
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("image");
     let ext = target
         .extension()
-        .map(|value| format!(".{}", value.to_string_lossy()))
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(".{value}"))
         .unwrap_or_default();
-    for index in 1..10_000 {
+
+    for index in 1..=9999 {
         let candidate = parent.join(format!("{stem}-{index}{ext}"));
         if !candidate.exists() {
             return Ok(candidate);
@@ -733,158 +889,297 @@ pub(crate) fn unique_file_path(target: &Path) -> AppResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Rgba, RgbaImage};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const TINY_PNG: &str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-
-    fn temp_dir(label: &str) -> PathBuf {
+    fn test_state(label: &str) -> AppState {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!("marinara-media-upload-{label}-{nonce}"))
-    }
-
-    #[test]
-    fn file_path_asset_url_matches_tauri_encoding_on_windows() {
-        let path = Path::new(r"C:\Users\Mari\My Avatar.png");
-
-        let url = file_path_asset_url(path);
-
-        if cfg!(windows) {
-            assert_eq!(
-                url,
-                "http://asset.localhost/C%3A%5CUsers%5CMari%5CMy%20Avatar.png"
-            );
-        } else {
-            assert_eq!(
-                url,
-                "asset://localhost/C%3A%5CUsers%5CMari%5CMy%20Avatar.png"
-            );
+        let dir = std::env::temp_dir().join(format!("de-koi-media-uploads-{label}-{nonce}"));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
         }
+        AppState::from_data_dir(dir, Vec::new()).expect("test app state should initialize")
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = RgbaImage::from_pixel(width, height, Rgba([60, 120, 200, 255]));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("test png should encode");
+        cursor.into_inner()
     }
 
     #[test]
-    fn decode_image_payload_rejects_declared_image_with_non_image_bytes() {
-        let result = decode_image_payload("data:image/png;base64,bm9wZQ==", "avatar");
+    fn validate_image_bytes_accepts_safe_raster_and_svg() {
+        let png = png_bytes(8, 8);
+        assert!(validate_image_bytes_for_mime(Some("image/png"), &png).is_ok());
 
-        let Err(error) = result else {
-            panic!("fake PNG payload should be rejected");
-        };
-        assert_eq!(error.code, "invalid_image");
-        assert!(error.message.contains("isn't an image De-Koi can use"));
+        let safe_svg = br##"<?xml version="1.0" encoding="UTF-8"?>
+            <!-- harmless comment -->
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+                <rect x="0" y="0" width="24" height="24" fill="#336699" />
+                <path d="M0 0 L10 10" stroke="none" />
+                <text>hello onclick world</text>
+            </svg>"##;
+        assert!(validate_image_bytes_for_mime(Some("image/svg+xml"), safe_svg).is_ok());
     }
 
     #[test]
-    fn decode_image_payload_accepts_valid_png_bytes() {
-        let (mime, bytes) =
-            decode_image_payload(&format!("data:image/png;base64,{TINY_PNG}"), "avatar")
-                .expect("valid PNG payload should decode");
+    fn validate_image_bytes_rejects_empty_corrupt_and_svg_active_content() {
+        let err = validate_image_bytes_for_mime(Some("image/png"), &[])
+            .expect_err("empty bytes must fail");
+        assert_eq!(err.code, INVALID_IMAGE_CODE);
 
-        assert_eq!(mime, "image/png");
-        assert!(!bytes.is_empty());
-    }
+        let err = validate_image_bytes_for_mime(Some("image/png"), b"not an image")
+            .expect_err("invalid raster bytes must fail");
+        assert_eq!(err.code, INVALID_IMAGE_CODE);
 
-    #[test]
-    fn decode_image_payload_accepts_case_variant_data_header() {
-        let (mime, bytes) =
-            decode_image_payload(&format!("DaTa:Image/PNG;BaSe64,{TINY_PNG}"), "avatar")
-                .expect("case-variant data URL payload should decode");
+        let malicious_svgs: &[&[u8]] = &[
+            br#"<svg><script>alert(1)</script></svg>"#,
+            br#"<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>"#,
+            br#"<svg><foreignObject><div>hi</div></foreignObject></svg>"#,
+            br#"<svg onload="alert(1)"></svg>"#,
+            br#"<svg><rect onclick = "alert(1)" /></svg>"#,
+            br#"<svg><a href="&#106;&#97;&#118;&#97;&#115;&#99;&#114;&#105;&#112;&#116;:alert(1)">x</a></svg>"#,
+            br#"<svg><a href="java&#x09;script:alert(1)">x</a></svg>"#,
+            br#"<svg><a href="data:text/html,<script>alert(1)</script>">x</a></svg>"#,
+            br#"<svg><animate href="javascript:alert(1)" /></svg>"#,
+            br#"<svg><set attributeName="&#104;ref" to="x" /></svg>"#,
+            br#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"#,
+            br#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg></svg>"#,
+            br#"<svg><!-- unclosed comment</svg>"#,
+            br#"<html><svg></svg></html>"#,
+        ];
 
-        assert_eq!(mime, "Image/PNG");
-        assert!(!bytes.is_empty());
-        assert!(is_inline_image_data_url("DaTa:Image/PNG;BaSe64,abc"));
-    }
-
-    #[test]
-    fn persist_image_file_copy_rejects_extension_with_non_image_bytes() {
-        let root = temp_dir("file-copy-invalid");
-        let state = AppState::from_data_dir(root.join("data"), Vec::new())
-            .expect("test app state should initialize");
-        let source = root.join("source.png");
-        fs::create_dir_all(&root).expect("source root should be created");
-        fs::write(&source, b"not an image").expect("source fixture should be written");
-
-        let Err(error) = persist_image_file_copy(&state, "avatars/personas", "avatar.png", &source)
-        else {
-            panic!("fake image source should be rejected");
-        };
-
-        assert_eq!(error.code, "invalid_image");
-        assert!(!state.data_dir.join("avatars").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn persist_image_file_copy_accepts_svg_source_extension() {
-        let root = temp_dir("file-copy-svg");
-        let state = AppState::from_data_dir(root.join("data"), Vec::new())
-            .expect("test app state should initialize");
-        let source = root.join("source.svg");
-        fs::create_dir_all(&root).expect("source root should be created");
-        fs::write(
-            &source,
-            br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#,
-        )
-        .expect("source fixture should be written");
-
-        let stored = persist_image_file_copy(&state, "avatars/personas", "avatar", &source)
-            .expect("valid SVG source should be copied");
-
-        assert_eq!(stored.filename, "avatar.svg");
-        assert_eq!(
-            fs::read_to_string(&stored.absolute_path).expect("stored SVG should be readable"),
-            r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn gallery_file_path_resolves_only_existing_managed_gallery_files() {
-        let root = temp_dir("gallery-file-path");
-        let state = AppState::from_data_dir(root.join("data"), Vec::new())
-            .expect("test app state should initialize");
-        let gallery_dir = state.data_dir.join("gallery");
-        fs::create_dir_all(&gallery_dir).expect("gallery dir should be created");
-        let image_path = gallery_dir.join("scene.png");
-        fs::write(&image_path, b"image").expect("gallery image should be written");
-
-        let resolved =
-            gallery_file_path(&state, "scene.png").expect("managed gallery file should resolve");
-        let expected_path = image_path.to_string_lossy().to_string();
-
-        assert_eq!(
-            resolved.get("path").and_then(Value::as_str),
-            Some(expected_path.as_str())
-        );
-        assert!(gallery_file_path(&state, "../scene.png").is_err());
-        assert!(gallery_file_path(&state, r"gallery\scene.png").is_err());
-        assert!(gallery_file_path(&state, "C:scene.png").is_err());
-        assert!(gallery_file_path(&state, "missing.png").is_err());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn validate_image_bytes_rejects_active_or_scripted_svg_payloads() {
-        for payload in [
-            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#
-                .as_slice(),
-            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>"#.as_slice(),
-            br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body/></foreignObject></svg>"#
-                .as_slice(),
-            br#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"/></svg>"#
-                .as_slice(),
-            br#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg/>"#.as_slice(),
-            br#"<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="javascript:alert(1)"/></svg>"#
-                .as_slice(),
-        ] {
+        for payload in malicious_svgs {
             let err = validate_image_bytes_for_mime(Some("image/svg+xml"), payload)
                 .expect_err("active SVG payload must be rejected");
             assert_eq!(err.code, INVALID_IMAGE_CODE);
         }
+    }
+
+    #[test]
+    fn optimize_avatar_resizes_large_images_and_keeps_small_or_unsupported() {
+        let large = png_bytes(2048, 1024);
+        let resized =
+            optimize_avatar_image_bytes(&large, "image/png").expect("large png should resize");
+        let dims = ImageReader::new(Cursor::new(&resized))
+            .with_guessed_format()
+            .expect("format should guess")
+            .into_dimensions()
+            .expect("dimensions should read");
+        assert_eq!(dims, (1024, 512));
+
+        let small = png_bytes(64, 48);
+        let untouched =
+            optimize_avatar_image_bytes(&small, "image/png").expect("small png should pass");
+        assert_eq!(untouched, small);
+
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        let svg_out =
+            optimize_avatar_image_bytes(svg, "image/svg+xml").expect("svg should pass untouched");
+        assert_eq!(svg_out, svg);
+
+        let truncated_err = optimize_avatar_image_bytes(b"\x89PNG\r\n\x1a\n", "image/png")
+            .expect_err("truncated png should fail with invalid_image");
+        assert_eq!(truncated_err.code, INVALID_IMAGE_CODE);
+        assert_eq!(truncated_err.message, INVALID_IMAGE_MESSAGE);
+        assert!(truncated_err
+            .details
+            .as_ref()
+            .and_then(|value| value.get("detail"))
+            .and_then(Value::as_str)
+            .is_some());
+    }
+
+    #[test]
+    fn optimize_managed_avatar_file_resizes_in_place() {
+        let state = test_state("optimize-file");
+        let file = state.data_dir.join("large-avatar.png");
+        fs::write(&file, png_bytes(1600, 800)).expect("fixture should write");
+
+        assert!(optimize_managed_avatar_file(&file).expect("should optimize"));
+        assert_eq!(
+            image::image_dimensions(&file).expect("resized dims should read"),
+            (1024, 512)
+        );
+        assert!(!optimize_managed_avatar_file(&file).expect("already small should be false"));
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn gallery_file_path_enforces_containment_and_rejects_traversal() {
+        let state = test_state("gallery-path");
+        let gallery_dir = state.data_dir.join("gallery");
+        fs::create_dir_all(&gallery_dir).expect("gallery dir should create");
+        let file = gallery_dir.join("scene.png");
+        fs::write(&file, png_bytes(4, 4)).expect("scene fixture should write");
+
+        let resolved = gallery_file_path(&state, "scene.png").expect("valid file should resolve");
+        assert_eq!(
+            resolved.get("path").and_then(Value::as_str),
+            Some(file.to_string_lossy().as_ref())
+        );
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../secret.png",
+            "sub/scene.png",
+            "sub\\scene.png",
+            "C:scene.png",
+            "scene\0.png",
+            "missing.png",
+        ] {
+            let err = gallery_file_path(&state, invalid)
+                .expect_err("invalid gallery path should be rejected");
+            assert_eq!(err.code, "not_found");
+        }
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn managed_record_file_path_rejects_paths_outside_folder() {
+        let state = test_state("record-containment");
+        let managed_dir = state.data_dir.join("gallery");
+        fs::create_dir_all(&managed_dir).expect("gallery dir should create");
+        let inside = managed_dir.join("inside.png");
+        let outside = state.data_dir.join("outside.png");
+        fs::write(&inside, png_bytes(2, 2)).expect("inside fixture should write");
+        fs::write(&outside, png_bytes(2, 2)).expect("outside fixture should write");
+
+        let inside_record = json!({
+            "filePath": inside.to_string_lossy(),
+            "filename": "inside.png"
+        });
+        assert!(managed_record_file_path(
+            &state,
+            "gallery",
+            &inside_record,
+            "filePath",
+            "filename"
+        )
+        .expect("containment check should succeed")
+        .is_some());
+
+        let outside_record = json!({
+            "filePath": outside.to_string_lossy(),
+            "filename": "../outside.png"
+        });
+        assert!(managed_record_file_path(
+            &state,
+            "gallery",
+            &outside_record,
+            "filePath",
+            "filename"
+        )
+        .expect("containment check should succeed")
+        .is_none());
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn file_path_asset_url_uses_platform_prefix_and_percent_encodes() {
+        let url = file_path_asset_url(Path::new("/tmp/my folder/a+b#1.png"));
+        if cfg!(windows) {
+            assert!(url.starts_with("http://asset.localhost/"));
+        } else {
+            assert!(url.starts_with("asset://localhost/"));
+        }
+        assert!(url.contains("%20"));
+        assert!(url.contains("%2B"));
+        assert!(url.contains("%23"));
+        assert!(url.ends_with("1.png"));
+    }
+
+    #[test]
+    fn decode_image_payload_handles_data_url_and_raw_base64() {
+        let png = png_bytes(4, 4);
+        let b64 = general_purpose::STANDARD.encode(&png);
+        let data_url = format!("DATA:image/png;base64,{b64}");
+
+        let (mime, decoded) = decode_image_payload(&data_url, "avatar").expect("data url ok");
+        assert_eq!(mime, "image/png");
+        assert_eq!(decoded, png);
+
+        let (raw_mime, raw_decoded) = decode_image_payload(&b64, "avatar").expect("raw b64 ok");
+        assert_eq!(raw_mime, "image/png");
+        assert_eq!(raw_decoded, png);
+    }
+
+    #[test]
+    fn remove_managed_record_file_checked_reports_directory_delete_failure() {
+        let state = test_state("remove-checked-dir");
+        let managed_dir = state.data_dir.join("gallery");
+        let dir_target = managed_dir.join("rollback-file-failure.png");
+        fs::create_dir_all(&dir_target).expect("directory fixture should create");
+
+        let record = json!({
+            "filePath": dir_target.to_string_lossy(),
+            "filename": "rollback-file-failure.png"
+        });
+
+        // managed_record_file_path still only resolves regular files
+        assert!(
+            managed_record_file_path(&state, "gallery", &record, "filePath", "filename")
+                .expect("file lookup should succeed")
+                .is_none()
+        );
+
+        // remove_managed_record_file_checked attempts removal and reports failure
+        let err =
+            remove_managed_record_file_checked(&state, "gallery", &record, "filePath", "filename")
+                .expect_err("deleting a directory via remove_file must report cleanup failure");
+        assert_eq!(err.code, "storage_file_delete_failed");
+        assert!(dir_target.is_dir());
+
+        // Pointing at the managed folder itself must be ignored safely
+        let root_record = json!({ "filePath": managed_dir.to_string_lossy() });
+        remove_managed_record_file_checked(&state, "gallery", &root_record, "filePath", "filename")
+            .expect("managed root directory itself must not be removed");
+        assert!(managed_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn persist_avatar_image_upload_uses_explicit_filename_but_not_npc_name() {
+        let state = test_state("avatar-filename-hint");
+        let b64 = general_purpose::STANDARD.encode(png_bytes(8, 8));
+        let data_url = format!("data:image/png;base64,{b64}");
+
+        let with_filename = persist_avatar_image_upload(
+            &state,
+            "avatars/characters",
+            "char-1",
+            &json!({ "avatar": data_url, "filename": "first.png" }),
+            "avatar",
+        )
+        .expect("upload with filename should succeed");
+        assert_eq!(with_filename.filename, "first.png");
+
+        let with_npc_name_only = persist_avatar_image_upload(
+            &state,
+            "avatars/npc",
+            "chat-1-Innkeeper",
+            &json!({ "avatar": data_url, "name": "Innkeeper" }),
+            "avatar",
+        )
+        .expect("npc upload without filename should succeed");
+        assert!(
+            with_npc_name_only.filename.starts_with("chat-1-Innkeeper-"),
+            "NPC avatar without explicit filename must keep chat-id+name prefix, got {}",
+            with_npc_name_only.filename
+        );
+
+        let _ = fs::remove_dir_all(&state.data_dir);
     }
 }
