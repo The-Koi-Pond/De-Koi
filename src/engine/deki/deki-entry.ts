@@ -1,4 +1,7 @@
+import type { NormalizedTokenUsage } from "../contracts/types/chat";
+import type { CampaignFocus, CampaignHeat, CampaignLength } from "../contracts/types/roleplay-campaign";
 import { isRecord } from "../shared/value-readers";
+
 export type DekiWorkspaceToolName =
   | "read"
   | "grep"
@@ -19,73 +22,50 @@ export type DekiWorkspaceToolName =
   | "edit_file"
   | "edit_memory";
 
+export const DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT = 200;
+
 export type DekiChatAccessMode = "conversation" | "roleplay";
 
 export type DekiChatAccessScope =
-  | {
-      type: "specific_chats";
-      chatIds: string[];
-    }
-  | {
-      type: "character";
-      characterId?: string | null;
-      characterName?: string | null;
-    }
-  | {
-      type: "latest_character";
-      characterId?: string | null;
-      characterName?: string | null;
-    }
-  | {
-      type: "mode";
-      modes: DekiChatAccessMode[];
-    };
+  | { type: "specific_chats"; chatIds: string[] }
+  | { type: "character"; characterId?: string | null; characterName?: string | null }
+  | { type: "latest_character"; characterId?: string | null; characterName?: string | null }
+  | { type: "mode"; modes: DekiChatAccessMode[] };
 
 export type DekiChatAccessWindow = {
   messageCount?: number | null;
 };
 
-export const DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT = 200;
-
 export type DekiChatAccessGrant = {
   id: string;
-  actionMessageId: string;
+  actionMessageId?: string | null;
   scope: DekiChatAccessScope;
-  window: DekiChatAccessWindow;
+  window: { messageCount: number };
   grantedAt: string;
   expiresAt?: string | null;
 };
 
-type DekiWorkspaceToolTrace = {
-  id: string;
-  name: DekiWorkspaceToolName;
-  status: "running" | "done" | "error";
-  input?: unknown;
-  output?: string | null;
-  updatedAt?: number;
-};
-
 export type DekiWorkspaceTraceItem =
-  | { type: "text"; content: string }
-  | { type: "thinking"; content: string }
-  | { type: "status"; content: string }
-  | { type: "tool"; tool: DekiWorkspaceToolTrace }
+  | { type: "text" | "thinking" | "status"; content: string }
+  | {
+      type: "tool";
+      tool: {
+        id: string;
+        name: DekiWorkspaceToolName;
+        status: "running" | "done" | "error";
+        input?: unknown;
+        output?: string | null;
+        updatedAt?: number;
+      };
+    }
   | { type: "unknown"; raw: unknown };
-
-type DekiWorkspaceConnectionSummary = {
-  id: string;
-  name: string;
-  provider: string;
-  model: string;
-};
 
 export type DekiWorkspaceRowChange = {
   entity: string;
   id: string;
   action: "insert" | "update" | "replace" | "delete";
-  before?: Record<string, unknown> | null;
-  after?: Record<string, unknown> | null;
-  /** For a delete's side-effect row: what happens to it, in plain words. */
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
   effect?: string;
 };
 
@@ -101,7 +81,6 @@ export type DekiWorkspacePendingApproval = {
   affectedRows: number;
   validationStatus: "passed" | "blocked";
   diffPreview: DekiWorkspaceRowChange[];
-  /** Unclipped diff rows returned when `diffTruncated` is true so humans can inspect before approving. */
   fullDiffPreview?: DekiWorkspaceRowChange[];
   diffTruncated: boolean;
 };
@@ -116,67 +95,66 @@ export type DekiWorkspaceHistoryEntry = {
   affectedEntities: Record<string, number>;
   affectedRows: number;
   validationStatus: "passed" | "blocked";
-  journalPath?: string | null;
+  journalPath: string | null;
   createdAt: string;
   completedAt?: string | null;
 };
 
-type DekiWorkspaceUnknownHistoryEntry = {
-  status: "unknown";
-  raw: unknown;
-  id?: string;
-  createdAt?: string | null;
-};
-
-type DekiWorkspaceMalformedHistoryEntry = {
-  status: "malformed";
-  raw: unknown;
-  reason: string;
-  id?: string;
-  createdAt?: string | null;
-};
-
 export type DekiWorkspaceHistoryItem =
-  DekiWorkspaceHistoryEntry | DekiWorkspaceUnknownHistoryEntry | DekiWorkspaceMalformedHistoryEntry;
+  | DekiWorkspaceHistoryEntry
+  | { status: "unknown"; raw: unknown; id?: string; createdAt?: string }
+  | { status: "malformed"; reason: string; raw: unknown; id?: string; createdAt?: string };
 
 export type DekiWorkspaceStatus = {
   enabled: boolean;
   workspace: string | null;
   dataDir: string | null;
   tools: DekiWorkspaceToolName[];
-  dataAccess: "server-managed";
-  connection: DekiWorkspaceConnectionSummary | null;
+  dataAccess: string;
+  connection: {
+    id?: string | null;
+    provider?: string | null;
+    model?: string | null;
+  } | null;
   active: boolean;
   pendingApprovals: DekiWorkspacePendingApproval[];
   history: DekiWorkspaceHistoryEntry[];
-  error?: string | null;
 };
 
-type DekiWorkspaceStatusEvent =
-  | string
-  | {
-      content: string;
-      kind?: "compaction_start" | "compaction_end" | "output_limit" | "retry" | "info";
-      level?: "info" | "warning" | "error";
-      reason?: string;
-    };
-
 export type DekiWorkspacePromptEvent =
-  | { type: "token"; data: string }
-  | { type: "thinking"; data: string }
-  | { type: "status"; data: DekiWorkspaceStatusEvent }
-  | { type: "tool_start"; data: { id?: string; name: DekiWorkspaceToolName; input?: unknown } }
-  | { type: "tool_update"; data: { id?: string; name?: DekiWorkspaceToolName; output?: string } }
-  | { type: "tool_end"; data: { id?: string; name?: DekiWorkspaceToolName; isError?: boolean; output?: string } }
-  | { type: "approval_pending"; data: DekiWorkspacePendingApproval }
-  | { type: "metadata"; data: Record<string, unknown> }
+  | {
+      type: "status";
+      data:
+        | string
+        | {
+            content: string;
+            kind?: "compaction_start" | "compaction_end" | "output_limit" | "retry" | "info";
+            level?: "info" | "warning" | "error";
+          };
+    }
+  | {
+      type: "tool_start";
+      data: {
+        id?: string;
+        name: DekiWorkspaceToolName;
+        input?: unknown;
+      };
+    }
+  | {
+      type: "tool_end";
+      data: {
+        id?: string;
+        name?: DekiWorkspaceToolName;
+        isError: boolean;
+        output?: string;
+      };
+    }
   | { type: "answer_delta"; data: string }
   | { type: "answer_reset" }
-  | { type: "done"; data?: unknown }
-  | { type: "error"; data: string };
+  | { type: "approval_pending"; data: DekiWorkspacePendingApproval };
 
 export type DekiWorkspaceAbortResult = {
-  status: "aborted" | "not_running";
+  status: string;
   aborted: boolean;
   active: boolean;
   reason?: string | null;
@@ -187,7 +165,11 @@ export type DekiWorkspaceApprovalDecisionResult = {
   status: "approved" | "rejected" | "not_found";
   pendingApprovals: DekiWorkspacePendingApproval[];
   history: DekiWorkspaceHistoryEntry[];
-  applied?: { entity: string; id: string; command: string };
+  applied?: {
+    entity: string;
+    id: string;
+    command: string;
+  };
 };
 
 export type DekiMessage = {
@@ -202,7 +184,7 @@ export type DekiMessage = {
 };
 
 export type DekiAttachment = {
-  id?: string;
+  id: string;
   name: string;
   type: string;
   size: number;
@@ -210,7 +192,7 @@ export type DekiAttachment = {
 };
 
 export type DekiPersonaContext = {
-  id?: string | null;
+  id: string;
   name?: string | null;
   comment?: string | null;
   description?: string | null;
@@ -220,22 +202,20 @@ export type DekiPersonaContext = {
   appearance?: string | null;
 };
 
-type DekiWebResearchScope = {
-  type: "query";
-  query: string;
-  allowedDomains?: string[];
-};
-
 export type DekiWebResearchGrant = {
   id: string;
-  actionMessageId: string;
-  scope: DekiWebResearchScope;
+  actionMessageId?: string | null;
+  scope: {
+    type: "query";
+    query: string;
+    allowedDomains?: string[];
+  };
   grantedAt: string;
   expiresAt?: string | null;
 };
 
 export type DekiEntryRequest = {
-  sessionId: string;
+  sessionId?: string | null;
   userMessage: string;
   messages: DekiMessage[];
   compactedSummary?: string | null;
@@ -246,96 +226,27 @@ export type DekiEntryRequest = {
   webResearchGrants?: DekiWebResearchGrant[];
 };
 
-const DEKI_ACTION_ENTITIES = [
-  "characters",
-  "character-groups",
-  "personas",
-  "persona-groups",
-  "lorebooks",
-  "lorebook-entries",
-  "prompts",
-  "prompt-sections",
-  "prompt-groups",
-  "prompt-variables",
-] as const;
-
-export type DekiActionEntity = (typeof DEKI_ACTION_ENTITIES)[number];
-
-interface DekiCampaignRequest {
-  ask: string;
-  heat: "none" | "fade" | "explicit";
-  length: "short" | "medium" | "long";
-  blind: boolean;
-  limits: string[];
-  /** Names of the user's own library characters to star in it. */
-  characters: string[];
-  /** Names of the user's own lorebooks for its world. */
-  lorebooks: string[];
-  focus?: "story" | "character" | "challenge";
-}
-
-const CAMPAIGN_HEATS = ["none", "fade", "explicit"] as const;
-const CAMPAIGN_LENGTHS = ["short", "medium", "long"] as const;
-const CAMPAIGN_FOCUSES = ["story", "character", "challenge"] as const;
-
-function pick<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
-  return typeof value === "string" && (allowed as readonly string[]).includes(value.trim())
-    ? (value.trim() as T)
-    : undefined;
-}
-
-/** The campaign request the backend already checked, or null when it isn't one. */
-function normalizeDekiCampaignRequest(value: unknown): DekiCampaignRequest | null {
-  if (!isRecord(value)) return null;
-  const ask = typeof value.ask === "string" ? value.ask.trim().slice(0, 2000) : "";
-  if (!ask) return null;
-  const focus = pick(value.focus, CAMPAIGN_FOCUSES);
-  const names = (list: unknown) =>
-    Array.isArray(list)
-      ? list
-          .filter((name): name is string => typeof name === "string" && name.trim().length > 0)
-          .map((name) => name.trim())
-          .slice(0, 6)
-      : [];
-  return {
-    ask,
-    heat: pick(value.heat, CAMPAIGN_HEATS) ?? "fade",
-    length: pick(value.length, CAMPAIGN_LENGTHS) ?? "medium",
-    blind: value.blind === true,
-    limits: Array.isArray(value.limits)
-      ? value.limits
-          .filter((limit): limit is string => typeof limit === "string" && limit.trim().length > 0)
-          .map((limit) => limit.trim())
-          .slice(0, 8)
-      : [],
-    characters: names(value.characters),
-    lorebooks: names(value.lorebooks),
-    ...(focus ? { focus } : {}),
-  };
-}
-
-type DekiLorebookRedraftEntry = Record<string, unknown> & {
-  id?: string;
-};
+export type DekiActionEntity =
+  | "characters"
+  | "character-groups"
+  | "personas"
+  | "persona-groups"
+  | "lorebooks"
+  | "lorebook-entries"
+  | "prompts"
+  | "prompt-sections"
+  | "prompt-groups"
+  | "prompt-variables";
 
 export type DekiEntryAction =
+  | { type: "none"; capability: "read_only" | "workspace_agent"; reason: string }
   | {
-      type: "none";
-      capability: "read_only" | "workspace_agent";
-      reason: string;
-    }
-  | {
-      type: "request_web_research";
-      scope: DekiWebResearchScope;
-      reason: string;
-      sources?: string[];
+      type: "apply_lorebook_redraft";
+      id?: string;
+      lorebook: Record<string, unknown>;
+      entries: Record<string, unknown>[];
       label?: string;
-    }
-  | {
-      /** A roleplay campaign to build; the app builds it when the user presses Build. Nothing is written before. */
-      type: "start_campaign";
-      campaign: DekiCampaignRequest;
-      label?: string;
+      rationale?: string;
     }
   | {
       type: "create_record";
@@ -353,119 +264,99 @@ export type DekiEntryAction =
       rationale?: string;
     }
   | {
-      type: "apply_lorebook_redraft";
-      id?: string;
-      lorebook: Record<string, unknown>;
-      entries: DekiLorebookRedraftEntry[];
+      type: "start_campaign";
+      campaign: {
+        ask: string;
+        heat: CampaignHeat;
+        length: CampaignLength;
+        blind: boolean;
+        limits: string[];
+        characters: string[];
+        lorebooks: string[];
+        focus?: CampaignFocus;
+      };
       label?: string;
       rationale?: string;
     }
   | {
+      type: "request_web_research";
+      scope: {
+        type: "query";
+        query: string;
+        allowedDomains?: string[];
+      };
+      reason: string;
+      sources?: string[];
+      label?: string;
+    }
+  | {
       type: "request_chat_access";
       scope: DekiChatAccessScope;
-      window?: DekiChatAccessWindow;
-      label?: string;
+      window?: { messageCount: number };
       rationale?: string;
+      label?: string;
     };
 
 export type DekiActionApplication = {
   status: "applied";
   appliedAt: string;
-  resultId?: string | null;
+  resultId: string | null;
 };
 
-const DEKI_DEFAULT_ACTION_REASON = "Deki-senpai returned a plain response with no pending UI approval action.";
-
-const DEKI_DEFAULT_ACTION: DekiEntryAction = {
-  type: "none",
-  capability: "read_only",
-  reason: DEKI_DEFAULT_ACTION_REASON,
-};
-
+/** @public Public return type of `runDekiEntry`. */
 export type DekiEntryResponse = {
   content: string;
   createdAt: string;
   action: DekiEntryAction;
-  usage?: import("../contracts/types/chat").NormalizedTokenUsage | null;
-  /** Visible command steps and narration from this turn, bounded by the runtime. */
+  usage?: NormalizedTokenUsage | null;
   workspaceTrace?: DekiWorkspaceTraceItem[];
-  /** Data-change approvals Deki's dry-runs created during this turn. */
   pendingApprovals?: DekiWorkspacePendingApproval[];
 };
 
-export type DekiGatewayResponse = Omit<DekiEntryResponse, "action" | "pendingApprovals"> & {
+export type DekiGatewayResponse = {
+  content: string;
+  createdAt: string;
   action?: unknown;
-  pendingApprovals?: DekiWorkspacePendingApproval[] | null;
+  usage?: NormalizedTokenUsage | null;
+  workspaceTrace?: DekiWorkspaceTraceItem[];
+  pendingApprovals?: DekiWorkspacePendingApproval[];
 };
 
 export type DekiGateway = {
-  prompt(input: DekiEntryRequest): Promise<DekiGatewayResponse>;
-  /** Same turn as `prompt`, reporting live workspace events while it runs. */
+  prompt(request: DekiEntryRequest): Promise<DekiGatewayResponse>;
   promptEvents?(
-    input: DekiEntryRequest,
+    request: DekiEntryRequest,
     onEvent: (event: DekiWorkspacePromptEvent) => void,
   ): Promise<DekiGatewayResponse>;
 };
 
+/** @public Public options parameter of `runDekiEntry`. */
 export type DekiEntryRunOptions = {
   onEvent?: (event: DekiWorkspacePromptEvent) => void;
 };
 
-export async function runDekiEntry(
-  input: DekiEntryRequest,
-  gateway: DekiGateway,
-  options: DekiEntryRunOptions = {},
-): Promise<DekiEntryResponse> {
-  const request: DekiEntryRequest = {
-    ...input,
-    userMessage: input.userMessage.trim(),
-    messages: input.messages.slice(),
-    compactedSummary: input.compactedSummary ?? null,
-    attachments: input.attachments ?? [],
-    chatAccessGrants: input.chatAccessGrants ?? [],
-    webResearchGrants: input.webResearchGrants ?? [],
-    connectionId: input.connectionId ?? null,
-    persona: input.persona ?? null,
-  };
-  const { onEvent } = options;
-  const response =
-    onEvent && gateway.promptEvents ? await gateway.promptEvents(request, onEvent) : await gateway.prompt(request);
-  const content = typeof response.content === "string" ? response.content : "";
-  if (!content.trim()) {
-    throw new Error("Deki-senpai returned an empty response. Try again or select a different connection.");
-  }
-  return {
-    ...response,
-    content,
-    action: normalizeDekiEntryAction(response.action),
-    usage: response.usage ?? null,
-    pendingApprovals: Array.isArray(response.pendingApprovals) ? response.pendingApprovals : [],
-  };
-}
+const DEFAULT_DEKI_ACTION_REASON = "Deki-senpai returned a plain response with no pending UI approval action.";
 
-/**
- * The history row an assistant message keeps for a data change it proposed.
- * The pending approval itself lives in the runtime; the message keeps this
- * compact record so the outcome stays readable after the approval resolves or
- * expires.
- */
-export function dekiApprovalHistoryEntry(approval: DekiWorkspacePendingApproval): DekiWorkspaceHistoryEntry {
-  return {
-    id: approval.id,
-    sessionId: approval.sessionId,
-    command: approval.command,
-    reason: approval.reason,
-    status: "dry-run",
-    operationHash: approval.operationHash,
-    affectedEntities: approval.affectedEntities,
-    affectedRows: approval.affectedRows,
-    validationStatus: approval.validationStatus,
-    journalPath: null,
-    createdAt: approval.requestedAt,
-  };
-}
+const DEFAULT_DEKI_ACTION: DekiEntryAction = {
+  type: "none",
+  capability: "read_only",
+  reason: DEFAULT_DEKI_ACTION_REASON,
+};
 
-const DEKI_PERSONA_CARD_ALLOWED_FIELDS = new Set([
+const DEKI_ACTION_ENTITIES = new Set<DekiActionEntity>([
+  "characters",
+  "character-groups",
+  "personas",
+  "persona-groups",
+  "lorebooks",
+  "lorebook-entries",
+  "prompts",
+  "prompt-sections",
+  "prompt-groups",
+  "prompt-variables",
+]);
+
+const PERSONA_ALLOWED_KEYS = new Set([
   "name",
   "comment",
   "description",
@@ -476,18 +367,11 @@ const DEKI_PERSONA_CARD_ALLOWED_FIELDS = new Set([
   "tags",
 ]);
 
-const DEKI_PERSONA_CARD_REQUIRED_FIELDS = [
-  "name",
-  "description",
-  "personality",
-  "scenario",
-  "backstory",
-  "appearance",
-] as const;
+const PERSONA_REQUIRED_KEYS = ["name", "description", "personality", "scenario", "backstory", "appearance"] as const;
 
-const DEKI_CHARACTER_DRAFT_ALLOWED_FIELDS = new Set(["data"]);
+const CHARACTER_OUTER_ALLOWED_KEYS = new Set(["data"]);
 
-const DEKI_CHARACTER_DATA_ALLOWED_FIELDS = new Set([
+const CHARACTER_DATA_ALLOWED_KEYS = new Set([
   "name",
   "description",
   "personality",
@@ -505,7 +389,7 @@ const DEKI_CHARACTER_DATA_ALLOWED_FIELDS = new Set([
   "character_book",
 ]);
 
-const DEKI_CHARACTER_DATA_REQUIRED_FIELDS = [
+const CHARACTER_DATA_REQUIRED_STRINGS = [
   "name",
   "description",
   "personality",
@@ -516,7 +400,7 @@ const DEKI_CHARACTER_DATA_REQUIRED_FIELDS = [
   "system_prompt",
 ] as const;
 
-const DEKI_CHARACTER_EXTENSION_ALLOWED_FIELDS = new Set([
+const CHARACTER_EXTENSIONS_ALLOWED_KEYS = new Set([
   "talkativeness",
   "fav",
   "world",
@@ -527,89 +411,120 @@ const DEKI_CHARACTER_EXTENSION_ALLOWED_FIELDS = new Set([
   "marinara",
 ]);
 
-function unsupportedFields(object: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
-  return Object.keys(object).filter((key) => !allowed.has(key));
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
-function requiredText(object: Record<string, unknown>, field: string): boolean {
-  return typeof object[field] === "string" && object[field].trim().length > 0;
-}
-
-function validateKnownFields(
-  object: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  owner: string,
-): string | null {
-  const unsupported = unsupportedFields(object, allowed);
-  return unsupported.length > 0 ? `${owner} contains unsupported field(s): ${unsupported.join(", ")}.` : null;
-}
-
-function validateRequiredTextFields(
-  object: Record<string, unknown>,
-  fields: readonly string[],
-  owner: string,
-): string | null {
-  const missing = fields.filter((field) => !requiredText(object, field));
-  return missing.length > 0 ? `${owner} requires ${missing.join(", ")}.` : null;
-}
-
-function validateDekiPersonaPayload(payload: Record<string, unknown>, requireCompleteCard: boolean): string | null {
-  const knownError = validateKnownFields(payload, DEKI_PERSONA_CARD_ALLOWED_FIELDS, "persona card");
-  if (knownError) return knownError;
-  if (!requireCompleteCard) return null;
-  return validateRequiredTextFields(payload, DEKI_PERSONA_CARD_REQUIRED_FIELDS, "persona card");
-}
-
-function validateDekiCharacterExtensions(
-  extensions: Record<string, unknown>,
-  requireCompleteCard: boolean,
-): string | null {
-  const knownError = validateKnownFields(extensions, DEKI_CHARACTER_EXTENSION_ALLOWED_FIELDS, "character extensions");
-  if (knownError) return knownError;
-  if (!requireCompleteCard) return null;
-  return validateRequiredTextFields(extensions, ["backstory", "appearance"], "character card");
-}
-
-function validateDekiCharacterData(data: Record<string, unknown>, requireCompleteCard: boolean): string | null {
-  const knownError = validateKnownFields(data, DEKI_CHARACTER_DATA_ALLOWED_FIELDS, "character card");
-  if (knownError) return knownError;
-  if (requireCompleteCard) {
-    const requiredError = validateRequiredTextFields(data, DEKI_CHARACTER_DATA_REQUIRED_FIELDS, "character card");
-    if (requiredError) return requiredError;
-    if (!Array.isArray(data.tags)) return "character card requires tags.";
-  } else if ("tags" in data && !Array.isArray(data.tags)) {
-    return "character card tags must be an array.";
+function readStringList(value: unknown, maxItems: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const items: string[] = [];
+  for (const entry of value) {
+    const trimmed = readNonEmptyString(entry);
+    if (!trimmed) continue;
+    items.push(trimmed);
+    if (items.length >= maxItems) break;
   }
-  if (!("extensions" in data)) {
-    return requireCompleteCard ? "character card requires extensions.backstory and extensions.appearance." : null;
+  return items;
+}
+
+function isDekiActionEntity(value: unknown): value is DekiActionEntity {
+  return typeof value === "string" && DEKI_ACTION_ENTITIES.has(value as DekiActionEntity);
+}
+
+function hasAnyAllowedCharacterDataKey(payload: Record<string, unknown>): boolean {
+  return Object.keys(payload).some((key) => CHARACTER_DATA_ALLOWED_KEYS.has(key));
+}
+
+function normalizeCharacterPatchPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  if (!("data" in payload) && hasAnyAllowedCharacterDataKey(payload)) {
+    return { data: payload };
   }
-  if (!isRecord(data.extensions)) return "character card extensions must be an object.";
-  return validateDekiCharacterExtensions(data.extensions, requireCompleteCard);
-}
-
-function normalizeDekiCharacterPayload(
-  payload: Record<string, unknown>,
-  requireCompleteCard: boolean,
-): Record<string, unknown> {
-  if (requireCompleteCard || "data" in payload) return payload;
-  return Object.keys(payload).some((key) => DEKI_CHARACTER_DATA_ALLOWED_FIELDS.has(key)) ? { data: payload } : payload;
-}
-
-function validateDekiCharacterPayload(payload: Record<string, unknown>, requireCompleteCard: boolean): string | null {
-  const knownError = validateKnownFields(payload, DEKI_CHARACTER_DRAFT_ALLOWED_FIELDS, "character draft");
-  if (knownError) return knownError;
-  if (!("data" in payload)) return requireCompleteCard ? "character draft requires data." : null;
-  if (!isRecord(payload.data)) return "character draft data must be an object.";
-  return validateDekiCharacterData(payload.data, requireCompleteCard);
-}
-
-function normalizeDekiRecordActionPayload(
-  entity: DekiActionEntity,
-  payload: Record<string, unknown>,
-  options: { requireCompleteCard: boolean },
-): Record<string, unknown> {
-  if (entity === "characters") return normalizeDekiCharacterPayload(payload, options.requireCompleteCard);
   return payload;
+}
+
+function unsupportedKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
+  return Object.keys(record).filter((key) => !allowed.has(key));
+}
+
+function validatePersonaPayload(payload: Record<string, unknown>, requireCompleteCard: boolean): string | null {
+  const unknown = unsupportedKeys(payload, PERSONA_ALLOWED_KEYS);
+  if (unknown.length > 0) {
+    return `persona card contains unsupported field(s): ${unknown.join(", ")}`;
+  }
+  if ("tags" in payload && !Array.isArray(payload.tags)) {
+    return "persona card requires tags to be an array";
+  }
+  if (requireCompleteCard) {
+    const missing = PERSONA_REQUIRED_KEYS.filter((key) => !readNonEmptyString(payload[key]));
+    if (missing.length > 0) {
+      return `persona card requires ${missing.join(", ")}`;
+    }
+  }
+  return null;
+}
+
+function validateCharacterPayload(payload: Record<string, unknown>, requireCompleteCard: boolean): string | null {
+  const normalized = !requireCompleteCard ? normalizeCharacterPatchPayload(payload) : payload;
+  const unknownOuter = unsupportedKeys(normalized, CHARACTER_OUTER_ALLOWED_KEYS);
+  if (unknownOuter.length > 0) {
+    return `character card contains unsupported field(s): ${unknownOuter.join(", ")}`;
+  }
+
+  const rawData = normalized.data;
+  if (requireCompleteCard && !isRecord(rawData)) {
+    return "character card requires data";
+  }
+  if (rawData === undefined) {
+    return null;
+  }
+  if (!isRecord(rawData)) {
+    return "character card requires data to be an object";
+  }
+
+  const unknownData = unsupportedKeys(rawData, CHARACTER_DATA_ALLOWED_KEYS);
+  if (unknownData.length > 0) {
+    return `character card contains unsupported field(s): ${unknownData.join(", ")}`;
+  }
+
+  if (requireCompleteCard) {
+    const missing = CHARACTER_DATA_REQUIRED_STRINGS.filter((key) => !readNonEmptyString(rawData[key]));
+    if (missing.length > 0) {
+      return `character card requires ${missing.join(", ")}`;
+    }
+    if (!Array.isArray(rawData.tags)) {
+      return "character card requires tags";
+    }
+    if (!isRecord(rawData.extensions)) {
+      return "character card requires extensions";
+    }
+    const unknownExt = unsupportedKeys(rawData.extensions, CHARACTER_EXTENSIONS_ALLOWED_KEYS);
+    if (unknownExt.length > 0) {
+      return `character card extensions contains unsupported field(s): ${unknownExt.join(", ")}`;
+    }
+    const missingExt = (["backstory", "appearance"] as const).filter(
+      (key) => !readNonEmptyString((rawData.extensions as Record<string, unknown>)[key]),
+    );
+    if (missingExt.length > 0) {
+      return `character card requires extensions.${missingExt.join(", extensions.")}`;
+    }
+    return null;
+  }
+
+  if ("tags" in rawData && !Array.isArray(rawData.tags)) {
+    return "character card requires tags to be an array";
+  }
+  if ("extensions" in rawData) {
+    if (!isRecord(rawData.extensions)) {
+      return "character card requires extensions to be an object";
+    }
+    const unknownExt = unsupportedKeys(rawData.extensions, CHARACTER_EXTENSIONS_ALLOWED_KEYS);
+    if (unknownExt.length > 0) {
+      return `character card extensions contains unsupported field(s): ${unknownExt.join(", ")}`;
+    }
+  }
+  return null;
 }
 
 export function validateDekiRecordActionPayload(
@@ -617,170 +532,244 @@ export function validateDekiRecordActionPayload(
   payload: Record<string, unknown>,
   options: { requireCompleteCard: boolean },
 ): string | null {
-  const normalizedPayload = normalizeDekiRecordActionPayload(entity, payload, options);
-  if (entity === "personas") return validateDekiPersonaPayload(normalizedPayload, options.requireCompleteCard);
-  if (entity === "characters") return validateDekiCharacterPayload(normalizedPayload, options.requireCompleteCard);
+  if (!isRecord(payload)) {
+    return `${entity} payload must be an object`;
+  }
+  if (entity === "personas") {
+    return validatePersonaPayload(payload, options.requireCompleteCard);
+  }
+  if (entity === "characters") {
+    return validateCharacterPayload(payload, options.requireCompleteCard);
+  }
   return null;
 }
-export function normalizeDekiEntryAction(value: unknown): DekiEntryAction {
-  if (!isRecord(value)) return DEKI_DEFAULT_ACTION;
-  if (value.type === "none" && (value.capability === "read_only" || value.capability === "workspace_agent")) {
-    return {
-      type: "none",
-      capability: value.capability,
-      reason: typeof value.reason === "string" && value.reason.trim() ? value.reason : DEKI_DEFAULT_ACTION_REASON,
-    };
+
+function normalizeChatAccessScope(value: unknown): DekiChatAccessScope | null {
+  if (!isRecord(value)) return null;
+  switch (value.type) {
+    case "specific_chats": {
+      const chatIds = Array.isArray(value.chatIds)
+        ? Array.from(new Set(value.chatIds.map(readNonEmptyString).filter((id): id is string => id !== null)))
+        : [];
+      return chatIds.length > 0 ? { type: "specific_chats", chatIds } : null;
+    }
+    case "character":
+    case "latest_character": {
+      const characterId = readNonEmptyString(value.characterId);
+      const characterName = readNonEmptyString(value.characterName);
+      if (!characterId && !characterName) return null;
+      return {
+        type: value.type,
+        characterId,
+        characterName,
+      };
+    }
+    case "mode": {
+      if (!Array.isArray(value.modes)) return null;
+      const modes = Array.from(
+        new Set(
+          value.modes.filter((mode): mode is DekiChatAccessMode => mode === "conversation" || mode === "roleplay"),
+        ),
+      );
+      return modes.length > 0 ? { type: "mode", modes } : null;
+    }
+    default:
+      return null;
   }
-  if (value.type === "apply_lorebook_redraft" && isRecord(value.lorebook) && Array.isArray(value.entries)) {
-    const entries = value.entries.filter(isRecord);
-    if (entries.length > 0) {
-      const id = typeof value.id === "string" && value.id.trim() ? value.id.trim() : undefined;
+}
+
+function normalizeChatAccessWindow(value: unknown): { messageCount: number } {
+  if (!isRecord(value) || value.messageCount === undefined) {
+    return { messageCount: 50 };
+  }
+  if (value.messageCount === null) {
+    return { messageCount: DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT };
+  }
+  if (typeof value.messageCount !== "number" || !Number.isFinite(value.messageCount)) {
+    return { messageCount: 50 };
+  }
+  const clamped = Math.max(1, Math.min(DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT, Math.floor(value.messageCount)));
+  return { messageCount: clamped };
+}
+
+export function normalizeDekiEntryAction(value: unknown): DekiEntryAction {
+  if (!isRecord(value)) return DEFAULT_DEKI_ACTION;
+
+  const label = readNonEmptyString(value.label);
+  const rationale = readNonEmptyString(value.rationale);
+
+  switch (value.type) {
+    case "none": {
+      const capability = value.capability === "workspace_agent" ? "workspace_agent" : "read_only";
+      const reason = readNonEmptyString(value.reason) ?? DEFAULT_DEKI_ACTION_REASON;
+      return { type: "none", capability, reason };
+    }
+
+    case "apply_lorebook_redraft": {
+      if (!isRecord(value.lorebook) || !Array.isArray(value.entries)) return DEFAULT_DEKI_ACTION;
+      const entries = value.entries.filter(isRecord);
+      if (entries.length === 0) return DEFAULT_DEKI_ACTION;
+      const id = readNonEmptyString(value.id);
       return {
         type: "apply_lorebook_redraft",
         ...(id ? { id } : {}),
         lorebook: value.lorebook,
         entries,
-        ...(typeof value.label === "string" ? { label: value.label } : {}),
-        ...(typeof value.rationale === "string" ? { rationale: value.rationale } : {}),
+        ...(label ? { label } : {}),
+        ...(rationale ? { rationale } : {}),
       };
     }
-  }
-  if (value.type === "create_record" && isDekiActionEntity(value.entity) && isRecord(value.draft)) {
-    const payloadError = validateDekiRecordActionPayload(value.entity, value.draft, { requireCompleteCard: true });
-    if (!payloadError) {
+
+    case "create_record": {
+      if (!isDekiActionEntity(value.entity) || !isRecord(value.draft)) return DEFAULT_DEKI_ACTION;
+      if (validateDekiRecordActionPayload(value.entity, value.draft, { requireCompleteCard: true }) !== null) {
+        return DEFAULT_DEKI_ACTION;
+      }
       return {
         type: "create_record",
         entity: value.entity,
         draft: value.draft,
-        ...(typeof value.label === "string" ? { label: value.label } : {}),
-        ...(typeof value.rationale === "string" ? { rationale: value.rationale } : {}),
+        ...(label ? { label } : {}),
+        ...(rationale ? { rationale } : {}),
       };
     }
-  }
-  const campaign = value.type === "start_campaign" ? normalizeDekiCampaignRequest(value.campaign) : null;
-  if (campaign) {
-    return {
-      type: "start_campaign",
-      campaign,
-      ...(typeof value.label === "string" && value.label.trim() ? { label: value.label.trim() } : {}),
-    };
-  }
-  const webResearchScope = normalizeDekiWebResearchScope(value.scope);
-  if (
-    value.type === "request_web_research" &&
-    webResearchScope &&
-    typeof value.reason === "string" &&
-    value.reason.trim()
-  ) {
-    const sources = Array.isArray(value.sources)
-      ? value.sources.filter((source): source is string => typeof source === "string" && source.trim().length > 0)
-      : undefined;
-    return {
-      type: "request_web_research",
-      scope: webResearchScope,
-      reason: value.reason.trim(),
-      ...(sources && sources.length > 0 ? { sources: sources.map((source) => source.trim()).slice(0, 6) } : {}),
-      ...(typeof value.label === "string" && value.label.trim() ? { label: value.label.trim() } : {}),
-    };
-  }
-  if (
-    value.type === "edit_record" &&
-    isDekiActionEntity(value.entity) &&
-    typeof value.id === "string" &&
-    value.id.trim() &&
-    isRecord(value.patch)
-  ) {
-    const patch = normalizeDekiRecordActionPayload(value.entity, value.patch, { requireCompleteCard: false });
-    const payloadError = validateDekiRecordActionPayload(value.entity, patch, { requireCompleteCard: false });
-    if (!payloadError) {
+
+    case "edit_record": {
+      const id = readNonEmptyString(value.id);
+      if (!isDekiActionEntity(value.entity) || !id || !isRecord(value.patch)) return DEFAULT_DEKI_ACTION;
+      const patch = value.entity === "characters" ? normalizeCharacterPatchPayload(value.patch) : value.patch;
+      if (validateDekiRecordActionPayload(value.entity, patch, { requireCompleteCard: false }) !== null) {
+        return DEFAULT_DEKI_ACTION;
+      }
       return {
         type: "edit_record",
         entity: value.entity,
-        id: value.id,
+        id,
         patch,
-        ...(typeof value.label === "string" ? { label: value.label } : {}),
-        ...(typeof value.rationale === "string" ? { rationale: value.rationale } : {}),
+        ...(label ? { label } : {}),
+        ...(rationale ? { rationale } : {}),
       };
     }
+
+    case "start_campaign": {
+      if (!isRecord(value.campaign)) return DEFAULT_DEKI_ACTION;
+      const rawAsk = readNonEmptyString(value.campaign.ask);
+      if (!rawAsk) return DEFAULT_DEKI_ACTION;
+      const ask = rawAsk.slice(0, 2000);
+      const heat: CampaignHeat =
+        value.campaign.heat === "none" || value.campaign.heat === "fade" || value.campaign.heat === "explicit"
+          ? value.campaign.heat
+          : "fade";
+      const length: CampaignLength =
+        value.campaign.length === "short" || value.campaign.length === "medium" || value.campaign.length === "long"
+          ? value.campaign.length
+          : "medium";
+      const focus: CampaignFocus | undefined =
+        value.campaign.focus === "story" || value.campaign.focus === "character" || value.campaign.focus === "challenge"
+          ? value.campaign.focus
+          : undefined;
+      return {
+        type: "start_campaign",
+        campaign: {
+          ask,
+          heat,
+          length,
+          blind: value.campaign.blind === true,
+          limits: readStringList(value.campaign.limits, 8),
+          characters: readStringList(value.campaign.characters, 6),
+          lorebooks: readStringList(value.campaign.lorebooks, 6),
+          ...(focus ? { focus } : {}),
+        },
+        ...(label ? { label } : {}),
+        ...(rationale ? { rationale } : {}),
+      };
+    }
+
+    case "request_web_research": {
+      if (!isRecord(value.scope) || value.scope.type !== "query") return DEFAULT_DEKI_ACTION;
+      const query = readNonEmptyString(value.scope.query);
+      const reason = readNonEmptyString(value.reason);
+      if (!query || !reason) return DEFAULT_DEKI_ACTION;
+      const allowedDomains = readStringList(value.scope.allowedDomains, 10);
+      const sources = readStringList(value.sources, 6);
+      return {
+        type: "request_web_research",
+        scope: {
+          type: "query",
+          query,
+          ...(allowedDomains.length > 0 ? { allowedDomains } : {}),
+        },
+        reason,
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(label ? { label } : {}),
+      };
+    }
+
+    case "request_chat_access": {
+      const scope = normalizeChatAccessScope(value.scope);
+      if (!scope) return DEFAULT_DEKI_ACTION;
+      return {
+        type: "request_chat_access",
+        scope,
+        window: normalizeChatAccessWindow(value.window),
+        ...(rationale ? { rationale } : {}),
+        ...(label ? { label } : {}),
+      };
+    }
+
+    default:
+      return DEFAULT_DEKI_ACTION;
   }
-  const chatAccessScope = normalizeDekiChatAccessScope(value.scope);
-  if (value.type === "request_chat_access" && chatAccessScope) {
-    return {
-      type: "request_chat_access",
-      scope: chatAccessScope,
-      window: normalizeDekiChatAccessWindow(value.window),
-      ...(typeof value.label === "string" ? { label: value.label } : {}),
-      ...(typeof value.rationale === "string" ? { rationale: value.rationale } : {}),
-    };
-  }
-  return DEKI_DEFAULT_ACTION;
 }
 
-function normalizeDekiWebResearchScope(value: unknown): DekiWebResearchScope | null {
-  if (!isRecord(value)) return null;
-  if (value.type !== "query") return null;
-  const query = typeof value.query === "string" ? value.query.trim() : "";
-  if (!query) return null;
-  const allowedDomains = Array.isArray(value.allowedDomains)
-    ? value.allowedDomains.filter((domain): domain is string => typeof domain === "string" && domain.trim().length > 0)
-    : undefined;
+export function dekiApprovalHistoryEntry(approval: DekiWorkspacePendingApproval): DekiWorkspaceHistoryEntry {
   return {
-    type: "query",
-    query,
-    ...(allowedDomains && allowedDomains.length > 0
-      ? { allowedDomains: allowedDomains.map((domain) => domain.trim()).slice(0, 10) }
-      : {}),
+    id: approval.id,
+    sessionId: approval.sessionId,
+    command: approval.command,
+    reason: approval.reason,
+    status: "dry-run",
+    operationHash: approval.operationHash,
+    affectedEntities: approval.affectedEntities,
+    affectedRows: approval.affectedRows,
+    validationStatus: approval.validationStatus,
+    journalPath: null,
+    createdAt: approval.requestedAt,
   };
 }
 
-function isDekiActionEntity(value: unknown): value is DekiActionEntity {
-  return typeof value === "string" && DEKI_ACTION_ENTITIES.includes(value as DekiActionEntity);
-}
+export async function runDekiEntry(
+  input: DekiEntryRequest,
+  gateway: DekiGateway,
+  options: DekiEntryRunOptions = {},
+): Promise<DekiEntryResponse> {
+  const request: DekiEntryRequest = {
+    sessionId: input.sessionId ?? null,
+    userMessage: input.userMessage.trim(),
+    messages: input.messages.slice(),
+    compactedSummary: input.compactedSummary ?? null,
+    connectionId: input.connectionId ?? null,
+    persona: input.persona ?? null,
+    attachments: Array.isArray(input.attachments) ? input.attachments.slice() : [],
+    chatAccessGrants: Array.isArray(input.chatAccessGrants) ? input.chatAccessGrants.slice() : [],
+    webResearchGrants: Array.isArray(input.webResearchGrants) ? input.webResearchGrants.slice() : [],
+  };
 
-function normalizeDekiChatAccessWindow(value: unknown): DekiChatAccessWindow {
-  if (!isRecord(value)) return { messageCount: 50 };
-  if ("messageCount" in value && value.messageCount === null)
-    return { messageCount: DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT };
-  const messageCount =
-    typeof value.messageCount === "number" && Number.isFinite(value.messageCount)
-      ? Math.max(1, Math.min(DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT, Math.floor(value.messageCount)))
-      : 50;
-  return { messageCount };
-}
+  const response =
+    options.onEvent && gateway.promptEvents
+      ? await gateway.promptEvents(request, options.onEvent)
+      : await gateway.prompt(request);
 
-function normalizeDekiChatAccessScope(value: unknown): DekiChatAccessScope | null {
-  if (!isRecord(value)) return null;
-  if (value.type === "specific_chats") {
-    const chatIds = Array.isArray(value.chatIds)
-      ? value.chatIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-      : [];
-    return chatIds.length > 0 ? { type: "specific_chats", chatIds } : null;
+  const content = response.content.trim();
+  if (!content) {
+    throw new Error("Deki-senpai returned an empty response. Try again or select a different connection.");
   }
-  if (value.type === "character") {
-    const characterId = typeof value.characterId === "string" ? value.characterId.trim() : "";
-    const characterName = typeof value.characterName === "string" ? value.characterName.trim() : "";
-    if (!characterId && !characterName) return null;
-    return {
-      type: "character",
-      characterId: characterId || null,
-      characterName: characterName || null,
-    };
-  }
-  if (value.type === "latest_character") {
-    const characterId = typeof value.characterId === "string" ? value.characterId.trim() : "";
-    const characterName = typeof value.characterName === "string" ? value.characterName.trim() : "";
-    if (!characterId && !characterName) return null;
-    return {
-      type: "latest_character",
-      characterId: characterId || null,
-      characterName: characterName || null,
-    };
-  }
-  if (value.type === "mode") {
-    const modes = Array.isArray(value.modes)
-      ? value.modes.filter((mode): mode is DekiChatAccessMode => mode === "conversation" || mode === "roleplay")
-      : [];
-    return modes.length > 0 ? { type: "mode", modes } : null;
-  }
-  return null;
+
+  return {
+    ...response,
+    content,
+    action: normalizeDekiEntryAction(response.action),
+    usage: response.usage ?? null,
+    pendingApprovals: Array.isArray(response.pendingApprovals) ? response.pendingApprovals : [],
+  };
 }
