@@ -63,7 +63,7 @@ This specification defines the behavioral, transport, error-handling, caching/in
 ### 2. `remote-runtime.ts`
 
 - Export constants: `ADMIN_SECRET_STORAGE_KEY = "marinara-admin-secret"`, `LEGACY_ADMIN_SECRET_STORAGE_KEY = "marinara_admin_secret"`, `REMOTE_FINITE_REQUEST_TIMEOUT_MS = 30_000`, `REMOTE_LLM_STREAM_IDLE_TIMEOUT_MS = 120_000`, `REMOTE_RUNTIME_NOT_CONFIGURED_MESSAGE = "No De-Koi server address is set. Enter it in Settings → Advanced → Remote Runtime URL."`.
-- Export types: `RuntimeTarget` (`{ baseUrl: string; authorization?: string }`), `RemoteRuntimeHealthCheck`.
+- Export types: `RuntimeTarget` (`{ baseUrl: string; authorization?: string }`), `RemoteRuntimeHealthCheck` (where `health` has `{ ok: boolean; runtime?: string; writable?: boolean }` — note `runtime` MUST be optional `runtime?: string` to match diagnostics/onboarding health snapshots).
 - Maintain complete `REMOTE_COMMANDS` set (must pass `scripts/check-remote-runtime-dispatch.mjs`, matching every remote Tauri command invoked across the codebase) and `PRIVILEGED_REMOTE_COMMANDS` set (`profile_import`, `backup_create`, `backup_list`, `backup_delete`, `backup_download`, `import_list_directory`, `import_st_bulk_scan`, `import_st_bulk_run`, `admin_expunge_command`, `admin_clear_all_command`, `update_apply`, plus all `local_sidecar_*` commands).
 - Privileged invocation check (`remoteInvokeRequiresAdmin`): `PRIVILEGED_REMOTE_COMMANDS`, `tts_update_config`, `storage_create`/`storage_update` when `args.entity === "connections"`, `llm_complete` when `requestUsesLocalSidecar(args.request)`, `llm_embed`/`lorebook_vectorize` when `requestUsesLocalSidecar(args.body)`, `connection_test`/`connection_test_message`/`connection_models` when `args.id === LOCAL_SIDECAR_CONNECTION_ID`, `llm_list_models` when `args.connectionId === LOCAL_SIDECAR_CONNECTION_ID`.
 - Export functions:
@@ -90,9 +90,9 @@ This specification defines the behavioral, transport, error-handling, caching/in
 ### 4. `storage-api.ts`
 
 - Export `storageApi: StorageGateway`, `chatTranscriptStorageApi: ChatTranscriptPort`, `chatMetadataStorageApi: ChatMetadataPort`.
-- Normalizes read records using `getStorageCollectionMetadata(entity).readJsonFields` (parsing JSON strings for array/object fields, falling back to `[]` or `{}`/`null`).
+- Normalizes read records using `getStorageCollectionMetadata(entity).readJsonFields` (parsing JSON strings for array/object fields; for `array` fields and `object` fields with `fallback: "null"`, normalizes only when `field.name in record` falling back to `[]` or `null`; for `object` fields with `fallback: "empty-object"`, ALWAYS initializes missing/non-object fields to `{}` even when `field.name` is absent from the raw record — e.g. `chats.metadata` must always be `{}` when omitted by the backend).
 - Normalizes `promptFull` (`prompt_preset_bundle`) across `preset`, `sections`, `groups`, `choiceBlocks`.
-- Invalidates remote managed asset object URLs using `getStorageCollectionMetadata(entity).writeInvalidation` / `deleteInvalidation` on `create`/`update`/`delete` (using `{ timeoutMs: null }`).
+- Invalidates remote managed asset object URLs using `getStorageCollectionMetadata(entity).writeInvalidation` / `deleteInvalidation` (typed with `import type { StorageManagedAssetKind } from "@/engine/capabilities/storage-collections"` so `StorageManagedAssetKind` remains referenced for `knip`) on `create`/`update`/`delete` (using `{ timeoutMs: null }`).
 - Collapses excess blank lines (`collapseExcessBlankLines`) in `updateChatMessage` (content + swipes) and `updateChatMessageContentIfUnchanged`.
 - Validates `messageExtraRecord` (throws `ApiError("Message extra must be a JSON object", 400)` on invalid extra), fills `chatMessageDefaults` (`displayText: null, isGenerated: role !== "user", tokenCount: null, generationInfo: null`, default swipe, clamped `activeSwipeIndex`).
 - Implements `resolveImageAttachmentDataUrl` (inline `data:image/`, gallery lookup via `storageApi.get("gallery", galleryId)`, direct URL, and `resolveGalleryFileUrl`), conditional updates (`updateChatIfUnchanged`, `updateAppSettingsIfUnchanged` validating response shape and matching IDs), memory/story worker lease delegation (`story:${workerId}` prefix for story consolidation), canonical memory, background jobs, tracker snapshots, lorebook entries, and `chatTranscriptStorageApi` / `chatMetadataStorageApi` facade ports.
@@ -155,3 +155,19 @@ This specification defines the behavioral, transport, error-handling, caching/in
 - **`storage-commands-api.ts`**: Export `storageCommandsApi` (`duplicate`).
 - **`bot-browser-command-api.ts`**: Export `botBrowserPath` and `botBrowserCommandApi` (`get`, `post`).
 - **`admin-api.ts`**: Export `ExpungeSuccessReceipt`, `ExpungeFailureReceipt`, `ExpungeError`, `getExpungeFailureReceipt`, `adminApi` (`expunge` deduping scopes and validating/normalizing receipts, `clearAll`).
+
+## Runtime Contract Clarifications (Playwright & Integration Parity)
+
+- `src/shared/api/storage-api.ts`:
+  - `chatMessageDefaults(chatId, value)`: defaults `role` to `"user"` (not `"assistant"`), places default fields `{ displayText: null, isGenerated: role !== "user", tokenCount: null, generationInfo: null, ...messageExtraRecord(value.extra) }` inside `extra` (not top-level), and defaults `swipes` to `[{ content, extra }]`.
+  - `patchChatMessageExtra(messageId, patch)`: fetches `storageApi.get("messages", messageId, { fields: ["extra"] })`, throws `ApiError(..., 404)` if missing, and merges `{ ...existingExtra, ...patch }` instead of overwriting `extra`.
+  - `getWorldState(chatId)`: reads `const chat = await storageApi.get("chats", chatId)` and returns `(chat?.gameState) ?? null` (never invokes `tracker_snapshot_latest`).
+  - `promptFull(presetId)`: normalizes `choiceBlocks` under entity `"prompt-variables"` (not `"prompt-groups"`).
+- `src/shared/api/llm-api.ts`:
+  - `embed(request)`: invokes `llm_embed` with `{ body: { input: request.texts, connectionId: request.connectionId ?? null, model: request.model ?? null } }` and parses `response.data?.map(item => item.embedding)`.
+  - `stream` remote branch: skips yielding `event.type === "done"` (`if (event.type === "done") continue;`) and returns immediately after yielding `event.type === "error"`.
+- `src/shared/api/generation-runner-api.ts`:
+  - `start`, `cancel`, and `list` always use `remotePrivilegedHeaders(target, { "content-type": "application/json", ... })`.
+  - `generationRunnerHealth()` checks `remoteRuntimeTarget()` directly without gating on `hasEmbeddedTauriRuntime()`.
+- `src/shared/api/integration-gateway.ts`:
+  - `music.isEnabled()`, `music.spotify.isReady()`, and `discord.mirrorMessage()`'s core-module check MUST catch errors, log a warning via `console.warn`, and return `false` (never throw when `music_settings`, `music_status`, or core-module settings are unavailable/unimplemented!).
