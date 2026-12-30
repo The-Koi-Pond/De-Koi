@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// API Provider Definitions
-// ──────────────────────────────────────────────
 import type { APIProvider } from "../types/connection.js";
 
 export interface ProviderDefinition {
@@ -9,9 +6,7 @@ export interface ProviderDefinition {
   defaultBaseUrl: string;
   modelsEndpoint: string;
   supportsStreaming: boolean;
-  /** Whether the API key is sent via Authorization header (vs custom header) */
   usesAuthHeader: boolean;
-  /** Custom header name for API key (e.g. "x-api-key" for Anthropic) */
   apiKeyHeader: string | null;
 }
 
@@ -144,23 +139,6 @@ export const PROVIDERS: Record<APIProvider, ProviderDefinition> = {
   },
 };
 
-const TAURI_RUNTIME_PROVIDERS: readonly APIProvider[] = [
-  "openai",
-  "openai_chatgpt",
-  "anthropic",
-  "claude_subscription",
-  "google",
-  "google_ai_plan",
-  "google_vertex",
-  "mistral",
-  "cohere",
-  "openrouter",
-  "nanogpt",
-  "xai",
-  "custom",
-  "image_generation",
-] as const;
-
 export function isTauriRuntimeProvider(provider: APIProvider): boolean {
-  return TAURI_RUNTIME_PROVIDERS.includes(provider);
+  return Object.prototype.hasOwnProperty.call(PROVIDERS, provider);
 }

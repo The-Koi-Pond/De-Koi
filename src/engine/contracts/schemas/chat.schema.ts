@@ -1,20 +1,11 @@
-// ──────────────────────────────────────────────
-// Chat Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
 
 import { defaultBackgroundAgentIdsForNewChat } from "../constants/chat-modes";
 
-const canonicalChatModeSchema = z.enum(["conversation", "roleplay", "fanfic", "trance"]);
-
 export const chatModeSchema = z.preprocess(
   (value) => (value === "visual_novel" ? "roleplay" : value),
-  canonicalChatModeSchema,
+  z.enum(["conversation", "roleplay", "fanfic", "trance"]),
 );
-
-const messageRoleSchema = z.enum(["user", "assistant", "system", "narrator"]);
-const jsonObjectSchema = z.record(z.string(), z.unknown());
-const createMessageSwipeSchema = z.object({ content: z.string() }).passthrough();
 
 export const createChatSchema = z
   .object({
@@ -26,40 +17,41 @@ export const createChatSchema = z
     promptPresetId: z.string().nullable().default(null),
     connectionId: z.string().nullable().default(null),
   })
-  .transform((chat) => {
+  .transform((chat): typeof chat & { metadata?: { activeAgentIds: string[]; enableAgents: boolean } } => {
     const activeAgentIds = defaultBackgroundAgentIdsForNewChat(chat.mode);
-    if (activeAgentIds.length === 0) return chat;
-    return {
-      ...chat,
-      metadata: {
-        activeAgentIds,
-        enableAgents: true,
-      },
-    };
+    if (activeAgentIds.length > 0) {
+      return {
+        ...chat,
+        metadata: {
+          activeAgentIds,
+          enableAgents: true,
+        },
+      };
+    }
+    return chat;
   });
 
 export const createMessageSchema = z
   .object({
     chatId: z.string(),
-    role: messageRoleSchema,
+    role: z.enum(["user", "assistant", "system", "narrator"]),
     characterId: z.string().nullable().default(null),
     content: z.string(),
-    extra: jsonObjectSchema.optional(),
-    activeSwipeIndex: z.number().int().nonnegative().optional(),
-    swipes: z.array(createMessageSwipeSchema).optional(),
+    extra: z.record(z.string(), z.unknown()).optional(),
+    activeSwipeIndex: z.number().int().min(0).optional(),
+    swipes: z.array(z.object({ content: z.string() }).passthrough()).optional(),
   })
-  .superRefine((message, ctx) => {
-    const effectiveSwipeCount = message.swipes && message.swipes.length > 0 ? message.swipes.length : 1;
-    if (message.activeSwipeIndex !== undefined && message.activeSwipeIndex >= effectiveSwipeCount) {
+  .superRefine((value, ctx) => {
+    const effectiveSwipeCount = value.swipes?.length ? value.swipes.length : 1;
+    if (value.activeSwipeIndex !== undefined && value.activeSwipeIndex >= effectiveSwipeCount) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["activeSwipeIndex"],
         message: "activeSwipeIndex must resolve to an existing swipe",
       });
     }
   });
 
-// Auto-summarization entries — shape-only validation (no length caps).
 const summaryEntrySchema = z.object({
   summary: z.string(),
   keyDetails: z.array(z.string()),

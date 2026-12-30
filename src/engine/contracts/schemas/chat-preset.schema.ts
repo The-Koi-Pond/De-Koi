@@ -1,7 +1,5 @@
-// ──────────────────────────────────────────────
-// Chat Preset Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
+
 import { chatModeSchema } from "./chat.schema.js";
 
 export const chatPresetSettingsSchema = z

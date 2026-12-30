@@ -1,18 +1,16 @@
-// ──────────────────────────────────────────────
-// Character Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
+
 import { deepPatchSchema, patchSchema } from "./patch-schema";
 
-const characterMemoryPersistenceSchema = z.enum(["character", "chat"]);
+export const characterMemoryPersistenceSchema = z.enum(["character", "chat"]);
 
-const depthPromptSchema = z.object({
+export const depthPromptSchema = z.object({
   prompt: z.string().default(""),
   depth: z.number().int().min(0).default(4),
   role: z.enum(["system", "user", "assistant"]).default("system"),
 });
 
-const publicProfileSchema = patchSchema(
+export const publicProfileSchema = patchSchema(
   z.object({
     displayName: z.string().default(""),
     handle: z.string().default(""),
@@ -21,7 +19,7 @@ const publicProfileSchema = patchSchema(
   }),
 ).passthrough();
 
-const musicFavoriteSongSchema = z
+export const musicFavoriteSongSchema = z
   .object({
     title: z.string().default(""),
     artist: z.string().optional(),
@@ -29,7 +27,7 @@ const musicFavoriteSongSchema = z
   })
   .passthrough();
 
-const musicProfileSchema = patchSchema(
+export const musicProfileSchema = patchSchema(
   z.object({
     publicListeningEnabled: z.boolean().default(false),
     favoriteGenres: z.array(z.string()).prefault([]),
@@ -52,7 +50,7 @@ export const characterExtensionsSchema = z
   })
   .passthrough();
 
-const characterBookEntrySchema = z
+export const characterBookEntrySchema = z
   .object({
     keys: z.array(z.string()).prefault([]),
     content: z.string().default(""),
@@ -71,7 +69,7 @@ const characterBookEntrySchema = z
   })
   .passthrough();
 
-const characterBookSchema = z
+export const characterBookSchema = z
   .object({
     name: z.string().default(""),
     description: z.string().default(""),
@@ -94,9 +92,9 @@ export const characterDataSchema = z
     creator_notes: z.string().default(""),
     system_prompt: z.string().default(""),
     post_history_instructions: z.string().default(""),
-    tags: z.array(z.string()).prefault([]),
     creator: z.string().default(""),
     character_version: z.string().default(""),
+    tags: z.array(z.string()).prefault([]),
     alternate_greetings: z.array(z.string()).prefault([]),
     extensions: characterExtensionsSchema.prefault({}),
     character_book: characterBookSchema.nullable().default(null),
@@ -116,20 +114,18 @@ export const createCharacterSchema = z
   })
   .passthrough();
 
-const updateCharacterBookEntrySchema = patchSchema(characterBookEntrySchema);
-const updateCharacterBookSchema = patchSchema(characterBookSchema.omit({ entries: true }))
-  .extend({
-    entries: z.array(updateCharacterBookEntrySchema).optional(),
-  })
-  .nullable()
-  .optional();
-const updateCharacterDataSchema = deepPatchSchema(characterDataSchema).extend({
-  character_book: updateCharacterBookSchema,
-});
-
 export const updateCharacterSchema = z
   .object({
-    data: updateCharacterDataSchema.optional(),
+    data: deepPatchSchema(characterDataSchema)
+      .extend({
+        character_book: patchSchema(characterBookSchema.omit({ entries: true }))
+          .extend({
+            entries: z.array(patchSchema(characterBookEntrySchema)).optional(),
+          })
+          .nullable()
+          .optional(),
+      })
+      .optional(),
     memoryPersistence: characterMemoryPersistenceSchema.optional(),
   })
   .passthrough();

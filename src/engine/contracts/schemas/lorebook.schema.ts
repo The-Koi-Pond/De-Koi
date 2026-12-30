@@ -1,28 +1,91 @@
-// ──────────────────────────────────────────────
-// Lorebook Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
+
+import { patchSchema } from "./patch-schema";
 
 export const lorebookCategorySchema = z.enum(["world", "character", "npc", "spellbook", "uncategorized"]);
 
-const lorebookGeneratedBySchema = z.enum(["user", "agent", "import", "lorebook-maker", "game-session"]);
+export const createLorebookFolderSchema = z.object({
+  lorebookId: z.string(),
+  name: z.string().min(1).max(200),
+  enabled: z.boolean().default(true),
+  parentFolderId: z.string().nullable().default(null),
+  order: z.number().int().default(0),
+  sortOrder: z.number().int().optional(),
+});
 
-const selectiveLogicSchema = z.enum(["and", "and_all", "or", "not", "not_all"]);
-
-const lorebookFilterModeSchema = z.enum(["any", "include", "exclude"]);
-
-const lorebookScopeModeSchema = z.enum(["all", "disabled", "specific"]);
+export const updateLorebookFolderSchema = z.object({
+  name: z.string().min(1).max(200).optional(),
+  enabled: z.boolean().optional(),
+  parentFolderId: z.string().nullable().optional(),
+  order: z.number().int().optional(),
+  sortOrder: z.number().int().optional(),
+});
 
 const lorebookScopeSchema = z.object({
-  mode: lorebookScopeModeSchema.default("all"),
+  mode: z.enum(["all", "disabled", "specific"]).default("all"),
   chatIds: z.array(z.string()).prefault([]),
 });
 
-function defaultLorebookScope() {
-  return { mode: "all" as const, chatIds: [] };
-}
+const lorebookGeneratedBySchema = z.enum(["user", "agent", "import", "lorebook-maker", "game-session"]);
 
-const lorebookMatchingSourceSchema = z.enum([
+export const createLorebookSchema = z.object({
+  name: z.string().min(1).max(200),
+  description: z.string().default(""),
+  category: lorebookCategorySchema.default("uncategorized"),
+  imagePath: z.string().nullable().default(null),
+  scanDepth: z.number().int().min(0).default(2),
+  tokenBudget: z.number().int().min(0).default(2048),
+  recursiveScanning: z.boolean().default(false),
+  maxRecursionDepth: z.number().int().min(1).max(10).default(3),
+  characterId: z.string().nullable().default(null),
+  characterIds: z.array(z.string()).prefault([]),
+  personaId: z.string().nullable().default(null),
+  personaIds: z.array(z.string()).prefault([]),
+  chatId: z.string().nullable().default(null),
+  scope: lorebookScopeSchema.prefault({ mode: "all", chatIds: [] }),
+  isGlobal: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  excludeFromVectorization: z.boolean().default(false),
+  tags: z.array(z.string()).prefault([]),
+  folderId: z.string().nullable().default(null),
+  generatedBy: lorebookGeneratedBySchema.nullable().default(null),
+  sourceAgentId: z.string().nullable().default(null),
+});
+
+export const updateLorebookSchema = patchSchema(createLorebookSchema).superRefine((value, ctx) => {
+  const hasCharacterId = typeof value.characterId === "string" && value.characterId.trim().length > 0;
+  const hasCharacterIds = Array.isArray(value.characterIds) && value.characterIds.length > 0;
+  const hasPersonaId = typeof value.personaId === "string" && value.personaId.trim().length > 0;
+  const hasPersonaIds = Array.isArray(value.personaIds) && value.personaIds.length > 0;
+
+  if (hasCharacterId && hasCharacterIds) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["characterIds"],
+      message: "Use either characterId or characterIds, not both.",
+    });
+  }
+
+  if (hasPersonaId && hasPersonaIds) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["personaIds"],
+      message: "Use either personaId or personaIds, not both.",
+    });
+  }
+
+  if (value.isGlobal === true && (hasCharacterId || hasCharacterIds || hasPersonaId || hasPersonaIds)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["isGlobal"],
+      message: "Global lorebooks cannot also target specific characters or personas.",
+    });
+  }
+});
+
+const filterModeSchema = z.enum(["any", "include", "exclude"]);
+
+const additionalMatchingSourceSchema = z.enum([
   "character_name",
   "character_description",
   "character_personality",
@@ -38,126 +101,11 @@ const activationConditionSchema = z.object({
   value: z.string(),
 });
 
-const lorebookScheduleSchema = z.object({
+const lorebookEntryScheduleSchema = z.object({
   activeTimes: z.array(z.string()).prefault([]),
   activeDates: z.array(z.string()).prefault([]),
   activeLocations: z.array(z.string()).prefault([]),
 });
-
-const lorebookEmbeddingSchema = z.array(z.number()).nullable();
-const lorebookEmbeddingModelSchema = z.string().nullable();
-const lorebookEmbeddingConnectionIdSchema = z.string().nullable();
-const lorebookEmbeddingUpdatedAtSchema = z.string().nullable();
-
-// ──────────────────────────────────────────────
-// Folders — collapsible containers for entries
-// `parentFolderId` nests a folder under another folder in the same lorebook
-// (null = top level). Parent validity (same lorebook, no self-parent, no
-// cycle) is checked at the storage write path; the editor mirrors that guard as
-// immediate UI feedback. The activation scanner also gates entries beneath any
-// disabled ancestor.
-// ──────────────────────────────────────────────
-export const createLorebookFolderSchema = z.object({
-  lorebookId: z.string(),
-  name: z.string().min(1).max(200),
-  enabled: z.boolean().default(true),
-  parentFolderId: z.string().nullable().default(null),
-  order: z.number().int().default(0),
-  /** Legacy storage/display fallback. Writers should keep this aligned with order until persisted rows migrate. */
-  sortOrder: z.number().int().optional(),
-});
-
-export const updateLorebookFolderSchema = z.object({
-  name: z.string().min(1).max(200).optional(),
-  enabled: z.boolean().optional(),
-  parentFolderId: z.string().nullable().optional(),
-  order: z.number().int().optional(),
-  /** Legacy storage/display fallback. Writers should keep this aligned with order until persisted rows migrate. */
-  sortOrder: z.number().int().optional(),
-});
-
-export const createLorebookSchema = z.object({
-  name: z.string().min(1).max(200),
-  description: z.string().default(""),
-  category: lorebookCategorySchema.default("uncategorized"),
-  imagePath: z.string().nullable().default(null),
-  scanDepth: z.number().int().min(0).default(2),
-  tokenBudget: z.number().int().min(0).default(2048),
-  // Scan-level enabler: any active lorebook with this enabled starts recursion.
-  recursiveScanning: z.boolean().default(false),
-  // When multiple active lorebooks enable recursion, the scanner uses the highest active depth.
-  maxRecursionDepth: z.number().int().min(1).max(10).default(3),
-  characterId: z.string().nullable().default(null),
-  characterIds: z.array(z.string()).prefault([]),
-  personaId: z.string().nullable().default(null),
-  personaIds: z.array(z.string()).prefault([]),
-  chatId: z.string().nullable().default(null),
-  scope: lorebookScopeSchema.prefault(defaultLorebookScope),
-  isGlobal: z.boolean().default(false),
-  enabled: z.boolean().default(true),
-  excludeFromVectorization: z.boolean().default(false),
-  tags: z.array(z.string()).prefault([]),
-  folderId: z.string().nullable().default(null),
-  generatedBy: lorebookGeneratedBySchema.nullable().default(null),
-  sourceAgentId: z.string().nullable().default(null),
-});
-
-export const updateLorebookSchema = z
-  .object({
-    name: z.string().min(1).max(200).optional(),
-    description: z.string().optional(),
-    category: lorebookCategorySchema.optional(),
-    imagePath: z.string().nullable().optional(),
-    scanDepth: z.number().int().min(0).optional(),
-    tokenBudget: z.number().int().min(0).optional(),
-    // Scan-level enabler: any active lorebook with this enabled starts recursion.
-    recursiveScanning: z.boolean().optional(),
-    // When multiple active lorebooks enable recursion, the scanner uses the highest active depth.
-    maxRecursionDepth: z.number().int().min(1).max(10).optional(),
-    characterId: z.string().nullable().optional(),
-    characterIds: z.array(z.string()).optional(),
-    personaId: z.string().nullable().optional(),
-    personaIds: z.array(z.string()).optional(),
-    chatId: z.string().nullable().optional(),
-    scope: lorebookScopeSchema.optional(),
-    isGlobal: z.boolean().optional(),
-    enabled: z.boolean().optional(),
-    excludeFromVectorization: z.boolean().optional(),
-    tags: z.array(z.string()).optional(),
-    folderId: z.string().nullable().optional(),
-    generatedBy: lorebookGeneratedBySchema.nullable().optional(),
-    sourceAgentId: z.string().nullable().optional(),
-  })
-  .superRefine((value, ctx) => {
-    const hasCharacterId = typeof value.characterId === "string" && value.characterId.trim().length > 0;
-    const hasCharacterIds = value.characterIds !== undefined && value.characterIds.length > 0;
-    const hasPersonaId = typeof value.personaId === "string" && value.personaId.trim().length > 0;
-    const hasPersonaIds = value.personaIds !== undefined && value.personaIds.length > 0;
-
-    if (hasCharacterId && hasCharacterIds) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["characterIds"],
-        message: "Use either characterId or characterIds, not both.",
-      });
-    }
-
-    if (hasPersonaId && hasPersonaIds) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["personaIds"],
-        message: "Use either personaId or personaIds, not both.",
-      });
-    }
-
-    if (value.isGlobal === true && (hasCharacterId || hasCharacterIds || hasPersonaId || hasPersonaIds)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["isGlobal"],
-        message: "Global lorebooks cannot also target specific characters or personas.",
-      });
-    }
-  });
 
 export const createLorebookEntrySchema = z.object({
   lorebookId: z.string(),
@@ -171,23 +119,22 @@ export const createLorebookEntrySchema = z.object({
   enabled: z.boolean().default(true),
   constant: z.boolean().default(false),
   selective: z.boolean().default(false),
-  selectiveLogic: selectiveLogicSchema.default("and"),
+  selectiveLogic: z.enum(["and", "and_all", "or", "not", "not_all"]).default("and"),
   probability: z.number().nullable().default(null),
   scanDepth: z.number().nullable().default(null),
   matchWholeWords: z.boolean().default(false),
   caseSensitive: z.boolean().default(false),
   useRegex: z.boolean().default(false),
-  characterFilterMode: lorebookFilterModeSchema.default("any"),
+  characterFilterMode: filterModeSchema.default("any"),
   characterFilterIds: z.array(z.string()).prefault([]),
-  characterTagFilterMode: lorebookFilterModeSchema.default("any"),
+  characterTagFilterMode: filterModeSchema.default("any"),
   characterTagFilters: z.array(z.string()).prefault([]),
-  generationTriggerFilterMode: lorebookFilterModeSchema.default("any"),
+  generationTriggerFilterMode: filterModeSchema.default("any"),
   generationTriggerFilters: z.array(z.string()).prefault([]),
-  additionalMatchingSources: z.array(lorebookMatchingSourceSchema).prefault([]),
+  additionalMatchingSources: z.array(additionalMatchingSourceSchema).prefault([]),
   position: z.number().int().min(0).max(2).default(0),
   depth: z.number().int().min(0).default(4),
   order: z.number().int().default(100),
-  /** Legacy storage/display fallback. Writers should keep this aligned with order until persisted rows migrate. */
   sortOrder: z.number().int().optional(),
   role: z.enum(["system", "user", "assistant"]).default("system"),
   sticky: z.number().nullable().default(null),
@@ -196,7 +143,6 @@ export const createLorebookEntrySchema = z.object({
   ephemeral: z.number().int().min(0).nullable().default(null),
   group: z.string().default(""),
   groupWeight: z.number().nullable().default(null),
-  /** Optional folder this entry belongs to. Null/omitted = root level. */
   folderId: z.string().nullable().default(null),
   preventRecursion: z.boolean().default(false),
   excludeRecursion: z.boolean().default(false),
@@ -204,73 +150,19 @@ export const createLorebookEntrySchema = z.object({
   groupOverride: z.boolean().default(false),
   useGroupScoring: z.boolean().default(false),
   locked: z.boolean().default(false),
+  excludeFromVectorization: z.boolean().default(false),
   tag: z.string().default(""),
   relationships: z.record(z.string(), z.string()).prefault({}),
   dynamicState: z.record(z.string(), z.unknown()).prefault({}),
   activationConditions: z.array(activationConditionSchema).prefault([]),
-  schedule: lorebookScheduleSchema.nullable().default(null),
-  excludeFromVectorization: z.boolean().default(false),
-  embedding: lorebookEmbeddingSchema.optional(),
-  embeddingModel: lorebookEmbeddingModelSchema.optional(),
-  embeddingConnectionId: lorebookEmbeddingConnectionIdSchema.optional(),
-  embeddingUpdatedAt: lorebookEmbeddingUpdatedAtSchema.optional(),
+  schedule: lorebookEntryScheduleSchema.nullable().default(null),
+  embedding: z.array(z.number()).nullable().optional(),
+  embeddingModel: z.string().nullable().optional(),
+  embeddingConnectionId: z.string().nullable().optional(),
+  embeddingUpdatedAt: z.string().nullable().optional(),
 });
 
-export const updateLorebookEntrySchema = z.object({
-  lorebookId: z.string().optional(),
-  name: z.string().min(1).max(200).optional(),
-  content: z.string().optional(),
-  description: z.string().optional(),
-  sourceChatId: z.string().nullable().optional(),
-  sourceMessageId: z.string().nullable().optional(),
-  keys: z.array(z.string()).optional(),
-  secondaryKeys: z.array(z.string()).optional(),
-  enabled: z.boolean().optional(),
-  constant: z.boolean().optional(),
-  selective: z.boolean().optional(),
-  selectiveLogic: selectiveLogicSchema.optional(),
-  probability: z.number().nullable().optional(),
-  scanDepth: z.number().nullable().optional(),
-  matchWholeWords: z.boolean().optional(),
-  caseSensitive: z.boolean().optional(),
-  useRegex: z.boolean().optional(),
-  characterFilterMode: lorebookFilterModeSchema.optional(),
-  characterFilterIds: z.array(z.string()).optional(),
-  characterTagFilterMode: lorebookFilterModeSchema.optional(),
-  characterTagFilters: z.array(z.string()).optional(),
-  generationTriggerFilterMode: lorebookFilterModeSchema.optional(),
-  generationTriggerFilters: z.array(z.string()).optional(),
-  additionalMatchingSources: z.array(lorebookMatchingSourceSchema).optional(),
-  position: z.number().int().min(0).max(2).optional(),
-  depth: z.number().int().min(0).optional(),
-  order: z.number().int().optional(),
-  /** Legacy storage/display fallback. Writers should keep this aligned with order until persisted rows migrate. */
-  sortOrder: z.number().int().optional(),
-  role: z.enum(["system", "user", "assistant"]).optional(),
-  sticky: z.number().nullable().optional(),
-  cooldown: z.number().nullable().optional(),
-  delay: z.number().nullable().optional(),
-  ephemeral: z.number().int().min(0).nullable().optional(),
-  group: z.string().optional(),
-  groupWeight: z.number().nullable().optional(),
-  folderId: z.string().nullable().optional(),
-  preventRecursion: z.boolean().optional(),
-  excludeRecursion: z.boolean().optional(),
-  delayUntilRecursion: z.boolean().optional(),
-  groupOverride: z.boolean().optional(),
-  useGroupScoring: z.boolean().optional(),
-  locked: z.boolean().optional(),
-  tag: z.string().optional(),
-  relationships: z.record(z.string(), z.string()).optional(),
-  dynamicState: z.record(z.string(), z.unknown()).optional(),
-  activationConditions: z.array(activationConditionSchema).optional(),
-  schedule: lorebookScheduleSchema.nullable().optional(),
-  excludeFromVectorization: z.boolean().optional(),
-  embedding: lorebookEmbeddingSchema.optional(),
-  embeddingModel: lorebookEmbeddingModelSchema.optional(),
-  embeddingConnectionId: lorebookEmbeddingConnectionIdSchema.optional(),
-  embeddingUpdatedAt: lorebookEmbeddingUpdatedAtSchema.optional(),
-});
+export const updateLorebookEntrySchema = patchSchema(createLorebookEntrySchema);
 
 export type CreateLorebookInput = z.input<typeof createLorebookSchema>;
 export type UpdateLorebookInput = z.infer<typeof updateLorebookSchema>;

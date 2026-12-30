@@ -1,8 +1,3 @@
-// ──────────────────────────────────────────────
-// Image MIME types (shared client + server)
-// ──────────────────────────────────────────────
-
-/** MIME types for image responses (used by the server's file serving route). */
 export const IMAGE_MIME_MAP: Readonly<Record<string, string>> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",

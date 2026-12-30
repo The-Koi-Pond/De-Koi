@@ -1,13 +1,11 @@
-// ──────────────────────────────────────────────
-// Agent Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
-import { patchSchema } from "./patch-schema";
+
 import {
   MAX_CUSTOM_AGENT_ACTIVATION_SCAN_DEPTH,
   normalizeCustomAgentActivationKeywords,
   normalizeCustomAgentActivationScanDepth,
 } from "../constants/agent-activation";
+import { patchSchema } from "./patch-schema";
 
 const agentPhaseSchema = z.enum(["pre_generation", "parallel", "post_processing"]);
 
@@ -34,7 +32,7 @@ const agentResultTypeSchema = z.enum([
   "secret_plot",
 ]);
 
-const customAgentActivationSettingsSchema = z
+const agentSettingsSchema = z
   .object({
     activationKeywords: z
       .preprocess(normalizeCustomAgentActivationKeywords, z.array(z.string().trim().min(1)).max(100))
@@ -59,7 +57,7 @@ export const createAgentConfigSchema = z.object({
   connectionId: z.string().nullable().default(null),
   resultType: agentResultTypeSchema.optional(),
   promptTemplate: z.string().default(""),
-  settings: customAgentActivationSettingsSchema.prefault({}),
+  settings: agentSettingsSchema.prefault({}),
 });
 
 export const updateAgentConfigSchema = patchSchema(createAgentConfigSchema);
