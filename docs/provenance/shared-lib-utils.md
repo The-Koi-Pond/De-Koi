@@ -152,3 +152,24 @@ This document specifies the behavioral contracts for the 23 `src/shared/lib/` ut
 ### 23. `src/shared/lib/temperature-units.ts`
 
 - Exports `TEMPERATURE_UNITS = ["celsius", "fahrenheit"] as const`, `TemperatureUnit`, `normalizeTemperatureUnit`.
+
+## `src/shared/lib/utils.ts` — `getAvatarCropStyle` Exact Contract
+
+- When `!crop`: return `{}`.
+- When `isLegacyAvatarCrop(crop)`:
+  - `isIdentityCrop = crop.zoom === 1 && crop.offsetX === 0 && crop.offsetY === 0`
+  - `transform = "scale(" + crop.zoom + ") translate(" + crop.offsetX + "%, " + crop.offsetY + "%)"`
+  - If `crop.fullImage`: return `{ objectFit: "contain", ...(isIdentityCrop ? {} : { transform }) }`.
+  - Else if `isIdentityCrop`: return `{}`.
+  - Else: return `{ transform }`.
+- When current-format `AvatarCrop` (`{ srcX, srcY, srcWidth, srcHeight }`):
+  - If `srcWidth <= 0 || srcHeight <= 0`: return `{}`.
+  - ALWAYS return (even when `srcX === 0 && srcY === 0 && srcWidth === 1 && srcHeight === 1` — NEVER short-circuit full-frame current crops to `{}`!):
+    - `position: "absolute"`
+    - `width: "${100 / srcWidth}%"`
+    - `height: "${100 / srcHeight}%"`
+    - `left: "${(-srcX / srcWidth) * 100}%"`
+    - `top: "${(-srcY / srcHeight) * 100}%"`
+    - `maxWidth: "none"`
+    - `maxHeight: "none"`
+    - `objectFit: "fill"`

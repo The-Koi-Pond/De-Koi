@@ -154,7 +154,7 @@ export function getAvatarCropStyle(crop: AvatarCropValue | null | undefined): CS
     return transform ? { transform } : {};
   }
 
-  if (!(crop.srcWidth > 0 && crop.srcHeight > 0)) {
+  if (crop.srcWidth <= 0 || crop.srcHeight <= 0) {
     return {};
   }
 
@@ -162,8 +162,8 @@ export function getAvatarCropStyle(crop: AvatarCropValue | null | undefined): CS
     position: "absolute",
     width: `${100 / crop.srcWidth}%`,
     height: `${100 / crop.srcHeight}%`,
-    left: `${(-crop.srcX / crop.srcWidth) * 100 || 0}%`,
-    top: `${(-crop.srcY / crop.srcHeight) * 100 || 0}%`,
+    left: `${(-crop.srcX / crop.srcWidth) * 100}%`,
+    top: `${(-crop.srcY / crop.srcHeight) * 100}%`,
     maxWidth: "none",
     maxHeight: "none",
     objectFit: "fill",
