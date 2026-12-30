@@ -1,0 +1,4 @@
+interface:
+  display_name: "De-Koi Agent Workflow"
+  short_description: "De-Koi repo workflow overlay, lane cards, proof gates, and PR checklists."
+  default_prompt: "Follow the de-koi-agent-workflow skill and matching lane card for this De-Koi task."

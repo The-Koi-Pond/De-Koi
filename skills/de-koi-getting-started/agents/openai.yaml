@@ -1,0 +1,4 @@
+interface:
+  display_name: "De-Koi Getting Started"
+  short_description: "Onboard contributors with De-Koi docs, repo tour, app run, and test path."
+  default_prompt: "Use this skill when someone asks how to get started with De-Koi, run the app, or test workflows."
