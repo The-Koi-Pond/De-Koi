@@ -189,6 +189,11 @@ function normalizeEntryRecord(
   const updatedAt = readTrimmedString(raw.updatedAt) || createdAt;
   const id = readTrimmedString(raw.id) || generateId();
 
+  const tokenEstimate =
+    typeof raw.tokenEstimate === "number" && Number.isFinite(raw.tokenEstimate) && raw.tokenEstimate >= 0
+      ? Math.round(raw.tokenEstimate)
+      : estimateChatSummaryTokens(content);
+
   return {
     id,
     kind: "rolling",
@@ -202,7 +207,7 @@ function normalizeEntryRecord(
     ...(rangeEndIndex !== undefined ? { rangeEndIndex } : {}),
     ...(messageIds !== undefined ? { messageIds } : {}),
     ...(promptTemplateId !== undefined ? { promptTemplateId } : {}),
-    tokenEstimate: estimateChatSummaryTokens(content),
+    tokenEstimate,
     createdAt,
     updatedAt,
   };

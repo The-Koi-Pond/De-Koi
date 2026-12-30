@@ -82,100 +82,77 @@ const DEFERRED_FIELD_TOKENS = {
 } as const;
 
 export const SUPPORTED_MACROS: SupportedMacroDefinition[] = [
-  { syntax: "{{user}}", description: "Active persona or user display name.", category: "Identity" },
-  { syntax: "{{userName}}", description: "Alias for {{user}}.", category: "Identity" },
-  { syntax: "{{char}}", description: "Active character name.", category: "Identity" },
-  { syntax: "{{charName}}", description: "Alias for {{char}}.", category: "Identity" },
-  { syntax: "{{characters}}", description: "Comma-separated list of characters in the chat.", category: "Identity" },
-  { syntax: "{{group}}", description: "Comma-separated list of group characters.", category: "Identity" },
+  { syntax: "{{user}}", description: "Current user or persona name", category: "Identity" },
+  { syntax: "{{userName}}", description: "Alias for {{user}}", category: "Identity" },
   {
-    syntax: "{{groupNotMuted}}",
-    description: "Comma-separated list of active non-muted characters.",
+    syntax: "{{persona}}",
+    description: "Active persona description, personality, backstory, appearance, and scenario joined by new lines",
     category: "Identity",
   },
-  { syntax: "{{notChar}}", description: "Other participants in the chat besides {{char}}.", category: "Identity" },
+  { syntax: "{{char}}", description: "Current character name", category: "Identity" },
+  { syntax: "{{charName}}", description: "Alias for {{char}}", category: "Identity" },
+  { syntax: "{{characters}}", description: "All character names, comma-separated", category: "Identity" },
 
-  { syntax: "{{description}}", description: "Character description.", category: "Character" },
-  { syntax: "{{personality}}", description: "Character personality.", category: "Character" },
-  { syntax: "{{backstory}}", description: "Character backstory.", category: "Character" },
-  { syntax: "{{appearance}}", description: "Character appearance.", category: "Character" },
-  { syntax: "{{scenario}}", description: "Scene or character scenario.", category: "Character" },
-  { syntax: "{{example}}", description: "Character example dialogue.", category: "Character" },
-  { syntax: "{{mesExamples}}", description: "Alias for {{example}}.", category: "Character" },
-  { syntax: "{{mesExamplesRaw}}", description: "Raw character example dialogue.", category: "Character" },
-  { syntax: "{{charSysInfo}}", description: "Character system prompt override.", category: "Character" },
-  { syntax: "{{charPostHistory}}", description: "Character post-history instructions.", category: "Character" },
-
-  { syntax: "{{persona}}", description: "Active persona description.", category: "Persona" },
-  { syntax: "{{personaDescription}}", description: "Active persona description.", category: "Persona" },
-  { syntax: "{{personaPersonality}}", description: "Active persona personality.", category: "Persona" },
-  { syntax: "{{personaBackstory}}", description: "Active persona backstory.", category: "Persona" },
-  { syntax: "{{personaAppearance}}", description: "Active persona appearance.", category: "Persona" },
-  { syntax: "{{personaScenario}}", description: "Active persona scenario.", category: "Persona" },
-
-  { syntax: "{{input}}", description: "Latest user input.", category: "Chat & History" },
-  { syntax: "{{lastMessage}}", description: "Most recent visible message.", category: "Chat & History" },
-  { syntax: "{{lastUserMessage}}", description: "Most recent visible user message.", category: "Chat & History" },
-  { syntax: "{{lastCharMessage}}", description: "Most recent visible character message.", category: "Chat & History" },
+  { syntax: "{{description}}", description: "Current character description", category: "Character" },
+  { syntax: "{{personality}}", description: "Current character personality", category: "Character" },
+  { syntax: "{{backstory}}", description: "Current character backstory", category: "Character" },
+  { syntax: "{{appearance}}", description: "Current character appearance", category: "Character" },
+  { syntax: "{{scenario}}", description: "Current character scenario", category: "Character" },
+  { syntax: "{{example}}", description: "Current character example dialogue", category: "Character" },
+  { syntax: "{{charSysInfo}}", description: "Current character system prompt", category: "Character" },
   {
-    syntax: "{{idle_duration}}",
-    description: "Humanized time elapsed since the prior user message.",
-    category: "Chat & History",
-  },
-  { syntax: "{{model}}", description: "Active model identifier.", category: "Chat & History" },
-  { syntax: "{{chatId}}", description: "Current chat identifier.", category: "Chat & History" },
-  { syntax: "{{agent::TYPE}}", description: "Context payload from the named agent type.", category: "Chat & History" },
-
-  { syntax: "{{date}}", description: "Current local date (YYYY-MM-DD).", category: "Date & Time" },
-  { syntax: "{{isodate}}", description: "Current ISO date (YYYY-MM-DD).", category: "Date & Time" },
-  { syntax: "{{time}}", description: "Current local time (HH:MM).", category: "Date & Time" },
-  { syntax: "{{datetime}}", description: "Current ISO date and time with offset.", category: "Date & Time" },
-  { syntax: "{{isotime}}", description: "Current ISO date and time with offset.", category: "Date & Time" },
-  { syntax: "{{weekday}}", description: "Current weekday name.", category: "Date & Time" },
-
-  { syntax: "{{random::A::B}}", description: "Pick a random option (supports @weight).", category: "Random & Dice" },
-  {
-    syntax: "{{random:a,b,c}}",
-    description: "Pick a random item from a comma-separated list.",
-    category: "Random & Dice",
-  },
-  { syntax: "{{random:1:10}}", description: "Pick a random integer in an inclusive range.", category: "Random & Dice" },
-  {
-    syntax: "{{pick::A::B}}",
-    description: "Deterministically pick an option per chat and position.",
-    category: "Random & Dice",
-  },
-  {
-    syntax: "{{roll:1d20+5}}",
-    description: "Roll dice notation (e.g. d20, 2d6-1, or {{roll 6}}).",
-    category: "Random & Dice",
+    syntax: "{{charPostHistory}}",
+    description: "Current character post-history instructions",
+    category: "Character",
   },
 
-  { syntax: "{{setvar::name::value}}", description: "Store a macro variable.", category: "Variables" },
-  { syntax: "{{getvar::name}}", description: "Read a macro variable.", category: "Variables" },
+  { syntax: "{{input}}", description: "Most recent user message", category: "Context" },
+  { syntax: "{{model}}", description: "Current model name", category: "Context" },
+  { syntax: "{{chatId}}", description: "Current chat ID", category: "Context" },
+  { syntax: "{{agent::TYPE}}", description: "Cached output for an agent or tracker type", category: "Context" },
+
+  { syntax: "{{date}}", description: "Current real date in YYYY-MM-DD format", category: "Time" },
+  { syntax: "{{time}}", description: "Current real time in HH:MM format", category: "Time" },
+  { syntax: "{{datetime}} / {{isotime}}", description: "Current ISO timestamp", category: "Time" },
+  { syntax: "{{weekday}}", description: "Current weekday name", category: "Time" },
+
+  { syntax: "{{random}}", description: "Random number from 0 to 100", category: "Random" },
+  { syntax: "{{random:X:Y}}", description: "Random number between X and Y", category: "Random" },
+  { syntax: "{{random::A::B::C}}", description: "Randomly choose one of the provided options", category: "Random" },
   {
-    syntax: "{{addvar::name::value}}",
-    description: "Add to a numeric variable or append text.",
+    syntax: "{{random::A@2::B@0.5}}",
+    description: "Weighted random choice; weights are relative and may be decimals",
+    category: "Random",
+  },
+  { syntax: "{{roll:XdY}}", description: "Dice roll total such as 2d6", category: "Random" },
+
+  { syntax: "{{getvar::name}}", description: "Read a dynamic variable", category: "Variables" },
+  { syntax: "{{setvar::name::value}}", description: "Set a dynamic variable", category: "Variables" },
+  { syntax: "{{addvar::name::value}}", description: "Append to a dynamic variable", category: "Variables" },
+  {
+    syntax: "{{incvar::name}} / {{decvar::name}}",
+    description: "Increment or decrement a numeric variable",
     category: "Variables",
   },
-  { syntax: "{{incvar::name}}", description: "Increment a numeric variable by 1.", category: "Variables" },
-  { syntax: "{{decvar::name}}", description: "Decrement a numeric variable by 1.", category: "Variables" },
+  { syntax: "{{NAME}}", description: "Resolve a preset variable named NAME", category: "Variables" },
 
-  { syntax: "{{#if cond}}...{{else}}...{{/if}}", description: "Conditional block.", category: "Logic & Formatting" },
+  { syntax: "{{newline}} / {{\\n}}", description: "Insert a literal newline", category: "Formatting" },
+  { syntax: "{{trim}}", description: "Trim the final output", category: "Formatting" },
   {
-    syntax: "{{uppercase}}...{{/uppercase}}",
-    description: "Convert enclosed text to uppercase.",
-    category: "Logic & Formatting",
+    syntax: "{{trimStart}} / {{trimEnd}}",
+    description: "Trim whitespace at one edge of the output",
+    category: "Formatting",
   },
+  { syntax: "{{uppercase}}...{{/uppercase}}", description: "Uppercase a wrapped block", category: "Formatting" },
+  { syntax: "{{lowercase}}...{{/lowercase}}", description: "Lowercase a wrapped block", category: "Formatting" },
   {
-    syntax: "{{lowercase}}...{{/lowercase}}",
-    description: "Convert enclosed text to lowercase.",
-    category: "Logic & Formatting",
+    syntax: '{{#if char == "Name"}}...{{else}}...{{/if}}',
+    description: "Conditional block; supports ==, !=, contains, and straight or typographic quotes",
+    category: "Formatting",
   },
-  { syntax: "{{newline}}", description: "Insert a line break.", category: "Logic & Formatting" },
-  { syntax: "{{trim}}", description: "Trim surrounding whitespace.", category: "Logic & Formatting" },
-  { syntax: "{{// comment}}", description: "Comment stripped before generation.", category: "Logic & Formatting" },
-  { syntax: "{{noop}}", description: "Expands to nothing.", category: "Logic & Formatting" },
+  { syntax: "{{noop}}", description: "No-op placeholder removed from output", category: "Formatting" },
+  { syntax: "{{// comment}}", description: "Inline author comment removed from output", category: "Formatting" },
+  { syntax: '{{banned "text"}}', description: "Accepted but currently stripped from output", category: "Formatting" },
 ];
 
 const CHARACTER_MACRO_DETECT_RE =
@@ -758,6 +735,15 @@ function resolveMacrosInternal(
         case "username":
           return ctx.user;
         case "persona":
+          return [
+            resolveFieldValue(ctx.personaFields?.description, ctx, options, characterFieldDepth),
+            resolveFieldValue(ctx.personaFields?.personality, ctx, options, characterFieldDepth),
+            resolveFieldValue(ctx.personaFields?.backstory, ctx, options, characterFieldDepth),
+            resolveFieldValue(ctx.personaFields?.appearance, ctx, options, characterFieldDepth),
+            resolveFieldValue(ctx.personaFields?.scenario, ctx, options, characterFieldDepth),
+          ]
+            .filter(Boolean)
+            .join("\n");
         case "personadescription":
           return resolveFieldValue(ctx.personaFields?.description, ctx, options, characterFieldDepth);
         case "personapersonality":
@@ -847,7 +833,7 @@ function resolveMacrosInternal(
     return optionsList[hash % optionsList.length] ?? "";
   });
 
-  result = result.replace(/\{\{\s*random\s*\}\}/gi, () => String(Math.random()));
+  result = result.replace(/\{\{\s*random\s*\}\}/gi, () => String(Math.floor(Math.random() * 101)));
   result = result.replace(/\{\{\s*random(::|:)([\s\S]*?)\}\}/gi, (_m, sep: string, body: string) =>
     resolveRandomMacro(sep, body),
   );
