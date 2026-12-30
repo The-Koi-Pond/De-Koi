@@ -1,5 +1,5 @@
-import type { DragEvent } from "react";
-import { Check, Copy, MessageSquarePlus, Star, Trash2, User, X } from "lucide-react";
+import type { CSSProperties, DragEvent } from "react";
+import { Check, Copy, MessageCircle, Star, Trash2, User } from "lucide-react";
 
 import { getCharacterTitle } from "../../../../shared/lib/character-display";
 import { cn } from "../../../../shared/lib/utils";
@@ -25,8 +25,39 @@ export type CharacterListRowAssigningGroup = {
   memberIds: string[];
 };
 
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+interface CharacterListRowProps {
+  character: ParsedCharacterRow;
+  hasActiveChat: boolean;
+  isSelected: boolean;
+  isBulkSelected: boolean;
+  selectionMode: boolean;
+  isAssigning: boolean;
+  assigningGroup: CharacterListRowAssigningGroup | null;
+  draggable: boolean;
+  isDragging: boolean;
+  onToggleSelection: (characterId: string) => void;
+  onToggleGroupMember: (groupId: string, memberId: string, memberIds: string[]) => void;
+  onOpenCharacterDetail: (characterId: string) => void;
+  onOpenContextMenu: (request: CharacterListRowContextMenuRequest) => void;
+  onToggleChatCharacter: (characterId: string) => void;
+  onDuplicateCharacter: (character: ParsedCharacterRow) => void;
+  onDeleteCharacter: (character: ParsedCharacterRow) => void;
+  onToggleIncludedTag: (tag: string) => void;
+  onCharacterDragStart: (event: DragEvent<HTMLDivElement>, characterId: string) => void;
+  onCharacterDragEnd: () => void;
+}
+
+function getNameColorStyle(color: string): CSSProperties | undefined {
+  if (!color) return undefined;
+  if (/^linear-gradient\(/i.test(color)) {
+    return {
+      backgroundImage: color,
+      WebkitBackgroundClip: "text",
+      backgroundClip: "text",
+      color: "transparent",
+    };
+  }
+  return { color };
 }
 
 export function CharacterListRow({
@@ -49,56 +80,51 @@ export function CharacterListRow({
   onToggleIncludedTag,
   onCharacterDragStart,
   onCharacterDragEnd,
-}: {
-  character: ParsedCharacterRow;
-  hasActiveChat: boolean;
-  isSelected: boolean;
-  isBulkSelected: boolean;
-  selectionMode: boolean;
-  isAssigning: boolean;
-  assigningGroup: CharacterListRowAssigningGroup | null;
-  draggable: boolean;
-  isDragging: boolean;
-  onToggleSelection: (characterId: string) => void;
-  onToggleGroupMember: (groupId: string, memberId: string, memberIds: string[]) => void;
-  onOpenCharacterDetail: (characterId: string) => void;
-  onOpenContextMenu: (request: CharacterListRowContextMenuRequest) => void;
-  onToggleChatCharacter: (characterId: string) => void;
-  onDuplicateCharacter: (character: ParsedCharacterRow) => void;
-  onDeleteCharacter: (character: ParsedCharacterRow) => void;
-  onToggleIncludedTag: (tag: string) => void;
-  onCharacterDragStart: (event: DragEvent<HTMLDivElement>, characterId: string) => void;
-  onCharacterDragEnd: () => void;
-}) {
+}: CharacterListRowProps) {
   const charName = getText(character.parsed.name) || "Unnamed";
   const charTitle = getCharacterTitle({ name: charName, comment: character.comment });
   const charTags = getCharacterTags(character);
-  const extensions = readRecord(character.parsed.extensions);
-  const charNameColor = typeof extensions.nameColor === "string" ? extensions.nameColor : undefined;
+  const extensions =
+    character.parsed.extensions &&
+    typeof character.parsed.extensions === "object" &&
+    !Array.isArray(character.parsed.extensions)
+      ? character.parsed.extensions
+      : {};
+  const charNameColor = typeof extensions.nameColor === "string" ? extensions.nameColor.trim() : "";
   const isFavorite = Boolean(extensions.fav);
-  const favoriteStatusLabel = isFavorite ? " (favorite)" : "";
+  const avatarCrop = extensions.avatarCrop;
   const avatarUrl = characterAvatarUrl(character);
-  const isInTargetGroup = assigningGroup?.memberIds.includes(character.id) ?? false;
   const previewMetadata = getCharacterPreviewMetadata(character);
-  const rowActionLabel = selectionMode
-    ? `${isBulkSelected ? "Deselect" : "Select"} ${charName}${favoriteStatusLabel}`
-    : assigningGroup
-      ? `${isInTargetGroup ? "Remove" : "Move"} ${charName}${favoriteStatusLabel} ${isInTargetGroup ? "from" : "to"} folder`
-      : `Open ${charName}${favoriteStatusLabel}`;
+
+  const isInAssigningGroup = assigningGroup ? assigningGroup.memberIds.includes(character.id) : false;
   const showActions = !isAssigning && !selectionMode;
-  // Start chat, duplicate and delete, plus add/remove while a chat is open.
+
+  const activateRow = () => {
+    if (selectionMode) {
+      onToggleSelection(character.id);
+    } else if (assigningGroup) {
+      onToggleGroupMember(assigningGroup.id, character.id, assigningGroup.memberIds);
+    } else {
+      onOpenCharacterDetail(character.id);
+    }
+  };
+
   const rowActions: CatalogRowAction[] = [
     {
       key: "start",
       title: "Start a chat",
       label: `Start a chat with ${charName}`,
-      icon: <MessageSquarePlus size="0.875rem" aria-hidden="true" />,
-      className: "text-[var(--primary)] hover:bg-[var(--primary)]/12",
       hasPopup: "menu",
-      // The same menu as right-clicking the row, opened under this button: pick the mode.
+      icon: <MessageCircle size="0.75rem" aria-hidden="true" />,
+      className: "text-[var(--muted-foreground)] hover:bg-[var(--primary)]/12 hover:text-[var(--primary)]",
       onClick: (event) => {
         const rect = event.currentTarget.getBoundingClientRect();
-        onOpenContextMenu({ x: rect.left, y: rect.bottom, charId: character.id, charName });
+        onOpenContextMenu({
+          x: rect.left,
+          y: rect.bottom,
+          charId: character.id,
+          charName,
+        });
       },
     },
     ...(hasActiveChat
@@ -106,11 +132,11 @@ export function CharacterListRow({
           {
             key: "chat",
             title: isSelected ? "Remove from chat" : "Add to chat",
-            label: isSelected ? `Remove ${charName} from the chat` : `Add ${charName} to the chat`,
-            icon: isSelected ? <X size="0.75rem" aria-hidden="true" /> : <Check size="0.75rem" aria-hidden="true" />,
+            label: isSelected ? `Remove ${charName} from chat` : `Add ${charName} to chat`,
+            icon: <Check size="0.75rem" aria-hidden="true" />,
             className: isSelected
-              ? "text-[var(--destructive)] hover:bg-[var(--destructive)]/15"
-              : "text-[var(--muted-foreground)] hover:bg-[var(--primary)]/10 hover:text-[var(--primary)]",
+              ? "bg-[var(--primary)]/12 text-[var(--primary)] hover:bg-[var(--primary)]/20"
+              : "text-[var(--muted-foreground)] hover:bg-[var(--primary)]/12 hover:text-[var(--primary)]",
             onClick: () => onToggleChatCharacter(character.id),
           },
         ]
@@ -132,23 +158,20 @@ export function CharacterListRow({
       onClick: () => onDeleteCharacter(character),
     },
   ];
+
   const rowActionsProps = catalogRowActionsRowProps(rowActions.length);
-  const activateRow = () => {
-    if (selectionMode) {
-      onToggleSelection(character.id);
-    } else if (assigningGroup) {
-      onToggleGroupMember(assigningGroup.id, character.id, assigningGroup.memberIds);
-    } else {
-      onOpenCharacterDetail(character.id);
-    }
-  };
+  const nameStyle = getNameColorStyle(charNameColor);
+
+  const rowActionLabel = selectionMode
+    ? `${isBulkSelected ? "Deselect" : "Select"} ${charName}`
+    : isAssigning
+      ? `${isInAssigningGroup ? "Remove" : "Move"} ${charName} ${isInAssigningGroup ? "from" : "to"} folder`
+      : `Open ${charName}${isSelected ? " (in chat)" : ""}`;
 
   return (
     <div
       draggable={draggable}
       onClick={activateRow}
-      onDragStart={(event) => onCharacterDragStart(event, character.id)}
-      onDragEnd={onCharacterDragEnd}
       onContextMenu={(event) => {
         if (selectionMode || isAssigning) return;
         event.preventDefault();
@@ -159,16 +182,18 @@ export function CharacterListRow({
           charName,
         });
       }}
+      onDragStart={(event) => onCharacterDragStart(event, character.id)}
+      onDragEnd={onCharacterDragEnd}
       style={showActions ? rowActionsProps.style : undefined}
       className={cn(
         "group relative flex cursor-pointer items-center gap-2.5 rounded-xl p-2 transition-all hover:bg-[var(--sidebar-accent)]",
         showActions && rowActionsProps.className,
-        "has-[[data-row-action]:focus-visible]:ring-2 has-[[data-row-action]:focus-visible]:ring-[var(--primary)]/45",
-        selectionMode && isBulkSelected && "ring-1 ring-[var(--primary)]/40 bg-[var(--primary)]/8",
-        isSelected && !isAssigning && "ring-1 ring-[var(--primary)]/40 bg-[var(--primary)]/5",
-        isAssigning && isInTargetGroup && "ring-1 ring-violet-500/50 bg-violet-500/10",
-        isAssigning && !isInTargetGroup && "opacity-60 hover:opacity-100",
-        isDragging && "opacity-55 ring-1 ring-[var(--primary)]/30",
+        "has-[[data-row-action]:focus-visible]:ring-2 has-[[data-row-action]:focus-visible]:ring-[var(--ring)]",
+        selectionMode && isBulkSelected && "bg-[var(--primary)]/10 ring-1 ring-[var(--primary)]/45",
+        isSelected && !isAssigning && !selectionMode && "bg-[var(--primary)]/8 ring-1 ring-[var(--primary)]/45",
+        isAssigning && isInAssigningGroup && "bg-violet-500/10 ring-1 ring-violet-400/50",
+        isAssigning && !isInAssigningGroup && "opacity-60 hover:opacity-100",
+        isDragging && "opacity-55 ring-1 ring-[var(--primary)]/35",
       )}
     >
       {selectionMode && (
@@ -178,7 +203,7 @@ export function CharacterListRow({
           className={cn(
             "flex h-5 w-5 shrink-0 items-center justify-center rounded border-2 transition-colors",
             isBulkSelected
-              ? "border-[var(--primary)] bg-[var(--primary)] text-white"
+              ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
               : "border-[var(--muted-foreground)]/40 bg-[var(--secondary)] text-transparent",
           )}
           onClick={(event) => {
@@ -186,11 +211,16 @@ export function CharacterListRow({
             onToggleSelection(character.id);
           }}
         >
-          <Check size="0.75rem" />
+          <Check size="0.75rem" aria-hidden="true" />
         </button>
       )}
 
-      <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-pink-400 to-rose-500 text-white shadow-sm">
+      <div
+        className={cn(
+          "relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--secondary)] text-[var(--muted-foreground)] shadow-sm",
+          isSelected && !isAssigning && !selectionMode && "ring-2 ring-[var(--primary)]/70",
+        )}
+      >
         {avatarUrl ? (
           <div className="absolute inset-0 overflow-hidden rounded-xl">
             <CharacterAvatarImage
@@ -198,34 +228,43 @@ export function CharacterListRow({
               avatarFilePath={character.avatarFilePath}
               avatarFilename={character.avatarFilename}
               alt={charName}
-              crop={extensions.avatarCrop}
+              crop={avatarCrop}
               thumbnailSize={128}
+              className="h-full w-full"
             />
           </div>
         ) : (
-          <User size="1rem" />
+          <User size="1rem" aria-hidden="true" />
         )}
-        {isFavorite && (
-          <div
+
+        {isFavorite && !isAssigning && (
+          <span
             aria-hidden="true"
-            className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--background)] text-amber-300 shadow-sm ring-1 ring-[var(--border)]"
+            className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-amber-950 shadow-sm ring-1 ring-[var(--background)]"
           >
-            <Star size="0.625rem" className="fill-current" />
-          </div>
+            <Star size="0.5625rem" className="fill-current" />
+          </span>
         )}
-        {isSelected && !isAssigning && (
-          <div className="absolute -left-0.5 -top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--primary)] shadow-sm">
-            <Check size="0.5625rem" className="text-white" />
-          </div>
+
+        {isSelected && !isAssigning && !selectionMode && (
+          <span
+            aria-hidden="true"
+            className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm ring-1 ring-[var(--background)]"
+          >
+            <Check size="0.5625rem" />
+          </span>
         )}
-        {isAssigning && isInTargetGroup && (
-          <div className="absolute -left-0.5 -top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-violet-500 shadow-sm">
-            <Check size="0.5625rem" className="text-white" />
-          </div>
+
+        {isAssigning && isInAssigningGroup && (
+          <span
+            aria-hidden="true"
+            className="absolute -left-0.5 -top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-violet-500 text-white shadow-sm"
+          >
+            <Check size="0.5625rem" />
+          </span>
         )}
       </div>
 
-      {/* The row's own action buttons sit outside this block, so it can be the row's button. */}
       <div
         role="button"
         tabIndex={0}
@@ -235,45 +274,27 @@ export function CharacterListRow({
           if (event.target !== event.currentTarget) return;
           if (event.key !== "Enter" && event.key !== " ") return;
           event.preventDefault();
-          // Holding the key auto-repeats keydown; activate once.
           if (event.repeat) return;
           activateRow();
         }}
         className="min-w-0 flex-1 outline-none"
       >
-        <div
-          className="truncate text-sm font-medium"
-          style={
-            charNameColor
-              ? charNameColor.startsWith("linear-gradient")
-                ? {
-                    background: charNameColor,
-                    backgroundRepeat: "no-repeat",
-                    backgroundSize: "100% 100%",
-                    WebkitBackgroundClip: "text",
-                    WebkitTextFillColor: "transparent",
-                    backgroundClip: "text",
-                    color: "transparent",
-                    display: "inline-block",
-                  }
-                : { color: charNameColor }
-              : undefined
-          }
-        >
+        <div className="truncate text-sm font-medium" style={nameStyle}>
           {charName}
         </div>
+
         {charTitle && <div className="truncate text-[0.625rem] italic text-[var(--muted-foreground)]">{charTitle}</div>}
+
         {(isAssigning || previewMetadata) && (
-          <div className="flex min-w-0 items-center gap-1 text-[0.625rem] text-[var(--muted-foreground)]">
-            <span className="truncate">
-              {isAssigning
-                ? isInTargetGroup
-                  ? "In folder - click to remove"
-                  : "Click to move to folder"
-                : previewMetadata}
-            </span>
+          <div className="truncate text-[0.625rem] text-[var(--muted-foreground)]">
+            {isAssigning
+              ? isInAssigningGroup
+                ? "In folder - click to remove"
+                : "Click to move to folder"
+              : previewMetadata}
           </div>
         )}
+
         {!isAssigning && charTags.length > 0 && (
           <div className="mt-0.5 flex flex-wrap gap-0.5">
             {charTags.slice(0, 3).map((tag) => (
@@ -283,7 +304,7 @@ export function CharacterListRow({
                   event.stopPropagation();
                   onToggleIncludedTag(tag);
                 }}
-                className="cursor-pointer rounded-full bg-[var(--primary)]/8 px-1.5 py-px text-[0.5625rem] font-medium text-[var(--primary)]/70 transition-all hover:bg-[var(--primary)]/15 hover:text-[var(--primary)]"
+                className="cursor-pointer rounded-full bg-[var(--primary)]/10 px-1.5 py-px text-[0.5625rem] font-medium text-[var(--primary)]/85 transition-all hover:bg-[var(--primary)]/20 hover:text-[var(--primary)]"
               >
                 {tag}
               </span>

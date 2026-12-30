@@ -1,9 +1,16 @@
-import { useState, useMemo, useCallback, useEffect, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
+import { Compass, Library } from "lucide-react";
 import { toast } from "sonner";
+
+import { ExportFormatDialog } from "../../../../shared/components/ui/ExportFormatDialog";
+import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
+import { toUserMessage } from "../../../../shared/lib/error-message";
+import { useUIStore } from "../../../../shared/stores/ui.store";
+import { CatalogActionBar } from "../../components/CatalogPanelControls";
 import {
+  useCharacterGroups,
   useCharacterPanelSummaries,
   useDeleteCharacter,
-  useCharacterGroups,
   useDeleteGroup,
   useDuplicateCharacter,
 } from "../hooks/use-characters";
@@ -12,51 +19,62 @@ import { useCharactersPanelData } from "../hooks/use-characters-panel-data";
 import { useCharactersPanelFilters } from "../hooks/use-characters-panel-filters";
 import { useCharactersPanelGroups } from "../hooks/use-characters-panel-groups";
 import { useCharactersPanelSelection } from "../hooks/use-characters-panel-selection";
+import { getText } from "../lib/character-library-model";
 import { parseCharacterSearchQuery } from "../lib/character-search";
 import { parseCharacterRows, type ParsedCharacterRow, type SortOption } from "../lib/characters-panel-model";
-import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
-import { ArrowRight, Globe, Users } from "lucide-react";
-import { useUIStore } from "../../../../shared/stores/ui.store";
-import { ExportFormatDialog } from "../../../../shared/components/ui/ExportFormatDialog";
 import { CharacterFirstMessageDialog } from "./CharacterFirstMessageDialog";
-import { CharacterGroupsSection, type CharacterGroupDropTarget } from "./CharacterGroupsSection";
+import {
+  CharacterGroupsSection,
+  type CharacterGroupContextMenuRequest,
+  type CharacterGroupDropTarget,
+} from "./CharacterGroupsSection";
 import {
   CharacterQuickStartContextMenu,
   type CharacterQuickStartContextMenuState,
 } from "./CharacterQuickStartContextMenu";
 import { CharactersFilterBar } from "./CharactersFilterBar";
 import { CharactersListSection } from "./CharactersListSection";
-import { CatalogActionBar } from "../../components/CatalogPanelControls";
 import { CharactersSelectionToolbar } from "./CharactersSelectionToolbar";
 
-function useDebouncedValue(value: string, delayMs: number): string {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    if (value === "") {
-      setDebounced("");
-      return;
-    }
-    const handle = window.setTimeout(() => setDebounced(value), delayMs);
-    return () => window.clearTimeout(handle);
-  }, [delayMs, value]);
-  return debounced;
-}
-
 const CHARACTER_GROUP_DRAG_MIME = "application/x-de-koi-character-id";
+const SEARCH_DEBOUNCE_MS = 180;
 
 type CharacterDragSource = { kind: "list" } | { kind: "group"; groupId: string | null };
 
-function sameCharacterGroupDropTarget(left: CharacterGroupDropTarget | null, right: CharacterGroupDropTarget): boolean {
-  if (!left) return false;
-  if (left.kind !== right.kind) return false;
+function sameDropTarget(left: CharacterGroupDropTarget | null, right: CharacterGroupDropTarget): boolean {
+  if (!left || left.kind !== right.kind) return false;
   if (left.kind === "root") return true;
   return right.kind === "group" && left.groupId === right.groupId;
 }
 
 export function CharactersPanel() {
+  const openModal = useUIStore((state) => state.openModal);
+  const openCharacterDetail = useUIStore((state) => state.openCharacterDetail);
+  const openCharacterLibrary = useUIStore((state) => state.openCharacterLibrary);
+  const openBotBrowser = useUIStore((state) => state.openBotBrowser);
+
   const [search, setSearch] = useState("");
-  const debouncedSearch = useDebouncedValue(search, 180);
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [sort, setSort] = useState<SortOption>("name-asc");
+  const [contextMenu, setContextMenu] = useState<CharacterQuickStartContextMenuState | null>(null);
+
+  const [draggedCharacterId, setDraggedCharacterId] = useState<string | null>(null);
+  const [draggedCharacterSource, setDraggedCharacterSource] = useState<CharacterDragSource | null>(null);
+  const [characterDropTarget, setCharacterDropTarget] = useState<CharacterGroupDropTarget | null>(null);
+
+  useEffect(() => {
+    if (!search.trim()) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const searchQuery = useMemo(() => parseCharacterSearchQuery(debouncedSearch), [debouncedSearch]);
+
   const {
     data: characters,
     isLoading,
@@ -68,16 +86,9 @@ export function CharactersPanel() {
   const deleteCharacter = useDeleteCharacter();
   const duplicateCharacter = useDuplicateCharacter();
   const deleteGroup = useDeleteGroup();
-  const openModal = useUIStore((s) => s.openModal);
-  const openCharacterDetail = useUIStore((s) => s.openCharacterDetail);
-  const openCharacterLibrary = useUIStore((s) => s.openCharacterLibrary);
-  const openBotBrowser = useUIStore((s) => s.openBotBrowser);
-  const [contextMenu, setContextMenu] = useState<CharacterQuickStartContextMenuState | null>(null);
 
-  const [sort, setSort] = useState<SortOption>("name-asc");
-  const [draggedCharacterId, setDraggedCharacterId] = useState<string | null>(null);
-  const [draggedCharacterSource, setDraggedCharacterSource] = useState<CharacterDragSource | null>(null);
-  const [characterDropTarget, setCharacterDropTarget] = useState<CharacterGroupDropTarget | null>(null);
+  const parsedCharacters = useMemo(() => parseCharacterRows(characters), [characters]);
+
   const {
     addGroupToChat,
     chatCharacterIds,
@@ -86,20 +97,19 @@ export function CharactersPanel() {
     handleAddFirstMessage,
     handleStartConversation,
     handleStartFanfic,
-    handleStartTrance,
     handleStartNewChat,
     handleStartRoleplay,
+    handleStartTrance,
     hasActiveChat,
     isStartingChat,
     pendingStartCharacterId,
     toggleCharacter,
   } = useCharactersPanelChatActions();
 
-  // Character data is stored as raw JSON objects.
-  const parsedCharacters = useMemo(() => parseCharacterRows(characters), [characters]);
   const {
     allTags,
     clearTagFilters,
+    cycleTag,
     excludedTags,
     favFilter,
     handleDeleteTag,
@@ -107,7 +117,7 @@ export function CharactersPanel() {
     setFavFilter,
     setTagsExpanded,
     tagsExpanded,
-    cycleTag,
+    toggleIncludedTag,
   } = useCharactersPanelFilters(parsedCharacters, characters !== undefined && !searchQuery.text.trim());
 
   const {
@@ -141,8 +151,8 @@ export function CharactersPanel() {
     groups,
     includedTags,
     parsedCharacters,
-    searchExcludedTags: searchQuery.excludedTags,
     scopedSearchTerms: searchQuery.scopedTerms,
+    searchExcludedTags: searchQuery.excludedTags,
     sort,
   });
 
@@ -161,7 +171,10 @@ export function CharactersPanel() {
     setExportDialogOpen,
     setIncludeMemoriesInExport,
     toggleSelection,
-  } = useCharactersPanelSelection({ sortedCharacters, deleteCharacter });
+  } = useCharactersPanelSelection({
+    sortedCharacters,
+    deleteCharacter,
+  });
 
   const canDragCharacters = useMemo(
     () =>
@@ -172,13 +185,81 @@ export function CharactersPanel() {
     [assigningToGroup, groupMembershipPending, parsedGroups, selectionMode],
   );
 
-  const clearCharacterDragState = useCallback(() => {
+  const handleToggleSelectionMode = useCallback(() => {
+    if (selectionMode) {
+      exitSelectionMode();
+    } else {
+      setAssigningToGroup(null);
+      enterSelectionMode();
+    }
+  }, [enterSelectionMode, exitSelectionMode, selectionMode, setAssigningToGroup]);
+
+  const handleDuplicateCharacter = useCallback(
+    (character: ParsedCharacterRow) => {
+      const charName = getText(character.parsed.name) || "character";
+      duplicateCharacter.mutate(character.id, {
+        onSuccess: () => {
+          toast.success(`Duplicated "${charName}"`);
+        },
+        onError: (error) => {
+          toast.error(toUserMessage(error, { fallback: "Couldn't duplicate character. Try again." }));
+        },
+      });
+    },
+    [duplicateCharacter],
+  );
+
+  const handleDeleteCharacter = useCallback(
+    async (character: ParsedCharacterRow) => {
+      const charName = getText(character.parsed.name) || "this character";
+      const confirmed = await showConfirmDialog({
+        title: "Delete Character",
+        message: `Delete "${charName}"? This cannot be undone.`,
+        confirmLabel: "Delete",
+        tone: "destructive",
+      });
+      if (!confirmed) return;
+
+      deleteCharacter.mutate(character.id, {
+        onError: (error) => {
+          toast.error(toUserMessage(error, { fallback: "Couldn't delete character. Try again." }));
+        },
+      });
+    },
+    [deleteCharacter],
+  );
+
+  const handleDeleteGroup = useCallback(
+    (groupId: string) => {
+      deleteGroup.mutate(groupId, {
+        onSuccess: () => {
+          if (assigningToGroup === groupId) setAssigningToGroup(null);
+          if (expandedGroupId === groupId) setExpandedGroupId(null);
+          if (editingGroupId === groupId) setEditingGroupId(null);
+        },
+        onError: (error) => {
+          toast.error(toUserMessage(error, { fallback: "Couldn't delete folder. Try again." }));
+        },
+      });
+    },
+    [
+      assigningToGroup,
+      deleteGroup,
+      editingGroupId,
+      expandedGroupId,
+      setAssigningToGroup,
+      setEditingGroupId,
+      setExpandedGroupId,
+    ],
+  );
+
+  const clearDragState = useCallback(() => {
     setDraggedCharacterId(null);
     setDraggedCharacterSource(null);
     setCharacterDropTarget(null);
   }, []);
 
-  const canDropCharacterOnTarget = useCallback(
+  const canDropOnTarget = useCallback(
     (target: CharacterGroupDropTarget) => {
       if (!draggedCharacterId) return false;
       if (target.kind !== "root") return true;
@@ -202,13 +283,13 @@ export function CharactersPanel() {
     [canDragCharacters],
   );
 
-  const handleCharacterListDragStart = useCallback(
+  const handleListCharacterDragStart = useCallback(
     (event: DragEvent<HTMLDivElement>, characterId: string) =>
       handleCharacterDragStart(event, characterId, { kind: "list" }),
     [handleCharacterDragStart],
   );
 
-  const handleCharacterGroupMemberDragStart = useCallback(
+  const handleGroupCharacterDragStart = useCallback(
     (event: DragEvent<HTMLDivElement>, characterId: string, sourceGroupId: string | null) =>
       handleCharacterDragStart(event, characterId, { kind: "group", groupId: sourceGroupId }),
     [handleCharacterDragStart],
@@ -216,13 +297,18 @@ export function CharactersPanel() {
 
   const handleCharacterDragOver = useCallback(
     (event: DragEvent<HTMLDivElement>, target: CharacterGroupDropTarget) => {
-      if (!canDropCharacterOnTarget(target)) return;
+      if (!canDropOnTarget(target)) return;
       event.preventDefault();
       event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      setCharacterDropTarget((current) => (sameCharacterGroupDropTarget(current, target) ? current : target));
+      setCharacterDropTarget((current) => (sameDropTarget(current, target) ? current : target));
     },
-    [canDropCharacterOnTarget],
+    [canDropOnTarget],
+  );
+
+  const handleCharacterRootDragOver = useCallback(
+    (event: DragEvent<HTMLDivElement>) => handleCharacterDragOver(event, { kind: "root" }),
+    [handleCharacterDragOver],
   );
 
   const handleCharacterDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
@@ -232,34 +318,22 @@ export function CharactersPanel() {
   }, []);
 
   const handleCharacterDrop = useCallback(
-    (event: DragEvent<HTMLDivElement>, groupId: string | null) => {
+    (event: DragEvent<HTMLDivElement>, targetGroupId: string | null) => {
       event.preventDefault();
       event.stopPropagation();
       const characterId = draggedCharacterId || event.dataTransfer.getData(CHARACTER_GROUP_DRAG_MIME);
       if (!characterId) {
-        clearCharacterDragState();
+        clearDragState();
         return;
       }
-      if (groupId === null && !canDropCharacterOnTarget({ kind: "root" })) {
-        clearCharacterDragState();
+      if (targetGroupId === null && !canDropOnTarget({ kind: "root" })) {
+        clearDragState();
         return;
       }
-      moveCharacterToGroup(groupId, characterId, parsedGroups);
-      clearCharacterDragState();
+      moveCharacterToGroup(targetGroupId, characterId, parsedGroups);
+      clearDragState();
     },
-    [canDropCharacterOnTarget, clearCharacterDragState, draggedCharacterId, moveCharacterToGroup, parsedGroups],
-  );
-
-  const handleToggleGroupMember = useCallback(
-    (groupId: string, characterId: string) => {
-      toggleGroupMember(groupId, characterId, parsedGroups);
-    },
-    [parsedGroups, toggleGroupMember],
-  );
-
-  const handleCharacterRootDragOver = useCallback(
-    (event: DragEvent<HTMLDivElement>) => handleCharacterDragOver(event, { kind: "root" }),
-    [handleCharacterDragOver],
+    [canDropOnTarget, clearDragState, draggedCharacterId, moveCharacterToGroup, parsedGroups],
   );
 
   const handleCharacterRootDrop = useCallback(
@@ -267,37 +341,18 @@ export function CharactersPanel() {
     [handleCharacterDrop],
   );
 
-  const handleDuplicateCharacter = useCallback(
-    (character: ParsedCharacterRow) => {
-      duplicateCharacter.mutate(character.id, {
-        onSuccess: () => {
-          toast.success(`Duplicated "${character.parsed?.name ?? "character"}"`);
-        },
-      });
-    },
-    [duplicateCharacter],
-  );
+  const handleOpenGroupContextMenu = useCallback((request: CharacterGroupContextMenuRequest) => {
+    setContextMenu(request);
+  }, []);
 
-  const handleDeleteCharacter = useCallback(
-    async (character: ParsedCharacterRow) => {
-      if (
-        !(await showConfirmDialog({
-          title: "Delete Character",
-          message: `Delete "${character.parsed?.name ?? "this character"}"? This cannot be undone.`,
-          confirmLabel: "Delete",
-          tone: "destructive",
-        }))
-      ) {
-        return;
-      }
-      deleteCharacter.mutate(character.id);
+  const handleToggleGroupMember = useCallback(
+    (groupId: string, memberId: string, _memberIds: string[]) => {
+      toggleGroupMember(groupId, memberId, parsedGroups);
     },
-    [deleteCharacter],
+    [parsedGroups, toggleGroupMember],
   );
 
   return (
-    // At least the panel's height, so the footer sits at its bottom even with a short list. The toolbar
-    // strips and the footer touch the panel's edges; only the list below has padding.
     <div className="flex min-h-full flex-col">
       <CatalogActionBar
         tone="koi"
@@ -305,14 +360,7 @@ export function CharactersPanel() {
         onCreate={() => openModal("create-character")}
         onImport={() => openModal("import-character")}
         onOpenMaker={() => openModal("character-maker")}
-        onToggleSelectionMode={() => {
-          if (selectionMode) {
-            exitSelectionMode();
-          } else {
-            setAssigningToGroup(null);
-            enterSelectionMode();
-          }
-        }}
+        onToggleSelectionMode={handleToggleSelectionMode}
       />
 
       <CharactersFilterBar
@@ -329,7 +377,7 @@ export function CharactersPanel() {
         excludedTags={excludedTags}
         onClearTagFilters={clearTagFilters}
         onCycleTag={cycleTag}
-        onDeleteTag={handleDeleteTag}
+        onDeleteTag={(tag) => void handleDeleteTag(tag)}
       />
 
       <div className="flex flex-1 flex-col gap-2 px-3 pb-3 pt-0.5">
@@ -340,11 +388,8 @@ export function CharactersPanel() {
             exportingSelected={exportingSelected}
             onSelectVisible={selectAllVisible}
             onClearSelection={clearSelection}
-            onDeleteSelected={handleDeleteSelected}
-            onExportSelected={() => {
-              setIncludeMemoriesInExport(false);
-              setExportDialogOpen(true);
-            }}
+            onDeleteSelected={() => void handleDeleteSelected()}
+            onExportSelected={() => setExportDialogOpen(true)}
             onDone={exitSelectionMode}
           />
         )}
@@ -352,21 +397,16 @@ export function CharactersPanel() {
         <ExportFormatDialog
           open={exportDialogOpen}
           title="Export Characters"
-          description="Native keeps De-Koi metadata. The other formats work in SillyTavern, Chub, RisuAI, and similar apps."
-          compatibleDescription="Exports direct Chara Card V2 JSON files without the native wrapper."
+          description="Choose a format to export the selected characters."
           showCardV3Options
-          onClose={() => {
-            setIncludeMemoriesInExport(false);
-            setExportDialogOpen(false);
-          }}
           option={{
             checked: includeMemoriesInExport,
             label: "Include character memories",
-            description:
-              "Only De-Koi Native exports can include memories. Source chat and message IDs are never exported.",
+            description: "Applies to De-Koi Native exports.",
             onCheckedChange: setIncludeMemoriesInExport,
           }}
-          onSelect={handleExportSelected}
+          onClose={() => setExportDialogOpen(false)}
+          onSelect={(format) => void handleExportSelected(format)}
         />
 
         <CharacterGroupsSection
@@ -395,18 +435,18 @@ export function CharactersPanel() {
           onEditingGroupChange={setEditingGroupId}
           onEditGroupNameChange={setEditGroupName}
           onRenameGroup={handleRenameGroup}
-          onDeleteGroup={(groupId) => deleteGroup.mutate(groupId)}
+          onDeleteGroup={handleDeleteGroup}
           onAddGroupToChat={addGroupToChat}
           onToggleAssigningToGroup={(groupId) => toggleAssigningToGroup(groupId, exitSelectionMode)}
           onToggleGroupMember={handleToggleGroupMember}
-          onCharacterDragStart={handleCharacterGroupMemberDragStart}
-          onCharacterDragEnd={clearCharacterDragState}
+          onCharacterDragStart={handleGroupCharacterDragStart}
+          onCharacterDragEnd={clearDragState}
           onCharacterDragOver={handleCharacterDragOver}
           onCharacterDragLeave={handleCharacterDragLeave}
           onCharacterDrop={handleCharacterDrop}
           onOpenCharacterDetail={openCharacterDetail}
-          onOpenContextMenu={setContextMenu}
-          onStartNewChat={(memberId, memberName) => void handleStartNewChat(memberId, memberName)}
+          onOpenContextMenu={handleOpenGroupContextMenu}
+          onStartNewChat={handleStartNewChat}
         />
 
         <CharactersListSection
@@ -421,7 +461,7 @@ export function CharactersPanel() {
           selectedCharacterIds={selectedCharacterIds}
           chatCharacterIds={chatCharacterIds}
           hasActiveChat={hasActiveChat}
-          isAssigning={assigningToGroup !== null}
+          isAssigning={assigningGroup !== null}
           assigningGroup={assigningGroup}
           canDragCharacters={canDragCharacters}
           draggedCharacterId={draggedCharacterId}
@@ -434,55 +474,53 @@ export function CharactersPanel() {
           onToggleChatCharacter={toggleCharacter}
           onDuplicateCharacter={handleDuplicateCharacter}
           onDeleteCharacter={(character) => void handleDeleteCharacter(character)}
-          onToggleIncludedTag={cycleTag}
-          onCharacterDragStart={handleCharacterListDragStart}
-          onCharacterDragEnd={clearCharacterDragState}
+          onToggleIncludedTag={toggleIncludedTag}
+          onCharacterDragStart={handleListCharacterDragStart}
+          onCharacterDragEnd={clearDragState}
           onCharacterRootDragOver={handleCharacterRootDragOver}
           onCharacterDragLeave={handleCharacterDragLeave}
           onCharacterRootDrop={handleCharacterRootDrop}
         />
-
-        {contextMenu && (
-          <CharacterQuickStartContextMenu
-            menu={contextMenu}
-            pendingStartCharacterId={pendingStartCharacterId}
-            onClose={() => setContextMenu(null)}
-            onStartRoleplay={(menu) => {
-              void handleStartRoleplay(menu.charId, menu.charName, menu.firstMes, menu.altGreetings);
-            }}
-            onStartConversation={(menu) => handleStartConversation(menu.charId, menu.charName)}
-            onStartFanfic={(menu) => handleStartFanfic(menu.charId, menu.charName)}
-            onStartTrance={(menu) => handleStartTrance(menu.charId, menu.charName)}
-          />
-        )}
-
-        {firstMesConfirm && (
-          <CharacterFirstMessageDialog
-            confirmation={firstMesConfirm}
-            onClose={closeFirstMessageConfirm}
-            onAddMessage={handleAddFirstMessage}
-          />
-        )}
       </div>
 
-      {/* Two quiet ways out at the panel's foot, as one split strip: finding characters online, and the full library. */}
-      <div className="sticky bottom-0 grid h-10 grid-cols-2 border-t border-[var(--border)]/60 bg-[var(--sidebar)]">
+      {contextMenu && (
+        <CharacterQuickStartContextMenu
+          menu={contextMenu}
+          pendingStartCharacterId={pendingStartCharacterId}
+          onClose={() => setContextMenu(null)}
+          onStartConversation={(menu) => handleStartConversation(menu.charId, menu.charName)}
+          onStartRoleplay={(menu) =>
+            void handleStartRoleplay(menu.charId, menu.charName, menu.firstMes, menu.altGreetings)
+          }
+          onStartFanfic={(menu) => handleStartFanfic(menu.charId, menu.charName)}
+          onStartTrance={(menu) => handleStartTrance(menu.charId, menu.charName)}
+        />
+      )}
+
+      {firstMesConfirm && (
+        <CharacterFirstMessageDialog
+          confirmation={firstMesConfirm}
+          onClose={closeFirstMessageConfirm}
+          onAddMessage={handleAddFirstMessage}
+        />
+      )}
+
+      <div className="sticky bottom-0 grid h-10 shrink-0 grid-cols-2 border-t border-[var(--border)]/60 bg-[var(--sidebar)]">
         <button
           type="button"
           onClick={openBotBrowser}
-          className="flex min-w-0 items-center justify-center gap-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
+          className="flex min-w-0 items-center justify-center gap-1.5 px-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
         >
-          <Globe size="0.8125rem" className="shrink-0" aria-hidden="true" />
+          <Compass size="0.8125rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
           <span className="truncate">Browse online</span>
         </button>
         <button
           type="button"
           onClick={openCharacterLibrary}
-          className="flex min-w-0 items-center justify-center gap-1.5 border-l border-[var(--border)]/60 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
+          className="flex min-w-0 items-center justify-center gap-1.5 border-l border-[var(--border)]/60 px-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
         >
-          <Users size="0.8125rem" className="shrink-0" aria-hidden="true" />
+          <Library size="0.8125rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
           <span className="truncate">Full library</span>
-          <ArrowRight size="0.75rem" className="shrink-0" aria-hidden="true" />
         </button>
       </div>
     </div>
