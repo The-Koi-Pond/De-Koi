@@ -118,32 +118,6 @@ pub(crate) mod web_research;
 #[path = "storage/web_search.rs"]
 pub(crate) mod web_search;
 
-pub(crate) fn write_managed_file_atomically(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    let parent = path.parent().ok_or_else(|| {
-        AppError::invalid_input("Managed file path is missing a parent directory")
-    })?;
-    fs::create_dir_all(parent)?;
-    let filename = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| AppError::invalid_input("Managed file path is missing a file name"))?;
-    let tmp = parent.join(format!(".{filename}.tmp-{}-{}", now_millis(), new_id()));
-    let result = (|| -> AppResult<()> {
-        fs::write(&tmp, bytes)?;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp)?
-            .sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 #[cfg(feature = "desktop")]
 #[path = "storage/commands/agents.rs"]
 pub mod agent_commands;
@@ -168,6 +142,7 @@ pub mod customization_commands;
 #[cfg(feature = "desktop")]
 #[path = "storage/commands/deki.rs"]
 pub mod deki_commands;
+#[cfg(feature = "desktop")]
 #[path = "storage/commands/entities.rs"]
 pub mod entity_commands;
 #[cfg(feature = "desktop")]
@@ -200,3 +175,33 @@ pub mod update_commands;
 #[cfg(feature = "desktop")]
 #[path = "storage/commands/web_research.rs"]
 pub mod web_research_commands;
+
+pub(crate) fn write_managed_file_atomically(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            AppError::invalid_input("Managed file path is missing a parent directory")
+        })?;
+    let filename = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid_input("Managed file path is missing a file name"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".{filename}.tmp-{}-{}", now_millis(), new_id()));
+    let result = (|| -> std::io::Result<()> {
+        fs::write(&tmp, bytes)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    Ok(())
+}

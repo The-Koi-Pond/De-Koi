@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 #[path = "marinara_assets.rs"]
 mod marinara_assets;
@@ -11,97 +12,151 @@ mod marinara_memories;
 #[path = "marinara_rollback.rs"]
 mod marinara_rollback;
 
-use marinara_assets::*;
-use marinara_chat_bulk::*;
-use marinara_helpers::*;
-use marinara_memories::*;
-use marinara_rollback::*;
-
-// Shared with the character-card import path, which restores CHARX sprites.
 pub(super) use marinara_assets::restore_sprites;
 pub(super) use marinara_rollback::rollback_managed_child_dir;
 
+use marinara_assets::{restore_character_gallery, restore_persona_sprites};
+use marinara_chat_bulk::import_marinara_chat_bulk;
+use marinara_helpers::{
+    apply_import_timestamps, array_from_envelope, data_image_string, data_string_name,
+    hydrate_metadata_timestamps, inherit_wrapper_timestamps, remap_imported_child_order,
+    remove_fields,
+};
+use marinara_memories::portable_character_memory_bodies;
+use marinara_rollback::{
+    append_marinara_rollback_errors, prepare_parented_records, rollback_created_records_collect,
+    rollback_records_by_field_collect,
+};
+
 const PROFILE_IMPORT_GUIDANCE: &str =
-    "Full profile exports must be imported with Import Profile in Settings -> Import. Use Import Profile (JSON/ZIP) instead.";
+    "Profile exports must be imported using Import Profile in Settings.";
+const MAX_PACKAGE_ENTRIES: usize = 8;
+const MAX_PACKAGE_DATA_JSON_BYTES: usize = 5 * 1024 * 1024;
+const MAX_PACKAGE_AVATAR_BYTES: usize = 20 * 1024 * 1024;
+
+const LOREBOOK_ARRAY_FIELDS: &[&str] = &["tags", "characterIds", "personaIds"];
+const LOREBOOK_BOOL_FIELDS: &[&str] = &[
+    "isGlobal",
+    "enabled",
+    "recursiveScanning",
+    "excludeFromVectorization",
+];
+const LOREBOOK_ENTRY_ARRAY_FIELDS: &[&str] = &[
+    "keys",
+    "secondaryKeys",
+    "characterFilterIds",
+    "characterTagFilters",
+    "generationTriggerFilters",
+    "additionalMatchingSources",
+    "activationConditions",
+];
+const LOREBOOK_ENTRY_BOOL_FIELDS: &[&str] = &[
+    "enabled",
+    "constant",
+    "selective",
+    "matchWholeWords",
+    "caseSensitive",
+    "useRegex",
+    "preventRecursion",
+    "excludeRecursion",
+    "delayUntilRecursion",
+    "groupOverride",
+    "useGroupScoring",
+    "locked",
+    "excludeFromVectorization",
+];
+
+struct NativeCharacterAssets<'a> {
+    avatar_payload: Option<&'a Value>,
+    sprites: &'a [Value],
+    gallery: &'a [Value],
+    raw_memories: Option<&'a Value>,
+    fallback_name: Option<&'a str>,
+}
+
+fn find_package_avatar_entry(entry_names: &[String]) -> Option<String> {
+    ["png", "webp", "jpg", "jpeg", "gif", "avif"]
+        .into_iter()
+        .find_map(|ext| zip_entry_name_case_insensitive(entry_names, &format!("avatar.{ext}")))
+}
+
+fn body_timestamp_overrides(body: &Value) -> Option<(String, String)> {
+    let raw = body
+        .get("timestampOverrides")
+        .or_else(|| body.get("__timestampOverrides"))
+        .or_else(|| {
+            body.get("fields").and_then(|fields| {
+                fields
+                    .get("timestampOverrides")
+                    .or_else(|| fields.get("__timestampOverrides"))
+            })
+        });
+    timestamp_overrides_from_value(raw)
+}
 
 pub(super) fn import_marinara_file(state: &AppState, body: Value) -> AppResult<Value> {
-    let uploaded = decode_uploaded_file_value(
-        body.get("file")
-            .ok_or_else(|| AppError::invalid_input("file is required"))?,
-    )?;
-    if let Ok(text) = std::str::from_utf8(&uploaded.bytes) {
-        if let Ok(payload) = parse_json_text(text) {
-            if payload.get("format").and_then(Value::as_str) == Some("marinara-chat-bulk") {
-                return import_marinara_chat_bulk(state, payload);
+    let (_filename, _content_type, bytes) = decode_uploaded_file(&body)?;
+
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Ok(parsed) = parse_json_text(text) {
+            if parsed.get("format").and_then(Value::as_str) == Some("marinara-chat-bulk") {
+                return import_marinara_chat_bulk(state, parsed);
             }
         }
     }
-    if uploaded.bytes.len() < 4 || uploaded.bytes[0] != 0x50 || uploaded.bytes[1] != 0x4b {
+
+    if bytes.len() < 2 || &bytes[..2] != b"PK" {
         return Err(AppError::invalid_input(
-            "Not a .marinara file (zip signature missing)",
+            "Invalid Marinara package: missing zip signature",
         ));
     }
 
-    let names = read_zip_entry_names(&uploaded.bytes)?;
-    if zip_entry_name_case_insensitive(&names, "marinara-profile.json").is_some() {
+    let entry_names = read_zip_entry_names(&bytes)?;
+    if zip_entry_name_case_insensitive(&entry_names, "marinara-profile.json").is_some() {
         return Err(AppError::invalid_input(PROFILE_IMPORT_GUIDANCE));
     }
-    const MAX_PACKAGE_ENTRIES: usize = 8;
-    const MAX_DATA_JSON_BYTES: usize = 5 * 1024 * 1024;
-    const MAX_AVATAR_BYTES: usize = 20 * 1024 * 1024;
-    if names.len() > MAX_PACKAGE_ENTRIES {
-        return Err(AppError::invalid_input(
-            ".marinara file has too many entries",
-        ));
+    if entry_names.len() > MAX_PACKAGE_ENTRIES {
+        return Err(AppError::invalid_input(format!(
+            "Marinara package has too many entries ({}; limit is {MAX_PACKAGE_ENTRIES})",
+            entry_names.len()
+        )));
     }
 
-    let data_entry = zip_entry_name_case_insensitive(&names, "data.json")
-        .ok_or_else(|| AppError::invalid_input(".marinara file is missing data.json"))?;
-    let data_bytes = read_zip_entry_with_limit(&uploaded.bytes, &data_entry, MAX_DATA_JSON_BYTES)?
-        .ok_or_else(|| AppError::invalid_input(".marinara file is missing data.json"))?;
+    let data_entry = zip_entry_name_case_insensitive(&entry_names, "data.json")
+        .ok_or_else(|| AppError::invalid_input("Marinara package is missing data.json"))?;
+    let data_bytes =
+        read_zip_entry_with_limit(&bytes, &data_entry, MAX_PACKAGE_DATA_JSON_BYTES)?
+            .ok_or_else(|| AppError::invalid_input("Marinara package is missing data.json"))?;
     let mut envelope = parse_object(&data_bytes)?;
 
-    let avatar_name = names
-        .iter()
-        .find(|name| {
-            let lower = name.to_ascii_lowercase();
-            Path::new(name)
-                .file_name()
-                .and_then(|value| value.to_str())
-                .map(|filename| filename.to_ascii_lowercase().starts_with("avatar."))
-                .unwrap_or(false)
-                && matches!(
-                    lower.rsplit('.').next(),
-                    Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "avif")
-                )
-        })
-        .cloned();
-    if let Some(avatar_name) = avatar_name {
-        let avatar = read_zip_entry_with_limit(&uploaded.bytes, &avatar_name, MAX_AVATAR_BYTES)?
-            .ok_or_else(|| AppError::invalid_input("Could not read .marinara avatar"))?;
-        let mime = image_mime_from_path(&avatar_name);
-        if let Some(data) = envelope.get_mut("data").and_then(Value::as_object_mut) {
-            data.insert(
-                "avatar".to_string(),
-                Value::String(format!(
-                    "data:{mime};base64,{}",
-                    general_purpose::STANDARD.encode(avatar)
-                )),
-            );
+    if let Some(avatar_entry) = find_package_avatar_entry(&entry_names) {
+        if let Some(avatar_bytes) =
+            read_zip_entry_with_limit(&bytes, &avatar_entry, MAX_PACKAGE_AVATAR_BYTES)?
+        {
+            let mime = image_mime_from_path(&avatar_entry);
+            let encoded = general_purpose::STANDARD.encode(&avatar_bytes);
+            if let Some(data_obj) = envelope.get_mut("data").and_then(Value::as_object_mut) {
+                data_obj.insert(
+                    "avatar".to_string(),
+                    Value::String(format!("data:{mime};base64,{encoded}")),
+                );
+            }
         }
     }
 
-    if let Some(timestamp_overrides) = body
-        .get("timestampOverrides")
-        .cloned()
-        .or_else(|| body.get("__timestampOverrides").cloned())
-    {
-        if let Some(data) = envelope.get_mut("data").and_then(Value::as_object_mut) {
-            let metadata = data
+    if let Some((created_at, updated_at)) = body_timestamp_overrides(&body) {
+        if let Some(data_obj) = envelope.get_mut("data").and_then(Value::as_object_mut) {
+            let metadata = data_obj
                 .entry("metadata".to_string())
                 .or_insert_with(|| json!({}));
-            if let Some(metadata) = metadata.as_object_mut() {
-                metadata.insert("timestamps".to_string(), timestamp_overrides);
+            if !metadata.is_object() {
+                *metadata = json!({});
+            }
+            if let Some(meta_obj) = metadata.as_object_mut() {
+                meta_obj.insert(
+                    "timestamps".to_string(),
+                    json!({ "createdAt": created_at, "updatedAt": updated_at }),
+                );
             }
         }
     }
@@ -109,402 +164,415 @@ pub(super) fn import_marinara_file(state: &AppState, body: Value) -> AppResult<V
     import_marinara_envelope(state, envelope)
 }
 
-fn native_character_avatar_payload(data: &Value) -> Value {
-    let mut payload = data.clone();
-    let Some(avatar) = data_image_string(data.get("avatar")) else {
-        return payload;
-    };
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("_avatarDataUrl".to_string(), Value::String(avatar));
+pub(super) fn import_marinara_envelope(state: &AppState, envelope: Value) -> AppResult<Value> {
+    if !envelope.is_object() {
+        return Err(AppError::invalid_input(
+            "Marinara export envelope must be a JSON object",
+        ));
     }
-    payload
-}
-
-fn created_record_id(record: &Value, label: &str) -> AppResult<String> {
-    record
-        .get("id")
+    if envelope.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err(AppError::invalid_input(
+            "Unsupported Marinara export version",
+        ));
+    }
+    let import_type = envelope
+        .get("type")
         .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| AppError::new("storage_error", format!("Created {label} is missing an id")))
+        .map(str::trim)
+        .unwrap_or("");
+    if import_type == "marinara_profile" {
+        return Err(AppError::invalid_input(PROFILE_IMPORT_GUIDANCE));
+    }
+
+    let mut data = envelope
+        .get("data")
+        .cloned()
+        .ok_or_else(|| AppError::invalid_input("Marinara export is missing data"))?;
+    hydrate_metadata_timestamps(&mut data);
+    let data_snapshot = data.clone();
+    apply_import_timestamps(&mut data, &envelope, &data_snapshot);
+
+    match import_type {
+        "marinara_character" => import_marinara_character(state, &envelope, data),
+        "marinara_persona" => import_marinara_persona(state, &envelope, data),
+        "marinara_lorebook" => import_marinara_lorebook(state, &envelope, data),
+        "marinara_preset" => import_marinara_preset(state, &envelope, data),
+        _ => Err(AppError::invalid_input(format!(
+            "Unknown Marinara import type: {import_type}"
+        ))),
+    }
 }
 
-fn apply_imported_character_avatar_metadata(
-    record: &mut Value,
-    avatar: ImportedAvatarReference,
-) -> String {
-    let absolute_path = avatar.absolute_path.clone();
-    let object = record
-        .as_object_mut()
-        .expect("native character import record should be an object");
-    object.insert("avatarPath".to_string(), Value::String(avatar.asset_url));
-    object.insert(
-        "avatarFilePath".to_string(),
-        Value::String(absolute_path.clone()),
-    );
-    object.insert("avatarFilename".to_string(), Value::String(avatar.filename));
-    absolute_path
-}
+fn persist_native_character_with_assets(
+    state: &AppState,
+    mut character_record: Map<String, Value>,
+    assets: NativeCharacterAssets<'_>,
+) -> AppResult<Value> {
+    let character_id = new_id();
+    let memory_bodies = portable_character_memory_bodies(&character_id, assets.raw_memories)?;
 
-fn apply_imported_avatar_metadata(record: &mut Value, avatar: ImportedAvatarReference) -> String {
-    let absolute_path = avatar.absolute_path.clone();
-    let object = record
-        .as_object_mut()
-        .expect("import record should be an object");
-    object.insert(
-        "avatar".to_string(),
-        Value::String(avatar.asset_url.clone()),
-    );
-    object.insert("avatarPath".to_string(), Value::String(avatar.asset_url));
-    object.insert(
-        "avatarFilePath".to_string(),
-        Value::String(absolute_path.clone()),
-    );
-    object.insert("avatarFilename".to_string(), Value::String(avatar.filename));
-    absolute_path
-}
+    let mut avatar_file_path: Option<String> = None;
+    let mut created_character_id: Option<String> = None;
+    let mut created_memory_ids: Vec<String> = Vec::new();
+    let mut restored_sprites_dir = false;
+    let mut restored_gallery = false;
 
-fn import_marinara_character(state: &AppState, data: Value) -> AppResult<Value> {
-    if data.get("spec").is_some() && data.get("data").is_some_and(Value::is_object) {
-        let mut character_data = data.get("data").cloned().unwrap_or_else(|| json!({}));
-        strip_stale_embedded_lorebook_pointer(&mut character_data);
-        let mut record = json!({
-            "data": character_data,
-            "comment": data
-                .get("metadata")
-                .and_then(|metadata| metadata.get("comment"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            "avatarPath": null,
-            "format": data.get("spec").and_then(Value::as_str).unwrap_or("chara_card_v2"),
-        });
-        let avatar_payload = native_character_avatar_payload(&data);
-        let avatar_absolute_path = imported_avatar_reference(state, &avatar_payload, None, None)?
-            .map(|avatar| apply_imported_character_avatar_metadata(&mut record, avatar));
-        apply_import_timestamps(&mut record, &data);
-        let name = character_data
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Imported Character")
-            .to_string();
-        let mut created_character_id = None;
-        let mut created_memory_ids = Vec::new();
-        let result = (|| -> AppResult<Value> {
-            let character = state.storage.create("characters", record)?;
-            let character_id = created_record_id(&character, "character")?;
-            created_character_id = Some(character_id.clone());
-            let sprites_imported = restore_sprites(state, &character_id, data.get("sprites"))?;
-            let gallery_imported =
-                restore_character_gallery(state, &character_id, data.get("gallery"))?;
-            let memory_bodies =
-                portable_character_memory_bodies(&character_id, data.get("memories"))?;
-            for body in memory_bodies {
-                let created = canonical_memory::create_memory(state, body)?;
-                created_memory_ids.push(created_record_id(&created, "memory")?);
-            }
-            flush_import_writes(state)?;
-            Ok(json!({
-                "success": true,
-                "type": "marinara_character",
-                "id": character_id,
-                "characterId": character_id,
-                "name": name,
-                "character": character,
-                "spritesImported": sprites_imported,
-                "galleryImported": gallery_imported,
-                "memoriesImported": created_memory_ids.len()
-            }))
-        })();
-        return result.map_err(|error| {
-            let mut rollback_errors = Vec::new();
-            for memory_id in created_memory_ids.iter().rev() {
-                if let Err(rollback_error) = canonical_memory::purge_memory(state, memory_id) {
-                    rollback_errors.push(format!("canonical memory {memory_id}: {rollback_error}"));
-                }
-            }
-            if let Some(character_id) = created_character_id.as_deref() {
-                rollback_records_by_field_collect(
-                    state,
-                    "character-gallery",
-                    "characterId",
-                    character_id,
-                    &mut rollback_errors,
-                );
-                rollback_managed_child_dir(state, "sprites", character_id, &mut rollback_errors);
-                rollback_created_records_collect(
-                    state,
-                    "characters",
-                    &[character_id.to_string()],
-                    &mut rollback_errors,
-                );
-            }
-            if let Some(path) = avatar_absolute_path.as_deref() {
-                rollback_managed_file_path(state, "avatars/characters", path, &mut rollback_errors);
-            }
-            append_marinara_rollback_errors(error, "character import", rollback_errors)
-        });
-    }
-
-    let looks_like_storage_record = data.get("data").is_some()
-        || data.get("format").is_some()
-        || data.get("avatarPath").is_some();
-    if !looks_like_storage_record {
-        return import_st_character_payload(state, data, None, &Value::Null, None);
-    }
-
-    let mut source = data.clone();
-    remove_fields(
-        &mut source,
-        &[
-            "id",
-            "sprites",
-            "gallery",
-            "metadata",
-            "avatar",
-            "avatarFilePath",
-            "avatarFilename",
-        ],
-    );
-    if let Some(object) = source.as_object_mut() {
-        if let Some(Value::String(raw)) = object.get("data") {
-            let parsed = serde_json::from_str::<Value>(raw)
-                .ok()
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            object.insert("data".to_string(), parsed);
-        }
-    }
-    let mut record_value = with_entity_defaults("characters", source)?;
-    let avatar_payload = native_character_avatar_payload(&data);
-    let avatar_absolute_path = imported_avatar_reference(state, &avatar_payload, None, None)?
-        .map(|avatar| apply_imported_character_avatar_metadata(&mut record_value, avatar));
-    if avatar_absolute_path.is_none() {
-        if let Some(avatar) = data.get("avatar").and_then(Value::as_str) {
-            if let Some(record) = record_value.as_object_mut() {
-                record.insert("avatarPath".to_string(), Value::String(avatar.to_string()));
-                record.insert("avatar".to_string(), Value::String(avatar.to_string()));
-            }
-        }
-    }
-    apply_import_timestamps(&mut record_value, &data);
-    let mut created_character_id = None;
     let result = (|| -> AppResult<Value> {
-        let record = state.storage.create("characters", record_value)?;
-        let character_id = created_record_id(&record, "character")?;
-        created_character_id = Some(character_id.clone());
-        let sprites_imported = restore_sprites(state, &character_id, data.get("sprites"))?;
-        let gallery_imported =
-            restore_character_gallery(state, &character_id, data.get("gallery"))?;
-        let name = data_string_name(&record)
-            .or_else(|| {
-                record
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_else(|| "Imported Character".to_string());
+        if let Some(payload) = assets.avatar_payload {
+            if let Some(avatar_ref) =
+                imported_avatar_reference(state, payload, assets.fallback_name, None)?
+            {
+                avatar_file_path = Some(avatar_ref.absolute_path.clone());
+                character_record.remove("avatar");
+                character_record.insert("avatarPath".to_string(), json!(avatar_ref.asset_url));
+                character_record.insert(
+                    "avatarFilePath".to_string(),
+                    json!(avatar_ref.absolute_path),
+                );
+                character_record.insert("avatarFilename".to_string(), json!(avatar_ref.filename));
+            }
+        }
+
+        character_record.insert("id".to_string(), Value::String(character_id.clone()));
+        let mut character = state.storage.create(
+            "characters",
+            with_entity_defaults("characters", Value::Object(character_record))?,
+        )?;
+        let saved_id = created_record_id(&character, "character")?;
+        created_character_id = Some(saved_id.clone());
+
+        let mut banner_gallery_id: Option<String> = None;
+        let mut banner_gallery_file: Option<String> = None;
+        let _ = materialize_imported_public_profile_banner(
+            state,
+            &saved_id,
+            &mut character,
+            &mut banner_gallery_id,
+            &mut banner_gallery_file,
+        )?;
+        restored_gallery |= banner_gallery_id.is_some();
+
+        let sprites_imported = restore_sprites(state, &saved_id, assets.sprites)?;
+        restored_sprites_dir |= sprites_imported > 0;
+
+        let gallery_imported = restore_character_gallery(state, &saved_id, assets.gallery)?;
+        restored_gallery |= gallery_imported > 0;
+
+        for memory_body in memory_bodies {
+            let created_memory = canonical_memory::create_memory(state, memory_body)?;
+            if let Some(memory_id) = created_memory.get("id").and_then(Value::as_str) {
+                created_memory_ids.push(memory_id.to_string());
+            }
+        }
+
         flush_import_writes(state)?;
         Ok(json!({
             "success": true,
             "type": "marinara_character",
-            "id": record.get("id").cloned().unwrap_or(Value::Null),
-            "characterId": record.get("id").cloned().unwrap_or(Value::Null),
-            "name": name,
-            "character": record,
+            "id": saved_id,
+            "characterId": saved_id,
             "spritesImported": sprites_imported,
-            "galleryImported": gallery_imported
+            "galleryImported": gallery_imported,
+            "memoriesImported": created_memory_ids.len(),
+            "character": character,
         }))
     })();
+
     result.map_err(|error| {
         let mut rollback_errors = Vec::new();
-        if let Some(character_id) = created_character_id.as_deref() {
-            rollback_records_by_field_collect(
-                state,
-                "character-gallery",
-                "characterId",
-                character_id,
-                &mut rollback_errors,
-            );
-            rollback_managed_child_dir(state, "sprites", character_id, &mut rollback_errors);
+        for memory_id in created_memory_ids.iter().rev() {
+            if let Err(rollback_error) = canonical_memory::purge_memory(state, memory_id) {
+                rollback_errors.push(format!("canonical-memory {memory_id}: {rollback_error}"));
+            }
+        }
+        if restored_gallery {
+            if let Some(id) = created_character_id.as_deref() {
+                rollback_records_by_field_collect(
+                    state,
+                    "character-gallery",
+                    "characterId",
+                    id,
+                    &mut rollback_errors,
+                );
+            }
+        }
+        if restored_sprites_dir {
+            if let Some(id) = created_character_id.as_deref() {
+                rollback_managed_child_dir(state, "sprites", id, &mut rollback_errors);
+            }
+        }
+        if let Some(id) = created_character_id.as_deref() {
             rollback_created_records_collect(
                 state,
                 "characters",
-                &[character_id.to_string()],
+                &[id.to_string()],
                 &mut rollback_errors,
             );
         }
-        if let Some(path) = avatar_absolute_path.as_deref() {
+        if let Some(path) = avatar_file_path.as_deref() {
             rollback_managed_file_path(state, "avatars/characters", path, &mut rollback_errors);
         }
-        append_marinara_rollback_errors(error, "character import", rollback_errors)
+        append_marinara_rollback_errors(error, "Marinara character import", rollback_errors)
     })
 }
 
-fn import_marinara_persona(state: &AppState, data: Value) -> AppResult<Value> {
-    let mut source = data.clone();
-    remove_fields(
-        &mut source,
-        &[
-            "id",
-            "metadata",
-            "avatar",
-            "sprites",
-            "avatarFilePath",
-            "avatarFilename",
-        ],
-    );
-    let mut record_value = with_entity_defaults("personas", source)?;
-    let avatar_absolute_path = data_image_string(data.get("avatar"))
-        .map(|avatar| {
-            let mut payload = data.clone();
-            if let Some(object) = payload.as_object_mut() {
-                object.insert("_avatarDataUrl".to_string(), Value::String(avatar));
-            }
-            imported_avatar_reference_in_folder(state, &payload, None, None, "avatars/personas")
+fn import_marinara_character(state: &AppState, envelope: &Value, data: Value) -> AppResult<Value> {
+    if data.get("data").is_none() {
+        return import_st_character_payload(state, data, None, envelope, None);
+    }
+
+    let has_spec = data
+        .get("spec")
+        .and_then(Value::as_str)
+        .is_some_and(|spec| !spec.trim().is_empty());
+    let sprites = array_from_envelope(&data, &["sprites"]);
+    let gallery = array_from_envelope(&data, &["gallery"]);
+    let fallback_name = data_string_name(&data);
+    let inline_avatar = data_image_string(data.get("avatar"));
+    let avatar_payload = inline_avatar.as_ref().map(|avatar| {
+        json!({
+            "name": fallback_name.clone().unwrap_or_else(|| "character".to_string()),
+            "_avatarDataUrl": avatar,
         })
-        .transpose()?
-        .flatten()
-        .map(|avatar| apply_imported_avatar_metadata(&mut record_value, avatar));
-    if avatar_absolute_path.is_none() {
-        if let Some(avatar) = data.get("avatar").and_then(Value::as_str) {
-            if let Some(record) = record_value.as_object_mut() {
-                record.insert("avatarPath".to_string(), Value::String(avatar.to_string()));
-                record.insert("avatar".to_string(), Value::String(avatar.to_string()));
+    });
+
+    let mut record = if has_spec {
+        let mut normalized_data = normalize_character_data(&data, "all", Vec::<String>::new());
+        strip_stale_embedded_lorebook_pointer(&mut normalized_data);
+        let mut map = Map::new();
+        map.insert("data".to_string(), normalized_data);
+        if let Some(comment) = data
+            .pointer("/metadata/comment")
+            .or_else(|| data.get("comment"))
+            .and_then(Value::as_str)
+        {
+            map.insert("comment".to_string(), Value::String(comment.to_string()));
+        }
+        if inline_avatar.is_none() {
+            if let Some(plain) = data
+                .get("avatar")
+                .or_else(|| data.get("avatarPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                map.insert("avatarPath".to_string(), Value::String(plain.to_string()));
             }
         }
+        map
+    } else {
+        let mut inner_data = match data.get("data") {
+            Some(Value::String(raw)) => parse_json_text(raw)?,
+            Some(value @ Value::Object(_)) => value.clone(),
+            _ => {
+                return Err(AppError::invalid_input(
+                    "Marinara character data must be a JSON object",
+                ));
+            }
+        };
+        strip_stale_embedded_lorebook_pointer(&mut inner_data);
+        let mut map = ensure_object(data.clone())?;
+        remove_fields(
+            &mut map,
+            &[
+                "id",
+                "sprites",
+                "gallery",
+                "memories",
+                "avatarFilePath",
+                "avatarFilename",
+                "avatarUpdatedAt",
+            ],
+        );
+        map.insert("data".to_string(), inner_data);
+        if inline_avatar.is_some() {
+            remove_fields(&mut map, &["avatar", "avatarPath"]);
+        } else if let Some(plain) = data
+            .get("avatar")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            map.insert("avatar".to_string(), Value::String(plain.to_string()));
+            map.insert("avatarPath".to_string(), Value::String(plain.to_string()));
+        }
+        map
+    };
+
+    let mut record_val = Value::Object(record);
+    inherit_wrapper_timestamps(&mut record_val, &data);
+    apply_import_timestamps(&mut record_val, envelope, &data);
+    record = ensure_object(record_val)?;
+
+    persist_native_character_with_assets(
+        state,
+        record,
+        NativeCharacterAssets {
+            avatar_payload: avatar_payload.as_ref(),
+            sprites: &sprites,
+            gallery: &gallery,
+            raw_memories: data.get("memories"),
+            fallback_name: fallback_name.as_deref(),
+        },
+    )
+}
+
+fn import_marinara_persona(state: &AppState, envelope: &Value, data: Value) -> AppResult<Value> {
+    let sprites = array_from_envelope(&data, &["sprites"]);
+    let fallback_name = data_string_name(&data);
+    let inline_avatar = data_image_string(data.get("avatar").or_else(|| data.get("avatarPath")));
+    let avatar_payload = inline_avatar.as_ref().map(|avatar| {
+        json!({
+            "name": fallback_name.clone().unwrap_or_else(|| "persona".to_string()),
+            "_avatarDataUrl": avatar,
+        })
+    });
+
+    let mut record = ensure_object(data.clone())?;
+    remove_fields(
+        &mut record,
+        &[
+            "id",
+            "sprites",
+            "metadata",
+            "avatarFilePath",
+            "avatarFilename",
+            "avatarUpdatedAt",
+            "isActive",
+            "active",
+        ],
+    );
+    if inline_avatar.is_some() {
+        remove_fields(&mut record, &["avatar", "avatarPath"]);
     }
-    apply_import_timestamps(&mut record_value, &data);
-    let mut created_persona_id = None;
+    let mut record_val = Value::Object(record);
+    inherit_wrapper_timestamps(&mut record_val, &data);
+    apply_import_timestamps(&mut record_val, envelope, &data);
+    let mut record = ensure_object(record_val)?;
+
+    let mut avatar_file_path: Option<String> = None;
+    let mut created_persona_id: Option<String> = None;
+    let mut restored_sprites_dir = false;
+
     let result = (|| -> AppResult<Value> {
-        let record = state.storage.create("personas", record_value)?;
-        let persona_id = created_record_id(&record, "persona")?;
+        if let Some(payload) = avatar_payload.as_ref() {
+            if let Some(avatar_ref) = imported_avatar_reference_in_folder(
+                state,
+                payload,
+                fallback_name.as_deref(),
+                None,
+                "avatars/personas",
+            )? {
+                avatar_file_path = Some(avatar_ref.absolute_path.clone());
+                record.insert("avatar".to_string(), json!(avatar_ref.asset_url));
+                record.insert("avatarPath".to_string(), json!(avatar_ref.asset_url));
+                record.insert(
+                    "avatarFilePath".to_string(),
+                    json!(avatar_ref.absolute_path),
+                );
+                record.insert("avatarFilename".to_string(), json!(avatar_ref.filename));
+            }
+        }
+
+        let persona = state.storage.create(
+            "personas",
+            with_entity_defaults("personas", Value::Object(record))?,
+        )?;
+        let persona_id = created_record_id(&persona, "persona")?;
         created_persona_id = Some(persona_id.clone());
-        let sprites_imported = restore_persona_sprites(state, &persona_id, data.get("sprites"))?;
+
+        let sprites_imported = restore_persona_sprites(state, &persona_id, &sprites)?;
+        restored_sprites_dir |= sprites_imported > 0;
         flush_import_writes(state)?;
+
         Ok(json!({
             "success": true,
             "type": "marinara_persona",
-            "id": record.get("id").cloned().unwrap_or(Value::Null),
-            "name": record.get("name").cloned().unwrap_or(Value::Null),
-            "persona": record,
-            "spritesImported": sprites_imported
+            "id": persona_id,
+            "personaId": persona_id,
+            "spritesImported": sprites_imported,
+            "persona": persona,
         }))
     })();
+
     result.map_err(|error| {
         let mut rollback_errors = Vec::new();
-        if let Some(persona_id) = created_persona_id.as_deref() {
-            rollback_managed_child_dir(state, "sprites/personas", persona_id, &mut rollback_errors);
+        if restored_sprites_dir {
+            if let Some(id) = created_persona_id.as_deref() {
+                rollback_managed_child_dir(state, "sprites/personas", id, &mut rollback_errors);
+            }
+        }
+        if let Some(id) = created_persona_id.as_deref() {
             rollback_created_records_collect(
                 state,
                 "personas",
-                &[persona_id.to_string()],
+                &[id.to_string()],
                 &mut rollback_errors,
             );
         }
-        if let Some(path) = avatar_absolute_path.as_deref() {
+        if let Some(path) = avatar_file_path.as_deref() {
             rollback_managed_file_path(state, "avatars/personas", path, &mut rollback_errors);
         }
-        append_marinara_rollback_errors(error, "persona import", rollback_errors)
+        append_marinara_rollback_errors(error, "Marinara persona import", rollback_errors)
     })
 }
 
-fn import_marinara_lorebook(
-    state: &AppState,
-    envelope: &Map<String, Value>,
-    data: Value,
-) -> AppResult<Value> {
-    let mut lorebook_data = data
+fn import_marinara_lorebook(state: &AppState, envelope: &Value, data: Value) -> AppResult<Value> {
+    let mut raw_lorebook = data
         .get("lorebook")
         .cloned()
         .unwrap_or_else(|| data.clone());
-    inherit_wrapper_timestamps(&mut lorebook_data, &data);
-    remove_fields(
-        &mut lorebook_data,
-        &["id", "entries", "folders", "imageFilePath", "imageFilename"],
-    );
-    // Pre-refactor stored `tags`/`characterIds`/`personaIds` as JSON-stringified TEXT columns.
-    // Refactor expects real arrays; otherwise the lorebook editor crashes on `formTags.map is not a function`.
-    normalize_legacy_text_array_fields(&mut lorebook_data, &["tags", "characterIds", "personaIds"]);
-    // Pre-refactor also stored bool columns as TEXT (`"false"` / `"true"`).
-    // Refactor reads these directly, so `lorebook.isGlobal === "false"` is
-    // truthy and the editor shows every scoped lorebook as global.
-    normalize_legacy_text_bool_fields(
-        &mut lorebook_data,
-        &[
-            "isGlobal",
-            "enabled",
-            "recursiveScanning",
-            "excludeFromVectorization",
-        ],
-    );
-    let mut lorebook = with_entity_defaults("lorebooks", lorebook_data.clone())?;
-    if let Some(image) = data
-        .get("avatar")
-        .or_else(|| data.get("image"))
-        .and_then(Value::as_str)
-    {
-        if let Some(record) = lorebook.as_object_mut() {
-            record.insert("imagePath".to_string(), Value::String(image.to_string()));
-        }
-    }
-    apply_import_timestamps(&mut lorebook, &lorebook_data);
-    let record = prepare_created_record(lorebook)?;
-    let lorebook_id = created_record_id(&record, "lorebook")?;
+    normalize_legacy_text_array_fields(&mut raw_lorebook, LOREBOOK_ARRAY_FIELDS);
+    normalize_legacy_text_bool_fields(&mut raw_lorebook, LOREBOOK_BOOL_FIELDS);
+    let mut lorebook_object = ensure_object(raw_lorebook)?;
+    remove_fields(&mut lorebook_object, &["id", "entries", "folders"]);
+    let mut lorebook_val = Value::Object(lorebook_object);
+    inherit_wrapper_timestamps(&mut lorebook_val, &data);
+    apply_import_timestamps(&mut lorebook_val, envelope, &data);
+    let lorebook_record = prepare_created_record(with_entity_defaults("lorebooks", lorebook_val)?)?;
+    let lorebook_id = created_record_id(&lorebook_record, "lorebook")?;
+
     let (folder_id_map, folder_records) = prepare_parented_records(
-        array_from_envelope(&data, envelope, "folders"),
+        array_from_envelope(&data, &["folders"]),
         "lorebookId",
         &lorebook_id,
         "parentFolderId",
         "lorebook folder",
     )?;
 
-    let mut exported_entries = array_from_envelope(&data, envelope, "entries");
-    if exported_entries.is_empty() {
-        exported_entries = lorebook_entries(&data);
+    let raw_entries = array_from_envelope(&data, &["entries"]);
+    let mut entry_records = Vec::with_capacity(raw_entries.len());
+    for (index, mut raw_entry) in raw_entries.into_iter().enumerate() {
+        let old_folder_id = raw_entry
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        normalize_legacy_text_array_fields(&mut raw_entry, LOREBOOK_ENTRY_ARRAY_FIELDS);
+        normalize_legacy_text_bool_fields(&mut raw_entry, LOREBOOK_ENTRY_BOOL_FIELDS);
+        let mut normalized = normalize_imported_lorebook_entry(&lorebook_id, &raw_entry, index);
+        if let Some(object) = normalized.as_object_mut() {
+            let mapped = old_folder_id
+                .and_then(|id| folder_id_map.get(&id).cloned())
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            object.insert("folderId".to_string(), mapped);
+        }
+        entry_records.push(prepare_created_record(with_entity_defaults(
+            "lorebook-entries",
+            normalized,
+        )?)?);
     }
-    let entry_records = exported_entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let mut normalized = normalize_imported_lorebook_entry(&lorebook_id, entry, index);
-            if let Some(old_folder_id) = entry.get("folderId").and_then(Value::as_str) {
-                if let Some(object) = normalized.as_object_mut() {
-                    object.insert(
-                        "folderId".to_string(),
-                        folder_id_map
-                            .get(old_folder_id)
-                            .map(|id| Value::String(id.clone()))
-                            .unwrap_or(Value::Null),
-                    );
-                }
-            }
-            prepare_created_record(normalized)
-        })
-        .collect::<AppResult<Vec<_>>>()?;
-    let response_record = record.clone();
+
     let folders_imported = folder_records.len();
     let entries_imported = entry_records.len();
+    let lorebook_response = lorebook_record.clone();
 
     state.storage.update_collections_atomically(
         vec!["lorebooks", "lorebook-folders", "lorebook-entries"],
         |collections| {
-            collections
-                .get_mut(0)
-                .ok_or_else(|| AppError::new("storage_error", "Lorebook collection missing"))?
-                .rows_mut()
-                .push(record);
-            collections
-                .get_mut(1)
-                .ok_or_else(|| {
-                    AppError::new("storage_error", "Lorebook folder collection missing")
-                })?
-                .rows_mut()
-                .extend(folder_records);
-            collections
-                .get_mut(2)
-                .ok_or_else(|| AppError::new("storage_error", "Lorebook entry collection missing"))?
-                .rows_mut()
-                .extend(entry_records);
+            collections[0].rows_mut().push(lorebook_record);
+            collections[1].rows_mut().extend(folder_records);
+            collections[2].rows_mut().extend(entry_records);
             Ok(())
         },
     )?;
@@ -514,127 +582,103 @@ fn import_marinara_lorebook(
         "type": "marinara_lorebook",
         "id": lorebook_id,
         "lorebookId": lorebook_id,
-        "name": response_record.get("name").cloned().unwrap_or(Value::Null),
-        "entriesImported": entries_imported,
         "foldersImported": folders_imported,
-        "lorebook": response_record
+        "entriesImported": entries_imported,
+        "lorebook": lorebook_response,
     }))
 }
 
-fn import_marinara_preset(
-    state: &AppState,
-    envelope: &Map<String, Value>,
-    data: Value,
-) -> AppResult<Value> {
-    let mut preset_data = data.get("preset").cloned().unwrap_or_else(|| data.clone());
-    inherit_wrapper_timestamps(&mut preset_data, &data);
+fn prepare_preset_children(
+    collection: &str,
+    label: &str,
+    items: Vec<Value>,
+    preset_id: &str,
+    group_id_map: Option<&HashMap<String, String>>,
+) -> AppResult<(HashMap<String, String>, Vec<Value>)> {
+    let mut id_map = HashMap::new();
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        let old_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let old_group_id = item
+            .get("groupId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let mut obj = ensure_object(item)?;
+        obj.remove("id");
+        obj.insert("presetId".to_string(), Value::String(preset_id.to_string()));
+        if let Some(group_map) = group_id_map {
+            let mapped = old_group_id
+                .and_then(|id| group_map.get(&id).cloned())
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            obj.insert("groupId".to_string(), mapped);
+        }
+        let prepared =
+            prepare_created_record(with_entity_defaults(collection, Value::Object(obj))?)?;
+        let new_id = created_record_id(&prepared, label)?;
+        if let Some(old_id) = old_id {
+            id_map.insert(old_id, new_id);
+        }
+        records.push(prepared);
+    }
+    Ok((id_map, records))
+}
+
+fn import_marinara_preset(state: &AppState, envelope: &Value, data: Value) -> AppResult<Value> {
+    let raw_preset = data.get("preset").cloned().unwrap_or_else(|| data.clone());
+    let mut preset_object = ensure_object(raw_preset)?;
     remove_fields(
-        &mut preset_data,
-        &["id", "sections", "groups", "choiceBlocks", "variables"],
+        &mut preset_object,
+        &["id", "groups", "sections", "variables", "choiceBlocks"],
     );
-    let mut record_value = with_entity_defaults("prompts", preset_data.clone())?;
-    apply_import_timestamps(&mut record_value, &preset_data);
-    let mut record = prepare_created_record(record_value)?;
-    let preset_id = created_record_id(&record, "preset")?;
+    let mut preset_val = Value::Object(preset_object);
+    inherit_wrapper_timestamps(&mut preset_val, &data);
+    apply_import_timestamps(&mut preset_val, envelope, &data);
+    let mut preset_record = prepare_created_record(with_entity_defaults("prompts", preset_val)?)?;
+    let preset_id = created_record_id(&preset_record, "prompt preset")?;
 
     let (group_id_map, group_records) = prepare_parented_records(
-        array_from_envelope(&data, envelope, "groups"),
+        array_from_envelope(&data, &["groups"]),
         "presetId",
         &preset_id,
         "parentGroupId",
         "prompt group",
     )?;
-    let group_order = group_records
-        .iter()
-        .map(|record| created_record_id(record, "prompt group"))
-        .collect::<AppResult<Vec<_>>>()?;
+    let (section_id_map, section_records) = prepare_preset_children(
+        "prompt-sections",
+        "prompt section",
+        array_from_envelope(&data, &["sections"]),
+        &preset_id,
+        Some(&group_id_map),
+    )?;
+    let (variable_id_map, variable_records) = prepare_preset_children(
+        "prompt-variables",
+        "prompt variable",
+        array_from_envelope(&data, &["choiceBlocks", "variables"]),
+        &preset_id,
+        None,
+    )?;
 
-    let mut section_id_map = HashMap::new();
-    let mut section_order = Vec::new();
-    let mut section_records = Vec::new();
-    for section in array_from_envelope(&data, envelope, "sections") {
-        let old_section_id = section
-            .get("id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let mut section_record = ensure_object(section)?;
-        section_record.remove("id");
-        section_record.remove("presetId");
-        section_record.insert("presetId".to_string(), Value::String(preset_id.clone()));
-        if section_record.contains_key("groupId") {
-            let group_id = section_record
-                .get("groupId")
-                .and_then(Value::as_str)
-                .and_then(|old_group_id| group_id_map.get(old_group_id))
-                .cloned()
-                .map(Value::String)
-                .unwrap_or(Value::Null);
-            section_record.insert("groupId".to_string(), group_id);
+    if let Some(preset_obj) = preset_record.as_object_mut() {
+        for (field, id_map, records) in [
+            ("groupOrder", &group_id_map, &group_records),
+            ("sectionOrder", &section_id_map, &section_records),
+            ("variableOrder", &variable_id_map, &variable_records),
+        ] {
+            let order = remap_imported_child_order(preset_obj.get(field), id_map, records);
+            preset_obj.insert(field.to_string(), json!(order));
         }
-        let section = prepare_created_record(Value::Object(section_record))?;
-        let section_id = created_record_id(&section, "prompt section")?;
-        section_order.push(section_id.clone());
-        if let Some(old_section_id) = old_section_id {
-            section_id_map.insert(old_section_id, section_id);
-        }
-        section_records.push(section);
     }
 
-    let mut variable_id_map = HashMap::new();
-    let mut variable_order = Vec::new();
-    let mut variable_records = Vec::new();
-    let mut variables = array_from_envelope(&data, envelope, "choiceBlocks");
-    if variables.is_empty() {
-        variables = array_from_envelope(&data, envelope, "variables");
-    }
-    for variable in variables {
-        let old_variable_id = variable
-            .get("id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let mut variable_record = ensure_object(variable)?;
-        variable_record.remove("id");
-        variable_record.remove("presetId");
-        variable_record.insert("presetId".to_string(), Value::String(preset_id.clone()));
-        let variable = prepare_created_record(Value::Object(variable_record))?;
-        let variable_id = created_record_id(&variable, "prompt variable")?;
-        variable_order.push(variable_id.clone());
-        if let Some(old_variable_id) = old_variable_id {
-            variable_id_map.insert(old_variable_id, variable_id);
-        }
-        variable_records.push(variable);
-    }
-
-    let record_object = record
-        .as_object_mut()
-        .ok_or_else(|| AppError::invalid_input("Prepared prompt preset is not an object"))?;
-    record_object.insert(
-        "groupOrder".to_string(),
-        json!(remap_imported_child_order(
-            preset_data.get("groupOrder"),
-            &group_id_map,
-            &group_order,
-        )),
-    );
-    record_object.insert(
-        "sectionOrder".to_string(),
-        json!(remap_imported_child_order(
-            preset_data.get("sectionOrder"),
-            &section_id_map,
-            &section_order,
-        )),
-    );
-    record_object.insert(
-        "variableOrder".to_string(),
-        json!(remap_imported_child_order(
-            preset_data.get("variableOrder"),
-            &variable_id_map,
-            &variable_order,
-        )),
-    );
-    let record = crate::storage_commands::prompts::persist_prepared_prompt_tree(
+    let groups_imported = group_records.len();
+    let sections_imported = section_records.len();
+    let variables_imported = variable_records.len();
+    let persisted = crate::storage_commands::prompts::persist_prepared_prompt_tree(
         state,
-        record,
+        preset_record,
         group_records,
         section_records,
         variable_records,
@@ -644,52 +688,12 @@ fn import_marinara_preset(
         "success": true,
         "type": "marinara_preset",
         "id": preset_id,
-        "name": record.get("name").cloned().unwrap_or(Value::Null),
-        "preset": record,
-        "groupsImported": group_order.len(),
-        "sectionsImported": section_order.len(),
-        "variablesImported": variable_order.len()
+        "presetId": preset_id,
+        "groupsImported": groups_imported,
+        "sectionsImported": sections_imported,
+        "variablesImported": variables_imported,
+        "preset": persisted,
     }))
-}
-pub(super) fn import_marinara_envelope(state: &AppState, envelope: Value) -> AppResult<Value> {
-    let object = envelope
-        .as_object()
-        .ok_or_else(|| AppError::invalid_input("Invalid Marinara import envelope"))?;
-    if object.get("version").and_then(Value::as_i64) != Some(1) {
-        return Err(AppError::invalid_input(
-            "Unsupported Marinara import version",
-        ));
-    }
-    let import_type = object.get("type").and_then(Value::as_str).unwrap_or("");
-    let mut data = object.get("data").cloned().unwrap_or(Value::Null);
-    hydrate_metadata_timestamps(&mut data);
-    if let Some((created_at, updated_at)) = timestamp_overrides_from_value(
-        object
-            .get("timestampOverrides")
-            .or_else(|| object.get("__timestampOverrides")),
-    ) {
-        if let Some(data_object) = data.as_object_mut() {
-            let metadata = data_object
-                .entry("metadata".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(metadata_object) = metadata.as_object_mut() {
-                metadata_object.insert(
-                    "timestamps".to_string(),
-                    json!({ "createdAt": created_at, "updatedAt": updated_at }),
-                );
-            }
-        }
-    }
-    match import_type {
-        "marinara_character" => import_marinara_character(state, data),
-        "marinara_persona" => import_marinara_persona(state, data),
-        "marinara_lorebook" => import_marinara_lorebook(state, object, data),
-        "marinara_preset" => import_marinara_preset(state, object, data),
-        "marinara_profile" => Err(AppError::invalid_input(PROFILE_IMPORT_GUIDANCE)),
-        _ => Err(AppError::invalid_input(format!(
-            "Unknown Marinara import type: {import_type}"
-        ))),
-    }
 }
 
 #[cfg(test)]

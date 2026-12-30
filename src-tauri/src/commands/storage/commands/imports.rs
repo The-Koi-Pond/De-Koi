@@ -3,8 +3,6 @@ use crate::state::AppState;
 use marinara_core::AppError;
 use serde_json::{json, Value};
 use tauri::State;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
 pub fn knowledge_sources_list(state: State<'_, AppState>) -> Result<Value, AppError> {
@@ -18,12 +16,12 @@ pub fn knowledge_source_upload(state: State<'_, AppState>, body: Value) -> Resul
 
 #[tauri::command]
 pub fn knowledge_source_delete(state: State<'_, AppState>, id: String) -> Result<Value, AppError> {
-    knowledge::knowledge_sources_call(&state, "DELETE", &[&id], Value::Null)
+    knowledge::knowledge_sources_call(&state, "DELETE", &[id.as_str()], Value::Null)
 }
 
 #[tauri::command]
 pub fn knowledge_source_text(state: State<'_, AppState>, id: String) -> Result<Value, AppError> {
-    knowledge::knowledge_sources_call(&state, "GET", &[&id, "text"], Value::Null)
+    knowledge::knowledge_sources_call(&state, "GET", &[id.as_str(), "text"], Value::Null)
 }
 
 #[tauri::command]
@@ -97,15 +95,17 @@ pub async fn import_pick_directory(app: tauri::AppHandle) -> Result<Value, AppEr
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        use tauri_plugin_dialog::DialogExt;
+
         let (tx, rx) = tokio::sync::oneshot::channel();
-        app.dialog().file().pick_folder(move |folder_path| {
-            let _ = tx.send(folder_path);
+        app.dialog().file().pick_folder(move |folder| {
+            let _ = tx.send(folder);
         });
         let Some(selected) = rx.await.ok().flatten() else {
             return Ok(json!({ "cancelled": true }));
         };
         let path = selected.into_path().map_err(|error| {
-            AppError::invalid_input(format!("Selected folder is invalid: {error}"))
+            AppError::invalid_input(format!("Selected folder path is invalid: {error}"))
         })?;
         let mut listing = tauri::async_runtime::spawn_blocking(move || {
             imports::directory_listing_for_picked_path(path)

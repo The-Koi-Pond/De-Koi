@@ -1,172 +1,165 @@
-use super::*;
+use crate::state::AppState;
+use crate::storage_commands::entity_commands::storage_create_inner;
+use crate::storage_commands::media_uploads::{
+    decode_image_payload, extension_for_image_mime, extension_from_filename,
+    is_inline_image_data_url, persist_image_bytes, remove_copied_file_path, safe_filename,
+    unique_file_path,
+};
+use crate::storage_commands::write_managed_file_atomically;
+use marinara_core::{AppError, AppResult};
+use serde_json::{Map, Value};
+use std::fs;
+use std::path::Path;
 
-fn extension_from_filename(filename: &str) -> Option<&'static str> {
-    match Path::new(filename)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
+fn validate_sprite_target_id(target_id: &str) -> AppResult<()> {
+    if target_id.trim().is_empty()
+        || target_id == "."
+        || target_id == ".."
+        || target_id.contains('/')
+        || target_id.contains('\\')
+        || target_id.contains('\0')
     {
-        "jpg" | "jpeg" => Some("jpg"),
-        "webp" => Some("webp"),
-        "gif" => Some("gif"),
-        "avif" => Some("avif"),
-        "png" => Some("png"),
-        "svg" => Some("svg"),
-        _ => None,
+        return Err(AppError::invalid_input("Invalid sprite target id"));
+    }
+    Ok(())
+}
+
+fn sprite_filename(sprite: &Value, index: usize, mime: &str) -> String {
+    let ext = extension_for_image_mime(mime).unwrap_or("png");
+    let raw_name = sprite
+        .get("filename")
+        .or_else(|| sprite.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(raw_name) = raw_name else {
+        return format!("sprite-{}.{ext}", index + 1);
+    };
+    let sanitized = safe_filename(raw_name);
+    if extension_from_filename(&sanitized).is_some() {
+        sanitized
+    } else {
+        format!("{sanitized}.{ext}")
     }
 }
 
-fn import_image_filename(raw: Option<&str>, fallback: &str, ext: &str) -> String {
-    let mut filename = raw
-        .filter(|value| !value.trim().is_empty())
-        .map(safe_filename)
-        .unwrap_or_else(|| format!("{}.{}", safe_filename(fallback), ext));
-    if Path::new(&filename).extension().is_none() {
-        filename.push('.');
-        filename.push_str(ext);
+fn restore_sprites_into_dir(sprite_dir: &Path, sprites: &[Value]) -> AppResult<usize> {
+    if sprites.is_empty() {
+        return Ok(0);
     }
-    filename
-}
 
-#[derive(Clone, Copy)]
-enum SpriteRestoreOwnerKind {
-    Character,
-    Persona,
+    let mut restored = 0usize;
+    let mut dir_created = false;
+    for (index, sprite) in sprites.iter().enumerate() {
+        let Some(raw_data) = sprite
+            .get("data")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| is_inline_image_data_url(value))
+        else {
+            continue;
+        };
+        let Ok((mime, bytes)) = decode_image_payload(raw_data, "sprite") else {
+            continue;
+        };
+        if !dir_created {
+            fs::create_dir_all(sprite_dir)?;
+            dir_created = true;
+        }
+        let filename = sprite_filename(sprite, index, &mime);
+        let target = unique_file_path(&sprite_dir.join(filename))?;
+        write_managed_file_atomically(&target, &bytes)?;
+        restored += 1;
+    }
+    Ok(restored)
 }
 
 pub(crate) fn restore_sprites(
     state: &AppState,
     target_id: &str,
-    sprites: Option<&Value>,
+    sprites: &[Value],
 ) -> AppResult<usize> {
-    restore_sprites_for_owner(state, target_id, sprites, SpriteRestoreOwnerKind::Character)
+    validate_sprite_target_id(target_id)?;
+    let sprite_dir = state.data_dir.join("sprites").join(target_id);
+    restore_sprites_into_dir(&sprite_dir, sprites)
 }
 
 pub(super) fn restore_persona_sprites(
     state: &AppState,
     target_id: &str,
-    sprites: Option<&Value>,
+    sprites: &[Value],
 ) -> AppResult<usize> {
-    restore_sprites_for_owner(state, target_id, sprites, SpriteRestoreOwnerKind::Persona)
-}
-
-fn restore_sprites_for_owner(
-    state: &AppState,
-    target_id: &str,
-    sprites: Option<&Value>,
-    owner_kind: SpriteRestoreOwnerKind,
-) -> AppResult<usize> {
-    let Some(items) = sprites.and_then(Value::as_array) else {
-        return Ok(0);
-    };
-    if items.is_empty() || target_id.contains('/') || target_id.contains('\\') {
-        return Ok(0);
-    }
-    let dir = match owner_kind {
-        SpriteRestoreOwnerKind::Character => state.data_dir.join("sprites").join(target_id),
-        SpriteRestoreOwnerKind::Persona => state
-            .data_dir
-            .join("sprites")
-            .join("personas")
-            .join(target_id),
-    };
-    fs::create_dir_all(&dir)?;
-    let mut imported = 0usize;
-    for (index, sprite) in items.iter().enumerate() {
-        let Some(image) = sprite
-            .get("data")
-            .or_else(|| sprite.get("url"))
-            .and_then(Value::as_str)
-            .filter(|value| is_inline_image_data_url(value))
-        else {
-            continue;
-        };
-        let Ok((mime, bytes)) = decode_image_payload(image, "sprite") else {
-            continue;
-        };
-        let ext = extension_for_image_mime(&mime)
-            .or_else(|| {
-                sprite
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .and_then(extension_from_filename)
-            })
-            .unwrap_or("png");
-        let fallback = sprite
-            .get("expression")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("sprite-{}", index + 1));
-        let filename = import_image_filename(
-            sprite.get("filename").and_then(Value::as_str),
-            &fallback,
-            ext,
-        );
-        let target = unique_file_path(&dir.join(filename))?;
-        write_managed_file_atomically(&target, &bytes)?;
-        imported += 1;
-    }
-    Ok(imported)
+    validate_sprite_target_id(target_id)?;
+    let sprite_dir = state
+        .data_dir
+        .join("sprites")
+        .join("personas")
+        .join(target_id);
+    restore_sprites_into_dir(&sprite_dir, sprites)
 }
 
 pub(super) fn restore_character_gallery(
     state: &AppState,
     character_id: &str,
-    gallery: Option<&Value>,
+    gallery: &[Value],
 ) -> AppResult<usize> {
-    let Some(items) = gallery.and_then(Value::as_array) else {
+    if gallery.is_empty() {
         return Ok(0);
-    };
-    let mut imported = 0usize;
-    for (index, item) in items.iter().enumerate() {
-        let Some(data_url) = item
+    }
+
+    let mut restored = 0usize;
+    for item in gallery {
+        let Some(raw_data) = item
             .get("data")
             .or_else(|| item.get("url"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|value| is_inline_image_data_url(value))
         else {
             continue;
         };
-        let (mime, bytes) = decode_image_payload(data_url, "gallery image")?;
-        let ext = extension_for_image_mime(&mime)
-            .or_else(|| {
-                item.get("filename")
-                    .and_then(Value::as_str)
-                    .and_then(extension_from_filename)
-            })
-            .unwrap_or("png");
-        let filename = import_image_filename(
-            item.get("filename").and_then(Value::as_str),
-            &format!("gallery-{}", index + 1),
-            ext,
+        let Ok((mime, bytes)) = decode_image_payload(raw_data, "gallery image") else {
+            continue;
+        };
+        let filename_hint = item
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("gallery-image");
+        let stored = persist_image_bytes(state, "gallery", filename_hint, &bytes, &mime)?;
+
+        let mut record = Map::new();
+        record.insert(
+            "characterId".to_string(),
+            Value::String(character_id.to_string()),
         );
-        let stored = persist_image_bytes(state, "gallery", &filename, &bytes, &mime)?;
-        let create_result = crate::storage_commands::entity_commands::storage_create_inner(
+        record.insert(
+            "filePath".to_string(),
+            Value::String(stored.absolute_path.clone()),
+        );
+        record.insert("filename".to_string(), Value::String(stored.filename));
+        record.insert("url".to_string(), Value::String(stored.asset_url));
+        for field in ["prompt", "provider", "model", "width", "height"] {
+            record.insert(
+                field.to_string(),
+                item.get(field).cloned().unwrap_or(Value::Null),
+            );
+        }
+
+        if let Err(error) = storage_create_inner(
             state,
             "character-gallery".to_string(),
-            json!({
-                "characterId": character_id,
-                "filePath": stored.absolute_path.clone(),
-                "filename": stored.filename.clone(),
-                "url": stored.asset_url.clone(),
-                "prompt": item.get("prompt").cloned().unwrap_or_else(|| json!("")),
-                "provider": item.get("provider").cloned().unwrap_or_else(|| json!("")),
-                "model": item.get("model").cloned().unwrap_or_else(|| json!("")),
-                "width": item.get("width").cloned().unwrap_or(Value::Null),
-                "height": item.get("height").cloned().unwrap_or(Value::Null)
-            }),
-        );
-        if let Err(error) = create_result {
+            Value::Object(record),
+        ) {
             remove_copied_file_path(
                 Some(&stored.absolute_path),
                 "imported character gallery image",
             );
             return Err(error);
         }
-        imported += 1;
+        restored += 1;
     }
-    Ok(imported)
+
+    Ok(restored)
 }
