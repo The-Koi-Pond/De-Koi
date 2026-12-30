@@ -1,133 +1,186 @@
-// ──────────────────────────────────────────────
-// Zoned-time helpers for prompt assembly
-//
-// Refactor parity with the pre-rewrite generation flow, which propagated the
-// user's IANA timezone (`userTimeZone`) from the client into every prompt so
-// {{date}} / {{time}} / {{datetime}} / {{weekday}} resolve in the user's local
-// frame rather than UTC. A per-chat `promptTimeZone` override may take
-// precedence over the live browser value when persisted on chat metadata.
-// ──────────────────────────────────────────────
-
 const MAX_TIMEZONE_LENGTH = 100;
+const MAX_CACHED_FORMATTERS = 64;
 
-export function normalizeUserTimeZone(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const timeZone = value.trim();
-  if (!timeZone || timeZone.length > MAX_TIMEZONE_LENGTH) return undefined;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date());
-    return timeZone;
-  } catch {
-    return undefined;
+const partsFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const weekdayFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function setWithLimit<T>(cache: Map<string, T>, key: string, value: T): void {
+  if (cache.size >= MAX_CACHED_FORMATTERS) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
   }
+  cache.set(key, value);
 }
 
-interface ZonedDateParts {
-  year: string;
-  month: string;
-  day: string;
-  hour: string;
-  minute: string;
-  second: string;
-  weekday: string;
-}
+function getPartsFormatter(timeZone?: string): Intl.DateTimeFormat {
+  if (!timeZone) {
+    return new Intl.DateTimeFormat("en-US", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+  }
 
-function readPart(parts: Intl.DateTimeFormatPart[], type: Intl.DateTimeFormatPartTypes): string {
-  return parts.find((part) => part.type === type)?.value ?? "";
-}
+  const cached = partsFormatterCache.get(timeZone);
+  if (cached) return cached;
 
-// Building an Intl.DateTimeFormat is the slow part (about 0.15 ms on a Raspberry Pi), and formatting one is cheap.
-// Prompt assembly and summary bucketing format thousands of dates a turn, so keep one formatter per named zone.
-// The host-local zone (no name) is not cached, so a changed TZ is still seen.
-const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
-
-function zonedFormatter(timeZone: string | undefined, weekday: boolean): Intl.DateTimeFormat {
-  const options: Intl.DateTimeFormatOptions = {
+  const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
-    hourCycle: "h23",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    ...(weekday ? { weekday: "long" } : {}),
-  };
-  if (timeZone === undefined) return new Intl.DateTimeFormat("en-US", options);
-  const key = `${weekday ? "w" : "-"}${timeZone}`;
-  let formatter = zonedFormatters.get(key);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", options);
-    // Zone names are user input (any letter case is valid), so keep the cache small.
-    if (zonedFormatters.size >= 64) zonedFormatters.clear();
-    zonedFormatters.set(key, formatter);
-  }
+    hourCycle: "h23",
+  });
+  setWithLimit(partsFormatterCache, timeZone, formatter);
   return formatter;
 }
 
-function getZonedDateParts(date: Date, timeZone?: string): ZonedDateParts {
-  const parts = zonedFormatter(timeZone, true).formatToParts(date);
-  const hour = readPart(parts, "hour");
-  return {
-    year: readPart(parts, "year"),
-    month: readPart(parts, "month"),
-    day: readPart(parts, "day"),
-    hour: hour === "24" ? "00" : hour,
-    minute: readPart(parts, "minute"),
-    second: readPart(parts, "second"),
-    weekday: readPart(parts, "weekday"),
-  };
+function getWeekdayFormatter(timeZone?: string): Intl.DateTimeFormat {
+  if (!timeZone) {
+    return new Intl.DateTimeFormat("en-US", { weekday: "long" });
+  }
+
+  const cached = weekdayFormatterCache.get(timeZone);
+  if (cached) return cached;
+
+  const formatter = new Intl.DateTimeFormat("en-US", { timeZone, weekday: "long" });
+  setWithLimit(weekdayFormatterCache, timeZone, formatter);
+  return formatter;
+}
+
+interface ZonedParts {
+  year: string;
+  month: string;
+  day: string;
+  hour: string;
+  minute: string;
+  second: string;
+}
+
+function getZonedParts(date: Date, timeZone?: string): ZonedParts {
+  const formatter = getPartsFormatter(timeZone);
+  const parts = formatter.formatToParts(date);
+  let year = "0000";
+  let month = "01";
+  let day = "01";
+  let hour = "00";
+  let minute = "00";
+  let second = "00";
+
+  for (const part of parts) {
+    switch (part.type) {
+      case "year":
+        year = part.value.padStart(4, "0");
+        break;
+      case "month":
+        month = part.value.padStart(2, "0");
+        break;
+      case "day":
+        day = part.value.padStart(2, "0");
+        break;
+      case "hour":
+        hour = part.value === "24" ? "00" : part.value.padStart(2, "0");
+        break;
+      case "minute":
+        minute = part.value.padStart(2, "0");
+        break;
+      case "second":
+        second = part.value.padStart(2, "0");
+        break;
+    }
+  }
+
+  return { year, month, day, hour, minute, second };
+}
+
+function zonedOffsetMs(date: Date, parts: ZonedParts): number {
+  const localAsUtcMs = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour),
+    Number(parts.minute),
+    Number(parts.second),
+  );
+  const instantWholeSecondsMs = Math.floor(date.getTime() / 1000) * 1000;
+  return localAsUtcMs - instantWholeSecondsMs;
+}
+
+export function normalizeUserTimeZone(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_TIMEZONE_LENGTH) return undefined;
+  if (partsFormatterCache.has(trimmed)) return trimmed;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return undefined;
+  }
 }
 
 export function formatZonedDate(date: Date, timeZone?: string): string {
-  const parts = getZonedDateParts(date, timeZone);
+  const parts = getZonedParts(date, timeZone);
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
 export function formatZonedTime(date: Date, timeZone?: string): string {
-  const parts = getZonedDateParts(date, timeZone);
+  const parts = getZonedParts(date, timeZone);
   return `${parts.hour}:${parts.minute}`;
 }
 
 export function formatZonedIsoDateTime(date: Date, timeZone?: string): string {
-  // Keep the no-zone fallback consistent with formatZonedDate and
-  // formatZonedTime, which delegate to Intl with `timeZone: undefined` (i.e.
-  // host-local). Falling back to `date.toISOString()` here would resolve in
-  // UTC, splitting {{datetime}} away from {{date}}/{{time}} for any caller
-  // that doesn't explicitly thread a zone.
-  const parts = getZonedDateParts(date, timeZone);
-  const offsetMinutes = timeZone ? zonedOffsetMinutes(date, timeZone) : -date.getTimezoneOffset();
+  const parts = getZonedParts(date, timeZone);
+  const offsetMinutes = Math.round(zonedOffsetMs(date, parts) / 60_000);
   const sign = offsetMinutes >= 0 ? "+" : "-";
   const absMinutes = Math.abs(offsetMinutes);
   const offsetHours = String(Math.floor(absMinutes / 60)).padStart(2, "0");
-  const offsetMins = String(absMinutes % 60).padStart(2, "0");
-  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${sign}${offsetHours}:${offsetMins}`;
+  const offsetRemainder = String(absMinutes % 60).padStart(2, "0");
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${sign}${offsetHours}:${offsetRemainder}`;
 }
 
 export function getZonedWeekdayName(date: Date, timeZone?: string): string {
-  return getZonedDateParts(date, timeZone).weekday;
+  return getWeekdayFormatter(timeZone).format(date);
 }
 
-/** The instant a local calendar day (YYYY-MM-DD) starts. */
-export function startOfZonedDay(date: string, timeZone?: string): Date {
-  const utcMidnight = Date.parse(`${date}T00:00:00Z`);
-  const offsetAt = (instant: number) =>
-    timeZone ? zonedOffsetMinutes(new Date(instant), timeZone) : -new Date(instant).getTimezoneOffset();
-  // The offset at UTC midnight can differ from the one at local midnight when the clocks change between them.
-  const estimate = utcMidnight - offsetAt(utcMidnight) * 60_000;
-  return new Date(utcMidnight - offsetAt(estimate) * 60_000);
-}
+export function startOfZonedDay(date: Date | string, timeZone?: string): Date {
+  let year: number;
+  let month: number;
+  let day: number;
 
-function zonedOffsetMinutes(date: Date, timeZone: string): number {
-  const utcParts = zonedFormatter("UTC", false).formatToParts(date);
-  const localParts = zonedFormatter(timeZone, false).formatToParts(date);
-  const toEpochMinutes = (parts: Intl.DateTimeFormatPart[]) => {
-    const year = Number(readPart(parts, "year"));
-    const month = Number(readPart(parts, "month"));
-    const day = Number(readPart(parts, "day"));
-    const hour = Number(readPart(parts, "hour"));
-    const minute = Number(readPart(parts, "minute"));
-    return Date.UTC(year, month - 1, day, hour === 24 ? 0 : hour, minute) / 60_000;
-  };
-  return toEpochMinutes(localParts) - toEpochMinutes(utcParts);
+  if (typeof date === "string") {
+    const match = date.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (match) {
+      year = Number(match[1]);
+      month = Number(match[2]);
+      day = Number(match[3]);
+    } else {
+      const parsed = new Date(date);
+      const parts = getZonedParts(parsed, timeZone);
+      year = Number(parts.year);
+      month = Number(parts.month);
+      day = Number(parts.day);
+    }
+  } else {
+    const parts = getZonedParts(date, timeZone);
+    year = Number(parts.year);
+    month = Number(parts.month);
+    day = Number(parts.day);
+  }
+
+  const targetUtcMs = Date.UTC(year, month - 1, day, 0, 0, 0);
+  const initialDate = new Date(targetUtcMs);
+  const offset1 = zonedOffsetMs(initialDate, getZonedParts(initialDate, timeZone));
+  const firstGuess = new Date(targetUtcMs - offset1);
+  const offset2 = zonedOffsetMs(firstGuess, getZonedParts(firstGuess, timeZone));
+  return new Date(targetUtcMs - offset2);
 }

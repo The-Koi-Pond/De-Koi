@@ -1,131 +1,126 @@
 import type { ChatMLMessage } from "../../contracts/types/prompt";
+import { collapseExcessBlankLines } from "../../shared/text/newlines";
 
-export function promptContextSegments(message: ChatMLMessage, renderedContent = message.content) {
-  if (message.contextSegments?.length && renderedContent === message.content) {
-    const cloned = message.contextSegments.map((segment) => ({
+type PromptContextSegment = NonNullable<ChatMLMessage["contextSegments"]>[number];
+
+export function promptContextSegments(message: ChatMLMessage, contentOverride?: string): PromptContextSegment[] {
+  if (contentOverride === undefined && Array.isArray(message.contextSegments) && message.contextSegments.length > 0) {
+    return message.contextSegments.map((segment) => ({
       ...segment,
-      ...(segment.images?.length ? { images: [...segment.images] } : {}),
+      ...(segment.images ? { images: [...segment.images] } : {}),
     }));
-    if (message.images?.length && !cloned.some((segment) => segment.images?.length)) {
-      cloned[cloned.length - 1] = { ...cloned[cloned.length - 1]!, images: [...message.images] };
-    }
-    return cloned;
   }
+
   return [
     {
       role: message.role,
-      content: renderedContent,
+      content: contentOverride ?? message.content,
       ...(message.images?.length ? { images: [...message.images] } : {}),
-      ...(message.contextKind ? { contextKind: message.contextKind } : {}),
-      ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
-      ...(message.displayName ? { displayName: message.displayName } : {}),
+      ...(message.contextKind !== undefined ? { contextKind: message.contextKind } : {}),
+      ...(message.contextPriority !== undefined ? { contextPriority: message.contextPriority } : {}),
+      ...(message.displayName !== undefined ? { displayName: message.displayName } : {}),
     },
   ];
 }
 
 export function mergePromptContextKind(
-  a?: ChatMLMessage["contextKind"],
-  b?: ChatMLMessage["contextKind"],
-): ChatMLMessage["contextKind"] | undefined {
-  if (a === b) return a;
-  return undefined;
+  left?: ChatMLMessage["contextKind"],
+  right?: ChatMLMessage["contextKind"],
+): ChatMLMessage["contextKind"] {
+  return left !== undefined && left === right ? left : undefined;
 }
 
-export function canMergePromptMessages(a: ChatMLMessage, b: ChatMLMessage): boolean {
-  if (a.role !== b.role) return false;
-  if ((a.characterId ?? null) !== (b.characterId ?? null)) return false;
-  if (!a.contextKind || !b.contextKind) return true;
-  return a.contextKind === b.contextKind;
+export function canMergePromptMessages(previous: ChatMLMessage, next: ChatMLMessage): boolean {
+  if (previous.role !== next.role) return false;
+  if ((previous.contextKind === "history") !== (next.contextKind === "history")) return false;
+  if ((previous.contextKind === "injection") !== (next.contextKind === "injection")) return false;
+  if ((previous.characterId ?? null) !== (next.characterId ?? null)) return false;
+  if ((previous.name ?? null) !== (next.name ?? null)) return false;
+  return true;
 }
 
-/**
- * Merge consecutive messages that share the same role, with a double-newline separator.
- *
- * Rules:
- * - Only merges when adjacent messages have the **exact same** role and character id.
- * - Preserves prompt/history/injection context boundaries when both messages carry context.
- * - Preserves the `name` of the first message if set.
- * - Skips empty messages entirely.
- *
- * @example
- *   [{ role: "system", content: "A" }, { role: "system", content: "B" }, { role: "user", content: "C" }]
- *   → [{ role: "system", content: "A\n\nB" }, { role: "user", content: "C" }]
- */
-export function mergeAdjacentMessages(messages: ChatMLMessage[]): ChatMLMessage[] {
-  if (messages.length === 0) return [];
+function clonePromptMessage(message: ChatMLMessage): ChatMLMessage {
+  return {
+    ...message,
+    ...(message.images ? { images: [...message.images] } : {}),
+    ...(message.contextSegments ? { contextSegments: promptContextSegments(message) } : {}),
+  };
+}
 
+export function mergeAdjacentMessages(messages: readonly ChatMLMessage[]): ChatMLMessage[] {
   const result: ChatMLMessage[] = [];
-  let current: ChatMLMessage | null = null;
 
-  for (const msg of messages) {
-    // Skip messages with neither text nor images
-    if (!msg.content.trim() && !msg.images?.length) continue;
+  for (const message of messages) {
+    const previous = result[result.length - 1];
+    if (previous && canMergePromptMessages(previous, message)) {
+      const mergedSegments = [...promptContextSegments(previous), ...promptContextSegments(message)];
+      previous.content = collapseExcessBlankLines(`${previous.content}\n\n${message.content}`);
 
-    if (current && canMergePromptMessages(current, msg)) {
-      // Same role — merge
-      const mergedImages: string[] | undefined =
-        current.images || msg.images ? [...(current.images ?? []), ...(msg.images ?? [])] : undefined;
-      // Prefer the later message's providerMetadata (most recent thought signature)
-      const mergedMeta: Record<string, unknown> | undefined = msg.providerMetadata ?? current.providerMetadata;
-      const mergedContextKind = mergePromptContextKind(current.contextKind, msg.contextKind);
-      const mergedContent: string =
-        current.content && msg.content ? current.content + "\n\n" + msg.content : current.content || msg.content;
-      current = {
-        role: current.role,
-        content: mergedContent,
-        ...(mergedContextKind ? { contextKind: mergedContextKind } : {}),
-        name: current.name,
-        ...(current.characterId ? { characterId: current.characterId } : {}),
-        ...(mergedImages ? { images: mergedImages } : {}),
-        ...(mergedMeta ? { providerMetadata: mergedMeta } : {}),
-        contextSegments: [...promptContextSegments(current), ...promptContextSegments(msg)],
-      };
-    } else {
-      // Different role — push current and start new accumulator
-      if (current) result.push(current);
-      current = { ...msg };
+      const contextKind = mergePromptContextKind(previous.contextKind, message.contextKind);
+      if (contextKind) {
+        previous.contextKind = contextKind;
+      } else {
+        delete previous.contextKind;
+      }
+
+      if ((previous.displayName ?? null) !== (message.displayName ?? null)) {
+        delete previous.displayName;
+      }
+
+      if ((previous.characterId ?? null) !== (message.characterId ?? null)) {
+        delete previous.characterId;
+        delete previous.name;
+      }
+
+      if (message.images?.length) {
+        previous.images = [...(previous.images ?? []), ...message.images];
+      }
+
+      if (previous.role === "assistant" && message.providerMetadata) {
+        previous.providerMetadata = message.providerMetadata;
+      }
+
+      previous.contextSegments = mergedSegments;
+      continue;
     }
-  }
 
-  if (current) result.push(current);
+    result.push(clonePromptMessage(message));
+  }
 
   return result;
 }
 
-/**
- * Squash all system messages into one (used when `squashSystemMessages` is enabled).
- * Groups all consecutive system messages at the start, then keeps the rest.
- */
-export function squashLeadingSystemMessages(messages: ChatMLMessage[]): ChatMLMessage[] {
-  if (messages.length === 0) return [];
-
-  // Find the end of leading system messages
-  let systemEnd = 0;
-  while (systemEnd < messages.length && messages[systemEnd]!.role === "system") {
-    systemEnd++;
+export function squashLeadingSystemMessages(messages: readonly ChatMLMessage[]): ChatMLMessage[] {
+  let leadingCount = 0;
+  while (
+    leadingCount < messages.length &&
+    messages[leadingCount]!.role === "system" &&
+    messages[leadingCount]!.contextKind !== "history"
+  ) {
+    leadingCount += 1;
   }
 
-  if (systemEnd <= 1) return messages; // Nothing to squash
+  if (leadingCount <= 1) {
+    return messages.map(clonePromptMessage);
+  }
 
-  const combinedContent = messages
-    .slice(0, systemEnd)
-    .map((m) => m.content)
-    .join("\n\n");
-  const contextKinds = new Set(
-    messages
-      .slice(0, systemEnd)
-      .map((m) => m.contextKind)
-      .filter(Boolean),
-  );
-  const contextSegments = messages.slice(0, systemEnd).flatMap((message) => promptContextSegments(message));
+  const leading = messages.slice(0, leadingCount);
+  const segments = leading.flatMap((message) => promptContextSegments(message));
+  const content = collapseExcessBlankLines(leading.map((message) => message.content).join("\n\n"));
+  const images = leading.flatMap((message) => message.images ?? []);
 
-  return [
-    {
-      role: "system",
-      content: combinedContent,
-      ...(contextKinds.size === 1 ? { contextKind: [...contextKinds][0] } : {}),
-      contextSegments,
-    },
-    ...messages.slice(systemEnd),
-  ];
+  let contextKind = leading[0]!.contextKind;
+  for (let index = 1; index < leading.length; index += 1) {
+    contextKind = mergePromptContextKind(contextKind, leading[index]!.contextKind);
+  }
+
+  const squashed: ChatMLMessage = {
+    role: "system",
+    content,
+    ...(contextKind ? { contextKind } : {}),
+    ...(images.length > 0 ? { images } : {}),
+    contextSegments: segments,
+  };
+
+  return [squashed, ...messages.slice(leadingCount).map(clonePromptMessage)];
 }

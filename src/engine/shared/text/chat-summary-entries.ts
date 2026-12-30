@@ -3,304 +3,323 @@ import type {
   ChatSummaryEntryKind,
   ChatSummaryEntryOrigin,
   ChatSummaryEntrySource,
-} from "../../contracts/types/chat.js";
-import { parseGameJsonish } from "../parsing-jsonish.js";
+} from "../../contracts/types/chat";
+import { createId as createCoreId } from "../../core/ids";
+import { parseGameJsonish } from "../parsing-jsonish";
+import { isRecord } from "../value-readers";
 
-const VALID_KINDS = new Set<ChatSummaryEntryKind>(["rolling"]);
+const MAX_COMPILED_SUMMARY_BYTES = 64 * 1024;
 const VALID_ORIGINS = new Set<ChatSummaryEntryOrigin>(["manual", "automated", "legacy"]);
 const VALID_SOURCES = new Set<ChatSummaryEntrySource>(["all", "last", "range", "agent"]);
+const textEncoder = new TextEncoder();
 
-const COMPILED_CHAT_SUMMARY_MAX_BYTES = 64 * 1024;
-
-export type ChatSummaryEntryInput = Partial<ChatSummaryEntry> & {
+export interface ChatSummaryEntryInput {
+  id?: string;
+  kind?: ChatSummaryEntryKind;
+  origin?: ChatSummaryEntryOrigin;
+  title?: string;
   content: string;
-};
+  enabled?: boolean;
+  sourceMode?: ChatSummaryEntrySource;
+  messageCount?: number;
+  rangeStartIndex?: number;
+  rangeEndIndex?: number;
+  messageIds?: string[];
+  promptTemplateId?: string | null;
+  tokenEstimate?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 export interface ChatSummaryEntryNormalizeOptions {
-  createId?: () => string;
   now?: string;
+  createId?: () => string;
 }
 
-function defaultNow() {
-  return new Date().toISOString();
-}
-
-function fallbackId(prefix: string, seed: string) {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `${prefix}-${(hash >>> 0).toString(36)}`;
-}
-
-function trimString(value: unknown) {
+function readTrimmedString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function normalizeChatSummaryContent(value: unknown): string {
-  const content = trimString(value);
-  if (!content || !/["']summary["']\s*:/.test(content)) return content;
-
-  try {
-    const parsed = parseGameJsonish(content);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const summary = (parsed as Record<string, unknown>).summary;
-      if (typeof summary === "string" && summary.trim()) return summary.trim();
-    }
-  } catch {
-    return content;
+function readPositiveInteger(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    return value;
   }
-
-  return content;
+  return undefined;
 }
 
-function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        i += 1;
-      } else {
-        bytes += 3;
+function readStringIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ids = value.map((item) => readTrimmedString(item)).filter(Boolean);
+  return ids.length > 0 ? ids : undefined;
+}
+
+function unwrapSummaryJsonContent(raw: string): string {
+  let current = raw.trim();
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (!current) return "";
+    const looksJsonish =
+      current.startsWith("{") || current.startsWith("```") || (current.startsWith('"') && current.endsWith('"'));
+    if (!looksJsonish) break;
+    try {
+      const parsed = parseGameJsonish(current);
+      if (isRecord(parsed) && typeof parsed.summary === "string") {
+        const extracted = parsed.summary.trim();
+        if (extracted && extracted !== current) {
+          current = extracted;
+          continue;
+        }
       }
-    } else {
-      bytes += 3;
+      if (typeof parsed === "string") {
+        const extracted = parsed.trim();
+        if (extracted && extracted !== current) {
+          current = extracted;
+          continue;
+        }
+      }
+    } catch {
+      break;
     }
+    break;
   }
-  return bytes;
+  return current;
 }
 
-function trimToUtf8Bytes(text: string, maxBytes: number, fromStart = true): string {
-  if (maxBytes <= 0) return "";
-  if (utf8ByteLength(text) <= maxBytes) return text;
+function defaultSummaryTitle(entry: {
+  origin: ChatSummaryEntryOrigin;
+  sourceMode: ChatSummaryEntrySource;
+  messageCount?: number;
+  rangeStartIndex?: number;
+  rangeEndIndex?: number;
+}): string {
+  if (entry.origin === "legacy") return "Legacy summary";
+  if (entry.sourceMode === "range" && entry.rangeStartIndex !== undefined && entry.rangeEndIndex !== undefined) {
+    return `Messages ${entry.rangeStartIndex}-${entry.rangeEndIndex}`;
+  }
+  if (entry.sourceMode === "all" && entry.messageCount !== undefined) {
+    return `Summary of ${entry.messageCount} ${entry.messageCount === 1 ? "message" : "messages"}`;
+  }
+  if (entry.sourceMode === "last" && entry.messageCount !== undefined) {
+    return `Last ${entry.messageCount} ${entry.messageCount === 1 ? "message" : "messages"}`;
+  }
+  if (entry.sourceMode === "agent" || entry.origin === "automated") {
+    return "Automated summary";
+  }
+  return "Manual summary";
+}
+
+function trimFromStartToUtf8ByteLimit(text: string, maxBytes: number): string {
+  if (textEncoder.encode(text).byteLength <= maxBytes) {
+    return text;
+  }
 
   let low = 0;
   let high = text.length;
   while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    const candidate = fromStart ? text.slice(text.length - mid) : text.slice(0, mid);
-    if (utf8ByteLength(candidate) <= maxBytes) {
-      low = mid;
+    const mid = Math.floor((low + high) / 2);
+    const slice = text.slice(mid);
+    if (textEncoder.encode(slice).byteLength <= maxBytes) {
+      high = mid;
     } else {
-      high = mid - 1;
+      low = mid + 1;
     }
   }
 
-  const trimmed = fromStart ? text.slice(text.length - low) : text.slice(0, low);
-  return fromStart ? trimmed.replace(/^[\uDC00-\uDFFF]/, "") : trimmed.replace(/[\uD800-\uDBFF]$/, "");
-}
-
-function normalizeIsoTimestamp(value: unknown, fallback: string) {
-  const text = trimString(value);
-  return text && !Number.isNaN(Date.parse(text)) ? text : fallback;
-}
-
-function normalizePositiveInteger(value: unknown) {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
-}
-
-function normalizeMessageIds(value: unknown) {
-  if (!Array.isArray(value)) return undefined;
-  const ids = Array.from(new Set(value.filter((id): id is string => typeof id === "string" && id.trim().length > 0)));
-  return ids.length > 0 ? ids : undefined;
-}
-
-function sourceFromOrigin(origin: ChatSummaryEntryOrigin): ChatSummaryEntrySource {
-  return origin === "automated" ? "agent" : "last";
-}
-
-/** Cheap token approximation for UI and metadata. */
-export function estimateChatSummaryTokens(content: string): number {
-  const normalized = content.trim();
-  if (!normalized) return 0;
-  return Math.max(1, Math.ceil(normalized.length / 4));
-}
-
-/** Generate a concise default title from an entry's origin and source metadata. */
-function generateChatSummaryEntryTitle(
-  entry: Pick<ChatSummaryEntry, "origin" | "sourceMode" | "messageCount" | "rangeStartIndex" | "rangeEndIndex">,
-): string {
-  if (entry.origin === "legacy") return "Legacy summary";
-  if (entry.origin === "automated") return "Automated summary";
-  if (entry.sourceMode === "range" && entry.rangeStartIndex && entry.rangeEndIndex) {
-    return `Summary messages ${entry.rangeStartIndex}-${entry.rangeEndIndex}`;
+  let start = low;
+  if (start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      start += 1;
+    }
   }
-  if (entry.messageCount) return `Summary of ${entry.messageCount} messages`;
-  return "Manual summary";
+
+  return text.slice(start).trimStart();
 }
 
-function normalizeChatSummaryEntry(
+export function estimateChatSummaryTokens(text: string): number {
+  const trimmed = text.trim();
+  return trimmed ? Math.ceil(trimmed.length / 4) : 0;
+}
+
+export function compileChatSummaryEntries(entries: readonly ChatSummaryEntry[]): string | null {
+  const parts = entries
+    .filter((entry) => entry.enabled && entry.content.trim().length > 0)
+    .map((entry) => entry.content.trim());
+  if (parts.length === 0) return null;
+  const joined = parts.join("\n\n");
+  const trimmed = trimFromStartToUtf8ByteLimit(joined, MAX_COMPILED_SUMMARY_BYTES);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeEntryRecord(
   raw: unknown,
-  options: ChatSummaryEntryNormalizeOptions = {},
+  defaultOrigin: ChatSummaryEntryOrigin,
+  now: string,
+  generateId: () => string,
 ): ChatSummaryEntry | null {
-  if (!raw || typeof raw !== "object") return null;
-  const value = raw as Record<string, unknown>;
-  const content = normalizeChatSummaryContent(value.content);
+  if (!isRecord(raw)) return null;
+  const content = unwrapSummaryJsonContent(readTrimmedString(raw.content));
   if (!content) return null;
 
-  const now = options.now ?? defaultNow();
-  const origin = VALID_ORIGINS.has(value.origin as ChatSummaryEntryOrigin)
-    ? (value.origin as ChatSummaryEntryOrigin)
-    : "legacy";
-  const sourceMode = VALID_SOURCES.has(value.sourceMode as ChatSummaryEntrySource)
-    ? (value.sourceMode as ChatSummaryEntrySource)
-    : sourceFromOrigin(origin);
-  const base: ChatSummaryEntry = {
-    id: trimString(value.id) || options.createId?.() || fallbackId("summary", `${origin}:${content}:${now}`),
-    kind: VALID_KINDS.has(value.kind as ChatSummaryEntryKind) ? (value.kind as ChatSummaryEntryKind) : "rolling",
+  const rawOrigin = readTrimmedString(raw.origin) as ChatSummaryEntryOrigin;
+  const origin: ChatSummaryEntryOrigin = VALID_ORIGINS.has(rawOrigin) ? rawOrigin : defaultOrigin;
+
+  const rawSourceMode = readTrimmedString(raw.sourceMode) as ChatSummaryEntrySource;
+  const sourceMode: ChatSummaryEntrySource = VALID_SOURCES.has(rawSourceMode)
+    ? rawSourceMode
+    : origin === "automated"
+      ? "agent"
+      : "last";
+
+  const messageCount = readPositiveInteger(raw.messageCount);
+  const rangeStartIndex = readPositiveInteger(raw.rangeStartIndex);
+  const rangeEndIndex = readPositiveInteger(raw.rangeEndIndex);
+  const messageIds = readStringIds(raw.messageIds);
+  const promptTemplateId =
+    raw.promptTemplateId === null
+      ? null
+      : typeof raw.promptTemplateId === "string" && raw.promptTemplateId.trim()
+        ? raw.promptTemplateId.trim()
+        : undefined;
+
+  const title =
+    readTrimmedString(raw.title) ||
+    defaultSummaryTitle({ origin, sourceMode, messageCount, rangeStartIndex, rangeEndIndex });
+
+  const createdAt = readTrimmedString(raw.createdAt) || now;
+  const updatedAt = readTrimmedString(raw.updatedAt) || createdAt;
+  const id = readTrimmedString(raw.id) || generateId();
+
+  const tokenEstimate =
+    typeof raw.tokenEstimate === "number" && Number.isFinite(raw.tokenEstimate) && raw.tokenEstimate >= 0
+      ? Math.round(raw.tokenEstimate)
+      : estimateChatSummaryTokens(content);
+
+  return {
+    id,
+    kind: "rolling",
     origin,
-    title: trimString(value.title),
+    title,
     content,
-    enabled: typeof value.enabled === "boolean" ? value.enabled : true,
+    enabled: raw.enabled !== false,
     sourceMode,
-    tokenEstimate:
-      typeof value.tokenEstimate === "number" && Number.isFinite(value.tokenEstimate) && value.tokenEstimate >= 0
-        ? Math.round(value.tokenEstimate)
-        : estimateChatSummaryTokens(content),
-    createdAt: normalizeIsoTimestamp(value.createdAt, now),
-    updatedAt: normalizeIsoTimestamp(value.updatedAt, now),
+    ...(messageCount !== undefined ? { messageCount } : {}),
+    ...(rangeStartIndex !== undefined ? { rangeStartIndex } : {}),
+    ...(rangeEndIndex !== undefined ? { rangeEndIndex } : {}),
+    ...(messageIds !== undefined ? { messageIds } : {}),
+    ...(promptTemplateId !== undefined ? { promptTemplateId } : {}),
+    tokenEstimate,
+    createdAt,
+    updatedAt,
   };
-
-  const messageCount = normalizePositiveInteger(value.messageCount);
-  if (messageCount !== undefined) base.messageCount = messageCount;
-  const rangeStartIndex = normalizePositiveInteger(value.rangeStartIndex);
-  if (rangeStartIndex !== undefined) base.rangeStartIndex = rangeStartIndex;
-  const rangeEndIndex = normalizePositiveInteger(value.rangeEndIndex);
-  if (rangeEndIndex !== undefined) base.rangeEndIndex = rangeEndIndex;
-  const messageIds = normalizeMessageIds(value.messageIds);
-  if (messageIds) base.messageIds = messageIds;
-  if (typeof value.promptTemplateId === "string") {
-    base.promptTemplateId = value.promptTemplateId.trim() || null;
-  } else if (value.promptTemplateId === null) {
-    base.promptTemplateId = null;
-  }
-
-  if (!base.title) base.title = generateChatSummaryEntryTitle(base);
-  return base;
 }
 
-function createChatSummaryEntry(
-  input: ChatSummaryEntryInput,
-  options: ChatSummaryEntryNormalizeOptions = {},
-): ChatSummaryEntry {
-  const entry = normalizeChatSummaryEntry(
-    {
-      ...input,
-      origin: input.origin ?? "manual",
-      id: input.id || options.createId?.(),
-      createdAt: input.createdAt ?? options.now,
-      updatedAt: input.updatedAt ?? options.now,
-    },
-    options,
-  );
-  if (!entry) {
-    throw new Error("Chat summary entry content is required");
-  }
-  return entry;
-}
+function sortAndDeduplicateEntries(entries: ChatSummaryEntry[]): ChatSummaryEntry[] {
+  const indexed = entries.map((entry, originalIndex) => ({ entry, originalIndex }));
+  indexed.sort((a, b) => {
+    const aLegacy = a.entry.origin === "legacy" ? 0 : 1;
+    const bLegacy = b.entry.origin === "legacy" ? 0 : 1;
+    if (aLegacy !== bLegacy) return aLegacy - bLegacy;
 
-function sortChatSummaryEntries(entries: ChatSummaryEntry[]): ChatSummaryEntry[] {
-  return entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((a, b) => {
-      if (a.entry.origin === "legacy" && b.entry.origin !== "legacy") return -1;
-      if (a.entry.origin !== "legacy" && b.entry.origin === "legacy") return 1;
-      const aRange = a.entry.rangeStartIndex ?? Number.MAX_SAFE_INTEGER;
-      const bRange = b.entry.rangeStartIndex ?? Number.MAX_SAFE_INTEGER;
-      if (aRange !== bRange) return aRange - bRange;
-      const created = Date.parse(a.entry.createdAt) - Date.parse(b.entry.createdAt);
-      if (created !== 0) return created;
-      return a.index - b.index;
-    })
-    .map(({ entry }) => entry);
-}
+    const aRange = a.entry.rangeStartIndex;
+    const bRange = b.entry.rangeStartIndex;
+    if (aRange !== undefined && bRange !== undefined && aRange !== bRange) {
+      return aRange - bRange;
+    }
 
-function normalizeChatSummaryEntries(
-  rawEntries: unknown,
-  options: ChatSummaryEntryNormalizeOptions = {},
-): ChatSummaryEntry[] {
-  const seen = new Set<string>();
-  const entries = (Array.isArray(rawEntries) ? rawEntries : [])
-    .map((entry) => normalizeChatSummaryEntry(entry, options))
-    .filter((entry): entry is ChatSummaryEntry => !!entry)
-    .map((entry) => {
-      if (!seen.has(entry.id)) {
-        seen.add(entry.id);
-        return entry;
+    if (a.entry.createdAt !== b.entry.createdAt) {
+      return a.entry.createdAt.localeCompare(b.entry.createdAt);
+    }
+
+    return a.originalIndex - b.originalIndex;
+  });
+
+  const seenIds = new Set<string>();
+  return indexed.map(({ entry }) => {
+    let id = entry.id;
+    if (seenIds.has(id)) {
+      let suffix = 2;
+      while (seenIds.has(`${id}-${suffix}`)) {
+        suffix += 1;
       }
-      const replacementId = options.createId?.() ?? fallbackId("summary", `${entry.id}:${entry.content}:${seen.size}`);
-      seen.add(replacementId);
-      return { ...entry, id: replacementId };
-    });
-
-  return sortChatSummaryEntries(entries);
-}
-
-export function compileChatSummaryEntries(entries: ChatSummaryEntry[]): string | null {
-  const compiled = sortChatSummaryEntries(entries)
-    .filter((entry) => entry.enabled)
-    .map((entry) => entry.content.trim())
-    .filter(Boolean)
-    .join("\n\n")
-    .trim();
-  if (!compiled) return null;
-  return trimToUtf8Bytes(compiled, COMPILED_CHAT_SUMMARY_MAX_BYTES, true).trim() || null;
-}
-
-function legacySummaryEntry(
-  summary: string,
-  entries: ChatSummaryEntry[],
-  options: ChatSummaryEntryNormalizeOptions = {},
-): ChatSummaryEntry | null {
-  const content = normalizeChatSummaryContent(summary);
-  if (!content) return null;
-  const compiledEntries = compileChatSummaryEntries(entries);
-  if (compiledEntries === content) return null;
-  if (entries.some((entry) => entry.content.trim() === content)) return null;
-  return createChatSummaryEntry(
-    {
-      id: "summary-legacy",
-      content,
-      origin: "legacy",
-      sourceMode: "last",
-      title: "Legacy summary",
-    },
-    options,
-  );
+      id = `${id}-${suffix}`;
+    }
+    seenIds.add(id);
+    return id === entry.id ? entry : { ...entry, id };
+  });
 }
 
 export function normalizeChatSummaryMetadata(
-  metadata: Record<string, unknown>,
-  options: ChatSummaryEntryNormalizeOptions = {},
+  metadata: Record<string, unknown> | null | undefined,
+  options?: ChatSummaryEntryNormalizeOptions,
 ): { entries: ChatSummaryEntry[]; summary: string | null } {
-  const entries = normalizeChatSummaryEntries(metadata.summaryEntries, options);
-  const legacy = legacySummaryEntry(trimString(metadata.summary), entries, options);
-  const nextEntries = legacy ? sortChatSummaryEntries([legacy, ...entries]) : entries;
+  const record = isRecord(metadata) ? metadata : {};
+  const now = options?.now ?? new Date().toISOString();
+  const generateId = options?.createId ?? (() => createCoreId("summary"));
+
+  const rawEntries = Array.isArray(record.summaryEntries) ? record.summaryEntries : [];
+  const entries: ChatSummaryEntry[] = [];
+  for (const rawEntry of rawEntries) {
+    const normalized = normalizeEntryRecord(rawEntry, "legacy", now, generateId);
+    if (normalized) {
+      entries.push(normalized);
+    }
+  }
+
+  const legacyContent = unwrapSummaryJsonContent(readTrimmedString(record.summary));
+  if (entries.length === 0 && legacyContent) {
+    entries.push({
+      id: "legacy-summary",
+      kind: "rolling",
+      origin: "legacy",
+      title: "Legacy summary",
+      content: legacyContent,
+      enabled: true,
+      sourceMode: "last",
+      tokenEstimate: estimateChatSummaryTokens(legacyContent),
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  const sorted = sortAndDeduplicateEntries(entries);
   return {
-    entries: nextEntries,
-    summary: compileChatSummaryEntries(nextEntries),
+    entries: sorted,
+    summary: compileChatSummaryEntries(sorted),
   };
 }
 
 export function appendChatSummaryEntryToMetadata(
-  metadata: Record<string, unknown>,
+  metadata: Record<string, unknown> | null | undefined,
   input: ChatSummaryEntryInput,
-  options: ChatSummaryEntryNormalizeOptions = {},
+  options?: ChatSummaryEntryNormalizeOptions,
 ): { entry: ChatSummaryEntry; entries: ChatSummaryEntry[]; summary: string | null } {
-  const entries = normalizeChatSummaryMetadata(metadata, options).entries;
-  const entry = createChatSummaryEntry(input, options);
-  const nextEntries = sortChatSummaryEntries([...entries, entry]);
+  const now = options?.now ?? new Date().toISOString();
+  const generateId = options?.createId ?? (() => createCoreId("summary"));
+
+  const existing = normalizeChatSummaryMetadata(metadata, { now, createId: generateId });
+  const created = normalizeEntryRecord(input, "manual", now, generateId);
+  if (!created) {
+    const fallbackEntry: ChatSummaryEntry = {
+      id: readTrimmedString(input.id) || generateId(),
+      kind: "rolling",
+      origin: input.origin && VALID_ORIGINS.has(input.origin) ? input.origin : "manual",
+      title: readTrimmedString(input.title) || "Manual summary",
+      content: "",
+      enabled: input.enabled !== false,
+      sourceMode: input.sourceMode && VALID_SOURCES.has(input.sourceMode) ? input.sourceMode : "last",
+      tokenEstimate: 0,
+      createdAt: readTrimmedString(input.createdAt) || now,
+      updatedAt: readTrimmedString(input.updatedAt) || now,
+    };
+    return { entry: fallbackEntry, entries: existing.entries, summary: existing.summary };
+  }
+
+  const merged = sortAndDeduplicateEntries([...existing.entries, created]);
+  const storedEntry = merged.find((candidate) => candidate.id === created.id) ?? merged[merged.length - 1] ?? created;
+
   return {
-    entry,
-    entries: nextEntries,
-    summary: compileChatSummaryEntries(nextEntries),
+    entry: storedEntry,
+    entries: merged,
+    summary: compileChatSummaryEntries(merged),
   };
 }
