@@ -148,6 +148,8 @@ Static registry of storage collection contracts used by storage CRUD, startup JS
 
 ### Registry (`pub(crate) const COLLECTIONS: &[StorageCollectionContract]`)
 
+Note: `scripts/check-storage-contracts.mjs` parses `pub(crate) const COLLECTIONS:` with `/contract\(\s*"([^"]+)"/g`, so every entry in `COLLECTIONS` must be constructed with a `const fn contract(name: &'static str, ...)` helper call.
+
 Every collection entry with exact `(name, profile, startup_json_repair, create_default_fields, typed_json_fields, delete_cleanup)`:
 
 1. `"characters"`: `profile=true`, `repair=true`, defaults=`["data", "comment", "avatarPath"]`, fields=`[]`, cleanup=`[DeleteCharacterVersions, RemoveOwnedMedia, DeleteCharacterGallery]`
