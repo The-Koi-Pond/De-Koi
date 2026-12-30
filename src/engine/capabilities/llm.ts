@@ -65,7 +65,7 @@ export interface LlmChunk {
   text?: string;
   data?: unknown;
   finishReason?: string | null;
-  providerMetadata?: Record<string, unknown>;
+  providerMetadata?: unknown;
 }
 
 export interface LlmCompleteOptions {

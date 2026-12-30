@@ -93,24 +93,19 @@ export interface RoleplayWorkflowApplicationReceipt {
   changes: RoleplayWorkflowApplicationChange[];
 }
 
+export type ChatMemoryStatus = "active" | "deleted" | "wrong" | "superseded";
+
 export type ChatMemoryKind =
   | "transcript"
-  | "fact"
-  | "preference"
-  | "event"
-  | "relationship"
-  | "promise"
-  | "episode"
-  | "summary"
-  | "note"
-  | "persona"
-  | "character"
-  | "world"
   | "manual"
   | "imported"
-  | "correction"
   | "command"
-  | "scene_summary";
+  | "correction"
+  | "character"
+  | "scene_summary"
+  | "summary"
+  | "episode"
+  | "scene_event";
 
 export interface ChatMemoryChunk {
   id: string;
@@ -120,7 +115,7 @@ export interface ChatMemoryChunk {
   content: string;
   kind?: ChatMemoryKind | string;
   memoryKind?: ChatMemoryKind;
-  status?: "active" | "pinned" | "deleted" | "wrong" | "stale" | "superseded";
+  status?: ChatMemoryStatus;
   confidence?: number | null;
   importance?: number;
   source?: string;
@@ -128,7 +123,7 @@ export interface ChatMemoryChunk {
   scopeType?: "chat" | "scene" | "character" | string;
   scopeId?: string | null;
   messageIds?: string[];
-  messageCount?: number;
+  messageCount: number;
   firstMessageId?: string | null;
   lastMessageId?: string | null;
   firstMessageAt?: string | null;
@@ -145,6 +140,7 @@ export interface ChatMemoryChunk {
   automaticLineage?: boolean;
   supersededById?: string | null;
   supersedesId?: string | null;
+  supersededAt?: string | null;
   correctionOfMemoryId?: string | null;
   correctedByMemoryId?: string | null;
   correctedAt?: string | null;
@@ -573,7 +569,7 @@ export interface GenerationPromptSnapshot {
   promptPresetId?: string | null;
   lorebookActivationTrace?: LorebookActivationTrace | null;
   contextAttribution?: GenerationContextAttribution | null;
-  contextFitDecision?: Record<string, unknown> | null;
+  contextFitDecision?: unknown;
   generationInfo?: GenerationPromptSnapshotInfo | null;
   createdAt?: string;
 }
@@ -601,9 +597,13 @@ export interface MessageExtra {
   generationPromptSnapshot?: GenerationPromptSnapshot | null;
   generationReplay?: {
     impersonate?: boolean;
+    userMessage?: string | null;
     generationGuide?: string | null;
     generationGuideSource?: "narrator" | "guide" | "amend" | "fanfic_chapter" | "fanfic_revise" | null;
-    [key: string]: unknown;
+    impersonatePresetId?: string | null;
+    impersonateConnectionId?: string | null;
+    impersonateBlockAgents?: boolean;
+    impersonatePromptTemplate?: string | null;
   } | null;
   agentResults?: AgentResult[];
   contextInjections?: unknown[];

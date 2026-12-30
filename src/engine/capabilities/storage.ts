@@ -97,6 +97,7 @@ export interface SiblingConversationContextRecord<TChat = Record<string, unknown
 }
 
 export interface StorageImageAttachmentReference {
+  name?: string | null;
   data?: string | null;
   url?: string | null;
   imageUrl?: string | null;
@@ -177,7 +178,7 @@ export interface ChatMetadataPort {
 
 export interface TrackerSnapshotTargetQuery {
   messageId: string;
-  swipeIndex?: number;
+  swipeIndex: number;
 }
 
 export interface TrackerSnapshotSelectionQuery {
@@ -257,6 +258,6 @@ export interface StorageGateway extends GenericStorageGateway, ChatTranscriptPor
   listLorebookEntries<T = unknown>(lorebookId: string): Promise<T[]>;
   listLorebookEntriesByLorebookIds?<T = unknown>(lorebookIds: string[]): Promise<T[]>;
   createLorebookEntries<T = unknown>(lorebookId: string, entries: Array<Record<string, unknown>>): Promise<T[]>;
-  knowledgeSourceText?<T = unknown>(id: string): Promise<T>;
+  knowledgeSourceText?<T = unknown>(id: string): Promise<T | null>;
   promptFull<T = unknown>(presetId: string): Promise<T | null>;
 }
