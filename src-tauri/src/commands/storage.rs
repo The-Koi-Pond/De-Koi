@@ -142,7 +142,6 @@ pub mod customization_commands;
 #[cfg(feature = "desktop")]
 #[path = "storage/commands/deki.rs"]
 pub mod deki_commands;
-#[cfg(feature = "desktop")]
 #[path = "storage/commands/entities.rs"]
 pub mod entity_commands;
 #[cfg(feature = "desktop")]
