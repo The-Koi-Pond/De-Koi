@@ -1,4 +1,16 @@
-const GAME_STATE_TEXT_OBJECT_KEYS = [
+import { isRecord } from "../value-readers";
+
+export type TrackerStateTextField = "date" | "time" | "location" | "weather" | "temperature";
+
+const TRACKER_STATE_TEXT_FIELDS: readonly TrackerStateTextField[] = [
+  "date",
+  "time",
+  "location",
+  "weather",
+  "temperature",
+];
+
+const PRIORITY_OBJECT_KEYS = [
   "name",
   "label",
   "title",
@@ -17,65 +29,67 @@ const GAME_STATE_TEXT_OBJECT_KEYS = [
   "type",
 ] as const;
 
-const GAME_STATE_TEXT_FIELDS = ["date", "time", "location", "weather", "temperature"] as const;
-
-export type TrackerStateTextField = (typeof GAME_STATE_TEXT_FIELDS)[number];
-
-function coerceTrackerStateTextValue(value: unknown): string | null {
-  return coerceTrackerStateTextValueInner(value, new WeakSet<object>());
-}
-
-export function coerceTrackerStateTextFields(fields: Partial<Record<TrackerStateTextField, unknown>>) {
-  const coerced: Partial<Record<TrackerStateTextField, string | null>> = {};
-  for (const field of GAME_STATE_TEXT_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(fields, field)) {
-      coerced[field] = coerceTrackerStateTextValue(fields[field]);
-    }
+function coerceScalar(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
   }
-  return coerced;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value === "boolean") {
+    return String(value);
+  }
+  return null;
 }
 
-function coerceTrackerStateTextValueInner(value: unknown, seen: WeakSet<object>): string | null {
+function coerceValueToText(value: unknown, seen: WeakSet<object>): string | null {
   if (value === null || value === undefined) return null;
 
-  if (typeof value === "string") {
-    const text = value.trim();
-    return text.length > 0 ? text : null;
-  }
-
-  if (typeof value === "number" || typeof value === "bigint") return String(value);
-  if (typeof value === "boolean" || typeof value === "symbol" || typeof value === "function") return null;
-
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value.toISOString();
-  }
-
-  if (Array.isArray(value)) {
-    const parts = value
-      .map((entry) => coerceTrackerStateTextValueInner(entry, seen))
-      .filter((entry): entry is string => entry !== null);
-    return parts.length > 0 ? parts.join(", ") : null;
-  }
+  const scalar = coerceScalar(value);
+  if (scalar !== null) return scalar;
 
   if (typeof value !== "object") return null;
   if (seen.has(value)) return null;
   seen.add(value);
 
-  const record = value as Record<string, unknown>;
-  for (const key of GAME_STATE_TEXT_OBJECT_KEYS) {
-    const text = coerceTrackerStateTextValueInner(record[key], seen);
-    if (text) return text;
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => coerceValueToText(item, seen))
+      .filter((item): item is string => item !== null && item.length > 0);
+    return parts.length > 0 ? parts.join(", ") : null;
   }
 
-  const scalarParts = Object.entries(record)
-    .map(([key, entry]) => {
-      if (entry === null || entry === undefined || typeof entry === "object") return null;
-      const text = coerceTrackerStateTextValueInner(entry, seen);
-      return text ? `${key}: ${text}` : null;
-    })
-    .filter((entry): entry is string => entry !== null);
+  if (isRecord(value)) {
+    for (const key of PRIORITY_OBJECT_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      const text = coerceValueToText(value[key], seen);
+      if (text !== null) return text;
+    }
 
-  if (scalarParts.length === 1) return scalarParts[0]!;
-  if (scalarParts.length > 1 && scalarParts.length <= 3) return scalarParts.join(", ");
+    const pairs: string[] = [];
+    for (const [key, entryValue] of Object.entries(value)) {
+      const text = coerceScalar(entryValue);
+      if (text !== null) {
+        pairs.push(`${key}: ${text}`);
+        if (pairs.length >= 3) break;
+      }
+    }
+    return pairs.length > 0 ? pairs.join(", ") : null;
+  }
+
   return null;
+}
+
+export function coerceTrackerStateTextFields(
+  fields: Partial<Record<TrackerStateTextField, unknown>>,
+): Partial<Record<TrackerStateTextField, string | null>> {
+  const result: Partial<Record<TrackerStateTextField, string | null>> = {};
+
+  for (const field of TRACKER_STATE_TEXT_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(fields, field)) continue;
+    result[field] = coerceValueToText(fields[field], new WeakSet<object>());
+  }
+
+  return result;
 }

@@ -1,9 +1,8 @@
 import { z } from "zod";
-import type { AgentContext } from "../contracts/types/agent";
-import type { ImageStyleProfileSettings } from "./image-style-profiles";
+
+import type { AgentDebugEntry } from "../contracts/types/agent";
 import { GENERATION_GUIDE_SOURCES, type GenerationGuideSource } from "../shared/text/generation-guide";
-import type { PromptAttachment } from "./generate-route-utils";
-import type { JsonRecord } from "./runtime-records";
+import type { ImageStyleProfileSettings } from "./image-style-profiles";
 
 export interface AgentInjectionOverride {
   agentType: string;
@@ -11,178 +10,142 @@ export interface AgentInjectionOverride {
   text: string;
 }
 
-export interface StartGenerationInput extends JsonRecord {
-  chatId: string;
-  connectionId?: string | null;
-  message?: string;
-  userMessage?: string | null;
-  messages?: Array<{ role: "system" | "user" | "assistant"; content: string }>;
-  parameters?: Record<string, unknown>;
-  promptPresetId?: string | null;
-  generationGuide?: string | null;
-  generationGuideSource?: GenerationGuideSource | null;
-  regenerateMessageId?: string | null;
-  impersonate?: boolean;
-  impersonateBlockAgents?: boolean;
-  impersonatePresetId?: string | null;
-  impersonateConnectionId?: string | null;
-  impersonatePromptTemplate?: string | null;
-  forCharacterId?: string | null;
-  /** A Conversation character texting first (not answering the user). */
-  textsFirst?: boolean;
-  /** Set by the engine for texts-first: whether this message carries a photo. */
-  textsFirstPhoto?: "send" | "withhold";
-  /** Set by the engine for Conversation replies: this reply goes out as a voice note. */
-  voiceNote?: "send";
-  /**
-   * A Conversation voice call whose voice performs delivery tags ("[sighs]"): the reply may use them, and they are
-   * removed from the saved text.
-   */
-  voiceCallDeliveryTags?: boolean;
-  mentionedCharacterNames?: string[];
-  attachments?: PromptAttachment[];
-  /**
-   * IANA timezone resolved on the client (e.g. via
-   * `Intl.DateTimeFormat().resolvedOptions().timeZone`). When set, prompt-time
-   * macros like {{date}} and {{time}} resolve in this zone instead of UTC.
-   * A persisted per-chat `metadata.promptTimeZone` takes precedence.
-   */
-  userTimeZone?: string;
-  userStatus?: "active" | "idle" | "dnd";
-  userActivity?: string;
-  streaming?: boolean;
-  trimIncompleteModelOutput?: boolean;
-  /** The caller's keys for the saved reply's extra (new message, new version, or kept partial); keys the engine writes win. */
-  savedExtra?: Record<string, unknown>;
-  /** Save the streamed text after any non-Stop failure and fail on a provider restart instead of starting over. */
-  keepStreamedTextOnFailure?: boolean;
-  /** Append the reply to this message's displayed version instead of saving a new reply; history stops before it. */
-  continueMessageId?: string;
-  /** The prompt's history: exactly these stored messages, in this order, instead of everything before the target. */
-  historyMessageIds?: string[];
-  imagePromptSettings?: {
-    includeAppearances?: boolean;
-    format?: "descriptive" | "tags";
-    styleProfileId?: string | null;
-    styleProfiles?: ImageStyleProfileSettings;
-  };
-  debugMode?: boolean;
-  debugSink?: AgentContext["debugSink"];
-  hideAutomatedSummarySourceMessages?: boolean;
-  agentInjectionOverrides?: AgentInjectionOverride[];
-  historyLimit?: number | string | null;
-  options?: Record<string, unknown> | null;
+interface StartGenerationImagePromptSettings {
+  includeAppearances?: boolean;
+  format?: "descriptive" | "tags";
+  styleProfileId?: string | null;
+  styleProfiles?: ImageStyleProfileSettings;
 }
 
-const optionalRecordSchema = z.preprocess(
-  (value) => (value == null ? undefined : value),
-  z.record(z.string(), z.unknown()).prefault({}),
-);
+interface StartGenerationRequestMessage {
+  role?: string;
+  content?: unknown;
+  [key: string]: unknown;
+}
 
-const optionalStringArraySchema = z.preprocess(
-  (value) => (value == null ? undefined : value),
-  z.array(z.string()).prefault([]),
-);
+export interface StartGenerationInput {
+  chatId: string;
+  connectionId?: string | null;
+  message?: string | null;
+  userMessage?: string | null;
+  regenerateMessageId?: string | null;
+  continueMessageId?: string | null;
+  forCharacterId?: string | null;
+  promptPresetId?: string | null;
+  parameters?: Record<string, unknown>;
+  mentionedCharacterNames?: string[];
+  attachments?: unknown[];
+  agentInjectionOverrides?: AgentInjectionOverride[];
+  userStatus?: string;
+  userActivity?: string;
+  userTimeZone?: string | null;
+  streaming?: boolean;
+  trimIncompleteModelOutput?: boolean;
+  debugMode?: boolean;
+  debugSink?: (entry: Omit<AgentDebugEntry, "timestamp"> & { timestamp?: number }) => void;
+  hideAutomatedSummarySourceMessages?: boolean;
+  impersonate?: boolean;
+  impersonatePresetId?: string | null;
+  impersonateConnectionId?: string | null;
+  impersonateBlockAgents?: boolean;
+  impersonatePromptTemplate?: string | null;
+  generationGuide?: string | null;
+  generationGuideSource?: GenerationGuideSource | null;
+  generationProfileMode?: string | null;
+  historyLimit?: number | null;
+  historyMessageIds?: string[] | null;
+  messages?: StartGenerationRequestMessage[] | null;
+  textsFirst?: boolean | null;
+  textsFirstPhoto?: "send" | "withhold" | null;
+  voiceNote?: "send" | null;
+  voiceCallDeliveryTags?: boolean | null;
+  keepStreamedTextOnFailure?: boolean | null;
+  savedExtra?: Record<string, unknown>;
+  imagePromptSettings?: StartGenerationImagePromptSettings;
+  [key: string]: unknown;
+}
 
-const optionalAttachmentArraySchema = z.preprocess(
-  (value) => (value == null ? undefined : value),
-  z.array(z.record(z.string(), z.unknown())).prefault([]),
-);
+const agentInjectionOverrideSchema = z.object({
+  agentType: z.string(),
+  agentName: z.string().optional(),
+  text: z.string(),
+});
 
-const optionalMessagesSchema = z.preprocess(
-  (value) => (value == null ? undefined : value),
-  z
-    .array(
-      z
-        .object({
-          role: z.enum(["system", "user", "assistant"]),
-          content: z.string(),
-        })
-        .passthrough(),
-    )
-    .optional(),
-);
-
-const optionalAgentInjectionOverridesSchema = z.preprocess(
-  (value) => (value == null ? undefined : value),
-  z
-    .array(
-      z
-        .object({
-          agentType: z.string().min(1).max(100),
-          agentName: z.string().min(1).max(200).optional(),
-          text: z.string().max(50_000),
-        })
-        .passthrough(),
-    )
-    .prefault([]),
-);
-
-const optionalImagePromptSettingsSchema = z
-  .object({
-    includeAppearances: z.boolean().optional(),
-    format: z.enum(["descriptive", "tags"]).optional(),
-    styleProfileId: z.string().nullable().optional(),
-    styleProfiles: z.record(z.string(), z.unknown()).optional(),
-  })
-  .passthrough()
-  .optional();
-
-const optionalNullableStringSchema = z.preprocess(
-  (value) => (value === undefined ? null : value),
-  z.string().nullable(),
-);
+function nullToUndefined<T extends z.ZodTypeAny>(schema: T) {
+  return z.preprocess((value) => (value === null ? undefined : value), schema);
+}
 
 const startGenerationInputSchema = z
   .object({
     chatId: z.string(),
-    connectionId: optionalNullableStringSchema,
-    message: z.preprocess((value) => (value == null ? undefined : value), z.string().optional()),
-    userMessage: optionalNullableStringSchema,
-    messages: optionalMessagesSchema,
-    parameters: optionalRecordSchema,
-    promptPresetId: optionalNullableStringSchema,
-    generationGuide: optionalNullableStringSchema,
-    generationGuideSource: z.enum(GENERATION_GUIDE_SOURCES).nullable().optional().default(null),
-    regenerateMessageId: optionalNullableStringSchema,
-    impersonate: z.boolean().optional().default(false),
-    impersonateBlockAgents: z.boolean().optional().default(false),
-    impersonatePresetId: optionalNullableStringSchema,
-    impersonateConnectionId: optionalNullableStringSchema,
-    impersonatePromptTemplate: optionalNullableStringSchema,
-    forCharacterId: optionalNullableStringSchema,
-    mentionedCharacterNames: optionalStringArraySchema,
-    attachments: optionalAttachmentArraySchema,
-    userTimeZone: z.string().max(128).optional(),
-    userStatus: z.enum(["active", "idle", "dnd"]).optional().default("active"),
-    userActivity: z.string().max(120).optional().default(""),
-    streaming: z.boolean().optional().default(true),
-    trimIncompleteModelOutput: z.boolean().optional().default(false),
-    savedExtra: z.preprocess(
-      (value) => (value == null ? undefined : value),
-      z.record(z.string(), z.unknown()).optional(),
-    ),
-    keepStreamedTextOnFailure: z.boolean().optional(),
-    continueMessageId: z.preprocess((value) => (value == null ? undefined : value), z.string().optional()),
-    historyMessageIds: z.preprocess((value) => (value == null ? undefined : value), z.array(z.string()).optional()),
-    imagePromptSettings: optionalImagePromptSettingsSchema,
-    debugMode: z.boolean().optional().default(false),
-    hideAutomatedSummarySourceMessages: z.boolean().optional().default(false),
-    agentInjectionOverrides: optionalAgentInjectionOverridesSchema,
-    historyLimit: z.union([z.number(), z.string()]).nullable().optional(),
-    options: z.preprocess((value) => (value == null ? undefined : value), z.record(z.string(), z.unknown()).optional()),
+    connectionId: z.string().nullable().optional(),
+    message: z.string().nullable().optional(),
+    userMessage: z.string().nullable().optional(),
+    regenerateMessageId: z.string().nullable().optional(),
+    continueMessageId: z.string().nullable().optional(),
+    forCharacterId: z.string().nullable().optional(),
+    promptPresetId: z.string().nullable().optional(),
+    parameters: nullToUndefined(z.record(z.string(), z.unknown()).prefault({})),
+    mentionedCharacterNames: nullToUndefined(z.array(z.string()).prefault([])),
+    attachments: nullToUndefined(z.array(z.unknown()).prefault([])),
+    agentInjectionOverrides: nullToUndefined(z.array(agentInjectionOverrideSchema).prefault([])),
+    userStatus: nullToUndefined(z.string().prefault("active")),
+    userActivity: nullToUndefined(z.string().prefault("")),
+    userTimeZone: z.string().nullable().optional(),
+    streaming: nullToUndefined(z.boolean().prefault(true)),
+    trimIncompleteModelOutput: nullToUndefined(z.boolean().prefault(false)),
+    debugMode: nullToUndefined(z.boolean().prefault(false)),
+    hideAutomatedSummarySourceMessages: nullToUndefined(z.boolean().prefault(false)),
+    impersonate: nullToUndefined(z.boolean().prefault(false)),
+    impersonatePresetId: z.string().nullable().optional(),
+    impersonateConnectionId: z.string().nullable().optional(),
+    impersonateBlockAgents: nullToUndefined(z.boolean().prefault(false)),
+    impersonatePromptTemplate: z.string().nullable().optional(),
+    generationGuide: z.string().nullable().optional(),
+    generationGuideSource: z.enum(GENERATION_GUIDE_SOURCES).nullable().prefault(null),
+    generationProfileMode: z.string().nullable().optional(),
+    historyLimit: z.number().nullable().optional(),
+    historyMessageIds: z.array(z.string()).nullable().optional(),
+    messages: z
+      .array(
+        z
+          .object({
+            role: z.string().optional(),
+            content: z.unknown().optional(),
+          })
+          .passthrough(),
+      )
+      .nullable()
+      .optional(),
+    textsFirst: z.boolean().nullable().optional(),
+    textsFirstPhoto: z.enum(["send", "withhold"]).nullable().optional(),
+    voiceNote: z.enum(["send"]).nullable().optional(),
+    voiceCallDeliveryTags: z.boolean().nullable().optional(),
+    keepStreamedTextOnFailure: z.boolean().nullable().optional(),
+    savedExtra: nullToUndefined(z.record(z.string(), z.unknown()).optional()),
+    imagePromptSettings: z
+      .object({
+        includeAppearances: z.boolean().optional(),
+        format: z.enum(["descriptive", "tags"]).optional(),
+        styleProfileId: z.string().nullable().optional(),
+        styleProfiles: z.unknown().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
   })
   .passthrough();
 
-function requestIssueText(issue: z.ZodIssue): string {
-  const path = issue.path.length > 0 ? issue.path.join(".") : "request";
-  return `${path}: ${issue.message}`;
-}
-
 export function normalizeStartGenerationInput(input: unknown): StartGenerationInput {
-  const parsed = startGenerationInputSchema.safeParse(input);
-  if (!parsed.success) {
-    throw new Error(`Invalid generation request: ${parsed.error.issues.map(requestIssueText).join("; ")}`);
+  const result = startGenerationInputSchema.safeParse(input);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => {
+        const path = issue.path.length > 0 ? issue.path.join(".") : "input";
+        return `${path}: ${issue.message}`;
+      })
+      .join("; ");
+    throw new Error(`Invalid generation request: ${details}`);
   }
-  return parsed.data as StartGenerationInput;
+  return result.data as StartGenerationInput;
 }

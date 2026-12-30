@@ -1,100 +1,97 @@
-// ──────────────────────────────────────────────
-// CreatorNotesCssInjector — extracts CSS from active
-// characters' creator_notes, scopes it, and injects
-// a <style> element into <head>.
-// ──────────────────────────────────────────────
 import { useEffect, useMemo } from "react";
+
+import { filterCssByMode, scopeChatCss, type ChatModeFilter } from "../../../../../shared/lib/chat-css";
 import { extractCreatorNotesCss } from "../../../../../shared/lib/creator-notes-css";
-import { scopeChatCss, filterCssByMode, type ChatModeFilter } from "../../../../../shared/lib/chat-css";
 
-type CardCssMode = "disabled" | "exclusive" | "chat";
-
-type CharacterRow = {
+interface CharacterWithCardData {
   id: string;
-  data: Record<string, unknown> | string;
-};
+  data: string | Record<string, unknown> | null | undefined;
+}
 
 interface CreatorNotesCssInjectorProps {
-  /** Active character IDs in this chat. */
-  characterIds: string[];
-  /** All characters from the catalog. */
-  allCharacters: CharacterRow[] | undefined;
-  /** CSS injection mode: disabled | exclusive | chat */
-  mode: CardCssMode;
-  /** Current chat surface mode — controls @chat-mode filtering. */
+  characterIds: readonly string[];
+  allCharacters: readonly CharacterWithCardData[] | undefined;
+  mode: "disabled" | "exclusive" | "chat";
   chatMode: ChatModeFilter;
 }
 
 const STYLE_ELEMENT_ID = "marinara-card-css";
-const SCOPE_SELECTOR = ".mari-card-css";
 
-/**
- * Extracts `<style>` blocks from the creator_notes of all active characters,
- * sanitizes and scopes them, then injects the combined CSS into the document head.
- */
+function readCreatorNotes(rawData: CharacterWithCardData["data"]): string {
+  if (!rawData) return "";
+  let parsed: unknown = rawData;
+  if (typeof rawData === "string") {
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return "";
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+  const notes = (parsed as Record<string, unknown>).creator_notes;
+  return typeof notes === "string" ? notes : "";
+}
+
+function escapeAttributeValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 export function CreatorNotesCssInjector({ characterIds, allCharacters, mode, chatMode }: CreatorNotesCssInjectorProps) {
-  const scopedCss = useMemo(() => {
+  const layeredCss = useMemo(() => {
     if (mode === "disabled" || !allCharacters || characterIds.length === 0) return "";
 
-    const charMap = new Map<string, CharacterRow>();
-    for (const char of allCharacters) {
-      charMap.set(char.id, char);
+    const byId = new Map<string, CharacterWithCardData>();
+    for (const character of allCharacters) {
+      byId.set(character.id, character);
     }
 
-    const cssChunks: string[] = [];
+    const blocks: string[] = [];
     for (const charId of characterIds) {
-      const row = charMap.get(charId);
-      if (!row) continue;
+      const character = byId.get(charId);
+      if (!character) continue;
+      const notes = readCreatorNotes(character.data);
+      if (!notes) continue;
 
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = typeof row.data === "string" ? JSON.parse(row.data) : row.data;
-      } catch {
-        continue;
-      }
+      const { css: rawCss } = extractCreatorNotesCss(notes);
+      if (!rawCss.trim()) continue;
 
-      const creatorNotes = (parsed as { creator_notes?: string }).creator_notes;
-      if (!creatorNotes) continue;
+      const modeCss = filterCssByMode(rawCss, chatMode);
+      if (!modeCss.trim()) continue;
 
-      const { css: rawCss } = extractCreatorNotesCss(creatorNotes);
-      if (!rawCss) continue;
+      const scope =
+        mode === "exclusive" ? `.mari-card-css [data-card-css="${escapeAttributeValue(charId)}"]` : ".mari-card-css";
 
-      // Filter by @chat-mode blocks — only include rules targeting the active surface
-      const css = filterCssByMode(rawCss, chatMode);
-      if (!css.trim()) continue;
-
-      // Scope mode determines the selector target
-      const scope = mode === "exclusive" ? `${SCOPE_SELECTOR} [data-card-css="${charId}"]` : SCOPE_SELECTOR;
-      const scoped = scopeChatCss(css, scope);
-      if (scoped) cssChunks.push(scoped);
+      const scoped = scopeChatCss(modeCss, scope).trim();
+      if (scoped) blocks.push(scoped);
     }
 
-    if (cssChunks.length === 0) return "";
-    return `@layer card-css {\n${cssChunks.join("\n")}\n}`;
-  }, [characterIds, allCharacters, mode, chatMode]);
+    if (blocks.length === 0) return "";
+    return `@layer card-css {\n${blocks.join("\n\n")}\n}`;
+  }, [allCharacters, characterIds, chatMode, mode]);
 
   useEffect(() => {
-    let styleEl = document.getElementById(STYLE_ELEMENT_ID) as HTMLStyleElement | null;
+    if (typeof document === "undefined") return;
 
-    if (!scopedCss) {
-      if (styleEl) styleEl.textContent = "";
+    const existing = document.getElementById(STYLE_ELEMENT_ID);
+    if (!layeredCss) {
+      if (existing) existing.remove();
       return;
     }
 
-    if (!styleEl) {
-      styleEl = document.createElement("style");
-      styleEl.id = STYLE_ELEMENT_ID;
+    const styleEl = existing instanceof HTMLStyleElement ? existing : document.createElement("style");
+    styleEl.id = STYLE_ELEMENT_ID;
+    styleEl.textContent = layeredCss;
+    if (!styleEl.isConnected) {
       document.head.appendChild(styleEl);
     }
 
-    styleEl.textContent = scopedCss;
-
     return () => {
-      // Cleanup on unmount
-      const el = document.getElementById(STYLE_ELEMENT_ID);
-      if (el) el.textContent = "";
+      const current = document.getElementById(STYLE_ELEMENT_ID);
+      if (current === styleEl) {
+        styleEl.remove();
+      }
     };
-  }, [scopedCss]);
+  }, [layeredCss]);
 
   return null;
 }

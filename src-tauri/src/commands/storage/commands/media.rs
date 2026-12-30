@@ -1,5 +1,5 @@
 use super::{
-    avatars, characters, connection_secrets, entity_images, exports, generation,
+    agents, avatars, characters, connection_secrets, entity_images, exports, generation,
     google_ai_plan_login, images, llm, lorebook_images, media_uploads, openrouter_login, personas,
     shared, sidecar, sprites,
 };
@@ -204,7 +204,6 @@ pub async fn connection_diagnose_claude_subscription(
     llm::connection_diagnose_claude_subscription(&state, &id).await
 }
 
-/// Desktop logins catch OpenRouter's redirect on a loopback port on this machine.
 #[tauri::command]
 pub async fn connection_openrouter_login_start(
     state: State<'_, AppState>,
@@ -260,9 +259,9 @@ pub async fn google_ai_plan_disconnect(state: State<'_, AppState>) -> Result<Val
 pub fn connection_save_default_parameters(
     state: State<'_, AppState>,
     id: String,
-    params: Value,
+    params: Option<Value>,
 ) -> Result<Value, AppError> {
-    connection_secrets::save_default_parameters(&state, &id, params)
+    connection_secrets::save_default_parameters(&state, &id, params.unwrap_or(Value::Null))
 }
 
 #[tauri::command]
@@ -352,7 +351,7 @@ pub fn agent_type_image_upload(
     agent_type: String,
     body: Value,
 ) -> Result<Value, AppError> {
-    super::agents::update_agent_image_by_type(&state, &agent_type, body)
+    agents::update_agent_image_by_type(&state, &agent_type, body)
 }
 
 #[tauri::command]
@@ -425,9 +424,9 @@ pub async fn local_sidecar_update_config(
 #[tauri::command]
 pub async fn local_sidecar_runtime_install(
     state: State<'_, AppState>,
-    body: Value,
+    body: Option<Value>,
 ) -> Result<Value, AppError> {
-    sidecar::runtime_install(&state, body).await
+    sidecar::runtime_install(&state, body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]

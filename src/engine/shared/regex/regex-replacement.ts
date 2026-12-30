@@ -1,153 +1,178 @@
-type RegexReplaceMatch = {
-  match: string;
-  captures: string[];
-  offset: number;
-  input: string;
-  groups?: Record<string, string>;
-};
-
 type CaseMode = "none" | "upper" | "lower";
-type OneShotCaseMode = "upper-first" | "lower-first" | null;
-const CASE_COMMANDS = new Set(["U", "L", "E", "u", "l"]);
 
-function readCapture(captures: string[], index: number): string | null {
-  if (index < 1 || index > captures.length) return null;
-  return captures[index - 1] ?? "";
+function isAsciiDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= "0" && ch <= "9";
 }
 
-function applyCase(
-  value: string,
-  mode: CaseMode,
-  oneShot: OneShotCaseMode,
-): { value: string; oneShot: OneShotCaseMode } {
-  let result = mode === "upper" ? value.toUpperCase() : mode === "lower" ? value.toLowerCase() : value;
-  if (oneShot && result.length > 0) {
-    result =
-      oneShot === "upper-first"
-        ? result.charAt(0).toUpperCase() + result.slice(1)
-        : result.charAt(0).toLowerCase() + result.slice(1);
-    return { value: result, oneShot: null };
-  }
-  return { value: result, oneShot };
-}
+function expandReplacementTemplate(
+  template: string,
+  match: string,
+  captures: readonly (string | undefined)[],
+  offset: number,
+  wholeString: string,
+  groups: Record<string, string | undefined> | undefined,
+): string {
+  let out = "";
+  let mode: CaseMode = "none";
+  let nextCharMode: CaseMode = "none";
 
-function expandRegexReplacementToken(replacement: string, index: number, ctx: RegexReplaceMatch) {
-  const next = replacement[index + 1];
-  if (!next) return { value: "$", nextIndex: index + 1 };
-
-  if (next === "$") return { value: "$", nextIndex: index + 2 };
-  if (next === "&") return { value: ctx.match, nextIndex: index + 2 };
-  if (next === "`") return { value: ctx.input.slice(0, ctx.offset), nextIndex: index + 2 };
-  if (next === "'") return { value: ctx.input.slice(ctx.offset + ctx.match.length), nextIndex: index + 2 };
-
-  if (next === "<") {
-    const closeIndex = replacement.indexOf(">", index + 2);
-    if (closeIndex > index + 2) {
-      const name = replacement.slice(index + 2, closeIndex);
-      if (ctx.groups && Object.prototype.hasOwnProperty.call(ctx.groups, name)) {
-        return { value: ctx.groups[name] ?? "", nextIndex: closeIndex + 1 };
+  const appendText = (chunk: string) => {
+    for (let idx = 0; idx < chunk.length; idx += 1) {
+      const ch = chunk[idx]!;
+      if (nextCharMode === "upper") {
+        out += ch.toUpperCase();
+        nextCharMode = "none";
+      } else if (nextCharMode === "lower") {
+        out += ch.toLowerCase();
+        nextCharMode = "none";
+      } else if (mode === "upper") {
+        out += ch.toUpperCase();
+      } else if (mode === "lower") {
+        out += ch.toLowerCase();
+      } else {
+        out += ch;
       }
     }
-    return { value: "$", nextIndex: index + 1 };
-  }
-
-  if (/\d/.test(next)) {
-    const twoDigit = replacement.slice(index + 1, index + 3);
-    if (/^\d{2}$/.test(twoDigit)) {
-      const twoDigitValue = readCapture(ctx.captures, Number(twoDigit));
-      if (twoDigitValue !== null) return { value: twoDigitValue, nextIndex: index + 3 };
-    }
-
-    const oneDigitValue = readCapture(ctx.captures, Number(next));
-    if (oneDigitValue !== null) return { value: oneDigitValue, nextIndex: index + 2 };
-  }
-
-  return { value: "$", nextIndex: index + 1 };
-}
-
-function expandRegexReplacement(replacement: string, ctx: RegexReplaceMatch): string {
-  let result = "";
-  let index = 0;
-  let caseMode: CaseMode = "none";
-  let oneShotCaseMode: OneShotCaseMode = null;
-
-  const append = (value: string) => {
-    const transformed = applyCase(value, caseMode, oneShotCaseMode);
-    result += transformed.value;
-    oneShotCaseMode = transformed.oneShot;
   };
 
-  while (index < replacement.length) {
-    const char = replacement[index];
+  let i = 0;
+  while (i < template.length) {
+    const ch = template[i]!;
 
-    if (char === "\\") {
-      const next = replacement[index + 1];
-      const escapedCommand = next === "\\" ? replacement[index + 2] : undefined;
-      if (escapedCommand && CASE_COMMANDS.has(escapedCommand)) {
-        append(`\\${escapedCommand}`);
-        index += 3;
+    if (ch === "\\") {
+      const next = template[i + 1];
+      const afterNext = template[i + 2];
+      if (
+        next === "\\" &&
+        afterNext !== undefined &&
+        (afterNext === "U" || afterNext === "L" || afterNext === "E" || afterNext === "u" || afterNext === "l")
+      ) {
+        out += `\\${afterNext}`;
+        i += 3;
         continue;
       }
       if (next === "U") {
-        caseMode = "upper";
-        index += 2;
+        mode = "upper";
+        i += 2;
         continue;
       }
       if (next === "L") {
-        caseMode = "lower";
-        index += 2;
+        mode = "lower";
+        i += 2;
         continue;
       }
       if (next === "E") {
-        caseMode = "none";
-        index += 2;
+        mode = "none";
+        nextCharMode = "none";
+        i += 2;
         continue;
       }
       if (next === "u") {
-        oneShotCaseMode = "upper-first";
-        index += 2;
+        nextCharMode = "upper";
+        i += 2;
         continue;
       }
       if (next === "l") {
-        oneShotCaseMode = "lower-first";
-        index += 2;
+        nextCharMode = "lower";
+        i += 2;
         continue;
       }
-    }
-
-    if (char === "$") {
-      const token = expandRegexReplacementToken(replacement, index, ctx);
-      append(token.value);
-      index = token.nextIndex;
+      appendText(ch);
+      i += 1;
       continue;
     }
 
-    append(char ?? "");
-    index += 1;
+    if (ch === "$") {
+      const next = template[i + 1];
+      if (next === "$") {
+        appendText("$");
+        i += 2;
+        continue;
+      }
+      if (next === "&") {
+        appendText(match);
+        i += 2;
+        continue;
+      }
+      if (next === "`") {
+        appendText(wholeString.slice(0, offset));
+        i += 2;
+        continue;
+      }
+      if (next === "'") {
+        appendText(wholeString.slice(offset + match.length));
+        i += 2;
+        continue;
+      }
+      if (next === "<" && groups !== undefined) {
+        const closeIndex = template.indexOf(">", i + 2);
+        if (closeIndex > i + 2) {
+          const groupName = template.slice(i + 2, closeIndex);
+          appendText(groups[groupName] ?? "");
+          i = closeIndex + 1;
+          continue;
+        }
+      }
+      if (isAsciiDigit(next)) {
+        const second = template[i + 2];
+        if (isAsciiDigit(second)) {
+          const twoDigit = Number(template.slice(i + 1, i + 3));
+          if (twoDigit >= 1 && twoDigit <= captures.length) {
+            appendText(captures[twoDigit - 1] ?? "");
+            i += 3;
+            continue;
+          }
+        }
+        const oneDigit = Number(next);
+        if (oneDigit >= 1 && oneDigit <= captures.length) {
+          appendText(captures[oneDigit - 1] ?? "");
+          i += 2;
+          continue;
+        }
+      }
+      appendText("$");
+      i += 1;
+      continue;
+    }
+
+    appendText(ch);
+    i += 1;
   }
 
-  return result;
+  return out;
 }
 
 export function applyRegexReplacement(
   text: string,
   regex: RegExp,
   replacement: string,
-  resolveReplacement?: (replacement: string) => string,
+  resolveReplacement?: (value: string) => string,
 ): string {
-  return text.replace(regex, (...args: unknown[]) => {
-    const hasGroups = typeof args.at(-1) === "object" && args.at(-1) !== null;
-    const groups = hasGroups ? (args.at(-1) as Record<string, string>) : undefined;
-    const input = args.at(hasGroups ? -2 : -1) as string;
-    const offset = args.at(hasGroups ? -3 : -2) as number;
-    const match = args[0] as string;
-    const captures = args.slice(1, hasGroups ? -3 : -2).map((capture) => (capture == null ? "" : String(capture)));
-    return expandRegexReplacement(resolveReplacement ? resolveReplacement(replacement) : replacement, {
-      match,
-      captures,
-      offset,
-      input,
-      groups,
-    });
+  if (regex.global || regex.sticky) {
+    regex.lastIndex = 0;
+  }
+
+  let resolvedTemplate: string | null = null;
+
+  return text.replace(regex, (match: string, ...args: unknown[]) => {
+    if (resolvedTemplate === null) {
+      resolvedTemplate = resolveReplacement ? resolveReplacement(replacement) : replacement;
+    }
+
+    const lastArg = args[args.length - 1];
+    const hasGroups =
+      lastArg !== null &&
+      typeof lastArg === "object" &&
+      typeof args[args.length - 2] === "string" &&
+      typeof args[args.length - 3] === "number";
+
+    const groups = hasGroups ? (lastArg as Record<string, string | undefined>) : undefined;
+    const wholeString = (hasGroups ? args[args.length - 2] : args[args.length - 1]) as string;
+    const offset = (hasGroups ? args[args.length - 3] : args[args.length - 2]) as number;
+    const captures = (hasGroups ? args.slice(0, args.length - 3) : args.slice(0, args.length - 2)) as Array<
+      string | undefined
+    >;
+
+    return expandReplacementTemplate(resolvedTemplate, match, captures, offset, wholeString, groups);
   });
 }

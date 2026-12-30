@@ -1,9 +1,3 @@
-// XML tag-name helpers.
-
-/**
- * Convert a display name to a valid XML tag slug.
- * "World Info (Before)" -> "world_info_before"
- */
 export function nameToXmlTag(name: string): string {
   return name
     .toLowerCase()

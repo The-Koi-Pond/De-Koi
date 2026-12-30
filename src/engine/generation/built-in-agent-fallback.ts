@@ -1,37 +1,38 @@
 import { BUILT_IN_AGENTS, DEFAULT_AGENT_TOOLS, getDefaultBuiltInAgentSettings } from "../contracts/types/agent";
-import type { JsonRecord } from "./runtime-records";
+import { readString, type JsonRecord } from "./runtime-records";
 
 export const BUILT_IN_AGENT_TYPES = new Set(BUILT_IN_AGENTS.map((agent) => agent.id));
 
-export function builtInAgentType(agent: JsonRecord): string {
-  return typeof agent.type === "string"
-    ? agent.type.trim()
-    : typeof agent.agentType === "string"
-      ? agent.agentType.trim()
-      : "";
+export function builtInAgentType(agent: { type?: unknown; agentType?: unknown } | null | undefined): string {
+  const primary = readString(agent?.type).trim();
+  if (primary) return primary;
+  return readString(agent?.agentType).trim();
 }
 
-export function isBuiltInAgent(agent: JsonRecord): boolean {
+export function isBuiltInAgent(agent: { type?: unknown; agentType?: unknown } | null | undefined): boolean {
   return BUILT_IN_AGENT_TYPES.has(builtInAgentType(agent));
 }
 
-export function buildBuiltInAgentFallback(type: string, options: { allowDisabled?: boolean } = {}): JsonRecord | null {
-  const meta = BUILT_IN_AGENTS.find((agent) => agent.id === type) ?? null;
+export function buildBuiltInAgentFallback(
+  type: string,
+  { allowDisabled = false }: { allowDisabled?: boolean } = {},
+): JsonRecord | null {
+  const normalizedType = type.trim();
+  const meta = BUILT_IN_AGENTS.find((agent) => agent.id === normalizedType);
   if (!meta) return null;
-  if (!meta.enabledByDefault && !options.allowDisabled) return null;
-  const settings = {
-    ...getDefaultBuiltInAgentSettings(type),
-    enabledTools: DEFAULT_AGENT_TOOLS[type] ?? [],
-  };
+  if (!meta.enabledByDefault && !allowDisabled) return null;
   return {
-    id: `builtin:${type}`,
-    type,
+    id: `builtin:${normalizedType}`,
+    type: normalizedType,
     name: meta.name,
     description: meta.description,
     enabled: true,
     phase: meta.phase,
     connectionId: null,
     promptTemplate: "",
-    settings,
+    settings: {
+      ...getDefaultBuiltInAgentSettings(normalizedType),
+      enabledTools: [...(DEFAULT_AGENT_TOOLS[normalizedType] ?? [])],
+    },
   };
 }

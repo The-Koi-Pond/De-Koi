@@ -1,103 +1,105 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { useUpdateChatMetadata } from "../../../catalog/chats/index";
 import { toUserMessage } from "../../../../shared/lib/error-message";
 import { normalizeStringArray } from "../../../../shared/lib/tracker-metadata";
+import { useUpdateChatMetadata } from "../../../catalog/chats/index";
 import { TRACKER_FEATURED_CHARACTER_META_KEY } from "../components/tracker-data-sidebar.constants";
 
-function getFeaturedCharacterCardValues(cards: Set<string>) {
-  return Array.from(cards);
-}
-
-function getFeaturedCharacterCardSignature(values: string[]) {
-  return JSON.stringify(values);
-}
-
-export function useFeaturedCharacterCards({
-  activeChatId,
-  chatMeta,
-}: {
+export interface UseFeaturedCharacterCardsOptions {
   activeChatId: string | null;
   chatMeta: Record<string, unknown>;
-}) {
+}
+
+export function useFeaturedCharacterCards({ activeChatId, chatMeta }: UseFeaturedCharacterCardsOptions) {
   const updateChatMetadata = useUpdateChatMetadata();
-  const [featuredCharacterCards, setFeaturedCharacterCards] = useState<Set<string>>(() => new Set());
-  const featuredCharacterCardsRef = useRef<Set<string>>(new Set());
+  const serverKeys = useMemo(() => normalizeStringArray(chatMeta[TRACKER_FEATURED_CHARACTER_META_KEY]), [chatMeta]);
+  const serverSignature = useMemo(() => serverKeys.join("\0"), [serverKeys]);
+
+  const [featuredCharacterCards, setFeaturedCharacterCards] = useState<Set<string>>(() => new Set(serverKeys));
+  const featuredRef = useRef<Set<string>>(featuredCharacterCards);
+  featuredRef.current = featuredCharacterCards;
+
+  const lastChatIdRef = useRef<string | null>(activeChatId);
   const pendingPersistRef = useRef<{ chatId: string; signature: string } | null>(null);
-  const persistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
-    const values = normalizeStringArray(chatMeta[TRACKER_FEATURED_CHARACTER_META_KEY]);
-    const pendingPersist = activeChatId ? pendingPersistRef.current : null;
-    if (
-      pendingPersist?.chatId === activeChatId &&
-      pendingPersist.signature !== getFeaturedCharacterCardSignature(values)
-    ) {
+    if (lastChatIdRef.current !== activeChatId) {
+      lastChatIdRef.current = activeChatId;
+      pendingPersistRef.current = null;
+      const next = new Set(serverKeys);
+      featuredRef.current = next;
+      setFeaturedCharacterCards(next);
       return;
     }
-    if (pendingPersist?.chatId === activeChatId) {
-      pendingPersistRef.current = null;
+
+    const pending = pendingPersistRef.current;
+    if (pending) {
+      if (pending.chatId === activeChatId && pending.signature === serverSignature) {
+        pendingPersistRef.current = null;
+      }
+      return;
     }
 
-    const next = new Set(values);
-    featuredCharacterCardsRef.current = next;
+    const next = new Set(serverKeys);
+    featuredRef.current = next;
     setFeaturedCharacterCards(next);
-  }, [activeChatId, chatMeta]);
+  }, [activeChatId, serverKeys, serverSignature]);
 
-  const persistFeaturedCharacterCards = useCallback(
-    (next: Set<string>) => {
-      featuredCharacterCardsRef.current = next;
-      setFeaturedCharacterCards(next);
-      if (!activeChatId) return;
+  const persistFeaturedCards = useCallback(
+    (chatId: string, values: string[]) => {
+      const signature = values.join("\0");
+      pendingPersistRef.current = { chatId, signature };
 
-      const values = getFeaturedCharacterCardValues(next);
-      const signature = getFeaturedCharacterCardSignature(values);
-      pendingPersistRef.current = { chatId: activeChatId, signature };
-      persistChainRef.current = persistChainRef.current
+      persistQueueRef.current = persistQueueRef.current
         .catch(() => undefined)
         .then(async () => {
           try {
             await updateChatMetadata.mutateAsync({
-              id: activeChatId,
+              id: chatId,
               [TRACKER_FEATURED_CHARACTER_META_KEY]: values,
             });
           } catch (error) {
-            toast.error(toUserMessage(error, "featuredCardsSave"));
-            // Keep the local optimistic selection; the next toggle will retry with the latest set.
-          } finally {
-            if (
-              pendingPersistRef.current?.chatId === activeChatId &&
-              pendingPersistRef.current.signature === signature
-            ) {
+            if (pendingPersistRef.current?.chatId === chatId && pendingPersistRef.current.signature === signature) {
               pendingPersistRef.current = null;
             }
+            toast.error(toUserMessage(error, "featuredCardsSave"));
           }
         });
     },
-    [activeChatId, updateChatMetadata],
-  );
-
-  const removeFeaturedCharacterCard = useCallback(
-    (key: string) => {
-      if (!featuredCharacterCardsRef.current.has(key)) return;
-      const next = new Set(featuredCharacterCardsRef.current);
-      next.delete(key);
-      persistFeaturedCharacterCards(next);
-    },
-    [persistFeaturedCharacterCards],
+    [updateChatMetadata],
   );
 
   const toggleFeaturedCharacterCard = useCallback(
     (key: string) => {
-      const next = new Set(featuredCharacterCardsRef.current);
+      if (!key) return;
+      const next = new Set(featuredRef.current);
       if (next.has(key)) {
         next.delete(key);
       } else {
         next.add(key);
       }
-      persistFeaturedCharacterCards(next);
+      featuredRef.current = next;
+      setFeaturedCharacterCards(next);
+      if (activeChatId) {
+        persistFeaturedCards(activeChatId, Array.from(next));
+      }
     },
-    [persistFeaturedCharacterCards],
+    [activeChatId, persistFeaturedCards],
+  );
+
+  const removeFeaturedCharacterCard = useCallback(
+    (key: string) => {
+      if (!key || !featuredRef.current.has(key)) return;
+      const next = new Set(featuredRef.current);
+      next.delete(key);
+      featuredRef.current = next;
+      setFeaturedCharacterCards(next);
+      if (activeChatId) {
+        persistFeaturedCards(activeChatId, Array.from(next));
+      }
+    },
+    [activeChatId, persistFeaturedCards],
   );
 
   return {

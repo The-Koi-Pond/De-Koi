@@ -1,18 +1,98 @@
 use super::images::percent_encode_component;
 use super::*;
-use std::collections::HashSet;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 const FONT_EXTS: &[&str] = &["ttf", "otf", "woff", "woff2"];
 const MAX_FONT_BYTES: usize = 10 * 1024 * 1024;
 const GOOGLE_FONTS_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+const FONT_METADATA_FILENAME: &str = "font-metadata.json";
+const GOOGLE_FONTS_TIMEOUT: Duration = Duration::from_secs(20);
+
 static DOWNLOADING_GOOGLE_FONTS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static GOOGLE_FONT_METADATA_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-#[cfg(test)]
-static FAIL_NEXT_FONT_METADATA_WRITE_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct FontFileMetadata {
+    family: String,
+    #[serde(default = "default_font_weight")]
+    weight: String,
+    #[serde(default = "default_font_style")]
+    style: String,
+    #[serde(default)]
+    unicode_range: Option<String>,
+    #[serde(default, alias = "managedBy")]
+    source: Option<String>,
+}
+
+fn default_font_weight() -> String {
+    "400".to_string()
+}
+
+fn default_font_style() -> String {
+    "normal".to_string()
+}
+
+impl FontFileMetadata {
+    fn is_google_managed(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|source| source.eq_ignore_ascii_case("google"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedGoogleFontFace {
+    family: Option<String>,
+    url: String,
+    weight: String,
+    style: String,
+    unicode_range: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadedGoogleFontFace {
+    family: String,
+    weight: String,
+    style: String,
+    unicode_range: Option<String>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct GoogleFontDownloadGuard {
+    key: String,
+}
+
+impl GoogleFontDownloadGuard {
+    fn acquire(family: &str) -> AppResult<Self> {
+        let key = family.trim().to_ascii_lowercase();
+        let mut active = DOWNLOADING_GOOGLE_FONTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !active.insert(key.clone()) {
+            return Err(AppError::new(
+                "font_download_conflict",
+                format!("Google Font '{family}' is already being downloaded"),
+            ));
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for GoogleFontDownloadGuard {
+    fn drop(&mut self) {
+        let mut active = DOWNLOADING_GOOGLE_FONTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.key);
+    }
+}
 
 pub(crate) async fn fonts_call(
     state: &AppState,
@@ -22,7 +102,7 @@ pub(crate) async fn fonts_call(
 ) -> AppResult<Value> {
     match (method, rest) {
         ("GET", []) => list_fonts(state),
-        ("GET", ["file", filename]) => font_file(state, filename),
+        ("GET", ["file", filename]) => read_font_file(state, filename),
         ("POST", ["open-folder"]) => open_fonts_folder(state),
         ("POST", ["upload"]) => upload_font(state, body),
         ("POST", ["google", "download"]) => download_google_font(state, body).await,
@@ -33,152 +113,60 @@ pub(crate) async fn fonts_call(
     }
 }
 
-fn valid_font_signature(extension: &str, bytes: &[u8]) -> bool {
-    match extension {
-        "ttf" => bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) || bytes.starts_with(b"true"),
-        "otf" => bytes.starts_with(b"OTTO"),
-        "woff" => bytes.starts_with(b"wOFF"),
-        "woff2" => bytes.starts_with(b"wOF2"),
-        _ => false,
-    }
-}
-
 pub(crate) fn upload_font(state: &AppState, body: Value) -> AppResult<Value> {
     let file = body
         .get("file")
-        .ok_or_else(|| AppError::invalid_input("file is required"))?;
+        .ok_or_else(|| AppError::invalid_input("Font file is required"))?;
     let uploaded = shared::decode_uploaded_file_value_with_limit(
         file,
         MAX_FONT_BYTES,
         "Font uploads must be 10 MiB or smaller",
     )?;
-    let filename = uploaded.name.as_str();
-    if filename.is_empty()
-        || filename.trim() != filename
-        || filename.len() > 200
-        || !filename
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        || filename.contains("..")
-        || filename.contains('/')
-        || filename.contains('\\')
-        || Path::new(filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(filename)
-    {
-        return Err(AppError::invalid_input("Invalid font filename"));
-    }
-    let extension = Path::new(filename)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !FONT_EXTS.contains(&extension.as_str()) {
-        return Err(AppError::invalid_input(
-            "Font uploads must use .ttf, .otf, .woff, or .woff2",
-        ));
-    }
-    if !valid_font_signature(&extension, &uploaded.bytes) {
-        return Err(AppError::invalid_input(format!(
-            "Uploaded file signature does not match .{extension}"
-        )));
-    }
-    let root = fonts_root(state)?;
-    let target = root.join(filename);
-    if target.exists() {
-        return Err(AppError::new(
-            "font_upload_conflict",
-            format!("{filename} is already installed"),
-        ));
-    }
-    write_managed_file_atomically(&target, &uploaded.bytes)?;
+    let (filename, ext) = validate_uploaded_font_filename(&uploaded.name)?;
+    validate_font_magic_bytes(ext, &uploaded.bytes)?;
 
-    let fonts = match list_fonts(state) {
-        Ok(fonts) => fonts,
+    let fonts_dir = state.data_dir.join("fonts");
+    let target = {
+        let _guard = GOOGLE_FONT_METADATA_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        fs::create_dir_all(&fonts_dir)?;
+        let target = fonts_dir.join(&filename);
+        if target.exists() || existing_font_filename_ci(&fonts_dir, &filename)?.is_some() {
+            return Err(AppError::new(
+                "font_upload_conflict",
+                format!("Font file '{filename}' already exists"),
+            ));
+        }
+        write_managed_file_atomically(&target, &uploaded.bytes)?;
+        target
+    };
+
+    let installed = match find_listed_font(state, &filename) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            let _ = fs::remove_file(&target);
+            return Err(AppError::new(
+                "font_upload_verification_error",
+                format!("Uploaded font '{filename}' could not be verified after writing"),
+            ));
+        }
         Err(error) => {
             let _ = fs::remove_file(&target);
             return Err(error);
         }
     };
-    let installed = fonts
-        .as_array()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| row.get("filename").and_then(Value::as_str) == Some(filename))
-        })
-        .cloned();
-    let Some(installed) = installed else {
-        let _ = fs::remove_file(&target);
-        return Err(AppError::new(
-            "font_upload_failed",
-            "Uploaded font could not be listed",
-        ));
-    };
+
     Ok(json!({
-        "filename": filename,
-        "family": installed.get("family").cloned().unwrap_or(Value::Null),
-        "url": installed.get("url").cloned().unwrap_or(Value::Null),
-        "files": [installed]
+        "filename": installed["filename"],
+        "family": installed["family"],
+        "url": installed["url"],
+        "files": [installed],
     }))
 }
 
-fn fonts_root(state: &AppState) -> AppResult<std::path::PathBuf> {
-    let path = state.data_dir.join("fonts");
-    fs::create_dir_all(&path)?;
-    Ok(path)
-}
-
-fn list_fonts(state: &AppState) -> AppResult<Value> {
-    let root = fonts_root(state)?;
-    let metadata = read_font_metadata(&root);
-    let mut fonts = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let filename = entry.file_name().to_string_lossy().to_string();
-        let ext = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !FONT_EXTS.contains(&ext.as_str()) {
-            continue;
-        }
-        if is_shadowed_managed_google_single_file(&filename, &metadata) {
-            continue;
-        }
-        let meta = metadata
-            .get(&filename)
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        fonts.push(json!({
-            "filename": filename,
-            "family": meta.get("family").and_then(Value::as_str).map(ToOwned::to_owned).unwrap_or_else(|| font_display_name(&filename)),
-            "url": format!("tauri-api:/fonts/file/{}", percent_encode_component(&filename)),
-            "absolutePath": path.to_string_lossy(),
-            "weight": meta.get("weight").and_then(Value::as_str).unwrap_or_else(|| infer_font_weight(&filename)),
-            "style": meta.get("style").and_then(Value::as_str).unwrap_or_else(|| infer_font_style(&filename)),
-            "unicodeRange": meta.get("unicodeRange").cloned().unwrap_or(Value::Null)
-        }));
-    }
-    fonts.sort_by(|a, b| {
-        let af = a.get("family").and_then(Value::as_str).unwrap_or("");
-        let bf = b.get("family").and_then(Value::as_str).unwrap_or("");
-        af.cmp(bf)
-    });
-    Ok(Value::Array(fonts))
-}
-
-pub(crate) fn font_file_path(state: &AppState, filename: &str) -> AppResult<std::path::PathBuf> {
-    let mut components = std::path::Path::new(filename).components();
-    let is_single_normal = matches!(
-        (components.next(), components.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    );
+pub(crate) fn font_file_path(state: &AppState, filename: &str) -> AppResult<PathBuf> {
+    let filename = filename.trim();
     if filename.is_empty()
         || filename == "."
         || filename == ".."
@@ -186,741 +174,377 @@ pub(crate) fn font_file_path(state: &AppState, filename: &str) -> AppResult<std:
         || filename.contains('\\')
         || filename.contains(':')
         || filename.contains('\0')
-        || !is_single_normal
     {
         return Err(AppError::invalid_input("Invalid font filename"));
     }
-    let root = fonts_root(state)?;
-    let path = root.join(filename);
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !FONT_EXTS.contains(&ext.as_str()) {
-        return Err(AppError::invalid_input("Not a supported font file"));
+
+    let mut components = Path::new(filename).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err(AppError::invalid_input("Invalid font filename")),
     }
-    if !path.exists() {
-        return Err(AppError::not_found("Font file not found"));
+
+    if font_extension(filename).is_none() {
+        return Err(AppError::invalid_input("Unsupported font file type"));
     }
-    let canonical_root = fs::canonicalize(&root)?;
-    let canonical_path = fs::canonicalize(&path)?;
-    if !canonical_path.starts_with(&canonical_root) || !canonical_path.is_file() {
-        return Err(AppError::invalid_input("Invalid font filename"));
+
+    let fonts_dir = state.data_dir.join("fonts");
+    let canonical_dir = fs::canonicalize(&fonts_dir).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => AppError::not_found("Font file was not found"),
+        _ => AppError::from(error),
+    })?;
+    let candidate = fonts_dir.join(filename);
+    if !candidate.exists() {
+        return Err(AppError::not_found("Font file was not found"));
+    }
+    let canonical_path = fs::canonicalize(&candidate).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => AppError::not_found("Font file was not found"),
+        _ => AppError::from(error),
+    })?;
+    if !canonical_path.starts_with(&canonical_dir) || !canonical_path.is_file() {
+        return Err(AppError::not_found("Font file was not found"));
     }
     Ok(canonical_path)
 }
 
-fn font_file(state: &AppState, filename: &str) -> AppResult<Value> {
+fn read_font_file(state: &AppState, filename: &str) -> AppResult<Value> {
     let path = font_file_path(state, filename)?;
-    let ext = path
+    let bytes = fs::read(&path)?;
+    let ext = font_extension(filename)
+        .ok_or_else(|| AppError::invalid_input("Unsupported font file type"))?;
+    let content_type = font_content_type(ext);
+    Ok(json!({
+        "base64": general_purpose::STANDARD.encode(&bytes),
+        "contentType": content_type,
+        "filename": filename.trim(),
+    }))
+}
+
+fn open_fonts_folder(state: &AppState) -> AppResult<Value> {
+    let fonts_dir = state.data_dir.join("fonts");
+    fs::create_dir_all(&fonts_dir)?;
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        return Err(AppError::new(
+            "unsupported_platform",
+            "Opening the fonts folder is not supported on this platform",
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    let spawn_result = std::process::Command::new("explorer")
+        .arg(&fonts_dir)
+        .spawn();
+
+    #[cfg(target_os = "macos")]
+    let spawn_result = std::process::Command::new("open").arg(&fonts_dir).spawn();
+
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
+    let spawn_result = std::process::Command::new("xdg-open")
+        .arg(&fonts_dir)
+        .spawn();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        spawn_result.map_err(|error| {
+            AppError::new(
+                "open_folder_error",
+                format!("Could not open fonts folder: {error}"),
+            )
+        })?;
+        Ok(json!({
+            "ok": true,
+            "path": fonts_dir.to_string_lossy(),
+        }))
+    }
+}
+
+fn list_fonts(state: &AppState) -> AppResult<Value> {
+    let fonts_dir = state.data_dir.join("fonts");
+    if !fonts_dir.exists() {
+        return Ok(Value::Array(Vec::new()));
+    }
+
+    let metadata = load_font_metadata(&fonts_dir);
+    let mut disk_entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&fonts_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(filename) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if font_extension(&filename).is_none() {
+            continue;
+        }
+        disk_entries.push((filename, path));
+    }
+
+    let shadowed_legacy = shadowed_legacy_google_filenames(&disk_entries, &metadata);
+
+    let mut items = Vec::new();
+    for (filename, path) in disk_entries {
+        if shadowed_legacy.contains(&filename.to_ascii_lowercase()) {
+            continue;
+        }
+        let meta = metadata.get(&filename);
+        let family = meta
+            .map(|entry| entry.family.trim())
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| infer_font_family(&filename));
+        let weight = meta
+            .map(|entry| entry.weight.trim())
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| infer_font_weight(&filename).to_string());
+        let style = meta
+            .map(|entry| entry.style.trim())
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| infer_font_style(&filename).to_string());
+        let unicode_range = meta
+            .and_then(|entry| entry.unicode_range.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+
+        items.push((
+            family.to_ascii_lowercase(),
+            family.clone(),
+            filename.clone(),
+            json!({
+                "filename": filename,
+                "family": family,
+                "url": font_api_url(&filename),
+                "absolutePath": path.to_string_lossy(),
+                "weight": weight,
+                "style": style,
+                "unicodeRange": unicode_range,
+            }),
+        ));
+    }
+
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    Ok(Value::Array(
+        items.into_iter().map(|(_, _, _, item)| item).collect(),
+    ))
+}
+
+fn find_listed_font(state: &AppState, filename: &str) -> AppResult<Option<Value>> {
+    let listed = list_fonts(state)?;
+    Ok(listed.as_array().and_then(|items| {
+        items
+            .iter()
+            .find(|item| item.get("filename").and_then(Value::as_str) == Some(filename))
+            .cloned()
+    }))
+}
+
+fn shadowed_legacy_google_filenames(
+    disk_entries: &[(String, PathBuf)],
+    metadata: &BTreeMap<String, FontFileMetadata>,
+) -> HashSet<String> {
+    let mut sharded_families: HashSet<String> = HashSet::new();
+    let mut google_counts_by_family: HashMap<String, usize> = HashMap::new();
+
+    for (filename, _) in disk_entries {
+        let Some(entry) = metadata.get(filename) else {
+            continue;
+        };
+        if !entry.is_google_managed() {
+            continue;
+        }
+        let family_key = entry.family.trim().to_ascii_lowercase();
+        if family_key.is_empty() {
+            continue;
+        }
+        *google_counts_by_family
+            .entry(family_key.clone())
+            .or_default() += 1;
+        if is_sharded_google_font_filename(filename, &entry.family) {
+            sharded_families.insert(entry.family.trim().to_string());
+        }
+    }
+
+    for (filename, _) in disk_entries {
+        let Some(entry) = metadata.get(filename) else {
+            continue;
+        };
+        if !entry.is_google_managed() {
+            continue;
+        }
+        let family_key = entry.family.trim().to_ascii_lowercase();
+        if google_counts_by_family
+            .get(&family_key)
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            sharded_families.insert(entry.family.trim().to_string());
+        }
+    }
+
+    let mut shadowed = HashSet::new();
+    for family in sharded_families {
+        shadowed.insert(legacy_single_google_filename(&family));
+    }
+    shadowed
+}
+
+fn is_sharded_google_font_filename(filename: &str, family: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let slug = google_font_slug(family);
+    let prefix = format!("{slug}-");
+    let Some(rest) = lower
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix(".woff2"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn legacy_single_google_filename(family: &str) -> String {
+    format!("{}.woff2", google_font_slug(family))
+}
+
+fn google_font_slug(family: &str) -> String {
+    family
+        .split_whitespace()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn font_api_url(filename: &str) -> String {
+    format!(
+        "tauri-api:/fonts/file/{}",
+        percent_encode_component(filename)
+    )
+}
+
+fn font_extension(filename: &str) -> Option<&'static str> {
+    let ext = Path::new(filename)
         .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
+        .and_then(|value| value.to_str())?
         .to_ascii_lowercase();
-    let content_type = match ext.as_str() {
+    FONT_EXTS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == ext)
+}
+
+fn font_content_type(ext: &str) -> &'static str {
+    match ext {
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
-    };
-    Ok(json!({
-        "base64": general_purpose::STANDARD.encode(fs::read(path)?),
-        "contentType": content_type,
-        "filename": filename
-    }))
+    }
 }
 
-fn open_fonts_folder(state: &AppState) -> AppResult<Value> {
-    let root = fonts_root(state)?;
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        return Err(AppError::new(
-            "unsupported_platform",
-            "Opening a local folder is not supported on this device. Upload font files instead.",
+fn validate_uploaded_font_filename(raw: &str) -> AppResult<(String, &'static str)> {
+    let filename = raw.trim();
+    if filename.is_empty() || filename.len() > 200 {
+        return Err(AppError::invalid_input(
+            "Font filename must be between 1 and 200 characters",
         ));
     }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&root)
-            .spawn()
-            .map_err(|error| {
-                AppError::new(
-                    "open_folder_failed",
-                    format!("Could not open fonts folder: {error}"),
-                )
-            })?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&root)
-            .spawn()
-            .map_err(|error| {
-                AppError::new(
-                    "open_folder_failed",
-                    format!("Could not open fonts folder: {error}"),
-                )
-            })?;
-    }
-    #[cfg(all(
-        unix,
-        not(any(target_os = "macos", target_os = "android", target_os = "ios"))
-    ))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&root)
-            .spawn()
-            .map_err(|error| {
-                AppError::new(
-                    "open_folder_failed",
-                    format!("Could not open fonts folder: {error}"),
-                )
-            })?;
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Ok(json!({ "ok": true, "path": root.to_string_lossy() }))
-}
-
-async fn download_google_font(state: &AppState, body: Value) -> AppResult<Value> {
-    let family = body
-        .get("family")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::invalid_input("Font family name is required"))?;
-    if family.len() > 100
-        || !family
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ')
+    if filename == "."
+        || filename == ".."
+        || filename.contains("..")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || !filename
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(AppError::invalid_input(
-            "Invalid font family name. Use only letters, numbers, and spaces.",
+            "Font filename may only contain ASCII letters, numbers, dots, underscores, and hyphens",
         ));
     }
-
-    let safe_name = family.replace(' ', "");
-    let _download_guard = GoogleFontDownloadGuard::acquire(&safe_name, family)?;
-
-    download_google_font_inner(state, family, &safe_name).await
-}
-
-#[derive(Debug)]
-struct GoogleFontDownloadGuard {
-    safe_name: String,
-}
-
-impl GoogleFontDownloadGuard {
-    fn acquire(safe_name: &str, family: &str) -> AppResult<Self> {
-        let mut downloading = DOWNLOADING_GOOGLE_FONTS.lock().map_err(|_| {
-            AppError::new("font_download_failed", "Font download lock was poisoned")
-        })?;
-        if !downloading.insert(safe_name.to_string()) {
-            return Err(AppError::new(
-                "font_download_conflict",
-                format!("\"{family}\" is already being downloaded"),
-            ));
-        }
-        Ok(Self {
-            safe_name: safe_name.to_string(),
-        })
+    let mut components = Path::new(filename).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err(AppError::invalid_input("Invalid font filename")),
     }
+    let ext = font_extension(filename).ok_or_else(|| {
+        AppError::invalid_input("Unsupported font file type. Use TTF, OTF, WOFF, or WOFF2.")
+    })?;
+    Ok((filename.to_string(), ext))
 }
 
-impl Drop for GoogleFontDownloadGuard {
-    fn drop(&mut self) {
-        if let Ok(mut downloading) = DOWNLOADING_GOOGLE_FONTS.lock() {
-            downloading.remove(&self.safe_name);
-        }
-    }
-}
-
-async fn download_google_font_inner(
-    state: &AppState,
-    family: &str,
-    safe_name: &str,
-) -> AppResult<Value> {
-    let root = fonts_root(state)?;
-    let faces = fetch_google_font_faces(family).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| AppError::new("font_client_error", error.to_string()))?;
-    let mut downloaded = Vec::new();
-    for (index, face) in faces.iter().enumerate() {
-        let suffix = if faces.len() == 1 {
-            String::new()
-        } else {
-            format!("-{:03}", index + 1)
-        };
-        let filename = format!("{safe_name}-Regular{suffix}.woff2");
-        let response = client
-            .get(face.url.as_str())
-            .send()
-            .await
-            .map_err(|error| AppError::new("font_download_failed", error.to_string()))?;
-        if !response.status().is_success() {
-            return Err(AppError::new(
-                "font_download_failed",
-                format!("Google Fonts returned {}", response.status()),
-            ));
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| AppError::new("font_download_failed", error.to_string()))?;
-        if bytes.len() > MAX_FONT_BYTES || bytes.get(0..4) != Some(b"wOF2") {
-            return Err(AppError::new(
-                "font_download_failed",
-                "Downloaded file was not a valid woff2 font",
-            ));
-        }
-        downloaded.push(DownloadedFontFile {
-            filename,
-            face: face.clone(),
-            bytes: bytes.to_vec(),
-        });
-    }
-    replace_managed_google_font_files(&root, safe_name, family, &downloaded)?;
-    let files = downloaded
-        .iter()
-        .map(|download| {
-            json!({
-                "filename": download.filename,
-                "family": family,
-                "url": format!("tauri-api:/fonts/file/{}", percent_encode_component(&download.filename)),
-                "weight": download.face.weight,
-                "style": download.face.style,
-                "unicodeRange": download.face.unicode_range
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "filename": files.first().and_then(|file| file.get("filename")).cloned().unwrap_or_else(|| json!(format!("{safe_name}-Regular.woff2"))),
-        "family": family,
-        "url": files.first().and_then(|file| file.get("url")).cloned().unwrap_or(Value::Null),
-        "files": files
-    }))
-}
-
-#[derive(Clone)]
-struct FontFace {
-    url: String,
-    weight: String,
-    style: String,
-    unicode_range: Value,
-}
-
-struct DownloadedFontFile {
-    filename: String,
-    face: FontFace,
-    bytes: Vec<u8>,
-}
-
-async fn fetch_google_font_faces(family: &str) -> AppResult<Vec<FontFace>> {
-    let encoded_family = percent_encode_component(family);
-    let css2_url = format!(
-        "https://fonts.googleapis.com/css2?family={}:wght@400&display=swap",
-        encoded_family
-    );
-    let legacy_url = format!(
-        "https://fonts.googleapis.com/css?family={}:400&display=swap",
-        encoded_family
-    );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|error| AppError::new("font_client_error", error.to_string()))?;
-    let css2 = fetch_google_css(&client, &css2_url).await?;
-    let legacy = fetch_google_css(&client, &legacy_url).await?;
-    google_font_faces_from_css_results(family, css2, legacy)
-}
-
-fn google_font_faces_from_css_results(
-    family: &str,
-    css2: GoogleCssResult,
-    legacy: GoogleCssResult,
-) -> AppResult<Vec<FontFace>> {
-    let css2_faces = css2
-        .css
-        .as_deref()
-        .map(parse_google_font_faces)
-        .transpose()?
-        .unwrap_or_default();
-    let legacy_faces = legacy
-        .css
-        .as_deref()
-        .map(parse_google_font_faces)
-        .transpose()?
-        .unwrap_or_default();
-    let faces = if legacy_faces.len() > css2_faces.len() {
-        legacy_faces
-    } else {
-        css2_faces
+fn validate_font_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
+    let valid = match ext {
+        "ttf" => bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) || bytes.starts_with(b"true"),
+        "otf" => bytes.starts_with(b"OTTO"),
+        "woff" => bytes.starts_with(b"wOFF"),
+        "woff2" => bytes.starts_with(b"wOF2"),
+        _ => false,
     };
-    if !faces.is_empty() {
-        return Ok(faces);
-    }
-    if let Some(error) = [
-        css2.request_error.as_deref(),
-        legacy.request_error.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .next()
-    {
-        return Err(AppError::new(
-            "font_lookup_failed",
-            format!("Could not reach Google Fonts. Check your internet connection. {error}"),
-        ));
-    }
-    if !css2.reached_google && !legacy.reached_google {
-        return Err(AppError::new(
-            "font_lookup_failed",
-            "Could not reach Google Fonts. Check your internet connection.",
-        ));
-    }
-    if let Some(status) = [css2.non_success_status, legacy.non_success_status]
-        .into_iter()
-        .flatten()
-        .find(|status| is_retryable_google_status(*status))
-    {
-        return Err(AppError::new(
-            "font_lookup_failed",
-            format!("Google Fonts returned {status}"),
-        ));
-    }
-    Err(AppError::not_found(format!(
-        "Font \"{family}\" not found on Google Fonts, or has no regular (400) weight available"
-    )))
-}
-
-struct GoogleCssResult {
-    css: Option<String>,
-    reached_google: bool,
-    non_success_status: Option<reqwest::StatusCode>,
-    request_error: Option<String>,
-}
-
-async fn fetch_google_css(client: &reqwest::Client, url: &str) -> AppResult<GoogleCssResult> {
-    let response = client
-        .get(url)
-        .header(reqwest::header::USER_AGENT, GOOGLE_FONTS_USER_AGENT)
-        .send()
-        .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => {
-            return Ok(GoogleCssResult {
-                css: None,
-                reached_google: false,
-                non_success_status: None,
-                request_error: Some(error.to_string()),
-            });
-        }
-    };
-    if !response.status().is_success() {
-        return Ok(GoogleCssResult {
-            css: None,
-            reached_google: true,
-            non_success_status: Some(response.status()),
-            request_error: None,
-        });
-    }
-    let text = match response.text().await {
-        Ok(text) => text,
-        Err(error) => {
-            return Ok(GoogleCssResult {
-                css: None,
-                reached_google: true,
-                non_success_status: None,
-                request_error: Some(error.to_string()),
-            });
-        }
-    };
-    Ok(GoogleCssResult {
-        css: Some(text),
-        reached_google: true,
-        non_success_status: None,
-        request_error: None,
-    })
-}
-
-fn is_retryable_google_status(status: reqwest::StatusCode) -> bool {
-    status.is_server_error()
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status == reqwest::StatusCode::REQUEST_TIMEOUT
-}
-
-fn parse_google_font_faces(css: &str) -> AppResult<Vec<FontFace>> {
-    let mut faces = Vec::new();
-    let mut seen = HashSet::new();
-    for block in css.split("@font-face").skip(1) {
-        let Some(start) = block.find('{') else {
-            continue;
-        };
-        let Some(end) = block[start + 1..].find('}') else {
-            continue;
-        };
-        let body = &block[start + 1..start + 1 + end];
-        let Some(url_start) = body.find("https://fonts.gstatic.com/") else {
-            continue;
-        };
-        let url_tail = &body[url_start..];
-        let url_end = url_tail
-            .find(|ch: char| ch == ')' || ch == '"' || ch == '\'' || ch.is_whitespace())
-            .unwrap_or(url_tail.len());
-        let url = url_tail[..url_end].to_string();
-        let weight = css_descriptor(body, "font-weight").unwrap_or_else(|| "400".to_string());
-        let style = css_descriptor(body, "font-style").unwrap_or_else(|| "normal".to_string());
-        let unicode_range = css_descriptor(body, "unicode-range")
-            .map(Value::String)
-            .unwrap_or(Value::Null);
-        let key = format!("{url}|{weight}|{style}|{unicode_range}");
-        if seen.insert(key) {
-            faces.push(FontFace {
-                url,
-                weight,
-                style,
-                unicode_range,
-            });
-        }
-    }
-    Ok(faces)
-}
-
-fn replace_managed_google_font_files(
-    root: &Path,
-    safe_name: &str,
-    family: &str,
-    downloaded: &[DownloadedFontFile],
-) -> AppResult<()> {
-    let _metadata_guard = GOOGLE_FONT_METADATA_LOCK
-        .lock()
-        .map_err(|_| AppError::new("font_download_failed", "Font metadata lock was poisoned"))?;
-    let metadata = read_font_metadata(root);
-    for target in downloaded {
-        if root.join(&target.filename).exists()
-            && metadata
-                .get(&target.filename)
-                .and_then(|meta| meta.get("source"))
-                .and_then(Value::as_str)
-                != Some("google")
-        {
-            return Err(AppError::new(
-                "font_download_conflict",
-                format!("\"{family}\" is already installed"),
-            ));
-        }
-    }
-    if has_downloaded_google_shards(safe_name, downloaded) {
-        reject_ambiguous_legacy_single_file(root, safe_name, family, &metadata)?;
-    }
-    let operation_id = format!("{}-{}", now_millis(), std::process::id(),);
-    let mut temp_files = Vec::new();
-    let mut backups = Vec::new();
-    let mut installed_targets = Vec::new();
-    let result = (|| -> AppResult<()> {
-        for target in downloaded {
-            let temp_filename = format!("{}.{}.tmp", target.filename, operation_id);
-            fs::write(root.join(&temp_filename), &target.bytes)?;
-            temp_files.push(temp_filename);
-        }
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if !entry.path().is_file() {
-                continue;
-            }
-            let filename = entry.file_name().to_string_lossy().to_string();
-            if !is_managed_google_family_file(&filename, safe_name, &metadata) {
-                continue;
-            }
-            let backup_filename = format!("{filename}.{operation_id}.bak");
-            fs::rename(root.join(&filename), root.join(&backup_filename))?;
-            backups.push((filename, backup_filename));
-        }
-        for target in downloaded {
-            let temp_filename = format!("{}.{}.tmp", target.filename, operation_id);
-            fs::rename(root.join(&temp_filename), root.join(&target.filename))?;
-            temp_files.retain(|filename| filename != &temp_filename);
-            installed_targets.push(target.filename.clone());
-        }
-        let mut next_metadata = metadata;
-        for (filename, _) in &backups {
-            next_metadata.remove(filename);
-        }
-        for target in downloaded {
-            next_metadata.insert(
-                target.filename.clone(),
-                json!({
-                    "family": family,
-                    "weight": target.face.weight,
-                    "style": target.face.style,
-                    "unicodeRange": target.face.unicode_range,
-                    "source": "google"
-                }),
-            );
-        }
-        write_font_metadata(root, &next_metadata)?;
-        for (_, backup_filename) in &backups {
-            let _ = fs::remove_file(root.join(backup_filename));
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        for filename in installed_targets {
-            let _ = fs::remove_file(root.join(filename));
-        }
-        for (filename, backup_filename) in backups {
-            let _ = fs::rename(root.join(backup_filename), root.join(filename));
-        }
-        for temp_filename in temp_files {
-            let _ = fs::remove_file(root.join(temp_filename));
-        }
-    }
-    result
-}
-
-fn is_managed_google_family_file(
-    filename: &str,
-    safe_name: &str,
-    metadata: &Map<String, Value>,
-) -> bool {
-    let extension = Path::new(filename)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !FONT_EXTS.contains(&extension.as_str())
-        || !is_legacy_managed_google_filename(filename, safe_name)
-    {
-        return false;
-    }
-    font_metadata_source(metadata, filename) == Some("google")
-}
-
-fn is_shadowed_managed_google_single_file(filename: &str, metadata: &Map<String, Value>) -> bool {
-    let Some(safe_name) = legacy_google_single_safe_name(filename) else {
-        return false;
-    };
-    is_legacy_google_single_filename(filename, &safe_name)
-        && font_metadata_source(metadata, filename) == Some("google")
-        && managed_google_family_has_shards(&safe_name, metadata)
-}
-
-fn reject_ambiguous_legacy_single_file(
-    root: &Path,
-    safe_name: &str,
-    family: &str,
-    metadata: &Map<String, Value>,
-) -> AppResult<()> {
-    let filename = format!("{safe_name}-Regular.woff2");
-    if root.join(&filename).exists() && font_metadata_source(metadata, &filename).is_none() {
-        return Err(AppError::new(
-            "font_download_conflict",
-            format!(
-                "\"{family}\" cannot replace {filename} because the existing file has no Google font metadata"
-            ),
-        ));
+    if !valid {
+        return Err(AppError::invalid_input(format!(
+            "Uploaded file does not match the expected {ext} font format"
+        )));
     }
     Ok(())
 }
 
-fn managed_google_family_has_shards(safe_name: &str, metadata: &Map<String, Value>) -> bool {
-    metadata.iter().any(|(filename, meta)| {
-        meta.get("source").and_then(Value::as_str) == Some("google")
-            && is_legacy_google_shard_filename(filename, safe_name)
-    })
-}
-
-fn has_downloaded_google_shards(safe_name: &str, downloaded: &[DownloadedFontFile]) -> bool {
-    downloaded
-        .iter()
-        .any(|target| is_legacy_google_shard_filename(&target.filename, safe_name))
-}
-
-fn font_metadata_source<'a>(metadata: &'a Map<String, Value>, filename: &str) -> Option<&'a str> {
-    metadata
-        .get(filename)
-        .and_then(|meta| meta.get("source"))
-        .and_then(Value::as_str)
-}
-
-fn is_legacy_managed_google_filename(filename: &str, safe_name: &str) -> bool {
-    legacy_google_regular_suffix(filename, safe_name).is_some()
-}
-
-fn is_legacy_google_single_filename(filename: &str, safe_name: &str) -> bool {
-    legacy_google_regular_suffix(filename, safe_name).as_deref() == Some("")
-}
-
-fn is_legacy_google_shard_filename(filename: &str, safe_name: &str) -> bool {
-    match legacy_google_regular_suffix(filename, safe_name) {
-        Some(suffix) => !suffix.is_empty(),
-        None => false,
-    }
-}
-
-fn legacy_google_regular_suffix(filename: &str, safe_name: &str) -> Option<String> {
+fn infer_font_family(filename: &str) -> String {
     let stem = Path::new(filename)
         .file_stem()
-        .and_then(|stem| stem.to_str())?;
-    let extension = Path::new(filename)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if extension != "woff2" {
-        return None;
-    }
-    let stem = stem.to_ascii_lowercase();
-    let legacy_stem = format!("{safe_name}-Regular").to_ascii_lowercase();
-    if stem == legacy_stem {
-        return Some(String::new());
-    }
-    let suffix = stem.strip_prefix(&format!("{legacy_stem}-"))?;
-    if suffix.len() == 3 && suffix.chars().all(|ch| ch.is_ascii_digit()) {
-        return Some(suffix.to_string());
-    }
-    None
-}
-
-fn legacy_google_single_safe_name(filename: &str) -> Option<String> {
-    let path = Path::new(filename);
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if extension != "woff2" {
-        return None;
-    }
-    let stem = path.file_stem().and_then(|stem| stem.to_str())?;
-    let suffix = "-regular";
-    if !stem.to_ascii_lowercase().ends_with(suffix) {
-        return None;
-    }
-    let safe_name = &stem[..stem.len() - suffix.len()];
-    if safe_name.is_empty() {
-        return None;
-    }
-    Some(safe_name.to_string())
-}
-
-fn css_descriptor(body: &str, key: &str) -> Option<String> {
-    let start = body.find(key)?;
-    let rest = &body[start + key.len()..];
-    let colon = rest.find(':')?;
-    let value = &rest[colon + 1..];
-    let semicolon = value.find(';')?;
-    Some(
-        value[..semicolon]
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_string(),
-    )
-}
-
-fn read_font_metadata(root: &Path) -> Map<String, Value> {
-    let path = root.join("font-metadata.json");
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn write_font_metadata(root: &Path, metadata: &Map<String, Value>) -> AppResult<()> {
-    #[cfg(test)]
-    if let Ok(mut fail_next_root) = FAIL_NEXT_FONT_METADATA_WRITE_ROOT.lock() {
-        if fail_next_root.as_deref() == Some(root) {
-            *fail_next_root = None;
-            return Err(AppError::new(
-                "font_metadata_write_failed",
-                "Injected font metadata write failure",
-            ));
-        }
-    }
-
-    let metadata_path = root.join("font-metadata.json");
-    let temp_path = root.join(format!(
-        "font-metadata.json.{}-{}.tmp",
-        now_millis(),
-        std::process::id()
-    ));
-    let result = (|| -> AppResult<()> {
-        fs::write(&temp_path, serde_json::to_vec_pretty(metadata)?)?;
-        replace_existing_file(&temp_path, &metadata_path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp_path);
-    }
-    result
-}
-
-fn replace_existing_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(temp, target) {
-        Ok(()) => Ok(()),
-        Err(_) if target.exists() => {
-            let backup = target.with_file_name(format!(
-                "{}.{}-{}.bak",
-                target
-                    .file_name()
-                    .map(|value| value.to_string_lossy())
-                    .unwrap_or_else(|| "font-metadata.json".into()),
-                now_millis(),
-                std::process::id()
-            ));
-            fs::rename(target, &backup)?;
-            match fs::rename(temp, target) {
-                Ok(()) => {
-                    let _ = fs::remove_file(backup);
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = fs::rename(&backup, target);
-                    Err(error)
-                }
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn font_display_name(filename: &str) -> String {
-    Path::new(filename)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or(filename)
-        .replace(['-', '_'], " ")
+        .and_then(|value| value.to_str())
+        .unwrap_or(filename);
+    let normalized = stem.replace(['-', '_'], " ");
+    let stripped = normalized
         .split_whitespace()
-        .filter(|part| {
+        .filter(|token| {
             !matches!(
-                part.to_ascii_lowercase().as_str(),
+                token.to_ascii_lowercase().as_str(),
                 "regular" | "bold" | "italic" | "light" | "medium" | "semibold" | "black" | "thin"
             )
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if stripped.is_empty() {
+        normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        stripped
+    }
 }
 
 fn infer_font_weight(filename: &str) -> &'static str {
-    let lower = filename.to_ascii_lowercase();
-    if lower.contains("thin") {
-        "100"
-    } else if lower.contains("light") {
-        "300"
-    } else if lower.contains("medium") {
-        "500"
-    } else if lower.contains("semibold") {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    if stem.contains("semibold") || stem.contains("semi-bold") || stem.contains("semi_bold") {
         "600"
-    } else if lower.contains("bold") {
+    } else if stem.contains("thin") {
+        "100"
+    } else if stem.contains("light") {
+        "300"
+    } else if stem.contains("medium") {
+        "500"
+    } else if stem.contains("bold") {
         "700"
-    } else if lower.contains("black") {
+    } else if stem.contains("black") {
         "900"
     } else {
         "400"
@@ -928,580 +552,920 @@ fn infer_font_weight(filename: &str) -> &'static str {
 }
 
 fn infer_font_style(filename: &str) -> &'static str {
-    if filename.to_ascii_lowercase().contains("italic") {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    if stem.contains("italic") {
         "italic"
     } else {
         "normal"
     }
 }
 
+fn validate_google_font_family(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 {
+        return Err(AppError::invalid_input(
+            "Google Font family name must be between 1 and 100 characters",
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ')
+        || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        return Err(AppError::invalid_input(
+            "Google Font family name may only contain ASCII letters, numbers, and spaces",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn download_google_font(state: &AppState, body: Value) -> AppResult<Value> {
+    let family_raw = body
+        .get("family")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::invalid_input("Google Font family name is required"))?;
+    let family = validate_google_font_family(family_raw)?;
+    let _download_guard = GoogleFontDownloadGuard::acquire(&family)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(GOOGLE_FONTS_TIMEOUT)
+        .user_agent(GOOGLE_FONTS_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| AppError::new("font_download_error", error.to_string()))?;
+
+    let encoded = percent_encode_component(&family);
+    let css2_url =
+        format!("https://fonts.googleapis.com/css2?family={encoded}:wght@400&display=swap");
+    let legacy_url = format!("https://fonts.googleapis.com/css?family={encoded}:400&display=swap");
+
+    let css2_result = fetch_google_css(&client, &css2_url).await;
+    let legacy_result = fetch_google_css(&client, &legacy_url).await;
+
+    let css2_faces = css2_result
+        .as_ref()
+        .map(|css| parse_google_font_faces(css))
+        .unwrap_or_default();
+    let legacy_faces = legacy_result
+        .as_ref()
+        .map(|css| parse_google_font_faces(css))
+        .unwrap_or_default();
+
+    let selected_faces = select_google_font_faces(css2_faces, legacy_faces);
+    if selected_faces.is_empty() {
+        if let (Err(css2_err), Err(_)) = (&css2_result, &legacy_result) {
+            return Err(AppError::new(
+                "font_download_error",
+                format!("Could not fetch Google Font '{family}': {css2_err}"),
+            ));
+        }
+        return Err(AppError::not_found(format!(
+            "Google Font '{family}' was not found or returned no downloadable font files"
+        )));
+    }
+
+    let mut downloaded = Vec::with_capacity(selected_faces.len());
+    for face in selected_faces {
+        let bytes = fetch_google_font_woff2(&client, &face.url).await?;
+        let resolved_family = face
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&family)
+            .to_string();
+        downloaded.push(DownloadedGoogleFontFace {
+            family: resolved_family,
+            weight: face.weight,
+            style: face.style,
+            unicode_range: face.unicode_range,
+            bytes,
+        });
+    }
+
+    install_google_font_faces(state, &family, downloaded, || Ok(()))
+}
+
+async fn fetch_google_css(client: &reqwest::Client, url: &str) -> AppResult<String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| AppError::new("font_download_error", error.to_string()))?;
+    if !response.status().is_success() {
+        return Err(AppError::new(
+            "font_download_error",
+            format!(
+                "Google Fonts CSS request returned HTTP {}",
+                response.status()
+            ),
+        ));
+    }
+    response
+        .text()
+        .await
+        .map_err(|error| AppError::new("font_download_error", error.to_string()))
+}
+
+async fn fetch_google_font_woff2(client: &reqwest::Client, url: &str) -> AppResult<Vec<u8>> {
+    if !is_allowed_google_font_asset_url(url) {
+        return Err(AppError::invalid_input(
+            "Google Font asset URL must point to https://fonts.gstatic.com/",
+        ));
+    }
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| AppError::new("font_download_error", error.to_string()))?;
+    if !response.status().is_success() {
+        return Err(AppError::new(
+            "font_download_error",
+            format!(
+                "Google Font file download returned HTTP {}",
+                response.status()
+            ),
+        ));
+    }
+    if let Some(len) = response.content_length() {
+        if len > MAX_FONT_BYTES as u64 {
+            return Err(AppError::invalid_input(
+                "Downloaded Google Font file must be 10 MiB or smaller",
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| AppError::new("font_download_error", error.to_string()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_FONT_BYTES {
+            return Err(AppError::invalid_input(
+                "Downloaded Google Font file must be 10 MiB or smaller",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    validate_font_magic_bytes("woff2", &bytes)?;
+    Ok(bytes)
+}
+
+fn is_allowed_google_font_asset_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://fonts.gstatic.com/") {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "https" && parsed.host_str() == Some("fonts.gstatic.com")
+}
+
+fn select_google_font_faces(
+    css2_faces: Vec<ParsedGoogleFontFace>,
+    legacy_faces: Vec<ParsedGoogleFontFace>,
+) -> Vec<ParsedGoogleFontFace> {
+    if legacy_faces.len() > css2_faces.len() {
+        legacy_faces
+    } else {
+        css2_faces
+    }
+}
+
+fn parse_google_font_faces(css: &str) -> Vec<ParsedGoogleFontFace> {
+    let cleaned = strip_css_comments(css);
+    let lower = cleaned.to_ascii_lowercase();
+    let mut faces = Vec::new();
+    let mut search_start = 0usize;
+
+    while let Some(rel) = lower[search_start..].find("@font-face") {
+        let marker = search_start + rel + "@font-face".len();
+        let Some(open_rel) = cleaned[marker..].find('{') else {
+            break;
+        };
+        let block_start = marker + open_rel + 1;
+        let Some(close_rel) = cleaned[block_start..].find('}') else {
+            break;
+        };
+        let block_end = block_start + close_rel;
+        let block = &cleaned[block_start..block_end];
+        if let Some(face) = parse_font_face_block(block) {
+            faces.push(face);
+        }
+        search_start = block_end + 1;
+    }
+
+    faces
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        if let Some(end) = after_start.find("*/") {
+            rest = &after_start[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_font_face_block(block: &str) -> Option<ParsedGoogleFontFace> {
+    let mut family: Option<String> = None;
+    let mut weight = default_font_weight();
+    let mut style = default_font_style();
+    let mut unicode_range: Option<String> = None;
+    let mut url: Option<String> = None;
+
+    for declaration in block.split(';') {
+        let Some((raw_prop, raw_val)) = declaration.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match prop.as_str() {
+            "font-family" => {
+                let unquoted = trim_css_quotes(val);
+                if !unquoted.is_empty() {
+                    family = Some(unquoted.to_string());
+                }
+            }
+            "font-weight" => {
+                weight = val.to_string();
+            }
+            "font-style" => {
+                style = val.to_string();
+            }
+            "unicode-range" => {
+                unicode_range = Some(val.to_string());
+            }
+            "src" => {
+                if let Some(extracted) = extract_gstatic_url_from_src(val) {
+                    url = Some(extracted);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let url = url?;
+    Some(ParsedGoogleFontFace {
+        family,
+        url,
+        weight,
+        style,
+        unicode_range,
+    })
+}
+
+fn trim_css_quotes(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn extract_gstatic_url_from_src(src_value: &str) -> Option<String> {
+    let lower = src_value.to_ascii_lowercase();
+    let mut offset = 0usize;
+    let mut fallback: Option<String> = None;
+
+    while let Some(rel) = lower[offset..].find("url(") {
+        let url_start = offset + rel + 4;
+        let Some(close_rel) = src_value[url_start..].find(')') else {
+            break;
+        };
+        let url_end = url_start + close_rel;
+        let candidate = trim_css_quotes(&src_value[url_start..url_end]);
+        offset = url_end + 1;
+
+        if !is_allowed_google_font_asset_url(candidate) {
+            continue;
+        }
+        let trailing = &lower[offset..];
+        let is_woff2 = candidate.to_ascii_lowercase().ends_with(".woff2")
+            || trailing.trim_start().starts_with("format('woff2')")
+            || trailing.trim_start().starts_with("format(\"woff2\")")
+            || trailing.trim_start().starts_with("format(woff2)");
+        if is_woff2 {
+            return Some(candidate.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate.to_string());
+        }
+    }
+
+    fallback
+}
+
+fn install_google_font_faces<F>(
+    state: &AppState,
+    requested_family: &str,
+    faces: Vec<DownloadedGoogleFontFace>,
+    before_metadata_write: F,
+) -> AppResult<Value>
+where
+    F: FnOnce() -> AppResult<()>,
+{
+    if faces.is_empty() {
+        return Err(AppError::not_found(format!(
+            "Google Font '{requested_family}' returned no downloadable font files"
+        )));
+    }
+    for face in &faces {
+        if face.bytes.len() > MAX_FONT_BYTES {
+            return Err(AppError::invalid_input(
+                "Downloaded Google Font file must be 10 MiB or smaller",
+            ));
+        }
+        validate_font_magic_bytes("woff2", &face.bytes)?;
+    }
+
+    let fonts_dir = state.data_dir.join("fonts");
+    let slug = google_font_slug(requested_family);
+    let legacy_single = format!("{slug}.woff2");
+    let planned_files: Vec<(String, DownloadedGoogleFontFace)> = if faces.len() == 1 {
+        let mut iter = faces.into_iter();
+        let face = iter.next().expect("checked non-empty");
+        vec![(legacy_single.clone(), face)]
+    } else {
+        faces
+            .into_iter()
+            .enumerate()
+            .map(|(index, face)| (format!("{slug}-{}.woff2", index + 1), face))
+            .collect()
+    };
+    let planned_names: Vec<String> = planned_files
+        .iter()
+        .map(|(filename, _)| filename.clone())
+        .collect();
+    let planned_name_set: HashSet<String> = planned_names.iter().cloned().collect();
+
+    {
+        let _guard = GOOGLE_FONT_METADATA_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        fs::create_dir_all(&fonts_dir)?;
+
+        let metadata_path = fonts_dir.join(FONT_METADATA_FILENAME);
+        let original_metadata_bytes = match fs::read(&metadata_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let existing_metadata: BTreeMap<String, FontFileMetadata> = match &original_metadata_bytes {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|error| {
+                AppError::new(
+                    "font_metadata_corrupt",
+                    format!("Could not parse {FONT_METADATA_FILENAME}: {error}"),
+                )
+            })?,
+            None => BTreeMap::new(),
+        };
+
+        let managed_for_family: HashSet<String> = existing_metadata
+            .iter()
+            .filter(|(_, entry)| {
+                entry.is_google_managed() && entry.family.eq_ignore_ascii_case(requested_family)
+            })
+            .map(|(filename, _)| filename.clone())
+            .collect();
+        let managed_for_family_ci: HashSet<String> = managed_for_family
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+
+        // Refuse to overwrite non-Google-managed files or ambiguous legacy single files
+        // that do not have Google metadata.
+        for (target_name, _) in &planned_files {
+            if let Some(existing_name) = existing_font_filename_ci(&fonts_dir, target_name)? {
+                if !managed_for_family_ci.contains(&existing_name.to_ascii_lowercase()) {
+                    return Err(AppError::new(
+                        "font_download_conflict",
+                        format!(
+                            "Cannot overwrite existing non-Google-managed font file '{existing_name}'"
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(existing_legacy) = existing_font_filename_ci(&fonts_dir, &legacy_single)? {
+            if !managed_for_family_ci.contains(&existing_legacy.to_ascii_lowercase()) {
+                return Err(AppError::new(
+                    "font_download_conflict",
+                    format!(
+                        "Cannot replace ambiguous legacy font file '{existing_legacy}' without Google font metadata"
+                    ),
+                ));
+            }
+        }
+
+        // Back up all existing files that may be overwritten or deleted so a mid-swap
+        // failure can roll back cleanly.
+        let mut backups: HashMap<String, Vec<u8>> = HashMap::new();
+        for name in managed_for_family.iter().chain(planned_names.iter()) {
+            let path = fonts_dir.join(name);
+            if path.is_file() && !backups.contains_key(name) {
+                backups.insert(name.clone(), fs::read(&path)?);
+            }
+        }
+
+        let mut written_files: Vec<String> = Vec::new();
+        let swap_result: AppResult<()> = (|| {
+            for (filename, face) in &planned_files {
+                write_managed_file_atomically(&fonts_dir.join(filename), &face.bytes)?;
+                written_files.push(filename.clone());
+            }
+
+            let mut next_metadata = existing_metadata;
+            for old_name in &managed_for_family {
+                if !planned_name_set.contains(old_name) {
+                    next_metadata.remove(old_name);
+                }
+            }
+            for (filename, face) in &planned_files {
+                next_metadata.insert(
+                    filename.clone(),
+                    FontFileMetadata {
+                        family: face.family.clone(),
+                        weight: face.weight.clone(),
+                        style: face.style.clone(),
+                        unicode_range: face.unicode_range.clone(),
+                        source: Some("google".to_string()),
+                    },
+                );
+            }
+
+            before_metadata_write()?;
+            let serialized = serde_json::to_vec_pretty(&next_metadata)?;
+            write_managed_file_atomically(&metadata_path, &serialized)?;
+
+            for old_name in &managed_for_family {
+                if planned_name_set.contains(old_name) {
+                    continue;
+                }
+                let old_path = fonts_dir.join(old_name);
+                if let Err(error) = fs::remove_file(&old_path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(error.into());
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = swap_result {
+            for written in &written_files {
+                if !backups.contains_key(written) {
+                    let _ = fs::remove_file(fonts_dir.join(written));
+                }
+            }
+            for (name, bytes) in &backups {
+                let _ = write_managed_file_atomically(&fonts_dir.join(name), bytes);
+            }
+            match &original_metadata_bytes {
+                Some(bytes) => {
+                    let _ = write_managed_file_atomically(&metadata_path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&metadata_path);
+                }
+            }
+            return Err(error);
+        }
+    }
+
+    let listed = list_fonts(state)?;
+    let listed_by_name: HashMap<String, Value> = listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let name = item.get("filename").and_then(Value::as_str)?;
+            Some((name.to_string(), item.clone()))
+        })
+        .collect();
+    let installed_files: Vec<Value> = planned_names
+        .iter()
+        .filter_map(|name| listed_by_name.get(name).cloned())
+        .collect();
+    let primary = installed_files.first().ok_or_else(|| {
+        AppError::new(
+            "font_download_error",
+            format!("Downloaded Google Font '{requested_family}' could not be verified"),
+        )
+    })?;
+
+    Ok(json!({
+        "filename": primary["filename"],
+        "family": primary["family"],
+        "url": primary["url"],
+        "files": installed_files,
+    }))
+}
+
+fn existing_font_filename_ci(fonts_dir: &Path, target: &str) -> AppResult<Option<String>> {
+    let target_lower = target.to_ascii_lowercase();
+    if !fonts_dir.exists() {
+        return Ok(None);
+    }
+    for entry in fs::read_dir(fonts_dir)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name.to_ascii_lowercase() == target_lower {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+fn load_font_metadata(fonts_dir: &Path) -> BTreeMap<String, FontFileMetadata> {
+    let path = fonts_dir.join(FONT_METADATA_FILENAME);
+    let Ok(bytes) = fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    match serde_json::from_slice::<BTreeMap<String, FontFileMetadata>>(&bytes) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            log::warn!("could not parse {}: {error}", path.display());
+            BTreeMap::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TempFontRoot {
-        path: PathBuf,
-    }
-
-    struct TempDataRoot {
-        path: PathBuf,
-    }
-
-    impl TempFontRoot {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "marinara-fonts-{label}-{}-{}",
-                now_millis(),
-                new_id()
-            ));
-            fs::create_dir_all(&path).expect("temp font root should be created");
-            Self { path }
+    fn test_state(label: &str) -> AppState {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("de-koi-fonts-{label}-{nonce}"));
+        if path.exists() {
+            fs::remove_dir_all(&path).expect("stale temp dir should be removable");
         }
+        AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
     }
 
-    impl TempDataRoot {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "de-koi-fonts-data-{label}-{}-{}",
-                now_millis(),
-                new_id()
-            ));
-            fs::create_dir_all(&path).expect("temp data root should be created");
-            Self { path }
-        }
-    }
-
-    impl Drop for TempFontRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    impl Drop for TempDataRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn test_state(label: &str) -> (TempDataRoot, AppState) {
-        let root = TempDataRoot::new(label);
-        let state = AppState::from_data_dir(&root.path, Vec::new())
-            .expect("test app state should initialize");
-        (root, state)
-    }
-
-    fn regular_face() -> FontFace {
-        FontFace {
-            url: "https://fonts.gstatic.com/s/example/v1/example.woff2".to_string(),
-            weight: "400".to_string(),
-            style: "normal".to_string(),
-            unicode_range: Value::Null,
-        }
-    }
-
-    fn downloaded_font(filename: &str, bytes: &[u8]) -> DownloadedFontFile {
-        DownloadedFontFile {
-            filename: filename.to_string(),
-            face: regular_face(),
-            bytes: bytes.to_vec(),
-        }
-    }
-
-    fn listed_font_filenames(fonts: &Value) -> Vec<String> {
-        fonts
-            .as_array()
-            .expect("font list should be an array")
-            .iter()
-            .filter_map(|font| font.get("filename").and_then(Value::as_str))
-            .map(ToOwned::to_owned)
-            .collect()
-    }
-
-    fn google_css_result(
-        css: Option<&str>,
-        reached_google: bool,
-        non_success_status: Option<reqwest::StatusCode>,
-        request_error: Option<&str>,
-    ) -> GoogleCssResult {
-        GoogleCssResult {
-            css: css.map(ToOwned::to_owned),
-            reached_google,
-            non_success_status,
-            request_error: request_error.map(ToOwned::to_owned),
-        }
-    }
-
-    #[test]
-    fn google_font_lookup_keeps_partial_request_error_when_other_endpoint_is_empty() {
-        let result = google_font_faces_from_css_results(
-            "Missing Font",
-            google_css_result(Some("/* no faces */"), true, None, None),
-            google_css_result(None, false, None, Some("connection reset")),
-        );
-        let error = match result {
-            Ok(_) => panic!("partial request failure must not become not found"),
-            Err(error) => error,
-        };
-
-        assert_eq!(error.code, "font_lookup_failed");
-        assert!(
-            error.message.contains("connection reset"),
-            "transport detail should stay visible"
-        );
-    }
-
-    #[test]
-    fn google_font_lookup_accepts_successful_endpoint_despite_other_request_error() {
-        let css = r#"
-            @font-face {
-                font-family: 'Example';
-                font-style: normal;
-                font-weight: 400;
-                src: url(https://fonts.gstatic.com/s/example/v1/example.woff2) format('woff2');
-            }
-        "#;
-
-        let faces = google_font_faces_from_css_results(
-            "Example",
-            google_css_result(Some(css), true, None, None),
-            google_css_result(None, false, None, Some("connection reset")),
-        )
-        .expect("successful endpoint should produce faces");
-
-        assert_eq!(faces.len(), 1);
-        assert_eq!(
-            faces[0].url,
-            "https://fonts.gstatic.com/s/example/v1/example.woff2"
-        );
-    }
-
-    #[test]
-    fn google_font_download_guard_drop_releases_family() {
-        let safe_name = format!("GuardedFont{}", new_id().replace('-', ""));
-        let first =
-            GoogleFontDownloadGuard::acquire(&safe_name, "Guarded Font").expect("first guard");
-        let conflict = GoogleFontDownloadGuard::acquire(&safe_name, "Guarded Font")
-            .expect_err("second guard should conflict");
-        assert_eq!(conflict.code, "font_download_conflict");
-
-        drop(first);
-
-        let second =
-            GoogleFontDownloadGuard::acquire(&safe_name, "Guarded Font").expect("guard released");
-        drop(second);
-    }
-
-    #[test]
-    fn list_fonts_hides_managed_google_single_file_shadowed_by_managed_shards() {
-        let (_root, state) = test_state("list-google-shards");
-        let root = fonts_root(&state).expect("font root should exist");
-        fs::write(root.join("NotoSansJP-Regular.woff2"), b"stale single font")
-            .expect("stale font should be written");
-        fs::write(root.join("NotoSansJP-Regular-001.woff2"), b"managed shard")
-            .expect("managed shard should be written");
-        fs::write(root.join("NotoSansJP-Regular-002.woff2"), b"managed shard")
-            .expect("managed shard should be written");
-        fs::write(root.join("Roboto-Regular.woff2"), b"user font")
-            .expect("user font should be written");
-        fs::write(root.join("Roboto-Regular-001.woff2"), b"managed shard")
-            .expect("managed shard should be written");
-
-        let mut metadata = Map::new();
-        metadata.insert(
-            "NotoSansJP-Regular.woff2".to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "source": "google"
-            }),
-        );
-        metadata.insert(
-            "NotoSansJP-Regular-001.woff2".to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "unicodeRange": "U+0000-00FF",
-                "source": "google"
-            }),
-        );
-        metadata.insert(
-            "NotoSansJP-Regular-002.woff2".to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "unicodeRange": "U+0100-017F",
-                "source": "google"
-            }),
-        );
-        metadata.insert(
-            "Roboto-Regular.woff2".to_string(),
-            json!({
-                "family": "Roboto Custom",
-                "weight": "400",
-                "style": "normal",
-                "source": "user"
-            }),
-        );
-        metadata.insert(
-            "Roboto-Regular-001.woff2".to_string(),
-            json!({
-                "family": "Roboto",
-                "weight": "400",
-                "style": "normal",
-                "source": "google"
-            }),
-        );
-        write_font_metadata(&root, &metadata).expect("metadata should be written");
-
-        let filenames = listed_font_filenames(&list_fonts(&state).expect("fonts should list"));
-
-        assert!(
-            !filenames
-                .iter()
-                .any(|filename| filename == "NotoSansJP-Regular.woff2"),
-            "managed Google single file should be hidden: {filenames:?}"
-        );
-        assert!(
-            filenames
-                .iter()
-                .any(|filename| filename == "NotoSansJP-Regular-001.woff2"),
-            "managed shard should remain visible: {filenames:?}"
-        );
-        assert!(
-            filenames
-                .iter()
-                .any(|filename| filename == "Roboto-Regular.woff2"),
-            "explicit user font should remain visible: {filenames:?}"
-        );
-    }
-
-    #[test]
-    fn list_fonts_keeps_unmetadata_single_file_despite_managed_google_shards() {
-        let (_root, state) = test_state("list-unmetadata-user-single");
-        let root = fonts_root(&state).expect("font root should exist");
-        fs::write(root.join("NotoSansJP-Regular.woff2"), b"user font")
-            .expect("user font should be written");
-        fs::write(root.join("NotoSansJP-Regular-001.woff2"), b"managed shard")
-            .expect("managed shard should be written");
-
-        let mut metadata = Map::new();
-        metadata.insert(
-            "NotoSansJP-Regular-001.woff2".to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "source": "google"
-            }),
-        );
-        write_font_metadata(&root, &metadata).expect("metadata should be written");
-
-        let filenames = listed_font_filenames(&list_fonts(&state).expect("fonts should list"));
-
-        assert!(
-            filenames
-                .iter()
-                .any(|filename| filename == "NotoSansJP-Regular.woff2"),
-            "ambiguous no-metadata single file should remain visible: {filenames:?}"
-        );
-    }
-
-    #[test]
-    fn replace_managed_google_font_files_rejects_non_google_filename_conflict() {
-        let root = TempFontRoot::new("non-google-conflict");
-        let filename = "OpenSans-Regular.woff2";
-        fs::write(root.path.join(filename), b"custom font").expect("custom font should be written");
-
-        let error = replace_managed_google_font_files(
-            &root.path,
-            "OpenSans",
-            "Open Sans",
-            &[downloaded_font(filename, b"new google font")],
-        )
-        .expect_err("custom filename conflict should be rejected");
-
-        assert_eq!(error.code, "font_download_conflict");
-        assert_eq!(
-            fs::read(root.path.join(filename)).expect("custom font should remain"),
-            b"custom font"
-        );
-        assert!(
-            !root.path.join("font-metadata.json").exists(),
-            "metadata should not be created for rejected custom conflict"
-        );
-    }
-
-    #[test]
-    fn replace_managed_google_font_files_removes_stale_single_file_shadowed_by_shards() {
-        let root = TempFontRoot::new("remove-stale-single");
-        let stale = "NotoSansJP-Regular.woff2";
-        let first_shard = "NotoSansJP-Regular-001.woff2";
-        let second_shard = "NotoSansJP-Regular-002.woff2";
-        fs::write(root.path.join(stale), b"stale single font")
-            .expect("stale font should be written");
-        fs::write(root.path.join(first_shard), b"old managed shard")
-            .expect("old shard should be written");
-        let mut metadata = Map::new();
-        metadata.insert(
-            stale.to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "source": "google"
-            }),
-        );
-        metadata.insert(
-            first_shard.to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "unicodeRange": "U+0000-00FF",
-                "source": "google"
-            }),
-        );
-        write_font_metadata(&root.path, &metadata).expect("metadata should be written");
-
-        replace_managed_google_font_files(
-            &root.path,
-            "NotoSansJP",
-            "Noto Sans JP",
-            &[
-                downloaded_font(first_shard, b"new managed shard one"),
-                downloaded_font(second_shard, b"new managed shard two"),
-            ],
-        )
-        .expect("managed replacement should remove stale single file");
-
-        assert!(
-            !root.path.join(stale).exists(),
-            "stale unmetadata single file should be removed"
-        );
-        assert_eq!(
-            fs::read(root.path.join(first_shard)).expect("first shard should exist"),
-            b"new managed shard one"
-        );
-        assert_eq!(
-            fs::read(root.path.join(second_shard)).expect("second shard should exist"),
-            b"new managed shard two"
-        );
-        assert!(
-            !read_font_metadata(&root.path).contains_key(stale),
-            "stale file should not gain metadata"
-        );
-    }
-
-    #[test]
-    fn replace_managed_google_font_files_rejects_unmetadata_single_on_first_sharded_download() {
-        let root = TempFontRoot::new("first-sharded-download");
-        let user_single = "NotoSansJP-Regular.woff2";
-        let first_shard = "NotoSansJP-Regular-001.woff2";
-        let second_shard = "NotoSansJP-Regular-002.woff2";
-        fs::write(root.path.join(user_single), b"user font").expect("user font should be written");
-
-        let error = replace_managed_google_font_files(
-            &root.path,
-            "NotoSansJP",
-            "Noto Sans JP",
-            &[
-                downloaded_font(first_shard, b"new managed shard one"),
-                downloaded_font(second_shard, b"new managed shard two"),
-            ],
-        )
-        .expect_err("first sharded download should reject ambiguous single file");
-
-        assert_eq!(error.code, "font_download_conflict");
-        assert_eq!(
-            fs::read(root.path.join(user_single)).expect("user font should remain"),
-            b"user font"
-        );
-        assert!(
-            !root.path.join(first_shard).exists(),
-            "downloaded shard should not be installed after conflict"
-        );
-    }
-
-    #[test]
-    fn replace_managed_google_font_files_keeps_explicit_user_single_file() {
-        let root = TempFontRoot::new("keep-user-single");
-        let user_single = "NotoSansJP-Regular.woff2";
-        let first_shard = "NotoSansJP-Regular-001.woff2";
-        fs::write(root.path.join(user_single), b"user font").expect("user font should be written");
-        fs::write(root.path.join(first_shard), b"old managed shard")
-            .expect("old shard should be written");
-        let mut metadata = Map::new();
-        metadata.insert(
-            user_single.to_string(),
-            json!({
-                "family": "Noto Sans JP Custom",
-                "weight": "400",
-                "style": "normal",
-                "source": "user"
-            }),
-        );
-        metadata.insert(
-            first_shard.to_string(),
-            json!({
-                "family": "Noto Sans JP",
-                "weight": "400",
-                "style": "normal",
-                "source": "google"
-            }),
-        );
-        write_font_metadata(&root.path, &metadata).expect("metadata should be written");
-
-        replace_managed_google_font_files(
-            &root.path,
-            "NotoSansJP",
-            "Noto Sans JP",
-            &[downloaded_font(first_shard, b"new managed shard")],
-        )
-        .expect("managed replacement should keep user single file");
-
-        assert_eq!(
-            fs::read(root.path.join(user_single)).expect("user font should remain"),
-            b"user font"
-        );
-        assert_eq!(
-            font_metadata_source(&read_font_metadata(&root.path), user_single),
-            Some("user")
-        );
-    }
-
-    #[test]
-    fn replace_managed_google_font_files_restores_prior_file_after_metadata_failure() {
-        let root = TempFontRoot::new("metadata-rollback");
-        let filename = "Roboto-Regular.woff2";
-        fs::write(root.path.join(filename), b"old managed font")
-            .expect("old managed font should be written");
-        fs::write(
-            root.path.join("font-metadata.json"),
-            serde_json::to_vec_pretty(&json!({
-                filename: {
-                    "family": "Roboto",
-                    "weight": "400",
-                    "style": "normal",
-                    "source": "google"
-                }
-            }))
-            .expect("metadata should serialize"),
-        )
-        .expect("old metadata should be written");
-
-        *FAIL_NEXT_FONT_METADATA_WRITE_ROOT
-            .lock()
-            .expect("failure hook lock") = Some(root.path.clone());
-        let error = replace_managed_google_font_files(
-            &root.path,
-            "Roboto",
-            "Roboto",
-            &[downloaded_font(filename, b"new managed font")],
-        )
-        .expect_err("metadata failure should roll back installed font files");
-
-        assert_eq!(error.code, "font_metadata_write_failed");
-        assert_eq!(
-            fs::read(root.path.join(filename)).expect("old managed font should be restored"),
-            b"old managed font"
-        );
-        let metadata = read_font_metadata(&root.path);
-        assert_eq!(
-            metadata
-                .get(filename)
-                .and_then(|entry| entry.get("source"))
-                .and_then(Value::as_str),
-            Some("google")
-        );
-        let leftovers = fs::read_dir(&root.path)
-            .expect("font root should be readable")
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
-            .filter(|name| name.ends_with(".tmp") || name.ends_with(".bak"))
-            .collect::<Vec<_>>();
-        assert!(leftovers.is_empty(), "rollback should clean temp files");
-    }
-
-    fn upload_body(name: &str, bytes: &[u8]) -> Value {
+    fn upload_payload(name: &str, bytes: &[u8]) -> Value {
         json!({
             "file": {
                 "name": name,
-                "type": "application/octet-stream",
+                "type": "font/woff2",
                 "size": bytes.len(),
-                "lastModified": 0,
-                "base64": general_purpose::STANDARD.encode(bytes)
+                "base64": general_purpose::STANDARD.encode(bytes),
             }
         })
     }
 
     #[test]
-    fn upload_accepts_supported_font_signatures() {
-        for (name, bytes) in [
-            ("Example.ttf", b"\x00\x01\x00\x00font".as_slice()),
-            ("Example.otf", b"OTTOfont".as_slice()),
-            ("Example.woff", b"wOFFfont".as_slice()),
-            ("Example.woff2", b"wOF2font".as_slice()),
+    fn upload_font_validates_magic_bytes_filenames_and_conflicts() {
+        let state = test_state("upload");
+
+        // Valid magic signatures for all 4 formats.
+        for (name, header) in [
+            ("Test-Regular.ttf", &b"\x00\x01\x00\x00abcd"[..]),
+            ("True-Bold.ttf", &b"trueabcd"[..]),
+            ("Display-Light.otf", &b"OTTOabcd"[..]),
+            ("Web-Medium.woff", &b"wOFFabcd"[..]),
+            ("Modern-SemiBold.woff2", &b"wOF2abcd"[..]),
         ] {
-            let (_root, state) = test_state(name);
-            let result = upload_font(&state, upload_body(name, bytes))
-                .expect("supported font should upload");
-            assert_eq!(result["filename"], name);
+            let res = upload_font(&state, upload_payload(name, header))
+                .unwrap_or_else(|err| panic!("expected {name} to upload: {err}"));
+            assert_eq!(res["filename"], name);
+            assert_eq!(res["files"].as_array().expect("files array").len(), 1);
             assert_eq!(
-                fs::read(fonts_root(&state).unwrap().join(name)).unwrap(),
-                bytes
+                res["url"],
+                format!("tauri-api:/fonts/file/{}", percent_encode_component(name))
             );
         }
-    }
 
-    #[test]
-    fn upload_rejects_renamed_non_fonts_and_unsafe_names_without_writes() {
-        for (name, bytes) in [
-            ("renamed.ttf", b"plain text".as_slice()),
-            ("font.png", b"\x00\x01\x00\x00font".as_slice()),
-            ("../escape.woff2", b"wOF2font".as_slice()),
-            ("folder\\escape.woff2", b"wOF2font".as_slice()),
-            ("confusable⁄escape.woff2", b"wOF2font".as_slice()),
-            ("café.woff2", b"wOF2font".as_slice()),
-            ("space name.woff2", b"wOF2font".as_slice()),
-            (" leading.woff2", b"wOF2font".as_slice()),
-            ("trailing.woff2 ", b"wOF2font".as_slice()),
+        // Duplicate filename conflict -> font_upload_conflict.
+        let conflict = upload_font(
+            &state,
+            upload_payload("Test-Regular.ttf", b"\x00\x01\x00\x00zz"),
+        )
+        .expect_err("duplicate upload should fail");
+        assert_eq!(conflict.code, "font_upload_conflict");
+
+        // Invalid magic header rejected.
+        let bad_magic = upload_font(&state, upload_payload("Fake.woff2", b"NOTAFONT"))
+            .expect_err("invalid magic bytes should be rejected");
+        assert_eq!(bad_magic.code, "invalid_input");
+
+        // Path traversal and illegal characters rejected.
+        for bad_name in [
+            "../escape.woff2",
+            "sub/dir.woff2",
+            "sub\\dir.woff2",
+            "bad name.woff2",
+            "bad..name.woff2",
+            "unsupported.exe",
         ] {
-            let (_root, state) = test_state("rejected-upload");
-            let error = upload_font(&state, upload_body(name, bytes))
-                .expect_err("unsafe or mismatched font should reject");
-            assert_eq!(error.code, "invalid_input");
-            assert!(fs::read_dir(fonts_root(&state).unwrap())
-                .unwrap()
-                .next()
-                .is_none());
+            let err = upload_font(&state, upload_payload(bad_name, b"wOF2abcd"))
+                .expect_err("invalid font filename should be rejected");
+            assert_eq!(err.code, "invalid_input", "failed for {bad_name}");
         }
+
+        // Oversized upload rejected.
+        let oversized = json!({
+            "file": {
+                "name": "Huge.woff2",
+                "type": "font/woff2",
+                "size": MAX_FONT_BYTES + 1,
+                "base64": general_purpose::STANDARD.encode(b"wOF2abcd"),
+            }
+        });
+        let size_err = upload_font(&state, oversized).expect_err("oversized upload should fail");
+        assert_eq!(size_err.code, "invalid_input");
+        assert!(size_err.message.contains("10 MiB"));
     }
 
     #[test]
-    fn upload_rejects_invalid_base64_and_decoded_files_over_ten_mibibytes() {
-        let (_root, state) = test_state("invalid-upload-data");
-        let invalid = json!({ "file": { "name": "bad.woff2", "size": 4, "base64": "%%%" } });
+    fn font_file_path_enforces_strict_security_checks() {
+        let state = test_state("file-path");
+        let fonts_dir = state.data_dir.join("fonts");
+        fs::create_dir_all(&fonts_dir).expect("fonts dir");
+        let valid_font = fonts_dir.join("Safe-Regular.woff2");
+        fs::write(&valid_font, b"wOF21234").expect("write font");
+        let non_font = fonts_dir.join("notes.txt");
+        fs::write(&non_font, b"hello").expect("write txt");
+
+        let resolved =
+            font_file_path(&state, "Safe-Regular.woff2").expect("valid font file should resolve");
+        assert_eq!(resolved, fs::canonicalize(&valid_font).expect("canonical"));
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside.woff2",
+            "nested/Safe-Regular.woff2",
+            "nested\\Safe-Regular.woff2",
+            "C:Safe-Regular.woff2",
+            "bad\0name.woff2",
+            "notes.txt",
+        ] {
+            let err = font_file_path(&state, bad)
+                .expect_err("unsafe or unsupported filename must be rejected");
+            assert_eq!(
+                err.code, "invalid_input",
+                "expected invalid_input for {bad:?}"
+            );
+        }
+
+        let missing = font_file_path(&state, "Missing.woff2").expect_err("missing font fails");
+        assert_eq!(missing.code, "not_found");
+    }
+
+    #[test]
+    fn parses_google_css_blocks_and_prefers_more_faces_with_css2_tie_break() {
+        let css2 = r#"
+            /* cyrillic */
+            @font-face {
+              font-family: 'Open Sans';
+              font-style: normal;
+              font-weight: 400;
+              src: url(https://fonts.gstatic.com/s/opensans/v40/cyrillic.woff2) format('woff2');
+              unicode-range: U+0301, U+0400-045F;
+            }
+            /* untrusted host must be ignored */
+            @font-face {
+              font-family: 'Open Sans';
+              src: url(https://fonts.gstatic.com.evil.example/bad.woff2) format('woff2');
+            }
+            /* latin */
+            @font-face {
+              font-family: 'Open Sans';
+              font-style: italic;
+              font-weight: 400;
+              src: local('Open Sans'), url("https://fonts.gstatic.com/s/opensans/v40/latin.woff2") format('woff2');
+              unicode-range: U+0000-00FF;
+            }
+        "#;
+        let legacy_two = r#"
+            @font-face {
+              font-family: 'Open Sans';
+              src: url(https://fonts.gstatic.com/s/opensans/legacy/1.woff2) format('woff2');
+            }
+            @font-face {
+              font-family: 'Open Sans';
+              src: url(https://fonts.gstatic.com/s/opensans/legacy/2.woff2) format('woff2');
+            }
+        "#;
+        let legacy_three = r#"
+            @font-face { font-family: 'Open Sans'; src: url(https://fonts.gstatic.com/s/opensans/legacy/1.woff2); }
+            @font-face { font-family: 'Open Sans'; src: url(https://fonts.gstatic.com/s/opensans/legacy/2.woff2); }
+            @font-face { font-family: 'Open Sans'; src: url(https://fonts.gstatic.com/s/opensans/legacy/3.woff2); }
+        "#;
+
+        let parsed_css2 = parse_google_font_faces(css2);
+        assert_eq!(parsed_css2.len(), 2);
+        assert_eq!(parsed_css2[0].family.as_deref(), Some("Open Sans"));
         assert_eq!(
-            upload_font(&state, invalid)
-                .expect_err("invalid base64 should reject")
-                .code,
-            "invalid_input"
+            parsed_css2[0].unicode_range.as_deref(),
+            Some("U+0301, U+0400-045F")
+        );
+        assert_eq!(parsed_css2[1].style, "italic");
+
+        // Tie prefers CSS2.
+        let tie_choice =
+            select_google_font_faces(parsed_css2.clone(), parse_google_font_faces(legacy_two));
+        assert_eq!(tie_choice[0].url, parsed_css2[0].url);
+
+        // Strictly more faces chooses legacy.
+        let legacy_choice =
+            select_google_font_faces(parsed_css2, parse_google_font_faces(legacy_three));
+        assert_eq!(legacy_choice.len(), 3);
+        assert!(legacy_choice[0].url.contains("/legacy/1.woff2"));
+    }
+
+    #[test]
+    fn google_font_install_supports_managed_replacement_rollback_and_conflict_protection() {
+        let state = test_state("google-swap");
+        let fonts_dir = state.data_dir.join("fonts");
+
+        let make_face = |family: &str, range: Option<&str>, tag: &[u8]| DownloadedGoogleFontFace {
+            family: family.to_string(),
+            weight: "400".to_string(),
+            style: "normal".to_string(),
+            unicode_range: range.map(ToOwned::to_owned),
+            bytes: [b"wOF2".as_slice(), tag].concat(),
+        };
+
+        // Initial 2-shard Google Font install.
+        let installed = install_google_font_faces(
+            &state,
+            "Open Sans",
+            vec![
+                make_face("Open Sans", Some("U+0000-00FF"), b"v1-a"),
+                make_face("Open Sans", Some("U+0100-024F"), b"v1-b"),
+            ],
+            || Ok(()),
+        )
+        .expect("initial google font install should succeed");
+        assert_eq!(installed["family"], "Open Sans");
+        assert_eq!(installed["files"].as_array().expect("files").len(), 2);
+        assert!(fonts_dir.join("open-sans-1.woff2").is_file());
+        assert!(fonts_dir.join("open-sans-2.woff2").is_file());
+
+        // Shadowed legacy single file is hidden by list_fonts when sharded Google files exist.
+        fs::write(fonts_dir.join("open-sans.woff2"), b"wOF2legacy").expect("write legacy");
+        let listed = list_fonts(&state).expect("list fonts");
+        let listed_names: Vec<&str> = listed
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|item| item["filename"].as_str())
+            .collect();
+        assert_eq!(listed_names, vec!["open-sans-1.woff2", "open-sans-2.woff2"]);
+
+        // Ambiguous legacy single file without Google metadata causes font_download_conflict.
+        let legacy_conflict = install_google_font_faces(
+            &state,
+            "Open Sans",
+            vec![make_face("Open Sans", Some("U+0000-00FF"), b"v2-a")],
+            || Ok(()),
+        )
+        .expect_err("ambiguous legacy single file without Google metadata must conflict");
+        assert_eq!(legacy_conflict.code, "font_download_conflict");
+        fs::remove_file(fonts_dir.join("open-sans.woff2")).expect("remove legacy");
+
+        // Rollback restores original shards and metadata if metadata write fails.
+        let rollback_err = install_google_font_faces(
+            &state,
+            "Open Sans",
+            vec![
+                make_face("Open Sans", Some("U+0000-00FF"), b"v2-a"),
+                make_face("Open Sans", Some("U+0100-024F"), b"v2-b"),
+                make_face("Open Sans", Some("U+0400-04FF"), b"v2-c"),
+            ],
+            || {
+                Err(AppError::new(
+                    "injected_error",
+                    "simulated metadata write failure",
+                ))
+            },
+        )
+        .expect_err("injected failure should fail swap");
+        assert_eq!(rollback_err.code, "injected_error");
+        assert_eq!(
+            fs::read(fonts_dir.join("open-sans-1.woff2")).expect("read shard 1"),
+            b"wOF2v1-a"
+        );
+        assert_eq!(
+            fs::read(fonts_dir.join("open-sans-2.woff2")).expect("read shard 2"),
+            b"wOF2v1-b"
+        );
+        assert!(
+            !fonts_dir.join("open-sans-3.woff2").exists(),
+            "new shard must be removed on rollback"
         );
 
-        let oversized = vec![0_u8; MAX_FONT_BYTES + 1];
+        // Managed replacement succeeds and removes stale shards when shard count shrinks.
+        let replaced = install_google_font_faces(
+            &state,
+            "Open Sans",
+            vec![make_face("Open Sans", Some("U+0000-00FF"), b"v3-only")],
+            || Ok(()),
+        )
+        .expect("managed replacement should succeed");
+        assert_eq!(replaced["filename"], "open-sans.woff2");
+        assert!(fonts_dir.join("open-sans.woff2").is_file());
+        assert!(!fonts_dir.join("open-sans-1.woff2").exists());
+        assert!(!fonts_dir.join("open-sans-2.woff2").exists());
+
+        // Refuses to overwrite non-Google-managed uploaded file.
+        upload_font(&state, upload_payload("roboto.woff2", b"wOF2user"))
+            .expect("user font upload should succeed");
+        let user_conflict = install_google_font_faces(
+            &state,
+            "Roboto",
+            vec![make_face("Roboto", None, b"google")],
+            || Ok(()),
+        )
+        .expect_err("must not overwrite user-uploaded font");
+        assert_eq!(user_conflict.code, "font_download_conflict");
         assert_eq!(
-            upload_font(&state, upload_body("huge.ttf", &oversized))
-                .expect_err("oversized font should reject")
-                .code,
-            "invalid_input"
+            fs::read(fonts_dir.join("roboto.woff2")).expect("user font untouched"),
+            b"wOF2user"
         );
-        assert!(fs::read_dir(fonts_root(&state).unwrap())
-            .unwrap()
-            .next()
-            .is_none());
+    }
+
+    #[test]
+    fn infers_font_display_name_weight_and_style_and_guards_concurrent_downloads() {
+        assert_eq!(infer_font_family("Open_Sans-Regular.ttf"), "Open Sans");
+        assert_eq!(
+            infer_font_family("Fira-Code_SemiBold-Italic.woff2"),
+            "Fira Code"
+        );
+        assert_eq!(infer_font_family("Noto_Serif-Black.otf"), "Noto Serif");
+
+        assert_eq!(infer_font_weight("Inter-Thin.ttf"), "100");
+        assert_eq!(infer_font_weight("Inter-Light.ttf"), "300");
+        assert_eq!(infer_font_weight("Inter-Regular.ttf"), "400");
+        assert_eq!(infer_font_weight("Inter-Medium.ttf"), "500");
+        assert_eq!(infer_font_weight("Inter-SemiBold.ttf"), "600");
+        assert_eq!(infer_font_weight("Inter-Bold.ttf"), "700");
+        assert_eq!(infer_font_weight("Inter-Black.ttf"), "900");
+
+        assert_eq!(infer_font_style("Inter-BoldItalic.ttf"), "italic");
+        assert_eq!(infer_font_style("Inter-Bold.ttf"), "normal");
+
+        // Concurrent download guard rejects duplicate in-flight family, then releases on drop.
+        {
+            let _guard = GoogleFontDownloadGuard::acquire("JetBrains Mono")
+                .expect("first lock should succeed");
+            let dup = GoogleFontDownloadGuard::acquire("jetbrains mono")
+                .expect_err("duplicate in-flight download should conflict");
+            assert_eq!(dup.code, "font_download_conflict");
+        }
+        let _reacquired = GoogleFontDownloadGuard::acquire("JetBrains Mono")
+            .expect("lock should release after drop");
+    }
+
+    #[tokio::test]
+    async fn fonts_call_handles_get_file_and_unknown_routes() {
+        let state = test_state("routes");
+        upload_font(&state, upload_payload("Cardo-Regular.woff2", b"wOF2cardo"))
+            .expect("upload should succeed");
+
+        let file_res = fonts_call(&state, "GET", &["file", "Cardo-Regular.woff2"], Value::Null)
+            .await
+            .expect("GET file should succeed");
+        assert_eq!(file_res["contentType"], "font/woff2");
+        assert_eq!(file_res["filename"], "Cardo-Regular.woff2");
+        assert_eq!(
+            file_res["base64"],
+            general_purpose::STANDARD.encode(b"wOF2cardo")
+        );
+
+        let err = fonts_call(&state, "DELETE", &["unknown"], Value::Null)
+            .await
+            .expect_err("unknown route should fail");
+        assert_eq!(err.code, "route_not_found");
+        assert_eq!(err.message, "fonts route DELETE /unknown was not found");
     }
 }

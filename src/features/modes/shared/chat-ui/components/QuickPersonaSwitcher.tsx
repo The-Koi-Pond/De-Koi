@@ -1,335 +1,374 @@
-// ──────────────────────────────────────────────
-// Quick Persona Switcher — inline avatar dropdown
-// with persona group support (collapsible folders)
-// ──────────────────────────────────────────────
-import { useState, useRef, useCallback, useEffect, useMemo } from "react";
-import { ChevronDown, ChevronRight, FolderOpen, Folder, UserRound } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, Folder, FolderOpen, UserRound } from "lucide-react";
+
+import { isRecord } from "../../../../../engine/generation/runtime-records";
+import { cn } from "../../../../../shared/lib/utils";
+import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { useChat, useUpdateChat } from "../../../../catalog/chats/index";
 import {
   PersonaAvatarImage,
   usePersona,
   usePersonaGroups,
   usePersonaSummaries,
+  type PersonaSummary,
 } from "../../../../catalog/personas/index";
-import { useUpdateChat, useChat } from "../../../../catalog/chats/index";
-import { useChatStore } from "../../../../../shared/stores/chat.store";
-import { cn } from "../../../../../shared/lib/utils";
 import {
   CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS,
   CHAT_INPUT_ICON_BUTTON_CLASS,
   CHAT_INPUT_ICON_BUTTON_IDLE_CLASS,
 } from "./input-button-styles";
 
-interface Persona {
-  id: string;
-  name: string;
-  avatarPath?: string | null;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  /** JSON-encoded AvatarCrop from the persona row. */
-  avatarCrop?: unknown;
-  comment?: string | null;
-  description?: string | null;
+interface QuickPersonaSwitcherProps {
+  className?: string;
 }
 
-interface PersonaGroupRow {
+interface ResolvedPersonaGroup {
   id: string;
   name: string;
-  description: string;
-  personaIds: string;
+  members: PersonaSummary[];
 }
 
-interface ParsedGroup {
-  id: string;
-  name: string;
-  memberIds: string[];
-  members: Persona[];
+interface FloatingPosition {
+  top: number;
+  left: number;
 }
 
-export function QuickPersonaSwitcher({ className }: { className?: string }) {
-  const [open, setOpen] = useState(false);
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+const MENU_WIDTH_PX = 256;
+const VIEWPORT_MARGIN_PX = 8;
+const MENU_GAP_PX = 4;
+const MAX_COMMENT_LENGTH = 60;
+
+function readPersonaSummary(value: unknown): PersonaSummary | null {
+  if (!isRecord(value) || typeof value.id !== "string" || !value.id) return null;
+  return value as unknown as PersonaSummary;
+}
+
+function getPersonaInitial(persona: Pick<PersonaSummary, "name">): string | null {
+  const trimmed = persona.name?.trim();
+  if (!trimmed) return null;
+  return trimmed.charAt(0).toUpperCase();
+}
+
+function truncateComment(comment: string | null | undefined): string | null {
+  if (!comment) return null;
+  const trimmed = comment.trim();
+  if (!trimmed) return null;
+  return trimmed.length <= MAX_COMMENT_LENGTH ? trimmed : `${trimmed.slice(0, MAX_COMMENT_LENGTH)}…`;
+}
+
+function PersonaAvatarBadge({ persona, sizeClass }: { persona: PersonaSummary; sizeClass: string }) {
+  const initial = getPersonaInitial(persona);
+  return (
+    <span
+      className={cn(
+        "relative flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[var(--muted)] text-[0.6875rem] font-semibold text-[var(--muted-foreground)]",
+        sizeClass,
+      )}
+    >
+      {persona.avatarPath ? (
+        <PersonaAvatarImage persona={persona} alt={persona.name || "Persona"} className="h-full w-full object-cover" />
+      ) : initial ? (
+        <span>{initial}</span>
+      ) : (
+        <UserRound size="0.875rem" aria-hidden="true" />
+      )}
+    </span>
+  );
+}
+
+function PersonaOptionRow({
+  persona,
+  isActive,
+  onSelect,
+}: {
+  persona: PersonaSummary;
+  isActive: boolean;
+  onSelect: (personaId: string) => void;
+}) {
+  const displayName = persona.name?.trim() || "Unnamed persona";
+  const comment = truncateComment(persona.comment);
+
+  return (
+    <button
+      type="button"
+      role="menuitemradio"
+      aria-checked={isActive}
+      onClick={() => onSelect(persona.id)}
+      className={cn(
+        "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--accent)]",
+        isActive ? "bg-[var(--accent)]/60 font-semibold text-[var(--foreground)]" : "text-[var(--foreground)]",
+      )}
+    >
+      <PersonaAvatarBadge persona={persona} sizeClass="h-6 w-6" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{displayName}</span>
+        {comment && (
+          <span className="block truncate text-[0.6875rem] font-normal text-[var(--muted-foreground)]">{comment}</span>
+        )}
+      </span>
+      {isActive && <Check size="0.8125rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />}
+    </button>
+  );
+}
+
+export function QuickPersonaSwitcher({ className }: QuickPersonaSwitcherProps) {
   const activeChatId = useChatStore((s) => s.activeChatId);
+  const [open, setOpen] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const [menuPos, setMenuPos] = useState<FloatingPosition | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
   const { data: chat } = useChat(activeChatId);
-  const activePersonaId = (chat as unknown as Record<string, unknown>)?.personaId as string | null;
-  const { data: activePersonaRecord } = usePersona(activePersonaId, !!activePersonaId);
-  const { data: rawPersonas } = usePersonaSummaries(open);
-  const { data: rawPersonaGroups } = usePersonaGroups(open);
+  const activePersonaId = chat?.personaId ?? null;
+  const { data: rawActivePersona } = usePersona(activePersonaId);
+  const { data: personasData } = usePersonaSummaries(open);
+  const { data: rawGroupsData } = usePersonaGroups(open);
   const updateChat = useUpdateChat();
 
-  const personas = ((rawPersonas ?? []) as Persona[])
-    .slice()
-    .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const activePersona = useMemo(() => readPersonaSummary(rawActivePersona), [rawActivePersona]);
 
-  const activePersona =
-    personas.find((p) => p.id === activePersonaId) ?? (activePersonaRecord as Persona | null) ?? null;
+  const { groups, ungrouped, totalCount } = useMemo(() => {
+    const personas = [...(personasData ?? [])].sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
+    const byId = new Map<string, PersonaSummary>();
+    for (const persona of personas) byId.set(persona.id, persona);
 
-  // Build a map for quick lookups
-  const personaMap = useMemo(() => {
-    const map = new Map<string, Persona>();
-    for (const p of personas) map.set(p.id, p);
-    return map;
-  }, [personas]);
+    const resolvedGroups: ResolvedPersonaGroup[] = [];
+    const groupedIds = new Set<string>();
 
-  // Parse persona groups and resolve members
-  const {
-    groups,
-    groupedPersonaIds: _groupedPersonaIds,
-    ungrouped,
-  } = useMemo(() => {
-    const groupRows = (rawPersonaGroups ?? []) as PersonaGroupRow[];
-    const allGroupedIds = new Set<string>();
-    const parsedGroups: ParsedGroup[] = [];
-
-    for (const g of groupRows) {
-      let memberIds: string[] = [];
-      try {
-        memberIds = Array.isArray(g.personaIds) ? g.personaIds : [];
-      } catch {
-        memberIds = [];
+    for (const rawGroup of rawGroupsData ?? []) {
+      if (!isRecord(rawGroup) || typeof rawGroup.id !== "string" || !rawGroup.id) continue;
+      const groupName = typeof rawGroup.name === "string" ? rawGroup.name : "";
+      const rawIds = Array.isArray(rawGroup.personaIds) ? rawGroup.personaIds : [];
+      const members: PersonaSummary[] = [];
+      const seen = new Set<string>();
+      for (const rawId of rawIds) {
+        if (typeof rawId !== "string" || seen.has(rawId)) continue;
+        const member = byId.get(rawId);
+        if (!member) continue;
+        seen.add(rawId);
+        members.push(member);
       }
-      const members: Persona[] = [];
-      for (const pid of memberIds) {
-        const p = personaMap.get(pid);
-        if (p) {
-          members.push(p);
-          allGroupedIds.add(pid);
-        }
-      }
-      if (members.length > 0) {
-        parsedGroups.push({ id: g.id, name: g.name, memberIds, members });
-      }
+      if (members.length === 0) continue;
+      for (const member of members) groupedIds.add(member.id);
+      resolvedGroups.push({ id: rawGroup.id, name: groupName, members });
     }
 
-    parsedGroups.sort((a, b) => a.name.localeCompare(b.name));
+    resolvedGroups.sort((a, b) => a.name.localeCompare(b.name));
+    const ungroupedPersonas = personas.filter((persona) => !groupedIds.has(persona.id));
 
-    const ungroupedList = personas.filter((p) => !allGroupedIds.has(p.id));
+    return { groups: resolvedGroups, ungrouped: ungroupedPersonas, totalCount: personas.length };
+  }, [personasData, rawGroupsData]);
 
-    return { groups: parsedGroups, groupedPersonaIds: allGroupedIds, ungrouped: ungroupedList };
-  }, [rawPersonaGroups, personaMap, personas]);
-
-  const toggleGroup = useCallback((groupId: string) => {
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupId)) {
-        next.delete(groupId);
-      } else {
-        next.add(groupId);
-      }
-      return next;
-    });
+  const updateMenuPosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const menuEl = menuRef.current;
+    const menuWidth = menuEl?.offsetWidth || MENU_WIDTH_PX;
+    const menuHeight = menuEl?.offsetHeight || 280;
+    const maxLeft = Math.max(VIEWPORT_MARGIN_PX, window.innerWidth - menuWidth - VIEWPORT_MARGIN_PX);
+    const left = Math.min(Math.max(VIEWPORT_MARGIN_PX, rect.left), maxLeft);
+    const preferredTop = rect.top - menuHeight - MENU_GAP_PX;
+    const top = Math.max(
+      VIEWPORT_MARGIN_PX,
+      Math.min(preferredTop, window.innerHeight - menuHeight - VIEWPORT_MARGIN_PX),
+    );
+    setMenuPos({ top, left });
   }, []);
 
-  const handleSwitch = useCallback(
-    (personaId: string | null) => {
-      if (!activeChatId) return;
-      updateChat.mutate({ id: activeChatId, personaId });
-      setOpen(false);
-    },
-    [activeChatId, updateChat],
-  );
+  useLayoutEffect(() => {
+    if (!open) return;
+    updateMenuPosition();
+  }, [open, groups.length, ungrouped.length, expandedGroups, updateMenuPosition]);
 
-  // Close on outside click
   useEffect(() => {
     if (!open) return;
-    const handler = (e: MouseEvent) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(e.target as Node) &&
-        btnRef.current &&
-        !btnRef.current.contains(e.target as Node)
-      ) {
+
+    const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (containerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [open]);
 
-  // Position menu above button
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  useEffect(() => {
-    if (!open || !btnRef.current) return;
-    const rect = btnRef.current.getBoundingClientRect();
-    const inputBox = btnRef.current.closest(".rounded-2xl") as HTMLElement | null;
-    const anchorTop = inputBox ? inputBox.getBoundingClientRect().top : rect.top;
-    requestAnimationFrame(() => {
-      const menuEl = menuRef.current;
-      const menuHeight = menuEl?.offsetHeight || 400;
-      let left = rect.left;
-      if (left + 300 > window.innerWidth) left = window.innerWidth - 308;
-      setPos({ left, top: Math.max(8, anchorTop - menuHeight - 4) });
-    });
-  }, [open, expandedGroups]);
+    const handleViewportChange = () => updateMenuPosition();
+
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", handleViewportChange);
+    window.addEventListener("scroll", handleViewportChange, true);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", handleViewportChange);
+      window.removeEventListener("scroll", handleViewportChange, true);
+    };
+  }, [open, updateMenuPosition]);
 
   if (!activeChatId) return null;
 
-  const renderPersonaRow = (persona: Persona, indented: boolean = false) => {
-    const isActive = persona.id === activePersonaId;
-    return (
-      <button
-        key={persona.id}
-        onClick={() => handleSwitch(persona.id)}
-        className={cn(
-          "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--accent)]",
-          isActive && "text-foreground",
-          indented && "pl-6",
-        )}
-      >
-        {persona.avatarPath ? (
-          <div className="relative h-9 w-9 shrink-0 overflow-hidden rounded-full border border-[var(--border)]">
-            <PersonaAvatarImage persona={persona} alt={persona.name} className="h-full w-full object-cover" />
-          </div>
-        ) : (
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--secondary)] text-xs font-semibold text-[var(--muted-foreground)]">
-            {(persona.name || "?")[0].toUpperCase()}
-          </div>
-        )}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <span className={cn("text-xs font-semibold", isActive && "text-foreground")}>
-            {persona.name || persona.id}
-          </span>
-          {persona.comment && (
-            <span className="truncate text-[0.625rem] leading-tight text-[var(--muted-foreground)]">
-              {persona.comment.length > 60 ? persona.comment.substring(0, 60) + "…" : persona.comment}
-            </span>
-          )}
-        </div>
-        {isActive && <span className="ml-auto shrink-0 text-[0.6875rem]">✓</span>}
-      </button>
-    );
+  const handleSwitch = (personaId: string | null) => {
+    updateChat.mutate({ id: activeChatId, personaId });
+    setOpen(false);
   };
 
+  const toggleGroup = (groupId: string) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
+  const triggerInitial = activePersona ? getPersonaInitial(activePersona) : null;
+
   return (
-    <>
+    <div ref={containerRef} className={cn("relative inline-flex", className)}>
       <button
-        ref={btnRef}
-        onClick={() => setOpen((v) => !v)}
-        title={
-          activePersona
-            ? `${activePersona.name}${activePersona.comment ? " — " + activePersona.comment : ""}`
-            : "Quick Persona Switcher"
-        }
-        aria-label={activePersona ? `Persona: ${activePersona.name}` : "Choose persona"}
+        ref={triggerRef}
+        type="button"
+        title="Quick Persona Switcher"
+        aria-label={activePersona?.name ? `Persona: ${activePersona.name}` : "Choose persona"}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
         className={cn(
           CHAT_INPUT_ICON_BUTTON_CLASS,
-          "relative overflow-hidden border-2 p-0",
-          open
-            ? `${CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS} border-foreground/40`
-            : `${CHAT_INPUT_ICON_BUTTON_IDLE_CLASS} border-transparent hover:border-foreground/30`,
-          className,
+          open || activePersona ? CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS : CHAT_INPUT_ICON_BUTTON_IDLE_CLASS,
         )}
       >
         {activePersona?.avatarPath ? (
-          <PersonaAvatarImage
-            persona={activePersona}
-            alt={activePersona.name}
-            className="h-full w-full rounded-full object-cover"
-          />
+          <span className="h-5 w-5 overflow-hidden rounded-full">
+            <PersonaAvatarImage
+              persona={activePersona}
+              alt={activePersona.name || "Active persona"}
+              className="h-full w-full object-cover"
+            />
+          </span>
+        ) : triggerInitial ? (
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[var(--primary)]/20 text-[0.6875rem] font-semibold text-[var(--primary)]">
+            {triggerInitial}
+          </span>
         ) : (
-          <div className="flex h-full w-full items-center justify-center rounded-full bg-[var(--secondary)] text-[0.75rem] font-semibold text-[var(--muted-foreground)]">
-            {activePersona ? (activePersona.name || "?")[0].toUpperCase() : <UserRound size="1rem" aria-hidden />}
-          </div>
+          <UserRound size="1rem" aria-hidden="true" />
         )}
       </button>
 
       {open && (
         <div
           ref={menuRef}
-          className="fixed z-[9999] flex min-w-[280px] max-w-[340px] max-h-[400px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl"
-          style={pos ? { left: pos.left, top: pos.top } : { visibility: "hidden" as const }}
+          role="menu"
+          aria-label="Quick Persona Switcher"
+          style={menuPos ? { top: menuPos.top, left: menuPos.left } : { visibility: "hidden", top: 0, left: 0 }}
+          className="fixed z-[9999] flex max-h-80 w-64 max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] text-[var(--card-foreground)] shadow-2xl"
         >
-          <div className="flex items-center justify-center border-b border-[var(--border)] px-3 py-2 text-[0.6875rem] font-semibold">
-            Personas
+          <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
+            <span className="text-xs font-semibold text-[var(--foreground)]">Persona</span>
           </div>
-          <div className="overflow-y-auto p-1">
-            {/* None option */}
+
+          <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto p-1.5">
             <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={!activePersonaId}
               onClick={() => handleSwitch(null)}
               className={cn(
-                "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--accent)]",
-                !activePersonaId && "text-foreground",
+                "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--accent)]",
+                !activePersonaId
+                  ? "bg-[var(--accent)]/60 font-semibold text-[var(--foreground)]"
+                  : "text-[var(--foreground)]",
               )}
             >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--secondary)] text-xs font-semibold text-[var(--muted-foreground)]">
-                <UserRound size="1rem" aria-hidden />
-              </div>
-              <div className="flex min-w-0 flex-1 flex-col">
-                <span className={cn("text-xs font-semibold", !activePersonaId && "text-foreground")}>None</span>
-                <span className="text-[0.625rem] text-[var(--muted-foreground)]">No persona selected</span>
-              </div>
-              {!activePersonaId && <span className="ml-auto text-[0.6875rem]">✓</span>}
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--muted)] text-[var(--muted-foreground)]">
+                <UserRound size="0.875rem" aria-hidden="true" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">None</span>
+                <span className="block truncate text-[0.6875rem] font-normal text-[var(--muted-foreground)]">
+                  No persona selected
+                </span>
+              </span>
+              {!activePersonaId && (
+                <Check size="0.8125rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
+              )}
             </button>
 
-            <div className="mx-2 my-1 h-px bg-[var(--border)]" />
+            <div className="my-1 border-t border-[var(--border)]" />
 
-            {/* Groups */}
-            {groups.map((group) => {
-              const isExpanded = expandedGroups.has(group.id);
-              const firstMember = group.members[0];
-              const hasActiveInGroup = group.members.some((p) => p.id === activePersonaId);
-
-              return (
-                <div key={group.id}>
-                  <button
-                    onClick={() => toggleGroup(group.id)}
-                    className={cn(
-                      "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--accent)]",
-                      hasActiveInGroup && "text-foreground",
-                    )}
-                  >
-                    {firstMember?.avatarPath ? (
-                      <div className="relative h-9 w-9 shrink-0 overflow-hidden rounded-full border border-[var(--border)]">
-                        <PersonaAvatarImage
-                          persona={firstMember}
-                          alt={group.name}
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                    ) : (
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--secondary)] text-xs font-semibold text-[var(--muted-foreground)]">
-                        {group.name[0].toUpperCase()}
-                      </div>
-                    )}
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="flex items-center gap-1 text-xs font-semibold">
-                        {isExpanded ? (
-                          <FolderOpen size="0.75rem" className="shrink-0 text-[var(--muted-foreground)]" />
+            {totalCount === 0 ? (
+              <div className="px-2.5 py-4 text-center text-xs text-[var(--muted-foreground)]">No personas found.</div>
+            ) : (
+              <>
+                {groups.map((group) => {
+                  const isExpanded = expandedGroups.has(group.id);
+                  const firstMember = group.members[0];
+                  return (
+                    <div key={group.id} className="flex flex-col gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleGroup(group.id)}
+                        aria-expanded={isExpanded}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+                      >
+                        {firstMember ? (
+                          <PersonaAvatarBadge persona={firstMember} sizeClass="h-6 w-6" />
                         ) : (
-                          <Folder size="0.75rem" className="shrink-0 text-[var(--muted-foreground)]" />
+                          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--muted)] text-[var(--muted-foreground)]">
+                            <UserRound size="0.875rem" aria-hidden="true" />
+                          </span>
                         )}
-                        {group.name} ({group.members.length})
-                      </span>
-                      <span className="text-[0.625rem] text-[var(--muted-foreground)]">
-                        {group.members.length} persona{group.members.length !== 1 ? "s" : ""}
-                      </span>
+                        <span className="shrink-0 text-[var(--muted-foreground)]" aria-hidden="true">
+                          {isExpanded ? <FolderOpen size="0.875rem" /> : <Folder size="0.875rem" />}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-medium">
+                            {group.name} ({group.members.length})
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[var(--muted-foreground)]" aria-hidden="true">
+                          {isExpanded ? <ChevronDown size="0.875rem" /> : <ChevronRight size="0.875rem" />}
+                        </span>
+                      </button>
+
+                      {isExpanded && (
+                        <div className="ml-3 flex flex-col gap-0.5 border-l border-[var(--border)] pl-2">
+                          {group.members.map((member) => (
+                            <PersonaOptionRow
+                              key={member.id}
+                              persona={member}
+                              isActive={member.id === activePersonaId}
+                              onSelect={handleSwitch}
+                            />
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <span className="ml-auto shrink-0 text-[var(--muted-foreground)]">
-                      {isExpanded ? <ChevronDown size="0.875rem" /> : <ChevronRight size="0.875rem" />}
-                    </span>
-                  </button>
+                  );
+                })}
 
-                  {isExpanded && (
-                    <div className="ml-2 border-l border-[var(--border)]/50 pl-1">
-                      {group.members.map((persona) => renderPersonaRow(persona, true))}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
-            {/* Ungrouped personas */}
-            {ungrouped.map((persona) => renderPersonaRow(persona, false))}
-
-            {personas.length === 0 && (
-              <div className="px-3 py-4 text-center text-[0.6875rem] italic text-[var(--muted-foreground)]">
-                No personas found.
-              </div>
+                {ungrouped.map((persona) => (
+                  <PersonaOptionRow
+                    key={persona.id}
+                    persona={persona}
+                    isActive={persona.id === activePersonaId}
+                    onSelect={handleSwitch}
+                  />
+                ))}
+              </>
             )}
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }

@@ -1,430 +1,337 @@
-// ──────────────────────────────────────────────
-// Slash Commands — SillyTavern-style / commands
-// ──────────────────────────────────────────────
-import { llmApi } from "../api/llm-api";
-import { chatMetadataStorageApi, chatTranscriptStorageApi, storageApi } from "../api/storage-api";
-import { spriteApi } from "../api/image-generation-api";
-import { useChatStore } from "../stores/chat.store";
-import { useUIStore } from "../stores/ui.store";
 import { toast } from "sonner";
-import { SUPPORTED_MACROS } from "../../engine/shared/macros/macro-engine";
+import { startRoleplayScene } from "../../engine/modes/roleplay/scene/scene-start";
+import { isActiveSceneChat, SCENE_INSIDE_SCENE_REFUSAL } from "../../engine/modes/roleplay/scene/scene-status";
+import { SUPPORTED_MACROS, type SupportedMacroDefinition } from "../../engine/shared/macros/macro-engine";
 import {
   buildAmendGenerationInstructionMessage,
   buildNarratorInstructionMessage,
   type GenerationGuideSource,
 } from "../../engine/shared/text/generation-guide";
-import type { CreateMessageInput } from "../../engine/contracts/schemas/chat.schema";
-import { startRoleplayScene } from "../../engine/modes/roleplay/scene/scene-start";
-import { isActiveSceneChat, SCENE_INSIDE_SCENE_REFUSAL } from "../../engine/modes/roleplay/scene/scene-status";
+import { isRecord, readString } from "../../engine/shared/value-readers";
+import { spriteApi } from "../api/image-generation-api";
+import { llmApi } from "../api/llm-api";
+import { chatMetadataStorageApi, chatTranscriptStorageApi, storageApi } from "../api/storage-api";
+import { useChatStore } from "../stores/chat.store";
+import { useUIStore } from "../stores/ui.store";
 import { toUserMessage } from "./error-message";
 
-type SlashCommandMessageInput = Pick<CreateMessageInput, "role" | "content" | "characterId">;
+interface SlashCommandResult {
+  handled: boolean;
+  feedback?: string;
+}
 
-export interface SlashCommand {
-  name: string;
-  aliases?: string[];
-  description: string;
-  usage: string;
-  /** If true, command is executed locally and doesn't send to the LLM */
-  local?: boolean;
-  /** Execute the command. Returns a string result, or null if it dispatches an action elsewhere. */
-  execute: (args: string, ctx: SlashCommandContext) => Promise<SlashCommandResult>;
+interface SlashGenerateParams {
+  chatId: string;
+  connectionId?: string | null;
+  userMessage?: string;
+  forCharacterId?: string | null;
+  regenerateMessageId?: string | null;
+  generationGuide?: string | null;
+  generationGuideSource?: GenerationGuideSource | null;
+  impersonate?: boolean;
+  impersonatePresetId?: string | null;
+  impersonateConnectionId?: string | null;
+  impersonateBlockAgents?: boolean;
+  impersonatePromptTemplate?: string | null;
+  onUserMessageAccepted?: () => void;
+  [key: string]: unknown;
 }
 
 export interface SlashCommandContext {
   chatId: string;
-  mode?: "conversation" | "roleplay";
-  /** Trigger an LLM generation (with optional user message) */
-  generate: (params: {
-    chatId: string;
-    connectionId: string | null;
-    userMessage?: string;
-    generationGuide?: string;
-    generationGuideSource?: GenerationGuideSource;
-    regenerateMessageId?: string;
-    impersonate?: boolean;
-    attachments?: { type: string; data: string }[];
-    impersonatePresetId?: string;
-    impersonateConnectionId?: string;
-    impersonateBlockAgents?: boolean;
-    impersonatePromptTemplate?: string;
-    onUserMessageAccepted?: () => void;
-  }) => Promise<boolean | void>;
-  /** Insert a message directly into the chat (no LLM) */
-  createMessage: (data: SlashCommandMessageInput) => void;
-  /** Invalidate chat queries to refresh the UI */
+  mode: string;
+  generate: (params: SlashGenerateParams) => void | Promise<unknown>;
+  createMessage: (data: {
+    role: "user" | "assistant" | "system" | "narrator";
+    content: string;
+    characterId?: string | null;
+  }) => void | Promise<unknown>;
   invalidate: () => void;
-  /** Character names in the current chat */
   characterNames: string[];
-  /** Latest visible assistant message, used by commands that target the current response. */
   latestAssistantMessage?: { id: string; content: string } | null;
-  /** Illustrate an existing assistant response without adding a transcript message. */
-  illustrate?: (params: { forMessageId: string; guidance?: string }) => Promise<boolean | void>;
-  /** Characters available in the current roleplay scene */
+  illustrate?: (input: { forMessageId: string; guidance?: string }) => void | Promise<unknown>;
   characters?: Array<{ id: string; name: string }>;
-  /** Apply a manual sprite expression override */
   setSpriteExpression?: (characterId: string, expression: string) => void | Promise<void>;
 }
 
-interface SlashCommandResult {
-  /** If true, don't send to the LLM / don't do normal send */
-  handled: boolean;
-  /** Optional feedback to show (ephemeral, not persisted) */
-  feedback?: string;
+export interface SlashCommand {
+  name: string;
+  aliases: string[];
+  usage: string;
+  description: string;
+  execute: (args: string, ctx: SlashCommandContext) => Promise<SlashCommandResult>;
 }
 
-// ── Dice roller ────────────────
+const SCENE_ALREADY_ACTIVE_FEEDBACK =
+  "This conversation already has an active scene. Conclude or discard that scene first.";
 
-function parseDice(notation: string): { count: number; sides: number; modifier: number } | null {
-  const match = notation.match(/^(\d+)?d(\d+)([+-]\d+)?$/i);
-  if (!match) return null;
-  return {
-    count: parseInt(match[1] || "1", 10),
-    sides: parseInt(match[2]!, 10),
-    modifier: match[3] ? parseInt(match[3], 10) : 0,
-  };
-}
-
-function rollDice(count: number, sides: number): number[] {
-  const results: number[] = [];
-  for (let i = 0; i < count; i++) {
-    results.push(Math.floor(Math.random() * sides) + 1);
-  }
-  return results;
-}
-
-// ── Reminder parser ────────────────
-
-function parseReminder(input: string): { ms: number; timeStr: string; message: string } | null {
-  const match = input.match(/^((?:\d+[hms])+)\s+(.+)$/is);
-  if (!match) return null;
-
-  const timeRaw = match[1]!;
-  const message = match[2]!.trim();
-  if (!message) return null;
-
-  let ms = 0;
-  const h = timeRaw.match(/(\d+)h/i);
-  const m = timeRaw.match(/(\d+)m/i);
-  const s = timeRaw.match(/(\d+)s/i);
-  if (h) ms += parseInt(h[1]!, 10) * 3_600_000;
-  if (m) ms += parseInt(m[1]!, 10) * 60_000;
-  if (s) ms += parseInt(s[1]!, 10) * 1_000;
-  if (ms === 0) return null;
-
-  const parts: string[] = [];
-  if (h) parts.push(`${h[1]}h`);
-  if (m) parts.push(`${m[1]}m`);
-  if (s) parts.push(`${s[1]}s`);
-
-  return { ms, timeStr: parts.join(""), message };
-}
-
-function buildMacroHelpText(): string {
-  const sections = new Map<string, string[]>();
-
-  for (const macro of SUPPORTED_MACROS) {
-    const lines = sections.get(macro.category) ?? [];
-    lines.push(`${macro.syntax} - ${macro.description}`);
-    sections.set(macro.category, lines);
-  }
-
-  return [
-    "Supported Macros:",
-    "Tip: In group chats, a bracketed block containing character macros like {{char}} and {{description}} repeats once per character.",
-    'Conditional blocks: {{#if character == "Dottore"}}Dottore prompt{{else}}Fallback prompt{{/if}}',
-    "Conditionals support char, character, speaker, user, preset variables, ==, !=, contains, and straight or typographic quotes.",
-    ...Array.from(sections.entries()).flatMap(([category, lines], index) =>
-      index === 0 ? ["", `${category}:`, ...lines] : ["", `${category}:`, ...lines],
-    ),
-    "",
-    "Input Actions:",
-    "{{prompt}} - Open the prompt preview for the current chat without sending a message",
-  ].join("\n");
-}
-
-const MACRO_HELP_TEXT = buildMacroHelpText();
-
-export function buildSlashHelpText(): string {
-  return [
-    "Available Commands:",
-    "",
-    ...SLASH_COMMANDS.map((command) => `${command.usage} - ${command.description}`),
-  ].join("\n");
-}
-
-/** Each command's usage and what it does, for the Help page. */
-export function listSlashCommandHelp(): Array<{ usage: string; description: string }> {
-  return SLASH_COMMANDS.map(({ usage, description }) => ({ usage, description }));
-}
-
-function parseImpersonatePromptArg(args: string): string {
-  let prompt = args.trim();
-  if (!prompt) return "";
-
-  const quote = prompt[0];
-  const closeQuote = quote === "\u201c" ? "\u201d" : quote === "\u2018" ? "\u2019" : quote;
-  if (quote === '"' || quote === "'" || quote === "\u201c" || quote === "\u2018") {
-    prompt = prompt.slice(1);
-    if (prompt.endsWith(closeQuote)) {
-      prompt = prompt.slice(0, -1);
+function parseRecordField(value: unknown): Record<string, unknown> {
+  if (isRecord(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return isRecord(parsed) ? parsed : {};
+    } catch {
+      return {};
     }
   }
-
-  return prompt.trim();
+  return {};
 }
 
-function parseNamedArgs(input: string): Record<string, string> {
-  const values: Record<string, string> = {};
-  const argPattern =
-    /([A-Za-z][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|\u201c([^\u201d]*)\u201d|\u2018([^\u2019]*)\u2019|([^\s]+))/g;
-  let match: RegExpExecArray | null;
-  while ((match = argPattern.exec(input))) {
-    values[match[1]!.toLowerCase()] = (match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? "").trim();
+function stripSurroundingQuotes(value: string): string {
+  const trimmed = value.trim();
+  const pairs: ReadonlyArray<[string, string]> = [
+    ['"', '"'],
+    ["'", "'"],
+    ["\u201c", "\u201d"],
+    ["\u2018", "\u2019"],
+  ];
+  for (const [open, close] of pairs) {
+    if (trimmed.length >= 2 && trimmed.startsWith(open) && trimmed.endsWith(close)) {
+      return trimmed.slice(open.length, trimmed.length - close.length).trim();
+    }
   }
-  return values;
+  return trimmed;
 }
 
-function parseCommandTokens(input: string): Array<{ value: string; quoted: boolean }> {
-  const tokens: Array<{ value: string; quoted: boolean }> = [];
-  const tokenPattern =
-    /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|\u201c([^\u201d\\]*(?:\\.[^\u201d\\]*)*)\u201d|\u2018([^\u2019\\]*(?:\\.[^\u2019\\]*)*)\u2019|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = tokenPattern.exec(input))) {
-    const quoted = match[1] !== undefined || match[2] !== undefined || match[3] !== undefined || match[4] !== undefined;
-    const raw = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? "").trim();
-    if (!raw) continue;
-    tokens.push({ value: raw.replace(/\\(["'\u201c\u201d\u2018\u2019\\])/g, "$1"), quoted });
+function tokenizeQuotedArgs(input: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quoteClose: string | null = null;
+
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index]!;
+    if (quoteClose !== null) {
+      if (ch === "\\" && index + 1 < input.length) {
+        current += input[index + 1]!;
+        index += 1;
+        continue;
+      }
+      if (ch === quoteClose) {
+        quoteClose = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === "\u201c" || ch === "\u2018") {
+      quoteClose = ch === "\u201c" ? "\u201d" : ch === "\u2018" ? "\u2019" : ch;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+
+    current += ch;
+  }
+
+  if (current.length > 0) {
+    tokens.push(current);
   }
   return tokens;
 }
 
-function normalizeLookup(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-function isAllEmoteTarget(value: string): boolean {
-  const normalized = normalizeLookup(value);
-  return normalized === "all" || normalized === "*";
-}
-
-function findSceneCharacter(
-  characters: Array<{ id: string; name: string }>,
-  name: string,
-): { id: string; name: string } | null {
-  const normalized = normalizeLookup(name);
-  if (!normalized) return null;
-  return (
-    characters.find((character) => normalizeLookup(character.name) === normalized) ??
-    characters.find((character) => normalizeLookup(character.name).includes(normalized)) ??
-    null
-  );
-}
-
-async function listSpriteExpressions(characterId: string): Promise<string[]> {
-  try {
-    const sprites = await spriteApi.list<Array<{ expression?: string }>>(characterId);
-    const expressions = sprites
-      .map((sprite) => sprite.expression?.trim())
-      .filter((expression): expression is string => !!expression);
-    return Array.from(new Set(expressions)).sort((a, b) => a.localeCompare(b));
-  } catch {
-    return [];
+function extractSpriteExpressions(response: unknown): string[] {
+  const list = Array.isArray(response)
+    ? response
+    : isRecord(response) && Array.isArray(response.sprites)
+      ? response.sprites
+      : [];
+  const expressions: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const raw =
+      typeof item === "string" ? item : isRecord(item) && typeof item.expression === "string" ? item.expression : "";
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    expressions.push(trimmed);
   }
+  return expressions;
 }
 
-async function setMessagesHidden(messageIds: string[], hidden: boolean) {
-  await Promise.all(
-    messageIds.map((messageId) =>
-      chatTranscriptStorageApi.patchChatMessageExtra(messageId, {
-        hiddenFromAI: hidden,
-        hiddenFromAi: hidden,
-      }),
-    ),
-  );
-}
-
-async function buildEmoteListFeedback(characters: Array<{ id: string; name: string }>): Promise<string> {
-  const rows = await Promise.all(
-    characters.map(async (character) => {
-      const expressions = await listSpriteExpressions(character.id);
-      return `${character.name}: ${expressions.length > 0 ? expressions.join(", ") : "no uploaded expression sprites"}`;
-    }),
-  );
-
-  return [
-    "Available Emotes:",
-    "",
-    ...rows,
-    "",
-    'Use /emote joy, /emote "Character" joy, or /emote "all" joy to switch expressions.',
-  ].join("\n");
-}
-
-function matchSpriteExpression(expressions: string[], requested: string): string | null {
-  const normalized = normalizeLookup(requested);
-  if (!normalized) return null;
-  return (
-    expressions.find((expression) => normalizeLookup(expression) === normalized) ??
-    expressions.find((expression) => normalizeLookup(expression).includes(normalized)) ??
-    null
-  );
-}
-
-// ── Message index parser (for /hide and /unhide) ────────────────
-
-/**
- * Parse a message index expression into a sorted, deduplicated array of
- * 1-indexed positions. Supports: `5`, `3-8`, `2,5,9`, `2-5,8,12-14`.
- * Returns null if the expression is empty or contains invalid tokens.
- */
-function parseMessageIndices(input: string): number[] | null {
+function parseMessagePositions(input: string): number[] | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  const indices = new Set<number>();
-  const parts = trimmed.split(",");
+  const positions = new Set<number>();
+  const segments = trimmed.split(",");
+  for (const rawSegment of segments) {
+    const segment = rawSegment.trim();
+    if (!segment) return null;
 
-  for (const part of parts) {
-    const segment = part.trim();
-    if (!segment) continue;
+    const rangeMatch = segment.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const start = Number.parseInt(rangeMatch[1]!, 10);
+      const end = Number.parseInt(rangeMatch[2]!, 10);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+        return null;
+      }
+      for (let pos = start; pos <= end; pos += 1) {
+        positions.add(pos);
+      }
+      continue;
+    }
 
-    // Range: N-M
-    if (segment.includes("-")) {
-      const [left, right] = segment.split("-", 2);
-      const start = Number.parseInt(left!.trim(), 10);
-      const end = Number.parseInt(right!.trim(), 10);
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < 1) return null;
-      const lo = Math.min(start, end);
-      const hi = Math.max(start, end);
-      for (let i = lo; i <= hi; i++) indices.add(i);
+    if (!/^\d+$/.test(segment)) return null;
+    const pos = Number.parseInt(segment, 10);
+    if (!Number.isInteger(pos) || pos < 1) return null;
+    positions.add(pos);
+  }
+
+  return Array.from(positions).sort((a, b) => a - b);
+}
+
+async function toggleMessagesHidden(
+  args: string,
+  ctx: SlashCommandContext,
+  hide: boolean,
+): Promise<SlashCommandResult> {
+  const verb = hide ? "hide" : "unhide";
+  const positions = parseMessagePositions(args);
+  if (!positions || positions.length === 0) {
+    return {
+      handled: true,
+      feedback: `Usage: /${verb} <message#> or /${verb} <start>-<end> (e.g., /${verb} 5 or /${verb} 2-5,9)`,
+    };
+  }
+
+  const messages = await chatTranscriptStorageApi.listChatMessages<Record<string, unknown>>(ctx.chatId);
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { handled: true, feedback: "There are no messages in this chat." };
+  }
+
+  const outOfRange = positions.filter((pos) => pos > messages.length);
+  if (outOfRange.length > 0) {
+    return {
+      handled: true,
+      feedback: `Message position ${outOfRange[0]} is out of range (this chat has ${messages.length} message${messages.length === 1 ? "" : "s"}).`,
+    };
+  }
+
+  let changedCount = 0;
+  for (const pos of positions) {
+    const message = messages[pos - 1];
+    if (!message || typeof message.id !== "string") continue;
+    const extra = parseRecordField(message.extra);
+    const currentlyHidden = Boolean(extra.hiddenFromAI ?? extra.hiddenFromAi);
+    if (currentlyHidden === hide) continue;
+    await chatTranscriptStorageApi.patchChatMessageExtra(message.id, {
+      hiddenFromAI: hide,
+      hiddenFromAi: hide,
+    });
+    changedCount += 1;
+  }
+
+  if (changedCount === 0) {
+    return {
+      handled: true,
+      feedback: hide ? "Selected messages are already hidden from AI." : "Selected messages are already visible to AI.",
+    };
+  }
+
+  ctx.invalidate();
+  const label = `${changedCount} message${changedCount === 1 ? "" : "s"}`;
+  const summary = hide ? `Hid ${label} from AI context.` : `Restored ${label} to AI context.`;
+  toast.success(summary);
+  return { handled: true, feedback: summary };
+}
+
+function buildMacrosHelpText(): string {
+  const categories = SUPPORTED_MACROS.reduce<Array<[string, SupportedMacroDefinition[]]>>((acc, macro) => {
+    const existing = acc.find(([name]) => name === macro.category);
+    if (existing) {
+      existing[1].push(macro);
     } else {
-      // Single number
-      const n = Number.parseInt(segment, 10);
-      if (!Number.isFinite(n) || n < 1) return null;
-      indices.add(n);
+      acc.push([macro.category, [macro]]);
+    }
+    return acc;
+  }, []);
+
+  const lines: string[] = ["Available Macros:"];
+  for (const [category, items] of categories) {
+    lines.push("", `${category}:`);
+    for (const item of items) {
+      lines.push(`  ${item.syntax} — ${item.description}`);
     }
   }
-
-  return indices.size > 0 ? Array.from(indices).sort((a, b) => a - b) : null;
+  lines.push("", "Input Preview:", "  {{prompt}} — Preview the assembled prompt without sending a message");
+  return lines.join("\n");
 }
 
-/** Safely read a boolean from a message's extra field. */
-function isMessageHidden(msg: { extra?: unknown }): boolean {
-  if (!msg.extra) return false;
-  try {
-    const ex = typeof msg.extra === "string" ? JSON.parse(msg.extra) : msg.extra;
-    return (ex as Record<string, unknown>).hiddenFromAI === true;
-  } catch {
-    return false;
-  }
-}
-
-// ── Roleplay scenes (/scene) ────────────────
-
-const SCENE_TOAST_ICON = "🎬";
-const SCENE_NEEDS_HISTORY =
-  "No conversation history to base a scene on. Provide a description or chat first: /scene <description>";
-const SCENE_OPENING_DID_NOT_START =
-  "Scene created, but its opening could not start. Send a message in the scene to continue.";
-
-/** Why a scene couldn't be planned or created, in the words the user should see. */
-function sceneFailureFeedback(error: unknown): string {
-  const reason = error instanceof Error ? error.message.trim() : "";
-  return toUserMessage(error, { fallback: reason || "The scene couldn't be started. Try again." });
-}
-
-/** Plans and creates a scene from this chat, opens it, and starts its opening reply through the Roleplay writer. */
-async function startSceneFromCommand(args: string, ctx: SlashCommandContext): Promise<SlashCommandResult> {
-  const request = args.trim();
-  const chat = await storageApi.get<unknown>("chats", ctx.chatId);
-  if (isActiveSceneChat(chat)) return { handled: true, feedback: SCENE_INSIDE_SCENE_REFUSAL };
-  if (!request) {
-    const messages = await chatTranscriptStorageApi.listChatMessages<unknown>(ctx.chatId, { limit: 1, fields: ["id"] });
-    if (messages.length === 0) return { handled: true, feedback: SCENE_NEEDS_HISTORY };
-  }
-
-  const toastId = toast.loading("Planning scene...", { icon: SCENE_TOAST_ICON });
-  let started: Awaited<ReturnType<typeof startRoleplayScene>>;
-  try {
-    started = await startRoleplayScene(
-      { storage: storageApi, llm: llmApi },
-      { originChatId: ctx.chatId, request, initiatorCharId: null, connectionId: null },
-      { onPlanned: () => toast.loading("Creating scene...", { id: toastId, icon: SCENE_TOAST_ICON }) },
-    );
-  } catch (error) {
-    toast.dismiss(toastId);
-    return { handled: true, feedback: sceneFailureFeedback(error) };
-  }
-
-  const { scene, openingGenerationGuide } = started;
-  ctx.invalidate();
-  useChatStore.getState().setActiveChatId(scene.chatId);
-  let openingStarted = false;
-  try {
-    const result = await ctx.generate({
-      chatId: scene.chatId,
-      connectionId: null,
-      generationGuide: openingGenerationGuide,
-      generationGuideSource: "narrator",
-    });
-    openingStarted = result !== false;
-  } catch (error) {
-    console.warn("[scene] The new scene's opening reply failed", error);
-  }
-  if (!openingStarted) {
-    toast.dismiss(toastId);
-    return { handled: true, feedback: SCENE_OPENING_DID_NOT_START };
-  }
-  toast.success(`Scene created: ${scene.chatName}`, { id: toastId, icon: SCENE_TOAST_ICON });
-  return { handled: true };
-}
-
-// ── Command definitions ────────────────
-
-const SLASH_COMMANDS: SlashCommand[] = [
+const SLASH_COMMANDS: readonly SlashCommand[] = [
   {
     name: "roll",
     aliases: ["r", "dice"],
-    description: "Roll dice (e.g. 2d6, 1d20+5)",
-    usage: "/roll <notation>",
-    local: true,
-    async execute(args, ctx) {
+    usage: "/roll [XdY+Z]",
+    description: "Roll dice (default: 1d20)",
+    execute: async (args, ctx) => {
       const notation = args.trim() || "1d20";
-      const parsed = parseDice(notation);
-      if (!parsed) return { handled: true, feedback: `Invalid dice notation: ${notation}` };
-      const rolls = rollDice(parsed.count, parsed.sides);
-      const sum = rolls.reduce((a, b) => a + b, 0) + parsed.modifier;
-      const modStr = parsed.modifier > 0 ? `+${parsed.modifier}` : parsed.modifier < 0 ? `${parsed.modifier}` : "";
-      const detail = parsed.count > 1 ? ` [${rolls.join(", ")}]${modStr}` : modStr ? ` (${rolls[0]}${modStr})` : "";
-      const text = `🎲 **${notation}** → **${sum}**${detail}`;
-      ctx.createMessage({ role: "narrator", content: text });
+      const match = notation.match(/^(\d+)?d(\d+)([+-]\d+)?$/i);
+      if (!match) {
+        return { handled: true, feedback: "Invalid dice notation. Examples: /roll 1d20, /roll 2d6+3" };
+      }
+
+      const count = match[1] ? Number.parseInt(match[1], 10) : 1;
+      const sides = Number.parseInt(match[2]!, 10);
+      const modifier = match[3] ? Number.parseInt(match[3], 10) : 0;
+
+      if (count < 1 || count > 100 || sides < 1 || sides > 10_000) {
+        return { handled: true, feedback: "Dice count must be 1–100 and sides must be 1–10000." };
+      }
+
+      const rolls: number[] = [];
+      let total = modifier;
+      for (let index = 0; index < count; index += 1) {
+        const value = Math.floor(Math.random() * sides) + 1;
+        rolls.push(value);
+        total += value;
+      }
+
+      const modifierText = modifier > 0 ? ` + ${modifier}` : modifier < 0 ? ` - ${Math.abs(modifier)}` : "";
+      const detail = count > 1 || modifier !== 0 ? ` (${rolls.join(" + ")}${modifierText})` : "";
+      await ctx.createMessage({
+        role: "narrator",
+        content: `🎲 **${notation}** → **${total}**${detail}`,
+      });
       return { handled: true };
     },
   },
   {
     name: "sys",
     aliases: ["system"],
-    description: "Insert a system message",
     usage: "/sys <message>",
-    local: true,
-    async execute(args, ctx) {
-      if (!args.trim()) return { handled: true, feedback: "Usage: /sys <message text>" };
-      ctx.createMessage({ role: "system", content: args.trim() });
+    description: "Insert a system message into the chat",
+    execute: async (args, ctx) => {
+      const content = args.trim();
+      if (!content) {
+        return { handled: true, feedback: "Usage: /sys <message>" };
+      }
+      await ctx.createMessage({ role: "system", content });
       return { handled: true };
     },
   },
   {
     name: "guided",
     aliases: ["narrator", "narrate", "nar"],
-    description: "Steer the narrative — the AI will narrate events in the direction you describe",
     usage: "/guided <direction>",
-    async execute(args, ctx) {
-      if (!args.trim()) return { handled: true, feedback: "Usage: /guided <direction to steer the narrative>" };
+    description: "Steer the next generated response with narrator direction",
+    execute: async (args, ctx) => {
+      const direction = args.trim();
+      if (!direction) {
+        return { handled: true, feedback: "Usage: /guided <direction>" };
+      }
       await ctx.generate({
         chatId: ctx.chatId,
         connectionId: null,
-        generationGuide: buildNarratorInstructionMessage(args),
+        generationGuide: buildNarratorInstructionMessage(direction),
         generationGuideSource: "narrator",
       });
       return { handled: true };
@@ -433,40 +340,99 @@ const SLASH_COMMANDS: SlashCommand[] = [
   {
     name: "scene",
     aliases: ["rp"],
-    description: "Start a roleplay scene branching from this conversation",
     usage: "/scene [description]",
-    local: true,
-    execute: startSceneFromCommand,
+    description: "Start a linked roleplay scene from this chat",
+    execute: async (args, ctx) => {
+      const chat = await storageApi.get<Record<string, unknown>>("chats", ctx.chatId);
+      if (isActiveSceneChat(chat)) {
+        return { handled: true, feedback: SCENE_INSIDE_SCENE_REFUSAL };
+      }
+      const metadata = parseRecordField(chat?.metadata);
+      if (readString(metadata.activeSceneChatId).trim()) {
+        return { handled: true, feedback: SCENE_ALREADY_ACTIVE_FEEDBACK };
+      }
+
+      const request = args.trim();
+      if (!request) {
+        const messages = await chatTranscriptStorageApi.listChatMessages<Record<string, unknown>>(ctx.chatId);
+        if (!Array.isArray(messages) || messages.length === 0) {
+          return {
+            handled: true,
+            feedback:
+              "No conversation history to base a scene on. Provide a description or chat first: /scene <description>",
+          };
+        }
+      }
+
+      const toastId = toast.loading("Planning scene...", { icon: "🎬" });
+      let started: Awaited<ReturnType<typeof startRoleplayScene>>;
+      try {
+        started = await startRoleplayScene(
+          { storage: storageApi, llm: llmApi },
+          {
+            originChatId: ctx.chatId,
+            request,
+            initiatorCharId: null,
+            connectionId: null,
+          },
+          {
+            onPlanned: () => {
+              toast.loading("Creating scene...", { id: toastId, icon: "🎬" });
+            },
+          },
+        );
+      } catch (error) {
+        toast.dismiss(toastId);
+        return {
+          handled: true,
+          feedback: toUserMessage(error, { fallback: "Couldn't start the scene. Try again." }),
+        };
+      }
+
+      toast.success(`Scene created: ${started.scene.chatName}`, { id: toastId, icon: "🎬" });
+      ctx.invalidate();
+      useChatStore.getState().setActiveChatId(started.scene.chatId);
+
+      let openingStarted = false;
+      try {
+        const generated = await ctx.generate({
+          chatId: started.scene.chatId,
+          connectionId: null,
+          generationGuide: started.openingGenerationGuide,
+          generationGuideSource: "narrator",
+        });
+        openingStarted = generated !== false;
+      } catch {
+        openingStarted = false;
+      }
+
+      if (!openingStarted) {
+        return {
+          handled: true,
+          feedback: "Scene created, but its opening could not start. Send a message in the scene to continue.",
+        };
+      }
+      return { handled: true };
+    },
   },
   {
     name: "amend",
     aliases: ["revise"],
-    description: "Revise the latest AI response as a new swipe",
-    usage: "/amend <revision instruction>",
-    async execute(args, ctx) {
+    usage: "/amend <instruction>",
+    description: "Revise the latest assistant response with instructions",
+    execute: async (args, ctx) => {
       const instruction = args.trim();
       if (!instruction) {
-        return {
-          handled: true,
-          feedback: "Usage: /amend <what should change in the latest AI response>",
-        };
+        return { handled: true, feedback: "Usage: /amend <instruction>" };
       }
-
-      const target = ctx.latestAssistantMessage;
-      const messageId = target?.id?.trim() ?? "";
-      const previousResponse = target?.content?.trim() ?? "";
-      if (!messageId || !previousResponse) {
-        return {
-          handled: true,
-          feedback: "There is no assistant response to amend yet.",
-        };
+      if (!ctx.latestAssistantMessage) {
+        return { handled: true, feedback: "There is no assistant response to amend yet." };
       }
-
       await ctx.generate({
         chatId: ctx.chatId,
         connectionId: null,
-        regenerateMessageId: messageId,
-        generationGuide: buildAmendGenerationInstructionMessage(instruction, previousResponse),
+        regenerateMessageId: ctx.latestAssistantMessage.id,
+        generationGuide: buildAmendGenerationInstructionMessage(instruction, ctx.latestAssistantMessage.content),
         generationGuideSource: "amend",
       });
       return { handled: true };
@@ -474,29 +440,30 @@ const SLASH_COMMANDS: SlashCommand[] = [
   },
   {
     name: "illustrate",
-    description: "Illustrate the latest scene with optional private art direction",
+    aliases: [],
     usage: "/illustrate [guidance]",
-    async execute(args, ctx) {
-      const target = ctx.latestAssistantMessage;
-      const forMessageId = target?.id?.trim() ?? "";
-      if (!forMessageId || !target?.content?.trim()) {
+    description: "Generate an illustration for the latest assistant scene",
+    execute: async (args, ctx) => {
+      if (!ctx.latestAssistantMessage) {
         return { handled: true, feedback: "There is no assistant scene to illustrate yet." };
       }
       if (!ctx.illustrate) {
         return { handled: true, feedback: "Illustration is not available in this chat." };
       }
-
       const guidance = args.trim();
-      await ctx.illustrate({ forMessageId, ...(guidance ? { guidance } : {}) });
+      await ctx.illustrate({
+        forMessageId: ctx.latestAssistantMessage.id,
+        ...(guidance ? { guidance } : {}),
+      });
       return { handled: true };
     },
   },
   {
     name: "continue",
     aliases: ["cont"],
-    description: "Continue the AI response without sending a message",
     usage: "/continue",
-    async execute(_args, ctx) {
+    description: "Continue generating the conversation",
+    execute: async (_args, ctx) => {
       await ctx.generate({ chatId: ctx.chatId, connectionId: null });
       return { handled: true };
     },
@@ -504,19 +471,26 @@ const SLASH_COMMANDS: SlashCommand[] = [
   {
     name: "as",
     aliases: ["respond"],
-    description: "Generate a response as a specific character",
-    usage: "/as <character name>",
-    async execute(args, ctx) {
-      const name = args.trim();
-      if (!name) return { handled: true, feedback: "Usage: /as <character name>" };
-      const match = ctx.characterNames.find((n) => n.toLowerCase() === name.toLowerCase());
+    usage: "/as <character>",
+    description: "Prompt a specific character to respond",
+    execute: async (args, ctx) => {
+      const query = args.trim();
+      if (!query) {
+        return { handled: true, feedback: "Usage: /as <character>" };
+      }
+      const lower = query.toLowerCase();
+      const match =
+        ctx.characterNames.find((name) => name.toLowerCase() === lower) ??
+        ctx.characterNames.find((name) => name.toLowerCase().startsWith(lower));
       if (!match) {
         return {
           handled: true,
-          feedback: `Character "${name}" not found. Available: ${ctx.characterNames.join(", ")}`,
+          feedback:
+            ctx.characterNames.length > 0
+              ? `Character "${query}" not found. Available: ${ctx.characterNames.join(", ")}`
+              : `Character "${query}" not found in this chat.`,
         };
       }
-      // Inject instruction to respond as the specific character
       await ctx.generate({
         chatId: ctx.chatId,
         connectionId: null,
@@ -528,172 +502,143 @@ const SLASH_COMMANDS: SlashCommand[] = [
   {
     name: "emote",
     aliases: ["emotion", "sprite"],
-    description: "List or switch roleplay sprite expressions",
-    usage: '/emote [expression] | /emote "Character" <expression>',
-    local: true,
-    async execute(args, ctx) {
-      const sceneCharacters = ctx.characters ?? [];
-      if (sceneCharacters.length === 0) {
-        return {
-          handled: true,
-          feedback: "No roleplay characters are available for /emote in this chat.",
-        };
+    usage: '/emote [character|"all"] <expression>',
+    description: "Set a character's sprite expression or list available emotes",
+    execute: async (args, ctx) => {
+      const characters = ctx.characters ?? [];
+      if (characters.length === 0) {
+        return { handled: true, feedback: "No characters available for sprite expressions in this chat." };
       }
 
-      const namedArgs = parseNamedArgs(args);
-      let requestedName = namedArgs.name ?? namedArgs.character ?? "";
-      let requestedExpression = namedArgs.expression ?? namedArgs.emotion ?? namedArgs.sprite ?? "";
-      let applyToAll = false;
+      const tokens = tokenizeQuotedArgs(args.trim());
+      let targetName: string | null = null;
+      let targetExpression: string | null = null;
+      const positional: string[] = [];
 
-      if (!args.trim() || (!requestedExpression && !requestedName)) {
-        const tokens = parseCommandTokens(args);
-        if (tokens.length === 0) {
-          return { handled: true, feedback: await buildEmoteListFeedback(sceneCharacters) };
-        }
-
-        if (tokens.length === 1) {
-          const token = tokens[0]!;
-          if (isAllEmoteTarget(token.value)) {
-            return { handled: true, feedback: await buildEmoteListFeedback(sceneCharacters) };
+      for (const token of tokens) {
+        const eqIndex = token.indexOf("=");
+        if (eqIndex > 0) {
+          const key = token.slice(0, eqIndex).trim().toLowerCase();
+          const val = stripSurroundingQuotes(token.slice(eqIndex + 1));
+          if (key === "name" || key === "character") {
+            targetName = val;
+            continue;
           }
-
-          const quotedTarget = token.quoted ? findSceneCharacter(sceneCharacters, token.value) : null;
-          if (quotedTarget) {
-            requestedName = token.value;
-          } else if (sceneCharacters.length === 1) {
-            requestedExpression = token.value;
-          } else {
-            requestedExpression = token.value;
-            applyToAll = true;
-          }
-        } else {
-          const [targetToken, ...expressionTokens] = tokens;
-          requestedExpression = expressionTokens
-            .map((token) => token.value)
-            .join(" ")
-            .trim();
-          if (targetToken && isAllEmoteTarget(targetToken.value)) {
-            applyToAll = true;
-          } else {
-            requestedName = targetToken?.value ?? "";
+          if (key === "expression" || key === "emotion" || key === "sprite") {
+            targetExpression = val;
+            continue;
           }
         }
+        positional.push(token);
       }
 
-      if (requestedName && isAllEmoteTarget(requestedName)) {
-        requestedName = "";
-        applyToAll = true;
+      if (!targetName && !targetExpression) {
+        if (positional.length === 1) {
+          targetExpression = positional[0]!;
+        } else if (positional.length >= 2) {
+          targetName = positional[0]!;
+          targetExpression = positional.slice(1).join(" ");
+        }
+      } else if (!targetExpression && positional.length > 0) {
+        targetExpression = positional.join(" ");
+      } else if (!targetName && positional.length > 0) {
+        targetName = positional.join(" ");
       }
 
-      if (applyToAll) {
-        if (!requestedExpression) {
-          return { handled: true, feedback: await buildEmoteListFeedback(sceneCharacters) };
-        }
-        if (!ctx.setSpriteExpression) {
+      const isListRequest =
+        !targetExpression ||
+        targetExpression.toLowerCase() === "list" ||
+        targetExpression.toLowerCase() === "help" ||
+        targetExpression === "?";
+
+      let targets: Array<{ id: string; name: string }>;
+      if (!targetName) {
+        targets = isListRequest ? characters : [characters[0]!];
+      } else if (targetName.toLowerCase() === "all" || targetName === "*") {
+        targets = characters;
+      } else {
+        const lowerTarget = targetName.toLowerCase();
+        const found =
+          characters.find((c) => c.name.toLowerCase() === lowerTarget) ??
+          characters.find((c) => c.name.toLowerCase().includes(lowerTarget));
+        if (!found) {
           return {
             handled: true,
-            feedback: "Sprite switching is only available in roleplay chats with sprites enabled.",
+            feedback: `Character "${targetName}" not found. Available: ${characters.map((c) => c.name).join(", ")}`,
           };
         }
+        targets = [found];
+      }
 
-        const matches = await Promise.all(
-          sceneCharacters.map(async (character) => {
-            const availableExpressions = await listSpriteExpressions(character.id);
-            return {
-              character,
-              expression: matchSpriteExpression(availableExpressions, requestedExpression),
-            };
-          }),
-        );
-        const missing = matches.filter((entry) => !entry.expression);
-        if (missing.length > 0) {
-          return {
-            handled: true,
-            feedback: `Expression "${requestedExpression}" is not available for all characters. Missing: ${missing
-              .map((entry) => entry.character.name)
-              .join(", ")}.`,
-          };
+      if (isListRequest || !targetExpression) {
+        const lines: string[] = ["Available emotes:"];
+        for (const character of targets) {
+          const expressions = extractSpriteExpressions(await spriteApi.list(character.id));
+          lines.push(`• ${character.name}: ${expressions.length > 0 ? expressions.join(", ") : "(none)"}`);
         }
-
-        for (const match of matches) {
-          await ctx.setSpriteExpression(match.character.id, match.expression!);
-        }
-        ctx.invalidate();
-        return {
-          handled: true,
-          feedback: `Emote updated for ${matches.length} character${matches.length === 1 ? "" : "s"} -> ${requestedExpression}`,
-        };
-      }
-
-      let target = requestedName ? findSceneCharacter(sceneCharacters, requestedName) : null;
-      if (!target && !requestedName && sceneCharacters.length === 1) {
-        target = sceneCharacters[0]!;
-      }
-
-      if (!target) {
-        return {
-          handled: true,
-          feedback: `Character "${requestedName || "(missing)"}" not found. Available: ${sceneCharacters
-            .map((character) => character.name)
-            .join(", ")}`,
-        };
-      }
-
-      const availableExpressions = await listSpriteExpressions(target.id);
-      if (!requestedExpression) {
-        return {
-          handled: true,
-          feedback: [
-            `Available Emotes for ${target.name}:`,
-            "",
-            availableExpressions.length > 0 ? availableExpressions.join(", ") : "No uploaded expression sprites.",
-            "",
-            `Use /emote "${target.name}" expression to switch one manually.`,
-          ].join("\n"),
-        };
-      }
-
-      const expression = matchSpriteExpression(availableExpressions, requestedExpression);
-      if (!expression) {
-        return {
-          handled: true,
-          feedback:
-            availableExpressions.length > 0
-              ? `Expression "${requestedExpression}" not found for ${target.name}. Available: ${availableExpressions.join(", ")}`
-              : `No uploaded expression sprites found for ${target.name}.`,
-        };
+        return { handled: true, feedback: lines.join("\n") };
       }
 
       if (!ctx.setSpriteExpression) {
+        return { handled: true, feedback: "Sprite expressions are not active in this view." };
+      }
+
+      const query = targetExpression.trim().toLowerCase();
+      const updated: string[] = [];
+      const missing: string[] = [];
+
+      for (const character of targets) {
+        const expressions = extractSpriteExpressions(await spriteApi.list(character.id));
+        const matched =
+          expressions.find((expr) => expr.toLowerCase() === query) ??
+          expressions.find((expr) => expr.toLowerCase().includes(query));
+        if (matched) {
+          await ctx.setSpriteExpression(character.id, matched);
+          updated.push(`${character.name} → ${matched}`);
+        } else {
+          missing.push(
+            expressions.length > 0
+              ? `${character.name} (available: ${expressions.join(", ")})`
+              : `${character.name} (no sprites)`,
+          );
+        }
+      }
+
+      if (updated.length > 0) {
+        ctx.invalidate();
         return {
           handled: true,
-          feedback: "Sprite switching is only available in roleplay chats with sprites enabled.",
+          feedback:
+            missing.length > 0
+              ? `Updated: ${updated.join("; ")}. No match for "${targetExpression}" on: ${missing.join("; ")}.`
+              : `Updated expression: ${updated.join("; ")}`,
         };
       }
 
-      await ctx.setSpriteExpression(target.id, expression);
-      ctx.invalidate();
-      return { handled: true, feedback: `Emote updated: ${target.name} -> ${expression}` };
+      return {
+        handled: true,
+        feedback: `No sprite matching "${targetExpression}" found for ${missing.join("; ")}.`,
+      };
     },
   },
   {
     name: "impersonate",
     aliases: ["imp"],
-    description: "Generate a response as your character ({{user}}), optionally with a direction",
     usage: "/impersonate [direction]",
-    async execute(args, ctx) {
+    description: "Generate a reply written as your persona",
+    execute: async (args, ctx) => {
+      const uiState = useUIStore.getState();
       const direction = args.trim();
-      const { impersonatePresetId, impersonateConnectionId, impersonateBlockAgents, impersonatePromptTemplate } =
-        useUIStore.getState();
-      const trimmedPromptTemplate = impersonatePromptTemplate.trim();
+      const trimmedPromptTemplate = (uiState.impersonatePromptTemplate ?? "").trim();
+
       await ctx.generate({
         chatId: ctx.chatId,
         connectionId: null,
         impersonate: true,
         ...(direction ? { userMessage: direction } : {}),
-        ...(impersonatePresetId ? { impersonatePresetId } : {}),
-        ...(impersonateConnectionId ? { impersonateConnectionId } : {}),
-        ...(impersonateBlockAgents !== undefined ? { impersonateBlockAgents } : {}),
+        ...(uiState.impersonatePresetId ? { impersonatePresetId: uiState.impersonatePresetId } : {}),
+        ...(uiState.impersonateConnectionId ? { impersonateConnectionId: uiState.impersonateConnectionId } : {}),
+        ...(uiState.impersonateBlockAgents ? { impersonateBlockAgents: true } : {}),
         ...(trimmedPromptTemplate ? { impersonatePromptTemplate: trimmedPromptTemplate } : {}),
       });
       return { handled: true };
@@ -702,89 +647,82 @@ const SLASH_COMMANDS: SlashCommand[] = [
   {
     name: "impersonate_prompt",
     aliases: ["imp_prompt"],
-    description: "Set the prompt prefix used by /impersonate in this chat",
-    usage: '/impersonate_prompt <prompt|reset>  (e.g. /impersonate_prompt "You will now play as my OC:")',
-    local: true,
-    async execute(args, ctx) {
-      const raw = args.trim();
-      if (!raw) {
-        return {
-          handled: true,
-          feedback:
-            'Usage: /impersonate_prompt "You will now play as my OC:"\nUse /impersonate_prompt reset to return to the default impersonation prompt.',
-        };
+    usage: "/impersonate_prompt <prompt | reset>",
+    description: "Set or reset this chat's custom impersonate prompt",
+    execute: async (args, ctx) => {
+      const trimmed = args.trim();
+      if (!trimmed) {
+        return { handled: true, feedback: "Usage: /impersonate_prompt <prompt | reset>" };
       }
 
-      if (/^(reset|clear|default)$/i.test(raw)) {
+      if (/^(?:reset|clear|default)$/i.test(trimmed)) {
         await chatMetadataStorageApi.patchChatMetadata(ctx.chatId, { impersonatePrompt: null });
         ctx.invalidate();
-        return { handled: true, feedback: "Impersonate prompt reset to the default." };
+        return { handled: true, feedback: "Chat impersonate prompt reset to default." };
       }
 
-      const prompt = parseImpersonatePromptArg(raw);
-      if (!prompt) {
-        return { handled: true, feedback: "Please provide a prompt, or use /impersonate_prompt reset." };
-      }
-
-      await chatMetadataStorageApi.patchChatMetadata(ctx.chatId, { impersonatePrompt: prompt });
+      const promptValue = stripSurroundingQuotes(trimmed);
+      await chatMetadataStorageApi.patchChatMetadata(ctx.chatId, { impersonatePrompt: promptValue });
       ctx.invalidate();
-      return { handled: true, feedback: `Impersonate prompt updated:\n${prompt}` };
+      return { handled: true, feedback: "Updated chat impersonate prompt." };
     },
   },
   {
     name: "remind",
     aliases: ["reminder", "timer"],
-    description: "Set a timed reminder — the AI will message you after the specified time",
-    usage: "/remind <time> <message>  (e.g. /remind 30m hang up laundry)",
-    local: true,
-    async execute(args, ctx) {
-      const parsed = parseReminder(args.trim());
-      if (!parsed) {
-        return {
-          handled: true,
-          feedback:
-            "Usage: /remind <time> <message>\nExamples: /remind 30m hang up laundry, /remind 1h30m check the oven",
-        };
+    usage: "/remind <duration> <message>",
+    description: "Schedule a timed reminder (e.g., /remind 5m Check timer)",
+    execute: async (args, ctx) => {
+      const match = args.trim().match(/^((?:\d+[hms])+)\s+([\s\S]+)$/i);
+      if (!match) {
+        return { handled: true, feedback: "Usage: /remind <duration> <message> (e.g., /remind 5m Stretch)" };
       }
 
-      const { ms, timeStr, message } = parsed;
-      const chatId = ctx.chatId;
-      const invalidate = ctx.invalidate;
+      const durationText = match[1]!;
+      const reminderText = match[2]!.trim();
+      let delayMs = 0;
+      for (const token of durationText.matchAll(/(\d+)([hms])/gi)) {
+        const amount = Number.parseInt(token[1]!, 10);
+        const unit = token[2]!.toLowerCase();
+        if (unit === "h") delayMs += amount * 3_600_000;
+        else if (unit === "m") delayMs += amount * 60_000;
+        else if (unit === "s") delayMs += amount * 1_000;
+      }
 
-      setTimeout(async () => {
-        try {
-          await chatTranscriptStorageApi.createChatMessage(chatId, {
+      if (delayMs <= 0) {
+        return { handled: true, feedback: "Reminder duration must be greater than zero." };
+      }
+
+      setTimeout(() => {
+        void Promise.resolve(
+          ctx.createMessage({
             role: "narrator",
-            content: `⏰ **Reminder:** ${message}`,
-          });
-          try {
-            invalidate();
-          } catch {
-            /* component may have unmounted */
-          }
-        } catch {
-          /* chat may have been deleted */
-        }
-        toast("⏰ Reminder!", { description: message, duration: 30_000 });
-      }, ms);
+            content: `⏰ **Reminder:** ${reminderText}`,
+          }),
+        ).finally(() => {
+          ctx.invalidate();
+        });
+        toast.info(`Reminder: ${reminderText}`, { duration: 30_000 });
+      }, delayMs);
 
-      return {
-        handled: true,
-        feedback: `⏰ Reminder set for ${timeStr} from now: "${message}"\n(Keep this tab open — the reminder lives in your browser session.)`,
-      };
+      return { handled: true, feedback: `Reminder set for ${durationText}: ${reminderText}` };
     },
   },
   {
     name: "random",
     aliases: ["rand", "event"],
-    description: "Introduce a random event to shake up the plot",
-    usage: "/random",
-    async execute(_args, ctx) {
+    usage: "/random [theme]",
+    description: "Introduce a random event into the scene",
+    execute: async (args, ctx) => {
+      const theme = args.trim();
+      const direction = theme
+        ? `Introduce an unexpected random event related to: ${theme}`
+        : "Introduce an unexpected random event that fits the current scene.";
       await ctx.generate({
         chatId: ctx.chatId,
         connectionId: null,
-        userMessage:
-          "[Narrator instruction — do not include a reply from {{user}}. Instead: And now, something completely different. Introduce a random, unexpected event to stir up the plot. Be creative and surprising — throw a curveball that keeps things interesting!]",
+        generationGuide: buildNarratorInstructionMessage(direction),
+        generationGuideSource: "narrator",
       });
       return { handled: true };
     },
@@ -792,135 +730,87 @@ const SLASH_COMMANDS: SlashCommand[] = [
   {
     name: "goto",
     aliases: ["jump", "scroll"],
-    description: "Scroll to a specific message number (e.g. /goto 27)",
-    usage: "/goto <number>",
-    local: true,
-    async execute(args, ctx) {
-      const raw = args.trim();
-      const n = Number.parseInt(raw, 10);
-      if (!raw || !Number.isFinite(n) || n < 1 || String(n) !== raw) {
-        return { handled: true, feedback: "Usage: /goto <positive message number> (e.g. /goto 27)" };
+    usage: "/goto <message#>",
+    description: "Scroll to a specific message number",
+    execute: async (args, ctx) => {
+      const trimmed = args.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        return { handled: true, feedback: "Usage: /goto <positive message number>" };
       }
-      useChatStore.getState().requestGotoMessage(ctx.chatId, n);
+      const messageNumber = Number.parseInt(trimmed, 10);
+      if (!Number.isInteger(messageNumber) || messageNumber < 1) {
+        return { handled: true, feedback: "Usage: /goto <positive message number>" };
+      }
+      useChatStore.getState().requestGotoMessage(ctx.chatId, messageNumber);
       return { handled: true };
     },
   },
   {
     name: "help",
-    description: "Show available slash commands",
+    aliases: ["?"],
     usage: "/help",
-    local: true,
-    async execute(_args, _ctx) {
-      return { handled: true, feedback: buildSlashHelpText() };
-    },
+    description: "Show available slash commands",
+    execute: async () => ({
+      handled: true,
+      feedback: buildSlashHelpText(),
+    }),
   },
   {
     name: "hide",
-    description: "Hide messages from AI context (won't be sent to the LLM on future turns)",
-    usage: "/hide <indices>  (e.g. /hide 5, /hide 3-8, /hide 2-5,9,12)",
-    local: true,
-    async execute(args, ctx) {
-      const indices = parseMessageIndices(args);
-      if (!indices) {
-        return {
-          handled: true,
-          feedback: "Usage: /hide <indices> — e.g. /hide 5, /hide 3-8, /hide 2-5,9,12",
-        };
-      }
-
-      const messages = await chatTranscriptStorageApi.listChatMessages<{ id: string; extra?: unknown }>(ctx.chatId);
-      const total = messages.length;
-      const max = indices[indices.length - 1]!;
-      if (max > total) {
-        return {
-          handled: true,
-          feedback: `Message ${max} doesn't exist. This chat has ${total} messages.`,
-        };
-      }
-
-      // Only send IDs for messages that aren't already hidden
-      const targetIds = indices
-        .filter((idx) => !isMessageHidden(messages[idx - 1]!))
-        .map((idx) => messages[idx - 1]!.id);
-
-      if (targetIds.length > 0) {
-        await setMessagesHidden(targetIds, true);
-      }
-
-      ctx.invalidate();
-      toast.success(`Hidden ${targetIds.length} message${targetIds.length !== 1 ? "s" : ""} from AI context`);
-      return { handled: true };
-    },
+    aliases: [],
+    usage: "/hide <positions>",
+    description: "Hide messages from AI context (e.g., /hide 5 or /hide 2-5,9)",
+    execute: (args, ctx) => toggleMessagesHidden(args, ctx, true),
   },
   {
     name: "unhide",
-    description: "Restore previously hidden messages back into AI context",
-    usage: "/unhide <indices>  (e.g. /unhide 5, /unhide 3-8, /unhide 2-5,9,12)",
-    local: true,
-    async execute(args, ctx) {
-      const indices = parseMessageIndices(args);
-      if (!indices) {
-        return {
-          handled: true,
-          feedback: "Usage: /unhide <indices> — e.g. /unhide 5, /unhide 3-8, /unhide 2-5,9,12",
-        };
-      }
-
-      const messages = await chatTranscriptStorageApi.listChatMessages<{ id: string; extra?: unknown }>(ctx.chatId);
-      const total = messages.length;
-      const max = indices[indices.length - 1]!;
-      if (max > total) {
-        return {
-          handled: true,
-          feedback: `Message ${max} doesn't exist. This chat has ${total} messages.`,
-        };
-      }
-
-      // Only send IDs for messages that are currently hidden
-      const targetIds = indices
-        .filter((idx) => isMessageHidden(messages[idx - 1]!))
-        .map((idx) => messages[idx - 1]!.id);
-
-      if (targetIds.length > 0) {
-        await setMessagesHidden(targetIds, false);
-      }
-
-      ctx.invalidate();
-      toast.success(`Restored ${targetIds.length} message${targetIds.length !== 1 ? "s" : ""} to AI context`);
-      return { handled: true };
-    },
+    aliases: [],
+    usage: "/unhide <positions>",
+    description: "Restore hidden messages to AI context (e.g., /unhide 3-8)",
+    execute: (args, ctx) => toggleMessagesHidden(args, ctx, false),
   },
   {
     name: "macros",
     aliases: ["macro"],
-    description: "List supported prompt macros like {{user}} and {{char}}",
     usage: "/macros",
-    local: true,
-    async execute() {
-      return { handled: true, feedback: MACRO_HELP_TEXT };
-    },
+    description: "Show supported prompt and chat macros",
+    execute: async () => ({
+      handled: true,
+      feedback: buildMacrosHelpText(),
+    }),
   },
 ];
 
-/** Find a matching command for the given input. */
-export function matchSlashCommand(input: string): { command: SlashCommand; args: string } | null {
-  if (!input.startsWith("/")) return null;
-  const spaceIdx = input.indexOf(" ");
-  const cmdName = (spaceIdx === -1 ? input.slice(1) : input.slice(1, spaceIdx)).toLowerCase();
-  const args = spaceIdx === -1 ? "" : input.slice(spaceIdx + 1);
-
-  for (const cmd of SLASH_COMMANDS) {
-    if (cmd.name === cmdName || cmd.aliases?.includes(cmdName)) {
-      return { command: cmd, args };
-    }
-  }
-  return null;
+export function listSlashCommandHelp(): Array<{ usage: string; description: string }> {
+  return SLASH_COMMANDS.map(({ usage, description }) => ({ usage, description }));
 }
 
-/** Get all commands that match a partial prefix (for autocomplete). */
+export function buildSlashHelpText(): string {
+  return ["Available Commands:", ...SLASH_COMMANDS.map((cmd) => `${cmd.usage} — ${cmd.description}`)].join("\n");
+}
+
+export function matchSlashCommand(input: string): { command: SlashCommand; args: string } | null {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const match = trimmed.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
+  if (!match) return null;
+
+  const token = match[1]!.toLowerCase();
+  const command = SLASH_COMMANDS.find((cmd) => cmd.name === token || cmd.aliases.includes(token));
+  if (!command) return null;
+
+  return {
+    command,
+    args: (match[2] ?? "").trim(),
+  };
+}
+
 export function getSlashCompletions(partial: string): SlashCommand[] {
-  if (!partial.startsWith("/")) return [];
-  const prefix = partial.slice(1).toLowerCase();
-  if (!prefix) return SLASH_COMMANDS;
-  return SLASH_COMMANDS.filter((c) => c.name.startsWith(prefix) || c.aliases?.some((a) => a.startsWith(prefix)));
+  const trimmed = partial.trim();
+  if (!trimmed.startsWith("/")) return [];
+  const query = trimmed.slice(1).toLowerCase();
+  if (!query) return [...SLASH_COMMANDS];
+  return SLASH_COMMANDS.filter(
+    (cmd) => cmd.name.startsWith(query) || cmd.aliases.some((alias) => alias.startsWith(query)),
+  );
 }

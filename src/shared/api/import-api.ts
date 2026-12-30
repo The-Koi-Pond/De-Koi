@@ -1,35 +1,37 @@
+import { Channel } from "@tauri-apps/api/core";
+import { MAX_FILE_SIZES } from "../../engine/contracts/constants/defaults";
 import {
-  formDataToJson,
   CHARACTER_IMPORT_SIZE_ERROR,
   CHAT_IMPORT_SIZE_ERROR,
-  type FilePayloadOptions,
+  fileToUploadPayload,
+  formDataToJson,
 } from "./file-payload";
-import { MAX_FILE_SIZES } from "../../engine/contracts/constants/defaults";
-import { Channel } from "@tauri-apps/api/core";
-import { invokeTauri } from "./tauri-client";
 import {
   invalidateRemoteManagedAssetObjectUrls,
   invalidateRemoteManagedAssetObjectUrlsAfter,
   type RemoteManagedAssetKind,
 } from "./local-file-api";
 import { remoteRuntimeTarget, streamRemoteJsonEvents } from "./remote-runtime";
+import { invokeTauri } from "./tauri-client";
 
 export interface ImportFilePayload {
   file: File;
-  fields?: Record<string, string | number | boolean | null | undefined>;
+  fields?: Record<string, unknown>;
 }
 
-const CHAT_IMPORT_LIMIT: FilePayloadOptions = {
-  maxBytes: MAX_FILE_SIZES.CHAT_JSONL,
-  tooLargeMessage: CHAT_IMPORT_SIZE_ERROR,
-};
+const ALL_IMPORT_ASSET_KINDS: RemoteManagedAssetKind[] = [
+  "avatar",
+  "avatar-thumbnail",
+  "background",
+  "entity-image",
+  "gallery",
+  "lorebook",
+  "sprite",
+];
 
-const CHARACTER_IMPORT_LIMIT: FilePayloadOptions = {
-  maxBytes: MAX_FILE_SIZES.CHARACTER_IMPORT,
-  tooLargeMessage: CHARACTER_IMPORT_SIZE_ERROR,
-};
+const CHARACTER_IMPORT_ASSET_KINDS: RemoteManagedAssetKind[] = ["avatar", "avatar-thumbnail", "lorebook"];
 
-const IMPORT_MANAGED_ASSET_KINDS: RemoteManagedAssetKind[] = [
+const BULK_IMPORT_ASSET_KINDS: RemoteManagedAssetKind[] = [
   "avatar",
   "avatar-thumbnail",
   "background",
@@ -38,180 +40,206 @@ const IMPORT_MANAGED_ASSET_KINDS: RemoteManagedAssetKind[] = [
   "sprite",
 ];
 
-function invalidateImportManagedAssetObjectUrls(): void {
-  for (const kind of IMPORT_MANAGED_ASSET_KINDS) {
-    invalidateRemoteManagedAssetObjectUrls(kind);
+function unwrapFileInput(input: File | ImportFilePayload): { file: File; fields?: Record<string, unknown> } {
+  if (typeof File !== "undefined" && input instanceof File) {
+    return { file: input };
   }
+  return input as ImportFilePayload;
 }
 
-async function filePayload(
-  payload: ImportFilePayload | File,
-  options?: FilePayloadOptions,
+async function buildFileImportBody(
+  input: File | ImportFilePayload,
+  maxBytes: number,
+  tooLargeMessage: string,
 ): Promise<Record<string, unknown>> {
-  const file = payload instanceof File ? payload : payload.file;
-  const fields = payload instanceof File ? undefined : payload.fields;
-  const formData = new FormData();
-  for (const [key, value] of Object.entries(fields ?? {})) {
-    if (value !== null && value !== undefined) formData.append(key, String(value));
-  }
-  formData.append("file", file, file.name);
-  return formDataToJson(formData, options);
+  const { file, fields } = unwrapFileInput(input);
+  const uploaded = await fileToUploadPayload(file, { maxBytes, tooLargeMessage });
+  return {
+    ...(fields ?? {}),
+    file: uploaded,
+  };
 }
 
-async function filesPayload(
-  payload: File[] | FormData,
-  options?: FilePayloadOptions,
-): Promise<Record<string, unknown>> {
-  if (payload instanceof FormData) return formDataToJson(payload, options);
-  const form = new FormData();
-  payload.forEach((file) => form.append("files", file, file.name));
-  return formDataToJson(form, options);
+function normalizeBulkEvent(event: unknown): { type?: string; data?: unknown } | null {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return null;
+  const record = event as { type?: unknown; data?: unknown };
+  return {
+    ...(typeof record.type === "string" ? { type: record.type } : {}),
+    ...(record.data !== undefined ? { data: record.data } : {}),
+  };
 }
 
-export const importApi = {
-  marinara: <T>(envelope: unknown) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_marinara", { envelope }, { timeoutMs: null }),
-      IMPORT_MANAGED_ASSET_KINDS,
-    ),
-  marinaraFile: async <T>(payload: ImportFilePayload | File) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_marinara_file", { body: await filePayload(payload) }, { timeoutMs: null }),
-      IMPORT_MANAGED_ASSET_KINDS,
-    ),
-  stCharacterJson: <T>(body: unknown) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(invokeTauri<T>("import_st_character", { body }), [
-      "avatar",
-      "avatar-thumbnail",
-      "gallery",
-      "sprite",
-    ]),
-  stCharacterFile: async <T>(payload: ImportFilePayload) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_character", { body: await filePayload(payload, CHARACTER_IMPORT_LIMIT) }),
-      ["avatar", "avatar-thumbnail", "gallery", "sprite"],
-    ),
-  stCharacterBatch: async <T>(payload: ImportFilePayload | File[] | FormData) => {
-    const body =
-      Array.isArray(payload) || payload instanceof FormData
-        ? await filesPayload(payload, CHARACTER_IMPORT_LIMIT)
-        : await filePayload(payload, CHARACTER_IMPORT_LIMIT);
-    return invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_character_batch", { body }, { timeoutMs: null }),
-      ["avatar", "avatar-thumbnail", "gallery", "sprite"],
-    );
-  },
-  stCharacterInspect: async <T>(payload: File[] | FormData) =>
-    invokeTauri<T>("import_st_character_inspect", { body: await filesPayload(payload, CHARACTER_IMPORT_LIMIT) }),
-  stChat: async <T>(file: File) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_chat", { body: await filePayload(file, CHAT_IMPORT_LIMIT) }, { timeoutMs: null }),
-      ["avatar", "avatar-thumbnail", "background", "gallery"],
-    ),
-  stChatIntoGroup: async <T>(chatId: string, file: File) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>(
-        "import_st_chat_into_group",
-        {
-          body: await filePayload({ file, fields: { chatId } }, CHAT_IMPORT_LIMIT),
-        },
-        { timeoutMs: null },
-      ),
-      ["avatar", "avatar-thumbnail", "background", "gallery"],
-    ),
-  stPreset: <T>(payload: unknown) => invokeTauri<T>("import_st_preset", { payload }),
-  stLorebook: <T>(payload: unknown) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_lorebook", { payload }, { timeoutMs: null }),
-      "lorebook",
-    ),
-  stBulkScan: <T>(payload: unknown) => invokeTauri<T>("import_st_bulk_scan", { payload }, { timeoutMs: null }),
-  stBulkRun: <T>(payload: unknown) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("import_st_bulk_run", { payload }, { timeoutMs: null }),
-      IMPORT_MANAGED_ASSET_KINDS,
-    ),
-  stBulkRunEvents: async function* (
-    payload: unknown,
-    signal?: AbortSignal,
-  ): AsyncGenerator<{ type: string; data: unknown }> {
-    if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-    let importCompleted = false;
-    let importFailed = false;
+async function* stBulkRunEvents(
+  payload: unknown,
+  signal?: AbortSignal,
+): AsyncGenerator<{ type?: string; data?: unknown }> {
+  let sawDone = false;
+  let failed = false;
+
+  try {
     if (remoteRuntimeTarget()) {
-      try {
-        for await (const event of streamRemoteJsonEvents("/api/import/st-bulk/run", payload, {
-          signal,
-          privileged: true,
-        })) {
-          if (event.type === "done") importCompleted = true;
-          yield event;
-        }
-      } catch (error) {
-        importFailed = true;
-        throw error;
-      } finally {
-        if (importCompleted && !importFailed && !signal?.aborted) {
-          invalidateImportManagedAssetObjectUrls();
-        }
+      for await (const raw of streamRemoteJsonEvents("/api/import/st-bulk/run", payload, {
+        signal,
+        privileged: true,
+      })) {
+        const event = normalizeBulkEvent(raw);
+        if (!event) continue;
+        if (event.type === "done") sawDone = true;
+        if (event.type === "error") failed = true;
+        yield event;
       }
       return;
     }
-    const queue: Array<{ type?: unknown; data?: unknown; text?: unknown; [key: string]: unknown }> = [];
-    let completed = false;
-    let failure: unknown = null;
-    let wake: (() => void) | null = null;
-    const notify = () => {
-      wake?.();
-      wake = null;
+
+    const queue: Array<{ type?: string; data?: unknown }> = [];
+    let notify: (() => void) | null = null;
+    let settled = false;
+    let invokeError: unknown = null;
+
+    const wake = () => {
+      const fn = notify;
+      notify = null;
+      fn?.();
     };
-    const abort = () => {
-      importFailed = true;
-      failure = new DOMException("The operation was aborted.", "AbortError");
-      notify();
-    };
-    signal?.addEventListener("abort", abort, { once: true });
-    const onEvent = new Channel<(typeof queue)[number]>((event) => {
+
+    const onAbort = () => wake();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const channel = new Channel<unknown>((raw) => {
+      const event = normalizeBulkEvent(raw);
+      if (!event) return;
+      if (event.type === "done") sawDone = true;
+      if (event.type === "error") failed = true;
       queue.push(event);
-      if (event.type === "done" || event.type === "error") completed = true;
-      notify();
-    });
-    const command = invokeTauri<void>("import_st_bulk_run_events", { payload, onEvent }).catch((error) => {
-      failure = error;
-      completed = true;
-      notify();
+      wake();
     });
 
+    void invokeTauri<void>("import_st_bulk_run_events", { payload, onEvent: channel }).then(
+      () => {
+        settled = true;
+        wake();
+      },
+      (error: unknown) => {
+        settled = true;
+        failed = true;
+        invokeError = error;
+        wake();
+      },
+    );
+
     try {
-      while (!completed || queue.length > 0) {
-        if (failure) throw failure;
-        if (queue.length === 0) {
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-          continue;
+      while (true) {
+        while (queue.length > 0) {
+          const event = queue.shift()!;
+          yield event;
+          if (event.type === "done" || event.type === "error") return;
         }
-        const event = queue.shift()!;
-        const type = typeof event.type === "string" ? event.type : "message";
-        if (type === "done") importCompleted = true;
-        if (type === "error") importFailed = true;
-        yield { type, data: "data" in event ? event.data : "text" in event ? event.text : event };
-      }
-      await command;
-      if (failure) {
-        importFailed = true;
-        throw failure;
+        if (signal?.aborted) return;
+        if (settled) {
+          if (invokeError !== null) throw invokeError;
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
       }
     } finally {
-      signal?.removeEventListener("abort", abort);
-      if (importCompleted && !importFailed && !signal?.aborted) {
-        invalidateImportManagedAssetObjectUrls();
+      signal?.removeEventListener("abort", onAbort);
+    }
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (sawDone && !failed && !signal?.aborted) {
+      for (const kind of BULK_IMPORT_ASSET_KINDS) {
+        invalidateRemoteManagedAssetObjectUrls(kind);
       }
     }
+  }
+}
+
+export const importApi = {
+  marinara: <T = unknown>(envelope: unknown): Promise<T> =>
+    invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_marinara", { envelope }, { timeoutMs: null }),
+      ALL_IMPORT_ASSET_KINDS,
+    ),
+
+  marinaraFile: async <T = unknown>(input: File | ImportFilePayload): Promise<T> => {
+    const body = await buildFileImportBody(input, MAX_FILE_SIZES.CHARACTER_IMPORT, CHARACTER_IMPORT_SIZE_ERROR);
+    return invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_marinara_file", { body }, { timeoutMs: null }),
+      ALL_IMPORT_ASSET_KINDS,
+    );
   },
-  listDirectory: <T>(path: string) =>
-    invokeTauri<T>("import_list_directory", {
-      path,
-    }),
-  pickDirectory: <T>() => invokeTauri<T>("import_pick_directory"),
+
+  stCharacterJson: <T = unknown>(body: unknown): Promise<T> =>
+    invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_st_character", { body }, { timeoutMs: null }),
+      CHARACTER_IMPORT_ASSET_KINDS,
+    ),
+
+  stCharacterFile: async <T = unknown>(input: File | ImportFilePayload): Promise<T> => {
+    const body = await buildFileImportBody(input, MAX_FILE_SIZES.CHARACTER_IMPORT, CHARACTER_IMPORT_SIZE_ERROR);
+    return invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_st_character", { body }, { timeoutMs: null }),
+      CHARACTER_IMPORT_ASSET_KINDS,
+    );
+  },
+
+  stCharacterBatch: async <T = unknown>(formData: FormData): Promise<T> => {
+    const body = await formDataToJson(formData, {
+      maxBytes: MAX_FILE_SIZES.CHARACTER_IMPORT,
+      tooLargeMessage: CHARACTER_IMPORT_SIZE_ERROR,
+    });
+    return invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_st_character_batch", { body }, { timeoutMs: null }),
+      CHARACTER_IMPORT_ASSET_KINDS,
+    );
+  },
+
+  stCharacterInspect: async <T = unknown>(formData: FormData): Promise<T> => {
+    const body = await formDataToJson(formData, {
+      maxBytes: MAX_FILE_SIZES.CHARACTER_IMPORT,
+      tooLargeMessage: CHARACTER_IMPORT_SIZE_ERROR,
+    });
+    return invokeTauri<T>("import_st_character_inspect", { body });
+  },
+
+  stChat: async <T = unknown>(input: File | ImportFilePayload): Promise<T> => {
+    const body = await buildFileImportBody(input, MAX_FILE_SIZES.CHAT_JSONL, CHAT_IMPORT_SIZE_ERROR);
+    return invokeTauri<T>("import_st_chat", { body }, { timeoutMs: null });
+  },
+
+  stChatIntoGroup: async <T = unknown>(chatId: string, file: File): Promise<T> => {
+    const uploaded = await fileToUploadPayload(file, {
+      maxBytes: MAX_FILE_SIZES.CHAT_JSONL,
+      tooLargeMessage: CHAT_IMPORT_SIZE_ERROR,
+    });
+    return invokeTauri<T>("import_st_chat_into_group", { body: { chatId, file: uploaded } }, { timeoutMs: null });
+  },
+
+  stPreset: <T = unknown>(payload: unknown): Promise<T> =>
+    invokeTauri<T>("import_st_preset", { payload }, { timeoutMs: null }),
+
+  stLorebook: <T = unknown>(payload: unknown): Promise<T> =>
+    invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_st_lorebook", { payload }, { timeoutMs: null }),
+      ["lorebook"],
+    ),
+
+  stBulkScan: <T = unknown>(payload: unknown): Promise<T> =>
+    invokeTauri<T>("import_st_bulk_scan", { payload }, { timeoutMs: null }),
+
+  stBulkRun: <T = unknown>(payload: unknown): Promise<T> =>
+    invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("import_st_bulk_run", { payload }, { timeoutMs: null }),
+      BULK_IMPORT_ASSET_KINDS,
+    ),
+
+  stBulkRunEvents,
+
+  listDirectory: <T = unknown>(path: string): Promise<T> => invokeTauri<T>("import_list_directory", { path }),
+
+  pickDirectory: <T = unknown>(): Promise<T> => invokeTauri<T>("import_pick_directory"),
 };

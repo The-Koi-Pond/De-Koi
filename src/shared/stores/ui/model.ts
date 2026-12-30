@@ -1,36 +1,29 @@
-// UI store types, constants, and pure helpers.
-import { normalizeTemperatureUnit, type TemperatureUnit } from "../../lib/temperature-units";
+import type { ImageStyleProfileSettings } from "../../../engine/generation/image-style-profile-settings";
 import type { QuoteFormat } from "../../lib/dialogue-quotes";
 import type { CustomNotificationSound, NotificationSoundId } from "../../lib/notification-sound";
+import { normalizeTemperatureUnit, type TemperatureUnit } from "../../lib/temperature-units";
 import type { CustomTextBlipSound, TextBlipMode } from "../../lib/text-blip-sound";
-import type { ImageStyleProfileSettings } from "../../../engine/generation/image-style-profile-settings";
-
-export const TRANCE_VIEW_MODES = ["progressive", "full", "focus"] as const;
-export type TranceViewMode = (typeof TRANCE_VIEW_MODES)[number];
-
-export const TRANCE_BACKDROPS = ["drift", "breathe", "spiral", "plain"] as const;
-export type TranceBackdrop = (typeof TRANCE_BACKDROPS)[number];
-
-export const TRANCE_VOICE_MODES = ["off", "read-along", "eyes-closed"] as const;
-export type TranceVoiceMode = (typeof TRANCE_VOICE_MODES)[number];
-
-export const TRANCE_PACES = ["press", "auto"] as const;
-export type TrancePace = (typeof TRANCE_PACES)[number];
-
-export const TRANCE_BUTTON_WORDS = ["quiet", "affirming"] as const;
-export type TranceButtonWords = (typeof TRANCE_BUTTON_WORDS)[number];
-
-/** The sounds a trance session can play underneath, all made on the device. */
-const TRANCE_SOUNDSCAPES = ["rain", "ocean", "wind", "chimes", "pad", "binaural"] as const;
-export type TranceSoundscape = (typeof TRANCE_SOUNDSCAPES)[number];
-/** "auto" picks a soundscape from the session's own words. */
-export const TRANCE_AMBIENCES = ["auto", ...TRANCE_SOUNDSCAPES, "off"] as const;
-export type TranceAmbience = (typeof TRANCE_AMBIENCES)[number];
 
 export type { QuoteFormat, TextBlipMode };
 
+export const TRANCE_VIEW_MODES = ["progressive", "full", "focus"] as const;
+export const TRANCE_BACKDROPS = ["drift", "breathe", "spiral", "plain"] as const;
+export const TRANCE_VOICE_MODES = ["off", "read-along", "eyes-closed"] as const;
+export const TRANCE_PACES = ["press", "auto"] as const;
+export const TRANCE_BUTTON_WORDS = ["quiet", "affirming"] as const;
+export const TRANCE_AMBIENCES = ["auto", "rain", "ocean", "wind", "chimes", "pad", "binaural", "off"] as const;
+
+export type TranceViewMode = (typeof TRANCE_VIEW_MODES)[number];
+export type TranceBackdrop = (typeof TRANCE_BACKDROPS)[number];
+export type TranceVoiceMode = (typeof TRANCE_VOICE_MODES)[number];
+export type TrancePace = (typeof TRANCE_PACES)[number];
+export type TranceButtonWords = (typeof TRANCE_BUTTON_WORDS)[number];
+export type TranceAmbience = (typeof TRANCE_AMBIENCES)[number];
+export type TranceSoundscape = Exclude<TranceAmbience, "auto" | "off">;
+
 export type Panel =
   | "chat"
+  | "bot-browser"
   | "characters"
   | "lorebooks"
   | "presets"
@@ -39,20 +32,22 @@ export type Panel =
   | "personas"
   | "gallery"
   | "settings"
-  | "help"
-  | "bot-browser";
+  | "help";
+
 export type FontSize = 12 | 14 | 16 | 17 | 19 | 22;
-export type VisualTheme = "default" | "sillytavern" | "pond";
+export type VisualTheme = "default" | "pond" | "sillytavern";
 export type HudPosition = "top" | "left" | "right";
 export type TrackerPanelSide = "left" | "right";
 export type TrackerThoughtBubbleDisplay = "inline" | "floating";
 export type ImagePromptFormat = "descriptive" | "tags";
 export type TrackerTemperatureUnit = TemperatureUnit;
+
 export const TRACKER_PANEL_SIZE_PROFILES = ["compact", "standard", "expanded"] as const;
 export type TrackerPanelSizeProfile = (typeof TRACKER_PANEL_SIZE_PROFILES)[number];
-export type TrackerDataPanelSection = "world" | "persona" | "characters" | "quests" | "custom";
-type TrackerPanelCollapsedSections = Partial<Record<TrackerDataPanelSection, boolean>>;
-type TrackerPanelSectionOrder = TrackerDataPanelSection[];
+
+export const TRACKER_DATA_PANEL_SECTIONS = ["world", "persona", "characters", "quests", "custom"] as const;
+export type TrackerDataPanelSection = (typeof TRACKER_DATA_PANEL_SECTIONS)[number];
+
 export type EchoChamberSide = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 export type UserStatus = "active" | "idle" | "dnd";
 export type RoleplayAvatarStyle = "none" | "circles" | "rectangles" | "panel";
@@ -60,6 +55,7 @@ export type ConversationMessageStyle = "classic" | "bubble";
 export type SummaryPopoverSourceMode = "all" | "last" | "range";
 export type QuickReplyActionScope = "global" | "mode" | "chat";
 export type QuickReplyModeScope = "conversation" | "roleplay";
+
 export const QUICK_REPLY_ICON_IDS = [
   "file-text",
   "wand",
@@ -71,6 +67,7 @@ export const QUICK_REPLY_ICON_IDS = [
   "dices",
 ] as const;
 export type QuickReplyIconId = (typeof QUICK_REPLY_ICON_IDS)[number];
+
 export interface UserQuickReplyActionConfig {
   id: string;
   label: string;
@@ -82,27 +79,17 @@ export interface UserQuickReplyActionConfig {
   chatId?: string;
   enabled: boolean;
 }
-interface FloatingWidgetPosition {
-  x: number;
-  y: number;
-}
-interface SummaryPopoverSettings {
-  sourceMode: SummaryPopoverSourceMode;
-  contextSize: number | null;
-  rangeStart: number | null;
-  rangeEnd: number | null;
-  hideSummarizedMessages: boolean;
-  collapseHiddenMessages: boolean;
-}
+
 export const APP_LANGUAGE_OPTIONS = [{ id: "en", label: "English" }] as const;
 export type AppLanguage = (typeof APP_LANGUAGE_OPTIONS)[number]["id"];
-export const CONVERSATION_MESSAGE_STYLE_OPTIONS: Array<{
+
+export const CONVERSATION_MESSAGE_STYLE_OPTIONS: ReadonlyArray<{
   id: ConversationMessageStyle;
   label: string;
   description: string;
 }> = [
-  { id: "classic", label: "Linear", description: "Chat-style rows" },
-  { id: "bubble", label: "Bubbles", description: "Messenger-style bubbles" },
+  { id: "classic", label: "Classic", description: "Linear message rows" },
+  { id: "bubble", label: "Bubbles", description: "Messenger-style chat bubbles" },
 ];
 
 export const SIDEBAR_WIDTH_DEFAULT = 320;
@@ -111,30 +98,21 @@ export const SIDEBAR_WIDTH_MIN = 280;
 export const SIDEBAR_WIDTH_MAX = 520;
 export const RIGHT_PANEL_WIDTH_MIN = 280;
 export const RIGHT_PANEL_WIDTH_MAX = 520;
-const TRACKER_PANEL_SIZE_PROFILE_WIDTHS: Record<TrackerPanelSizeProfile, number> = {
-  compact: 280,
-  standard: 340,
-  expanded: 420,
-};
-const TRACKER_PANEL_WIDTH_DEFAULT = TRACKER_PANEL_SIZE_PROFILE_WIDTHS.standard;
-const TRACKER_PANEL_WIDTH_MIN = TRACKER_PANEL_SIZE_PROFILE_WIDTHS.compact;
-const TRACKER_PANEL_WIDTH_MAX = TRACKER_PANEL_SIZE_PROFILE_WIDTHS.expanded;
 export const IMAGE_DIMENSION_MIN = 64;
 export const IMAGE_DIMENSION_MAX = 4096;
-const USER_QUICK_REPLY_LIMIT = 24;
-const USER_QUICK_REPLY_LABEL_LIMIT = 24;
-const USER_QUICK_REPLY_TEMPLATE_LIMIT = 500;
-export const TRACKER_DATA_PANEL_SECTIONS: TrackerDataPanelSection[] = [
-  "world",
-  "persona",
-  "characters",
-  "quests",
-  "custom",
-];
 export const ROLEPLAY_AVATAR_SCALE_MIN = 0.75;
 export const ROLEPLAY_AVATAR_SCALE_MAX = 2.5;
 export const ROLEPLAY_SPRITE_SCALE_MIN = 0.5;
 export const ROLEPLAY_SPRITE_SCALE_MAX = 1.75;
+
+interface SummaryPopoverSettings {
+  sourceMode: SummaryPopoverSourceMode;
+  contextSize: number | null;
+  rangeStart: number | null;
+  rangeEnd: number | null;
+  hideSummarizedMessages: boolean;
+  collapseHiddenMessages: boolean;
+}
 
 export const DEFAULT_SUMMARY_POPOVER_SETTINGS: SummaryPopoverSettings = {
   sourceMode: "all",
@@ -145,145 +123,363 @@ export const DEFAULT_SUMMARY_POPOVER_SETTINGS: SummaryPopoverSettings = {
   collapseHiddenMessages: false,
 };
 
-export function clampImageDimension(value: number) {
-  const rounded = Number.isFinite(value) ? Math.round(value) : 0;
-  return Math.max(IMAGE_DIMENSION_MIN, Math.min(IMAGE_DIMENSION_MAX, rounded));
-}
+export const CLEARED_DETAIL_IDS = {
+  characterDetailId: null,
+  characterDetailDestination: null,
+  lorebookDetailId: null,
+  lorebookEntryDetailId: null,
+  presetDetailId: null,
+  connectionDetailId: null,
+  agentDetailId: null,
+  toolDetailId: null,
+  personaDetailId: null,
+  regexDetailId: null,
+  characterLibraryOpen: false,
+  botBrowserOpen: false,
+} as const;
 
-function clampTrackerPanelWidth(value: unknown) {
-  const width = typeof value === "number" && Number.isFinite(value) ? Math.round(value) : TRACKER_PANEL_WIDTH_DEFAULT;
-  return Math.max(TRACKER_PANEL_WIDTH_MIN, Math.min(TRACKER_PANEL_WIDTH_MAX, width));
-}
+type ConvoGradient = {
+  dark: { from: string; to: string };
+  light: { from: string; to: string };
+};
 
-export function getTrackerPanelWidthForProfile(profile: TrackerPanelSizeProfile) {
-  return TRACKER_PANEL_SIZE_PROFILE_WIDTHS[profile] ?? TRACKER_PANEL_SIZE_PROFILE_WIDTHS.standard;
-}
+type CharacterDetailDestination = "memories" | null;
 
-export function normalizeTrackerPanelSizeProfile(value: unknown, legacyWidth?: unknown): TrackerPanelSizeProfile {
-  if (TRACKER_PANEL_SIZE_PROFILES.includes(value as TrackerPanelSizeProfile)) {
-    return value as TrackerPanelSizeProfile;
-  }
+export interface UIState {
+  // Layout & panels
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  rightPanelOpen: boolean;
+  rightPanel: Panel;
+  rightPanelWidth: number;
+  settingsTab: string;
+  pendingSettingsDestination: string | null;
+  centerCompact: boolean;
+  mobileChatToolsOpen: boolean;
 
-  const width =
-    typeof legacyWidth === "number" && Number.isFinite(legacyWidth) ? clampTrackerPanelWidth(legacyWidth) : null;
-  if (width !== null) {
-    if (width <= 300) return "compact";
-    if (width >= 380) return "expanded";
-  }
+  // Modals & full-page detail routes
+  modal: { type: string; props?: Record<string, unknown> } | null;
+  characterDetailId: string | null;
+  characterDetailDestination: CharacterDetailDestination;
+  lorebookDetailId: string | null;
+  lorebookEntryDetailId: string | null;
+  presetDetailId: string | null;
+  connectionDetailId: string | null;
+  agentDetailId: string | null;
+  toolDetailId: string | null;
+  personaDetailId: string | null;
+  regexDetailId: string | null;
+  characterLibraryOpen: boolean;
+  botBrowserOpen: boolean;
+  editorDirty: boolean;
+  mobileDetailOriginPanel: Panel | null;
 
-  return "standard";
-}
+  // Appearance & typography
+  theme: "dark" | "light";
+  followSystemTheme: boolean;
+  visualTheme: VisualTheme;
+  language: AppLanguage;
+  fontSize: FontSize;
+  fontFamily: string;
+  chatFontSize: number;
+  chatFontColor: string;
+  chatFontOpacity: number;
+  narrationOpacity: number;
+  textStrokeWidth: number;
+  textStrokeColor: string;
+  convoGradient: ConvoGradient;
+  chatBackground: string | null;
+  chatBackgroundBlur: number;
 
-export function normalizeTrackerThoughtBubbleDisplay(value: unknown): TrackerThoughtBubbleDisplay {
-  return value === "inline" || value === "floating" ? value : "inline";
-}
+  // Chat behavior & presentation
+  enableStreaming: boolean;
+  streamingSpeed: number;
+  enterToSendRP: boolean;
+  enterToSendConvo: boolean;
+  confirmBeforeDelete: boolean;
+  messagesPerPage: number;
+  messageGrouping: boolean;
+  conversationMessageStyle: ConversationMessageStyle;
+  showTimestamps: boolean;
+  showModelName: boolean;
+  showTokenUsage: boolean;
+  showMessageNumbers: boolean;
+  showMemoryRecallIndicators: boolean;
+  automaticMemoryCaptureNotifications: boolean;
+  quoteFormat: QuoteFormat;
+  trimIncompleteModelOutput: boolean;
+  speechToTextEnabled: boolean;
+  intuitiveSwipeNavigation: boolean;
+  intuitiveSwipeRerollLatest: boolean;
+  editLastMessageOnArrowUp: boolean;
+  editMessagesOnDoubleClick: boolean;
+  guideGenerations: boolean;
+  scheduleGenerationPreferences: string;
+  customConversationPrompt: string | null;
 
-export function normalizeTrackerTemperatureUnit(value: unknown): TrackerTemperatureUnit {
-  return normalizeTemperatureUnit(value);
-}
+  // Quick replies & impersonate
+  showQuickRepliesMenu: boolean;
+  showQuickReplyPostOnly: boolean;
+  showQuickReplyGuide: boolean;
+  showQuickReplyImpersonate: boolean;
+  userQuickReplyActions: UserQuickReplyActionConfig[];
+  impersonatePromptTemplate: string;
+  impersonateCyoaChoices: boolean;
+  impersonatePresetId: string | null;
+  impersonateConnectionId: string | null;
+  impersonateBlockAgents: boolean;
 
-export function normalizeTextBlipMode(value: unknown): TextBlipMode {
-  return value === "default" || value === "custom" ? value : "off";
-}
+  // Image generation settings
+  reviewImagePromptsBeforeSend: boolean;
+  imagePromptIncludeAppearances: boolean;
+  imagePromptFormat: ImagePromptFormat;
+  imageStyleProfiles: ImageStyleProfileSettings;
+  imageBackgroundWidth: number;
+  imageBackgroundHeight: number;
+  imagePortraitWidth: number;
+  imagePortraitHeight: number;
+  imageSelfieWidth: number;
+  imageSelfieHeight: number;
 
-export function normalizeConversationMessageStyle(value: unknown): ConversationMessageStyle {
-  return value === "bubble" ? "bubble" : "classic";
-}
+  // Roleplay visuals & sound
+  roleplayAvatarStyle: RoleplayAvatarStyle;
+  roleplayAvatarScale: number;
+  roleplaySpriteScale: number;
+  weatherEffects: boolean;
+  roleplaySceneSound: boolean;
+  sceneAmbientVolume: number;
+  sceneEffectsVolume: number;
 
-export function normalizeTrackerPanelCollapsedSections(value: unknown): TrackerPanelCollapsedSections {
-  const raw = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-  const collapsed: TrackerPanelCollapsedSections = {};
-  for (const section of TRACKER_DATA_PANEL_SECTIONS) {
-    if (raw[section] === true) collapsed[section] = true;
-  }
-  return collapsed;
-}
+  // Tracker panel
+  trackerPanelEnabled: boolean;
+  trackerPanelOpen: boolean;
+  trackerPanelSide: TrackerPanelSide;
+  trackerPanelSizeProfile: TrackerPanelSizeProfile;
+  trackerPanelHideHudWidgets: boolean;
+  trackerPanelUseExpressionSprites: boolean;
+  trackerPanelThoughtBubbleDisplay: TrackerThoughtBubbleDisplay;
+  trackerPanelDockedThoughtsAlwaysVisible: boolean;
+  trackerTemperatureUnit: TrackerTemperatureUnit;
+  trackerPanelCollapsedSections: Partial<Record<TrackerDataPanelSection, boolean>>;
+  trackerPanelSectionOrder: TrackerDataPanelSection[];
 
-export function normalizeTrackerPanelSectionOrder(value: unknown): TrackerPanelSectionOrder {
-  const order: TrackerPanelSectionOrder = [];
-  const seen = new Set<TrackerDataPanelSection>();
-  const raw = Array.isArray(value) ? value : [];
+  // Echo chamber
+  echoChamberOpen: boolean;
+  echoChamberSide: EchoChamberSide;
+  echoChamberDismissedChatIds: Record<string, boolean>;
 
-  for (const section of raw) {
-    if (!TRACKER_DATA_PANEL_SECTIONS.includes(section as TrackerDataPanelSection)) continue;
-    const validSection = section as TrackerDataPanelSection;
-    if (seen.has(validSection)) continue;
-    seen.add(validSection);
-    order.push(validSection);
-  }
+  // Music player widget
+  musicPlayerEnabled?: boolean;
+  musicPlayerMobileWidgetCollapsed: boolean;
+  musicPlayerMobileWidgetPosition: { x: number; y: number };
 
-  for (const section of TRACKER_DATA_PANEL_SECTIONS) {
-    if (!seen.has(section)) order.push(section);
-  }
+  // Notifications & sounds
+  convoNotificationSound: boolean;
+  rpNotificationSound: boolean;
+  notificationSound: NotificationSoundId;
+  customNotificationSound: CustomNotificationSound | null;
+  textBlipMode: TextBlipMode;
+  customTextBlipSound: CustomTextBlipSound | null;
+  conversationBrowserNotifications: boolean;
 
-  return order;
-}
+  // Summary popover
+  summaryPopoverSettings: SummaryPopoverSettings;
 
-export function normalizeSummaryPopoverSettings(value: unknown): SummaryPopoverSettings {
-  const raw = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-  const numberOrNull = (next: unknown) => (typeof next === "number" && Number.isFinite(next) ? Math.round(next) : null);
-  return {
-    sourceMode: raw.sourceMode === "range" ? "range" : raw.sourceMode === "last" ? "last" : "all",
-    contextSize: numberOrNull(raw.contextSize),
-    rangeStart: numberOrNull(raw.rangeStart),
-    rangeEnd: numberOrNull(raw.rangeEnd),
-    hideSummarizedMessages: raw.hideSummarizedMessages === true || raw.hideSummarisedMessages === true,
-    collapseHiddenMessages: raw.collapseHiddenMessages === true,
-  };
-}
+  // User presence & misc
+  userStatus: UserStatus;
+  userStatusManual: "active" | "dnd";
+  userActivity: string;
+  debugMode: boolean;
+  hasCompletedOnboarding: boolean;
+  onboardingTourOpen: boolean;
+  linkApiBannerDismissed: boolean;
+  remoteRuntimeUrl: string;
 
-export function normalizeUserQuickReplyActions(value: unknown): UserQuickReplyActionConfig[] {
-  if (!Array.isArray(value)) return [];
+  // Trance preferences
+  tranceViewMode: TranceViewMode;
+  tranceBackdrop: TranceBackdrop;
+  tranceVoice: TranceVoiceMode;
+  trancePace: TrancePace;
+  tranceButtonWords: TranceButtonWords;
+  tranceAmbience: TranceAmbience;
+  tranceAmbienceVolume: number;
 
-  const normalized: UserQuickReplyActionConfig[] = [];
-  const seenIds = new Set<string>();
+  // Actions — layout & panels
+  toggleSidebar: () => void;
+  setSidebarOpen: (open: boolean) => void;
+  setSidebarWidth: (width: number) => void;
+  setRightPanelWidth: (width: number) => void;
+  openRightPanel: (panel: Panel) => void;
+  closeRightPanel: () => void;
+  setSettingsTab: (tab: string) => void;
+  setPendingSettingsDestination: (destination: string | null) => void;
+  setCenterCompact: (compact: boolean) => void;
+  setMobileChatToolsOpen: (open: boolean) => void;
 
-  for (const item of value) {
-    if (!item || typeof item !== "object") continue;
-    const raw = item as Record<string, unknown>;
-    const id = typeof raw.id === "string" ? raw.id.trim().slice(0, 80) : "";
-    const label = typeof raw.label === "string" ? raw.label.trim().slice(0, USER_QUICK_REPLY_LABEL_LIMIT) : "";
-    const commandTemplate =
-      typeof raw.commandTemplate === "string"
-        ? raw.commandTemplate.trim().slice(0, USER_QUICK_REPLY_TEMPLATE_LIMIT)
-        : "";
-    const iconId = QUICK_REPLY_ICON_IDS.includes(raw.iconId as QuickReplyIconId)
-      ? (raw.iconId as QuickReplyIconId)
-      : "wand";
-    const scope =
-      raw.scope === "mode" || raw.scope === "chat" || raw.scope === "global"
-        ? (raw.scope as QuickReplyActionScope)
-        : "global";
-    const mode = raw.mode === "conversation" || raw.mode === "roleplay" ? raw.mode : undefined;
-    const chatId = typeof raw.chatId === "string" ? raw.chatId.trim() : undefined;
+  // Actions — modals & detail routes
+  openModal: (type: string, props?: Record<string, unknown>) => void;
+  closeModal: () => void;
+  openCharacterDetail: (id: string, destination?: CharacterDetailDestination) => void;
+  closeCharacterDetail: () => void;
+  clearCharacterDetailDestination: () => void;
+  openCharacterLibrary: () => void;
+  closeCharacterLibrary: () => void;
+  openBotBrowser: () => void;
+  closeBotBrowser: () => void;
+  openLorebookDetail: (id: string) => void;
+  openLorebookEntryDetail: (lorebookId: string, entryId: string) => void;
+  clearLorebookEntryDetail: () => void;
+  closeLorebookDetail: () => void;
+  openPresetDetail: (id: string) => void;
+  closePresetDetail: () => void;
+  openConnectionDetail: (id: string) => void;
+  closeConnectionDetail: () => void;
+  openAgentDetail: (id: string) => void;
+  closeAgentDetail: () => void;
+  openToolDetail: (id: string) => void;
+  closeToolDetail: () => void;
+  openPersonaDetail: (id: string) => void;
+  closePersonaDetail: () => void;
+  openRegexDetail: (id: string) => void;
+  closeRegexDetail: () => void;
+  setEditorDirty: (dirty: boolean) => void;
+  hasAnyDetailOpen: () => boolean;
+  closeAllDetails: () => void;
 
-    if (!id || seenIds.has(id) || !label || !commandTemplate) continue;
-    if (scope === "mode" && !mode) continue;
-    if (scope === "chat" && !chatId) continue;
+  // Actions — appearance & typography
+  setTheme: (theme: "dark" | "light") => void;
+  setFollowSystemTheme: (follow: boolean) => void;
+  setVisualTheme: (visualTheme: VisualTheme) => void;
+  setLanguage: (language: AppLanguage) => void;
+  setFontSize: (fontSize: FontSize) => void;
+  setFontFamily: (fontFamily: string) => void;
+  setChatFontSize: (size: number) => void;
+  setChatFontColor: (color: string) => void;
+  setChatFontOpacity: (opacity: number) => void;
+  setNarrationOpacity: (opacity: number) => void;
+  setTextStrokeWidth: (width: number) => void;
+  setTextStrokeColor: (color: string) => void;
+  setConvoGradientField: (scheme: "dark" | "light", field: "from" | "to", value: string) => void;
+  setChatBackground: (url: string | null) => void;
+  setChatBackgroundBlur: (blur: number) => void;
 
-    seenIds.add(id);
-    normalized.push({
-      id,
-      label,
-      iconId,
-      commandTemplate,
-      includeDraft: raw.includeDraft === true,
-      scope,
-      ...(mode ? { mode } : {}),
-      ...(chatId ? { chatId } : {}),
-      enabled: raw.enabled !== false,
-    });
+  // Actions — chat behavior & presentation
+  setEnableStreaming: (enabled: boolean) => void;
+  setStreamingSpeed: (speed: number) => void;
+  setEnterToSendRP: (enabled: boolean) => void;
+  setEnterToSendConvo: (enabled: boolean) => void;
+  setConfirmBeforeDelete: (enabled: boolean) => void;
+  setMessagesPerPage: (count: number) => void;
+  setMessageGrouping: (enabled: boolean) => void;
+  setConversationMessageStyle: (style: ConversationMessageStyle) => void;
+  setShowTimestamps: (show: boolean) => void;
+  setShowModelName: (show: boolean) => void;
+  setShowTokenUsage: (show: boolean) => void;
+  setShowMessageNumbers: (show: boolean) => void;
+  setShowMemoryRecallIndicators: (show: boolean) => void;
+  setAutomaticMemoryCaptureNotifications: (enabled: boolean) => void;
+  setQuoteFormat: (format: QuoteFormat) => void;
+  setTrimIncompleteModelOutput: (enabled: boolean) => void;
+  setSpeechToTextEnabled: (enabled: boolean) => void;
+  setIntuitiveSwipeNavigation: (enabled: boolean) => void;
+  setIntuitiveSwipeRerollLatest: (enabled: boolean) => void;
+  setEditLastMessageOnArrowUp: (enabled: boolean) => void;
+  setEditMessagesOnDoubleClick: (enabled: boolean) => void;
+  setGuideGenerations: (enabled: boolean) => void;
+  setScheduleGenerationPreferences: (preferences: string) => void;
+  setCustomConversationPrompt: (prompt: string | null) => void;
 
-    if (normalized.length >= USER_QUICK_REPLY_LIMIT) break;
-  }
+  // Actions — quick replies & impersonate
+  setShowQuickRepliesMenu: (show: boolean) => void;
+  setShowQuickReplyPostOnly: (show: boolean) => void;
+  setShowQuickReplyGuide: (show: boolean) => void;
+  setShowQuickReplyImpersonate: (show: boolean) => void;
+  setUserQuickReplyActions: (actions: UserQuickReplyActionConfig[]) => void;
+  setImpersonatePromptTemplate: (template: string) => void;
+  setImpersonateCyoaChoices: (enabled: boolean) => void;
+  setImpersonatePresetId: (presetId: string | null) => void;
+  setImpersonateConnectionId: (connectionId: string | null) => void;
+  setImpersonateBlockAgents: (block: boolean) => void;
 
-  return normalized;
+  // Actions — image generation
+  setReviewImagePromptsBeforeSend: (review: boolean) => void;
+  setImagePromptIncludeAppearances: (include: boolean) => void;
+  setImagePromptFormat: (format: ImagePromptFormat) => void;
+  setImageStyleProfiles: (profiles: ImageStyleProfileSettings) => void;
+  setImageStyleProfileId: (profileId: string) => void;
+  setImageBackgroundDimensions: (width: number, height: number) => void;
+  setImagePortraitDimensions: (width: number, height: number) => void;
+  setImageSelfieDimensions: (width: number, height: number) => void;
+
+  // Actions — roleplay visuals & sound
+  setRoleplayAvatarStyle: (style: RoleplayAvatarStyle) => void;
+  setRoleplayAvatarScale: (scale: number) => void;
+  setRoleplaySpriteScale: (scale: number) => void;
+  setWeatherEffects: (enabled: boolean) => void;
+  setRoleplaySceneSound: (enabled: boolean) => void;
+  setSceneAmbientVolume: (volume: number) => void;
+  setSceneEffectsVolume: (volume: number) => void;
+
+  // Actions — tracker panel
+  setTrackerPanelEnabled: (enabled: boolean) => void;
+  setTrackerPanelOpen: (open: boolean) => void;
+  toggleTrackerPanel: () => void;
+  setTrackerPanelSide: (side: TrackerPanelSide) => void;
+  setTrackerPanelSizeProfile: (profile: TrackerPanelSizeProfile) => void;
+  setTrackerPanelHideHudWidgets: (hidden: boolean) => void;
+  setTrackerPanelUseExpressionSprites: (enabled: boolean) => void;
+  setTrackerPanelThoughtBubbleDisplay: (display: TrackerThoughtBubbleDisplay) => void;
+  setTrackerPanelDockedThoughtsAlwaysVisible: (visible: boolean) => void;
+  setTrackerTemperatureUnit: (unit: TrackerTemperatureUnit) => void;
+  toggleTrackerPanelSectionCollapsed: (section: TrackerDataPanelSection) => void;
+  setTrackerPanelSectionOrder: (order: TrackerDataPanelSection[]) => void;
+
+  // Actions — echo chamber
+  setEchoChamberOpen: (open: boolean, chatId?: string | null) => void;
+  toggleEchoChamber: (chatId?: string | null) => void;
+  setEchoChamberSide: (side: EchoChamberSide) => void;
+
+  // Actions — music player widget
+  setMusicPlayerMobileWidgetCollapsed: (collapsed: boolean) => void;
+  setMusicPlayerMobileWidgetPosition: (position: { x: number; y: number }) => void;
+
+  // Actions — notifications & sounds
+  setConvoNotificationSound: (enabled: boolean) => void;
+  setRpNotificationSound: (enabled: boolean) => void;
+  setNotificationSound: (sound: NotificationSoundId) => void;
+  setCustomNotificationSound: (sound: CustomNotificationSound | null) => void;
+  setTextBlipMode: (mode: TextBlipMode) => void;
+  setCustomTextBlipSound: (sound: CustomTextBlipSound | null) => void;
+  setConversationBrowserNotifications: (enabled: boolean) => void;
+
+  // Actions — summary popover
+  setSummaryPopoverSettings: (patch: Partial<SummaryPopoverSettings>) => void;
+
+  // Actions — user presence & misc
+  setUserStatus: (status: UserStatus) => void;
+  setUserStatusManual: (status: UserStatus) => void;
+  setUserActivity: (activity: string) => void;
+  setDebugMode: (enabled: boolean) => void;
+  setHasCompletedOnboarding: (completed: boolean) => void;
+  setOnboardingTourOpen: (open: boolean) => void;
+  dismissLinkApiBanner: () => void;
+  setRemoteRuntimeUrl: (url: string) => void;
+
+  // Actions — trance
+  setTranceViewMode: (mode: TranceViewMode) => void;
+  setTranceBackdrop: (backdrop: TranceBackdrop) => void;
+  setTranceVoice: (voice: TranceVoiceMode) => void;
+  setTrancePace: (pace: TrancePace) => void;
+  setTranceButtonWords: (words: TranceButtonWords) => void;
+  setTranceAmbience: (ambience: TranceAmbience) => void;
+  setTranceAmbienceVolume: (volume: number) => void;
 }
 
 export type FullPageRoutePatch = Partial<
   Pick<
     UIState,
     | "characterDetailId"
+    | "characterDetailDestination"
     | "lorebookDetailId"
     | "lorebookEntryDetailId"
     | "presetDetailId"
@@ -301,41 +497,191 @@ export type FullPageRoutePatch = Partial<
   >
 >;
 
-export const CLEARED_DETAIL_IDS = {
-  characterDetailId: null,
-  lorebookDetailId: null,
-  lorebookEntryDetailId: null,
-  presetDetailId: null,
-  connectionDetailId: null,
-  agentDetailId: null,
-  toolDetailId: null,
-  personaDetailId: null,
-  regexDetailId: null,
-} satisfies FullPageRoutePatch;
+const TRACKER_PANEL_PROFILE_WIDTHS: Record<TrackerPanelSizeProfile, number> = {
+  compact: 280,
+  standard: 340,
+  expanded: 420,
+};
 
-// Narrow viewports overlay the right catalog panel over chat, so opening a full-page
-// editor must close it (and Back must reopen it). Keep the width check in one place.
-function isMobilePanelViewport(): boolean {
+const QUICK_REPLY_MAX_ITEMS = 24;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isMobileViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth < 768;
 }
 
-export function mobilePanelClosePatch(): FullPageRoutePatch {
-  return isMobilePanelViewport() ? { rightPanelOpen: false } : {};
+export function clampImageDimension(value: number): number {
+  const rounded = Number.isFinite(value) ? Math.round(value) : 0;
+  return Math.max(IMAGE_DIMENSION_MIN, Math.min(IMAGE_DIMENSION_MAX, rounded));
+}
+
+export function getTrackerPanelWidthForProfile(profile: TrackerPanelSizeProfile): number {
+  return TRACKER_PANEL_PROFILE_WIDTHS[profile];
+}
+
+export function normalizeTrackerPanelSizeProfile(value: unknown, legacyWidth?: unknown): TrackerPanelSizeProfile {
+  if (typeof value === "string" && (TRACKER_PANEL_SIZE_PROFILES as readonly string[]).includes(value)) {
+    return value as TrackerPanelSizeProfile;
+  }
+  if (typeof legacyWidth === "number" && Number.isFinite(legacyWidth)) {
+    const clamped = Math.max(280, Math.min(420, legacyWidth));
+    if (clamped <= 300) return "compact";
+    if (clamped >= 380) return "expanded";
+  }
+  return "standard";
+}
+
+export function normalizeTrackerThoughtBubbleDisplay(value: unknown): TrackerThoughtBubbleDisplay {
+  return value === "floating" ? "floating" : "inline";
+}
+
+export function normalizeTrackerTemperatureUnit(value: unknown): TrackerTemperatureUnit {
+  return normalizeTemperatureUnit(value);
+}
+
+export function normalizeTextBlipMode(value: unknown): TextBlipMode {
+  return value === "default" || value === "custom" ? value : "off";
+}
+
+export function normalizeConversationMessageStyle(value: unknown): ConversationMessageStyle {
+  return value === "bubble" ? "bubble" : "classic";
+}
+
+export function normalizeTrackerPanelCollapsedSections(
+  value: unknown,
+): Partial<Record<TrackerDataPanelSection, boolean>> {
+  const normalized: Partial<Record<TrackerDataPanelSection, boolean>> = {};
+  if (!isPlainRecord(value)) return normalized;
+  for (const section of TRACKER_DATA_PANEL_SECTIONS) {
+    if (value[section] === true) {
+      normalized[section] = true;
+    }
+  }
+  return normalized;
+}
+
+export function normalizeTrackerPanelSectionOrder(value: unknown): TrackerDataPanelSection[] {
+  const seen = new Set<TrackerDataPanelSection>();
+  const ordered: TrackerDataPanelSection[] = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (
+        typeof item === "string" &&
+        (TRACKER_DATA_PANEL_SECTIONS as readonly string[]).includes(item) &&
+        !seen.has(item as TrackerDataPanelSection)
+      ) {
+        const section = item as TrackerDataPanelSection;
+        seen.add(section);
+        ordered.push(section);
+      }
+    }
+  }
+  for (const section of TRACKER_DATA_PANEL_SECTIONS) {
+    if (!seen.has(section)) {
+      ordered.push(section);
+    }
+  }
+  return ordered;
+}
+
+function readPositiveIntOrNull(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return null;
+  return Math.round(value);
+}
+
+export function normalizeSummaryPopoverSettings(value: unknown): SummaryPopoverSettings {
+  if (!isPlainRecord(value)) {
+    return { ...DEFAULT_SUMMARY_POPOVER_SETTINGS };
+  }
+  const sourceMode: SummaryPopoverSourceMode =
+    value.sourceMode === "all" || value.sourceMode === "last" || value.sourceMode === "range"
+      ? value.sourceMode
+      : DEFAULT_SUMMARY_POPOVER_SETTINGS.sourceMode;
+  const hideSummarizedMessages =
+    typeof value.hideSummarizedMessages === "boolean"
+      ? value.hideSummarizedMessages
+      : typeof value.hideSummarisedMessages === "boolean"
+        ? value.hideSummarisedMessages
+        : DEFAULT_SUMMARY_POPOVER_SETTINGS.hideSummarizedMessages;
+  const collapseHiddenMessages =
+    typeof value.collapseHiddenMessages === "boolean"
+      ? value.collapseHiddenMessages
+      : DEFAULT_SUMMARY_POPOVER_SETTINGS.collapseHiddenMessages;
+
+  return {
+    sourceMode,
+    contextSize: readPositiveIntOrNull(value.contextSize),
+    rangeStart: readPositiveIntOrNull(value.rangeStart),
+    rangeEnd: readPositiveIntOrNull(value.rangeEnd),
+    hideSummarizedMessages,
+    collapseHiddenMessages,
+  };
+}
+
+export function normalizeUserQuickReplyActions(value: unknown): UserQuickReplyActionConfig[] {
+  if (!Array.isArray(value)) return [];
+  const seenIds = new Set<string>();
+  const normalized: UserQuickReplyActionConfig[] = [];
+
+  for (const entry of value) {
+    if (normalized.length >= QUICK_REPLY_MAX_ITEMS) break;
+    if (!isPlainRecord(entry)) continue;
+
+    const id = typeof entry.id === "string" ? entry.id.trim().slice(0, 80) : "";
+    const label = typeof entry.label === "string" ? entry.label.trim().slice(0, 24) : "";
+    const commandTemplate = typeof entry.commandTemplate === "string" ? entry.commandTemplate.trim().slice(0, 500) : "";
+    if (!id || !label || !commandTemplate || seenIds.has(id)) continue;
+
+    const iconId: QuickReplyIconId =
+      typeof entry.iconId === "string" && (QUICK_REPLY_ICON_IDS as readonly string[]).includes(entry.iconId)
+        ? (entry.iconId as QuickReplyIconId)
+        : "wand";
+    const scope: QuickReplyActionScope =
+      entry.scope === "global" || entry.scope === "mode" || entry.scope === "chat" ? entry.scope : "global";
+    const includeDraft = entry.includeDraft === true;
+    const enabled = entry.enabled !== false;
+
+    if (scope === "mode") {
+      const mode: QuickReplyModeScope | undefined =
+        entry.mode === "conversation" || entry.mode === "roleplay" ? entry.mode : undefined;
+      if (!mode) continue;
+      normalized.push({ id, label, iconId, commandTemplate, includeDraft, scope, mode, enabled });
+    } else if (scope === "chat") {
+      const chatId = typeof entry.chatId === "string" ? entry.chatId.trim() : "";
+      if (!chatId) continue;
+      normalized.push({ id, label, iconId, commandTemplate, includeDraft, scope, chatId, enabled });
+    } else {
+      normalized.push({ id, label, iconId, commandTemplate, includeDraft, scope, enabled });
+    }
+
+    seenIds.add(id);
+  }
+
+  return normalized;
+}
+
+export function mobilePanelClosePatch(): Partial<Pick<UIState, "rightPanelOpen">> {
+  return isMobileViewport() ? { rightPanelOpen: false } : {};
 }
 
 export function openDetailRouteState(
   state: Pick<UIState, "rightPanelOpen" | "rightPanel" | "mobileDetailOriginPanel">,
   patch: FullPageRoutePatch,
 ): FullPageRoutePatch {
+  const mobileOriginPatch: FullPageRoutePatch = isMobileViewport()
+    ? {
+        rightPanelOpen: false,
+        mobileDetailOriginPanel: state.rightPanelOpen ? state.rightPanel : state.mobileDetailOriginPanel,
+      }
+    : {};
+
   return {
     ...CLEARED_DETAIL_IDS,
     ...patch,
-    ...(isMobilePanelViewport()
-      ? {
-          rightPanelOpen: false,
-          mobileDetailOriginPanel: state.rightPanelOpen ? state.rightPanel : state.mobileDetailOriginPanel,
-        }
-      : {}),
+    ...mobileOriginPatch,
   };
 }
 
@@ -343,420 +689,18 @@ export function closeDetailRouteState(
   state: Pick<UIState, "mobileDetailOriginPanel">,
   patch: FullPageRoutePatch,
 ): FullPageRoutePatch {
-  const originPanel = isMobilePanelViewport() ? state.mobileDetailOriginPanel : null;
+  const restorePanel: FullPageRoutePatch =
+    isMobileViewport() && state.mobileDetailOriginPanel
+      ? {
+          rightPanelOpen: true,
+          rightPanel: state.mobileDetailOriginPanel,
+        }
+      : {};
+
   return {
     ...patch,
     editorDirty: false,
     mobileDetailOriginPanel: null,
-    ...(originPanel ? { rightPanelOpen: true, rightPanel: originPanel } : {}),
+    ...restorePanel,
   };
-}
-
-export interface UIState {
-  sidebarOpen: boolean;
-  sidebarWidth: number;
-  rightPanelOpen: boolean;
-  rightPanelWidth: number;
-  rightPanel: Panel;
-  trackerPanelEnabled: boolean;
-  trackerPanelOpen: boolean;
-  trackerPanelSide: TrackerPanelSide;
-  trackerPanelHideHudWidgets: boolean;
-  trackerPanelUseExpressionSprites: boolean;
-  trackerPanelThoughtBubbleDisplay: TrackerThoughtBubbleDisplay;
-  trackerPanelDockedThoughtsAlwaysVisible: boolean;
-  trackerPanelSizeProfile: TrackerPanelSizeProfile;
-  trackerTemperatureUnit: TrackerTemperatureUnit;
-  trackerPanelCollapsedSections: TrackerPanelCollapsedSections;
-  trackerPanelSectionOrder: TrackerPanelSectionOrder;
-  settingsTab: string;
-  pendingSettingsDestination: string | null;
-  modal: { type: string; props?: Record<string, unknown> } | null;
-  theme: "dark" | "light";
-  /** Keep `theme` matched to the device's light/dark setting. On for new installs; picking Dark or Light turns it off. */
-  followSystemTheme: boolean;
-  chatBackground: string | null;
-  /** Blur applied to the current chat background image in px. */
-  chatBackgroundBlur: number;
-  /** When set, the main area shows the full-page character editor instead of chat */
-  characterDetailId: string | null;
-  /** Optional one-shot destination consumed by the character editor after it opens. */
-  characterDetailDestination: "memories" | null;
-  /** When set, the main area shows the full-page lorebook editor instead of chat */
-  lorebookDetailId: string | null;
-  /** Entry id the lorebook editor should expand once loaded. */
-  lorebookEntryDetailId: string | null;
-  /** When set, the main area shows the full-page preset editor instead of chat */
-  presetDetailId: string | null;
-  /** When set, the main area shows the full-page connection editor instead of chat */
-  connectionDetailId: string | null;
-  /** When set, the main area shows the full-page agent editor. Value is the agent *type* id (e.g. "world-state") */
-  agentDetailId: string | null;
-  /** When set, the main area shows the full-page tool editor */
-  toolDetailId: string | null;
-  /** When set, the main area shows the full-page persona editor */
-  personaDetailId: string | null;
-  /** When set, the main area shows the full-page regex script editor */
-  regexDetailId: string | null;
-  /** When true, the main area shows the browser */
-  botBrowserOpen: boolean;
-  /** When true, the main area shows the full-page character library */
-  characterLibraryOpen: boolean;
-  /** True when any open detail editor has unsaved changes */
-  editorDirty: boolean;
-  /** The right panel that launched the active mobile detail route, if any. */
-  mobileDetailOriginPanel: Panel | null;
-
-  // ── Settings (persisted) ──
-  fontSize: FontSize;
-  language: AppLanguage;
-  /** Font size for chat messages (px) */
-  chatFontSize: number;
-  /** Custom font family name (empty = default Inter) */
-  fontFamily: string;
-  enableStreaming: boolean;
-  debugMode: boolean;
-  /** Typewriter speed: 1 (very slow) to 100 (instant). Controls how fast streaming tokens appear. */
-  streamingSpeed: number;
-  /** When true, generated image prompts are shown for review before provider calls are sent. */
-  reviewImagePromptsBeforeSend: boolean;
-  /** When true, character/persona appearance text is allowed into generated image prompts. */
-  imagePromptIncludeAppearances: boolean;
-  /** Preferred prompt wording for image prompt generation. */
-  imagePromptFormat: ImagePromptFormat;
-  /** Reusable image prompt style profiles and global default selection. */
-  imageStyleProfiles: ImageStyleProfileSettings;
-  imageBackgroundWidth: number;
-  imageBackgroundHeight: number;
-  imagePortraitWidth: number;
-  imagePortraitHeight: number;
-  imageSelfieWidth: number;
-  imageSelfieHeight: number;
-
-  messageGrouping: boolean;
-  conversationMessageStyle: ConversationMessageStyle;
-  showTimestamps: boolean;
-  showMemoryRecallIndicators: boolean;
-  showModelName: boolean;
-  showTokenUsage: boolean;
-  showMessageNumbers: boolean;
-  guideGenerations: boolean;
-  showQuickRepliesMenu: boolean;
-  showQuickReplyPostOnly: boolean;
-  showQuickReplyGuide: boolean;
-  showQuickReplyImpersonate: boolean;
-  userQuickReplyActions: UserQuickReplyActionConfig[];
-  confirmBeforeDelete: boolean;
-  /** Number of messages to load per page */
-  messagesPerPage: number;
-  /** Bold quoted dialogue in chat messages; color highlighting can still remain when this is off */
-  /** Preferred quote style applied to user input and displayed model output. */
-  quoteFormat: QuoteFormat;
-  /** When true, model responses are trimmed back to the last complete sentence before saving. */
-  trimIncompleteModelOutput: boolean;
-  /** When true, chat inputs show a microphone button for browser speech-to-text dictation. */
-  speechToTextEnabled: boolean;
-  /** Older on/off switch for the Music Player; the Music Player core module setting replaced it. */
-  musicPlayerEnabled: boolean;
-  /** Optional remote Rust runtime URL. Blank uses the embedded Tauri backend. */
-  remoteRuntimeUrl: string;
-  /** Floating Music Player widget collapsed state. */
-  musicPlayerMobileWidgetCollapsed: boolean;
-  /** Floating Music Player widget position in viewport pixels. */
-  musicPlayerMobileWidgetPosition: FloatingWidgetPosition;
-  /** When true, Roleplay and Conversation modes support arrow-key and touch-swipe navigation between message swipes. */
-  intuitiveSwipeNavigation: boolean;
-  /** When true, moving past the newest swipe on the latest assistant message creates a new reroll. */
-  intuitiveSwipeRerollLatest: boolean;
-  /** When true, pressing Up Arrow with an empty chat input opens the last user message for editing (Conversation/Roleplay). */
-  editLastMessageOnArrowUp: boolean;
-  /** When true, double-clicking or double-tapping a message opens it for editing. */
-  editMessagesOnDoubleClick: boolean;
-  /** Persisted controls shown in the Chat Summary popover settings window. */
-  summaryPopoverSettings: SummaryPopoverSettings;
-
-  // ── Text Appearance ──
-  /** Color for narrator text in RP mode (empty = default amber) */
-  narrationFontColor: string;
-  /** Opacity for narrator text (0–100) */
-  narrationOpacity: number;
-  /** Color for chat message text (empty = theme default) */
-  chatFontColor: string;
-  /** Opacity for roleplay message backgrounds (0–100) */
-  chatFontOpacity: number;
-  /** Layout style for roleplay message avatars */
-  roleplayAvatarStyle: RoleplayAvatarStyle;
-  /** Scale multiplier for Roleplay message avatars. */
-  roleplayAvatarScale: number;
-  /** Default scale multiplier for Roleplay full-body sprites. */
-  roleplaySpriteScale: number;
-  /** Text outline/stroke width in px (0 = off) */
-  textStrokeWidth: number;
-  /** Text outline/stroke color */
-  textStrokeColor: string;
-
-  // ── Visual Theme ──
-  visualTheme: VisualTheme;
-
-  // ── Conversation Gradient (per color-scheme) ──
-  convoGradient: {
-    dark: { from: string; to: string };
-    light: { from: string; to: string };
-  };
-
-  // ── Sound ──
-  convoNotificationSound: boolean;
-  rpNotificationSound: boolean;
-  /** Sound used for local Conversation and Roleplay notification pings. */
-  notificationSound: NotificationSoundId;
-  /** Optional browser-readable audio data URL for custom notification pings. */
-  customNotificationSound: CustomNotificationSound | null;
-  /** Text reveal blip mode for generated Conversation and Roleplay text. */
-  textBlipMode: TextBlipMode;
-  /** Optional locally persisted custom blip sound, stored as a small data URL. */
-  customTextBlipSound: CustomTextBlipSound | null;
-  /** When true, show native local notifications for new Conversation and Roleplay messages while De-Koi is unfocused. */
-  conversationBrowserNotifications: boolean;
-  /** Show an in-app notification containing the exact automatic memory capture. */
-  automaticMemoryCaptureNotifications: boolean;
-
-  // ── Custom Conversation Prompt ──
-  /** User's custom default system prompt for new conversations (null = built-in default). */
-  customConversationPrompt: string | null;
-
-  // ── Schedule Generation Preferences ──
-  /** Free-form user guidance injected into the conversation-mode schedule generation prompt (empty = unset). */
-  scheduleGenerationPreferences: string;
-
-  // ── Input ──
-  enterToSendRP: boolean;
-  enterToSendConvo: boolean;
-
-  // ── Roleplay Effects ──
-  weatherEffects: boolean;
-  /** Roleplay scene sound: an ambient bed and sound effects made by ElevenLabs. Off by default (it costs credits). */
-  roleplaySceneSound: boolean;
-  /** How a script is displayed in the player: progressive beat reveal (default), full script, or single-beat focus. */
-  tranceViewMode: TranceViewMode;
-  /** What moves behind a trance session's lines. */
-  tranceBackdrop: TranceBackdrop;
-  /** Whether a trance session is read aloud, and whether it moves on by itself (eyes closed). Off by default (it costs credits). */
-  tranceVoice: TranceVoiceMode;
-  /** Whether trance lines wait for a press or move on by themselves (always by themselves with eyes closed). */
-  trancePace: TrancePace;
-  /** The words on a trance session's button: quiet ("Go on") or affirming ("Feels nice"). */
-  tranceButtonWords: TranceButtonWords;
-  /** The sound under a trance session: picked from the session, a fixed one, or none. */
-  tranceAmbience: TranceAmbience;
-  /** How loud that sound is, 0 to 1. */
-  tranceAmbienceVolume: number;
-  /** 0 to 1. */
-  sceneAmbientVolume: number;
-  /** 0 to 1. */
-  sceneEffectsVolume: number;
-
-  // ── HUD Layout ──
-  hudPosition: HudPosition;
-
-  // ── Onboarding ──
-  hasCompletedOnboarding: boolean;
-  /** Transient explicit request for the optional spotlight tour. */
-  onboardingTourOpen: boolean;
-
-  // ── Dismissals ──
-  linkApiBannerDismissed: boolean;
-
-  // ── EchoChamber ──
-  echoChamberOpen: boolean;
-  echoChamberSide: EchoChamberSide;
-  echoChamberDismissedChatIds: Record<string, boolean>;
-
-  // ── User Status ──
-  /** The user's sticky manual status. "dnd" locks presence; "active" allows automatic idle. Persisted. */
-  userStatusManual: UserStatus;
-  /** Effective status: "active" or "idle" from app presence, unless manual DND is enabled. */
-  userStatus: UserStatus;
-  /** Optional short activity shown with the user's status in Conversation mode. */
-  userActivity: string;
-
-  // ── Impersonate Settings ──
-  /** Custom prompt template for /impersonate (empty = use the built-in default). Persisted. */
-  impersonatePromptTemplate: string;
-  /** Show a quick /impersonate button in the chat input toolbar. Persisted. */
-  impersonateShowQuickButton: boolean;
-  /** When true, CYOA choices generate impersonate requests instead of normal user messages. Persisted. */
-  impersonateCyoaChoices: boolean;
-  /** Override preset used when impersonating (null = use chat default). Persisted. */
-  impersonatePresetId: string | null;
-  /** Override connection used when impersonating (null = use chat default). Persisted. */
-  impersonateConnectionId: string | null;
-  /** When true, suppress agent pipeline during impersonate. Persisted. */
-  impersonateBlockAgents: boolean;
-
-  /** Transient: true when center content area is too narrow (overflow detected) */
-  centerCompact: boolean;
-
-  /** Transient: mobile-only flag to open the chat toolbar menu (···) from the TopBar */
-  mobileChatToolsOpen: boolean;
-
-  // Actions
-  toggleSidebar: () => void;
-  setSidebarOpen: (open: boolean) => void;
-  setSidebarWidth: (width: number) => void;
-  setRightPanelWidth: (width: number) => void;
-  toggleTrackerPanel: () => void;
-  setTrackerPanelEnabled: (enabled: boolean) => void;
-  setTrackerPanelOpen: (open: boolean) => void;
-  setTrackerPanelSide: (side: TrackerPanelSide) => void;
-  setTrackerPanelHideHudWidgets: (hidden: boolean) => void;
-  setTrackerPanelUseExpressionSprites: (enabled: boolean) => void;
-  setTrackerPanelThoughtBubbleDisplay: (display: TrackerThoughtBubbleDisplay) => void;
-  setTrackerPanelDockedThoughtsAlwaysVisible: (visible: boolean) => void;
-  setTrackerPanelSizeProfile: (profile: TrackerPanelSizeProfile) => void;
-  setTrackerTemperatureUnit: (unit: TrackerTemperatureUnit) => void;
-  setTrackerPanelSectionOrder: (order: TrackerPanelSectionOrder) => void;
-  setTrackerPanelSectionCollapsed: (section: TrackerDataPanelSection, collapsed: boolean) => void;
-  toggleTrackerPanelSectionCollapsed: (section: TrackerDataPanelSection) => void;
-  openRightPanel: (panel: Panel) => void;
-  closeRightPanel: () => void;
-  toggleRightPanel: (panel: Panel) => void;
-  setSettingsTab: (tab: string) => void;
-  setPendingSettingsDestination: (destination: string | null) => void;
-  openModal: (type: string, props?: Record<string, unknown>) => void;
-  closeModal: () => void;
-  setTheme: (theme: "dark" | "light") => void;
-  setFollowSystemTheme: (follow: boolean) => void;
-  setChatBackground: (url: string | null) => void;
-  setChatBackgroundBlur: (v: number) => void;
-  openCharacterDetail: (id: string, destination?: "memories") => void;
-  clearCharacterDetailDestination: () => void;
-  closeCharacterDetail: () => void;
-  openLorebookDetail: (id: string) => void;
-  openLorebookEntryDetail: (lorebookId: string, entryId: string) => void;
-  clearLorebookEntryDetail: () => void;
-  closeLorebookDetail: () => void;
-  openPresetDetail: (id: string) => void;
-  closePresetDetail: () => void;
-  openConnectionDetail: (id: string) => void;
-  closeConnectionDetail: () => void;
-  openAgentDetail: (agentType: string) => void;
-  closeAgentDetail: () => void;
-  openToolDetail: (id: string) => void;
-  closeToolDetail: () => void;
-  openPersonaDetail: (id: string) => void;
-  closePersonaDetail: () => void;
-  openRegexDetail: (id: string) => void;
-  closeRegexDetail: () => void;
-  openCharacterLibrary: () => void;
-  closeCharacterLibrary: () => void;
-  openBotBrowser: () => void;
-  closeBotBrowser: () => void;
-
-  /** Returns true if any full-page detail editor is currently open */
-  hasAnyDetailOpen: () => boolean;
-  /** Close all detail editors at once */
-  closeAllDetails: () => void;
-  /** Update the editor dirty flag (called by detail editors when their dirty state changes) */
-  setEditorDirty: (dirty: boolean) => void;
-
-  // Settings actions
-  setFontSize: (size: FontSize) => void;
-  setLanguage: (language: AppLanguage) => void;
-  setChatFontSize: (size: number) => void;
-  setFontFamily: (family: string) => void;
-  setEnableStreaming: (v: boolean) => void;
-  setDebugMode: (v: boolean) => void;
-  setStreamingSpeed: (v: number) => void;
-  setReviewImagePromptsBeforeSend: (v: boolean) => void;
-  setImagePromptIncludeAppearances: (v: boolean) => void;
-  setImagePromptFormat: (format: ImagePromptFormat) => void;
-  setImageStyleProfiles: (settings: ImageStyleProfileSettings) => void;
-  setImageStyleProfileId: (profileId: string) => void;
-  setImageBackgroundDimensions: (width: number, height: number) => void;
-  setImagePortraitDimensions: (width: number, height: number) => void;
-  setImageSelfieDimensions: (width: number, height: number) => void;
-
-  setMessageGrouping: (v: boolean) => void;
-  setConversationMessageStyle: (v: ConversationMessageStyle) => void;
-  setShowTimestamps: (v: boolean) => void;
-  setShowMemoryRecallIndicators: (v: boolean) => void;
-  setShowModelName: (v: boolean) => void;
-  setShowTokenUsage: (v: boolean) => void;
-  setShowMessageNumbers: (v: boolean) => void;
-  setGuideGenerations: (v: boolean) => void;
-  setShowQuickRepliesMenu: (v: boolean) => void;
-  setShowQuickReplyPostOnly: (v: boolean) => void;
-  setShowQuickReplyGuide: (v: boolean) => void;
-  setShowQuickReplyImpersonate: (v: boolean) => void;
-  setUserQuickReplyActions: (actions: UserQuickReplyActionConfig[]) => void;
-  setConfirmBeforeDelete: (v: boolean) => void;
-  setMessagesPerPage: (n: number) => void;
-  setQuoteFormat: (v: QuoteFormat) => void;
-  setTrimIncompleteModelOutput: (v: boolean) => void;
-  setSpeechToTextEnabled: (v: boolean) => void;
-  setMusicPlayerEnabled: (v: boolean) => void;
-  setRemoteRuntimeUrl: (v: string) => void;
-  setMusicPlayerMobileWidgetCollapsed: (v: boolean) => void;
-  setMusicPlayerMobileWidgetPosition: (position: FloatingWidgetPosition) => void;
-  setIntuitiveSwipeNavigation: (v: boolean) => void;
-  setIntuitiveSwipeRerollLatest: (v: boolean) => void;
-  setEditLastMessageOnArrowUp: (v: boolean) => void;
-  setEditMessagesOnDoubleClick: (v: boolean) => void;
-  setSummaryPopoverSettings: (settings: Partial<SummaryPopoverSettings>) => void;
-  setNarrationFontColor: (v: string) => void;
-  setNarrationOpacity: (v: number) => void;
-  setChatFontColor: (v: string) => void;
-  setChatFontOpacity: (v: number) => void;
-  setRoleplayAvatarStyle: (v: RoleplayAvatarStyle) => void;
-  setRoleplayAvatarScale: (v: number) => void;
-  setRoleplaySpriteScale: (v: number) => void;
-  setTextStrokeWidth: (v: number) => void;
-  setTextStrokeColor: (v: string) => void;
-  setCenterCompact: (v: boolean) => void;
-  setMobileChatToolsOpen: (v: boolean) => void;
-  setVisualTheme: (v: VisualTheme) => void;
-  setConvoGradientField: (scheme: "dark" | "light", field: "from" | "to", value: string) => void;
-  setConvoNotificationSound: (v: boolean) => void;
-  setRpNotificationSound: (v: boolean) => void;
-  setNotificationSound: (v: NotificationSoundId) => void;
-  setCustomNotificationSound: (v: CustomNotificationSound | null) => void;
-  setTextBlipMode: (v: TextBlipMode) => void;
-  setCustomTextBlipSound: (v: CustomTextBlipSound | null) => void;
-  setConversationBrowserNotifications: (v: boolean) => void;
-  setAutomaticMemoryCaptureNotifications: (v: boolean) => void;
-  setCustomConversationPrompt: (v: string | null) => void;
-  setScheduleGenerationPreferences: (v: string) => void;
-  setEnterToSendRP: (v: boolean) => void;
-  setEnterToSendConvo: (v: boolean) => void;
-  setWeatherEffects: (v: boolean) => void;
-  setRoleplaySceneSound: (v: boolean) => void;
-  setTranceViewMode: (v: TranceViewMode) => void;
-  setTranceBackdrop: (v: TranceBackdrop) => void;
-  setTranceVoice: (v: TranceVoiceMode) => void;
-  setTrancePace: (v: TrancePace) => void;
-  setTranceButtonWords: (v: TranceButtonWords) => void;
-  setTranceAmbience: (v: TranceAmbience) => void;
-  setTranceAmbienceVolume: (v: number) => void;
-  setSceneAmbientVolume: (v: number) => void;
-  setSceneEffectsVolume: (v: number) => void;
-  setHudPosition: (v: HudPosition) => void;
-
-  // Impersonate settings actions
-  setImpersonatePromptTemplate: (v: string) => void;
-  setImpersonateShowQuickButton: (v: boolean) => void;
-  setImpersonateCyoaChoices: (v: boolean) => void;
-  setImpersonatePresetId: (id: string | null) => void;
-  setImpersonateConnectionId: (id: string | null) => void;
-  setImpersonateBlockAgents: (v: boolean) => void;
-
-  setHasCompletedOnboarding: (v: boolean) => void;
-  setOnboardingTourOpen: (open: boolean) => void;
-  dismissLinkApiBanner: () => void;
-  setEchoChamberOpen: (open: boolean, chatId?: string | null) => void;
-  toggleEchoChamber: (chatId?: string | null) => void;
-  setEchoChamberSide: (side: EchoChamberSide) => void;
-  setUserStatus: (status: UserStatus) => void;
-  /** Sets sticky DND, or clears DND and applies an immediate active/idle effective status. */
-  setUserStatusManual: (status: UserStatus) => void;
-  setUserActivity: (activity: string) => void;
 }

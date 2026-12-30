@@ -1,32 +1,35 @@
-import { parseRecord, readString, stringArray, type JsonRecord } from "./runtime-records";
+import { parseRecord, readString, stringArray } from "./runtime-records";
 
-/** Character IDs muted for this chat. They remain attached to the chat, but are excluded from generation. */
-function inactiveCharacterIds(chat: JsonRecord): Set<string> {
-  return new Set(
-    stringArray(parseRecord(chat.metadata).inactiveCharacterIds)
-      .map((id) => id.trim())
-      .filter(Boolean),
-  );
+type ActiveCharactersChat = {
+  characterIds?: unknown;
+  metadata?: unknown;
+};
+
+export function activeCharacterIds(chat: ActiveCharactersChat | null | undefined): string[] {
+  const characterIds = stringArray(chat?.characterIds);
+  if (characterIds.length === 0) return [];
+  const inactiveIds = new Set(stringArray(parseRecord(chat?.metadata).inactiveCharacterIds));
+  if (inactiveIds.size === 0) return characterIds;
+  return characterIds.filter((id) => !inactiveIds.has(id));
 }
 
-export function activeCharacterIds(chat: JsonRecord): string[] {
-  const inactiveIds = inactiveCharacterIds(chat);
-  return stringArray(chat.characterIds).filter((id) => !inactiveIds.has(id));
-}
-
-export function assertRequestedCharacterIsActive(chat: JsonRecord, characterId: unknown): void {
+export function assertRequestedCharacterIsActive(
+  chat: ActiveCharactersChat | null | undefined,
+  characterId: unknown,
+): void {
   const requestedId = readString(characterId).trim();
   if (!requestedId) return;
-  const allCharacterIds = stringArray(chat.characterIds);
-  if (!allCharacterIds.includes(requestedId)) return;
-  if (inactiveCharacterIds(chat).has(requestedId)) {
+  const characterIds = stringArray(chat?.characterIds);
+  if (!characterIds.includes(requestedId)) return;
+  const inactiveIds = new Set(stringArray(parseRecord(chat?.metadata).inactiveCharacterIds));
+  if (inactiveIds.has(requestedId)) {
     throw new Error("This character is inactive in this group chat. Mark them active before generating a reply.");
   }
 }
 
-export function assertChatHasActiveCharacters(chat: JsonRecord): void {
-  const allCharacterIds = stringArray(chat.characterIds);
-  if (allCharacterIds.length > 0 && activeCharacterIds(chat).length === 0) {
+export function assertChatHasActiveCharacters(chat: ActiveCharactersChat | null | undefined): void {
+  const characterIds = stringArray(chat?.characterIds);
+  if (characterIds.length > 0 && activeCharacterIds(chat).length === 0) {
     throw new Error("At least one character must be active before generating a reply.");
   }
 }

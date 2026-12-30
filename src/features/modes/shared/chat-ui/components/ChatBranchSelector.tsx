@@ -1,26 +1,55 @@
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
-import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, GitBranch, Loader2, MessageSquare } from "lucide-react";
-import { useChatGroup } from "../../../../catalog/chats/index";
-import { getChatDisplayName } from "../../../../../shared/lib/chat-display";
-import { useChatStore } from "../../../../../shared/stores/chat.store";
-import { cn } from "../../../../../shared/lib/utils";
+import { Check, ChevronDown, GitBranch } from "lucide-react";
 
-interface ChatBranchSelectorProps {
-  activeChatId: string | null;
-  activeChatName?: string | null;
-  groupId?: string | null;
-  variant?: "conversation" | "roleplay";
-  compact?: boolean;
-  className?: string;
-  triggerAriaHidden?: boolean;
-  triggerTabIndex?: number;
-}
+import type { Chat } from "../../../../../engine/contracts/types/chat";
+import { getChatDisplayName } from "../../../../../shared/lib/chat-display";
+import { cn } from "../../../../../shared/lib/utils";
+import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { useChatGroup } from "../../../../catalog/chats/index";
 
 export interface ChatBranchSelectorHandle {
   open: () => void;
   toggle: () => void;
   close: () => void;
+}
+
+interface ChatBranchSelectorProps {
+  activeChatId: string;
+  activeChatName?: string | null;
+  groupId?: string | null;
+  variant?: "conversation" | "roleplay";
+  compact?: boolean;
+  triggerAriaHidden?: boolean;
+  triggerTabIndex?: number;
+  className?: string;
+}
+
+interface PopoverCoords {
+  top: number;
+  left: number;
+}
+
+const POPOVER_WIDTH_PX = 256;
+const VIEWPORT_PADDING_PX = 12;
+const POPOVER_GAP_PX = 6;
+
+function readBranchLabel(branch: Chat, fallbackName?: string | null): string {
+  return getChatDisplayName(branch).trim() || fallbackName?.trim() || "Untitled branch";
+}
+
+function updatedAtMs(chat: Chat): number {
+  const parsed = Date.parse(chat.updatedAt ?? "");
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 export const ChatBranchSelector = forwardRef<ChatBranchSelectorHandle, ChatBranchSelectorProps>(
@@ -31,216 +60,178 @@ export const ChatBranchSelector = forwardRef<ChatBranchSelectorHandle, ChatBranc
       groupId,
       variant = "conversation",
       compact = false,
-      className,
       triggerAriaHidden,
       triggerTabIndex,
+      className,
     },
     ref,
   ) {
-    const { data: groupChats, isLoading } = useChatGroup(groupId ?? null);
-    const setActiveChatId = useChatStore((s) => s.setActiveChatId);
     const [open, setOpen] = useState(false);
-    const buttonRef = useRef<HTMLButtonElement>(null);
+    const [coords, setCoords] = useState<PopoverCoords | null>(null);
+    const triggerRef = useRef<HTMLButtonElement>(null);
     const popoverRef = useRef<HTMLDivElement>(null);
-    const [position, setPosition] = useState<{ top: number; left: number; width: number }>({
-      top: 0,
-      left: 0,
-      width: 280,
-    });
+    const setActiveChatId = useChatStore((s) => s.setActiveChatId);
+
+    const { data: groupChats, isLoading } = useChatGroup(groupId ?? null);
+
+    const branches = useMemo(() => {
+      const list = [...(groupChats ?? [])];
+      list.sort((a, b) => {
+        if (a.id === activeChatId && b.id !== activeChatId) return -1;
+        if (b.id === activeChatId && a.id !== activeChatId) return 1;
+        return updatedAtMs(b) - updatedAtMs(a);
+      });
+      return list;
+    }, [activeChatId, groupChats]);
+
+    const openMenu = useCallback(() => setOpen(true), []);
+    const closeMenu = useCallback(() => setOpen(false), []);
+    const toggleMenu = useCallback(() => setOpen((prev) => !prev), []);
 
     useImperativeHandle(
       ref,
       () => ({
-        open: () => setOpen(true),
-        toggle: () => setOpen((value) => !value),
-        close: () => setOpen(false),
+        open: openMenu,
+        toggle: toggleMenu,
+        close: closeMenu,
       }),
-      [],
+      [closeMenu, openMenu, toggleMenu],
     );
 
-    const branches = useMemo(() => {
-      const rows = [...(groupChats ?? [])];
-      rows.sort((left, right) => {
-        if (left.id === activeChatId) return -1;
-        if (right.id === activeChatId) return 1;
-        return new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime();
-      });
-      return rows;
-    }, [activeChatId, groupChats]);
-
-    const currentBranch = branches.find((chat) => chat.id === activeChatId);
+    const updatePosition = useCallback(() => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const width = popoverRef.current?.offsetWidth || POPOVER_WIDTH_PX;
+      const maxLeft = Math.max(VIEWPORT_PADDING_PX, window.innerWidth - width - VIEWPORT_PADDING_PX);
+      const preferredLeft = rect.right - width;
+      const left = Math.min(Math.max(VIEWPORT_PADDING_PX, preferredLeft), maxLeft);
+      const top = Math.max(VIEWPORT_PADDING_PX, rect.bottom + POPOVER_GAP_PX);
+      setCoords({ top, left });
+    }, []);
 
     useLayoutEffect(() => {
-      if (!open || !buttonRef.current) return;
-      const rect = buttonRef.current.getBoundingClientRect();
-      setPosition({
-        top: rect.bottom + 8,
-        left: Math.max(12, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 280) - 12)),
-        width: Math.max(rect.width, 280),
-      });
-    }, [branches.length, open]);
+      if (!open) return;
+      updatePosition();
+    }, [open, branches.length, updatePosition]);
 
     useEffect(() => {
       if (!open) return;
 
-      const handlePointerDown = (event: MouseEvent) => {
-        const target = event.target as Node;
-        if (buttonRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      const handleMouseDown = (event: MouseEvent) => {
+        const target = event.target as Node | null;
+        if (!target) return;
+        if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
         setOpen(false);
       };
 
-      const handleEscape = (event: KeyboardEvent) => {
-        if (event.key === "Escape") setOpen(false);
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          setOpen(false);
+        }
       };
 
       const handleResize = () => setOpen(false);
 
       const handleScroll = (event: Event) => {
-        if (popoverRef.current?.contains(event.target as Node)) return;
+        const target = event.target as Node | null;
+        if (target && popoverRef.current?.contains(target)) return;
         setOpen(false);
       };
 
-      document.addEventListener("mousedown", handlePointerDown);
-      document.addEventListener("keydown", handleEscape);
+      document.addEventListener("mousedown", handleMouseDown);
+      document.addEventListener("keydown", handleKeyDown);
       window.addEventListener("resize", handleResize);
       window.addEventListener("scroll", handleScroll, true);
-
       return () => {
-        document.removeEventListener("mousedown", handlePointerDown);
-        document.removeEventListener("keydown", handleEscape);
+        document.removeEventListener("mousedown", handleMouseDown);
+        document.removeEventListener("keydown", handleKeyDown);
         window.removeEventListener("resize", handleResize);
         window.removeEventListener("scroll", handleScroll, true);
       };
     }, [open]);
 
-    if (!groupId) return null;
-    if (!isLoading && branches.length <= 1) return null;
+    if (!groupId || (!isLoading && branches.length <= 1)) return null;
 
-    const branchLabel = currentBranch ? getChatDisplayName(currentBranch) : (activeChatName ?? "Current branch");
-    const roleplayMinimal = variant === "roleplay" && !compact;
-    const buttonClassName =
+    const activeBranch = branches.find((b) => b.id === activeChatId);
+    const activeLabel = activeBranch ? readBranchLabel(activeBranch, activeChatName) : (activeChatName ?? "Branches");
+
+    const triggerClass =
       variant === "roleplay"
-        ? "border border-foreground/10 bg-foreground/5 text-foreground/80 hover:bg-foreground/10 hover:text-foreground"
-        : "bg-black/30 text-foreground/90 hover:bg-black/50";
-    const badgeClassName =
-      variant === "roleplay" ? "bg-foreground/10 text-foreground/60" : "bg-black/30 text-foreground/60";
+        ? "flex h-8 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-2.5 text-xs font-medium text-white/90 backdrop-blur-md transition-colors hover:bg-black/65"
+        : "flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/80 px-2.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]";
 
     return (
       <>
         <button
-          ref={buttonRef}
+          ref={triggerRef}
           type="button"
-          onClick={(event) => {
-            if (compact) event.stopPropagation();
-            setOpen((value) => !value);
-          }}
-          aria-label={isLoading ? "Switch branch" : `Switch branch (${branches.length} branches)`}
-          className={cn(
-            compact
-              ? "relative flex h-8 w-8 items-center justify-center rounded-lg backdrop-blur-sm transition-colors"
-              : roleplayMinimal
-                ? "flex h-8 min-w-14 items-center gap-1.5 rounded-lg px-2 py-1 text-left backdrop-blur-sm transition-colors"
-                : "flex max-w-[min(15rem,calc(100vw-9rem))] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left backdrop-blur-sm transition-colors",
-            buttonClassName,
-            className,
-          )}
-          title="Switch branch"
+          aria-haspopup="listbox"
+          aria-expanded={open}
           aria-hidden={triggerAriaHidden}
           tabIndex={triggerTabIndex}
+          aria-label={`Branches (${branches.length})`}
+          title={`Switch branch (${activeLabel})`}
+          onClick={(event) => {
+            if (compact) event.stopPropagation();
+            toggleMenu();
+          }}
+          className={cn(triggerClass, compact && "px-2", className)}
         >
-          <GitBranch size="0.8125rem" className="shrink-0" />
-          {compact ? (
-            <span
-              className={cn(
-                "absolute -right-1 -top-1 flex min-w-4 justify-center rounded-full px-1 text-[0.5625rem] font-semibold leading-4",
-                badgeClassName,
-              )}
-            >
-              {isLoading ? <Loader2 size="0.5625rem" className="mt-0.5 animate-spin" /> : branches.length}
-            </span>
-          ) : roleplayMinimal ? (
-            <>
-              <span
-                className={cn(
-                  "shrink-0 rounded-full px-1.5 py-0.5 text-[0.625rem] font-medium tabular-nums",
-                  badgeClassName,
-                )}
-              >
-                {isLoading ? <Loader2 size="0.6875rem" className="animate-spin" /> : branches.length}
-              </span>
-              <ChevronDown size="0.75rem" className={cn("shrink-0 transition-transform", open && "rotate-180")} />
-            </>
-          ) : (
-            <>
-              <span className="min-w-0 flex-1 truncate text-[0.75rem] font-medium">{branchLabel}</span>
-              <span className={cn("shrink-0 rounded-full px-1.5 py-0.5 text-[0.625rem] font-medium", badgeClassName)}>
-                {isLoading ? <Loader2 size="0.6875rem" className="animate-spin" /> : branches.length}
-              </span>
-              <ChevronDown size="0.75rem" className={cn("shrink-0 transition-transform", open && "rotate-180")} />
-            </>
-          )}
+          <GitBranch size="0.8125rem" className="shrink-0" aria-hidden="true" />
+          {!compact && <span className="max-w-[8rem] truncate">{activeLabel}</span>}
+          <span className="rounded bg-current/10 px-1 text-[0.6875rem] leading-4">{branches.length}</span>
+          <ChevronDown
+            size="0.75rem"
+            className={cn("shrink-0 transition-transform", open && "rotate-180")}
+            aria-hidden="true"
+          />
         </button>
 
         {open &&
+          typeof document !== "undefined" &&
           createPortal(
             <div
               ref={popoverRef}
-              data-chat-branch-popover
-              className="fixed z-[9999] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--card)] shadow-2xl shadow-black/40"
-              style={{ top: position.top, left: position.left, width: position.width }}
+              data-chat-branch-popover=""
+              role="listbox"
+              aria-label="Chat branches"
+              style={coords ? { top: coords.top, left: coords.left } : { visibility: "hidden", top: 0, left: 0 }}
+              className="fixed z-[9999] flex max-h-72 w-64 max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] text-[var(--card-foreground)] shadow-2xl"
             >
-              <div className="border-b border-[var(--border)] px-3 py-2">
-                <div className="text-[0.6875rem] font-semibold uppercase tracking-[0.16em] text-[var(--muted-foreground)]">
-                  Chat Branches
-                </div>
-                <div className="mt-1 text-xs text-[var(--muted-foreground)]">
-                  Switch branches without opening Manage Chat Files.
-                </div>
+              <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--foreground)]">
+                  <GitBranch size="0.8125rem" aria-hidden="true" />
+                  Branches
+                </span>
+                <span className="text-[0.6875rem] text-[var(--muted-foreground)]">{branches.length}</span>
               </div>
 
-              <div className="max-h-[min(22rem,calc(100vh-8rem))] overflow-y-auto p-2">
+              <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto p-1.5">
                 {branches.map((branch) => {
                   const isActive = branch.id === activeChatId;
-                  const updatedAt = new Date(branch.updatedAt).toLocaleString(undefined, {
-                    month: "short",
-                    day: "numeric",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  });
-
+                  const label = readBranchLabel(branch);
                   return (
                     <button
                       key={branch.id}
                       type="button"
+                      role="option"
+                      aria-selected={isActive}
                       onClick={() => {
                         setActiveChatId(branch.id);
                         setOpen(false);
                       }}
                       className={cn(
-                        "flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors",
-                        isActive ? "bg-sky-500/10 text-[var(--foreground)]" : "hover:bg-[var(--accent)]",
+                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--accent)]",
+                        isActive
+                          ? "bg-[var(--accent)]/60 font-semibold text-[var(--foreground)]"
+                          : "text-[var(--foreground)]",
                       )}
                     >
-                      <div
-                        className={cn(
-                          "flex h-8 w-8 shrink-0 items-center justify-center rounded-xl",
-                          isActive
-                            ? "bg-gradient-to-br from-sky-400 to-blue-500 text-white"
-                            : "bg-[var(--secondary)] text-[var(--muted-foreground)]",
-                        )}
-                      >
-                        {isActive ? <Check size="0.875rem" /> : <MessageSquare size="0.875rem" />}
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium">{getChatDisplayName(branch)}</div>
-                        <div className="text-[0.6875rem] text-[var(--muted-foreground)]">Updated {updatedAt}</div>
-                      </div>
-
+                      <span className="min-w-0 flex-1 truncate">{label}</span>
                       {isActive && (
-                        <span className="shrink-0 rounded-full bg-sky-500/15 px-2 py-0.5 text-[0.625rem] font-medium text-sky-400">
-                          Active
-                        </span>
+                        <Check size="0.8125rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
                       )}
                     </button>
                   );

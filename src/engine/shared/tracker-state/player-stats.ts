@@ -7,407 +7,485 @@ import type {
   QuestProgress,
   RPGAttributes,
 } from "../../contracts/types/tracker-state";
-import {
-  boolish,
-  isRecord,
-  parseRecord,
-  readNonNegativeInteger,
-  readNumber,
-  readString,
-} from "../../generation/runtime-records";
+import { isRecord } from "../value-readers";
+import { makeManualTrackerRowId } from "./tracker-row-ids";
 
-type QuestUpdateAction = "create" | "update" | "complete" | "fail";
-
-interface NormalizedQuestUpdate {
-  action: QuestUpdateAction;
-  questName: string;
-  description?: string;
-  objectives?: QuestObjective[];
-  rewards?: string[];
-  notes?: string;
+function readTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-type RpgAttributeKey = keyof RPGAttributes;
-
-const RPG_ATTRIBUTE_KEYS: RpgAttributeKey[] = ["str", "dex", "con", "int", "wis", "cha"];
-
-/**
- * Keys that wrap a nested collection of quests rather than a single quest. When an
- * `activeQuests` value is a record carrying one of these, recurse into it instead of
- * trying to read the wrapper itself as a quest.
- */
-const NESTED_QUEST_KEYS = ["quests", "activeQuests", "groups", "items", "children"] as const;
-
-function parseQuestObjective(value: unknown): QuestObjective | null {
-  if (typeof value === "string") {
-    const text = value.trim();
-    return text ? { objectiveId: "", text, completed: false } : null;
+function readFiniteNumber(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
   }
-  const record = parseRecord(value);
-  const text = firstString(record.text, record.description, record.objective, record.name, record.title);
-  if (!text) return null;
-  const status = readString(record.status ?? record.done)
-    .trim()
-    .toLowerCase();
-  return {
-    objectiveId: readString(record.objectiveId).trim(),
-    text,
-    completed: boolish(record.completed, status === "complete" || status === "completed" || status === "done"),
-  };
+  return fallback;
 }
 
-function firstString(...values: unknown[]): string | undefined {
-  for (const value of values) {
-    const text = readString(value).trim();
-    if (text) return text;
-  }
-  return undefined;
-}
-
-function readStringList(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const entries = value.map((entry) => readString(entry).trim()).filter(Boolean);
-  return entries.length ? entries : undefined;
-}
-
-function questMetadataFromRecord(
-  record: Record<string, unknown>,
-): Pick<NormalizedQuestUpdate, "description" | "rewards" | "notes"> {
-  const description = readString(record.description).trim();
-  const rewards = readStringList(record.rewards);
-  const notes = readString(record.notes).trim();
-  return {
-    ...(description ? { description } : {}),
-    ...(rewards ? { rewards } : {}),
-    ...(notes ? { notes } : {}),
-  };
-}
-
-/** A keyed-map entry only earns the map key as its name when it actually looks
- *  like a quest. Prevents an arbitrary non-quest record from being promoted to
- *  a phantom quest named after its key (matches the legacy behavior). */
-function looksLikeQuestRecord(record: Record<string, unknown>): boolean {
-  return (
-    record.questEntryId !== undefined ||
-    record.objectives !== undefined ||
-    record.currentStage !== undefined ||
-    record.completed !== undefined
-  );
-}
-
-function parseQuest(value: unknown, fallbackName?: string): QuestProgress | null {
-  const record = parseRecord(value);
-  let name = readString(record.name).trim() || readString(record.questName).trim();
-  if (!name && looksLikeQuestRecord(record)) {
-    name = readString(fallbackName).trim();
-  }
-  if (!name) return null;
-  const questEntryId = readString(record.questEntryId).trim() || name;
-  // Route objectives through collectQuestObjectives so non-array wrappers
-  // (e.g. `{ tasks: [...] }`) and object-shaped objectives are recovered, the
-  // same way the quest-update path does, rather than dropped.
-  const objectives = record.objectives === undefined ? [] : collectQuestObjectives(record.objectives);
-  return {
-    questEntryId,
-    name,
-    ...questMetadataFromRecord(record),
-    currentStage: Math.max(0, readNonNegativeInteger(record.currentStage, 0)),
-    objectives,
-    completed: boolish(record.completed, false),
-  };
-}
-
-/**
- * Normalize an arbitrary `activeQuests` value into a flat `QuestProgress[]`.
- *
- * Restores legacy tolerance for non-array shapes that some imported saves and older
- * agents produce: plain arrays, keyed quest maps (`{ questId: quest }`), grouped
- * containers (`{ quests: [...] }`, `{ groups: [...] }`), and nested collections.
- */
-function normalizeActiveQuestCollection(value: unknown, depth = 0): QuestProgress[] {
-  if (value == null || depth > 5) return [];
+function readStringList(value: unknown): string[] {
   if (Array.isArray(value)) {
-    return value.flatMap((entry) => normalizeActiveQuestCollection(entry, depth + 1));
+    return value.map(readTrimmedString).filter(Boolean);
   }
-  if (!isRecord(value)) return [];
-
-  // Aggregate quests across ALL nested wrapper keys, not just the first present
-  // one, so a container carrying several (e.g. both `quests` and `groups`) does
-  // not silently drop siblings, and a present-but-empty wrapper does not swallow
-  // keyed quests alongside it. Only treat the wrapper branch as taken when it
-  // actually yields quests; otherwise fall through to single-quest / keyed-entry
-  // parsing below.
-  const nested = NESTED_QUEST_KEYS.flatMap((key) =>
-    value[key] === undefined ? [] : normalizeActiveQuestCollection(value[key], depth + 1),
-  );
-  if (nested.length > 0) return nested;
-
-  const single = parseQuest(value);
-  if (single) return [single];
-
-  const nestedKeys = NESTED_QUEST_KEYS as readonly string[];
-  return Object.entries(value).flatMap(([key, entry]) => {
-    // Wrapper keys were already handled by the aggregate above; skip them here
-    // so a present-but-empty wrapper (e.g. `quests: []`) is not misread as a
-    // keyed quest entry named after the wrapper key.
-    if (nestedKeys.includes(key)) return [];
-    const quest = parseQuest(entry, key);
-    return quest ? [quest] : normalizeActiveQuestCollection(entry, depth + 1);
-  });
+  if (typeof value === "string" && value.trim()) {
+    return [value.trim()];
+  }
+  return [];
 }
 
-export function compactQuestProgressForContext(value: unknown): QuestProgress[] {
-  return normalizeActiveQuestCollection(value).flatMap((quest) => {
-    if (quest.completed) return [];
-
-    const objectives = quest.objectives.filter((objective) => !objective.completed);
-
-    return [
-      {
-        ...cloneQuest(quest),
-        completed: false,
-        objectives,
-      },
-    ];
-  });
+function parseAttributes(raw: unknown): RPGAttributes | null {
+  if (!isRecord(raw)) return null;
+  const str = readFiniteNumber(raw.str, NaN);
+  const dex = readFiniteNumber(raw.dex, NaN);
+  const con = readFiniteNumber(raw.con, NaN);
+  const int = readFiniteNumber(raw.int, NaN);
+  const wis = readFiniteNumber(raw.wis, NaN);
+  const cha = readFiniteNumber(raw.cha, NaN);
+  if (
+    !Number.isFinite(str) ||
+    !Number.isFinite(dex) ||
+    !Number.isFinite(con) ||
+    !Number.isFinite(int) ||
+    !Number.isFinite(wis) ||
+    !Number.isFinite(cha)
+  ) {
+    return null;
+  }
+  return { str, dex, con, int, wis, cha };
 }
 
-export function parseStat(value: unknown): CharacterStat | null {
-  const record = parseRecord(value);
-  const name = readString(record.name).trim();
-  if (!name) return null;
-  const max = Math.max(1, readNumber(record.max, 100));
-  const valueNumber = Math.min(max, Math.max(0, readNumber(record.value, max)));
-  const color = readString(record.color).trim() || "#8b5cf6";
-  return { statId: readString(record.statId).trim(), name, value: valueNumber, max, color };
+function parseSkills(raw: unknown): Record<string, number> {
+  if (!isRecord(raw)) return {};
+  const skills: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || trimmedKey === "__proto__" || trimmedKey === "constructor" || trimmedKey === "prototype") {
+      continue;
+    }
+    const num = readFiniteNumber(val, NaN);
+    if (Number.isFinite(num)) {
+      skills[trimmedKey] = num;
+    }
+  }
+  return skills;
 }
 
-export function parseInventoryItem(value: unknown): InventoryItem | null {
-  const record = parseRecord(value);
-  const name = readString(record.name).trim();
-  if (!name) return null;
+function parseQuestObjective(raw: unknown): QuestObjective | null {
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    if (!text) return null;
+    return { objectiveId: "", text, completed: false };
+  }
+  if (!isRecord(raw)) return null;
+  const unwrapped = isRecord(raw.objective) ? { ...raw, ...raw.objective } : raw;
+  const text =
+    readTrimmedString(unwrapped.text) ||
+    readTrimmedString(unwrapped.description) ||
+    readTrimmedString(unwrapped.name) ||
+    readTrimmedString(unwrapped.title) ||
+    (typeof unwrapped.objective === "string" ? unwrapped.objective.trim() : "");
+  if (!text) return null;
+
+  const statusText = readTrimmedString(unwrapped.status).toLowerCase();
+  const completed =
+    unwrapped.completed === true ||
+    unwrapped.done === true ||
+    statusText === "complete" ||
+    statusText === "completed" ||
+    statusText === "done";
+
   return {
-    inventoryItemId: readString(record.inventoryItemId).trim(),
-    name,
-    description: readString(record.description).trim(),
-    quantity: Math.max(0, readNumber(record.quantity, 1)),
-    location: readString(record.location).trim() || "on_person",
+    objectiveId: readTrimmedString(unwrapped.objectiveId) || readTrimmedString(unwrapped.id),
+    text,
+    completed,
   };
 }
 
-export function parseCustomTrackerField(value: unknown): CustomTrackerField | null {
-  const record = parseRecord(value);
-  const name = readString(record.name).trim();
+function parseQuestProgress(raw: unknown): QuestProgress | null {
+  if (!isRecord(raw)) return null;
+  const name = readTrimmedString(raw.name) || readTrimmedString(raw.questName) || readTrimmedString(raw.title);
   if (!name) return null;
-  return { customFieldId: readString(record.customFieldId).trim(), name, value: readString(record.value).trim() };
+
+  const description = readTrimmedString(raw.description);
+  const rewards = readStringList(raw.rewards);
+  const notes = readTrimmedString(raw.notes);
+  const objectives = Array.isArray(raw.objectives)
+    ? raw.objectives.map(parseQuestObjective).filter((obj): obj is QuestObjective => obj !== null)
+    : [];
+
+  return {
+    questEntryId: readTrimmedString(raw.questEntryId) || readTrimmedString(raw.id) || makeManualTrackerRowId(),
+    name,
+    ...(description ? { description } : {}),
+    currentStage: readFiniteNumber(raw.currentStage ?? raw.stage, 0),
+    objectives,
+    ...(rewards.length > 0 ? { rewards } : {}),
+    ...(notes ? { notes } : {}),
+    completed: raw.completed === true,
+  };
 }
 
-function customTrackerFieldKey(field: CustomTrackerField | undefined): string | null {
-  const id = readString(field?.customFieldId).trim();
-  if (id) return `id:${id}`;
-  const name = readString(field?.name).trim().toLowerCase();
-  return name ? `name:${name}` : null;
+export function compactQuestProgressForContext(quests: unknown): QuestProgress[] {
+  if (!Array.isArray(quests)) return [];
+  const compacted: QuestProgress[] = [];
+  for (const rawQuest of quests) {
+    if (!isRecord(rawQuest) || rawQuest.completed === true) continue;
+    const rawObjectives = Array.isArray(rawQuest.objectives) ? rawQuest.objectives : [];
+    const objectives = rawObjectives.filter(
+      (objective): objective is QuestObjective => isRecord(objective) && objective.completed !== true,
+    );
+    compacted.push({
+      ...(rawQuest as unknown as QuestProgress),
+      objectives,
+    });
+  }
+  return compacted;
 }
 
-function customTrackerFieldNameKey(field: CustomTrackerField | undefined): string | null {
-  const name = readString(field?.name).trim().toLowerCase();
-  return name || null;
+export function parseStat(raw: unknown): CharacterStat | null {
+  if (!isRecord(raw)) return null;
+  const name = readTrimmedString(raw.name) || readTrimmedString(raw.label);
+  if (!name) return null;
+
+  return {
+    statId: readTrimmedString(raw.statId) || readTrimmedString(raw.id),
+    name,
+    value: readFiniteNumber(raw.value ?? raw.current, 0),
+    max: readFiniteNumber(raw.max ?? raw.maximum, 100),
+    color: readTrimmedString(raw.color) || "var(--primary)",
+  };
 }
 
-function isManualCustomTrackerField(field: CustomTrackerField): boolean {
-  return readString(field.customFieldId).startsWith("manual-");
+export function parseInventoryItem(raw: unknown): InventoryItem | null {
+  if (typeof raw === "string") {
+    const name = raw.trim();
+    if (!name) return null;
+    return {
+      inventoryItemId: "",
+      name,
+      description: "",
+      quantity: 1,
+      location: "on_person",
+    };
+  }
+  if (!isRecord(raw)) return null;
+  const name = readTrimmedString(raw.name) || readTrimmedString(raw.item) || readTrimmedString(raw.title);
+  if (!name) return null;
+
+  return {
+    inventoryItemId: readTrimmedString(raw.inventoryItemId) || readTrimmedString(raw.id),
+    name,
+    description: readTrimmedString(raw.description),
+    quantity: readFiniteNumber(raw.quantity ?? raw.count ?? raw.qty, 1),
+    location: readTrimmedString(raw.location) || "on_person",
+  };
+}
+
+export function parseCustomTrackerField(raw: unknown): CustomTrackerField | null {
+  if (!isRecord(raw)) return null;
+  const name = readTrimmedString(raw.name) || readTrimmedString(raw.label) || readTrimmedString(raw.key);
+  if (!name) return null;
+
+  let value = "";
+  if (typeof raw.value === "string") {
+    value = raw.value.trim();
+  } else if (typeof raw.value === "number" && Number.isFinite(raw.value)) {
+    value = String(raw.value);
+  } else if (typeof raw.value === "boolean") {
+    value = String(raw.value);
+  }
+
+  return {
+    customFieldId: readTrimmedString(raw.customFieldId) || readTrimmedString(raw.id),
+    name,
+    value,
+  };
 }
 
 export function mergeCustomTrackerFieldsFromAgent(
-  previousFields: readonly CustomTrackerField[] | null | undefined,
-  agentFields: readonly CustomTrackerField[] | null | undefined,
+  previous: readonly CustomTrackerField[] | null | undefined,
+  incoming: readonly CustomTrackerField[],
 ): CustomTrackerField[] {
-  const previous = previousFields ?? [];
-  const incoming = agentFields ?? [];
-  if (incoming.length === 0) return previous.map((field) => ({ ...field }));
-
-  const previousByKey = new Map<string, CustomTrackerField>();
-  const previousByName = new Map<string, CustomTrackerField>();
-  for (const field of previous) {
-    const key = customTrackerFieldKey(field);
-    const nameKey = customTrackerFieldNameKey(field);
-    if (key) previousByKey.set(key, field);
-    if (nameKey && !previousByName.has(nameKey)) previousByName.set(nameKey, field);
+  const prevList = Array.isArray(previous) ? previous : [];
+  const prevById = new Map<string, CustomTrackerField>();
+  const prevByName = new Map<string, CustomTrackerField>();
+  for (const field of prevList) {
+    if (field.customFieldId) prevById.set(field.customFieldId, field);
+    const key = field.name.trim().toLowerCase();
+    if (key && !prevByName.has(key)) prevByName.set(key, field);
   }
 
-  const usedPrevious = new Set<CustomTrackerField>();
-  const merged = incoming.map((field) => {
-    const previousMatch =
-      previousByKey.get(customTrackerFieldKey(field) ?? "") ??
-      previousByName.get(customTrackerFieldNameKey(field) ?? "");
-    if (previousMatch) usedPrevious.add(previousMatch);
-    const previousValue = readString(previousMatch?.value).trim();
-    const agentValue = readString(field.value).trim();
-    return {
-      customFieldId: readString(field.customFieldId).trim() || readString(previousMatch?.customFieldId).trim(),
-      name: readString(field.name).trim() || readString(previousMatch?.name).trim() || "Field",
-      value: agentValue || previousValue,
-    };
-  });
+  const matchedPrevious = new Set<CustomTrackerField>();
+  const seenIncomingKeys = new Set<string>();
+  const merged: CustomTrackerField[] = [];
 
-  for (const field of previous) {
-    if (!isManualCustomTrackerField(field) || usedPrevious.has(field)) continue;
-    merged.push({ ...field });
+  for (const field of incoming) {
+    const nameKey = field.name.trim().toLowerCase();
+    if (!nameKey || seenIncomingKeys.has(nameKey)) continue;
+    seenIncomingKeys.add(nameKey);
+
+    const match = (field.customFieldId ? prevById.get(field.customFieldId) : undefined) ?? prevByName.get(nameKey);
+    if (match) {
+      matchedPrevious.add(match);
+    }
+
+    const incomingValue = field.value.trim();
+    const resolvedValue = incomingValue || match?.value.trim() || "";
+    const resolvedId = match?.customFieldId.startsWith("manual-")
+      ? match.customFieldId
+      : field.customFieldId || match?.customFieldId || "";
+
+    merged.push({
+      customFieldId: resolvedId,
+      name: field.name.trim(),
+      value: resolvedValue,
+    });
+  }
+
+  for (const field of prevList) {
+    if (matchedPrevious.has(field)) continue;
+    if (field.customFieldId.startsWith("manual-")) {
+      merged.push({ ...field });
+    }
   }
 
   return merged;
 }
 
-function parseRpgAttributes(value: unknown): RPGAttributes | null {
-  const record = parseRecord(value);
-  if (!RPG_ATTRIBUTE_KEYS.some((key) => Object.prototype.hasOwnProperty.call(record, key))) return null;
-  return {
-    str: readNumber(record.str, 10),
-    dex: readNumber(record.dex, 10),
-    con: readNumber(record.con, 10),
-    int: readNumber(record.int, 10),
-    wis: readNumber(record.wis, 10),
-    cha: readNumber(record.cha, 10),
-  };
-}
+export function clonePlayerStats(raw?: unknown): PlayerStats {
+  const record = isRecord(raw) ? raw : {};
+  const stats = Array.isArray(record.stats)
+    ? record.stats.map(parseStat).filter((item): item is CharacterStat => item !== null)
+    : [];
+  const inventory = Array.isArray(record.inventory)
+    ? record.inventory.map(parseInventoryItem).filter((item): item is InventoryItem => item !== null)
+    : [];
+  const activeQuests = Array.isArray(record.activeQuests)
+    ? record.activeQuests.map(parseQuestProgress).filter((item): item is QuestProgress => item !== null)
+    : [];
+  const customTrackerFields = Array.isArray(record.customTrackerFields)
+    ? record.customTrackerFields
+        .map(parseCustomTrackerField)
+        .filter((item): item is CustomTrackerField => item !== null)
+    : undefined;
 
-function parseSkills(value: unknown): Record<string, number> {
-  const record = parseRecord(value);
-  return Object.fromEntries(
-    Object.entries(record)
-      .map(([key, skillValue]) => [key.trim(), readNumber(skillValue, Number.NaN)] as const)
-      .filter(([key, skillValue]) => key.length > 0 && Number.isFinite(skillValue)),
-  );
-}
-
-export function clonePlayerStats(value: unknown): PlayerStats {
-  const record = parseRecord(value);
   return {
-    stats: Array.isArray(record.stats)
-      ? record.stats.map(parseStat).filter((stat): stat is CharacterStat => !!stat)
-      : [],
-    attributes: parseRpgAttributes(record.attributes),
+    stats,
+    attributes: parseAttributes(record.attributes),
     skills: parseSkills(record.skills),
-    inventory: Array.isArray(record.inventory)
-      ? record.inventory.map(parseInventoryItem).filter((item): item is InventoryItem => !!item)
-      : [],
-    activeQuests: normalizeActiveQuestCollection(record.activeQuests),
-    customTrackerFields: Array.isArray(record.customTrackerFields)
-      ? record.customTrackerFields.map(parseCustomTrackerField).filter((field): field is CustomTrackerField => !!field)
-      : undefined,
-    status: readString(record.status),
+    inventory,
+    activeQuests,
+    status: readTrimmedString(record.status),
+    ...(customTrackerFields !== undefined ? { customTrackerFields } : {}),
   };
 }
 
-function normalizeQuestAction(value: unknown): QuestUpdateAction | null {
-  const normalized = readString(value).trim().toLowerCase();
-  if (normalized === "completed") return "complete";
-  if (normalized === "failed") return "fail";
-  return normalized === "create" || normalized === "update" || normalized === "complete" || normalized === "fail"
-    ? normalized
-    : null;
-}
-
-function collectQuestObjectives(value: unknown, depth = 0): QuestObjective[] {
-  if (value == null || depth > 5) return [];
-  if (Array.isArray(value)) return value.flatMap((entry) => collectQuestObjectives(entry, depth + 1));
-  const direct = parseQuestObjective(value);
-  if (direct) return [direct];
-  const record = parseRecord(value);
-  if (!Object.keys(record).length) return [];
-  for (const key of ["objectives", "tasks", "steps", "items", "subtasks", "children", "goals"]) {
-    if (record[key] === undefined) continue;
-    const nested = collectQuestObjectives(record[key], depth + 1);
-    if (nested.length) return nested;
+function unwrapQuestUpdateRecord(raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw)) return null;
+  let merged: Record<string, unknown> = { ...raw };
+  if (isRecord(raw.quest)) {
+    merged = { ...raw.quest, ...merged };
   }
-  return Object.values(record).flatMap((entry) => collectQuestObjectives(entry, depth + 1));
+  if (isRecord(raw.data)) {
+    merged = { ...raw.data, ...merged };
+  }
+  return merged;
 }
 
-function normalizeQuestUpdate(value: unknown): NormalizedQuestUpdate | null {
-  const record = parseRecord(value);
-  const action = normalizeQuestAction(record.action);
-  const questName = firstString(record.questName, record.name, record.title, record.questEntryId);
-  if (!action || !questName) return null;
-  const objectives = record.objectives === undefined ? undefined : collectQuestObjectives(record.objectives);
-  return {
-    action,
-    questName,
-    ...questMetadataFromRecord(record),
-    ...(objectives !== undefined ? { objectives } : {}),
-  };
-}
+function mergeObjectives(
+  existing: readonly QuestObjective[],
+  incoming: readonly QuestObjective[] | undefined,
+  completedObjectiveTexts: readonly string[],
+): QuestObjective[] {
+  let result = existing.map((obj) => ({ ...obj }));
 
-function cloneQuest(quest: QuestProgress): QuestProgress {
-  return {
-    ...quest,
-    ...(quest.rewards !== undefined ? { rewards: [...quest.rewards] } : {}),
-    objectives: quest.objectives.map((objective) => ({ ...objective })),
-  };
-}
+  if (incoming && incoming.length > 0) {
+    const byId = new Map<string, QuestObjective>();
+    const byText = new Map<string, QuestObjective>();
+    for (const obj of result) {
+      if (obj.objectiveId) byId.set(obj.objectiveId.toLowerCase(), obj);
+      byText.set(obj.text.trim().toLowerCase(), obj);
+    }
 
-function mergeQuestMetadata(quest: QuestProgress, update: NormalizedQuestUpdate): QuestProgress {
-  return {
-    ...quest,
-    ...(update.description !== undefined ? { description: update.description } : {}),
-    ...(update.rewards !== undefined ? { rewards: [...update.rewards] } : {}),
-    ...(update.notes !== undefined ? { notes: update.notes } : {}),
-  };
+    const next: QuestObjective[] = [];
+    for (const item of incoming) {
+      const prev =
+        (item.objectiveId ? byId.get(item.objectiveId.toLowerCase()) : undefined) ??
+        byText.get(item.text.trim().toLowerCase());
+      next.push({
+        objectiveId: item.objectiveId || prev?.objectiveId || "",
+        text: item.text,
+        completed: item.completed || prev?.completed === true,
+      });
+    }
+    result = next;
+  }
+
+  if (completedObjectiveTexts.length > 0) {
+    const doneSet = new Set(completedObjectiveTexts.map((text) => text.trim().toLowerCase()));
+    result = result.map((obj) =>
+      doneSet.has(obj.text.trim().toLowerCase()) ||
+      (obj.objectiveId && doneSet.has(obj.objectiveId.trim().toLowerCase()))
+        ? { ...obj, completed: true }
+        : obj,
+    );
+  }
+
+  return result;
 }
 
 export function applyQuestUpdatesToPlayerStats(
-  value: unknown,
-  updatesValue: unknown,
-  options: { autoRemoveFullyCompleted?: boolean } = {},
+  baseStats: Partial<PlayerStats> | null | undefined,
+  rawUpdates: unknown,
+  options?: { autoRemoveFullyCompleted?: boolean },
 ): { playerStats: PlayerStats; changed: boolean } {
-  const updates = Array.isArray(updatesValue)
-    ? updatesValue.map(normalizeQuestUpdate).filter((update): update is NormalizedQuestUpdate => !!update)
-    : [];
-  const playerStats = clonePlayerStats(value);
-  const rawActiveQuestsJson = JSON.stringify(playerStats.activeQuests);
-  const quests = playerStats.activeQuests.map(cloneQuest);
+  const playerStats = clonePlayerStats(baseStats);
+  if (!Array.isArray(rawUpdates) || rawUpdates.length === 0) {
+    return { playerStats, changed: false };
+  }
 
-  for (const update of updates) {
-    let index = quests.findIndex((quest) => quest.questEntryId === update.questName);
-    if (index === -1) {
-      index = quests.findIndex((quest) => quest.name === update.questName);
+  let changed = false;
+
+  for (const rawItem of rawUpdates) {
+    const update = unwrapQuestUpdateRecord(rawItem);
+    if (!update) continue;
+
+    const actionRaw = (readTrimmedString(update.action) || readTrimmedString(update.status) || "update").toLowerCase();
+    const explicitId =
+      readTrimmedString(update.questEntryId) || readTrimmedString(update.questId) || readTrimmedString(update.id);
+    const questName =
+      readTrimmedString(update.questName) || readTrimmedString(update.name) || readTrimmedString(update.title);
+    const lookupKey = (explicitId || questName).toLowerCase();
+    if (!lookupKey) continue;
+
+    const description = readTrimmedString(update.description);
+    const rewards = readStringList(update.rewards);
+    const notes = readTrimmedString(update.notes);
+    const hasStage = update.currentStage !== undefined || update.stage !== undefined;
+    const stageValue = readFiniteNumber(update.currentStage ?? update.stage, 0);
+    const parsedObjectives = Array.isArray(update.objectives)
+      ? update.objectives.map(parseQuestObjective).filter((obj): obj is QuestObjective => obj !== null)
+      : undefined;
+    const completedObjectives = readStringList(update.completedObjectives);
+
+    const existingIndex = playerStats.activeQuests.findIndex((quest) => {
+      const idLower = quest.questEntryId.trim().toLowerCase();
+      const nameLower = quest.name.trim().toLowerCase();
+      return (
+        (explicitId && idLower === explicitId.toLowerCase()) ||
+        (questName && (nameLower === questName.toLowerCase() || idLower === questName.toLowerCase()))
+      );
+    });
+
+    if (actionRaw === "fail" || actionRaw === "failed" || actionRaw === "remove" || actionRaw === "abandon") {
+      if (existingIndex >= 0) {
+        playerStats.activeQuests.splice(existingIndex, 1);
+        changed = true;
+      }
+      continue;
     }
-    if (update.action === "create" && index === -1) {
-      quests.push({
-        questEntryId: update.questName,
-        name: update.questName,
-        ...(update.description !== undefined ? { description: update.description } : {}),
-        currentStage: 0,
-        objectives: update.objectives ?? [],
-        ...(update.rewards !== undefined ? { rewards: [...update.rewards] } : {}),
-        ...(update.notes !== undefined ? { notes: update.notes } : {}),
-        completed: false,
+
+    if (actionRaw === "complete" || actionRaw === "completed" || actionRaw === "finish" || actionRaw === "finished") {
+      if (existingIndex >= 0) {
+        const existing = playerStats.activeQuests[existingIndex]!;
+        const mergedObjectives = mergeObjectives(existing.objectives, parsedObjectives, completedObjectives).map(
+          (obj) => ({ ...obj, completed: true }),
+        );
+        playerStats.activeQuests[existingIndex] = {
+          ...existing,
+          ...(description ? { description } : {}),
+          ...(hasStage ? { currentStage: stageValue } : {}),
+          objectives: mergedObjectives,
+          ...(rewards.length > 0 ? { rewards } : {}),
+          ...(notes ? { notes } : {}),
+          completed: true,
+        };
+        changed = true;
+      } else if (questName) {
+        playerStats.activeQuests.push({
+          questEntryId: explicitId || makeManualTrackerRowId(),
+          name: questName,
+          ...(description ? { description } : {}),
+          currentStage: stageValue,
+          objectives: (parsedObjectives ?? []).map((obj) => ({ ...obj, completed: true })),
+          ...(rewards.length > 0 ? { rewards } : {}),
+          ...(notes ? { notes } : {}),
+          completed: true,
+        });
+        changed = true;
+      }
+      continue;
+    }
+
+    if (actionRaw === "create" || actionRaw === "add" || actionRaw === "new") {
+      if (existingIndex >= 0) {
+        const existing = playerStats.activeQuests[existingIndex]!;
+        playerStats.activeQuests[existingIndex] = {
+          ...existing,
+          ...(description ? { description } : {}),
+          ...(hasStage ? { currentStage: stageValue } : {}),
+          objectives: mergeObjectives(existing.objectives, parsedObjectives, completedObjectives),
+          ...(rewards.length > 0 ? { rewards } : {}),
+          ...(notes ? { notes } : {}),
+        };
+        changed = true;
+      } else {
+        playerStats.activeQuests.push({
+          questEntryId: explicitId || makeManualTrackerRowId(),
+          name: questName || explicitId,
+          ...(description ? { description } : {}),
+          currentStage: stageValue,
+          objectives: mergeObjectives([], parsedObjectives, completedObjectives),
+          ...(rewards.length > 0 ? { rewards } : {}),
+          ...(notes ? { notes } : {}),
+          completed: false,
+        });
+        changed = true;
+      }
+      continue;
+    }
+
+    // Default: "update" / "progress"
+    if (existingIndex >= 0) {
+      const existing = playerStats.activeQuests[existingIndex]!;
+      playerStats.activeQuests[existingIndex] = {
+        ...existing,
+        ...(description ? { description } : {}),
+        ...(hasStage ? { currentStage: stageValue } : {}),
+        objectives: mergeObjectives(existing.objectives, parsedObjectives, completedObjectives),
+        ...(rewards.length > 0 ? { rewards } : {}),
+        ...(notes ? { notes } : {}),
+        completed: update.completed === true ? true : existing.completed,
+      };
+      changed = true;
+    } else if (questName) {
+      playerStats.activeQuests.push({
+        questEntryId: explicitId || makeManualTrackerRowId(),
+        name: questName,
+        ...(description ? { description } : {}),
+        currentStage: stageValue,
+        objectives: mergeObjectives([], parsedObjectives, completedObjectives),
+        ...(rewards.length > 0 ? { rewards } : {}),
+        ...(notes ? { notes } : {}),
+        completed: update.completed === true,
       });
-    } else if (index !== -1) {
-      if (update.action === "update") {
-        quests[index] = mergeQuestMetadata(quests[index]!, update);
-        if (update.objectives !== undefined) quests[index]!.objectives = update.objectives;
-      } else if (update.action === "complete") {
-        quests[index] = mergeQuestMetadata(quests[index]!, update);
-        quests[index]!.completed = true;
-        if (update.objectives !== undefined) quests[index]!.objectives = update.objectives;
-      } else if (update.action === "fail") {
-        quests.splice(index, 1);
-      }
+      changed = true;
     }
   }
 
-  if (options.autoRemoveFullyCompleted === true) {
-    for (let index = quests.length - 1; index >= 0; index -= 1) {
-      const quest = quests[index]!;
-      if (
-        quest.completed &&
-        (quest.objectives.length === 0 || quest.objectives.every((objective) => objective.completed))
-      ) {
-        quests.splice(index, 1);
+  if (options?.autoRemoveFullyCompleted) {
+    const beforeCount = playerStats.activeQuests.length;
+    playerStats.activeQuests = playerStats.activeQuests.filter((quest) => {
+      if (quest.completed) return false;
+      if (quest.objectives.length > 0 && quest.objectives.every((obj) => obj.completed)) {
+        return false;
       }
+      return true;
+    });
+    if (playerStats.activeQuests.length !== beforeCount) {
+      changed = true;
     }
   }
 
-  playerStats.activeQuests = quests;
-  return { playerStats, changed: JSON.stringify(quests) !== rawActiveQuestsJson };
+  return { playerStats, changed };
 }

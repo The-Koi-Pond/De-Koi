@@ -2,8 +2,8 @@ import { useCallback, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { enabledChatAgentIds } from "../../../../engine/contracts/types/agent";
 import type { Message } from "../../../../engine/contracts/types/chat";
-import type { PresentCharacter } from "../../../../engine/contracts/types/tracker-state";
 import type { Persona } from "../../../../engine/contracts/types/persona";
+import type { PresentCharacter } from "../../../../engine/contracts/types/tracker-state";
 import { storageApi } from "../../../../shared/api/storage-api";
 import { parseCharacterDisplayData } from "../../../../shared/lib/character-display";
 import {
@@ -12,86 +12,73 @@ import {
   normalizeMaybeJsonStringArray,
 } from "../../../../shared/lib/tracker-metadata";
 import { useChatStore } from "../../../../shared/stores/chat.store";
-import { useUIStore } from "../../../../shared/stores/ui.store";
-import type {
-  TrackerPanelSizeProfile,
-  TrackerPanelSide,
-  TrackerTemperatureUnit,
-  TrackerThoughtBubbleDisplay,
+import {
+  useUIStore,
+  type TrackerDataPanelSection,
+  type TrackerPanelSide,
+  type TrackerPanelSizeProfile,
+  type TrackerTemperatureUnit,
+  type TrackerThoughtBubbleDisplay,
 } from "../../../../shared/stores/ui.store";
+import { characterAvatarUrl, useCharacterSummaries, type CharacterSummary } from "../../../catalog/characters/index";
 import {
   chatKeys,
   preserveRecentMessageContentEdit,
+  sanitizeTimelineMessage,
+  timelineMessageProjection,
   useChat,
   withoutPendingMessageDeletes,
 } from "../../../catalog/chats/index";
-import { characterAvatarUrl, useCharacterSummaries } from "../../../catalog/characters/index";
 import { usePersonas } from "../../../catalog/personas/index";
-import { useTrackerStateController } from "../../world-state/index";
-import { TRACKER_SECTION_AGENT_TYPES, type TrackerPanelSection } from "../../world-state/index";
-import type { TrackerStateController } from "../../world-state/types";
-import { useFeaturedCharacterCards } from "./use-featured-character-cards";
+import {
+  TRACKER_SECTION_AGENT_TYPES,
+  useTrackerStateController,
+  type TrackerStateController,
+} from "../../world-state/index";
 import { getCharacterProfileColors } from "../components/tracker-character-profile-style";
-import type { TrackerProfileColors } from "../components/tracker-profile-colors";
 import {
   getLatestSpriteExpressionsFromMessages,
   normalizeLookupText,
   normalizeSpriteExpressionMap,
   parseMetadataRecord,
 } from "../components/tracker-metadata.helpers";
+import type { TrackerProfileColors } from "../components/tracker-profile-colors";
 import { isSpriteLookupCharacterId } from "../components/tracker-sprite.helpers";
+import { useFeaturedCharacterCards } from "./use-featured-character-cards";
 
-const TRACKER_SPRITE_MESSAGE_LIMIT = 20;
-
-function useTrackerSpriteMessages(chatId: string | null, enabled: boolean) {
-  return useQuery({
-    queryKey: [...chatKeys.messages(chatId ?? ""), "tracker-sprite-expressions", TRACKER_SPRITE_MESSAGE_LIMIT],
-    queryFn: () =>
-      storageApi
-        .listChatMessages<Message>(chatId!, { limit: TRACKER_SPRITE_MESSAGE_LIMIT })
-        .then((messages) =>
-          chatId
-            ? withoutPendingMessageDeletes(chatId, messages).map((message) =>
-                preserveRecentMessageContentEdit(chatId, message),
-              )
-            : messages,
-        ),
-    enabled: !!chatId && enabled,
-  });
-}
-
-interface TrackerSpriteLookup {
+interface CharacterSpriteLookup {
   knownIds: Set<string>;
   idByName: Map<string, string>;
-  pictureById: Record<string, string>;
-  profileColorsById: Record<string, TrackerProfileColors>;
+  pictureById: Map<string, string>;
+  profileColorsById: Map<string, TrackerProfileColors>;
 }
 
 export interface TrackerPanelModel extends TrackerStateController {
   activeChatId: string | null;
-  activePersona: Persona | null;
-  agentConfigLookupEnabled: boolean;
-  characterSpriteLookup: TrackerSpriteLookup;
-  enabledAgentTypes: Set<string>;
-  expressionSpritesEnabled: boolean;
-  featuredCharacterCards: Set<string>;
-  hasFixedTrackerPanel: boolean;
-  orderedTrackerSections: TrackerPanelSection[];
-  removeFeaturedCharacterCard: (key: string) => void;
-  resolveSpriteCharacterId: (character: PresentCharacter) => string | null;
+  chatMeta: Record<string, unknown>;
+  trackerPanelSide: TrackerPanelSide;
+  trackerPanelCollapsedSections: Partial<Record<TrackerDataPanelSection, boolean>>;
+  trackerPanelSectionOrder: TrackerDataPanelSection[];
+  trackerPanelUseExpressionSprites: boolean;
+  trackerPanelThoughtBubbleDisplay: TrackerThoughtBubbleDisplay;
+  trackerPanelDockedThoughtsAlwaysVisible: boolean;
+  trackerPanelSizeProfile: TrackerPanelSizeProfile;
+  trackerTemperatureUnit: TrackerTemperatureUnit;
   setTrackerPanelOpen: (open: boolean) => void;
   setTrackerPanelSide: (side: TrackerPanelSide) => void;
   setTrackerPanelSizeProfile: (profile: TrackerPanelSizeProfile) => void;
+  toggleTrackerPanelSectionCollapsed: (section: TrackerDataPanelSection) => void;
+  enabledAgentTypes: Set<string>;
+  orderedTrackerSections: TrackerDataPanelSection[];
+  hasFixedTrackerPanel: boolean;
   showTrackerSections: boolean;
+  activePersona: Persona | null;
   spriteExpressions: Record<string, string>;
+  characterSpriteLookup: CharacterSpriteLookup;
+  resolveSpriteCharacterId: (character: PresentCharacter) => string | null;
+  featuredCharacterCards: Set<string>;
   toggleFeaturedCharacterCard: (key: string) => void;
-  toggleTrackerPanelSectionCollapsed: (section: TrackerPanelSection) => void;
-  trackerPanelCollapsedSections: Record<string, boolean | undefined>;
-  trackerPanelDockedThoughtsAlwaysVisible: boolean;
-  trackerPanelSide: TrackerPanelSide;
-  trackerPanelSizeProfile: TrackerPanelSizeProfile;
-  trackerPanelThoughtBubbleDisplay: TrackerThoughtBubbleDisplay;
-  trackerTemperatureUnit: TrackerTemperatureUnit;
+  removeFeaturedCharacterCard: (key: string) => void;
 }
 
 export function useTrackerPanelModel(): TrackerPanelModel {
@@ -104,161 +91,159 @@ export function useTrackerPanelModel(): TrackerPanelModel {
   const trackerPanelDockedThoughtsAlwaysVisible = useUIStore((s) => s.trackerPanelDockedThoughtsAlwaysVisible);
   const trackerPanelSizeProfile = useUIStore((s) => s.trackerPanelSizeProfile);
   const trackerTemperatureUnit = useUIStore((s) => s.trackerTemperatureUnit);
-  const toggleTrackerPanelSectionCollapsed = useUIStore((s) => s.toggleTrackerPanelSectionCollapsed);
   const setTrackerPanelOpen = useUIStore((s) => s.setTrackerPanelOpen);
   const setTrackerPanelSide = useUIStore((s) => s.setTrackerPanelSide);
   const setTrackerPanelSizeProfile = useUIStore((s) => s.setTrackerPanelSizeProfile);
+  const toggleTrackerPanelSectionCollapsed = useUIStore((s) => s.toggleTrackerPanelSectionCollapsed);
+
   const { data: chat } = useChat(activeChatId);
+  const chatMeta = useMemo(() => parseMetadataRecord(chat?.metadata), [chat?.metadata]);
+  const chatMode =
+    (chat as { mode?: string; chatMode?: string } | null | undefined)?.mode ??
+    (chat as { chatMode?: string } | null | undefined)?.chatMode ??
+    "roleplay";
 
-  const chatMeta = useMemo(() => {
-    const raw = (chat as unknown as { metadata?: string | Record<string, unknown> } | undefined)?.metadata;
-    return parseMetadataRecord(raw);
-  }, [chat]);
+  const enabledAgentTypes = useMemo(() => new Set(enabledChatAgentIds(chatMeta, chatMode)), [chatMeta, chatMode]);
 
-  const chatCharacterIds = useMemo(
-    () => normalizeMaybeJsonStringArray((chat as unknown as { characterIds?: unknown } | undefined)?.characterIds),
-    [chat],
-  );
-
-  const enabledAgentTypes = useMemo(() => {
-    const set = new Set<string>();
-    const chatRow = chat as unknown as { mode?: unknown; chatMode?: unknown } | undefined;
-    const chatMode = chatRow?.mode ?? chatRow?.chatMode ?? "roleplay";
-    const activeAgentIds = enabledChatAgentIds(chatMeta, chatMode);
-    for (const id of activeAgentIds) {
-      if (typeof id === "string") set.add(id);
-    }
-    return set;
-  }, [chat, chatMeta]);
-
-  const isSectionEnabled = useCallback(
-    (section: TrackerPanelSection) => {
-      const agentType = TRACKER_SECTION_AGENT_TYPES[section];
-      return !!agentType && enabledAgentTypes.has(agentType);
-    },
-    [enabledAgentTypes],
-  );
-  const personaTrackerEnabled = isSectionEnabled("persona");
-  const characterTrackerEnabled = isSectionEnabled("characters");
   const orderedTrackerSections = useMemo(
-    () => trackerPanelSectionOrder.filter(isSectionEnabled),
-    [isSectionEnabled, trackerPanelSectionOrder],
+    () => trackerPanelSectionOrder.filter((section) => enabledAgentTypes.has(TRACKER_SECTION_AGENT_TYPES[section])),
+    [enabledAgentTypes, trackerPanelSectionOrder],
   );
-  const expressionAgentEnabled = enabledAgentTypes.has("expression");
-  const spriteExpressionLookupEnabled =
+
+  const hasFixedTrackerPanel = orderedTrackerSections.length > 0;
+  const personaTrackerEnabled = enabledAgentTypes.has(TRACKER_SECTION_AGENT_TYPES.persona);
+  const characterTrackerEnabled = enabledAgentTypes.has(TRACKER_SECTION_AGENT_TYPES.characters);
+
+  const shouldQuerySpriteMessages =
     !!activeChatId &&
     trackerPanelUseExpressionSprites &&
-    expressionAgentEnabled &&
+    enabledAgentTypes.has("expression") &&
     (personaTrackerEnabled || characterTrackerEnabled);
-  const characterDataLookupEnabled = !!activeChatId && characterTrackerEnabled;
-  const personaDataLookupEnabled = !!activeChatId && personaTrackerEnabled;
-  const agentConfigLookupEnabled = !!activeChatId && characterTrackerEnabled;
-  const { data: messageData } = useTrackerSpriteMessages(activeChatId, spriteExpressionLookupEnabled);
-  const { data: charactersData } = useCharacterSummaries(characterDataLookupEnabled);
-  const { data: personasData } = usePersonas(personaDataLookupEnabled);
 
-  const characterSpriteLookup = useMemo(() => {
-    const rows = (
-      Array.isArray(charactersData)
-        ? (charactersData as Array<{
-            id: string;
-            data: unknown;
-            comment?: string | null;
-            avatarPath?: string | null;
-            avatarFilePath?: string | null;
-            avatarFilename?: string | null;
-          }>)
-        : []
-    ).filter((character) => typeof character.id === "string" && character.id.length > 0);
-    const chatIdSet = new Set(chatCharacterIds);
-    const displayRows = rows.map((character) => ({
-      character,
-      display: parseCharacterDisplayData(character),
-    }));
-    const chatDisplayRows = displayRows.filter(({ character }) => chatIdSet.has(character.id));
-    const fallbackDisplayRows = displayRows.filter(({ character }) => !chatIdSet.has(character.id));
-    const knownIds = new Set(rows.map((character) => character.id));
+  const { data: cachedMessages } = useQuery({
+    queryKey: [...chatKeys.messages(activeChatId ?? ""), "tracker-sprite-expressions", 20],
+    queryFn: async (): Promise<Message[]> => {
+      if (!activeChatId) return [];
+      const messages = await storageApi.listChatMessages<Message>(activeChatId, {
+        ...timelineMessageProjection({ limit: 20 }),
+      });
+      return withoutPendingMessageDeletes(activeChatId, messages).map((message) =>
+        preserveRecentMessageContentEdit(activeChatId, sanitizeTimelineMessage(message)),
+      );
+    },
+    enabled: shouldQuerySpriteMessages,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const { data: charactersData } = useCharacterSummaries(!!activeChatId && characterTrackerEnabled);
+  const { data: personasData } = usePersonas(!!activeChatId && personaTrackerEnabled);
+
+  const characterSpriteLookup = useMemo<CharacterSpriteLookup>(() => {
+    const knownIds = new Set<string>();
     const idByName = new Map<string, string>();
-    const pictureById: Record<string, string> = {};
-    const profileColorsById: Record<string, TrackerProfileColors> = {};
-    for (const { character } of displayRows) {
-      const avatarUrl = characterAvatarUrl(character);
-      if (avatarUrl) pictureById[character.id] = avatarUrl;
-      const profileColors = getCharacterProfileColors(character.data);
-      if (profileColors) profileColorsById[character.id] = profileColors;
-    }
+    const pictureById = new Map<string, string>();
+    const profileColorsById = new Map<string, TrackerProfileColors>();
+
+    const characters = Array.isArray(charactersData) ? (charactersData as CharacterSummary[]) : [];
+    const activeChatCharacterIdSet = new Set(normalizeMaybeJsonStringArray(chat?.characterIds));
+    const displayRows = characters
+      .filter((character): character is CharacterSummary => typeof character?.id === "string" && !!character.id)
+      .map((character) => {
+        knownIds.add(character.id);
+        const avatarUrl = characterAvatarUrl(character);
+        if (avatarUrl) pictureById.set(character.id, avatarUrl);
+        const profileColors = getCharacterProfileColors(character.data);
+        if (profileColors) profileColorsById.set(character.id, profileColors);
+        return {
+          character,
+          display: parseCharacterDisplayData({ data: character.data, comment: character.comment }),
+        };
+      });
+
+    const chatDisplayRows = displayRows.filter(({ character }) => activeChatCharacterIdSet.has(character.id));
+    const fallbackDisplayRows = displayRows.filter(({ character }) => !activeChatCharacterIdSet.has(character.id));
+
     addExactNameLookups(chatDisplayRows, idByName);
     addAliasLookups(chatDisplayRows, idByName);
     addExactNameLookups(fallbackDisplayRows, idByName);
     addAliasLookups(fallbackDisplayRows, idByName);
-    return { knownIds, idByName, pictureById, profileColorsById };
-  }, [charactersData, chatCharacterIds]);
+
+    return {
+      knownIds,
+      idByName,
+      pictureById,
+      profileColorsById,
+    };
+  }, [charactersData, chat?.characterIds]);
 
   const resolveSpriteCharacterId = useCallback(
-    (character: PresentCharacter) => {
+    (character: PresentCharacter): string | null => {
       const rawId = character.characterId?.trim() ?? "";
       if (rawId && characterSpriteLookup.knownIds.has(rawId)) return rawId;
-      const idNameMatch = characterSpriteLookup.idByName.get(normalizeLookupText(rawId));
-      if (idNameMatch) return idNameMatch;
-      const nameMatch = characterSpriteLookup.idByName.get(normalizeLookupText(character.name));
-      if (nameMatch) return nameMatch;
+
+      const byRawId = rawId ? characterSpriteLookup.idByName.get(normalizeLookupText(rawId)) : undefined;
+      if (byRawId) return byRawId;
+
+      const byName = characterSpriteLookup.idByName.get(normalizeLookupText(character.name));
+      if (byName) return byName;
+
       return isSpriteLookupCharacterId(rawId) ? rawId : null;
     },
     [characterSpriteLookup],
   );
 
-  const cachedMessages = useMemo(() => messageData ?? [], [messageData]);
   const spriteExpressions = useMemo(
     () =>
-      getLatestSpriteExpressionsFromMessages(cachedMessages as Array<{ role?: string; extra?: unknown }>) ??
+      getLatestSpriteExpressionsFromMessages(cachedMessages) ??
       normalizeSpriteExpressionMap(chatMeta.spriteExpressions),
     [cachedMessages, chatMeta.spriteExpressions],
   );
-  const personas = useMemo(() => (Array.isArray(personasData) ? (personasData as Persona[]) : []), [personasData]);
-  const activePersona = useMemo(() => {
-    const chatPersonaId = (chat as unknown as { personaId?: unknown } | undefined)?.personaId;
-    const selectedPersonaId = typeof chatPersonaId === "string" ? chatPersonaId : null;
-    return (
-      (selectedPersonaId ? personas.find((persona) => persona.id === selectedPersonaId) : null) ??
-      personas.find((persona) => persona.isActive) ??
-      null
-    );
-  }, [chat, personas]);
+
+  const activePersona = useMemo<Persona | null>(() => {
+    const personas = Array.isArray(personasData) ? (personasData as Persona[]) : [];
+    const chatPersonaId = typeof chat?.personaId === "string" && chat.personaId.trim() ? chat.personaId.trim() : null;
+    if (chatPersonaId) {
+      const matched = personas.find((persona) => persona.id === chatPersonaId);
+      if (matched) return matched;
+    }
+    return personas.find((persona) => persona.isActive) ?? null;
+  }, [chat?.personaId, personasData]);
+
   const { featuredCharacterCards, removeFeaturedCharacterCard, toggleFeaturedCharacterCard } =
-    useFeaturedCharacterCards({
-      activeChatId,
-      chatMeta,
-    });
-  const hasFixedTrackerPanel = orderedTrackerSections.length > 0;
+    useFeaturedCharacterCards({ activeChatId, chatMeta });
+
   const trackerState = useTrackerStateController(activeChatId, "tracker-data-sidebar", hasFixedTrackerPanel);
+
   const showTrackerSections =
     !!activeChatId && !trackerState.isLoadingTrackerState && !!trackerState.gameState && hasFixedTrackerPanel;
 
   return {
     ...trackerState,
     activeChatId,
-    activePersona,
-    agentConfigLookupEnabled,
-    characterSpriteLookup,
-    enabledAgentTypes,
-    expressionSpritesEnabled: trackerPanelUseExpressionSprites && expressionAgentEnabled,
-    featuredCharacterCards,
-    hasFixedTrackerPanel,
-    orderedTrackerSections,
-    removeFeaturedCharacterCard,
-    resolveSpriteCharacterId,
+    chatMeta,
+    trackerPanelSide,
+    trackerPanelCollapsedSections,
+    trackerPanelSectionOrder,
+    trackerPanelUseExpressionSprites,
+    trackerPanelThoughtBubbleDisplay,
+    trackerPanelDockedThoughtsAlwaysVisible,
+    trackerPanelSizeProfile,
+    trackerTemperatureUnit,
     setTrackerPanelOpen,
     setTrackerPanelSide,
     setTrackerPanelSizeProfile,
-    showTrackerSections,
-    spriteExpressions,
-    toggleFeaturedCharacterCard,
     toggleTrackerPanelSectionCollapsed,
-    trackerPanelCollapsedSections,
-    trackerPanelDockedThoughtsAlwaysVisible,
-    trackerPanelSide,
-    trackerPanelSizeProfile,
-    trackerPanelThoughtBubbleDisplay,
-    trackerTemperatureUnit,
+    enabledAgentTypes,
+    orderedTrackerSections,
+    hasFixedTrackerPanel,
+    showTrackerSections,
+    activePersona,
+    spriteExpressions,
+    characterSpriteLookup,
+    resolveSpriteCharacterId,
+    featuredCharacterCards,
+    toggleFeaturedCharacterCard,
+    removeFeaturedCharacterCard,
   };
 }

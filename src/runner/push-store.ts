@@ -1,11 +1,7 @@
-// ──────────────────────────────────────────────
-// Generation runner: phone notification subscriptions
-// ──────────────────────────────────────────────
-// Keeps the VAPID key pair and the devices that asked for notifications in one small JSON file next to the
-// server's data (DE_KOI_RUNNER_DATA_DIR, default <DE_KOI_DATA_DIR>/runner). Writes go through a temp file + rename
-// so a crash never leaves half a file.
+// Persisted Web Push subscriptions and VAPID keypair for the hosted generation runner.
 import fs from "node:fs";
 import path from "node:path";
+import { isRecord } from "../engine/shared/value-readers";
 import {
   generateVapidKeys,
   isAllowedPushEndpointUrl,
@@ -20,142 +16,186 @@ export interface StoredSubscription extends PushSubscription {
   createdAt: string;
 }
 
-interface PushFile {
+interface StoredPushState {
   version: 1;
   vapid: VapidKeys;
   subscriptions: StoredSubscription[];
 }
 
+const VAPID_SUBJECT = "mailto:notifications@de-koi.invalid";
 const MAX_SUBSCRIPTIONS = 20;
+const MAX_LABEL_LENGTH = 80;
 
-function isSubscription(value: unknown): value is PushSubscription {
-  if (!value || typeof value !== "object") return false;
-  const record = value as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
-  if (typeof record.endpoint !== "string" || !isAllowedPushEndpointUrl(record.endpoint)) return false;
-  return typeof record.keys?.p256dh === "string" && typeof record.keys?.auth === "string";
+function isValidVapidKeys(value: unknown): value is VapidKeys {
+  return (
+    isRecord(value) &&
+    typeof value.publicKey === "string" &&
+    value.publicKey.length > 0 &&
+    typeof value.privateKey === "string" &&
+    value.privateKey.length > 0 &&
+    typeof value.subject === "string" &&
+    value.subject.length > 0
+  );
+}
+
+function parseSubscription(value: unknown): PushSubscription | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.endpoint !== "string" || !isAllowedPushEndpointUrl(value.endpoint)) return null;
+  if (!isRecord(value.keys)) return null;
+  const { p256dh, auth } = value.keys;
+  if (typeof p256dh !== "string" || !p256dh || typeof auth !== "string" || !auth) return null;
+  return { endpoint: value.endpoint, keys: { p256dh, auth } };
+}
+
+function parseStoredSubscription(value: unknown): StoredSubscription | null {
+  const base = parseSubscription(value);
+  if (!base || !isRecord(value)) return null;
+  return {
+    ...base,
+    label: typeof value.label === "string" ? value.label.slice(0, MAX_LABEL_LENGTH) : "",
+    createdAt: typeof value.createdAt === "string" && value.createdAt ? value.createdAt : new Date().toISOString(),
+  };
+}
+
+function loadState(filePath: string): { state: StoredPushState; initialized: boolean } {
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (isRecord(parsed) && parsed.version === 1 && isValidVapidKeys(parsed.vapid)) {
+        const rawSubs = Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [];
+        const subscriptions = rawSubs
+          .map(parseStoredSubscription)
+          .filter((entry): entry is StoredSubscription => entry !== null)
+          .slice(-MAX_SUBSCRIPTIONS);
+        return {
+          state: { version: 1, vapid: parsed.vapid, subscriptions },
+          initialized: false,
+        };
+      }
+    } catch {
+      // Fall through and initialize a fresh store if the file is unreadable or corrupt.
+    }
+  }
+  return {
+    state: { version: 1, vapid: generateVapidKeys(VAPID_SUBJECT), subscriptions: [] },
+    initialized: true,
+  };
 }
 
 export class PushStore {
-  private data: PushFile;
+  private readonly state: StoredPushState;
 
-  constructor(private readonly file: string) {
-    this.data = this.load();
-  }
-
-  static forEnv(env: NodeJS.ProcessEnv): PushStore {
+  static forEnv(env: NodeJS.ProcessEnv = process.env): PushStore {
+    const explicitDir = env.DE_KOI_RUNNER_DATA_DIR?.trim();
     const dir =
-      env.DE_KOI_RUNNER_DATA_DIR?.trim() ||
-      path.join(env.DE_KOI_DATA_DIR?.trim() || path.join(process.cwd(), "runner-data"), "runner");
+      explicitDir || path.join(env.DE_KOI_DATA_DIR?.trim() || path.join(process.cwd(), "runner-data"), "runner");
     return new PushStore(path.join(dir, "push.json"));
   }
 
-  private load(): PushFile {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, "utf8")) as PushFile;
-      if (parsed?.version === 1 && parsed.vapid?.publicKey && Array.isArray(parsed.subscriptions)) return parsed;
-      throw new Error("unrecognized push.json");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn(`[runner] ${this.file} is unreadable; starting fresh notification keys`, error);
-      }
-      const fresh: PushFile = {
-        version: 1,
-        vapid: generateVapidKeys("mailto:notifications@de-koi.invalid"),
-        subscriptions: [],
-      };
-      this.write(fresh);
-      return fresh;
-    }
-  }
-
-  private write(data: PushFile): void {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const temp = `${this.file}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    fs.renameSync(temp, this.file);
+  constructor(private readonly filePath: string) {
+    const loaded = loadState(filePath);
+    this.state = loaded.state;
+    if (loaded.initialized) this.save();
   }
 
   get publicKey(): string {
-    return this.data.vapid.publicKey;
+    return this.state.vapid.publicKey;
   }
 
   get count(): number {
-    return this.data.subscriptions.length;
+    return this.state.subscriptions.length;
   }
 
-  subscribe(subscription: unknown, label: string): void {
-    if (!isSubscription(subscription)) throw new Error("Invalid push subscription");
-    const others = this.data.subscriptions.filter((entry) => entry.endpoint !== subscription.endpoint);
-    const next: StoredSubscription = {
-      endpoint: subscription.endpoint,
-      keys: { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth },
-      label: label.slice(0, 80),
+  subscribe(subscription: unknown, label = ""): void {
+    const valid = parseSubscription(subscription);
+    if (!valid) throw new Error("Invalid push subscription");
+    const cleanLabel = (typeof label === "string" ? label.trim() : "").slice(0, MAX_LABEL_LENGTH);
+    this.state.subscriptions = this.state.subscriptions.filter((entry) => entry.endpoint !== valid.endpoint);
+    this.state.subscriptions.push({
+      ...valid,
+      label: cleanLabel,
       createdAt: new Date().toISOString(),
-    };
-    this.data = { ...this.data, subscriptions: [...others, next].slice(-MAX_SUBSCRIPTIONS) };
-    this.write(this.data);
+    });
+    if (this.state.subscriptions.length > MAX_SUBSCRIPTIONS) {
+      this.state.subscriptions = this.state.subscriptions.slice(-MAX_SUBSCRIPTIONS);
+    }
+    this.save();
   }
 
   unsubscribe(endpoint: string): boolean {
-    const before = this.data.subscriptions.length;
-    this.data = { ...this.data, subscriptions: this.data.subscriptions.filter((entry) => entry.endpoint !== endpoint) };
-    if (this.data.subscriptions.length === before) return false;
-    this.write(this.data);
+    const before = this.state.subscriptions.length;
+    this.state.subscriptions = this.state.subscriptions.filter((entry) => entry.endpoint !== endpoint);
+    if (this.state.subscriptions.length === before) return false;
+    this.save();
     return true;
   }
 
-  /** Sends to one device and logs anything but a delivery, with the push service's answer. */
-  private async deliver(
-    subscription: StoredSubscription,
-    payload: Record<string, unknown>,
-    fetchImpl: typeof fetch,
-  ): Promise<PushResult> {
-    const host = new URL(subscription.endpoint).host;
-    try {
-      const { result, status } = await sendPush(subscription, payload, this.data.vapid, fetchImpl);
-      if (result === "gone") {
-        console.warn(`[runner] push to ${host} answered HTTP ${status}: that device's sign-up expired, forgetting it`);
-      } else if (result === "failed") {
-        console.warn(`[runner] push to ${host} was refused with HTTP ${status}`);
-      }
-      return result;
-    } catch (error) {
-      console.warn(`[runner] push to ${host} failed`, error);
-      return "failed";
-    }
-  }
-
-  /** Sends to every device; forgets devices whose subscription expired. Returns per-result counts. */
   async notifyAll(
     payload: Record<string, unknown>,
     fetchImpl: typeof fetch = fetch,
-  ): Promise<Record<PushResult, number>> {
-    const counts: Record<PushResult, number> = { sent: 0, gone: 0, failed: 0 };
-    const gone: string[] = [];
-    await Promise.all(
-      this.data.subscriptions.map(async (subscription) => {
-        const result = await this.deliver(subscription, payload, fetchImpl);
-        counts[result] += 1;
-        if (result === "gone") gone.push(subscription.endpoint);
-      }),
-    );
-    for (const endpoint of gone) this.unsubscribe(endpoint);
-    return counts;
+  ): Promise<{ sent: number; gone: number; failed: number }> {
+    const snapshot = [...this.state.subscriptions];
+    let sent = 0;
+    let gone = 0;
+    let failed = 0;
+    const expired = new Set<string>();
+
+    for (const sub of snapshot) {
+      const result = await this.deliver(sub, payload, fetchImpl);
+      if (result === "sent") sent += 1;
+      else if (result === "gone") {
+        gone += 1;
+        expired.add(sub.endpoint);
+      } else {
+        failed += 1;
+      }
+    }
+
+    if (expired.size > 0) {
+      const before = this.state.subscriptions.length;
+      this.state.subscriptions = this.state.subscriptions.filter((entry) => !expired.has(entry.endpoint));
+      if (this.state.subscriptions.length !== before) this.save();
+    }
+
+    return { sent, gone, failed };
   }
 
-  /**
-   * Sends to the one device with this endpoint ("missing" when the server doesn't know it), forgetting it if its
-   * subscription expired. The settings test uses this so it tests the device it was pressed on.
-   */
   async notifyOne(
     endpoint: string,
     payload: Record<string, unknown>,
     fetchImpl: typeof fetch = fetch,
   ): Promise<PushResult | "missing"> {
-    const subscription = this.data.subscriptions.find((entry) => entry.endpoint === endpoint);
-    if (!subscription) return "missing";
-    const result = await this.deliver(subscription, payload, fetchImpl);
+    const sub = this.state.subscriptions.find((entry) => entry.endpoint === endpoint);
+    if (!sub) return "missing";
+    const result = await this.deliver(sub, payload, fetchImpl);
     if (result === "gone") this.unsubscribe(endpoint);
     return result;
+  }
+
+  private async deliver(
+    sub: StoredSubscription,
+    payload: Record<string, unknown>,
+    fetchImpl: typeof fetch,
+  ): Promise<PushResult> {
+    const device = sub.label || sub.endpoint;
+    try {
+      const outcome = await sendPush(sub, payload, this.state.vapid, fetchImpl);
+      if (outcome.result === "gone") {
+        console.warn(`[runner] Push subscription for ${device} expired (HTTP ${outcome.status}); removing device`);
+      } else if (outcome.result === "failed") {
+        console.warn(`[runner] Push notification for ${device} refused with HTTP ${outcome.status}`);
+      }
+      return outcome.result;
+    } catch (error) {
+      console.warn(`[runner] Push delivery failed for ${device}:`, error);
+      return "failed";
+    }
+  }
+
+  private save(): void {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const tmpPath = `${this.filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, this.filePath);
   }
 }

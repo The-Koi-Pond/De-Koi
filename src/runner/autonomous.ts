@@ -1,10 +1,4 @@
-// ──────────────────────────────────────────────
-// Generation runner: characters who text first
-// ──────────────────────────────────────────────
-// Server-side version of the tab's background polling (use-background-autonomous.ts): every 30 seconds, for each
-// Conversation chat with "characters can message you first" on, ask the engine whether a character should text
-// now; if so, run that reply as a normal runner job (so an open tab streams it), mark the chat unread, and send a
-// phone notification. Runs with no tab open at all.
+// Hosted runner scheduler for "characters text first" autonomous conversation messages.
 import {
   checkConversationAutonomous,
   clearGenerationInProgress,
@@ -13,6 +7,7 @@ import {
   recordAssistantActivity,
 } from "../engine/modes/chat/autonomous/autonomous.service";
 import { sentMediaFromEvents, type SentMediaKind } from "../engine/modes/chat/core/sent-media";
+import { isRecord } from "../engine/shared/value-readers";
 import { chatCommandApi } from "../shared/api/chat-command-api";
 import { storageApi } from "../shared/api/storage-api";
 import type { RunnerJob } from "./jobs";
@@ -22,79 +17,106 @@ export type PresenceStatus = "active" | "idle" | "dnd";
 export interface AutonomousSchedulerDeps {
   startJob: (input: Record<string, unknown>) => RunnerJob;
   runningForChat: (chatId: string) => RunnerJob | null;
-  /** Resolves when the job ends, with whether it saved a reply. */
   waitForJob: (job: RunnerJob) => Promise<boolean>;
-  /** The user's status as last reported by any open app ("idle" when none has reported recently). */
   presence: () => PresenceStatus;
-  /** Called after a character texted first; `media` when that text was a voice note or carried a photo. */
   onTexted: (
     chat: { id: string; name: string },
     character: { id: string; name: string },
-    sent: { media: SentMediaKind | null },
+    details: { media: SentMediaKind | null },
   ) => Promise<void>;
 }
 
+const FIRST_POLL_MS = 20_000;
 const POLL_INTERVAL_MS = 30_000;
-const FIRST_POLL_DELAY_MS = 20_000;
-const MAX_FAILURE_BACKOFF_MS = 30 * 60_000;
+const BASE_BACKOFF_MS = 30_000;
+const MAX_BACKOFF_MS = 30 * 60_000;
+const MAX_BACKOFF_FAILURES = 10;
 
-interface ChatRow {
-  id?: unknown;
-  name?: unknown;
-  mode?: unknown;
-  metadata?: unknown;
-  updatedAt?: unknown;
-  lastActivityAt?: unknown;
+interface ChatBackoff {
+  failures: number;
+  retryAt: number;
+  activityStamp: string | null;
 }
 
-function metadataOf(chat: ChatRow): Record<string, unknown> {
-  if (typeof chat.metadata === "string") {
+function parseMetadata(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
     try {
-      return JSON.parse(chat.metadata) as Record<string, unknown>;
+      const parsed = JSON.parse(value) as unknown;
+      return isRecord(parsed) ? parsed : {};
     } catch {
       return {};
     }
   }
-  return chat.metadata && typeof chat.metadata === "object" ? (chat.metadata as Record<string, unknown>) : {};
+  return isRecord(value) ? value : {};
 }
 
-function activityStampOf(chat: ChatRow): string {
-  const value = chat.lastActivityAt ?? chat.updatedAt;
-  return typeof value === "string" ? value : "";
+function chatActivityStamp(chat: Record<string, unknown>): string | null {
+  const stamp = chat.lastActivityAt ?? chat.updatedAt;
+  return typeof stamp === "string" && stamp.length > 0 ? stamp : null;
 }
 
-async function characterName(characterId: string): Promise<string> {
-  const row = await storageApi.get<{ name?: unknown; data?: { name?: unknown } }>("characters", characterId);
-  const name = row?.data?.name ?? row?.name;
-  return typeof name === "string" && name.trim() ? name.trim() : "A character";
+async function resolveCharacterName(characterId: string): Promise<string> {
+  try {
+    const character = await storageApi.get<Record<string, unknown>>("characters", characterId);
+    if (isRecord(character)) {
+      const data = isRecord(character.data) ? character.data : null;
+      const dataName = typeof data?.name === "string" ? data.name.trim() : "";
+      if (dataName) return dataName;
+      const rowName = typeof character.name === "string" ? character.name.trim() : "";
+      if (rowName) return rowName;
+    }
+  } catch {
+    // Fall back to generic label if character lookup fails.
+  }
+  return "Character";
 }
 
 export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => void {
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let polling = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   const pending = new Set<string>();
-  const failureBackoff = new Map<string, { failures: number; retryAfter: number; activityStamp: string }>();
+  const backoffs = new Map<string, ChatBackoff>();
+  const sleepCancels = new Set<() => void>();
 
-  const recordFailure = (chatId: string, activityStamp: string) => {
-    const previous = failureBackoff.get(chatId)?.failures ?? 0;
-    const failures = Math.min(previous + 1, 10);
-    const delayMs = Math.min(MAX_FAILURE_BACKOFF_MS, POLL_INTERVAL_MS * 2 ** failures);
-    failureBackoff.set(chatId, { failures, retryAfter: Date.now() + delayMs, activityStamp });
+  const recordFailure = (chatId: string, activityStamp: string | null) => {
+    const previous = backoffs.get(chatId);
+    const failures = Math.min(MAX_BACKOFF_FAILURES, (previous?.failures ?? 0) + 1);
+    const delayMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** failures);
+    backoffs.set(chatId, { failures, retryAt: Date.now() + delayMs, activityStamp });
   };
 
-  const runFor = async (
-    chat: { id: string; name: string },
+  const waitDelay = (ms: number): Promise<void> => {
+    if (ms <= 0 || stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(delayTimer);
+        sleepCancels.delete(finish);
+        resolve();
+      };
+      const delayTimer = setTimeout(finish, ms);
+      delayTimer.unref?.();
+      sleepCancels.add(finish);
+    });
+  };
+
+  const runForChat = async (
+    chat: Record<string, unknown>,
+    chatId: string,
     characterId: string,
+    activityStamp: string | null,
     lockedAt: number,
-    activityStamp: string,
-  ) => {
+  ): Promise<void> => {
     let attempted = false;
     let saved = false;
     try {
-      if (stopped || deps.runningForChat(chat.id)) return;
+      const delay = await getConversationBusyDelay(storageApi, { chatId, characterId });
+      await waitDelay(Math.max(0, delay.delayMs));
+      if (stopped || deps.presence() === "dnd" || deps.runningForChat(chatId) !== null) return;
+
       attempted = true;
       const job = deps.startJob({
-        chatId: chat.id,
+        chatId,
         connectionId: null,
         forCharacterId: characterId,
         textsFirst: true,
@@ -102,74 +124,104 @@ export function startAutonomousScheduler(deps: AutonomousSchedulerDeps): () => v
       });
       saved = await deps.waitForJob(job);
       if (saved) {
-        failureBackoff.delete(chat.id);
-        // Count the send so the next poll waits out the follow-up cooldown instead of texting again.
-        recordAssistantActivity(chat.id, characterId);
-        await chatCommandApi.markAutonomousUnread(chat.id, { characterId });
-        await deps.onTexted(
-          chat,
-          { id: characterId, name: await characterName(characterId) },
-          { media: sentMediaFromEvents(job.events) },
-        );
+        backoffs.delete(chatId);
+        recordAssistantActivity(chatId, characterId);
+        await chatCommandApi.markAutonomousUnread(chatId, { characterId }).catch((error: unknown) => {
+          console.warn(`[runner] Failed to mark autonomous unread for chat ${chatId}:`, error);
+        });
+        const chatName = typeof chat.name === "string" && chat.name.trim() ? chat.name.trim() : "Chat";
+        const characterName = await resolveCharacterName(characterId);
+        const media = sentMediaFromEvents(Array.isArray(job.events) ? job.events : []);
+        await deps
+          .onTexted({ id: chatId, name: chatName }, { id: characterId, name: characterName }, { media })
+          .catch((error: unknown) => {
+            console.warn(`[runner] Autonomous onTexted failed for chat ${chatId}:`, error);
+          });
       } else {
-        recordFailure(chat.id, activityStamp);
+        recordFailure(chatId, activityStamp);
       }
     } catch (error) {
-      if (attempted) recordFailure(chat.id, activityStamp);
-      console.warn(`[runner] texting first in chat ${chat.id} failed`, error);
+      recordFailure(chatId, activityStamp);
+      console.warn(`[runner] Autonomous message failed for chat ${chatId}:`, error);
     } finally {
-      if (attempted && !saved) recordAssistantActivity(chat.id);
-      clearGenerationInProgress(chat.id, lockedAt);
-      pending.delete(chat.id);
+      if (attempted && !saved) recordAssistantActivity(chatId);
+      clearGenerationInProgress(chatId, lockedAt);
+      pending.delete(chatId);
     }
   };
 
-  const poll = async () => {
-    if (stopped) return;
+  const poll = async (): Promise<void> => {
+    if (stopped || deps.presence() === "dnd") return;
+    let chats: unknown[];
     try {
-      const userStatus = deps.presence();
-      if (userStatus !== "dnd") {
-        const chats = (await storageApi.list<ChatRow>("chats", { filters: { mode: "conversation" } })).filter(
-          (chat) => typeof chat.id === "string" && metadataOf(chat).autonomousMessages === true,
-        );
-        const now = Date.now();
-        for (const row of chats) {
-          if (stopped) return;
-          const chat = { id: row.id as string, name: typeof row.name === "string" ? row.name : "" };
-          if (pending.has(chat.id) || deps.runningForChat(chat.id)) continue;
-          const activityStamp = activityStampOf(row);
-          const backoff = failureBackoff.get(chat.id);
-          if (backoff) {
-            if (activityStamp && backoff.activityStamp && activityStamp !== backoff.activityStamp) {
-              failureBackoff.delete(chat.id);
-            } else if (now < backoff.retryAfter) {
-              continue;
-            }
-          }
-          try {
-            const result = await checkConversationAutonomous(storageApi, { chatId: chat.id, userStatus });
-            const characterId = result.shouldTrigger ? result.characterIds[0] : undefined;
-            if (!characterId) continue;
-            const delay = await getConversationBusyDelay(storageApi, { chatId: chat.id, characterId });
-            if (stopped || pending.has(chat.id) || deps.runningForChat(chat.id)) continue;
-            const lockedAt = markGenerationInProgress(chat.id);
-            pending.add(chat.id);
-            setTimeout(() => void runFor(chat, characterId, lockedAt, activityStamp), Math.max(0, delay.delayMs));
-          } catch (chatError) {
-            recordFailure(chat.id, activityStamp);
-            console.warn(`[runner] texting-first check failed for chat ${chat.id}; will retry`, chatError);
-          }
+      chats = await storageApi.list<Record<string, unknown>>("chats", {
+        filters: { mode: "conversation" },
+      });
+    } catch (error) {
+      console.warn("[runner] Autonomous poll failed to list chats:", error);
+      return;
+    }
+
+    for (const rawChat of chats) {
+      if (stopped) return;
+      if (!isRecord(rawChat)) continue;
+      const chatId = typeof rawChat.id === "string" ? rawChat.id.trim() : "";
+      if (!chatId) continue;
+      if (parseMetadata(rawChat.metadata).autonomousMessages !== true) continue;
+      if (pending.has(chatId) || deps.runningForChat(chatId) !== null) continue;
+
+      const activityStamp = chatActivityStamp(rawChat);
+      const backoff = backoffs.get(chatId);
+      if (backoff) {
+        if (activityStamp !== backoff.activityStamp) {
+          backoffs.delete(chatId);
+        } else if (Date.now() < backoff.retryAt) {
+          continue;
         }
       }
-    } catch (error) {
-      console.warn("[runner] texting-first check failed; will retry", error);
+
+      const userStatus = deps.presence();
+      if (userStatus === "dnd") return;
+
+      let check: Awaited<ReturnType<typeof checkConversationAutonomous>>;
+      try {
+        check = await checkConversationAutonomous(storageApi, { chatId, userStatus });
+      } catch (error) {
+        recordFailure(chatId, activityStamp);
+        console.warn(`[runner] Autonomous check failed for chat ${chatId}:`, error);
+        continue;
+      }
+
+      const characterId = check.shouldTrigger ? check.characterIds[0] : undefined;
+      if (!characterId) continue;
+
+      pending.add(chatId);
+      const lockedAt = markGenerationInProgress(chatId);
+      void runForChat(rawChat, chatId, characterId, activityStamp, lockedAt);
     }
-    if (!stopped) timer = setTimeout(() => void poll(), POLL_INTERVAL_MS);
   };
 
-  timer = setTimeout(() => void poll(), FIRST_POLL_DELAY_MS);
+  const tick = () => {
+    if (stopped) return;
+    timer = setTimeout(tick, POLL_INTERVAL_MS);
+    timer.unref?.();
+    if (polling) return;
+    polling = true;
+    void poll().finally(() => {
+      polling = false;
+    });
+  };
+
+  timer = setTimeout(tick, FIRST_POLL_MS);
+  timer.unref?.();
+
   return () => {
     stopped = true;
-    clearTimeout(timer);
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    for (const cancel of [...sleepCancels]) cancel();
+    sleepCancels.clear();
   };
 }

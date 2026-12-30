@@ -1,80 +1,85 @@
-import { CheckCircle2, Circle, X } from "lucide-react";
-import type { QuestProgress } from "../../../../../engine/contracts/types/tracker-state";
+import { CheckSquare2, Square, X } from "lucide-react";
+import type { QuestObjective } from "../../../../../engine/contracts/types/tracker-state";
 import { cn } from "../../../../../shared/lib/utils";
 import { InlineEdit } from "../tracker-data-sidebar.controls";
 import { visibleText } from "../tracker-display.helpers";
-
-type QuestObjective = QuestProgress["objectives"][number];
+import { getQuestTextWrapClass, type QuestTextLineCount } from "./quest-layout";
+import "../../styles/quest-row.css";
 
 export function QuestObjectiveRow({
   objective,
-  objectiveGridColumns,
-  previewLineCount,
-  wrapClass,
-  wrapsText,
-  onRemove,
+  lineCount,
   onToggle,
-  onUpdate,
-  deleteMode,
+  onUpdateText,
+  onRemove,
+  deleteMode = false,
 }: {
   objective: QuestObjective;
-  objectiveGridColumns: string;
-  previewLineCount: 2 | 3 | undefined;
-  wrapClass: string;
-  wrapsText: boolean;
-  onRemove?: () => void;
+  lineCount: QuestTextLineCount;
   onToggle?: () => void;
-  onUpdate?: (text: string) => void;
-  deleteMode: boolean;
+  onUpdateText?: (text: string) => void;
+  onRemove?: () => void;
+  deleteMode?: boolean;
 }) {
+  const isWrapped = lineCount > 1;
+  const wrapClass = getQuestTextWrapClass(lineCount);
+  const toggleLabel = objective.completed ? "Mark objective incomplete" : "Mark objective complete";
+  const removeLabel = `Remove ${visibleText(objective.text, "objective")}`;
+  const previewLineCount = lineCount === 3 ? 3 : lineCount === 2 ? 2 : undefined;
+
   return (
     <div
       className={cn(
         "tracker-quest-objective-row",
-        wrapsText ? "tracker-quest-objective-row--wrapped" : "tracker-quest-objective-row--single-line",
-        objectiveGridColumns,
+        isWrapped ? "tracker-quest-objective-row--wrapped" : "tracker-quest-objective-row--single-line",
+        deleteMode && onRemove ? "grid-cols-[1rem_minmax(0,1fr)_1rem]" : "grid-cols-[1rem_minmax(0,1fr)]",
       )}
     >
       {onToggle ? (
         <button
           type="button"
           onClick={onToggle}
+          title={toggleLabel}
+          aria-label={toggleLabel}
+          aria-pressed={objective.completed}
           className={cn(
             "tracker-quest-objective-row__toggle",
-            wrapsText && "tracker-quest-objective-row__toggle--wrapped",
             objective.completed && "tracker-quest-objective-row__toggle--completed",
+            isWrapped && "tracker-quest-objective-row__toggle--wrapped",
           )}
-          title={objective.completed ? "Mark incomplete" : "Mark complete"}
-          aria-label={objective.completed ? "Mark objective incomplete" : "Mark objective complete"}
         >
-          {objective.completed ? <CheckCircle2 size="0.6875rem" /> : <Circle size="0.6875rem" />}
+          {objective.completed ? <CheckSquare2 size="0.6875rem" /> : <Square size="0.6875rem" />}
         </button>
-      ) : objective.completed ? (
-        <span className="tracker-quest-objective-row__status tracker-quest-objective-row__status--completed">
-          <CheckCircle2 size="0.6875rem" />
-        </span>
       ) : (
-        <span className="tracker-quest-objective-row__status">
-          <Circle size="0.6875rem" />
+        <span
+          aria-hidden="true"
+          className={cn(
+            "tracker-quest-objective-row__status",
+            objective.completed && "tracker-quest-objective-row__status--completed",
+            isWrapped && "tracker-quest-objective-row__toggle--wrapped",
+          )}
+        >
+          {objective.completed ? <CheckSquare2 size="0.6875rem" /> : <Square size="0.6875rem" />}
         </span>
       )}
-      {onUpdate ? (
+
+      {onUpdateText ? (
         <InlineEdit
           value={objective.text}
-          onSave={(text) => onUpdate(text || "Objective")}
+          onSave={(text) => onUpdateText(text || "Objective")}
           placeholder="Objective"
-          title={`Objective: ${visibleText(objective.text, "Objective")}`}
-          showEditHint={false}
+          title={visibleText(objective.text, "Objective")}
           previewLineCount={previewLineCount}
-          editHintMode={wrapsText ? "overlay" : "inline"}
+          showEditHint={false}
           className={cn(
             "tracker-quest-objective-row__edit",
-            wrapsText ? "tracker-quest-objective-row__edit--wrapped" : "tracker-quest-objective-row__edit--single-line",
+            isWrapped ? "tracker-quest-objective-row__edit--wrapped" : "tracker-quest-objective-row__edit--single-line",
             objective.completed && "tracker-quest-objective-row__edit--completed",
           )}
         />
       ) : (
         <span
+          title={visibleText(objective.text, "Objective")}
           className={cn(
             "tracker-quest-objective-row__text",
             wrapClass,
@@ -84,15 +89,16 @@ export function QuestObjectiveRow({
           {visibleText(objective.text, "Objective")}
         </span>
       )}
-      {onRemove && deleteMode && (
+
+      {deleteMode && onRemove && (
         <button
           type="button"
           onClick={onRemove}
+          title={removeLabel}
+          aria-label={removeLabel}
           className="tracker-quest-objective-row__remove"
-          title="Remove objective"
-          aria-label="Remove objective"
         >
-          <X size="0.5rem" />
+          <X size="0.625rem" />
         </button>
       )}
     </div>

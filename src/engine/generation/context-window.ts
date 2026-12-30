@@ -2,129 +2,157 @@ import type { LlmMessage, LlmToolDefinition } from "../capabilities/llm";
 import { MODEL_LISTS } from "../contracts/constants/model-lists";
 import { boolish, readNumber, readString } from "./runtime-records";
 
-const DEFAULT_RESPONSE_TOKENS = 4096;
+const DEFAULT_RESPONSE_TOKENS = 4_096;
 const CONTEXT_SAFETY_TOKENS = 256;
-const CHARS_PER_TOKEN = 4;
-const MIN_TRUNCATED_BODY_CHARS = 128;
-const CONTEXT_OVERFLOW_MESSAGE =
-  "Generation context exceeds the selected model window; reduce required prompt sections or choose a larger-context model.";
+const IMAGE_TOKEN_ESTIMATE = 512;
+const MESSAGE_OVERHEAD_TOKENS = 8;
+const MIN_TRUNCATED_CHARS = 128;
+const OUTPUT_FLOOR_MIN_TOKENS = 256;
+const OUTPUT_FLOOR_RATIO = 0.08;
 
-type ContextConnection = Record<string, unknown> | null | undefined;
-type ContextParameters = Record<string, unknown> | null | undefined;
-export type ContextFitOptions = {
+const OPTIONAL_CONTEXT_KINDS = new Set([
+  "summary",
+  "canonical_memory",
+  "story_projection",
+  "memory",
+  "memory_recall",
+  "lorebook",
+  "history",
+  "injection",
+  "optional",
+]);
+
+export interface ContextFitOptions {
   tools?: LlmToolDefinition[] | null;
-  /** Optional caller policy cap applied in addition to the provider's hard limit. */
-  maxContextOverride?: number;
-};
+  maxContextOverride?: number | null;
+}
 
-export type ContextFitDecision = {
-  removedMessages: Array<{ contextKind: string; displayName?: string; estimatedTokens: number }>;
-  truncatedMessages: Array<{ contextKind: string; removedEstimatedTokens: number }>;
+export interface ContextFitDecision {
+  removedMessages: Array<{
+    contextKind: string;
+    displayName?: string;
+    estimatedTokens: number;
+  }>;
+  truncatedMessages: Array<{
+    contextKind: string;
+    removedEstimatedTokens: number;
+  }>;
   originalEstimatedTokens: number;
   fittedEstimatedTokens: number;
   inputBudgetTokens: number;
   softLimitTokens?: number;
   softLimitFallbackUsed?: boolean;
-};
+}
 
-export type ContextWindowFit = {
+export interface ContextWindowFit {
   messages: LlmMessage[];
   parameters: Record<string, unknown>;
   decision: ContextFitDecision | null;
-};
-
-interface ContextMessage extends LlmMessage {
-  contextKind?: string;
-  contextPriority?: number;
-  displayName?: string;
-}
-
-interface AtomicMessageGroup {
-  messages: ContextMessage[];
-  indices: number[];
-  contextKind: string;
-  priority: number;
-  toolRoundtrip: boolean;
-}
-
-interface PackingOrigin {
-  container: ContextMessage;
-  containerIndex: number;
-  segmentIndex: number | null;
 }
 
 export class ContextWindowOverflowError extends Error {
-  constructor() {
-    super(CONTEXT_OVERFLOW_MESSAGE);
+  constructor(
+    message = "Generation context exceeds the selected model window; reduce required prompt sections or choose a larger-context model.",
+  ) {
+    super(message);
     this.name = "ContextWindowOverflowError";
   }
 }
 
-function readPositiveContext(value: unknown): number {
-  const parsed = readNumber(value, 0);
-  return parsed > 0 ? Math.trunc(parsed) : 0;
+type PackingOrigin =
+  { type: "message"; containerIndex: number } | { type: "segment"; containerIndex: number; segmentIndex: number };
+
+interface PackingItem {
+  index: number;
+  message: LlmMessage;
+  origin: PackingOrigin;
+  estimatedTokens: number;
+  priority: number;
+  optional: boolean;
 }
 
-function normalizedKey(value: unknown): string {
-  return readString(value).trim().toLowerCase();
+interface PackingGroup {
+  index: number;
+  items: PackingItem[];
+  estimatedTokens: number;
+  priority: number;
+  isHistory: boolean;
+  isToolRoundtrip: boolean;
+  required: boolean;
 }
 
-function knownModelContext(connection: ContextConnection): number {
-  const provider = normalizedKey(connection?.provider);
-  const model = normalizedKey(connection?.model);
+function lookupKnownModelContext(connection: Record<string, unknown> | null | undefined): number {
+  const provider = readString(connection?.provider).trim();
+  const model = readString(connection?.model).trim();
   if (!provider || !model) return 0;
-
-  const modelLists = MODEL_LISTS as Partial<Record<string, Array<{ id: string; name: string; context: number }>>>;
-  const known = modelLists[provider]?.find(
-    (entry) => normalizedKey(entry.id) === model || normalizedKey(entry.name) === model,
-  );
-  return readPositiveContext(known?.context);
+  const list = MODEL_LISTS[provider as keyof typeof MODEL_LISTS];
+  if (!Array.isArray(list)) return 0;
+  const exact = list.find((entry) => entry.id === model);
+  if (exact && exact.context > 0) return exact.context;
+  const lowered = model.toLowerCase();
+  const caseInsensitive = list.find((entry) => entry.id.toLowerCase() === lowered);
+  return caseInsensitive && caseInsensitive.context > 0 ? caseInsensitive.context : 0;
 }
 
-function minPositiveContext(...limits: number[]): number {
-  let resolved = 0;
-  for (const limit of limits) {
-    if (limit <= 0) continue;
-    resolved = resolved > 0 ? Math.min(resolved, limit) : limit;
-  }
-  return resolved;
+export function effectiveMaxContext(
+  connection: Record<string, unknown> | null | undefined,
+  parameters?: Record<string, unknown> | null,
+): number {
+  const limits: number[] = [];
+  const connectionContext = readNumber(connection?.maxContext, 0);
+  if (connectionContext > 0) limits.push(connectionContext);
+
+  const knownModelContext = lookupKnownModelContext(connection);
+  if (knownModelContext > 0) limits.push(knownModelContext);
+
+  const useMaxContext = boolish(parameters?.useMaxContext, false);
+  const paramContext = useMaxContext ? knownModelContext : readNumber(parameters?.maxContext, 0);
+  if (paramContext > 0) limits.push(paramContext);
+
+  if (limits.length === 0) return 0;
+  return Math.min(...limits);
 }
 
-export function effectiveMaxContext(connection: ContextConnection, parameters: ContextParameters): number {
-  const knownContext = knownModelContext(connection);
-  const parameterContext = boolish(parameters?.useMaxContext, false)
-    ? knownContext
-    : readPositiveContext(parameters?.maxContext);
-  return minPositiveContext(readPositiveContext(connection?.maxContext), knownContext, parameterContext);
+function hasToolCalls(message: LlmMessage): boolean {
+  if (message.tool_calls == null) return false;
+  if (Array.isArray(message.tool_calls)) return message.tool_calls.length > 0;
+  return true;
 }
 
 export function estimateLlmMessageTokens(message: LlmMessage): number {
-  const contentTokens = Math.ceil((message.content?.length ?? 0) / CHARS_PER_TOKEN);
-  const imageTokens = (message.images?.length ?? 0) * 512;
-  const toolTokens = message.tool_calls ? Math.ceil(JSON.stringify(message.tool_calls).length / CHARS_PER_TOKEN) : 0;
-  return Math.max(1, contentTokens + imageTokens + toolTokens + 8);
+  const contentLength = typeof message.content === "string" ? message.content.length : 0;
+  const contentTokens = Math.ceil(contentLength / 4);
+  const imageCount = Array.isArray(message.images) ? message.images.length : 0;
+  const imageTokens = imageCount * IMAGE_TOKEN_ESTIMATE;
+  let toolCallTokens = 0;
+  if (hasToolCalls(message)) {
+    try {
+      toolCallTokens = Math.ceil(JSON.stringify(message.tool_calls).length / 4);
+    } catch {
+      toolCallTokens = 0;
+    }
+  }
+  return Math.max(1, contentTokens + imageTokens + toolCallTokens + MESSAGE_OVERHEAD_TOKENS);
 }
 
-function estimatedTokens(messages: LlmMessage[]): number {
-  return messages.reduce((total, message) => total + estimateLlmMessageTokens(message), 0);
+function estimateToolDefinitionsTokens(tools: LlmToolDefinition[] | null | undefined): number {
+  if (!Array.isArray(tools) || tools.length === 0) return 0;
+  let total = 0;
+  for (const tool of tools) {
+    try {
+      total += Math.ceil(JSON.stringify(tool).length / 4) + MESSAGE_OVERHEAD_TOKENS;
+    } catch {
+      total += MESSAGE_OVERHEAD_TOKENS;
+    }
+  }
+  return total;
 }
 
-function estimatedToolDefinitionTokens(tools: LlmToolDefinition[] | null | undefined): number {
-  if (!tools?.length) return 0;
-  return Math.ceil(JSON.stringify(tools).length / CHARS_PER_TOKEN) + tools.length * 8;
-}
-
-function contextKind(message: ContextMessage): string {
-  return typeof message.contextKind === "string" && message.contextKind.trim() ? message.contextKind.trim() : "unknown";
-}
-
-function defaultPriority(kind: string): number {
+function defaultPriorityForKind(kind: string | undefined): number {
   switch (kind) {
     case "summary":
     case "canonical_memory":
       return 700;
-    case "story_projection":
-      return 450;
     case "memory":
     case "memory_recall":
       return 650;
@@ -132,6 +160,8 @@ function defaultPriority(kind: string): number {
       return 600;
     case "history":
       return 500;
+    case "story_projection":
+      return 450;
     case "injection":
     case "optional":
       return 300;
@@ -140,333 +170,374 @@ function defaultPriority(kind: string): number {
   }
 }
 
-function messagePriority(message: ContextMessage): number {
-  return Number.isFinite(message.contextPriority)
-    ? Number(message.contextPriority)
-    : defaultPriority(contextKind(message));
+function messagePriority(message: LlmMessage): number {
+  if (typeof message.contextPriority === "number" && Number.isFinite(message.contextPriority)) {
+    return message.contextPriority;
+  }
+  return defaultPriorityForKind(message.contextKind);
 }
 
-function isToolCallMessage(message: ContextMessage): boolean {
-  return message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
+function isOptionalContextKind(kind: string | undefined): boolean {
+  return !!kind && OPTIONAL_CONTEXT_KINDS.has(kind);
 }
 
-/** Groups provider-sensitive tool roundtrips and complete dialogue exchanges without changing their order. */
-function groupContextMessages(messages: LlmMessage[]): AtomicMessageGroup[] {
-  const source = messages as ContextMessage[];
-  const groups: AtomicMessageGroup[] = [];
+function outputFloor(maxContext: number, requestedMaxTokens: number): number {
+  return Math.min(requestedMaxTokens, Math.max(OUTPUT_FLOOR_MIN_TOKENS, Math.floor(maxContext * OUTPUT_FLOOR_RATIO)));
+}
+
+function expandMessagesForPacking(messages: readonly LlmMessage[]): PackingItem[] {
+  const items: PackingItem[] = [];
+  for (let containerIndex = 0; containerIndex < messages.length; containerIndex += 1) {
+    const container = messages[containerIndex]!;
+    if (Array.isArray(container.contextSegments) && container.contextSegments.length > 0) {
+      const containerHasUnattachedImages =
+        Array.isArray(container.images) &&
+        container.images.length > 0 &&
+        !container.contextSegments.some((segment) => Array.isArray(segment.images) && segment.images.length > 0);
+      for (let segmentIndex = 0; segmentIndex < container.contextSegments.length; segmentIndex += 1) {
+        const segment = container.contextSegments[segmentIndex]!;
+        const isLastSegment = segmentIndex === container.contextSegments.length - 1;
+        const segmentImages = segment.images?.length
+          ? [...segment.images]
+          : containerHasUnattachedImages && isLastSegment && container.images?.length
+            ? [...container.images]
+            : undefined;
+        const contextKind = segment.contextKind ?? container.contextKind;
+        const contextPriority = segment.contextPriority ?? container.contextPriority;
+        const displayName = segment.displayName ?? container.displayName;
+        const segmentMessage: LlmMessage = {
+          role: segment.role ?? container.role,
+          content: segment.content,
+          ...(segmentImages ? { images: segmentImages } : {}),
+          ...(contextKind ? { contextKind } : {}),
+          ...(contextPriority != null ? { contextPriority } : {}),
+          ...(displayName ? { displayName } : {}),
+        };
+        items.push({
+          index: items.length,
+          message: segmentMessage,
+          origin: { type: "segment", containerIndex, segmentIndex },
+          estimatedTokens: estimateLlmMessageTokens(segmentMessage),
+          priority: messagePriority(segmentMessage),
+          optional: isOptionalContextKind(segmentMessage.contextKind),
+        });
+      }
+    } else {
+      items.push({
+        index: items.length,
+        message: container,
+        origin: { type: "message", containerIndex },
+        estimatedTokens: estimateLlmMessageTokens(container),
+        priority: messagePriority(container),
+        optional: isOptionalContextKind(container.contextKind),
+      });
+    }
+  }
+  return items;
+}
+
+function buildPackingGroups(items: readonly PackingItem[]): PackingGroup[] {
+  const groups: PackingGroup[] = [];
   let index = 0;
-  while (index < source.length) {
-    const current = source[index]!;
-    if (isToolCallMessage(current)) {
-      const groupMessages = [current];
-      const indices = [index];
-      let cursor = index + 1;
-      while (cursor < source.length && source[cursor]!.role === "tool") {
-        groupMessages.push(source[cursor]!);
-        indices.push(cursor);
-        cursor += 1;
+
+  while (index < items.length) {
+    const current = items[index]!;
+
+    if (current.message.role === "assistant" && hasToolCalls(current.message)) {
+      const grouped: PackingItem[] = [current];
+      let nextIndex = index + 1;
+      while (nextIndex < items.length && items[nextIndex]!.message.role === "tool") {
+        grouped.push(items[nextIndex]!);
+        nextIndex += 1;
       }
       groups.push({
-        messages: groupMessages,
-        indices,
-        contextKind: contextKind(current),
-        priority: Math.max(...groupMessages.map(messagePriority)),
-        toolRoundtrip: true,
+        index: groups.length,
+        items: grouped,
+        estimatedTokens: grouped.reduce((sum, item) => sum + item.estimatedTokens, 0),
+        priority: Math.max(...grouped.map((item) => item.priority)),
+        isHistory: grouped.every((item) => item.message.contextKind === "history"),
+        isToolRoundtrip: true,
+        required: grouped.some((item) => !item.optional),
       });
-      index = cursor;
+      index = nextIndex;
       continue;
     }
 
-    if (contextKind(current) === "history" && current.role === "user") {
-      const groupMessages = [current];
-      const indices = [index];
-      const next = source[index + 1];
-      if (next && contextKind(next) === "history" && next.role === "assistant" && !isToolCallMessage(next)) {
-        groupMessages.push(next);
-        indices.push(index + 1);
-      }
+    const next = items[index + 1];
+    if (
+      current.message.contextKind === "history" &&
+      current.message.role === "user" &&
+      next &&
+      next.message.contextKind === "history" &&
+      next.message.role === "assistant" &&
+      !hasToolCalls(next.message)
+    ) {
+      const grouped = [current, next];
       groups.push({
-        messages: groupMessages,
-        indices,
-        contextKind: "history",
-        priority: Math.max(...groupMessages.map(messagePriority)),
-        toolRoundtrip: false,
+        index: groups.length,
+        items: grouped,
+        estimatedTokens: current.estimatedTokens + next.estimatedTokens,
+        priority: Math.max(current.priority, next.priority),
+        isHistory: true,
+        isToolRoundtrip: false,
+        required: grouped.some((item) => !item.optional),
       });
-      index += groupMessages.length;
+      index += 2;
       continue;
     }
 
     groups.push({
-      messages: [current],
-      indices: [index],
-      contextKind: contextKind(current),
-      priority: messagePriority(current),
-      toolRoundtrip: current.role === "tool",
+      index: groups.length,
+      items: [current],
+      estimatedTokens: current.estimatedTokens,
+      priority: current.priority,
+      isHistory: current.message.contextKind === "history",
+      isToolRoundtrip: false,
+      required: !current.optional,
     });
     index += 1;
   }
+
+  const nonToolHistoryGroups = groups.filter((group) => group.isHistory && !group.isToolRoundtrip);
+  for (const recentHistory of nonToolHistoryGroups.slice(-2)) {
+    recentHistory.required = true;
+  }
+
+  let lastNonToolHistoryIndex = -1;
+  let lastToolRoundtripIndex = -1;
+  for (const group of groups) {
+    if (group.isHistory && !group.isToolRoundtrip) {
+      lastNonToolHistoryIndex = group.index;
+    }
+    if (group.isToolRoundtrip) {
+      lastToolRoundtripIndex = group.index;
+    }
+  }
+  if (lastToolRoundtripIndex > lastNonToolHistoryIndex && lastToolRoundtripIndex >= 0) {
+    groups[lastToolRoundtripIndex]!.required = true;
+  }
+
   return groups;
 }
 
-function groupTokens(group: AtomicMessageGroup): number {
-  return estimatedTokens(group.messages);
-}
+function tryTruncateOptionalItem(
+  item: PackingItem,
+  remainingBudget: number,
+): { content: string; estimatedTokens: number } | null {
+  if (item.message.contextKind === "history") return null;
+  if (remainingBudget <= 0) return null;
+  const originalContent = typeof item.message.content === "string" ? item.message.content : "";
+  if (originalContent.length <= MIN_TRUNCATED_CHARS) return null;
 
-function outputFloor(maxContext: number, requestedMaxTokens: number): number {
-  return Math.min(requestedMaxTokens, Math.max(256, Math.floor(maxContext * 0.08)));
-}
-
-function optionalKind(kind: string): boolean {
-  return [
-    "summary",
-    "canonical_memory",
-    "story_projection",
-    "memory",
-    "memory_recall",
-    "lorebook",
-    "history",
-    "injection",
-    "optional",
-  ].includes(kind);
-}
-
-function truncatableKind(kind: string): boolean {
-  return [
-    "summary",
-    "canonical_memory",
-    "story_projection",
-    "memory",
-    "memory_recall",
-    "lorebook",
-    "injection",
-    "optional",
-  ].includes(kind);
-}
-
-function truncatedMessageToBudget(message: ContextMessage, availableTokens: number): ContextMessage | null {
-  if (availableTokens <= 8 || message.images?.length || message.tool_calls || message.tool_call_id) return null;
-  const paragraphs = message.content
-    .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.trim())
-    .filter(Boolean);
+  const paragraphs = originalContent.split(/\n\s*\n/);
   if (paragraphs.length < 2) return null;
 
-  let retained = "";
-  for (const paragraph of paragraphs) {
-    const candidate = retained ? `${retained}\n\n${paragraph}` : paragraph;
-    if (
-      candidate.length < MIN_TRUNCATED_BODY_CHARS ||
-      estimateLlmMessageTokens({ ...message, content: candidate }) <= availableTokens
-    ) {
-      retained = candidate;
+  for (let keepCount = paragraphs.length - 1; keepCount >= 1; keepCount -= 1) {
+    const candidate = paragraphs.slice(0, keepCount).join("\n\n");
+    if (candidate.length < MIN_TRUNCATED_CHARS || candidate.length >= originalContent.length) {
       continue;
     }
-    break;
-  }
-  if (retained.length < MIN_TRUNCATED_BODY_CHARS || retained.length >= message.content.length) return null;
-  const result = { ...message, content: retained };
-  return estimateLlmMessageTokens(result) <= availableTokens ? result : null;
-}
-
-function removedMessageDecision(message: ContextMessage) {
-  return {
-    contextKind: contextKind(message),
-    displayName: message.displayName,
-    estimatedTokens: estimateLlmMessageTokens(message),
-  };
-}
-
-function expandPackingMessages(messages: LlmMessage[]): {
-  messages: ContextMessage[];
-  origins: Map<ContextMessage, PackingOrigin>;
-} {
-  const expanded: ContextMessage[] = [];
-  const origins = new Map<ContextMessage, PackingOrigin>();
-  (messages as ContextMessage[]).forEach((container, containerIndex) => {
-    if (!container.contextSegments?.length) {
-      expanded.push(container);
-      origins.set(container, { container, containerIndex, segmentIndex: null });
-      return;
-    }
-    const segmentsCarryImages = container.contextSegments.some((segment) => (segment.images?.length ?? 0) > 0);
-    const lastSegmentIndex = container.contextSegments.length - 1;
-    container.contextSegments.forEach((segment, segmentIndex) => {
-      const segmentImages = segment.images?.length
-        ? [...segment.images]
-        : !segmentsCarryImages && segmentIndex === lastSegmentIndex && container.images?.length
-          ? [...container.images]
-          : undefined;
-      const message: ContextMessage = {
-        role: segment.role ?? container.role,
-        content: segment.content,
-        ...(segmentImages ? { images: segmentImages } : {}),
-        ...(segment.contextKind ? { contextKind: segment.contextKind } : {}),
-        ...(segment.contextPriority != null ? { contextPriority: segment.contextPriority } : {}),
-        ...(segment.displayName ? { displayName: segment.displayName } : {}),
-      };
-      expanded.push(message);
-      origins.set(message, { container, containerIndex, segmentIndex });
+    const candidateTokens = estimateLlmMessageTokens({
+      ...item.message,
+      content: candidate,
     });
-  });
-  return { messages: expanded, origins };
-}
-
-function rebuildPackedMessages(
-  source: LlmMessage[],
-  selectedMessages: ContextMessage[],
-  origins: Map<ContextMessage, PackingOrigin>,
-): LlmMessage[] {
-  const selectedByContainer = new Map<number, ContextMessage[]>();
-  for (const message of selectedMessages) {
-    const origin = origins.get(message);
-    if (!origin) continue;
-    const list = selectedByContainer.get(origin.containerIndex) ?? [];
-    list.push(message);
-    selectedByContainer.set(origin.containerIndex, list);
+    if (candidateTokens <= remainingBudget) {
+      return { content: candidate, estimatedTokens: candidateTokens };
+    }
   }
 
-  const result: LlmMessage[] = [];
-  source.forEach((rawContainer, containerIndex) => {
-    const container = rawContainer as ContextMessage;
-    const selected = selectedByContainer.get(containerIndex) ?? [];
-    if (selected.length === 0) return;
-    if (!container.contextSegments?.length) {
-      result.push(selected[0]!);
-      return;
-    }
-    if (
-      selected.length === container.contextSegments.length &&
-      selected.every((message, index) => message.content === container.contextSegments![index]!.content)
-    ) {
-      result.push(container);
-      return;
-    }
-    const segments = selected.map((message) => ({
-      role: message.role,
-      content: message.content,
-      ...(message.images?.length ? { images: [...message.images] } : {}),
-      ...(message.contextKind ? { contextKind: message.contextKind } : {}),
-      ...(message.contextPriority != null ? { contextPriority: message.contextPriority } : {}),
-      ...(message.displayName ? { displayName: message.displayName } : {}),
-    }));
-    const rebuiltImages = segments.flatMap((segment) => segment.images ?? []);
-    const rebuilt: ContextMessage = {
-      ...container,
-      content: segments.map((segment) => segment.content).join("\n\n"),
-      contextSegments: segments,
-    };
-    if (rebuiltImages.length > 0) {
-      rebuilt.images = rebuiltImages;
+  return null;
+}
+
+function rebuildFittedMessages(
+  originalMessages: readonly LlmMessage[],
+  items: readonly PackingItem[],
+  retainedItemIndices: ReadonlySet<number>,
+  truncatedContentByItemIndex: ReadonlyMap<number, string>,
+): LlmMessage[] {
+  const segmentItemsByContainer = new Map<number, PackingItem[]>();
+  const messageItemByContainer = new Map<number, PackingItem>();
+
+  for (const item of items) {
+    if (item.origin.type === "segment") {
+      const list = segmentItemsByContainer.get(item.origin.containerIndex) ?? [];
+      list.push(item);
+      segmentItemsByContainer.set(item.origin.containerIndex, list);
     } else {
-      delete rebuilt.images;
+      messageItemByContainer.set(item.origin.containerIndex, item);
     }
-    result.push(rebuilt);
-  });
-  return result;
+  }
+
+  const rebuilt: LlmMessage[] = [];
+  for (let containerIndex = 0; containerIndex < originalMessages.length; containerIndex += 1) {
+    const original = originalMessages[containerIndex]!;
+    const segmentItems = segmentItemsByContainer.get(containerIndex);
+
+    if (segmentItems) {
+      const keptSegments = segmentItems.filter((item) => retainedItemIndices.has(item.index));
+      if (keptSegments.length === 0) continue;
+
+      const anyTruncated = keptSegments.some((item) => truncatedContentByItemIndex.has(item.index));
+      if (keptSegments.length === segmentItems.length && !anyTruncated) {
+        rebuilt.push(original);
+        continue;
+      }
+
+      const nextSegments = keptSegments.map((item) => {
+        const truncatedContent = truncatedContentByItemIndex.get(item.index);
+        const content = truncatedContent ?? item.message.content;
+        const origSeg = original.contextSegments?.[item.origin.type === "segment" ? item.origin.segmentIndex : -1];
+        return {
+          ...(origSeg ?? {}),
+          role: item.message.role,
+          content,
+          ...(item.message.images?.length ? { images: [...item.message.images] } : {}),
+          ...(item.message.contextKind ? { contextKind: item.message.contextKind } : {}),
+          ...(item.message.contextPriority != null ? { contextPriority: item.message.contextPriority } : {}),
+          ...(item.message.displayName ? { displayName: item.message.displayName } : {}),
+        };
+      });
+
+      const content = nextSegments
+        .map((segment) => segment.content)
+        .filter((part) => part.trim().length > 0)
+        .join("\n\n");
+      const images = nextSegments.flatMap((segment) => segment.images ?? []);
+      const { images: _droppedImages, ...baseWithoutImages } = original;
+      rebuilt.push({
+        ...baseWithoutImages,
+        content,
+        ...(images.length > 0 ? { images } : {}),
+        contextSegments: nextSegments,
+      });
+      continue;
+    }
+
+    const item = messageItemByContainer.get(containerIndex);
+    if (!item || !retainedItemIndices.has(item.index)) continue;
+    const truncatedContent = truncatedContentByItemIndex.get(item.index);
+    if (truncatedContent !== undefined) {
+      rebuilt.push({
+        ...original,
+        content: truncatedContent,
+      });
+    } else {
+      rebuilt.push(original);
+    }
+  }
+
+  return rebuilt;
 }
 
 export function fitLlmRequestToContextWindow(
   messages: LlmMessage[],
   parameters: Record<string, unknown>,
   connection?: Record<string, unknown> | null,
-  options: ContextFitOptions = {},
+  options?: ContextFitOptions,
 ): ContextWindowFit {
-  const maxContext = minPositiveContext(
-    effectiveMaxContext(connection, parameters),
-    readPositiveContext(options.maxContextOverride),
-  );
-  if (maxContext <= 0) return { messages, parameters, decision: null };
+  const baseMaxContext = effectiveMaxContext(connection, parameters);
+  const override =
+    typeof options?.maxContextOverride === "number" &&
+    Number.isFinite(options.maxContextOverride) &&
+    options.maxContextOverride > 0
+      ? Math.floor(options.maxContextOverride)
+      : 0;
+  const maxContext =
+    baseMaxContext > 0 && override > 0 ? Math.min(baseMaxContext, override) : override > 0 ? override : baseMaxContext;
 
-  const requestedMaxTokens = Math.max(1, Math.trunc(readNumber(parameters.maxTokens, DEFAULT_RESPONSE_TOKENS)));
-  const toolDefinitionTokens = estimatedToolDefinitionTokens(options.tools);
-  const originalEstimatedTokens = estimatedTokens(messages);
-  if (originalEstimatedTokens + requestedMaxTokens + CONTEXT_SAFETY_TOKENS + toolDefinitionTokens <= maxContext) {
+  if (maxContext <= 0) {
+    return { messages, parameters, decision: null };
+  }
+
+  const requestedMaxTokens = Math.max(1, Math.floor(readNumber(parameters?.maxTokens, DEFAULT_RESPONSE_TOKENS)));
+  const toolTokens = estimateToolDefinitionsTokens(options?.tools);
+  const originalEstimatedTokens = messages.reduce((sum, msg) => sum + estimateLlmMessageTokens(msg), 0);
+
+  if (originalEstimatedTokens + requestedMaxTokens + CONTEXT_SAFETY_TOKENS + toolTokens <= maxContext) {
     return { messages, parameters, decision: null };
   }
 
   const minimumOutputTokens = outputFloor(maxContext, requestedMaxTokens);
-  const inputBudgetTokens = maxContext - CONTEXT_SAFETY_TOKENS - toolDefinitionTokens - minimumOutputTokens;
-  if (inputBudgetTokens < 1) throw new ContextWindowOverflowError();
+  const inputBudgetTokens = maxContext - CONTEXT_SAFETY_TOKENS - toolTokens - minimumOutputTokens;
 
-  const expanded = expandPackingMessages(messages);
-  const groups = groupContextMessages(expanded.messages);
-  const historyGroups = groups.filter((group) => group.contextKind === "history" && !group.toolRoundtrip);
-  const newestHistoryGroups = new Set(historyGroups.slice(-2));
-  const lastToolRoundtrip = [...groups].reverse().find((group) => group.toolRoundtrip);
-  const laterNonToolHistory = lastToolRoundtrip
-    ? groups.some(
-        (group) =>
-          group.indices[0]! > lastToolRoundtrip.indices[lastToolRoundtrip.indices.length - 1]! &&
-          group.contextKind === "history" &&
-          !group.toolRoundtrip,
-      )
-    : false;
+  const items = expandMessagesForPacking(messages);
+  const groups = buildPackingGroups(items);
 
-  const required = groups.filter(
-    (group) =>
-      !optionalKind(group.contextKind) ||
-      newestHistoryGroups.has(group) ||
-      (group === lastToolRoundtrip && !laterNonToolHistory),
-  );
-  let usedTokens = required.reduce((total, group) => total + groupTokens(group), 0);
-  if (usedTokens > inputBudgetTokens) throw new ContextWindowOverflowError();
-  // Preserve the requested response capacity whenever required context allows it.
-  // Only required context may spend into the space between the requested output
-  // reserve and the hard output floor; optional context never does.
-  const requestedOutputInputBudget = maxContext - CONTEXT_SAFETY_TOKENS - toolDefinitionTokens - requestedMaxTokens;
-  const packingBudgetTokens = Math.min(
-    inputBudgetTokens,
-    Math.max(usedTokens, Math.max(0, requestedOutputInputBudget)),
-  );
-
-  const selected = new Map<AtomicMessageGroup, ContextMessage[]>();
-  for (const group of required) selected.set(group, group.messages);
+  const retainedItemIndices = new Set<number>();
+  const truncatedContentByItemIndex = new Map<number, string>();
   const removedMessages: ContextFitDecision["removedMessages"] = [];
   const truncatedMessages: ContextFitDecision["truncatedMessages"] = [];
-  const optional = groups
-    .filter((group) => !selected.has(group))
-    .sort((left, right) => right.priority - left.priority || right.indices[0]! - left.indices[0]!);
 
-  for (const group of optional) {
-    const tokens = groupTokens(group);
-    if (usedTokens + tokens <= packingBudgetTokens) {
-      selected.set(group, group.messages);
-      usedTokens += tokens;
-      continue;
+  let usedTokens = 0;
+  for (const group of groups) {
+    if (!group.required) continue;
+    usedTokens += group.estimatedTokens;
+    for (const item of group.items) {
+      retainedItemIndices.add(item.index);
     }
-
-    const availableTokens = packingBudgetTokens - usedTokens;
-    const onlyMessage = group.messages.length === 1 ? group.messages[0] : undefined;
-    const truncated =
-      onlyMessage && truncatableKind(group.contextKind) ? truncatedMessageToBudget(onlyMessage, availableTokens) : null;
-    if (truncated) {
-      const origin = expanded.origins.get(onlyMessage!);
-      if (origin) expanded.origins.set(truncated, origin);
-      selected.set(group, [truncated]);
-      const retainedTokens = estimateLlmMessageTokens(truncated);
-      usedTokens += retainedTokens;
-      truncatedMessages.push({
-        contextKind: group.contextKind,
-        removedEstimatedTokens: Math.max(0, tokens - retainedTokens),
-      });
-      continue;
-    }
-
-    removedMessages.push(...group.messages.map(removedMessageDecision));
   }
 
-  const selectedMessages = groups.flatMap((group) => selected.get(group) ?? []);
-  const fittedMessages = rebuildPackedMessages(messages, selectedMessages, expanded.origins);
-  const fittedEstimatedTokens = estimatedTokens(fittedMessages);
-  const availableOutputTokens = maxContext - CONTEXT_SAFETY_TOKENS - toolDefinitionTokens - fittedEstimatedTokens;
-  if (availableOutputTokens < minimumOutputTokens) throw new ContextWindowOverflowError();
-  const fittedMaxTokens = Math.min(requestedMaxTokens, availableOutputTokens);
-  const fittedParameters =
-    fittedMaxTokens === requestedMaxTokens ? parameters : { ...parameters, maxTokens: fittedMaxTokens };
+  if (inputBudgetTokens <= 0 || usedTokens > inputBudgetTokens) {
+    throw new ContextWindowOverflowError();
+  }
+
+  const packingBudgetTokens = Math.min(
+    inputBudgetTokens,
+    Math.max(usedTokens, Math.max(0, maxContext - CONTEXT_SAFETY_TOKENS - toolTokens - requestedMaxTokens)),
+  );
+
+  const optionalGroups = groups
+    .filter((group) => !group.required)
+    .sort((a, b) => b.priority - a.priority || b.index - a.index);
+
+  for (const group of optionalGroups) {
+    const remainingBudget = packingBudgetTokens - usedTokens;
+    if (group.estimatedTokens <= remainingBudget) {
+      usedTokens += group.estimatedTokens;
+      for (const item of group.items) {
+        retainedItemIndices.add(item.index);
+      }
+      continue;
+    }
+
+    if (group.items.length === 1) {
+      const item = group.items[0]!;
+      const truncated = tryTruncateOptionalItem(item, remainingBudget);
+      if (truncated) {
+        usedTokens += truncated.estimatedTokens;
+        retainedItemIndices.add(item.index);
+        truncatedContentByItemIndex.set(item.index, truncated.content);
+        truncatedMessages.push({
+          contextKind: item.message.contextKind ?? "optional",
+          removedEstimatedTokens: Math.max(0, item.estimatedTokens - truncated.estimatedTokens),
+        });
+        continue;
+      }
+    }
+
+    for (const item of group.items) {
+      removedMessages.push({
+        contextKind: item.message.contextKind ?? "optional",
+        displayName: item.message.displayName,
+        estimatedTokens: item.estimatedTokens,
+      });
+    }
+  }
+
+  const fittedMessages = rebuildFittedMessages(messages, items, retainedItemIndices, truncatedContentByItemIndex);
+  const fittedEstimatedTokens = fittedMessages.reduce((sum, msg) => sum + estimateLlmMessageTokens(msg), 0);
+  const availableOutputTokens = maxContext - CONTEXT_SAFETY_TOKENS - toolTokens - fittedEstimatedTokens;
+
+  if (availableOutputTokens < minimumOutputTokens) {
+    throw new ContextWindowOverflowError();
+  }
+
+  const nextParameters =
+    availableOutputTokens < requestedMaxTokens ? { ...parameters, maxTokens: availableOutputTokens } : parameters;
 
   return {
     messages: fittedMessages,
-    parameters: fittedParameters,
+    parameters: nextParameters,
     decision: {
       removedMessages,
       truncatedMessages,

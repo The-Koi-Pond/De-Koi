@@ -1,5 +1,5 @@
 import type { GeneratedImageResult } from "../../engine/contracts/generated-image";
-import { invokeTauri } from "./tauri-client";
+import { isRecord } from "../../engine/shared/value-readers";
 import {
   dataUrlToUploadPayload,
   fileToUploadPayload,
@@ -11,7 +11,7 @@ import {
   resolveGalleryFileUrl,
   resolveSpriteFileUrl,
 } from "./local-file-api";
-import { isRecord } from "../../engine/shared/value-readers";
+import { invokeTauri } from "./tauri-client";
 
 export type SpriteOwnerType = "character" | "persona";
 
@@ -19,201 +19,167 @@ export interface SpriteOwnerOptions {
   ownerType?: SpriteOwnerType;
 }
 
-function spriteOwnerArgs(characterId: string, options?: SpriteOwnerOptions) {
-  return {
-    characterId,
-    ownerType: options?.ownerType ?? "character",
-  };
+function ownerArgs(characterId: string, options?: SpriteOwnerOptions): Record<string, unknown> {
+  return options?.ownerType ? { characterId, ownerType: options.ownerType } : { characterId };
 }
 
-type SpriteRecord = {
-  absolutePath?: unknown;
-  cacheKey?: unknown;
-  expression?: unknown;
-  filename?: unknown;
-  ownerId?: unknown;
-  ownerType?: unknown;
-  url?: unknown;
-};
-
-function readString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+async function resolveSpriteRecord(ownerType: SpriteOwnerType, ownerId: string, value: unknown): Promise<unknown> {
+  if (!isRecord(value)) return value;
+  const filename = typeof value.filename === "string" ? value.filename : null;
+  const url = typeof value.url === "string" ? value.url : null;
+  const cacheKey = typeof value.cacheKey === "string" || typeof value.cacheKey === "number" ? value.cacheKey : null;
+  const resolved = await resolveSpriteFileUrl(ownerType, ownerId, filename, url, cacheKey).catch(() => null);
+  return resolved ? { ...value, url: resolved } : value;
 }
 
-function readCacheKey(value: unknown): string | number | null {
-  return typeof value === "string" || typeof value === "number" ? value : null;
-}
-
-function isSpriteRecord(value: unknown): value is SpriteRecord {
-  return isRecord(value) && typeof value.filename === "string" && typeof value.expression === "string";
-}
-
-async function resolveSpriteRecordUrl(
-  sprite: SpriteRecord,
-  ownerId: string,
+async function resolveSpriteCollectionResponse<T>(
   ownerType: SpriteOwnerType,
-): Promise<SpriteRecord> {
-  const filename = readString(sprite.filename);
-  if (!filename) return sprite;
-  const resolvedUrl = await resolveSpriteFileUrl(
-    readString(sprite.ownerType) ?? ownerType,
-    readString(sprite.ownerId) ?? ownerId,
-    filename,
-    readString(sprite.absolutePath),
-    readCacheKey(sprite.cacheKey),
-  );
-  return resolvedUrl ? { ...sprite, url: resolvedUrl } : sprite;
-}
-
-async function resolveSpriteResponse<T>(value: T, ownerId: string, ownerType: SpriteOwnerType): Promise<T> {
-  if (Array.isArray(value)) {
-    return Promise.all(
-      value.map((item) => (isSpriteRecord(item) ? resolveSpriteRecordUrl(item, ownerId, ownerType) : item)),
-    ) as T;
+  ownerId: string,
+  response: T,
+): Promise<T> {
+  if (Array.isArray(response)) {
+    return (await Promise.all(response.map((item) => resolveSpriteRecord(ownerType, ownerId, item)))) as T;
   }
-  if (isRecord(value) && Array.isArray(value.sprites)) {
-    return {
-      ...value,
-      sprites: await Promise.all(
-        value.sprites.map((item) => (isSpriteRecord(item) ? resolveSpriteRecordUrl(item, ownerId, ownerType) : item)),
-      ),
-    } as T;
+  if (isRecord(response) && Array.isArray(response.sprites)) {
+    const sprites = await Promise.all(response.sprites.map((item) => resolveSpriteRecord(ownerType, ownerId, item)));
+    return { ...response, sprites } as T;
   }
-  if (isSpriteRecord(value)) {
-    return (await resolveSpriteRecordUrl(value, ownerId, ownerType)) as T;
-  }
-  return value;
+  return (await resolveSpriteRecord(ownerType, ownerId, response)) as T;
 }
 
 export const spriteApi = {
-  capabilities: <T = unknown>() => invokeTauri<T>("sprite_capabilities_command"),
-  cleanupStatus: <T = unknown>() => invokeTauri<T>("sprite_cleanup_status_command"),
-  generateSheetPreview: <T = unknown>(body: Record<string, unknown>) =>
-    invokeTauri<T>("sprite_generate_sheet_preview", { body }),
-  // Sheet generation and background cleanup take 30-60 s or more, so the server's own limits bound them (as for
-  // image_generate) instead of the 30 s hosted request limit, which dropped the paid result while the server kept going.
-  generateSheet: <T = unknown>(body: Record<string, unknown>) =>
-    invokeTauri<T>("sprite_generate_sheet", { body }, { timeoutMs: null }),
-  cleanup: <T = unknown>(body: Record<string, unknown>) =>
-    invokeTauri<T>("sprite_cleanup", { body }, { timeoutMs: null }),
-  list: async <T = unknown>(characterId: string, options?: SpriteOwnerOptions) => {
-    const owner = spriteOwnerArgs(characterId, options);
-    return resolveSpriteResponse(await invokeTauri<T>("sprite_list", owner), owner.characterId, owner.ownerType);
+  capabilities: <T = Record<string, unknown>>() => invokeTauri<T>("sprite_capabilities_command"),
+
+  cleanupStatus: <T = Record<string, unknown>>() => invokeTauri<T>("sprite_cleanup_status_command"),
+
+  list: async <T = unknown[]>(characterId: string, options?: SpriteOwnerOptions): Promise<T> => {
+    const ownerType = options?.ownerType ?? "character";
+    const result = await invokeTauri<T>("sprite_list", ownerArgs(characterId, options));
+    return resolveSpriteCollectionResponse(ownerType, characterId, result);
   },
-  exportArchive: <T = unknown>(characterId: string, body: Record<string, unknown>, options?: SpriteOwnerOptions) =>
-    invokeTauri<T>("sprite_export", { ...spriteOwnerArgs(characterId, options), body }),
-  upload: async <T = unknown>(characterId: string, body: Record<string, unknown>, options?: SpriteOwnerOptions) => {
-    const owner = spriteOwnerArgs(characterId, options);
-    return resolveSpriteResponse(
-      await invalidateRemoteManagedAssetObjectUrlsAfter(invokeTauri<T>("sprite_upload", { ...owner, body }), "sprite"),
-      owner.characterId,
-      owner.ownerType,
+
+  upload: async <T = Record<string, unknown>>(
+    characterId: string,
+    body: Record<string, unknown>,
+    options?: SpriteOwnerOptions,
+  ): Promise<T> => {
+    const ownerType = options?.ownerType ?? "character";
+    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("sprite_upload", { ...ownerArgs(characterId, options), body }),
+      "sprite",
     );
+    return resolveSpriteCollectionResponse(ownerType, characterId, result);
   },
-  bulkUpload: async <T = unknown>(characterId: string, body: Record<string, unknown>, options?: SpriteOwnerOptions) => {
-    const owner = spriteOwnerArgs(characterId, options);
-    return resolveSpriteResponse(
-      await invalidateRemoteManagedAssetObjectUrlsAfter(
-        invokeTauri<T>("sprite_upload_bulk", { ...owner, body }),
-        "sprite",
-      ),
-      owner.characterId,
-      owner.ownerType,
+
+  bulkUpload: async <T = Record<string, unknown>>(
+    characterId: string,
+    body: Record<string, unknown>,
+    options?: SpriteOwnerOptions,
+  ): Promise<T> => {
+    const ownerType = options?.ownerType ?? "character";
+    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("sprite_upload_bulk", { ...ownerArgs(characterId, options), body }),
+      "sprite",
     );
+    return resolveSpriteCollectionResponse(ownerType, characterId, result);
   },
-  delete: <T = unknown>(characterId: string, expression: string, options?: SpriteOwnerOptions) =>
+
+  delete: <T = Record<string, unknown>>(characterId: string, expression: string, options?: SpriteOwnerOptions) =>
     invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("sprite_delete", { ...spriteOwnerArgs(characterId, options), expression }),
+      invokeTauri<T>("sprite_delete", { ...ownerArgs(characterId, options), expression }),
       "sprite",
     ),
-  cleanupSaved: async <T = unknown>(
+
+  exportArchive: <T = Record<string, unknown>>(
     characterId: string,
     body: Record<string, unknown>,
     options?: SpriteOwnerOptions,
-  ) => {
-    const owner = spriteOwnerArgs(characterId, options);
-    return resolveSpriteResponse(
-      await invalidateRemoteManagedAssetObjectUrlsAfter(
-        invokeTauri<T>("sprite_cleanup_saved", { ...owner, body }, { timeoutMs: null }),
-        "sprite",
-      ),
-      owner.characterId,
-      owner.ownerType,
+  ) => invokeTauri<T>("sprite_export", { ...ownerArgs(characterId, options), body }),
+
+  generateSheetPreview: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    invokeTauri<T>("sprite_generate_sheet_preview", { body }),
+
+  generateSheet: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    invokeTauri<T>("sprite_generate_sheet", { body }, { timeoutMs: null }),
+
+  cleanup: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    invokeTauri<T>("sprite_cleanup", { body }, { timeoutMs: null }),
+
+  cleanupSaved: async <T = Record<string, unknown>>(
+    characterId: string,
+    body: Record<string, unknown>,
+    options?: SpriteOwnerOptions,
+  ): Promise<T> => {
+    const ownerType = options?.ownerType ?? "character";
+    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("sprite_cleanup_saved", { ...ownerArgs(characterId, options), body }, { timeoutMs: null }),
+      "sprite",
     );
+    return resolveSpriteCollectionResponse(ownerType, characterId, result);
   },
-  cleanupRestore: async <T = unknown>(
+
+  cleanupRestore: async <T = Record<string, unknown>>(
     characterId: string,
     body: Record<string, unknown>,
     options?: SpriteOwnerOptions,
-  ) => {
-    const owner = spriteOwnerArgs(characterId, options);
-    return resolveSpriteResponse(
-      await invalidateRemoteManagedAssetObjectUrlsAfter(
-        invokeTauri<T>("sprite_cleanup_restore", { ...owner, body }),
-        "sprite",
-      ),
-      owner.characterId,
-      owner.ownerType,
+  ): Promise<T> => {
+    const ownerType = options?.ownerType ?? "character";
+    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("sprite_cleanup_restore", { ...ownerArgs(characterId, options), body }),
+      "sprite",
     );
+    return resolveSpriteCollectionResponse(ownerType, characterId, result);
   },
 };
 
 export const imageGenerationApi = {
-  avatarPreview: <T = unknown>(body: Record<string, unknown>) =>
+  avatarPreview: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
     invokeTauri<T>("avatar_generation_preview_command", { body }),
-  avatarGenerate: <T = unknown>(body: Record<string, unknown>) =>
+
+  avatarGenerate: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
     invokeTauri<T>("avatar_generation_command", { body }, { timeoutMs: null }),
-  generate: (body: Record<string, unknown>) =>
-    invokeTauri<GeneratedImageResult>("image_generate", { body }, { timeoutMs: null }),
+
+  generate: <T = GeneratedImageResult>(body: Record<string, unknown>) =>
+    invokeTauri<T>("image_generate", { body }, { timeoutMs: null }),
 };
 
-type CharacterGalleryUploadRecord = {
-  filePath?: unknown;
-  filename?: unknown;
-  url?: unknown;
-};
-
-function readOptionalString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-async function resolveCharacterGalleryUploadRecord<T>(value: T): Promise<T> {
-  if (!isRecord(value)) return value;
-  const record = value as CharacterGalleryUploadRecord;
-  const resolvedUrl = await resolveGalleryFileUrl(
-    readOptionalString(record.filename),
-    readOptionalString(record.filePath),
-  ).catch(() => null);
-  return (resolvedUrl ? { ...value, url: resolvedUrl } : value) as T;
-}
 export const galleryApi = {
-  uploadCharacter: async <T = unknown>(characterId: string, file: File) => {
+  uploadCharacter: async <T = Record<string, unknown>>(characterId: string, file: File): Promise<T> => {
     const payload = await fileToUploadPayload(file, {
       maxBytes: MAX_IMAGE_UPLOAD_BYTES,
       tooLargeMessage: IMAGE_UPLOAD_SIZE_ERROR,
     });
-    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
+    return invalidateRemoteManagedAssetObjectUrlsAfter(
       invokeTauri<T>("character_gallery_upload", { characterId, body: { file: payload } }),
       "gallery",
     );
-    return resolveCharacterGalleryUploadRecord(result);
   },
-  uploadCharacterDataUrl: async <T = unknown>(
+
+  uploadCharacterDataUrl: async <T = Record<string, unknown>>(
     characterId: string,
     dataUrl: string,
-    options: { filename?: string } = {},
-  ) => {
-    const payload = dataUrlToUploadPayload(dataUrl, options.filename ?? "public-profile-banner.png", {
+    options?: { filename?: string },
+  ): Promise<T> => {
+    const payload = dataUrlToUploadPayload(dataUrl, options?.filename ?? "image.png", {
       maxBytes: MAX_IMAGE_UPLOAD_BYTES,
       tooLargeMessage: IMAGE_UPLOAD_SIZE_ERROR,
     });
-    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
+    const uploaded = await invalidateRemoteManagedAssetObjectUrlsAfter(
       invokeTauri<T>("character_gallery_upload", { characterId, body: { file: payload } }),
       "gallery",
     );
-    return resolveCharacterGalleryUploadRecord(result);
+    if (isRecord(uploaded)) {
+      const filename = typeof uploaded.filename === "string" ? uploaded.filename : null;
+      const filePath = typeof uploaded.filePath === "string" ? uploaded.filePath : null;
+      const resolvedUrl = await resolveGalleryFileUrl(filename, filePath).catch(() => null);
+      if (resolvedUrl) {
+        return { ...uploaded, url: resolvedUrl } as T;
+      }
+    }
+    return uploaded;
   },
-  uploadPersona: async <T = unknown>(personaId: string, file: File) => {
+
+  uploadPersona: async <T = Record<string, unknown>>(personaId: string, file: File): Promise<T> => {
     const payload = await fileToUploadPayload(file, {
       maxBytes: MAX_IMAGE_UPLOAD_BYTES,
       tooLargeMessage: IMAGE_UPLOAD_SIZE_ERROR,
@@ -223,7 +189,8 @@ export const galleryApi = {
       "gallery",
     );
   },
-  uploadChat: async <T = unknown>(chatId: string, file: File) => {
+
+  uploadChat: async <T = Record<string, unknown>>(chatId: string, file: File): Promise<T> => {
     const payload = await fileToUploadPayload(file, {
       maxBytes: MAX_IMAGE_UPLOAD_BYTES,
       tooLargeMessage: IMAGE_UPLOAD_SIZE_ERROR,
@@ -233,13 +200,17 @@ export const galleryApi = {
       "gallery",
     );
   },
-  uploadGlobal: async <T = unknown>(file: File, folderId?: string | null) => {
+
+  uploadGlobal: async <T = Record<string, unknown>>(file: File, folderId?: string | null): Promise<T> => {
     const payload = await fileToUploadPayload(file, {
       maxBytes: MAX_IMAGE_UPLOAD_BYTES,
       tooLargeMessage: IMAGE_UPLOAD_SIZE_ERROR,
     });
     return invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("global_gallery_upload", { folderId: folderId ?? null, body: { file: payload } }),
+      invokeTauri<T>("global_gallery_upload", {
+        folderId: folderId ?? null,
+        body: { file: payload },
+      }),
       "gallery",
     );
   },
