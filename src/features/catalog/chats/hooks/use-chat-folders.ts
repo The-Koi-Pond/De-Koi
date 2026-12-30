@@ -1,19 +1,38 @@
-// ──────────────────────────────────────────────
-// React Query: Chat Folder hooks
-// ──────────────────────────────────────────────
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
-import { storageApi } from "../../../../shared/api/storage-api";
+import { toast } from "sonner";
+import type { Chat, ChatFolder, ChatMode } from "../../../../engine/contracts/types/chat";
 import { chatFolderApi } from "../../../../shared/api/chat-folder-api";
-import type { ChatFolder, ChatMode } from "../../../../engine/contracts/types/chat";
+import { storageApi } from "../../../../shared/api/storage-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { optimisticallyUpdateFolder, rollbackOptimisticFolderUpdate } from "../../lib/optimistic-folder-update";
 import { chatKeys } from "../query-keys";
-import { toast } from "sonner";
 
 const folderKeys = {
   all: ["chat-folders"] as const,
   list: () => [...folderKeys.all, "list"] as const,
 };
+
+const UPDATE_FOLDER_MUTATION_KEY = ["chat-folders", "update"] as const;
+
+type CreateChatFolderInput = {
+  name: string;
+  mode: ChatMode;
+  color?: string;
+  sortOrder?: number;
+  collapsed?: boolean;
+};
+
+type UpdateChatFolderInput = {
+  id: string;
+  name?: string;
+  color?: string;
+  sortOrder?: number;
+  collapsed?: boolean;
+};
+
+type ReorderChatFoldersInput =
+  | { mode: ChatMode; orderedIds: string[]; folderIds?: never }
+  | { mode: ChatMode; folderIds: string[]; orderedIds?: never };
 
 export function useChatFolders() {
   return useQuery({
@@ -26,36 +45,29 @@ export function useChatFolders() {
 export function useCreateFolder() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: { name: string; mode: string; color?: string }) =>
-      storageApi.create<ChatFolder>("chat-folders", data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: folderKeys.list() }),
+    mutationFn: (data: CreateChatFolderInput) => storageApi.create<ChatFolder>("chat-folders", data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: folderKeys.list() });
+    },
   });
 }
 
 export function useUpdateFolder() {
   const qc = useQueryClient();
-  const queryKey = folderKeys.list();
-  const mutationKey = [...queryKey, "update"] as const;
   return useMutation({
+    mutationKey: UPDATE_FOLDER_MUTATION_KEY,
     meta: { handlesOwnErrors: true },
-    mutationKey,
-    mutationFn: ({
-      id,
-      ...data
-    }: {
-      id: string;
-      name?: string;
-      color?: string;
-      sortOrder?: number;
-      collapsed?: boolean;
-    }) => storageApi.update<ChatFolder>("chat-folders", id, data),
-    onMutate: (variables) => optimisticallyUpdateFolder<ChatFolder>(qc, queryKey, variables),
+    mutationFn: ({ id, ...patch }: UpdateChatFolderInput) => storageApi.update<ChatFolder>("chat-folders", id, patch),
+    onMutate: (variables) => optimisticallyUpdateFolder<ChatFolder>(qc, folderKeys.list(), variables),
     onError: (_error, _variables, context) => {
-      rollbackOptimisticFolderUpdate<ChatFolder>(qc, queryKey, context);
+      rollbackOptimisticFolderUpdate<ChatFolder>(qc, folderKeys.list(), context);
       toast.error("Couldn't update that folder. Your previous folder state was restored.");
     },
     onSettled: () => {
-      if (qc.isMutating({ mutationKey }) <= 1) return qc.invalidateQueries({ queryKey });
+      if (qc.isMutating({ mutationKey: UPDATE_FOLDER_MUTATION_KEY }) <= 1) {
+        return qc.invalidateQueries({ queryKey: folderKeys.list() });
+      }
+      return undefined;
     },
   });
 }
@@ -74,17 +86,25 @@ export function useDeleteFolder() {
 export function useReorderFolders() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ mode, orderedIds }: { mode: ChatMode; orderedIds: string[] }) =>
-      chatFolderApi.reorder({ mode, folderIds: orderedIds }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: folderKeys.list() }),
+    mutationFn: (input: ReorderChatFoldersInput) =>
+      chatFolderApi.reorder({
+        mode: input.mode,
+        folderIds:
+          "orderedIds" in input && Array.isArray(input.orderedIds) ? input.orderedIds : (input.folderIds ?? []),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: folderKeys.list() });
+    },
   });
 }
 
 export function useMoveChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: { chatId: string; folderId: string | null }) =>
-      storageApi.update("chats", data.chatId, { folderId: data.folderId }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: chatKeys.list() }),
+    mutationFn: ({ chatId, folderId }: { chatId: string; folderId: string | null }) =>
+      storageApi.update<Chat>("chats", chatId, { folderId }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: chatKeys.list() });
+    },
   });
 }

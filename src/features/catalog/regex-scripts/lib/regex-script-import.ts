@@ -2,237 +2,229 @@ import {
   createRegexScriptSchema,
   type CreateRegexScriptInput,
 } from "../../../../engine/contracts/schemas/regex.schema";
+import type { RegexPlacement } from "../../../../engine/contracts/types/regex";
+import { isRecord } from "../../../../engine/generation/runtime-records";
 import {
   isRegexApplyMode,
   regexApplyModeFromSillyTavern,
   regexScriptApplyMode,
-  type RegexApplyMode,
 } from "../../../../engine/shared/regex/regex-apply-mode";
 import { regexScriptTargetCharacterIds } from "./regex-script-filter";
 
-type RegexScriptImportComparable = Omit<
-  Partial<CreateRegexScriptInput>,
-  "enabled" | "promptOnly" | "applyMode" | "trimStrings" | "placement" | "targetCharacterIds"
-> & {
-  id?: string;
-  enabled?: boolean | string;
-  promptOnly?: boolean | string;
-  applyMode?: unknown;
-  trimStrings?: unknown;
-  placement?: unknown;
-  targetCharacterIds?: unknown;
+const NUMERIC_PLACEMENT_MAP: Record<number, RegexPlacement> = {
+  1: "user_input",
+  2: "ai_output",
 };
 
-export type RegexScriptImportWriteResult = {
+export interface RegexScriptImportWriteResult {
   total: number;
   created: number;
   skipped: number;
   failed: number;
   pending: number;
-};
+}
 
 class RegexScriptImportWriteError extends Error {
   readonly result: RegexScriptImportWriteResult;
 
-  constructor(result: RegexScriptImportWriteResult, cause: unknown) {
-    super(formatRegexScriptImportError(result, cause));
+  constructor(message: string, result: RegexScriptImportWriteResult, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = "RegexScriptImportWriteError";
     this.result = result;
   }
 }
 
-const ST_PLACEMENT_MAP: Record<number, "user_input" | "ai_output"> = {
-  1: "user_input",
-  2: "ai_output",
+type RegexScriptSignatureSource = {
+  name?: unknown;
+  findRegex?: unknown;
+  replaceString?: unknown;
+  flags?: unknown;
+  placement?: unknown;
+  trimStrings?: unknown;
+  applyMode?: unknown;
+  promptOnly?: unknown;
+  characterId?: string | null;
+  targetCharacterIds?: unknown;
+  minDepth?: unknown;
+  maxDepth?: unknown;
 };
 
-function normalizedStringArray(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+function parseDelimitedRegex(value: unknown): { findRegex: unknown; flags?: string } {
+  if (typeof value !== "string") return { findRegex: value };
+  const match = value.match(/^\/(.+)\/([gimsuy]*)$/s);
+  if (match) {
+    return { findRegex: match[1]!, flags: match[2]! };
   }
-  if (typeof value !== "string") return [];
-  const trimmed = value.trim();
-  if (!trimmed) return [];
-  try {
-    return normalizedStringArray(JSON.parse(trimmed) as unknown);
-  } catch {
-    return [trimmed];
+  return { findRegex: value };
+}
+
+function normalizePlacement(raw: unknown): unknown {
+  if (raw === undefined || raw === null) return ["ai_output"];
+  if (!Array.isArray(raw)) return raw;
+  const mapped: RegexPlacement[] = [];
+  for (const entry of raw) {
+    if (entry === "ai_output" || entry === "user_input") {
+      if (!mapped.includes(entry)) mapped.push(entry);
+    } else if (typeof entry === "number" && entry in NUMERIC_PLACEMENT_MAP) {
+      const value = NUMERIC_PLACEMENT_MAP[entry]!;
+      if (!mapped.includes(value)) mapped.push(value);
+    }
   }
-}
-
-function normalizedPlacement(value: unknown): string[] {
-  return normalizedStringArray(value)
-    .filter((placement) => placement === "ai_output" || placement === "user_input")
-    .sort();
-}
-
-function boolish(value: unknown, fallback = false): boolean {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "string") return value === "true" || value === "1";
-  return fallback;
-}
-
-function importedRegexName(row: Record<string, unknown>): string {
-  const value = typeof row.name === "string" ? row.name : typeof row.scriptName === "string" ? row.scriptName : "";
-  return value.trim();
-}
-
-function parseDelimitedRegex(value: string): { pattern: string; flags?: string } {
-  const delimited = value.match(/^\/(.+)\/([gimsuy]*)$/s);
-  if (!delimited) return { pattern: value };
-  return { pattern: delimited[1] ?? "", flags: delimited[2] || "g" };
-}
-
-function importedRegexPlacement(row: Record<string, unknown>): Array<"ai_output" | "user_input"> {
-  if (!Array.isArray(row.placement)) return ["ai_output"];
-  const mapped = row.placement
-    .map((placement) => (typeof placement === "number" ? ST_PLACEMENT_MAP[placement] : placement))
-    .filter(
-      (placement): placement is "ai_output" | "user_input" => placement === "ai_output" || placement === "user_input",
-    );
   return mapped.length > 0 ? mapped : ["ai_output"];
 }
 
-function importedEnabled(row: Record<string, unknown>): boolean {
-  if (typeof row.enabled === "boolean") return row.enabled;
-  if (typeof row.enabled === "string") return row.enabled !== "false";
-  if (typeof row.disabled === "boolean") return !row.disabled;
-  return true;
-}
+function normalizeSingleEntry(raw: unknown, index: number): CreateRegexScriptInput {
+  if (!isRecord(raw)) {
+    throw new Error(`Invalid regex script entry at index ${index}`);
+  }
 
-/** De-Koi and Marinara files carry `applyMode`; SillyTavern files carry `markdownOnly`/`promptOnly`. */
-function importedApplyMode(row: Record<string, unknown>): RegexApplyMode {
-  if (isRegexApplyMode(row.applyMode)) return row.applyMode;
-  if ("markdownOnly" in row || typeof row.scriptName === "string") return regexApplyModeFromSillyTavern(row);
-  return regexScriptApplyMode(row);
-}
+  const name =
+    typeof raw.name === "string"
+      ? raw.name
+      : typeof raw.scriptName === "string"
+        ? raw.scriptName
+        : `Imported Regex ${index + 1}`;
 
-function toRegexScriptPayload(row: Record<string, unknown>): CreateRegexScriptInput | null {
-  const name = importedRegexName(row);
-  const rawFindRegex = typeof row.findRegex === "string" ? row.findRegex : "";
-  const { pattern: findRegex, flags: delimitedFlags } = parseDelimitedRegex(rawFindRegex);
-  if (!name || !findRegex) return null;
+  const { findRegex, flags: parsedFlags } = parseDelimitedRegex(raw.findRegex);
+  const explicitFlags = typeof raw.flags === "string" && raw.flags.length > 0 ? raw.flags : undefined;
+  const flags = explicitFlags ?? parsedFlags ?? "gi";
 
-  const targetCharacterIds = regexScriptTargetCharacterIds(row);
+  const enabled =
+    typeof raw.enabled === "boolean" ? raw.enabled : typeof raw.disabled === "boolean" ? !raw.disabled : true;
+
+  const applyMode = isRegexApplyMode(raw.applyMode) ? raw.applyMode : regexApplyModeFromSillyTavern(raw);
+  const targetCharacterIds = regexScriptTargetCharacterIds({
+    characterId: typeof raw.characterId === "string" ? raw.characterId : null,
+    targetCharacterIds: raw.targetCharacterIds,
+  });
+
   return createRegexScriptSchema.parse({
     name,
-    enabled: importedEnabled(row),
+    enabled,
     findRegex,
+    replaceString: raw.replaceString === undefined ? "" : raw.replaceString,
+    trimStrings: raw.trimStrings === undefined ? [] : raw.trimStrings,
+    placement: normalizePlacement(raw.placement),
+    flags,
+    promptOnly: applyMode === "prompt",
+    applyMode,
+    order: raw.order === undefined ? 0 : raw.order,
+    minDepth: raw.minDepth === undefined ? null : raw.minDepth,
+    maxDepth: raw.maxDepth === undefined ? null : raw.maxDepth,
     characterId: targetCharacterIds[0] ?? null,
     targetCharacterIds,
-    replaceString: row.replaceString ?? "",
-    trimStrings: row.trimStrings ?? [],
-    placement: importedRegexPlacement(row),
-    flags: delimitedFlags ?? (typeof row.flags === "string" ? row.flags : "gi"),
-    promptOnly: importedApplyMode(row) === "prompt",
-    applyMode: importedApplyMode(row),
-    order: row.order ?? 0,
-    minDepth: row.minDepth ?? null,
-    maxDepth: row.maxDepth ?? null,
   });
 }
 
 export function parseRegexScriptImportPayloads(parsed: unknown): CreateRegexScriptInput[] {
-  const rows = Array.isArray(parsed) ? parsed : [parsed];
-  if (rows.length === 0) throw new Error("No regex scripts found in file");
-
-  const payloads: CreateRegexScriptInput[] = [];
-  for (const row of rows) {
-    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-    const payload = toRegexScriptPayload(row as Record<string, unknown>);
-    if (payload) payloads.push(payload);
+  const entries = Array.isArray(parsed) ? parsed : isRecord(parsed) ? [parsed] : [];
+  if (entries.length === 0) {
+    throw new Error("No regex scripts found in file");
   }
-
-  return payloads;
+  return entries.map((entry, index) => normalizeSingleEntry(entry, index));
 }
 
-function regexScriptImportSignature(script: RegexScriptImportComparable): string {
-  const targetCharacterIds = regexScriptTargetCharacterIds(script);
+function regexScriptSignature(script: RegexScriptSignatureSource): string {
+  const placement = Array.isArray(script.placement)
+    ? [...script.placement].filter((p): p is string => typeof p === "string").sort()
+    : [];
+  const trimStrings = Array.isArray(script.trimStrings)
+    ? script.trimStrings.filter((t): t is string => typeof t === "string")
+    : [];
+  const targetCharacterIds = regexScriptTargetCharacterIds(script).sort();
+
   return JSON.stringify({
-    name: script.name ?? "",
-    enabled: boolish(script.enabled, true),
-    findRegex: script.findRegex ?? "",
-    replaceString: script.replaceString ?? "",
-    trimStrings: normalizedStringArray(script.trimStrings),
-    placement: normalizedPlacement(script.placement),
-    flags: script.flags ?? "gi",
+    name: typeof script.name === "string" ? script.name.trim() : "",
+    findRegex: typeof script.findRegex === "string" ? script.findRegex : "",
+    replaceString: typeof script.replaceString === "string" ? script.replaceString : "",
+    flags: typeof script.flags === "string" ? script.flags : "gi",
+    placement,
+    trimStrings,
     applyMode: regexScriptApplyMode(script),
-    order: script.order ?? 0,
-    minDepth: script.minDepth ?? null,
-    maxDepth: script.maxDepth ?? null,
     targetCharacterIds,
+    minDepth: typeof script.minDepth === "number" ? script.minDepth : null,
+    maxDepth: typeof script.maxDepth === "number" ? script.maxDepth : null,
   });
 }
 
 export function formatRegexScriptImportResult(result: RegexScriptImportWriteResult): string {
-  const parts = [`Imported ${result.created} regex script${result.created === 1 ? "" : "s"}.`];
-  if (result.skipped > 0) parts.push(`Skipped ${result.skipped} duplicate${result.skipped === 1 ? "" : "s"}.`);
-  return parts.join(" ");
+  const parts: string[] = [];
+  if (result.created > 0) {
+    parts.push(`Imported ${result.created} regex ${result.created === 1 ? "script" : "scripts"}`);
+  }
+  if (result.skipped > 0) {
+    parts.push(`skipped ${result.skipped} duplicate${result.skipped === 1 ? "" : "s"}`);
+  }
+  if (result.failed > 0) {
+    parts.push(`${result.failed} failed`);
+  }
+  if (result.pending > 0) {
+    parts.push(`${result.pending} not attempted`);
+  }
+  if (parts.length === 0) return "No regex scripts imported.";
+  return `${parts.join(", ")}.`;
 }
 
 export function reconcileRegexScriptImportPendingSignatures(
   pendingSignatures: Set<string>,
-  durableScripts?: RegexScriptImportComparable[],
+  observedScripts: readonly RegexScriptSignatureSource[],
 ): void {
-  for (const script of durableScripts ?? []) {
-    pendingSignatures.delete(regexScriptImportSignature(script));
+  if (pendingSignatures.size === 0 || observedScripts.length === 0) return;
+  for (const script of observedScripts) {
+    pendingSignatures.delete(regexScriptSignature(script));
   }
-}
-
-function formatRegexScriptImportError(result: RegexScriptImportWriteResult, cause: unknown): string {
-  const message = cause instanceof Error ? cause.message : "Failed to import regex scripts";
-  return [
-    `Imported ${result.created} regex script${result.created === 1 ? "" : "s"}`,
-    `skipped ${result.skipped} duplicate${result.skipped === 1 ? "" : "s"}`,
-    `failed ${result.failed}`,
-    `left ${result.pending} unattempted`,
-    message,
-  ].join("; ");
 }
 
 export async function writeRegexScriptImportPayloads({
   payloads,
-  existingScripts,
+  existingScripts = [],
   pendingSignatures,
   create,
 }: {
-  payloads: CreateRegexScriptInput[];
-  existingScripts?: RegexScriptImportComparable[];
+  payloads: readonly CreateRegexScriptInput[];
+  existingScripts?: readonly RegexScriptSignatureSource[];
   pendingSignatures?: Set<string>;
   create: (payload: CreateRegexScriptInput) => Promise<unknown>;
 }): Promise<RegexScriptImportWriteResult> {
-  const seen = new Set(pendingSignatures);
-  for (const script of existingScripts ?? []) {
-    seen.add(regexScriptImportSignature(script));
+  const knownSignatures = new Set<string>();
+  for (const script of existingScripts) {
+    knownSignatures.add(regexScriptSignature(script));
+  }
+  if (pendingSignatures) {
+    for (const signature of pendingSignatures) {
+      knownSignatures.add(signature);
+    }
   }
 
+  const total = payloads.length;
   let created = 0;
   let skipped = 0;
-  for (const [index, payload] of payloads.entries()) {
-    const signature = regexScriptImportSignature(payload);
-    if (seen.has(signature)) {
-      skipped++;
+
+  for (let index = 0; index < payloads.length; index += 1) {
+    const payload = payloads[index]!;
+    const signature = regexScriptSignature(payload);
+    if (knownSignatures.has(signature)) {
+      skipped += 1;
       continue;
     }
 
     try {
       await create(payload);
-      created++;
-      seen.add(signature);
+      created += 1;
+      knownSignatures.add(signature);
       pendingSignatures?.add(signature);
     } catch (error) {
-      throw new RegexScriptImportWriteError(
-        {
-          total: payloads.length,
-          created,
-          skipped,
-          failed: 1,
-          pending: payloads.length - index - 1,
-        },
-        error,
-      );
+      const result: RegexScriptImportWriteResult = {
+        total,
+        created,
+        skipped,
+        failed: 1,
+        pending: total - (index + 1),
+      };
+      const reason = error instanceof Error && error.message ? error.message : "Failed to import regex script";
+      throw new RegexScriptImportWriteError(`${formatRegexScriptImportResult(result)} (${reason})`, result, error);
     }
   }
 
-  return { total: payloads.length, created, skipped, failed: 0, pending: 0 };
+  return { total, created, skipped, failed: 0, pending: 0 };
 }

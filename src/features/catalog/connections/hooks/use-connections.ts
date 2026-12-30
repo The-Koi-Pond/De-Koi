@@ -1,85 +1,73 @@
-// ──────────────────────────────────────────────
-// React Query: Connection hooks
-// ──────────────────────────────────────────────
 import { useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
-import { connectionKeys } from "../query-keys";
-import { chatKeys } from "../../chats/query-keys";
-
-import type { CreateConnectionInput } from "../../../../engine/contracts/schemas/connection.schema";
-// Loaded on use: zod and the connection schemas are not needed to boot the app shell.
-const loadConnectionSchemas = () => import("../../../../engine/contracts/schemas/connection.schema");
+import { LOCAL_SIDECAR_CONNECTION_ID } from "../../../../engine/contracts/types/sidecar";
+import { isRecord } from "../../../../engine/generation/runtime-records";
 import { connectionCatalogApi, type AvailableConnectionSummary } from "../../../../shared/api/connection-catalog-api";
 import { connectionCommandApi } from "../../../../shared/api/connection-command-api";
 import { storageApi } from "../../../../shared/api/storage-api";
-import { storageCommandsApi } from "../../../../shared/api/storage-commands-api";
-import { LOCAL_SIDECAR_CONNECTION_ID } from "../../../../engine/contracts/types/sidecar";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
+import { chatKeys } from "../../chats/query-keys";
+import { connectionKeys } from "../query-keys";
 import type { ConnectionRow, ConnectionTestResult } from "../types";
 
-export { connectionKeys } from "../query-keys";
+export { connectionKeys };
 
-export type ClaudeSubscriptionDiagnosis = {
+const loadConnectionSchemas = () => import("../../../../engine/contracts/schemas/connection.schema");
+
+export type ConnectionSummary = AvailableConnectionSummary;
+
+export interface ClaudeSubscriptionDiagnosis {
   success: boolean;
   requestedModel: string;
   modelsBilled: string[];
-  modelUsageDetail: Array<{ model: string; inputTokens: number | null; outputTokens: number | null; role: string }>;
+  modelUsageDetail: unknown[];
   fastModeState: string | null;
   downgraded: boolean;
   response: string;
   latencyMs: number;
-};
-
-type CreateConnectionVariables = Partial<CreateConnectionInput> & Pick<CreateConnectionInput, "name" | "provider">;
-const CONNECTION_LIST_STALE_TIME_MS = 60_000;
-const CONNECTION_LIST_REFETCH_INTERVAL_MS = 60_000;
-const CONNECTION_REF_AGENT_QUERY_KEY = ["agents"] as const;
-
-export type ConnectionSummary = AvailableConnectionSummary;
-
-function isSyntheticConnectionId(id: string | null | undefined): boolean {
-  return id === LOCAL_SIDECAR_CONNECTION_ID;
+  error?: string;
 }
 
 export function isSyntheticConnection(
-  connection: (Pick<ConnectionSummary, "id"> & { synthetic?: boolean }) | null | undefined,
+  conn: { id?: string | null; synthetic?: boolean | null } | null | undefined,
 ): boolean {
-  return connection?.synthetic === true || isSyntheticConnectionId(connection?.id);
+  return Boolean(conn && (conn.synthetic === true || conn.id === LOCAL_SIDECAR_CONNECTION_ID));
 }
 
-export function assertStoredConnectionId(id: string): string {
-  if (isSyntheticConnectionId(id)) {
+export function assertStoredConnectionId(id: string): void {
+  if (id === LOCAL_SIDECAR_CONNECTION_ID) {
     throw new Error("Local Model is a runtime-only connection option and cannot be modified as a stored connection.");
   }
-  return id;
 }
 
 export function useConnections(enabled = true) {
   return useQuery({
     queryKey: connectionKeys.list(),
-    queryFn: connectionCatalogApi.listAvailable,
+    queryFn: () => connectionCatalogApi.listAvailable(),
     enabled,
-    staleTime: CONNECTION_LIST_STALE_TIME_MS,
-    refetchInterval: CONNECTION_LIST_REFETCH_INTERVAL_MS,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   });
 }
 
-export function useConnection(id: string | null) {
+export function useConnection(id: string | null | undefined) {
+  const normalizedId = typeof id === "string" ? id : "";
   return useQuery({
-    queryKey: connectionKeys.detail(id ?? ""),
-    queryFn: () => storageApi.get<Record<string, unknown>>("connections", assertStoredConnectionId(id!)),
-    enabled: !!id && !isSyntheticConnectionId(id),
-    staleTime: 5 * 60_000,
+    queryKey: connectionKeys.detail(normalizedId),
+    queryFn: () => storageApi.get<ConnectionRow>("connections", normalizedId),
+    enabled: Boolean(normalizedId) && normalizedId !== LOCAL_SIDECAR_CONNECTION_ID,
   });
 }
 
 export function useCreateConnection() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: CreateConnectionVariables) =>
-      storageApi.create("connections", (await loadConnectionSchemas()).createConnectionSchema.parse(data)),
+    mutationFn: async (data: Record<string, unknown>) => {
+      const { createConnectionSchema } = await loadConnectionSchemas();
+      return storageApi.create<ConnectionRow>("connections", createConnectionSchema.parse(data));
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: connectionKeys.list() }),
   });
 }
@@ -87,27 +75,25 @@ export function useCreateConnection() {
 export function useUpdateConnection() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, ...data }: { id: string } & Record<string, unknown>) =>
-      storageApi.update(
-        "connections",
-        assertStoredConnectionId(id),
-        (await loadConnectionSchemas()).updateConnectionSchema.parse(data),
-      ),
+    mutationFn: async ({ id, ...data }: { id: string; [key: string]: unknown }) => {
+      assertStoredConnectionId(id);
+      const { updateConnectionSchema } = await loadConnectionSchemas();
+      return storageApi.update<ConnectionRow>("connections", id, updateConnectionSchema.parse(data));
+    },
     onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: connectionKeys.list() });
-      qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.id) });
+      void qc.invalidateQueries({ queryKey: connectionKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.id) });
     },
   });
 }
 
-/** Re-reads one connection and the list after something outside these hooks changed it, like a login saving a key. */
 export function useRefreshConnection() {
   const qc = useQueryClient();
   return useCallback(
-    async (id: string) => {
+    async (id?: string) => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: connectionKeys.list() }),
-        qc.invalidateQueries({ queryKey: connectionKeys.detail(id) }),
+        ...(id ? [qc.invalidateQueries({ queryKey: connectionKeys.detail(id) })] : []),
       ]);
     },
     [qc],
@@ -117,110 +103,139 @@ export function useRefreshConnection() {
 export function useDuplicateConnection() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) =>
-      storageCommandsApi.duplicate<ConnectionRow>("connections", assertStoredConnectionId(id)),
+    mutationFn: async (id: string) => {
+      assertStoredConnectionId(id);
+      const existing = await storageApi.get<ConnectionRow>("connections", id);
+      if (!existing) throw new Error("Connection not found");
+      const { createConnectionSchema } = await loadConnectionSchemas();
+      const copyPayload = createConnectionSchema.parse({
+        ...existing,
+        name: `${existing.name} (Copy)`,
+        isDefault: false,
+        defaultForAgents: false,
+        imagePath: null,
+      });
+      return storageApi.create<ConnectionRow>("connections", copyPayload);
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: connectionKeys.list() }),
   });
 }
 
 type DeleteConnectionVariables = string | { id: string; force?: boolean };
 
-type DeleteConnectionResult = { deleted: boolean; cleared?: { agents?: number; chats?: number } };
-
-function deleteConnectionId(variables: DeleteConnectionVariables): string {
-  return typeof variables === "string" ? variables : variables.id;
-}
-
 export function useDeleteConnection() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (variables: DeleteConnectionVariables) => {
-      const id = assertStoredConnectionId(deleteConnectionId(variables));
-      const force = typeof variables === "string" ? undefined : variables.force;
-      return storageApi.delete("connections", id, { force }) as Promise<DeleteConnectionResult>;
+      const id = typeof variables === "string" ? variables : variables.id;
+      const force = typeof variables === "string" ? false : Boolean(variables.force);
+      assertStoredConnectionId(id);
+      return storageApi.delete("connections", id, force ? { force: true } : undefined);
     },
-    onSuccess: (result, variables) => {
-      const id = deleteConnectionId(variables);
-      qc.invalidateQueries({ queryKey: connectionKeys.list() });
-      qc.invalidateQueries({ queryKey: connectionKeys.detail(id) });
-      if (typeof variables !== "string" || result.cleared) {
-        qc.invalidateQueries({ queryKey: chatKeys.all });
-        qc.invalidateQueries({ queryKey: CONNECTION_REF_AGENT_QUERY_KEY });
+    onSuccess: (data, variables) => {
+      const id = typeof variables === "string" ? variables : variables.id;
+      void qc.invalidateQueries({ queryKey: connectionKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionKeys.detail(id) });
+      const cleared =
+        typeof variables === "object" ||
+        (isRecord(data) &&
+          (Boolean(data.cleared) ||
+            Boolean(data.clearedChats) ||
+            Boolean(data.clearedAgents) ||
+            (typeof data.detachedChats === "number" && data.detachedChats > 0) ||
+            (typeof data.detachedAgents === "number" && data.detachedAgents > 0)));
+      if (cleared) {
+        void qc.invalidateQueries({ queryKey: chatKeys.all });
+        void qc.invalidateQueries({ queryKey: ["agents"] });
       }
     },
-    onSettled: (_result, _error, variables) => {
-      if (typeof variables === "string" || !variables.force) return;
-      const id = deleteConnectionId(variables);
-      qc.invalidateQueries({ queryKey: connectionKeys.list() });
-      qc.invalidateQueries({ queryKey: connectionKeys.detail(id) });
-      qc.invalidateQueries({ queryKey: chatKeys.all });
-      qc.invalidateQueries({ queryKey: CONNECTION_REF_AGENT_QUERY_KEY });
+    onSettled: (_data, _error, variables) => {
+      if (typeof variables === "object" && variables.force) {
+        void qc.invalidateQueries({ queryKey: connectionKeys.list() });
+        void qc.invalidateQueries({ queryKey: chatKeys.all });
+        void qc.invalidateQueries({ queryKey: ["agents"] });
+      }
     },
   });
 }
 
 export function useTestConnection() {
   return useMutation({
-    mutationFn: (id: string) => connectionCommandApi.test<ConnectionTestResult>(id),
+    mutationFn: (id: string) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.test<ConnectionTestResult>(id);
+    },
   });
 }
 
 export function useTestMessage() {
   return useMutation({
-    mutationFn: (id: string) =>
-      connectionCommandApi.testMessage<{ success: boolean; response: string; latencyMs: number }>(id),
+    mutationFn: (id: string) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.testMessage<{
+        success: boolean;
+        response: string;
+        latencyMs: number;
+        error?: string;
+      }>(id);
+    },
   });
 }
 
 export function useTestImageGeneration() {
   return useMutation({
-    mutationFn: (id: string) =>
-      connectionCommandApi.testImage<{
+    mutationFn: (id: string) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.testImage<{
         success: boolean;
-        base64: string | null;
-        mimeType: string | null;
-        latencyMs: number;
-        prompt: string;
+        base64?: string | null;
+        mimeType?: string | null;
+        latencyMs?: number;
+        prompt?: string;
         error?: string;
-      }>(id),
+      }>(id);
+    },
   });
 }
 
 export function useDiagnoseClaudeSubscription() {
   return useMutation({
-    mutationFn: (id: string) => connectionCommandApi.diagnoseClaudeSubscription<ClaudeSubscriptionDiagnosis>(id),
+    mutationFn: (id: string) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.diagnoseClaudeSubscription<ClaudeSubscriptionDiagnosis>(id);
+    },
   });
 }
 
 export function useFetchModels() {
   return useMutation({
-    mutationFn: (id: string) =>
-      connectionCommandApi.models<{
-        models: Array<{
+    mutationFn: (id: string) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.models<{
+        models?: Array<{
           id: string;
           name: string;
-          context?: number;
-          maxOutput?: number;
+          context?: number | null;
+          maxOutput?: number | null;
           fallback?: boolean;
-          fromProvider?: boolean;
-          providerError?: string;
         }>;
-        fromProvider: boolean;
-        fallback?: boolean;
         providerError?: string;
-        providerErrorCode?: string;
-      }>(id),
+        fallback?: boolean;
+      }>(id);
+    },
   });
 }
 
 export function useSaveConnectionDefaults() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, params }: { id: string; params: Record<string, unknown> | null }) =>
-      connectionCommandApi.saveDefaultParameters(assertStoredConnectionId(id), params),
+    mutationFn: ({ id, params }: { id: string; params: Record<string, unknown> | null }) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.saveDefaultParameters(id, params);
+    },
     onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: connectionKeys.list() });
-      qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.id) });
+      void qc.invalidateQueries({ queryKey: connectionKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.id) });
     },
   });
 }
@@ -228,11 +243,13 @@ export function useSaveConnectionDefaults() {
 export function useUploadConnectionImage() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, image, filename }: { id: string; image: string; filename?: string }) =>
-      connectionCommandApi.uploadImage<ConnectionRow>(assertStoredConnectionId(id), image, filename),
+    mutationFn: ({ id, image, filename }: { id: string; image: string; filename?: string }) => {
+      assertStoredConnectionId(id);
+      return connectionCommandApi.uploadImage<ConnectionRow>(id, image, filename);
+    },
     onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: connectionKeys.list() });
-      qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.id) });
+      void qc.invalidateQueries({ queryKey: connectionKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.id) });
     },
   });
 }

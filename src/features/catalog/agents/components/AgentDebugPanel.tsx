@@ -1,281 +1,281 @@
-// ──────────────────────────────────────────────
-// Component: Agent Debug Panel
-// ──────────────────────────────────────────────
-// Collapsible overlay showing agent batch diagnostics.
-// Only renders when debug mode is enabled in settings.
-// ──────────────────────────────────────────────
 import { useMemo, useState } from "react";
-import { Bug, ChevronDown, ChevronUp, X, CheckCircle2, XCircle, Clock, FileText, Wrench } from "lucide-react";
+import { Bug, ChevronDown, ChevronUp, Trash2, Wrench } from "lucide-react";
+import type { AgentDebugEntry, AgentResult } from "../../../../engine/contracts/types/agent";
+import { cn } from "../../../../shared/lib/utils";
 import { useAgentStore } from "../../../../shared/stores/agent.store";
 import { useUIStore } from "../../../../shared/stores/ui.store";
-import { cn } from "../../../../shared/lib/utils";
-import { motionStyle } from "../../../../shared/lib/motion";
-import { usePresence } from "../../../../shared/hooks/use-presence";
 
-const PANEL_MOTION = motionStyle({ enterFrom: { y: 20 }, durationMs: 300 });
-const CONTENT_MOTION = motionStyle({ enterFrom: { y: -6 }, exitTo: { y: -6 }, exitDurationMs: 150 });
+function formatTimestamp(timestamp: number): string {
+  try {
+    return new Date(timestamp).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function summarizeValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function ResultRow({ result }: { result: AgentResult }) {
+  return (
+    <div
+      className={cn(
+        "rounded-md border px-2 py-1.5 text-[0.625rem]",
+        result.success
+          ? "border-emerald-500/25 bg-emerald-500/5 text-[var(--foreground)]"
+          : "border-[var(--destructive)]/30 bg-[var(--destructive)]/10 text-[var(--destructive)]",
+      )}
+    >
+      <div className="flex items-center justify-between gap-2 font-medium">
+        <span className="truncate font-mono">{result.agentType || result.agentId}</span>
+        <span className="shrink-0 text-[var(--muted-foreground)]">
+          {result.durationMs}ms · {result.tokensUsed} tok
+        </span>
+      </div>
+      <div className="mt-0.5 text-[var(--muted-foreground)]">{result.type}</div>
+      {result.error && <p className="mt-1 whitespace-pre-wrap break-words text-[var(--destructive)]">{result.error}</p>}
+    </div>
+  );
+}
 
 export function AgentDebugPanel() {
   const debugMode = useUIStore((s) => s.debugMode);
   const debugLog = useAgentStore((s) => s.debugLog);
   const lastResults = useAgentStore((s) => s.lastResults);
   const clearDebugLog = useAgentStore((s) => s.clearDebugLog);
-  const [collapsed, setCollapsed] = useState(true);
-  const groupedEntries = useMemo(
-    () => ({
-      setup: debugLog.filter((e) => e.agents && !e.results),
-      results: debugLog.filter((e) => e.results),
-      tools: debugLog.filter((e) => e.toolCall || e.toolResult),
-      details: debugLog.filter((e) => !e.agents && !e.results && !e.toolCall && !e.toolResult),
-    }),
-    [debugLog],
-  );
-  const content = usePresence(collapsed ? [] : ["content"], (key) => key, 150);
+  const [expanded, setExpanded] = useState(false);
 
-  // Show panel if debug mode is on and we have debug entries OR agent results
-  const hasResults = lastResults.size > 0;
-  if (!debugMode || (debugLog.length === 0 && !hasResults)) return null;
+  const grouped = useMemo(() => {
+    const setup: AgentDebugEntry[] = [];
+    const results: AgentDebugEntry[] = [];
+    const tools: AgentDebugEntry[] = [];
+    const details: AgentDebugEntry[] = [];
 
-  // Group entries by phase pattern: setup phases and result phases
-  const setupEntries = groupedEntries.setup;
-  const resultEntries = groupedEntries.results;
-  const toolEntries = groupedEntries.tools;
-  const detailEntries = groupedEntries.details;
+    for (const entry of debugLog) {
+      if (entry.agents && entry.agents.length > 0) {
+        setup.push(entry);
+      } else if (entry.results && entry.results.length > 0) {
+        results.push(entry);
+      } else if (entry.toolCall || entry.toolResult) {
+        tools.push(entry);
+      } else {
+        details.push(entry);
+      }
+    }
 
-  // Dock bottom-right to clear the main editor content pane. Use a tall bottom
-  // offset so this sits above the AgentThoughtBubbles overlay (bottom-20 right-4)
-  // and the two bottom-right panels do not overlap.
+    const fallbackResults = results.length === 0 ? Array.from(lastResults.values()) : [];
+    return { setup, results, tools, details, fallbackResults };
+  }, [debugLog, lastResults]);
+
+  if (!debugMode || (debugLog.length === 0 && lastResults.size === 0)) {
+    return null;
+  }
+
+  const totalCount = debugLog.length || lastResults.size;
+
   return (
-    <div className="motion-enter fixed bottom-96 right-4 z-50 w-80 max-w-[calc(100vw-2rem)]" style={PANEL_MOTION}>
-      {/* Header */}
-      <div
-        className={cn(
-          "flex items-center gap-2 rounded-t-lg bg-[var(--card)] px-3 py-2 border border-[var(--border)] border-b-0",
-          "shadow-lg shadow-black/20 cursor-pointer",
-          collapsed && "rounded-b-lg border-b",
-        )}
-        onClick={() => setCollapsed(!collapsed)}
-      >
-        <Bug size="0.875rem" className="shrink-0 text-amber-500" />
-        <span className="flex-1 text-xs font-medium text-[var(--foreground)]">
-          Agent Debug
-          <span className="ml-1.5 text-[var(--muted-foreground)]">
-            ({debugLog.length} event{debugLog.length !== 1 ? "s" : ""})
-          </span>
-        </span>
+    <aside
+      aria-label="Agent debug log"
+      className="fixed bottom-96 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]/95 shadow-2xl backdrop-blur-md"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border)]/60 px-3 py-2">
         <button
-          onClick={(e) => {
-            e.stopPropagation();
-            setCollapsed(!collapsed);
-          }}
-          className="rounded p-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+          type="button"
+          onClick={() => setExpanded((open) => !open)}
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-semibold text-[var(--foreground)]"
         >
-          {collapsed ? <ChevronUp size="0.875rem" /> : <ChevronDown size="0.875rem" />}
+          <Bug size="0.8125rem" className="shrink-0 text-amber-400" aria-hidden="true" />
+          <span className="truncate">Agent Debug</span>
+          <span className="rounded-full bg-[var(--secondary)] px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--muted-foreground)]">
+            {totalCount}
+          </span>
+          {expanded ? (
+            <ChevronDown size="0.8125rem" className="ml-auto shrink-0 text-[var(--muted-foreground)]" />
+          ) : (
+            <ChevronUp size="0.8125rem" className="ml-auto shrink-0 text-[var(--muted-foreground)]" />
+          )}
         </button>
         <button
-          onClick={(e) => {
-            e.stopPropagation();
-            clearDebugLog();
-          }}
-          className="rounded p-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-          title="Clear debug log"
+          type="button"
+          onClick={clearDebugLog}
+          title="Clear agent debug log"
+          aria-label="Clear agent debug log"
+          className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
         >
-          <X size="0.875rem" />
+          <Trash2 size="0.75rem" aria-hidden="true" />
         </button>
       </div>
 
-      {/* Content */}
-      {content.map(({ key, exiting }) => (
-        <div
-          key={key}
-          className={cn(
-            exiting ? "motion-exit" : "motion-enter",
-            "overflow-hidden rounded-b-lg border border-t-0 border-[var(--border)] bg-[var(--card)] shadow-lg shadow-black/20",
-          )}
-          style={CONTENT_MOTION}
-        >
-          <div className="max-h-72 overflow-y-auto p-2 flex flex-col gap-2 text-xs">
-            {/* Batch setup info */}
-            {setupEntries.map((entry, i) => (
-              <div key={`setup-${i}`} className="rounded-md bg-[var(--muted)]/30 p-2">
-                <div className="font-semibold text-amber-500 mb-1">
-                  {formatPhase(entry.phase)}
-                  {entry.batchMaxTokens != null && (
-                    <span className="ml-2 font-normal text-[var(--muted-foreground)]">
-                      batch max: {entry.batchMaxTokens.toLocaleString()} tokens
-                    </span>
-                  )}
-                </div>
-                {entry.agents && (
-                  <div className="flex flex-col gap-0.5">
-                    {entry.agents.map((a) => (
-                      <div key={a.type} className="flex items-center gap-1.5 text-[var(--muted-foreground)]">
-                        <span className="text-[var(--foreground)] font-medium">{a.name}</span>
-                        <span className="opacity-60">·</span>
-                        <span className="truncate opacity-70">{a.model}</span>
-                        <span className="opacity-60">·</span>
-                        <span className="opacity-70">{a.maxTokens.toLocaleString()}t</span>
-                      </div>
-                    ))}
+      {expanded && (
+        <div className="max-h-72 space-y-3 overflow-y-auto p-3 text-[0.6875rem]">
+          {grouped.setup.length > 0 && (
+            <section className="space-y-1.5">
+              <h4 className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                Setup
+              </h4>
+              {grouped.setup.map((entry, idx) => (
+                <div
+                  key={`setup-${entry.timestamp}-${idx}`}
+                  className="rounded-md border border-[var(--border)]/60 bg-[var(--secondary)]/40 p-2 text-[0.625rem]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span className="font-mono font-medium text-[var(--foreground)]">{entry.phase}</span>
+                    <span>{formatTimestamp(entry.timestamp)}</span>
                   </div>
-                )}
-              </div>
-            ))}
-
-            {/* Results from debug log */}
-            {resultEntries.map((entry, i) => (
-              <div key={`result-${i}`} className="rounded-md bg-[var(--muted)]/30 p-2">
-                <div className="font-semibold text-blue-400 mb-1">Results</div>
-                <div className="flex flex-col gap-0.5">
-                  {entry.results!.map((r) => (
-                    <div key={r.agentType} className="flex items-center gap-1.5">
-                      {r.success ? (
-                        <CheckCircle2 size="0.75rem" className="shrink-0 text-emerald-500" />
-                      ) : (
-                        <XCircle size="0.75rem" className="shrink-0 text-red-500" />
-                      )}
-                      <span className={cn("font-medium", r.success ? "text-[var(--foreground)]" : "text-red-400")}>
-                        {r.agentType}
-                      </span>
-                      <span className="flex items-center gap-0.5 text-[var(--muted-foreground)]">
-                        <Clock size="0.625rem" />
-                        {(r.durationMs / 1000).toFixed(1)}s
-                      </span>
-                      {r.tokensUsed > 0 && (
-                        <span className="text-[var(--muted-foreground)]">{r.tokensUsed.toLocaleString()}t</span>
-                      )}
-                      {r.error && (
-                        <span className="truncate text-red-400" title={r.error}>
-                          {r.error}
+                  <ul className="mt-1 space-y-0.5">
+                    {entry.agents?.map((agent) => (
+                      <li key={`${agent.type}-${agent.model}`} className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-[var(--foreground)]">{agent.name}</span>
+                        <span className="truncate font-mono text-[var(--muted-foreground)]">
+                          {agent.model} · {agent.maxTokens}
                         </span>
-                      )}
-                    </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {grouped.tools.length > 0 && (
+            <section className="space-y-1.5">
+              <h4 className="flex items-center gap-1 text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                <Wrench size="0.625rem" aria-hidden="true" />
+                Tool Calls
+              </h4>
+              {grouped.tools.map((entry, idx) => {
+                const denied = entry.toolCall?.allowed === false;
+                const failed = entry.toolResult?.success === false;
+                return (
+                  <div
+                    key={`tool-${entry.timestamp}-${idx}`}
+                    className={cn(
+                      "rounded-md border p-2 text-[0.625rem]",
+                      denied || failed
+                        ? "border-[var(--destructive)]/40 bg-[var(--destructive)]/10"
+                        : "border-[var(--border)]/60 bg-[var(--secondary)]/40",
+                    )}
+                  >
+                    {entry.toolCall && (
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <code className="truncate font-mono font-semibold text-[var(--foreground)]">
+                            {entry.toolCall.name}
+                          </code>
+                          <span
+                            className={cn(
+                              "shrink-0 rounded px-1 py-0.5 font-medium",
+                              denied
+                                ? "bg-[var(--destructive)]/20 text-[var(--destructive)]"
+                                : "bg-emerald-500/15 text-emerald-400",
+                            )}
+                          >
+                            {denied ? "denied" : "call"}
+                          </span>
+                        </div>
+                        {entry.toolCall.arguments && (
+                          <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap break-all rounded bg-black/20 p-1 font-mono text-[0.625rem] text-[var(--muted-foreground)]">
+                            {entry.toolCall.arguments}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                    {entry.toolResult && (
+                      <div className={cn(entry.toolCall && "mt-1.5 border-t border-[var(--border)]/40 pt-1.5")}>
+                        <div className="flex items-center justify-between gap-2">
+                          <code className="truncate font-mono font-semibold text-[var(--foreground)]">
+                            {entry.toolResult.name}
+                          </code>
+                          <span
+                            className={cn(
+                              "shrink-0 rounded px-1 py-0.5 font-medium",
+                              failed
+                                ? "bg-[var(--destructive)]/20 text-[var(--destructive)]"
+                                : "bg-emerald-500/15 text-emerald-400",
+                            )}
+                          >
+                            {failed ? "failed" : "ok"}
+                          </span>
+                        </div>
+                        {entry.toolResult.result && (
+                          <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap break-all rounded bg-black/20 p-1 font-mono text-[0.625rem] text-[var(--muted-foreground)]">
+                            {entry.toolResult.result}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          {(grouped.results.length > 0 || grouped.fallbackResults.length > 0) && (
+            <section className="space-y-1.5">
+              <h4 className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                Results
+              </h4>
+              {grouped.results.map((entry, idx) => (
+                <div key={`results-${entry.timestamp}-${idx}`} className="space-y-1">
+                  <div className="flex items-center justify-between text-[0.625rem] text-[var(--muted-foreground)]">
+                    <span className="font-mono">{entry.phase}</span>
+                    <span>{formatTimestamp(entry.timestamp)}</span>
+                  </div>
+                  {entry.results?.map((result, rIdx) => (
+                    <ResultRow key={`${result.agentId}-${result.type}-${rIdx}`} result={result} />
                   ))}
                 </div>
-              </div>
-            ))}
+              ))}
+              {grouped.fallbackResults.map((result, idx) => (
+                <ResultRow key={`fallback-${result.agentId}-${idx}`} result={result} />
+              ))}
+            </section>
+          )}
 
-            {/* Tool calls/results */}
-            {toolEntries.map((entry, i) => {
-              const call = entry.toolCall;
-              const result = entry.toolResult;
-              const name = call?.name ?? result?.name ?? "unknown_tool";
-              const payload = call?.arguments ?? result?.result ?? "";
-              const blocked = call?.allowed === false;
-              const failed = result ? !result.success : blocked;
-
-              return (
-                <div key={`tool-${i}`} className="rounded-md bg-[var(--muted)]/30 p-2">
-                  <div className="mb-1 flex items-center gap-1.5 font-semibold text-violet-400">
-                    <Wrench size="0.75rem" className="shrink-0" />
-                    <span>{call ? "Tool Call" : "Tool Result"}</span>
-                    <span className={cn("truncate font-medium", failed && "text-red-400")}>{name}</span>
-                    {result &&
-                      (result.success ? (
-                        <CheckCircle2 size="0.75rem" className="shrink-0 text-emerald-500" />
-                      ) : (
-                        <XCircle size="0.75rem" className="shrink-0 text-red-500" />
-                      ))}
-                    {blocked && <span className="text-red-400">denied</span>}
+          {grouped.details.length > 0 && (
+            <section className="space-y-1.5">
+              <h4 className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                Events
+              </h4>
+              {grouped.details.map((entry, idx) => (
+                <div
+                  key={`detail-${entry.timestamp}-${idx}`}
+                  className={cn(
+                    "rounded-md border px-2 py-1.5 text-[0.625rem]",
+                    entry.level === "error"
+                      ? "border-[var(--destructive)]/40 bg-[var(--destructive)]/10 text-[var(--destructive)]"
+                      : entry.level === "warn"
+                        ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                        : "border-[var(--border)]/60 bg-[var(--secondary)]/30 text-[var(--foreground)]",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span className="truncate font-mono">{entry.phase}</span>
+                    <span className="shrink-0">{formatTimestamp(entry.timestamp)}</span>
                   </div>
-                  {payload && (
-                    <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words rounded bg-black/10 p-1.5 font-mono text-[0.6875rem] leading-snug text-[var(--muted-foreground)]">
-                      {payload}
+                  {entry.message && <p className="mt-0.5 whitespace-pre-wrap break-words">{entry.message}</p>}
+                  {entry.args && entry.args.length > 0 && (
+                    <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap break-all rounded bg-black/20 p-1 font-mono text-[0.625rem] text-[var(--muted-foreground)]">
+                      {entry.args.map(summarizeValue).join("\n")}
                     </pre>
                   )}
                 </div>
-              );
-            })}
-
-            {/* Prompt, response, and lifecycle details */}
-            {detailEntries.map((entry, i) => (
-              <div key={`detail-${i}`} className="rounded-md bg-[var(--muted)]/30 p-2">
-                <div className="mb-1 flex items-center gap-1.5 font-semibold text-cyan-400">
-                  <FileText size="0.75rem" className="shrink-0" />
-                  <span>{formatDebugMessage(entry.message)}</span>
-                  {entry.level && <span className="text-[var(--muted-foreground)]">{entry.level}</span>}
-                </div>
-                <div className="mb-1 text-[var(--muted-foreground)]">{formatPhase(entry.phase)}</div>
-                {entry.args && entry.args.length > 0 && (
-                  <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words rounded bg-black/10 p-1.5 font-mono text-[0.6875rem] leading-snug text-[var(--muted-foreground)]">
-                    {formatDebugArgs(entry.args)}
-                  </pre>
-                )}
-              </div>
-            ))}
-
-            {/* Fallback: show lastResults when no debug log entries */}
-            {resultEntries.length === 0 &&
-              toolEntries.length === 0 &&
-              detailEntries.length === 0 &&
-              lastResults.size > 0 && (
-                <div className="rounded-md bg-[var(--muted)]/30 p-2">
-                  <div className="font-semibold text-blue-400 mb-1">Last Agent Results</div>
-                  <div className="flex flex-col gap-0.5">
-                    {Array.from(lastResults.entries()).map(([type, r]) => (
-                      <div key={type} className="flex items-center gap-1.5">
-                        {r.success ? (
-                          <CheckCircle2 size="0.75rem" className="shrink-0 text-emerald-500" />
-                        ) : (
-                          <XCircle size="0.75rem" className="shrink-0 text-red-500" />
-                        )}
-                        <span className={cn("font-medium", r.success ? "text-[var(--foreground)]" : "text-red-400")}>
-                          {r.agentType}
-                        </span>
-                        <span className="flex items-center gap-0.5 text-[var(--muted-foreground)]">
-                          <Clock size="0.625rem" />
-                          {(r.durationMs / 1000).toFixed(1)}s
-                        </span>
-                        {r.error && (
-                          <span className="truncate text-red-400" title={r.error}>
-                            {r.error}
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-          </div>
+              ))}
+            </section>
+          )}
         </div>
-      ))}
-    </div>
+      )}
+    </aside>
   );
-}
-
-function formatDebugMessage(message?: string): string {
-  if (!message) return "Debug Event";
-  return message
-    .split("-")
-    .filter(Boolean)
-    .map((part) => part[0]!.toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
-function formatDebugArgs(args: unknown[]): string {
-  return args
-    .map((arg) => {
-      if (typeof arg === "string") return arg;
-      try {
-        return JSON.stringify(arg, null, 2);
-      } catch {
-        return String(arg);
-      }
-    })
-    .join("\n\n");
-}
-
-function formatPhase(phase: string): string {
-  switch (phase) {
-    case "pre_generation":
-      return "Pre-Generation";
-    case "post_generation":
-      return "Post-Generation";
-    case "post_generation_results":
-      return "Results";
-    case "retry":
-      return "Retry";
-    default:
-      return phase;
-  }
 }

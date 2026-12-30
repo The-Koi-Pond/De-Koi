@@ -1,12 +1,13 @@
-import { useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-
-import type { Chat } from "../../../../engine/contracts/types/chat";
+import type { MemoryCleanupResult } from "../../../../engine/capabilities/storage";
+import type { Chat, ChatMode } from "../../../../engine/contracts/types/chat";
 import { clearChatActivity } from "../../../../engine/modes/chat/autonomous/activity-state";
+import { isRecord } from "../../../../engine/shared/value-readers";
 import { ApiError } from "../../../../shared/api/api-errors";
 import { chatCommandApi } from "../../../../shared/api/chat-command-api";
 import { storageApi } from "../../../../shared/api/storage-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { useChatStore } from "../../../../shared/stores/chat.store";
 import { lorebookKeys } from "../../lorebooks/query-keys";
 import { chatKeys } from "../query-keys";
@@ -15,98 +16,102 @@ import {
   cancelChatCacheQueries,
   setChatCacheRecord,
   upsertChatCacheRecord,
-  type ChatCacheRecord,
 } from "./chat-cache";
-import type { ChatListItem } from "./use-chat-summaries";
 
-export type DeleteChatInput = string | { id: string; groupId?: string | null; deleteMemories?: boolean };
+export type DeleteChatInput =
+  | string
+  | {
+      id: string;
+      groupId?: string | null;
+      deleteMemories?: boolean;
+    };
 
-interface DeleteChatResult {
-  deleted: boolean;
-  deletedChatIds?: string[];
-  memoryCleanup?: {
-    requested: boolean;
-    completed: boolean;
-    deleted: number;
-    retainedShared: number;
-    errorCode?: string;
-  };
+type CreateChatVariables = {
+  name: string;
+  mode: ChatMode;
+  characterIds?: string[];
+  groupId?: string | null;
+  personaId?: string | null;
+  promptPresetId?: string | null;
+  connectionId?: string | null;
+  metadata?: Record<string, unknown>;
+  [key: string]: unknown;
+};
+
+type DeleteChatGroupInput =
+  | string
+  | {
+      groupId: string;
+      deleteMemories?: boolean;
+    };
+
+type UpdateChatMetadataInput = {
+  id: string;
+  [key: string]: unknown;
+};
+
+const LOREBOOK_METADATA_KEYS = new Set([
+  "activeLorebookIds",
+  "lorebookTokenBudget",
+  "lorebookKeeperTargetLorebookId",
+  "gameLorebookKeeperEnabled",
+  "gameLorebookKeeperLorebookId",
+]);
+
+function normalizeDeleteChatInput(input: DeleteChatInput): {
+  id: string;
+  groupId?: string | null;
+  deleteMemories?: boolean;
+} {
+  return typeof input === "string" ? { id: input } : input;
 }
 
-type DeleteChatGroupInput = string | { groupId: string; deleteMemories?: boolean };
-
-function getDeleteChatId(input: DeleteChatInput) {
-  return typeof input === "string" ? input : input.id;
-}
-
-function getDeleteChatGroupId(input: DeleteChatInput) {
-  return typeof input === "string" ? null : (input.groupId ?? null);
-}
-
-function getDeleteChatMemories(input: DeleteChatInput) {
-  return typeof input === "string" ? false : (input.deleteMemories ?? false);
-}
-
-function getDeleteGroupId(input: DeleteChatGroupInput) {
-  return typeof input === "string" ? input : input.groupId;
-}
-
-function getDeleteGroupMemories(input: DeleteChatGroupInput) {
-  return typeof input === "string" ? false : (input.deleteMemories ?? false);
-}
-
-function handleMemoryCleanupResult(qc: ReturnType<typeof useQueryClient>, result?: DeleteChatResult["memoryCleanup"]) {
-  if (!result?.requested) return;
-  void qc.invalidateQueries({ queryKey: ["character-memories"] });
-  void qc.invalidateQueries({ queryKey: ["character-memory-chat-rows"] });
-  if (!result.completed) {
-    toast.warning(
-      "The chat was deleted, but De-Koi could not finish removing every selected memory. Review Manage Memories before relying on the cleanup.",
-    );
-  }
-}
-
-function uniqueIds(ids: Array<string | null | undefined>) {
-  return Array.from(new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0)));
+function normalizeDeleteChatGroupInput(input: DeleteChatGroupInput): {
+  groupId: string;
+  deleteMemories?: boolean;
+} {
+  return typeof input === "string" ? { groupId: input } : input;
 }
 
 function isRemoteRuntimeTimeout(error: unknown): boolean {
-  if (!(error instanceof ApiError) || !error.details || typeof error.details !== "object") return false;
-  return (error.details as { code?: unknown }).code === "remote_runtime_timeout";
+  return error instanceof ApiError && isRecord(error.details) && error.details.code === "remote_runtime_timeout";
 }
 
-function patchAffectsActiveLorebooks(patch: Record<string, unknown>): boolean {
-  return [
-    "activeLorebookIds",
-    "lorebookTokenBudget",
-    "lorebookKeeperTargetLorebookId",
-    "gameLorebookKeeperEnabled",
-    "gameLorebookKeeperLorebookId",
-  ].some((key) => Object.prototype.hasOwnProperty.call(patch, key));
+function handleDeletedChatCleanup(
+  qc: QueryClient,
+  deletedChatIds: readonly string[],
+  memoryCleanup: MemoryCleanupResult | undefined,
+): void {
+  for (const chatId of deletedChatIds) {
+    if (chatId) clearChatActivity(chatId);
+  }
+  qc.invalidateQueries({ queryKey: ["character-memories"] });
+  qc.invalidateQueries({ queryKey: ["character-memory-chat-rows"] });
+  if (memoryCleanup?.requested && !memoryCleanup.completed) {
+    toast.warning("Chat deleted, but some cross-chat memories could not be cleaned up.");
+  }
 }
 
 export function useCreateChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: {
-      name: string;
-      mode: string;
-      characterIds?: string[];
-      groupId?: string | null;
-      connectionId?: string | null;
-      personaId?: string | null;
-      promptPresetId?: string | null;
-    }) =>
-      storageApi.create<Chat>(
-        "chats",
-        (await import("../../../../engine/contracts/schemas/chat.schema")).createChatSchema.parse(data),
-      ),
-    onSuccess: (chat, variables) => {
-      if (chat) upsertChatCacheRecord(qc, chat);
+    mutationFn: async (data: CreateChatVariables) => {
+      const { createChatSchema } = await import("../../../../engine/contracts/schemas/chat.schema");
+      const parsed = createChatSchema.parse(data);
+      const payload: Record<string, unknown> = {
+        ...parsed,
+        ...(isRecord(data.metadata)
+          ? { metadata: { ...(isRecord(parsed.metadata) ? parsed.metadata : {}), ...data.metadata } }
+          : {}),
+      };
+      return storageApi.create<Chat>("chats", payload);
+    },
+    onSuccess: (chat) => {
+      upsertChatCacheRecord(qc, chat as unknown as { id: string; groupId?: string | null; [key: string]: unknown });
       qc.invalidateQueries({ queryKey: chatKeys.list() });
       qc.invalidateQueries({ queryKey: chatKeys.summaries() });
-      if (variables.groupId) {
-        qc.invalidateQueries({ queryKey: chatKeys.group(variables.groupId) });
+      if (chat.groupId) {
+        qc.invalidateQueries({ queryKey: chatKeys.group(chat.groupId) });
       }
     },
   });
@@ -115,63 +120,55 @@ export function useCreateChat() {
 export function useDeleteChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (input: DeleteChatInput): Promise<DeleteChatResult> =>
-      (await storageApi.delete("chats", getDeleteChatId(input), {
-        deleteMemories: getDeleteChatMemories(input),
-      })) as DeleteChatResult,
+    mutationFn: (input: DeleteChatInput) => {
+      const { id, deleteMemories } = normalizeDeleteChatInput(input);
+      return storageApi.delete("chats", id, deleteMemories === undefined ? undefined : { deleteMemories });
+    },
     onMutate: async (input) => {
-      const id = getDeleteChatId(input);
-      const providedGroupId = getDeleteChatGroupId(input);
+      const { id, groupId } = normalizeDeleteChatInput(input);
       await qc.cancelQueries({ queryKey: chatKeys.list() });
-      if (providedGroupId) {
-        await qc.cancelQueries({ queryKey: chatKeys.group(providedGroupId) });
-      }
       await qc.cancelQueries({ queryKey: chatKeys.summaries() });
-      const previous = qc.getQueryData<Chat[]>(chatKeys.list());
-      const previousSummaries = qc.getQueriesData<ChatListItem[]>({ queryKey: chatKeys.summaries() });
-      const previousGroup = providedGroupId ? qc.getQueryData<Chat[]>(chatKeys.group(providedGroupId)) : undefined;
-      const deletedChat =
-        previous?.find((c) => c.id === id) ??
-        previousGroup?.find((c) => c.id === id) ??
-        previousSummaries.flatMap(([, rows]) => rows ?? []).find((c) => c.id === id) ??
-        null;
-      const groupId = deletedChat?.groupId ?? providedGroupId;
-
-      qc.setQueryData<Chat[]>(chatKeys.list(), (old) => old?.filter((c) => c.id !== id));
-      qc.setQueriesData<ChatListItem[]>({ queryKey: chatKeys.summaries() }, (old) => old?.filter((c) => c.id !== id));
-
       if (groupId) {
-        qc.setQueryData<Chat[]>(chatKeys.group(groupId), (old) => old?.filter((c) => c.id !== id));
+        await qc.cancelQueries({ queryKey: chatKeys.group(groupId) });
+      }
+
+      const previous = qc.getQueryData<Chat[]>(chatKeys.list());
+      const previousSummaries = qc.getQueriesData<Chat[]>({ queryKey: chatKeys.summaries() });
+      const previousGroup = groupId ? qc.getQueryData<Chat[]>(chatKeys.group(groupId)) : undefined;
+
+      qc.setQueryData<Chat[] | undefined>(chatKeys.list(), (rows) =>
+        Array.isArray(rows) ? rows.filter((row) => row.id !== id) : rows,
+      );
+      qc.setQueriesData<Chat[]>({ queryKey: chatKeys.summaries() }, (rows) =>
+        Array.isArray(rows) ? rows.filter((row) => row.id !== id) : rows,
+      );
+      if (groupId) {
+        qc.setQueryData<Chat[] | undefined>(chatKeys.group(groupId), (rows) =>
+          Array.isArray(rows) ? rows.filter((row) => row.id !== id) : rows,
+        );
       }
 
       return { previous, previousSummaries, previousGroup, groupId };
     },
-    onSuccess: (data, input) => {
-      handleMemoryCleanupResult(qc, data.memoryCleanup);
-      for (const chatId of uniqueIds([getDeleteChatId(input), ...(data.deletedChatIds ?? [])])) {
-        clearChatActivity(chatId);
-      }
+    onSuccess: (result, input) => {
+      const { id } = normalizeDeleteChatInput(input);
+      const deletedIds = result?.deletedChatIds?.length ? result.deletedChatIds : [id];
+      handleDeletedChatCleanup(qc, deletedIds, result?.memoryCleanup);
     },
-    onError: (error, _id, context) => {
+    onError: (error, _input, context) => {
       if (isRemoteRuntimeTimeout(error)) return;
-      if (context?.previous) {
+      if (context?.previous !== undefined) {
         qc.setQueryData(chatKeys.list(), context.previous);
-      } else {
-        qc.invalidateQueries({ queryKey: chatKeys.list() });
       }
       for (const [queryKey, data] of context?.previousSummaries ?? []) {
         qc.setQueryData(queryKey, data);
       }
-      if (context?.groupId) {
-        if (context.previousGroup) {
-          qc.setQueryData(chatKeys.group(context.groupId), context.previousGroup);
-        } else {
-          qc.invalidateQueries({ queryKey: chatKeys.group(context.groupId) });
-        }
+      if (context?.groupId && context.previousGroup !== undefined) {
+        qc.setQueryData(chatKeys.group(context.groupId), context.previousGroup);
       }
     },
-    onSettled: (_data, _err, input, context) => {
-      const groupId = context?.groupId ?? getDeleteChatGroupId(input);
+    onSettled: (_data, _error, input) => {
+      const { groupId } = normalizeDeleteChatInput(input);
       qc.invalidateQueries({ queryKey: chatKeys.list() });
       qc.invalidateQueries({ queryKey: chatKeys.summaries() });
       if (groupId) {
@@ -181,37 +178,32 @@ export function useDeleteChat() {
   });
 }
 
-const chatGroupQueryFamily = [...chatKeys.all, "group"] as const;
-
-/** Deletes several chats in one server pass; the sidebar's bulk delete sends chunks of these. */
 export function useDeleteChats() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ ids, deleteMemories }: { ids: string[]; deleteMemories: boolean }) =>
-      chatCommandApi.deleteMany(ids, { deleteMemories }),
+    mutationFn: ({ ids, deleteMemories }: { ids: string[]; deleteMemories?: boolean }) =>
+      chatCommandApi.deleteMany(ids, deleteMemories === undefined ? undefined : { deleteMemories }),
     onMutate: async ({ ids }) => {
       const idSet = new Set(ids);
       await qc.cancelQueries({ queryKey: chatKeys.list() });
       await qc.cancelQueries({ queryKey: chatKeys.summaries() });
-      await qc.cancelQueries({ queryKey: chatGroupQueryFamily });
-      qc.setQueryData<Chat[]>(chatKeys.list(), (old) => old?.filter((c) => !idSet.has(c.id)));
-      qc.setQueriesData<ChatListItem[]>({ queryKey: chatKeys.summaries() }, (old) =>
-        old?.filter((c) => !idSet.has(c.id)),
-      );
-      qc.setQueriesData<Chat[]>({ queryKey: chatGroupQueryFamily }, (old) => old?.filter((c) => !idSet.has(c.id)));
+      await qc.cancelQueries({ queryKey: [...chatKeys.all, "group"] });
+
+      const removeSelected = (rows: Chat[] | undefined) =>
+        Array.isArray(rows) ? rows.filter((row) => !idSet.has(row.id)) : rows;
+
+      qc.setQueryData<Chat[] | undefined>(chatKeys.list(), removeSelected);
+      qc.setQueriesData<Chat[]>({ queryKey: chatKeys.summaries() }, removeSelected);
+      qc.setQueriesData<Chat[]>({ queryKey: [...chatKeys.all, "group"] }, removeSelected);
     },
-    onSuccess: (data, { ids }) => {
-      handleMemoryCleanupResult(qc, data.memoryCleanup);
-      for (const chatId of uniqueIds([...ids, ...(data.deletedChatIds ?? [])])) {
-        clearChatActivity(chatId);
-      }
+    onSuccess: (result, { ids }) => {
+      const deletedIds = result?.deletedChatIds?.length ? result.deletedChatIds : ids;
+      handleDeletedChatCleanup(qc, deletedIds, result?.memoryCleanup);
     },
-    // A failed batch may still have deleted some chats (each storage step commits on its
-    // own), so settle on the server's list instead of restoring the optimistic snapshot.
     onSettled: () => {
       qc.invalidateQueries({ queryKey: chatKeys.list() });
       qc.invalidateQueries({ queryKey: chatKeys.summaries() });
-      qc.invalidateQueries({ queryKey: chatGroupQueryFamily });
+      qc.invalidateQueries({ queryKey: [...chatKeys.all, "group"] });
     },
   });
 }
@@ -219,46 +211,48 @@ export function useDeleteChats() {
 export function useDeleteChatGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: DeleteChatGroupInput) =>
-      chatCommandApi.groupDelete(getDeleteGroupId(input), {
-        deleteMemories: getDeleteGroupMemories(input),
-      }),
+    mutationFn: (input: DeleteChatGroupInput) => {
+      const { groupId, deleteMemories } = normalizeDeleteChatGroupInput(input);
+      return chatCommandApi.groupDelete(groupId, deleteMemories === undefined ? undefined : { deleteMemories });
+    },
     onMutate: async (input) => {
-      const groupId = getDeleteGroupId(input);
+      const { groupId } = normalizeDeleteChatGroupInput(input);
       await qc.cancelQueries({ queryKey: chatKeys.list() });
       await qc.cancelQueries({ queryKey: chatKeys.summaries() });
-      const previous = qc.getQueryData<Chat[]>(chatKeys.list());
-      const previousSummaries = qc.getQueriesData<ChatListItem[]>({ queryKey: chatKeys.summaries() });
+      await qc.cancelQueries({ queryKey: chatKeys.group(groupId) });
 
-      qc.setQueryData<Chat[]>(chatKeys.list(), (old) => old?.filter((c) => c.groupId !== groupId));
-      qc.setQueriesData<ChatListItem[]>({ queryKey: chatKeys.summaries() }, (old) =>
-        old?.filter((c) => c.groupId !== groupId),
-      );
+      const previous = qc.getQueryData<Chat[]>(chatKeys.list());
+      const previousSummaries = qc.getQueriesData<Chat[]>({ queryKey: chatKeys.summaries() });
+      const previousGroup = qc.getQueryData<Chat[]>(chatKeys.group(groupId));
+
+      const removeGroup = (rows: Chat[] | undefined) =>
+        Array.isArray(rows) ? rows.filter((row) => row.groupId !== groupId) : rows;
+
+      qc.setQueryData<Chat[] | undefined>(chatKeys.list(), removeGroup);
+      qc.setQueriesData<Chat[]>({ queryKey: chatKeys.summaries() }, removeGroup);
       qc.setQueryData<Chat[]>(chatKeys.group(groupId), []);
 
-      return { previous, previousSummaries, groupId };
+      return { previous, previousSummaries, previousGroup, groupId };
     },
-    onSuccess: (data) => {
-      handleMemoryCleanupResult(qc, data.memoryCleanup);
-      for (const chatId of uniqueIds(data.deletedChatIds ?? [])) {
-        clearChatActivity(chatId);
+    onSuccess: (result) => {
+      handleDeletedChatCleanup(qc, result?.deletedChatIds ?? [], result?.memoryCleanup);
+    },
+    onError: (_error, _input, context) => {
+      if (context?.previous !== undefined) {
+        qc.setQueryData(chatKeys.list(), context.previous);
       }
-    },
-    onError: (_err, _input, context) => {
-      if (context?.previous) qc.setQueryData(chatKeys.list(), context.previous);
       for (const [queryKey, data] of context?.previousSummaries ?? []) {
         qc.setQueryData(queryKey, data);
       }
-      if (context?.groupId) {
-        qc.invalidateQueries({ queryKey: chatKeys.group(context.groupId) });
+      if (context?.groupId && context.previousGroup !== undefined) {
+        qc.setQueryData(chatKeys.group(context.groupId), context.previousGroup);
       }
     },
-    onSettled: (_data, _err, _input, context) => {
+    onSettled: (_data, _error, input) => {
+      const { groupId } = normalizeDeleteChatGroupInput(input);
       qc.invalidateQueries({ queryKey: chatKeys.list() });
       qc.invalidateQueries({ queryKey: chatKeys.summaries() });
-      if (context?.groupId) {
-        qc.invalidateQueries({ queryKey: chatKeys.group(context.groupId) });
-      }
+      qc.invalidateQueries({ queryKey: chatKeys.group(groupId) });
     },
   });
 }
@@ -266,34 +260,40 @@ export function useDeleteChatGroup() {
 export function useUpdateChatMetadata() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, ...metadata }: { id: string; [key: string]: unknown }) =>
-      storageApi.patchChatMetadata<Chat>(id, metadata),
+    mutationFn: ({ id, ...metadata }: UpdateChatMetadataInput) => storageApi.patchChatMetadata<Chat>(id, metadata),
     onMutate: ({ id, ...metadata }) => {
       cancelChatCacheQueries(qc, id);
-      const previousDetail = qc.getQueryData<ChatCacheRecord>(chatKeys.detail(id));
-      const previousListQueries = qc.getQueriesData<ChatCacheRecord[]>({ queryKey: chatKeys.list() });
-      const previousGroupQueries = qc.getQueriesData<ChatCacheRecord[]>({ queryKey: [...chatKeys.all, "group"] });
+      const previousDetail = qc.getQueryData<Chat>(chatKeys.detail(id));
+      const previousLists = qc.getQueriesData<Chat[]>({ queryKey: chatKeys.list() });
+      const previousGroups = qc.getQueriesData<Chat[]>({ queryKey: [...chatKeys.all, "group"] });
       const previousActiveChat = useChatStore.getState().activeChat;
 
       setChatCacheRecord(qc, id, (chat) => applyChatMetadataPatch(chat, metadata));
 
-      return { previousDetail, previousListQueries, previousGroupQueries, previousActiveChat };
+      return { previousDetail, previousLists, previousGroups, previousActiveChat };
     },
-    onError: (_error, vars, context) => {
-      if (context?.previousDetail) qc.setQueryData(chatKeys.detail(vars.id), context.previousDetail);
-      for (const [queryKey, data] of context?.previousListQueries ?? []) qc.setQueryData(queryKey, data);
-      for (const [queryKey, data] of context?.previousGroupQueries ?? []) qc.setQueryData(queryKey, data);
-      if (context?.previousActiveChat) useChatStore.getState().setActiveChat(context.previousActiveChat);
-    },
-    onSuccess: (data, vars) => {
-      const { id, ...metadata } = vars;
-      if (data) {
-        qc.setQueryData(chatKeys.detail(id), data);
-      } else {
-        qc.invalidateQueries({ queryKey: chatKeys.detail(id) });
+    onError: (_error, { id }, context) => {
+      if (context?.previousDetail !== undefined) {
+        qc.setQueryData(chatKeys.detail(id), context.previousDetail);
       }
-      setChatCacheRecord(qc, id, (chat) => applyChatMetadataPatch(chat, metadata));
-      if (patchAffectsActiveLorebooks(metadata)) qc.invalidateQueries({ queryKey: lorebookKeys.active(id) });
+      for (const [queryKey, data] of context?.previousLists ?? []) {
+        qc.setQueryData(queryKey, data);
+      }
+      for (const [queryKey, data] of context?.previousGroups ?? []) {
+        qc.setQueryData(queryKey, data);
+      }
+      if (context?.previousActiveChat && useChatStore.getState().activeChat?.id === id) {
+        useChatStore.getState().setActiveChat(context.previousActiveChat);
+      }
+    },
+    onSuccess: (updated, { id, ...metadata }) => {
+      if (updated) {
+        qc.setQueryData(chatKeys.detail(id), updated);
+        setChatCacheRecord(qc, id, (current) => ({ ...current, ...(updated as unknown as typeof current) }));
+      }
+      if (Object.keys(metadata).some((key) => LOREBOOK_METADATA_KEYS.has(key))) {
+        qc.invalidateQueries({ queryKey: lorebookKeys.active(id) });
+      }
     },
   });
 }

@@ -1,20 +1,18 @@
-// ──────────────────────────────────────────────
-// React Query: Connection Folder hooks
-// ──────────────────────────────────────────────
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
-// Loaded on use: zod and the connection schemas are not needed to boot the app shell.
-const loadConnectionSchemas = () => import("../../../../engine/contracts/schemas/connection.schema");
+import { toast } from "sonner";
+import type { ConnectionFolder } from "../../../../engine/contracts/types/connection";
 import { connectionCommandApi } from "../../../../shared/api/connection-command-api";
 import { storageApi } from "../../../../shared/api/storage-api";
-import type { ConnectionFolder } from "../../../../engine/contracts/types/connection";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { optimisticallyUpdateFolder, rollbackOptimisticFolderUpdate } from "../../lib/optimistic-folder-update";
-import { assertStoredConnectionId, connectionKeys } from "./use-connections";
-import { toast } from "sonner";
+import { connectionKeys } from "../query-keys";
+import { assertStoredConnectionId } from "./use-connections";
+
+const loadConnectionSchemas = () => import("../../../../engine/contracts/schemas/connection.schema");
 
 const connectionFolderKeys = {
   all: ["connection-folders"] as const,
-  list: () => [...connectionFolderKeys.all, "list"] as const,
+  list: () => ["connection-folders", "list"] as const,
 };
 
 export function useConnectionFolders() {
@@ -28,8 +26,13 @@ export function useConnectionFolders() {
 export function useCreateConnectionFolder() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: { name: string; color?: string }) =>
-      storageApi.create<ConnectionFolder>("connection-folders", data),
+    mutationFn: (data: { name: string; color?: string; sortOrder?: number; collapsed?: boolean }) =>
+      storageApi.create<ConnectionFolder>("connection-folders", {
+        name: data.name,
+        color: data.color ?? "",
+        sortOrder: data.sortOrder ?? 0,
+        collapsed: data.collapsed ?? false,
+      }),
     onSuccess: () => qc.invalidateQueries({ queryKey: connectionFolderKeys.list() }),
   });
 }
@@ -48,8 +51,8 @@ export function useUpdateConnectionFolder() {
       id: string;
       name?: string;
       color?: string;
-      sortOrder?: number;
       collapsed?: boolean;
+      sortOrder?: number;
     }) => storageApi.update<ConnectionFolder>("connection-folders", id, data),
     onMutate: (variables) => optimisticallyUpdateFolder<ConnectionFolder>(qc, queryKey, variables),
     onError: (_error, _variables, context) => {
@@ -67,8 +70,8 @@ export function useDeleteConnectionFolder() {
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("connection-folders", id),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: connectionFolderKeys.list() });
-      qc.invalidateQueries({ queryKey: connectionKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionFolderKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionKeys.list() });
     },
   });
 }
@@ -76,7 +79,7 @@ export function useDeleteConnectionFolder() {
 export function useReorderConnectionFolders() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (orderedIds: string[]) => connectionCommandApi.reorderFolders<ConnectionFolder[]>(orderedIds),
+    mutationFn: (orderedIds: string[]) => connectionCommandApi.reorderFolders(orderedIds),
     onSuccess: () => qc.invalidateQueries({ queryKey: connectionFolderKeys.list() }),
   });
 }
@@ -84,11 +87,14 @@ export function useReorderConnectionFolders() {
 export function useMoveConnection() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: { connectionId: string; folderId: string | null }) =>
-      connectionCommandApi.move(
-        assertStoredConnectionId(data.connectionId),
-        (await loadConnectionSchemas()).updateConnectionSchema.parse({ folderId: data.folderId }).folderId ?? null,
-      ),
-    onSuccess: () => qc.invalidateQueries({ queryKey: connectionKeys.list() }),
+    mutationFn: async ({ connectionId, folderId }: { connectionId: string; folderId: string | null }) => {
+      assertStoredConnectionId(connectionId);
+      const { updateConnectionSchema } = await loadConnectionSchemas();
+      return storageApi.update("connections", connectionId, updateConnectionSchema.parse({ folderId }));
+    },
+    onSuccess: (_data, variables) => {
+      void qc.invalidateQueries({ queryKey: connectionKeys.list() });
+      void qc.invalidateQueries({ queryKey: connectionKeys.detail(variables.connectionId) });
+    },
   });
 }

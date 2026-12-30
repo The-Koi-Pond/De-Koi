@@ -1,63 +1,69 @@
 import { deriveChatTitle } from "../../../../engine/entities/chat-title";
 import { normalizeChatCharacterIds } from "../../../../shared/lib/chat-display";
 
-export type CharacterMembershipChatUpdate = {
-  name?: string;
-  mode?: string;
-  connectionId?: string | null;
-  promptPresetId?: string | null;
-  personaId?: string | null;
-  characterIds?: string[];
-};
-
-type CharacterTitleChatSnapshot = {
-  mode?: unknown;
-  name?: unknown;
+export type CharacterMembershipChatUpdate = Record<string, unknown> & {
   characterIds?: unknown;
+  name?: unknown;
 };
 
-/**
- * Membership changes retitle a chat only while its name is still automatic: blank, or the
- * title derived from its current characters (including fallbacks like "New Conversation").
- * A name the user typed survives adding or removing characters, and a title is never derived
- * from a partial roster: if any character name fails to load, the current name stays.
- */
-export async function completeCharacterTitleUpdate<T extends CharacterMembershipChatUpdate>(
-  update: T,
-  currentChatRecord: object | null | undefined,
-  loadCharacterName: (id: string) => Promise<string | null>,
-): Promise<T> {
-  if (!("characterIds" in update) || "name" in update || !update.characterIds) return update;
+type CharacterNameLoader = (id: string) => Promise<string | null | undefined>;
 
-  const currentChat = currentChatRecord as CharacterTitleChatSnapshot | null | undefined;
-  const mode = update.mode ?? (typeof currentChat?.mode === "string" ? currentChat.mode : null);
-  if (!(await hasAutomaticTitle(currentChat, mode, loadCharacterName))) return update;
-
-  const names = await loadAllCharacterNames(update.characterIds, loadCharacterName);
-  if (!names) return update;
-  return { ...update, name: deriveChatTitle(mode, names) };
-}
-
-async function hasAutomaticTitle(
-  currentChat: CharacterTitleChatSnapshot | null | undefined,
-  mode: string | null,
-  loadCharacterName: (id: string) => Promise<string | null>,
-): Promise<boolean> {
-  // Without the current name there is no way to tell an automatic title from a typed one.
-  if (!currentChat || typeof currentChat.name !== "string") return false;
-  const currentName = currentChat.name.trim();
-  if (!currentName) return true;
-
-  const previousIds = normalizeChatCharacterIds(currentChat.characterIds);
-  const previousNames = await loadAllCharacterNames(previousIds, loadCharacterName);
-  return !!previousNames && currentName === deriveChatTitle(mode, previousNames);
-}
-
-/** Every name, or null when any lookup comes back empty or fails. */
-async function loadAllCharacterNames(
+async function resolveAllCharacterNames(
   ids: readonly string[],
-  loadCharacterName: (id: string) => Promise<string | null>,
+  loadCharacterName: CharacterNameLoader,
+  cache: Map<string, string | null>,
 ): Promise<string[] | null> {
-  const names = await Promise.all(ids.map((id) => loadCharacterName(id).catch(() => null)));
-  return names.every((name): name is string => !!name) ? names : null;
+  const names: string[] = [];
+  for (const id of ids) {
+    let resolved = cache.get(id);
+    if (resolved === undefined) {
+      try {
+        const loaded = await loadCharacterName(id);
+        resolved = typeof loaded === "string" && loaded.trim() ? loaded.trim() : null;
+      } catch {
+        resolved = null;
+      }
+      cache.set(id, resolved);
+    }
+    if (!resolved) return null;
+    names.push(resolved);
+  }
+  return names;
+}
+
+export async function completeCharacterTitleUpdate<TUpdate extends CharacterMembershipChatUpdate>(
+  update: TUpdate,
+  currentChatRecord: Record<string, unknown> | null | undefined,
+  loadCharacterName: CharacterNameLoader,
+): Promise<TUpdate> {
+  if (!("characterIds" in update) || "name" in update || update.characterIds === undefined) {
+    return update;
+  }
+  if (!currentChatRecord || typeof currentChatRecord.name !== "string") {
+    return update;
+  }
+
+  const mode = typeof currentChatRecord.mode === "string" ? currentChatRecord.mode : undefined;
+  const currentName = currentChatRecord.name.trim();
+  const nameCache = new Map<string, string | null>();
+
+  let isAutomaticTitle = currentName === "";
+  if (!isAutomaticTitle) {
+    const previousIds = normalizeChatCharacterIds(currentChatRecord.characterIds);
+    const previousNames =
+      previousIds.length === 0 ? [] : await resolveAllCharacterNames(previousIds, loadCharacterName, nameCache);
+    if (!previousNames) return update;
+    isAutomaticTitle = currentName === deriveChatTitle(mode, previousNames);
+  }
+
+  if (!isAutomaticTitle) return update;
+
+  const nextIds = normalizeChatCharacterIds(update.characterIds);
+  const nextNames = nextIds.length === 0 ? [] : await resolveAllCharacterNames(nextIds, loadCharacterName, nameCache);
+  if (!nextNames) return update;
+
+  return {
+    ...update,
+    name: deriveChatTitle(mode, nextNames),
+  };
 }

@@ -10,10 +10,46 @@ export interface AgentLorebookWriterSaveState {
   enabledTools: string[];
   lorebookWriterEnabled: boolean;
   writableLorebookId: string;
-  writerSettings: Record<string, unknown>;
+  writerSettings:
+    | {
+        lorebookWriteEnabled: true;
+        writableLorebookId: string;
+        writableLorebookIds: string[];
+      }
+    | Record<string, never>;
 }
 
-function readBooleanSetting(value: unknown, fallback: boolean): boolean {
+function normalizeToolsList(tools: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of tools) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed === LOREBOOK_WRITE_TOOL_NAME || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function readTargetLorebookId(settings: Record<string, unknown>): string {
+  const direct =
+    typeof settings.writableLorebookId === "string"
+      ? settings.writableLorebookId.trim()
+      : typeof settings.targetLorebookId === "string"
+        ? settings.targetLorebookId.trim()
+        : "";
+  if (direct) return direct;
+  if (Array.isArray(settings.writableLorebookIds)) {
+    const first = settings.writableLorebookIds.find(
+      (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+    );
+    if (first) return first.trim();
+  }
+  return "";
+}
+
+function parseBooleanish(value: unknown, fallback = false): boolean {
   if (typeof value === "boolean") return value;
   if (typeof value === "string") {
     const normalized = value.trim().toLowerCase();
@@ -23,69 +59,51 @@ function readBooleanSetting(value: unknown, fallback: boolean): boolean {
   return fallback;
 }
 
-function readStringSetting(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function readStringListSetting(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((entry) => readStringSetting(entry)).filter((entry) => entry.length > 0);
-}
-
-function uniqueToolNames(value: string[]): string[] {
-  return Array.from(new Set(value.map((tool) => tool.trim()).filter((tool) => tool.length > 0)));
-}
-
-function readEnabledToolsSetting(settings: Record<string, unknown>, fallback: string[]): string[] {
-  if (!Array.isArray(settings.enabledTools)) return uniqueToolNames(fallback);
-  return uniqueToolNames(readStringListSetting(settings.enabledTools));
-}
-
-function readWriterTargetLorebookIdSetting(settings: Record<string, unknown>): string {
-  const directId = readStringSetting(settings.writableLorebookId) || readStringSetting(settings.targetLorebookId);
-  if (directId) return directId;
-  return readStringListSetting(settings.writableLorebookIds)[0] ?? "";
-}
-
 export function normalizeAgentLorebookWriterEditorState(
   settings: Record<string, unknown>,
-  fallbackEnabledTools: string[],
+  fallbackEnabledTools: readonly string[],
 ): AgentLorebookWriterEditorState {
-  const enabledTools = readEnabledToolsSetting(settings, fallbackEnabledTools);
+  const rawTools = Array.isArray(settings.enabledTools) ? settings.enabledTools : fallbackEnabledTools;
   return {
-    enabledTools: enabledTools.filter((tool) => tool !== LOREBOOK_WRITE_TOOL_NAME),
-    lorebookWriteEnabled: readBooleanSetting(settings.lorebookWriteEnabled, false),
-    writableLorebookId: readWriterTargetLorebookIdSetting(settings),
+    enabledTools: normalizeToolsList(rawTools),
+    lorebookWriteEnabled: parseBooleanish(settings.lorebookWriteEnabled, false),
+    writableLorebookId: readTargetLorebookId(settings),
   };
 }
 
-export function buildAgentLorebookWriterSaveState(args: {
-  enabledTools: string[];
+export function buildAgentLorebookWriterSaveState({
+  enabledTools,
+  isEditingCustomAgent,
+  lorebookWriteEnabled,
+  writableLorebookId,
+}: {
+  enabledTools: readonly string[];
   isEditingCustomAgent: boolean;
   lorebookWriteEnabled: boolean;
   writableLorebookId: string;
 }): AgentLorebookWriterSaveState {
-  const baseEnabledTools = uniqueToolNames(args.enabledTools).filter((tool) => tool !== LOREBOOK_WRITE_TOOL_NAME);
-  const writableLorebookId = args.writableLorebookId.trim();
-  const lorebookWriterEnabled = args.isEditingCustomAgent && args.lorebookWriteEnabled;
+  const cleanTools = normalizeToolsList(enabledTools);
+  const trimmedLorebookId = writableLorebookId.trim();
+  const lorebookWriterEnabled = Boolean(isEditingCustomAgent && lorebookWriteEnabled);
+
   if (!lorebookWriterEnabled) {
     return {
-      enabledTools: baseEnabledTools,
+      enabledTools: cleanTools,
       lorebookWriterEnabled: false,
-      writableLorebookId,
+      writableLorebookId: "",
       writerSettings: {},
     };
   }
 
   return {
-    enabledTools: [...baseEnabledTools, LOREBOOK_WRITE_TOOL_NAME],
+    enabledTools: [...cleanTools, LOREBOOK_WRITE_TOOL_NAME],
     lorebookWriterEnabled: true,
-    writableLorebookId,
-    writerSettings: writableLorebookId
+    writableLorebookId: trimmedLorebookId,
+    writerSettings: trimmedLorebookId
       ? {
           lorebookWriteEnabled: true,
-          writableLorebookId,
-          writableLorebookIds: [writableLorebookId],
+          writableLorebookId: trimmedLorebookId,
+          writableLorebookIds: [trimmedLorebookId],
         }
       : {},
   };
