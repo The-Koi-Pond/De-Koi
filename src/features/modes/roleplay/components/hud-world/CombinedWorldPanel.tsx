@@ -6,8 +6,9 @@ import {
   getWeatherEmoji,
 } from "../../../../runtime/world-state/index";
 import { TrackerSectionRefresh, WorldFieldRow } from "../RoleplayHUDPanelPrimitives";
+import type { TrackerRetryControls } from "../RoleplayHUDTrackerSectionLayout";
 
-export interface CombinedWorldPanelProps {
+export interface CombinedWorldPanelProps extends TrackerRetryControls {
   location: string;
   date: string;
   time: string;
@@ -19,8 +20,6 @@ export interface CombinedWorldPanelProps {
   onSaveWeather: (value: string) => void;
   onSaveTemperature: (value: string) => void;
   onClose: () => void;
-  onRerunSingleTracker?: (agentType: string) => void;
-  isTrackerRetryBusy?: boolean;
 }
 
 export function CombinedWorldPanel({
@@ -38,16 +37,10 @@ export function CombinedWorldPanel({
   onRerunSingleTracker,
   isTrackerRetryBusy,
 }: CombinedWorldPanelProps) {
-  const locationColor = getLocationPinColor(location);
-  const temperatureColor = getTemperatureColor(temperature);
-  const weatherEmoji = getWeatherEmoji(weather);
-
   return (
-    <div className="flex flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border)]/60 px-3 py-2">
-        <span className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-          World State
-        </span>
+    <div className="flex flex-col text-[var(--popover-foreground)]">
+      <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-1.5">
+        <span className="text-[0.6875rem] font-semibold text-[var(--foreground)]">World State</span>
         <div className="flex items-center gap-1">
           <TrackerSectionRefresh
             agentType={TRACKER_SECTION_AGENT_TYPES.world}
@@ -60,52 +53,48 @@ export function CombinedWorldPanel({
             onClick={onClose}
             aria-label="Close"
             title="Close"
-            className="rounded p-0.5 text-[var(--muted-foreground)]/60 transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
           >
             <X size="0.75rem" aria-hidden="true" />
           </button>
         </div>
       </div>
 
-      <div className="divide-y divide-[var(--border)]/40">
+      <div className="divide-y divide-[var(--border)] px-2.5 py-1">
         <WorldFieldRow
-          icon={<MapPin size="0.8125rem" className={locationColor} aria-hidden="true" />}
+          icon={<MapPin size="0.8125rem" aria-hidden="true" />}
           label="Location"
           value={location}
           onSave={onSaveLocation}
-          accent={locationColor}
+          accent={getLocationPinColor(location)}
         />
         <WorldFieldRow
-          icon={<Calendar size="0.8125rem" className="text-sky-400" aria-hidden="true" />}
+          icon={<Calendar size="0.8125rem" aria-hidden="true" />}
           label="Date"
           value={date}
           onSave={onSaveDate}
           accent="text-sky-300"
         />
         <WorldFieldRow
-          icon={<Clock size="0.8125rem" className="text-amber-400" aria-hidden="true" />}
+          icon={<Clock size="0.8125rem" aria-hidden="true" />}
           label="Time"
           value={time}
           onSave={onSaveTime}
           accent="text-amber-300"
         />
         <WorldFieldRow
-          icon={
-            <span className="text-xs leading-none" aria-hidden="true">
-              {weatherEmoji}
-            </span>
-          }
+          icon={<span aria-hidden="true">{getWeatherEmoji(weather)}</span>}
           label="Weather"
           value={weather}
           onSave={onSaveWeather}
           accent="text-cyan-300"
         />
         <WorldFieldRow
-          icon={<Thermometer size="0.8125rem" className={temperatureColor} aria-hidden="true" />}
+          icon={<Thermometer size="0.8125rem" aria-hidden="true" />}
           label="Temperature"
           value={temperature}
           onSave={onSaveTemperature}
-          accent={temperatureColor}
+          accent={getTemperatureColor(temperature)}
         />
       </div>
     </div>

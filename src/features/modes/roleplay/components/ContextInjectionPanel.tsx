@@ -1,75 +1,63 @@
-// ──────────────────────────────────────────────
-// Editable cached agent prompt injections (message.extra.contextInjections)
-// Shown in the roleplay Agents menu — survives clearing thought bubbles.
-// ──────────────────────────────────────────────
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, RefreshCw, Save } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { Check, ChevronDown, ChevronRight, RefreshCw, Save } from "lucide-react";
 import { BUILT_IN_AGENTS } from "../../../../engine/contracts/types/agent";
 import type { Message } from "../../../../engine/contracts/types/chat";
-import { cn } from "../../../../shared/lib/utils";
-import { chatKeys, useUpdateMessageExtra } from "../../../catalog/chats";
-import { useGenerate } from "../../../runtime/generation/index";
 import { HelpTooltip } from "../../../../shared/components/ui/HelpTooltip";
-import type { AgentConfigRow } from "../../../catalog/agents";
+import { cn } from "../../../../shared/lib/utils";
+import type { AgentConfigRow } from "../../../catalog/agents/index";
+import { chatKeys, useUpdateMessageExtra } from "../../../catalog/chats/index";
+import { useGenerate } from "../../../runtime/generation/index";
 
-const CACHED_INJECTIONS_HELP =
-  "Troubleshooting view for text that custom or specialist agents added before the current reply. Edits and re-runs are only used if you regenerate this same assistant message. Re-runs use the original transcript slice and tracker snapshot, not newer chat.";
-const NON_REROLLABLE_INJECTION_AGENTS = new Set(["knowledge-retrieval", "knowledge-router"]);
-const RETIRED_NARRATIVE_INJECTION_AGENTS = new Set([
-  "narrative-craft",
-  "prose-guardian",
-  "director",
-  "secret-plot-driver",
-]);
+interface VisibleContextInjection {
+  agentType: string;
+  agentName?: string;
+  text: string;
+}
 
-const INJECTION_LABEL: Record<string, string> = Object.fromEntries(BUILT_IN_AGENTS.map((a) => [a.id, a.name]));
+const RETIRED_INJECTION_AGENT_TYPES = new Set(["narrative-craft", "prose-guardian", "director", "secret-plot-driver"]);
 
-function parseExtra(raw: Message["extra"]): Record<string, unknown> {
-  if (typeof raw === "string") {
+const NON_RERUNNABLE_INJECTION_TYPES = new Set(["knowledge-retrieval", "knowledge-router"]);
+
+function parseMessageExtra(extra: unknown): Record<string, unknown> | null {
+  if (!extra) return null;
+  if (typeof extra === "string") {
     try {
-      return JSON.parse(raw) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(extra);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
     } catch {
-      return {};
+      return null;
     }
   }
-  if (raw && typeof raw === "object") return raw as unknown as Record<string, unknown>;
-  return {};
+  return typeof extra === "object" && !Array.isArray(extra) ? (extra as Record<string, unknown>) : null;
 }
 
-function findLastAssistant(messages: Message[] | undefined): Message | null {
-  if (!messages?.length) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === "assistant") return messages[i]!;
-  }
-  return null;
-}
-
-function agentLabel(agentType: string, agentName?: string): string {
-  return agentName?.trim() || INJECTION_LABEL[agentType] || agentType;
-}
-
-type CachedInjection = { agentType: string; agentName?: string; text: string };
-
-function normalizeContextInjections(raw: unknown): CachedInjection[] {
+export function normalizeVisibleContextInjections(raw: unknown): VisibleContextInjection[] {
   if (!Array.isArray(raw)) return [];
-  const normalized: CachedInjection[] = [];
-  for (const entry of raw) {
-    if (typeof entry === "string") continue;
-    if (!entry || typeof entry !== "object") continue;
-    const candidate = entry as { agentType?: unknown; agentName?: unknown; text?: unknown };
-    if (typeof candidate.agentType !== "string" || typeof candidate.text !== "string") continue;
-    normalized.push({
-      agentType: candidate.agentType,
-      agentName: typeof candidate.agentName === "string" ? candidate.agentName : undefined,
-      text: candidate.text,
+  const result: VisibleContextInjection[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.agentType !== "string" || typeof record.text !== "string") continue;
+    if (RETIRED_INJECTION_AGENT_TYPES.has(record.agentType)) continue;
+    result.push({
+      agentType: record.agentType,
+      ...(typeof record.agentName === "string" ? { agentName: record.agentName } : {}),
+      text: record.text,
     });
   }
-  return normalized;
+  return result;
 }
 
-export function normalizeVisibleContextInjections(raw: unknown): CachedInjection[] {
-  return normalizeContextInjections(raw).filter((entry) => !RETIRED_NARRATIVE_INJECTION_AGENTS.has(entry.agentType));
+interface ContextInjectionPanelProps {
+  chatId: string | null;
+  messages?: Message[];
+  isAgentProcessing: boolean;
+  isGenerationBusy?: boolean;
+  agentConfigs?: AgentConfigRow[];
+  enabledAgentTypes?: Set<string>;
 }
 
 export function ContextInjectionPanel({
@@ -77,215 +65,244 @@ export function ContextInjectionPanel({
   messages,
   isAgentProcessing,
   isGenerationBusy = isAgentProcessing,
-}: {
-  chatId: string | null;
-  messages: Message[] | undefined;
-  isAgentProcessing: boolean;
-  isGenerationBusy?: boolean;
-  agentConfigs?: AgentConfigRow[];
-  enabledAgentTypes?: Set<string>;
-}) {
-  const qc = useQueryClient();
+  agentConfigs,
+  enabledAgentTypes: _enabledAgentTypes,
+}: ContextInjectionPanelProps) {
+  const queryClient = useQueryClient();
   const { retryAgents } = useGenerate();
   const updateExtra = useUpdateMessageExtra(chatId);
+
   const [open, setOpen] = useState(true);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [rerollingType, setRerollingType] = useState<string | null>(null);
-  const [savingType, setSavingType] = useState<string | null>(null);
+  const [rerunningType, setRerunningType] = useState<string | null>(null);
   const [savedType, setSavedType] = useState<string | null>(null);
-  /** When true, the textarea for that agent is visible */
-  const [expandedInjections, setExpandedInjections] = useState<Record<string, boolean>>({});
+  const savedTimerRef = useRef<number | null>(null);
 
-  const target = useMemo(() => findLastAssistant(messages), [messages]);
-  const parsedExtra = useMemo(() => (target ? parseExtra(target.extra) : {}), [target]);
-  const injections = useMemo(
-    () => normalizeVisibleContextInjections(parsedExtra.contextInjections),
-    [parsedExtra.contextInjections],
-  );
-
-  useEffect(() => {
-    const next: Record<string, string> = {};
-    for (const inj of injections) {
-      next[inj.agentType] = inj.text ?? "";
+  const target = useMemo(() => {
+    if (!messages) return null;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === "assistant") {
+        return messages[index]!;
+      }
     }
-    setDrafts(next);
-  }, [target?.id, injections]);
+    return null;
+  }, [messages]);
+
+  const injections = useMemo(() => {
+    if (!target) return [];
+    const parsedExtra = parseMessageExtra(target.extra);
+    return normalizeVisibleContextInjections(parsedExtra?.contextInjections);
+  }, [target]);
 
   useEffect(() => {
-    setExpandedInjections({});
+    setExpanded({});
   }, [target?.id]);
 
-  const handleSaveOne = useCallback(
-    (agentType: string) => {
-      const text = drafts[agentType] ?? "";
-      const list = injections.map((inj) =>
-        inj.agentType === agentType ? { agentType, agentName: inj.agentName, text } : { ...inj },
-      );
-      if (!target || !chatId) return;
-      setSavingType(agentType);
-      setSavedType(null);
-      updateExtra.mutate(
-        { messageId: target.id, extra: { contextInjections: list } },
-        {
-          onSuccess: () => setSavedType(agentType),
-          onSettled: () => setSavingType(null),
-        },
-      );
-    },
-    [chatId, drafts, injections, target, updateExtra],
-  );
+  useEffect(() => {
+    setDrafts(Object.fromEntries(injections.map((entry) => [entry.agentType, entry.text])));
+  }, [injections, target?.id]);
 
-  const handleReroll = useCallback(
-    async (agentType: string) => {
-      if (!chatId || !target || isGenerationBusy || rerollingType) return;
-      setRerollingType(agentType);
-      try {
-        await retryAgents(chatId, [agentType], { forMessageId: target.id });
-        await qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
-      } finally {
-        setRerollingType(null);
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
       }
-    },
-    [chatId, target, isGenerationBusy, qc, rerollingType, retryAgents],
-  );
+    };
+  }, []);
 
   if (!chatId) return null;
 
+  const resolveLabel = (entry: VisibleContextInjection): string => {
+    const explicit = entry.agentName?.trim();
+    if (explicit) return explicit;
+    const configured = agentConfigs?.find((config) => config.type === entry.agentType)?.name?.trim();
+    if (configured) return configured;
+    const builtIn = BUILT_IN_AGENTS.find((agent) => agent.id === entry.agentType)?.name;
+    if (builtIn) return builtIn;
+    return entry.agentType;
+  };
+
+  const handleRerun = async (agentType: string) => {
+    if (!target || isGenerationBusy || rerunningType !== null) return;
+    setRerunningType(agentType);
+    try {
+      await retryAgents(chatId, [agentType], { forMessageId: target.id });
+      await queryClient.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
+    } finally {
+      setRerunningType(null);
+    }
+  };
+
+  const handleSave = (agentType: string) => {
+    if (!target) return;
+    const nextList = injections.map((entry) =>
+      entry.agentType === agentType ? { ...entry, text: drafts[agentType] ?? entry.text } : entry,
+    );
+    updateExtra.mutate(
+      {
+        messageId: target.id,
+        extra: { contextInjections: nextList },
+      },
+      {
+        onSuccess: () => {
+          if (savedTimerRef.current !== null) {
+            window.clearTimeout(savedTimerRef.current);
+          }
+          setSavedType(agentType);
+          savedTimerRef.current = window.setTimeout(() => {
+            setSavedType(null);
+            savedTimerRef.current = null;
+          }, 1500);
+        },
+      },
+    );
+  };
+
   return (
-    <div className="bg-[var(--popover)]/35 text-[var(--popover-foreground)]">
-      <div className="flex w-full items-center gap-1.5 px-2 py-1.5 text-[0.625rem]">
+    <div className="border-b border-[var(--border)] px-2.5 py-2">
+      <div className="flex items-center justify-between gap-1.5">
         <button
           type="button"
-          onClick={() => setOpen((o) => !o)}
-          className="group flex min-h-6 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-[var(--accent)]/45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)] max-md:min-h-7"
+          onClick={() => setOpen((current) => !current)}
           aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-1 text-left text-[0.625rem] font-semibold text-[var(--popover-foreground)]/85 transition-colors hover:text-[var(--popover-foreground)]"
         >
-          <ChevronDown
-            size="0.75rem"
-            className={cn("shrink-0 text-[var(--primary)] transition-transform", open && "rotate-180")}
-          />
-          <span className="min-w-0 truncate font-semibold text-[var(--popover-foreground)]/75 group-hover:text-[var(--popover-foreground)]">
-            Cached prompt injections
-          </span>
-        </button>
-        <span className="flex shrink-0 items-center gap-1.5">
-          <HelpTooltip
-            text={CACHED_INJECTIONS_HELP}
-            wide
-            side="left"
-            size="0.75rem"
-            className="text-[var(--muted-foreground)]"
-          />
+          {open ? (
+            <ChevronDown size="0.75rem" className="shrink-0 text-[var(--muted-foreground)]" aria-hidden="true" />
+          ) : (
+            <ChevronRight size="0.75rem" className="shrink-0 text-[var(--muted-foreground)]" aria-hidden="true" />
+          )}
+          <span className="truncate">Cached prompt injections</span>
           {injections.length > 0 && (
-            <span className="rounded-full bg-[var(--primary)]/15 px-1.5 py-px text-[0.5625rem] font-semibold text-[var(--primary)] ring-1 ring-[var(--primary)]/25">
+            <span className="rounded-full bg-[var(--secondary)] px-1.5 py-0.5 text-[0.5625rem] font-semibold leading-none text-[var(--muted-foreground)]">
               {injections.length}
             </span>
           )}
-        </span>
+        </button>
+
+        <HelpTooltip
+          side="left"
+          wide
+          text="Specialist agent notes cached on the latest assistant message and injected into the next prompt. Expand any entry to edit or re-run it."
+        />
       </div>
+
       {open && (
-        <div className="border-t border-[var(--border)] px-2 pb-2 pt-1.5">
-          {!target && (
-            <p className="py-2 text-center text-[0.625rem] text-[var(--muted-foreground)]">
+        <div className="mt-2 space-y-1.5">
+          {!target ? (
+            <p className="py-1.5 text-center text-[0.625rem] text-[var(--muted-foreground)]">
               No assistant message loaded yet.
             </p>
-          )}
-          {target && injections.length === 0 && (
-            <p className="rounded-lg border border-[var(--border)] bg-[var(--secondary)]/35 px-3 py-2 text-center text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+          ) : injections.length === 0 ? (
+            <p className="py-1.5 text-center text-[0.625rem] text-[var(--muted-foreground)]">
               No cached injections on this assistant message yet.
             </p>
-          )}
-          {target &&
-            injections.map((inj) => {
-              const expanded = !!expandedInjections[inj.agentType];
-              const canReroll = !NON_REROLLABLE_INJECTION_AGENTS.has(inj.agentType);
-              const dirty = (drafts[inj.agentType] ?? "") !== (inj.text ?? "");
-              const saving = savingType === inj.agentType && updateExtra.isPending;
-              const saved = savedType === inj.agentType && !dirty && !saving;
-              const rerollBusy = isGenerationBusy || rerollingType === inj.agentType;
+          ) : (
+            injections.map((entry) => {
+              const label = resolveLabel(entry);
+              const draft = drafts[entry.agentType] ?? entry.text;
+              const isDirty = draft !== entry.text;
+              const isExpanded = Boolean(expanded[entry.agentType]);
+              const canRerun = !NON_RERUNNABLE_INJECTION_TYPES.has(entry.agentType);
+              const isRerunning = rerunningType === entry.agentType;
+              const isSaved = savedType === entry.agentType;
+
               return (
                 <div
-                  key={inj.agentType}
-                  className="mb-1 overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--card)]/55 last:mb-0"
+                  key={entry.agentType}
+                  className="rounded-lg border border-[var(--border)] bg-[var(--card)]/55 p-1.5"
                 >
-                  <div className="flex items-center gap-1.5 px-2 py-1.5">
+                  <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => setExpandedInjections((m) => ({ ...m, [inj.agentType]: !m[inj.agentType] }))}
-                      className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
-                      title={expanded ? "Collapse output" : "Expand output"}
-                      aria-expanded={expanded}
+                      onClick={() =>
+                        setExpanded((prev) => ({
+                          ...prev,
+                          [entry.agentType]: !prev[entry.agentType],
+                        }))
+                      }
+                      aria-expanded={isExpanded}
+                      className="flex min-w-0 flex-1 items-center gap-1 text-left text-[0.625rem] font-medium text-[var(--popover-foreground)]"
                     >
-                      <ChevronDown
-                        size="0.75rem"
-                        className={cn(
-                          "shrink-0 text-[var(--primary)] transition-transform",
-                          expanded ? "rotate-180" : "-rotate-90",
-                        )}
-                      />
-                      <span className="truncate text-[0.625rem] font-semibold text-[var(--popover-foreground)]">
-                        {agentLabel(inj.agentType, inj.agentName)}
-                      </span>
-                      {dirty && (
-                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]" title="Unsaved edit" />
+                      {isExpanded ? (
+                        <ChevronDown
+                          size="0.6875rem"
+                          className="shrink-0 text-[var(--muted-foreground)]"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ChevronRight
+                          size="0.6875rem"
+                          className="shrink-0 text-[var(--muted-foreground)]"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="truncate">{label}</span>
+                      {isDirty && (
+                        <span
+                          title="Unsaved changes"
+                          aria-label="Unsaved changes"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
+                        />
                       )}
                     </button>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {canReroll && (
-                        <button
-                          type="button"
-                          disabled={isGenerationBusy || !!rerollingType || updateExtra.isPending}
-                          onClick={() => handleReroll(inj.agentType)}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]/55 hover:text-[var(--accent-foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)] disabled:opacity-40 max-md:h-7 max-md:w-7"
-                          title={`Re-run ${agentLabel(inj.agentType, inj.agentName)} injection`}
-                          aria-label={`Re-run ${agentLabel(inj.agentType, inj.agentName)} injection`}
-                        >
-                          <RefreshCw size="0.625rem" className={cn(rerollBusy && "animate-spin")} />
-                        </button>
-                      )}
+
+                    {canRerun && (
                       <button
                         type="button"
-                        disabled={updateExtra.isPending || isAgentProcessing}
-                        onClick={() => handleSaveOne(inj.agentType)}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)] disabled:opacity-40 max-md:h-7 max-md:w-7"
-                        title={
-                          saved
-                            ? `${agentLabel(inj.agentType, inj.agentName)} injection saved`
-                            : `Save ${agentLabel(inj.agentType, inj.agentName)} injection`
-                        }
-                        aria-label={
-                          saved
-                            ? `${agentLabel(inj.agentType, inj.agentName)} injection saved`
-                            : `Save ${agentLabel(inj.agentType, inj.agentName)} injection`
-                        }
+                        onClick={() => void handleRerun(entry.agentType)}
+                        disabled={isGenerationBusy || rerunningType !== null}
+                        title={`Re-run ${label}`}
+                        aria-label={`Re-run ${label}`}
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40"
                       >
-                        {saved ? (
-                          <Check size="0.625rem" />
-                        ) : (
-                          <Save size="0.625rem" className={saving ? "animate-pulse" : ""} />
-                        )}
+                        <RefreshCw size="0.625rem" className={cn(isRerunning && "animate-spin")} aria-hidden="true" />
                       </button>
-                    </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleSave(entry.agentType)}
+                      disabled={updateExtra.isPending}
+                      title={`Save ${label}`}
+                      aria-label={`Save ${label}`}
+                      className={cn(
+                        "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors disabled:opacity-40",
+                        isSaved
+                          ? "text-emerald-400"
+                          : isDirty
+                            ? "text-[var(--primary)] hover:bg-[var(--primary)]/15"
+                            : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+                      )}
+                    >
+                      {isSaved ? (
+                        <Check size="0.625rem" aria-hidden="true" />
+                      ) : (
+                        <Save size="0.625rem" aria-hidden="true" />
+                      )}
+                    </button>
                   </div>
-                  {expanded && (
-                    <div className="border-t border-[var(--border)] px-1.5 pb-1.5">
-                      <textarea
-                        value={drafts[inj.agentType] ?? ""}
-                        onChange={(e) =>
-                          setDrafts((d) => ({
-                            ...d,
-                            [inj.agentType]: e.target.value,
-                          }))
-                        }
-                        rows={4}
-                        className="mt-1.5 min-h-24 w-full resize-y rounded-md border border-[var(--input)] bg-[var(--secondary)]/45 px-2 py-1.5 font-mono text-[0.625rem] leading-relaxed text-[var(--foreground)] outline-none transition-colors placeholder:text-[var(--muted-foreground)] focus:border-[var(--ring)] focus:ring-1 focus:ring-[var(--ring)]"
-                        spellCheck={false}
-                      />
-                    </div>
+
+                  {isExpanded && (
+                    <textarea
+                      rows={4}
+                      spellCheck={false}
+                      value={draft}
+                      onChange={(event) =>
+                        setDrafts((prev) => ({
+                          ...prev,
+                          [entry.agentType]: event.target.value,
+                        }))
+                      }
+                      aria-label={`${label} cached injection`}
+                      className="mt-1.5 w-full resize-y rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 font-mono text-[0.625rem] leading-relaxed text-[var(--foreground)] outline-none focus:border-[var(--primary)]/60"
+                    />
                   )}
                 </div>
               );
-            })}
+            })
+          )}
         </div>
       )}
     </div>
