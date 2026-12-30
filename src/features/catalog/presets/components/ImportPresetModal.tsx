@@ -1,68 +1,70 @@
-// ──────────────────────────────────────────────
-// Modal: Import Preset (JSON)
-// ──────────────────────────────────────────────
-import { useState, useRef } from "react";
-import { Modal } from "../../../../shared/components/ui/Modal";
-import { Download, FileJson, CheckCircle, XCircle, Loader2 } from "lucide-react";
+import { useRef, useState, type DragEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { CheckCircle, Download, FileJson, Loader2, XCircle } from "lucide-react";
 import { importApi } from "../../../../shared/api/import-api";
+import { Modal } from "../../../../shared/components/ui/Modal";
 
-interface Props {
+interface ImportPresetModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-export function ImportPresetModal({ open, onClose }: Props) {
-  const fileRef = useRef<HTMLInputElement>(null);
+interface ImportFileResult {
+  filename: string;
+  success: boolean;
+  message: string;
+}
+
+export function ImportPresetModal({ open, onClose }: ImportPresetModalProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<"idle" | "loading" | "done">("idle");
-  const [results, setResults] = useState<Array<{ filename: string; success: boolean; message: string }>>([]);
+  const [results, setResults] = useState<ImportFileResult[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const qc = useQueryClient();
+
+  const reset = () => {
+    setStatus("idle");
+    setResults([]);
+    setDragOver(false);
+  };
+
+  const handleClose = () => {
+    reset();
+    onClose();
+  };
 
   const handleFiles = async (files: File[]) => {
     if (files.length === 0) return;
     setStatus("loading");
     setResults([]);
 
-    const nextResults: Array<{ filename: string; success: boolean; message: string }> = [];
-
+    const nextResults: ImportFileResult[] = [];
     for (const file of files) {
       try {
         const text = await file.text();
-        const json = JSON.parse(text);
+        const json = JSON.parse(text) as Record<string, unknown>;
+        const isMarinaraEnvelope =
+          json.version === 1 && typeof json.type === "string" && json.type.startsWith("marinara_");
+        const timestampOverrides = {
+          createdAt: file.lastModified,
+          updatedAt: file.lastModified,
+        };
 
-        // Detect Marinara native export format vs SillyTavern format.
-        // Accept any `marinara_*` envelope so unsupported types (e.g.
-        // `marinara_chat_preset`, `marinara_memory_recall`) route to the
-        // Marinara importer and surface a clear "Unknown Marinara import type"
-        // error instead of falling through to the permissive ST importer,
-        // which would silently create an empty preset.
-        const isMarinara =
-          json.version === 1 && typeof json.type === "string" && (json.type as string).startsWith("marinara_");
-        const payload = isMarinara
-          ? {
+        const response = isMarinaraEnvelope
+          ? await importApi.marinara<{ success: boolean; error?: string }>({
               ...json,
-              timestampOverrides: {
-                createdAt: file.lastModified,
-                updatedAt: file.lastModified,
-              },
-            }
-          : {
+              timestampOverrides,
+            })
+          : await importApi.stPreset<{ success: boolean; error?: string }>({
               ...json,
               __filename: file.name.replace(/\.json$/i, ""),
-              timestampOverrides: {
-                createdAt: file.lastModified,
-                updatedAt: file.lastModified,
-              },
-            };
+              timestampOverrides,
+            });
 
-        const data = isMarinara
-          ? await importApi.marinara<{ success: boolean; error?: string }>(payload)
-          : await importApi.stPreset<{ success: boolean; error?: string }>(payload);
         nextResults.push({
           filename: file.name,
-          success: data.success,
-          message: data.success ? "Imported preset" : (data.error ?? "Import failed"),
+          success: response.success,
+          message: response.success ? "Imported preset" : (response.error ?? "Import failed"),
         });
       } catch (error) {
         nextResults.push({
@@ -80,35 +82,26 @@ export function ImportPresetModal({ open, onClose }: Props) {
     }
   };
 
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
     setDragOver(false);
-    handleFiles(Array.from(e.dataTransfer.files));
+    void handleFiles(Array.from(event.dataTransfer.files));
   };
 
-  const reset = () => {
-    setStatus("idle");
-    setResults([]);
-  };
+  const succeededCount = results.filter((result) => result.success).length;
+  const failedCount = results.length - succeededCount;
 
   return (
-    <Modal
-      open={open}
-      onClose={() => {
-        reset();
-        onClose();
-      }}
-      title="Import Preset"
-    >
+    <Modal open={open} onClose={handleClose} title="Import Preset">
       <div className="flex flex-col gap-4">
         <div
           onDrop={handleDrop}
-          onDragOver={(e) => {
-            e.preventDefault();
+          onDragOver={(event) => {
+            event.preventDefault();
             setDragOver(true);
           }}
           onDragLeave={() => setDragOver(false)}
-          onClick={() => fileRef.current?.click()}
+          onClick={() => fileInputRef.current?.click()}
           className={`flex cursor-pointer flex-col items-center gap-3 rounded-xl border-2 border-dashed p-8 transition-all ${
             dragOver
               ? "border-[var(--primary)] bg-[var(--primary)]/10"
@@ -116,46 +109,46 @@ export function ImportPresetModal({ open, onClose }: Props) {
           }`}
         >
           <Download size="2rem" className={dragOver ? "text-[var(--primary)]" : "text-[var(--muted-foreground)]"} />
-          <p className="text-sm font-medium">Drop one or more preset files here or click to browse</p>
+          <p className="text-center text-sm font-medium">Drop one or more preset files here or click to browse</p>
           <span className="flex items-center gap-1 rounded-full bg-[var(--secondary)] px-2.5 py-1 text-xs text-[var(--muted-foreground)]">
-            <FileJson size="0.75rem" /> .json
+            <FileJson size="0.75rem" aria-hidden="true" /> .json
           </span>
         </div>
 
         <input
-          ref={fileRef}
+          ref={fileInputRef}
           type="file"
           accept=".json"
           multiple
           className="hidden"
-          onChange={(e) => {
-            handleFiles(Array.from(e.target.files ?? []));
-            e.target.value = "";
+          onChange={(event) => {
+            void handleFiles(Array.from(event.target.files ?? []));
+            event.target.value = "";
           }}
         />
 
         {status === "loading" && (
           <div className="flex items-center gap-2 rounded-lg bg-[var(--secondary)] p-3 text-xs">
-            <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" /> Importing...
+            <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" aria-hidden="true" /> Importing...
           </div>
         )}
+
         {status === "done" && results.length > 0 && (
           <div className="flex flex-col gap-2">
             <div
               className={`flex items-center gap-2 rounded-lg p-3 text-xs ${
-                results.some((result) => result.success)
+                succeededCount > 0
                   ? "bg-emerald-500/10 text-emerald-400"
                   : "bg-[var(--destructive)]/10 text-[var(--destructive)]"
               }`}
             >
-              {results.some((result) => result.success) ? <CheckCircle size="0.875rem" /> : <XCircle size="0.875rem" />}
-              {results.filter((result) => result.success).length} succeeded,{" "}
-              {results.filter((result) => !result.success).length} failed
+              {succeededCount > 0 ? <CheckCircle size="0.875rem" /> : <XCircle size="0.875rem" />}
+              {succeededCount} succeeded, {failedCount} failed
             </div>
             <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border)]">
-              {results.map((result) => (
+              {results.map((result, index) => (
                 <div
-                  key={`${result.filename}-${result.message}`}
+                  key={`${result.filename}-${index}`}
                   className="flex items-start gap-2 border-b border-[var(--border)] px-3 py-2 text-xs last:border-b-0"
                 >
                   {result.success ? (
@@ -175,10 +168,8 @@ export function ImportPresetModal({ open, onClose }: Props) {
 
         <div className="flex justify-end border-t border-[var(--border)] pt-3">
           <button
-            onClick={() => {
-              reset();
-              onClose();
-            }}
+            type="button"
+            onClick={handleClose}
             className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
           >
             Close

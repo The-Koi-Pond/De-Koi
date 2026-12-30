@@ -1,7 +1,6 @@
-import { parseAvatarCropJson, type AvatarCrop, type LegacyAvatarCrop } from "../../../../shared/lib/utils";
 import { formatTextQuotes, type QuoteFormat } from "../../../../shared/lib/dialogue-quotes";
+import { normalizeAvatarCropValue, parseAvatarCropJson, type AvatarCropValue } from "../../../../shared/lib/utils";
 import { normalizePersonaTags } from "./persona-tags";
-import { isRecord } from "../../../../engine/shared/value-readers";
 
 export interface AltDescriptionEntry {
   id: string;
@@ -10,27 +9,15 @@ export interface AltDescriptionEntry {
   active: boolean;
 }
 
-interface PersonaStatBar {
-  name: string;
-  value: number;
-  max: number;
-  color: string;
-}
-
-interface PersonaRPGAttribute {
-  name: string;
-  value: number;
-}
-
 export interface PersonaRPGStats {
   enabled: boolean;
-  attributes: PersonaRPGAttribute[];
+  attributes: Array<{ name: string; value: number }>;
   hp: { value: number; max: number };
 }
 
 export interface PersonaStatsData {
   enabled: boolean;
-  bars: PersonaStatBar[];
+  bars: Array<{ name: string; value: number; max: number; color: string }>;
   rpgStats?: PersonaRPGStats;
 }
 
@@ -45,33 +32,48 @@ export interface PersonaFormData {
   nameColor: string;
   dialogueColor: string;
   boxColor: string;
-  personaStats: PersonaStatsData | null;
+  avatarCrop: AvatarCropValue | null;
+  personaStats: PersonaStatsData;
   altDescriptions: AltDescriptionEntry[];
   tags: string[];
-  avatarCrop: AvatarCrop | LegacyAvatarCrop | null;
 }
 
-export type PersonaSavePayload = Omit<PersonaFormData, "avatarCrop"> & {
-  avatarCrop: AvatarCrop | LegacyAvatarCrop | null;
-};
-
-export interface PersonaRow {
-  id: string;
+export interface PersonaSavePayload {
   name: string;
-  comment?: string;
+  comment: string;
   description: string;
   personality: string;
   scenario: string;
   backstory: string;
   appearance: string;
-  avatarPath: string | null;
-  avatarCrop?: AvatarCrop | LegacyAvatarCrop | string | null;
-  isActive: string | boolean;
-  nameColor?: string;
-  dialogueColor?: string;
-  boxColor?: string;
-  personaStats?: PersonaStatsData | Record<string, unknown> | string;
-  altDescriptions?: AltDescriptionEntry[];
+  nameColor: string;
+  dialogueColor: string;
+  boxColor: string;
+  avatarCrop: string | null;
+  personaStats: PersonaStatsData;
+  altDescriptions: AltDescriptionEntry[];
+  tags: string[];
+}
+
+export interface PersonaRow {
+  id: string;
+  name?: string | null;
+  comment?: string | null;
+  description?: string | null;
+  personality?: string | null;
+  scenario?: string | null;
+  backstory?: string | null;
+  appearance?: string | null;
+  avatarPath?: string | null;
+  avatarFilePath?: string | null;
+  avatarFilename?: string | null;
+  avatarCrop?: unknown;
+  isActive?: boolean | string | null;
+  nameColor?: string | null;
+  dialogueColor?: string | null;
+  boxColor?: string | null;
+  personaStats?: unknown;
+  altDescriptions?: unknown;
   tags?: unknown;
 }
 
@@ -99,29 +101,17 @@ export const DEFAULT_PERSONA_STATS: PersonaStatsData = {
   rpgStats: DEFAULT_RPG_STATS,
 };
 
-function formatPersonaSavePayloadText(value: string, quoteFormat: QuoteFormat): string {
-  return formatTextQuotes(value, quoteFormat);
+function asString(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
-function formatAltDescriptionsForSave(
-  altDescriptions: AltDescriptionEntry[],
-  quoteFormat: QuoteFormat,
-): AltDescriptionEntry[] {
-  return altDescriptions.map((entry) => ({
-    ...entry,
-    content: formatPersonaSavePayloadText(entry.content, quoteFormat),
-  }));
-}
-
-function parseAvatarCropValue(value: PersonaRow["avatarCrop"]): AvatarCrop | LegacyAvatarCrop | null {
-  if (!value) return null;
-  if (typeof value === "string") return parseAvatarCropJson(value);
-  return parseAvatarCropJson(JSON.stringify(value));
+function asFiniteNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
 function cloneDefaultRpgStats(): PersonaRPGStats {
   return {
-    ...DEFAULT_RPG_STATS,
+    enabled: DEFAULT_RPG_STATS.enabled,
     attributes: DEFAULT_RPG_STATS.attributes.map((attribute) => ({ ...attribute })),
     hp: { ...DEFAULT_RPG_STATS.hp },
   };
@@ -129,75 +119,134 @@ function cloneDefaultRpgStats(): PersonaRPGStats {
 
 function cloneDefaultPersonaStats(): PersonaStatsData {
   return {
-    ...DEFAULT_PERSONA_STATS,
+    enabled: DEFAULT_PERSONA_STATS.enabled,
     bars: DEFAULT_PERSONA_STATS.bars.map((bar) => ({ ...bar })),
     rpgStats: cloneDefaultRpgStats(),
   };
 }
 
-function parsePersonaStatsValue(value: PersonaRow["personaStats"]): PersonaStatsData | null {
-  if (value == null) return null;
-
-  let parsed: unknown = value;
-  if (typeof value === "string") {
-    try {
-      parsed = JSON.parse(value);
-    } catch {
-      return cloneDefaultPersonaStats();
-    }
+function parseJsonValue(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
   }
+}
 
-  if (!isRecord(parsed)) {
-    return cloneDefaultPersonaStats();
+function parseRpgStats(raw: unknown): PersonaRPGStats {
+  const defaults = cloneDefaultRpgStats();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaults;
   }
+  const record = raw as Record<string, unknown>;
+  const rawHp =
+    record.hp && typeof record.hp === "object" && !Array.isArray(record.hp)
+      ? (record.hp as Record<string, unknown>)
+      : null;
 
-  const next = cloneDefaultPersonaStats();
-  const rpgStats = isRecord(parsed.rpgStats) ? parsed.rpgStats : null;
+  const attributes = Array.isArray(record.attributes)
+    ? record.attributes
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+        .map((item) => ({
+          name: asString(item.name),
+          value: asFiniteNumber(item.value, 10),
+        }))
+    : defaults.attributes;
 
   return {
-    enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : next.enabled,
-    bars: Array.isArray(parsed.bars) ? (parsed.bars as PersonaStatBar[]) : next.bars,
-    rpgStats: {
-      enabled: rpgStats && typeof rpgStats.enabled === "boolean" ? rpgStats.enabled : (next.rpgStats?.enabled ?? false),
-      attributes:
-        rpgStats && Array.isArray(rpgStats.attributes)
-          ? (rpgStats.attributes as PersonaRPGAttribute[])
-          : (next.rpgStats?.attributes ?? []),
-      hp: isRecord(rpgStats?.hp)
-        ? { ...(next.rpgStats?.hp ?? DEFAULT_RPG_STATS.hp), ...rpgStats.hp }
-        : (next.rpgStats?.hp ?? { ...DEFAULT_RPG_STATS.hp }),
+    enabled: record.enabled === true,
+    attributes,
+    hp: {
+      value: asFiniteNumber(rawHp?.value, defaults.hp.value),
+      max: Math.max(1, asFiniteNumber(rawHp?.max, defaults.hp.max)),
     },
   };
 }
 
+function parsePersonaStats(raw: unknown): PersonaStatsData {
+  const defaults = cloneDefaultPersonaStats();
+  const parsed = parseJsonValue(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return defaults;
+  }
+  const record = parsed as Record<string, unknown>;
+  const bars = Array.isArray(record.bars)
+    ? record.bars
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+        .map((item) => ({
+          name: asString(item.name),
+          value: asFiniteNumber(item.value, 100),
+          max: Math.max(1, asFiniteNumber(item.max, 100)),
+          color: asString(item.color) || "#8b5cf6",
+        }))
+    : defaults.bars;
+
+  return {
+    enabled: record.enabled === true,
+    bars,
+    rpgStats: parseRpgStats(record.rpgStats),
+  };
+}
+
+function parseAltDescriptions(raw: unknown): AltDescriptionEntry[] {
+  const parsed = parseJsonValue(raw);
+  if (!Array.isArray(parsed)) return [];
+
+  return parsed
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item, index) => ({
+      id: asString(item.id) || `alt-${index}`,
+      label: asString(item.label),
+      content: asString(item.content),
+      active: item.active !== false,
+    }));
+}
+
+function parseAvatarCrop(raw: unknown): AvatarCropValue | null {
+  if (typeof raw === "string") return parseAvatarCropJson(raw);
+  return normalizeAvatarCropValue(raw);
+}
+
 export function buildPersonaFormData(persona: PersonaRow): PersonaFormData {
   return {
-    name: persona.name,
-    comment: persona.comment ?? "",
-    description: persona.description,
-    personality: persona.personality ?? "",
-    scenario: persona.scenario ?? "",
-    backstory: persona.backstory ?? "",
-    appearance: persona.appearance ?? "",
-    nameColor: persona.nameColor ?? "",
-    dialogueColor: persona.dialogueColor ?? "",
-    boxColor: persona.boxColor ?? "",
-    personaStats: parsePersonaStatsValue(persona.personaStats),
-    altDescriptions: Array.isArray(persona.altDescriptions) ? persona.altDescriptions : [],
+    name: asString(persona.name),
+    comment: asString(persona.comment),
+    description: asString(persona.description),
+    personality: asString(persona.personality),
+    scenario: asString(persona.scenario),
+    backstory: asString(persona.backstory),
+    appearance: asString(persona.appearance),
+    nameColor: asString(persona.nameColor),
+    dialogueColor: asString(persona.dialogueColor),
+    boxColor: asString(persona.boxColor),
+    avatarCrop: parseAvatarCrop(persona.avatarCrop),
+    personaStats: parsePersonaStats(persona.personaStats),
+    altDescriptions: parseAltDescriptions(persona.altDescriptions),
     tags: normalizePersonaTags(persona.tags),
-    avatarCrop: parseAvatarCropValue(persona.avatarCrop),
   };
 }
 
 export function buildPersonaSavePayload(formData: PersonaFormData, quoteFormat: QuoteFormat): PersonaSavePayload {
   return {
-    ...formData,
-    description: formatPersonaSavePayloadText(formData.description, quoteFormat),
-    personality: formatPersonaSavePayloadText(formData.personality, quoteFormat),
-    scenario: formatPersonaSavePayloadText(formData.scenario, quoteFormat),
-    backstory: formatPersonaSavePayloadText(formData.backstory, quoteFormat),
-    appearance: formatPersonaSavePayloadText(formData.appearance, quoteFormat),
-    altDescriptions: formatAltDescriptionsForSave(formData.altDescriptions, quoteFormat),
-    avatarCrop: formData.avatarCrop ?? null,
+    name: formData.name,
+    comment: formData.comment,
+    description: formatTextQuotes(formData.description, quoteFormat),
+    personality: formatTextQuotes(formData.personality, quoteFormat),
+    scenario: formatTextQuotes(formData.scenario, quoteFormat),
+    backstory: formatTextQuotes(formData.backstory, quoteFormat),
+    appearance: formatTextQuotes(formData.appearance, quoteFormat),
+    nameColor: formData.nameColor,
+    dialogueColor: formData.dialogueColor,
+    boxColor: formData.boxColor,
+    avatarCrop: formData.avatarCrop ? JSON.stringify(formData.avatarCrop) : null,
+    personaStats: formData.personaStats,
+    altDescriptions: formData.altDescriptions.map((entry) => ({
+      ...entry,
+      content: formatTextQuotes(entry.content, quoteFormat),
+    })),
+    tags: normalizePersonaTags(formData.tags),
   };
 }

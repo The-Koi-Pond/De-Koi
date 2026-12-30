@@ -1,29 +1,40 @@
-// ──────────────────────────────────────────────
-// Panel: User Personas
-// ──────────────────────────────────────────────
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ChangeEvent,
-  type DragEvent,
-  type MouseEvent,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { User } from "lucide-react";
 import { toast } from "sonner";
 
 import { exportApi } from "../../../../../shared/api/export-api";
 import { ExportFormatDialog, type ExportFormatChoice } from "../../../../../shared/components/ui/ExportFormatDialog";
 import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { cn } from "../../../../../shared/lib/utils";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { toastExportError, triggerDownloadWithToast } from "../../../../shared/lib/export-feedback";
+import { CatalogActionBar } from "../../../components/CatalogPanelControls";
 import {
   applyGroupMembershipChangesWithRollback,
   buildGroupMembershipMoveChanges,
   GroupMembershipRollbackError,
 } from "../../../lib/group-membership-move";
+import {
+  NO_TAG_FILTERS,
+  cycleTagFilter,
+  hasTagFilters,
+  keepExistingTagFilters,
+  withoutTagFilter,
+  type TagFilters,
+} from "../../../lib/tag-filters";
+import {
+  useActivatePersona,
+  useCreatePersonaGroup,
+  useDeletePersona,
+  useDeletePersonaGroup,
+  useDuplicatePersona,
+  usePersonaGroups,
+  usePersonaSummaries,
+  useUpdatePersona,
+  useUpdatePersonaGroup,
+  useUploadPersonaAvatar,
+} from "../../hooks/use-personas";
 import {
   buildPersonaMap,
   filterPersonas,
@@ -37,69 +48,74 @@ import {
   type PersonaPanelRow,
   type SortOption,
 } from "../../lib/personas-panel-model";
-import {
-  useActivatePersona,
-  useCreatePersonaGroup,
-  useDeletePersona,
-  useDeletePersonaGroup,
-  useDuplicatePersona,
-  usePersonaGroups,
-  usePersonaSummaries,
-  useUpdatePersona,
-  useUpdatePersonaGroup,
-  useUploadPersonaAvatar,
-} from "../../hooks/use-personas";
 import { PersonaGroupsSection, type PersonaGroupDropTarget } from "./PersonaGroupsSection";
 import { PersonaListItem } from "./PersonaListItem";
 import { PersonasFilterBar } from "./PersonasFilterBar";
-import { CatalogActionBar } from "../../../components/CatalogPanelControls";
-import {
-  NO_TAG_FILTERS,
-  cycleTagFilter,
-  keepExistingTagFilters,
-  withoutTagFilter,
-  type TagFilters,
-} from "../../../lib/tag-filters";
 import { PersonasSelectionToolbar } from "./PersonasSelectionToolbar";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
 
 const PERSONA_GROUP_DRAG_MIME = "application/x-de-koi-persona-id";
 
 type PersonaDragSource = { kind: "list" } | { kind: "group"; groupId: string | null };
 
-function samePersonaGroupDropTarget(left: PersonaGroupDropTarget | null, right: PersonaGroupDropTarget): boolean {
-  if (!left) return false;
-  if (left.kind !== right.kind) return false;
+function sameDropTarget(left: PersonaGroupDropTarget | null, right: PersonaGroupDropTarget): boolean {
+  if (!left || left.kind !== right.kind) return false;
   if (left.kind === "root") return true;
   return right.kind === "group" && left.groupId === right.groupId;
 }
 
+function extractImageExtension(filename: string): string {
+  const parts = filename.split(".");
+  if (parts.length < 2) return "png";
+  const ext = parts[parts.length - 1]?.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return ext || "png";
+}
+
+function normalizePersonaPanelRow(raw: Record<string, unknown>): PersonaPanelRow {
+  const activeValue = raw.isActive ?? raw.active ?? false;
+  return {
+    id: typeof raw.id === "string" ? raw.id : "",
+    name: typeof raw.name === "string" ? raw.name : "",
+    comment: typeof raw.comment === "string" ? raw.comment : undefined,
+    description: typeof raw.description === "string" ? raw.description : undefined,
+    personality: typeof raw.personality === "string" ? raw.personality : undefined,
+    scenario: typeof raw.scenario === "string" ? raw.scenario : undefined,
+    backstory: typeof raw.backstory === "string" ? raw.backstory : undefined,
+    appearance: typeof raw.appearance === "string" ? raw.appearance : undefined,
+    avatarPath: typeof raw.avatarPath === "string" ? raw.avatarPath : null,
+    avatarFilePath: typeof raw.avatarFilePath === "string" ? raw.avatarFilePath : null,
+    avatarFilename: typeof raw.avatarFilename === "string" ? raw.avatarFilename : null,
+    avatarCrop: raw.avatarCrop,
+    isActive: typeof activeValue === "boolean" || typeof activeValue === "string" ? activeValue : false,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : undefined,
+    tags: raw.tags,
+  };
+}
+
 export function PersonasPanel() {
-  const { data: personas, isLoading } = usePersonaSummaries();
+  const openModal = useUIStore((state) => state.openModal);
+  const openPersonaDetail = useUIStore((state) => state.openPersonaDetail);
+
+  const { data: personasRaw, isLoading, isError, refetch } = usePersonaSummaries();
+  const { data: personaGroupsRaw } = usePersonaGroups();
+  const updatePersona = useUpdatePersona();
   const deletePersona = useDeletePersona();
   const duplicatePersona = useDuplicatePersona();
-  const updatePersona = useUpdatePersona();
   const activatePersona = useActivatePersona();
   const uploadAvatar = useUploadPersonaAvatar();
-  const { data: personaGroupsRaw } = usePersonaGroups();
-  const createPGroup = useCreatePersonaGroup();
-  const updatePGroup = useUpdatePersonaGroup();
-  const deletePGroup = useDeletePersonaGroup();
-  const openPersonaDetail = useUIStore((state) => state.openPersonaDetail);
-  const openModal = useUIStore((state) => state.openModal);
+  const createGroup = useCreatePersonaGroup();
+  const updateGroup = useUpdatePersonaGroup();
+  const deleteGroup = useDeletePersonaGroup();
 
-  const fileRef = useRef<HTMLInputElement>(null);
-  const personaGroupMoveInFlightRef = useRef(false);
-  const [avatarTargetId, setAvatarTargetId] = useState<string | null>(null);
-  const [sort, setSort] = useState<SortOption>("name-asc");
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<SortOption>("name-asc");
   const [activeFilter, setActiveFilter] = useState<PersonaActiveFilter>("all");
   const [tagFilters, setTagFilters] = useState<TagFilters>(NO_TAG_FILTERS);
   const [tagsExpanded, setTagsExpanded] = useState(false);
+
   const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedPersonaIds, setSelectedPersonaIds] = useState<Set<string>>(new Set());
-  const [exportingSelected, setExportingSelected] = useState(false);
+  const [selectedPersonaIds, setSelectedPersonaIds] = useState<Set<string>>(() => new Set());
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportingSelected, setExportingSelected] = useState(false);
 
   const [groupsExpanded, setGroupsExpanded] = useState(true);
   const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null);
@@ -108,192 +124,360 @@ export function PersonasPanel() {
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editGroupName, setEditGroupName] = useState("");
   const [assigningToGroup, setAssigningToGroup] = useState<string | null>(null);
+  const [membershipMovePending, setMembershipMovePending] = useState(false);
+  const membershipMoveInFlightRef = useRef(false);
+
   const [draggedPersonaId, setDraggedPersonaId] = useState<string | null>(null);
   const [draggedPersonaSource, setDraggedPersonaSource] = useState<PersonaDragSource | null>(null);
   const [personaDropTarget, setPersonaDropTarget] = useState<PersonaGroupDropTarget | null>(null);
-  const [personaGroupMovePending, setPersonaGroupMovePending] = useState(false);
 
-  const handleCreate = () => {
-    openModal("create-persona");
-  };
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const avatarTargetPersonaIdRef = useRef<string | null>(null);
 
-  const handleAvatarClick = (event: MouseEvent, id: string) => {
-    event.stopPropagation();
-    setAvatarTargetId(id);
-    fileRef.current?.click();
-  };
-
-  const handleAvatarUpload = useCallback(
-    (event: ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      if (!file || !avatarTargetId) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = reader.result as string;
-        uploadAvatar.mutate({
-          id: avatarTargetId,
-          avatar: dataUrl,
-          filename: `persona-${avatarTargetId}-${Date.now()}.${file.name.split(".").pop()}`,
-        });
-      };
-      reader.readAsDataURL(file);
-      event.target.value = "";
-    },
-    [avatarTargetId, uploadAvatar],
+  const personas = useMemo<PersonaPanelRow[]>(
+    () =>
+      Array.isArray(personasRaw)
+        ? personasRaw
+            .map((entry) => normalizePersonaPanelRow(entry as unknown as Record<string, unknown>))
+            .filter((entry) => entry.id.length > 0)
+        : [],
+    [personasRaw],
   );
 
-  const rawList = useMemo(() => (personas as PersonaPanelRow[] | undefined) ?? [], [personas]);
+  const personaMap = useMemo(() => buildPersonaMap(personas), [personas]);
+  const allTags = useMemo(() => getPersonaTags(personas), [personas]);
 
-  const allTags = useMemo(() => getPersonaTags(rawList), [rawList]);
-
-  // A filter on a tag no persona has any more would quietly hide the whole list. Wait for the list to load.
   useEffect(() => {
-    if (!personas) return;
-    setTagFilters((filters) => keepExistingTagFilters(filters, allTags));
-  }, [personas, allTags]);
-
-  const handleDeleteTag = useCallback(
-    async (tag: string) => {
-      if (
-        !(await showConfirmDialog({
-          title: "Remove Tag",
-          message: `Remove tag "${tag}" from all personas?`,
-          confirmLabel: "Remove",
-          tone: "destructive",
-        }))
-      ) {
-        return;
-      }
-      try {
-        const affected = rawList.filter((persona) => parsePersonaTags(persona).includes(tag));
-        for (const persona of affected) {
-          const newTags = parsePersonaTags(persona).filter((candidate) => candidate !== tag);
-          await updatePersona.mutateAsync({ id: persona.id, tags: newTags });
-        }
-        setTagFilters((filters) => withoutTagFilter(filters, tag));
-      } catch {
-        toast.error("Couldn't remove the tag from some personas. Try again.");
-      }
-    },
-    [rawList, updatePersona],
-  );
-
-  const personaMap = useMemo(() => buildPersonaMap(rawList), [rawList]);
+    if (personasRaw === undefined) return;
+    setTagFilters((previous) => keepExistingTagFilters(previous, allTags));
+  }, [allTags, personasRaw]);
 
   const parsedGroups = useMemo(
-    () => parsePersonaGroups(personaGroupsRaw as PersonaGroupRow[] | undefined, rawList),
-    [personaGroupsRaw, rawList],
+    () => parsePersonaGroups(personaGroupsRaw as PersonaGroupRow[] | undefined, personas),
+    [personaGroupsRaw, personas],
   );
 
-  const personaGroupMembershipPending = updatePGroup.isPending || personaGroupMovePending;
+  const assigningGroup = useMemo(
+    () =>
+      assigningToGroup
+        ? (parsedGroups.find((group) => group.id === assigningToGroup && group.isSynthetic !== true) ?? null)
+        : null,
+    [assigningToGroup, parsedGroups],
+  );
+
+  const filteredPersonas = useMemo(
+    () => filterPersonas({ personas, activeFilter, search, tagFilters }),
+    [activeFilter, personas, search, tagFilters],
+  );
+
+  const sortedPersonas = useMemo(() => sortPersonas(filteredPersonas, sort), [filteredPersonas, sort]);
 
   const canDragPersonas = useMemo(
     () =>
       parsedGroups.some((group) => group.isSynthetic !== true) &&
       !selectionMode &&
       assigningToGroup === null &&
-      !personaGroupMembershipPending,
-    [assigningToGroup, parsedGroups, personaGroupMembershipPending, selectionMode],
+      !membershipMovePending &&
+      !updateGroup.isPending,
+    [assigningToGroup, membershipMovePending, parsedGroups, selectionMode, updateGroup.isPending],
   );
 
-  const handleCreateGroup = useCallback(() => {
+  const exitSelectionMode = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedPersonaIds(new Set());
+  }, []);
+
+  const handleToggleSelectionMode = useCallback(() => {
+    if (selectionMode) {
+      exitSelectionMode();
+    } else {
+      setAssigningToGroup(null);
+      setSelectionMode(true);
+    }
+  }, [exitSelectionMode, selectionMode]);
+
+  const handleToggleSelection = useCallback((personaId: string) => {
+    setSelectedPersonaIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(personaId)) next.delete(personaId);
+      else next.add(personaId);
+      return next;
+    });
+  }, []);
+
+  const handleSelectVisible = useCallback(() => {
+    setSelectedPersonaIds(new Set(sortedPersonas.map((persona) => persona.id)));
+  }, [sortedPersonas]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedPersonaIds(new Set());
+  }, []);
+
+  const handleExportSelected = useCallback(
+    async (format: ExportFormatChoice) => {
+      const ids = [...selectedPersonaIds];
+      if (ids.length === 0) return;
+      setExportDialogOpen(false);
+      setExportingSelected(true);
+      try {
+        const payload = await exportApi.personasBulk(ids, format);
+        triggerDownloadWithToast(payload, `Exported ${ids.length} persona${ids.length === 1 ? "" : "s"}.`);
+      } catch (error) {
+        toastExportError(error, "Couldn't export personas. Try again.");
+      } finally {
+        setExportingSelected(false);
+      }
+    },
+    [selectedPersonaIds],
+  );
+
+  const handleCycleTag = useCallback((tag: string) => {
+    setTagFilters((previous) => cycleTagFilter(previous, tag));
+  }, []);
+
+  const handleClearTagFilters = useCallback(() => {
+    setTagFilters(NO_TAG_FILTERS);
+  }, []);
+
+  const handleDeleteTag = useCallback(
+    async (tag: string) => {
+      const confirmed = await showConfirmDialog({
+        title: "Remove Tag",
+        message: `Remove tag "${tag}" from all personas?`,
+        confirmLabel: "Remove",
+        tone: "destructive",
+      });
+      if (!confirmed) return;
+
+      const affected = personas.filter((persona) => parsePersonaTags(persona).includes(tag));
+      if (affected.length === 0) {
+        setTagFilters((previous) => withoutTagFilter(previous, tag));
+        return;
+      }
+
+      const results = await Promise.allSettled(
+        affected.map((persona) => {
+          const remainingTags = parsePersonaTags(persona).filter((candidate) => candidate !== tag);
+          return updatePersona.mutateAsync({ id: persona.id, tags: remainingTags });
+        }),
+      );
+      const failedCount = results.filter((result) => result.status === "rejected").length;
+      const successCount = affected.length - failedCount;
+
+      if (failedCount === 0) {
+        setTagFilters((previous) => withoutTagFilter(previous, tag));
+        toast.success(`Removed tag from ${successCount} persona${successCount === 1 ? "" : "s"}.`);
+      } else if (successCount > 0) {
+        toast.warning(`Removed tag from ${successCount} of ${affected.length} personas. Try again for the rest.`);
+      } else {
+        toast.error("Couldn't remove the tag. Try again.");
+      }
+    },
+    [personas, updatePersona],
+  );
+
+  const handleTriggerAvatarUpload = useCallback((personaId: string) => {
+    avatarTargetPersonaIdRef.current = personaId;
+    avatarInputRef.current?.click();
+  }, []);
+
+  const handleAvatarFileChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      const targetId = avatarTargetPersonaIdRef.current;
+      avatarTargetPersonaIdRef.current = null;
+      if (!file || !targetId) return;
+
+      const extension = extractImageExtension(file.name);
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const dataUrl = typeof reader.result === "string" ? reader.result : null;
+        if (!dataUrl) return;
+        try {
+          await uploadAvatar.mutateAsync({
+            id: targetId,
+            avatar: dataUrl,
+            filename: `persona-${targetId}-${Date.now()}.${extension}`,
+          });
+          toast.success("Persona avatar updated.");
+        } catch (error) {
+          toast.error(toUserMessage(error, { fallback: "Couldn't upload avatar. Try again." }));
+        }
+      };
+      reader.onerror = () => {
+        toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
+      };
+      reader.readAsDataURL(file);
+    },
+    [uploadAvatar],
+  );
+
+  const handleActivatePersona = useCallback(
+    (persona: PersonaPanelRow) => {
+      activatePersona.mutate(persona.id, {
+        onError: (error) => {
+          toast.error(toUserMessage(error, { fallback: "Couldn't activate persona. Try again." }));
+        },
+      });
+    },
+    [activatePersona],
+  );
+
+  const handleDuplicatePersona = useCallback(
+    (persona: PersonaPanelRow) => {
+      duplicatePersona.mutate(persona.id, {
+        onSuccess: () => {
+          toast.success(`Duplicated "${persona.name || "persona"}"`);
+        },
+        onError: (error) => {
+          toast.error(toUserMessage(error, { fallback: "Couldn't duplicate persona. Try again." }));
+        },
+      });
+    },
+    [duplicatePersona],
+  );
+
+  const handleDeletePersona = useCallback(
+    async (persona: PersonaPanelRow) => {
+      const confirmed = await showConfirmDialog({
+        title: "Delete Persona",
+        message: `Delete "${persona.name || "this persona"}"? This cannot be undone.`,
+        confirmLabel: "Delete",
+        tone: "destructive",
+      });
+      if (!confirmed) return;
+
+      try {
+        await deletePersona.mutateAsync(persona.id);
+        setSelectedPersonaIds((previous) => {
+          if (!previous.has(persona.id)) return previous;
+          const next = new Set(previous);
+          next.delete(persona.id);
+          return next;
+        });
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't delete persona. Try again." }));
+      }
+    },
+    [deletePersona],
+  );
+
+  const handleStartCreateGroup = useCallback(() => {
+    setCreatingGroup(true);
+    setGroupsExpanded(true);
+  }, []);
+
+  const handleCancelCreateGroup = useCallback(() => {
+    setCreatingGroup(false);
+    setNewGroupName("");
+  }, []);
+
+  const handleCreateGroup = useCallback(async () => {
     const name = newGroupName.trim();
     if (!name) return;
-    createPGroup.mutate({ name, personaIds: [] });
+    const previousName = newGroupName;
     setNewGroupName("");
     setCreatingGroup(false);
-  }, [createPGroup, newGroupName]);
+    try {
+      await createGroup.mutateAsync({ name, personaIds: [] });
+    } catch (error) {
+      setNewGroupName(previousName);
+      setCreatingGroup(true);
+      toast.error(toUserMessage(error, { fallback: "Couldn't create persona folder. Try again." }));
+    }
+  }, [createGroup, newGroupName]);
 
   const handleRenameGroup = useCallback(
-    (groupId: string) => {
+    async (groupId: string) => {
       const name = editGroupName.trim();
       if (!name) return;
-      updatePGroup.mutate({ id: groupId, name });
+      const previousEditingId = editingGroupId;
+      const previousEditName = editGroupName;
       setEditingGroupId(null);
       setEditGroupName("");
+      try {
+        await updateGroup.mutateAsync({ id: groupId, name });
+      } catch (error) {
+        setEditingGroupId(previousEditingId ?? groupId);
+        setEditGroupName(previousEditName);
+        toast.error(toUserMessage(error, { fallback: "Couldn't rename persona folder. Try again." }));
+      }
     },
-    [editGroupName, updatePGroup],
+    [editGroupName, editingGroupId, updateGroup],
   );
 
   const handleDeleteGroup = useCallback(
-    (groupId: string) => {
-      deletePGroup.mutate(groupId);
+    async (groupId: string) => {
+      try {
+        await deleteGroup.mutateAsync(groupId);
+        setAssigningToGroup((current) => (current === groupId ? null : current));
+        setExpandedGroupId((current) => (current === groupId ? null : current));
+        setEditingGroupId((current) => (current === groupId ? null : current));
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't delete persona folder. Try again." }));
+      }
     },
-    [deletePGroup],
-  );
-
-  const toggleGroupMember = useCallback(
-    (groupId: string, personaId: string, currentMembers: string[]) => {
-      if (updatePGroup.isPending || personaGroupMoveInFlightRef.current) return;
-      const targetGroupId = currentMembers.includes(personaId) ? null : groupId;
-      const changes = buildGroupMembershipMoveChanges({
-        groups: parsedGroups,
-        itemId: personaId,
-        targetGroupId,
-      });
-
-      if (changes.length === 0) return;
-      personaGroupMoveInFlightRef.current = true;
-      setPersonaGroupMovePending(true);
-      void applyGroupMembershipChangesWithRollback(changes, (change) =>
-        updatePGroup.mutateAsync({ id: change.id, personaIds: change.memberIds }),
-      )
-        .catch((error) => {
-          toast.error(
-            error instanceof GroupMembershipRollbackError
-              ? "Failed to update persona folder assignment. Rollback also failed; refresh before retrying."
-              : error instanceof Error
-                ? error.message
-                : "Failed to update persona folder assignment.",
-          );
-        })
-        .finally(() => {
-          personaGroupMoveInFlightRef.current = false;
-          setPersonaGroupMovePending(false);
-        });
-    },
-    [parsedGroups, updatePGroup],
+    [deleteGroup],
   );
 
   const movePersonaToGroup = useCallback(
     (targetGroupId: string | null, personaId: string) => {
-      if (updatePGroup.isPending || personaGroupMoveInFlightRef.current) return;
+      if (updateGroup.isPending || membershipMoveInFlightRef.current) return;
       const changes = buildGroupMembershipMoveChanges({
         groups: parsedGroups,
         itemId: personaId,
         targetGroupId,
       });
-
       if (changes.length === 0) return;
-      personaGroupMoveInFlightRef.current = true;
-      setPersonaGroupMovePending(true);
+
+      membershipMoveInFlightRef.current = true;
+      setMembershipMovePending(true);
       void applyGroupMembershipChangesWithRollback(changes, (change) =>
-        updatePGroup.mutateAsync({ id: change.id, personaIds: change.memberIds }),
+        updateGroup.mutateAsync({ id: change.id, personaIds: change.memberIds }),
       )
         .catch((error) => {
           toast.error(
             error instanceof GroupMembershipRollbackError
-              ? "Failed to update persona folder assignment. Rollback also failed; refresh before retrying."
-              : error instanceof Error
-                ? error.message
-                : "Failed to update persona folder assignment.",
+              ? "Failed to update folder assignment. Rollback also failed; refresh before retrying."
+              : toUserMessage(error, { fallback: "Failed to update folder assignment." }),
           );
         })
         .finally(() => {
-          personaGroupMoveInFlightRef.current = false;
-          setPersonaGroupMovePending(false);
+          membershipMoveInFlightRef.current = false;
+          setMembershipMovePending(false);
         });
     },
-    [parsedGroups, updatePGroup],
+    [parsedGroups, updateGroup],
   );
 
-  const clearPersonaDragState = useCallback(() => {
+  const handleToggleGroupMember = useCallback(
+    (groupId: string, personaId: string) => {
+      const targetGroup = parsedGroups.find((group) => group.id === groupId && group.isSynthetic !== true);
+      if (!targetGroup) return;
+      const targetGroupId = targetGroup.memberIds.includes(personaId) ? null : groupId;
+      movePersonaToGroup(targetGroupId, personaId);
+    },
+    [movePersonaToGroup, parsedGroups],
+  );
+
+  const handleToggleAssigningToGroup = useCallback(
+    (groupId: string) => {
+      if (assigningToGroup !== groupId) {
+        exitSelectionMode();
+      }
+      setAssigningToGroup((current) => (current === groupId ? null : groupId));
+    },
+    [assigningToGroup, exitSelectionMode],
+  );
+
+  const clearDragState = useCallback(() => {
     setDraggedPersonaId(null);
     setDraggedPersonaSource(null);
     setPersonaDropTarget(null);
   }, []);
 
-  const canDropPersonaOnTarget = useCallback(
+  const canDropOnTarget = useCallback(
     (target: PersonaGroupDropTarget) => {
       if (!draggedPersonaId) return false;
       if (target.kind !== "root") return true;
@@ -317,12 +501,12 @@ export function PersonasPanel() {
     [canDragPersonas],
   );
 
-  const handlePersonaListDragStart = useCallback(
+  const handleListDragStart = useCallback(
     (event: DragEvent<HTMLDivElement>, personaId: string) => handlePersonaDragStart(event, personaId, { kind: "list" }),
     [handlePersonaDragStart],
   );
 
-  const handlePersonaGroupMemberDragStart = useCallback(
+  const handleGroupMemberDragStart = useCallback(
     (event: DragEvent<HTMLDivElement>, personaId: string, sourceGroupId: string | null) =>
       handlePersonaDragStart(event, personaId, { kind: "group", groupId: sourceGroupId }),
     [handlePersonaDragStart],
@@ -330,13 +514,13 @@ export function PersonasPanel() {
 
   const handlePersonaDragOver = useCallback(
     (event: DragEvent<HTMLDivElement>, target: PersonaGroupDropTarget) => {
-      if (!canDropPersonaOnTarget(target)) return;
+      if (!canDropOnTarget(target)) return;
       event.preventDefault();
       event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      setPersonaDropTarget((current) => (samePersonaGroupDropTarget(current, target) ? current : target));
+      setPersonaDropTarget((current) => (sameDropTarget(current, target) ? current : target));
     },
-    [canDropPersonaOnTarget],
+    [canDropOnTarget],
   );
 
   const handlePersonaDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
@@ -346,131 +530,37 @@ export function PersonasPanel() {
   }, []);
 
   const handlePersonaDrop = useCallback(
-    (event: DragEvent<HTMLDivElement>, groupId: string | null) => {
+    (event: DragEvent<HTMLDivElement>, targetGroupId: string | null) => {
       event.preventDefault();
       event.stopPropagation();
       const personaId = draggedPersonaId || event.dataTransfer.getData(PERSONA_GROUP_DRAG_MIME);
       if (!personaId) {
-        clearPersonaDragState();
+        clearDragState();
         return;
       }
-      if (groupId === null && !canDropPersonaOnTarget({ kind: "root" })) {
-        clearPersonaDragState();
+      if (targetGroupId === null && !canDropOnTarget({ kind: "root" })) {
+        clearDragState();
         return;
       }
-      movePersonaToGroup(groupId, personaId);
-      clearPersonaDragState();
+      movePersonaToGroup(targetGroupId, personaId);
+      clearDragState();
     },
-    [canDropPersonaOnTarget, clearPersonaDragState, draggedPersonaId, movePersonaToGroup],
+    [canDropOnTarget, clearDragState, draggedPersonaId, movePersonaToGroup],
   );
 
-  const handlePersonaRootDragOver = useCallback(
-    (event: DragEvent<HTMLDivElement>) => handlePersonaDragOver(event, { kind: "root" }),
-    [handlePersonaDragOver],
-  );
-
-  const handlePersonaRootDrop = useCallback(
-    (event: DragEvent<HTMLDivElement>) => handlePersonaDrop(event, null),
-    [handlePersonaDrop],
-  );
-
-  const filteredList = useMemo(
-    () => filterPersonas({ personas: rawList, activeFilter, search, tagFilters }),
-    [activeFilter, tagFilters, rawList, search],
-  );
-
-  const list = useMemo(() => sortPersonas(filteredList, sort), [filteredList, sort]);
-
-  const exitSelectionMode = useCallback(() => {
-    setSelectionMode(false);
-    setSelectedPersonaIds(new Set());
-  }, []);
-
-  const toggleSelection = useCallback((personaId: string) => {
-    setSelectedPersonaIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(personaId)) next.delete(personaId);
-      else next.add(personaId);
-      return next;
-    });
-  }, []);
-
-  const selectVisible = useCallback(() => {
-    setSelectedPersonaIds(new Set(list.map((persona) => persona.id)));
-  }, [list]);
-
-  const clearSelection = useCallback(() => {
-    setSelectedPersonaIds(new Set());
-  }, []);
-
-  const handleExportSelected = useCallback(
-    async (format: ExportFormatChoice) => {
-      if (selectedPersonaIds.size === 0) return;
-      setExportingSelected(true);
-      setExportDialogOpen(false);
-      try {
-        exportApi.triggerDownload(await exportApi.personasBulk([...selectedPersonaIds], format));
-        toast.success(`Exported ${selectedPersonaIds.size} persona${selectedPersonaIds.size === 1 ? "" : "s"}`);
-      } catch (error) {
-        toast.error(toUserMessage(error, { fallback: "Couldn't export personas. Try again." }));
-      } finally {
-        setExportingSelected(false);
-      }
-    },
-    [selectedPersonaIds],
-  );
-
-  const handleActivate = useCallback(
-    (personaId: string) => {
-      activatePersona.mutate(personaId);
-    },
-    [activatePersona],
-  );
-
-  const handleDuplicate = useCallback(
-    (persona: PersonaPanelRow) => {
-      duplicatePersona.mutate(persona.id, {
-        onSuccess: () => {
-          toast.success(`Duplicated "${persona.name}"`);
-        },
-      });
-    },
-    [duplicatePersona],
-  );
-
-  const handleDeletePersona = useCallback(
-    async (persona: PersonaPanelRow) => {
-      if (
-        !(await showConfirmDialog({
-          title: "Delete Persona",
-          message: `Delete "${persona.name}"? This cannot be undone.`,
-          confirmLabel: "Delete",
-          tone: "destructive",
-        }))
-      ) {
-        return;
-      }
-      deletePersona.mutate(persona.id);
-    },
-    [deletePersona],
-  );
+  const hasFiltersActive = search.trim().length > 0 || activeFilter !== "all" || hasTagFilters(tagFilters);
 
   return (
-    // The tool strips touch the panel's edges; only the list below has padding.
-    <div className="flex flex-col">
+    <div className="flex min-h-full flex-col">
+      <input ref={avatarInputRef} type="file" accept="image/*" className="hidden" onChange={handleAvatarFileChange} />
+
       <CatalogActionBar
         tone="jade"
         selectionMode={selectionMode}
-        onCreate={handleCreate}
+        onCreate={() => openModal("create-persona")}
         onImport={() => openModal("import-persona")}
         onOpenMaker={() => openModal("persona-maker")}
-        onToggleSelectionMode={() => {
-          if (selectionMode) exitSelectionMode();
-          else {
-            setAssigningToGroup(null);
-            setSelectionMode(true);
-          }
-        }}
+        onToggleSelectionMode={handleToggleSelectionMode}
       />
 
       <PersonasFilterBar
@@ -483,20 +573,20 @@ export function PersonasPanel() {
         onSearchChange={setSearch}
         onSortChange={setSort}
         onActiveFilterChange={setActiveFilter}
-        onCycleTag={(tag) => setTagFilters((filters) => cycleTagFilter(filters, tag))}
-        onClearTagFilters={() => setTagFilters(NO_TAG_FILTERS)}
+        onCycleTag={handleCycleTag}
+        onClearTagFilters={handleClearTagFilters}
         onTagsExpandedChange={setTagsExpanded}
-        onDeleteTag={handleDeleteTag}
+        onDeleteTag={(tag) => void handleDeleteTag(tag)}
       />
 
-      <div className="flex flex-col gap-2 px-3 pb-3 pt-0.5">
+      <div className="flex flex-1 flex-col gap-2 px-3 pb-3 pt-0.5">
         {selectionMode && (
           <PersonasSelectionToolbar
             selectedCount={selectedPersonaIds.size}
-            visibleCount={list.length}
+            visibleCount={sortedPersonas.length}
             exportingSelected={exportingSelected}
-            onSelectVisible={selectVisible}
-            onClearSelection={clearSelection}
+            onSelectVisible={handleSelectVisible}
+            onClearSelection={handleClearSelection}
             onOpenExportDialog={() => setExportDialogOpen(true)}
             onDone={exitSelectionMode}
           />
@@ -505,102 +595,120 @@ export function PersonasPanel() {
         <ExportFormatDialog
           open={exportDialogOpen}
           title="Export Personas"
-          description="Native keeps De-Koi persona metadata. Compatible exports simple persona JSON for other tools."
-          compatibleDescription="Exports persona fields directly without the native wrapper."
+          description="Native keeps De-Koi metadata. Compatible JSON exports direct persona JSON files without the native wrapper."
           onClose={() => setExportDialogOpen(false)}
-          onSelect={handleExportSelected}
+          onSelect={(format) => void handleExportSelected(format)}
         />
-
-        <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleAvatarUpload} />
 
         <PersonaGroupsSection
           groups={parsedGroups}
-          personaMap={personaMap}
           groupsExpanded={groupsExpanded}
-          expandedGroupId={expandedGroupId}
           creatingGroup={creatingGroup}
           newGroupName={newGroupName}
+          expandedGroupId={expandedGroupId}
           editingGroupId={editingGroupId}
           editGroupName={editGroupName}
           assigningToGroup={assigningToGroup}
           draggedPersonaId={draggedPersonaId}
           personaDropTarget={personaDropTarget}
           canDragPersonas={canDragPersonas}
-          onGroupsExpandedChange={setGroupsExpanded}
-          onExpandedGroupIdChange={setExpandedGroupId}
-          onCreatingGroupChange={setCreatingGroup}
+          personaMap={personaMap}
+          onToggleGroupsExpanded={() => setGroupsExpanded((expanded) => !expanded)}
+          onStartCreateGroup={handleStartCreateGroup}
+          onCreateGroup={() => void handleCreateGroup()}
+          onCancelCreateGroup={handleCancelCreateGroup}
           onNewGroupNameChange={setNewGroupName}
-          onEditingGroupIdChange={setEditingGroupId}
+          onExpandedGroupChange={setExpandedGroupId}
+          onEditingGroupChange={setEditingGroupId}
           onEditGroupNameChange={setEditGroupName}
-          onAssigningToGroupChange={setAssigningToGroup}
-          onCreateGroup={handleCreateGroup}
-          onRenameGroup={handleRenameGroup}
-          onDeleteGroup={handleDeleteGroup}
-          onToggleGroupMember={toggleGroupMember}
-          onPersonaDragStart={handlePersonaGroupMemberDragStart}
-          onPersonaDragEnd={clearPersonaDragState}
+          onRenameGroup={(groupId) => void handleRenameGroup(groupId)}
+          onDeleteGroup={(groupId) => void handleDeleteGroup(groupId)}
+          onToggleAssigningToGroup={handleToggleAssigningToGroup}
+          onRemoveGroupMember={handleToggleGroupMember}
+          onPersonaDragStart={handleGroupMemberDragStart}
+          onPersonaDragEnd={clearDragState}
           onPersonaDragOver={handlePersonaDragOver}
           onPersonaDragLeave={handlePersonaDragLeave}
           onPersonaDrop={handlePersonaDrop}
-          onExitSelectionMode={exitSelectionMode}
+          onOpenPersonaDetail={openPersonaDetail}
         />
+
+        <div className="flex items-center gap-1.5 px-1 pt-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+          <User size="0.6875rem" aria-hidden="true" />
+          Personas ({sortedPersonas.length})
+          {selectionMode && (
+            <span className="text-[0.625rem] font-normal normal-case">· {selectedPersonaIds.size} selected</span>
+          )}
+        </div>
 
         {isLoading && (
           <div className="flex flex-col gap-2 py-2">
-            {[1, 2].map((item) => (
-              <div key={item} className="shimmer h-16 rounded-xl" />
+            {[1, 2, 3].map((item) => (
+              <div key={item} className="shimmer h-14 rounded-xl" />
             ))}
           </div>
         )}
 
-        {!isLoading && list.length === 0 && (
+        {!isLoading && isError && (
+          <div className="flex flex-col items-center gap-2 py-8 text-center">
+            <p className="text-xs text-[var(--destructive)]">Personas could not be loaded.</p>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              className="rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--secondary-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {!isLoading && !isError && sortedPersonas.length === 0 && (
           <div className="flex flex-col items-center gap-2 py-8 text-center">
             <div className="animate-float flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-400/20 to-teal-500/20">
-              <User size="1.25rem" className="text-emerald-400" />
+              <User size="1.25rem" className="text-emerald-400" aria-hidden="true" />
             </div>
             <p className="text-xs text-[var(--muted-foreground)]">
-              {rawList.length === 0 ? "No personas yet — create one!" : "No personas match the current filters."}
+              {hasFiltersActive ? "No matches found" : "No personas yet"}
             </p>
           </div>
         )}
 
         <div
           data-persona-group-root
-          onDragOver={handlePersonaRootDragOver}
+          onDragOver={(event) => handlePersonaDragOver(event, { kind: "root" })}
           onDragLeave={handlePersonaDragLeave}
-          onDrop={handlePersonaRootDrop}
+          onDrop={(event) => handlePersonaDrop(event, null)}
           className={cn(
-            "stagger-children flex flex-col gap-1 rounded-xl transition-colors",
+            "flex flex-col gap-1 rounded-xl transition-colors",
             draggedPersonaId && "min-h-8",
-            personaDropTarget?.kind === "root" && "bg-[var(--sidebar-accent)]/45 ring-1 ring-[var(--primary)]/25",
+            personaDropTarget?.kind === "root" && "bg-[var(--sidebar-accent)]/45 ring-1 ring-emerald-400/25",
           )}
         >
-          {list.map((persona) => {
-            const active = isPersonaActive(persona);
-            const targetGroup = assigningToGroup
-              ? (parsedGroups.find((group) => group.id === assigningToGroup) ?? null)
-              : null;
-
+          {sortedPersonas.map((persona) => {
+            const isInTargetGroup = assigningGroup?.memberIds.includes(persona.id) ?? false;
             return (
               <PersonaListItem
                 key={persona.id}
                 persona={persona}
-                active={active}
+                isActive={isPersonaActive(persona)}
                 selectionMode={selectionMode}
                 isSelected={selectedPersonaIds.has(persona.id)}
-                assigningToGroup={Boolean(assigningToGroup)}
-                targetGroup={targetGroup}
+                isAssigning={assigningGroup !== null}
+                isInTargetGroup={isInTargetGroup}
                 draggable={canDragPersonas}
                 isDragging={draggedPersonaId === persona.id}
-                onOpen={openPersonaDetail}
-                onAvatarClick={handleAvatarClick}
-                onToggleSelection={toggleSelection}
-                onToggleGroupMember={toggleGroupMember}
-                onActivate={handleActivate}
-                onDuplicate={handleDuplicate}
-                onDelete={handleDeletePersona}
-                onPersonaDragStart={handlePersonaListDragStart}
-                onPersonaDragEnd={clearPersonaDragState}
+                onToggleSelection={handleToggleSelection}
+                onToggleAssign={(personaId) => {
+                  if (assigningGroup) handleToggleGroupMember(assigningGroup.id, personaId);
+                }}
+                onOpenDetail={openPersonaDetail}
+                onUploadAvatar={handleTriggerAvatarUpload}
+                onActivate={handleActivatePersona}
+                onDuplicate={handleDuplicatePersona}
+                onDelete={(target) => void handleDeletePersona(target)}
+                onCycleTag={handleCycleTag}
+                onDragStart={handleListDragStart}
+                onDragEnd={clearDragState}
               />
             );
           })}

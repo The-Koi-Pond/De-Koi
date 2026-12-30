@@ -1,4 +1,4 @@
-import type { DragEvent, KeyboardEvent, MouseEvent } from "react";
+import type { DragEvent } from "react";
 import { Camera, Check, Copy, Star, Trash2, User } from "lucide-react";
 
 import { cn } from "../../../../../shared/lib/utils";
@@ -7,81 +7,74 @@ import {
   catalogRowActionsRowProps,
   type CatalogRowAction,
 } from "../../../components/CatalogPanelControls";
+import { personaAvatarUrl } from "../../lib/persona-avatar-url";
+import { parsePersonaTags, type PersonaPanelRow } from "../../lib/personas-panel-model";
 import { PersonaAvatarImage } from "../PersonaAvatarImage";
-import type { PersonaPanelGroup, PersonaPanelRow } from "../../lib/personas-panel-model";
 
 interface PersonaListItemProps {
   persona: PersonaPanelRow;
-  active: boolean;
+  isActive: boolean;
   selectionMode: boolean;
   isSelected: boolean;
-  assigningToGroup: boolean;
-  targetGroup: PersonaPanelGroup | null;
+  isAssigning: boolean;
+  isInTargetGroup: boolean;
   draggable: boolean;
   isDragging: boolean;
-  onOpen: (personaId: string) => void;
-  onAvatarClick: (event: MouseEvent, personaId: string) => void;
   onToggleSelection: (personaId: string) => void;
-  onToggleGroupMember: (groupId: string, personaId: string, currentMembers: string[]) => void;
-  onActivate: (personaId: string) => void;
+  onToggleAssign: (personaId: string) => void;
+  onOpenDetail: (personaId: string) => void;
+  onUploadAvatar: (personaId: string) => void;
+  onActivate: (persona: PersonaPanelRow) => void;
   onDuplicate: (persona: PersonaPanelRow) => void;
   onDelete: (persona: PersonaPanelRow) => void;
-  onPersonaDragStart: (event: DragEvent<HTMLDivElement>, personaId: string) => void;
-  onPersonaDragEnd: () => void;
+  onCycleTag: (tag: string) => void;
+  onDragStart: (event: DragEvent<HTMLDivElement>, personaId: string) => void;
+  onDragEnd: () => void;
 }
 
 export function PersonaListItem({
   persona,
-  active,
+  isActive,
   selectionMode,
   isSelected,
-  assigningToGroup,
-  targetGroup,
+  isAssigning,
+  isInTargetGroup,
   draggable,
   isDragging,
-  onOpen,
-  onAvatarClick,
   onToggleSelection,
-  onToggleGroupMember,
+  onToggleAssign,
+  onOpenDetail,
+  onUploadAvatar,
   onActivate,
   onDuplicate,
   onDelete,
-  onPersonaDragStart,
-  onPersonaDragEnd,
+  onCycleTag,
+  onDragStart,
+  onDragEnd,
 }: PersonaListItemProps) {
-  const isInTargetGroup = targetGroup ? targetGroup.memberIds.includes(persona.id) : false;
-  const rowActionLabel = selectionMode
-    ? `${isSelected ? "Deselect" : "Select"} ${persona.name}`
-    : targetGroup
-      ? `${isInTargetGroup ? "Remove" : "Move"} ${persona.name} ${isInTargetGroup ? "from" : "to"} folder`
-      : `Open ${persona.name}`;
-  const handleRowAction = () => {
-    if (selectionMode) {
-      onToggleSelection(persona.id);
-    } else if (targetGroup) {
-      onToggleGroupMember(targetGroup.id, persona.id, targetGroup.memberIds);
-    } else {
-      onOpen(persona.id);
-    }
-  };
-  // Set as active (unless it already is), duplicate and delete, stacked down the row's right edge.
+  const personaName = persona.name.trim() || "Unnamed";
+  const avatarUrl = personaAvatarUrl(persona);
+  const tags = parsePersonaTags(persona);
+  const subtitle = (persona.comment ?? "").trim() || (persona.description ?? "").trim();
+  const showActions = !selectionMode && !isAssigning;
+
   const rowActions: CatalogRowAction[] = [
-    ...(active
-      ? []
-      : [
+    ...(!isActive
+      ? [
           {
             key: "activate",
             title: "Set as active",
-            label: `Set ${persona.name} as the active persona`,
+            label: `Set ${personaName} as active`,
             icon: <Star size="0.75rem" aria-hidden="true" />,
-            className: "text-emerald-400 hover:bg-emerald-400/10",
-            onClick: () => onActivate(persona.id),
+            className: "text-[var(--muted-foreground)] hover:bg-emerald-500/12 hover:text-emerald-400",
+            onClick: () => onActivate(persona),
           },
-        ]),
+        ]
+      : []),
     {
       key: "duplicate",
       title: "Duplicate",
-      label: `Duplicate ${persona.name}`,
+      label: `Duplicate ${personaName}`,
       icon: <Copy size="0.75rem" aria-hidden="true" />,
       className: "text-[var(--muted-foreground)] hover:bg-sky-400/10 hover:text-sky-400",
       onClick: () => onDuplicate(persona),
@@ -89,105 +82,181 @@ export function PersonaListItem({
     {
       key: "delete",
       title: "Delete",
-      label: `Delete ${persona.name}`,
+      label: `Delete ${personaName}`,
       icon: <Trash2 size="0.75rem" aria-hidden="true" />,
       className: "text-[var(--destructive)] hover:bg-[var(--destructive)]/15",
       onClick: () => onDelete(persona),
     },
   ];
   const rowActionsProps = catalogRowActionsRowProps(rowActions.length);
-  const handleRowKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.currentTarget !== event.target) return;
-    if (event.key !== "Enter" && event.key !== " ") return;
-    event.preventDefault();
-    // Holding the key auto-repeats keydown; activate once.
-    if (event.repeat) return;
-    handleRowAction();
+
+  const rowActionLabel = selectionMode
+    ? `${isSelected ? "Deselect" : "Select"} ${personaName}`
+    : isAssigning
+      ? `${isInTargetGroup ? "Remove" : "Move"} ${personaName} ${isInTargetGroup ? "from" : "to"} folder`
+      : `Open ${personaName}${isActive ? " (active)" : ""}`;
+
+  const activateRow = () => {
+    if (selectionMode) {
+      onToggleSelection(persona.id);
+    } else if (isAssigning) {
+      onToggleAssign(persona.id);
+    } else {
+      onOpenDetail(persona.id);
+    }
   };
+
+  const avatarContent = (
+    <>
+      {avatarUrl ? (
+        <div className="absolute inset-0 overflow-hidden rounded-xl">
+          <PersonaAvatarImage persona={persona} alt={personaName} className="h-full w-full" thumbnailSize={128} />
+        </div>
+      ) : (
+        <User size="1rem" aria-hidden="true" />
+      )}
+      {isActive && !isAssigning && (
+        <span
+          aria-hidden="true"
+          className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-white shadow-sm ring-1 ring-[var(--background)]"
+        >
+          <Star size="0.5625rem" className="fill-current" />
+        </span>
+      )}
+      {isAssigning && isInTargetGroup && (
+        <span
+          aria-hidden="true"
+          className="absolute -left-0.5 -top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-white shadow-sm"
+        >
+          <Check size="0.5625rem" />
+        </span>
+      )}
+    </>
+  );
 
   return (
     <div
       draggable={draggable}
-      style={selectionMode ? undefined : rowActionsProps.style}
+      onClick={activateRow}
+      onDragStart={(event) => onDragStart(event, persona.id)}
+      onDragEnd={onDragEnd}
+      style={showActions ? rowActionsProps.style : undefined}
       className={cn(
-        "group relative flex cursor-pointer items-center gap-3 rounded-xl p-2.5 transition-all hover:bg-[var(--sidebar-accent)] has-[[data-row-action]:focus-visible]:ring-2 has-[[data-row-action]:focus-visible]:ring-[var(--primary)]/50",
-        !selectionMode && rowActionsProps.className,
-        selectionMode && isSelected && "bg-emerald-400/8 ring-1 ring-emerald-400/40",
-        active && "bg-emerald-400/5 ring-1 ring-emerald-400/40",
-        assigningToGroup && isInTargetGroup && "bg-violet-500/10 ring-1 ring-violet-500/50",
-        assigningToGroup && !isInTargetGroup && "opacity-60 hover:opacity-100",
-        isDragging && "opacity-55 ring-1 ring-[var(--primary)]/30",
+        "group relative flex cursor-pointer items-center gap-2.5 rounded-xl p-2 transition-all hover:bg-[var(--sidebar-accent)]",
+        showActions && rowActionsProps.className,
+        "has-[[data-row-action]:focus-visible]:ring-2 has-[[data-row-action]:focus-visible]:ring-emerald-400/50",
+        selectionMode && isSelected && "bg-emerald-400/10 ring-1 ring-emerald-400/45",
+        isActive && !isAssigning && !selectionMode && "bg-emerald-400/8 ring-1 ring-emerald-400/45",
+        isAssigning && isInTargetGroup && "bg-emerald-500/10 ring-1 ring-emerald-400/50",
+        isAssigning && !isInTargetGroup && "opacity-60 hover:opacity-100",
+        isDragging && "opacity-55 ring-1 ring-emerald-400/35",
       )}
-      onClick={handleRowAction}
-      onDragStart={(event) => onPersonaDragStart(event, persona.id)}
-      onDragEnd={onPersonaDragEnd}
     >
       {selectionMode && (
         <button
           type="button"
+          aria-label={isSelected ? `Deselect ${personaName}` : `Select ${personaName}`}
+          className={cn(
+            "flex h-5 w-5 shrink-0 items-center justify-center rounded border-2 transition-colors",
+            isSelected
+              ? "border-emerald-400 bg-emerald-500 text-white"
+              : "border-[var(--muted-foreground)]/40 bg-[var(--secondary)] text-transparent",
+          )}
           onClick={(event) => {
             event.stopPropagation();
             onToggleSelection(persona.id);
           }}
-          className={cn(
-            "flex h-5 w-5 shrink-0 items-center justify-center rounded border-2 transition-colors",
-            isSelected
-              ? "border-emerald-400 bg-emerald-400 text-white"
-              : "border-[var(--muted-foreground)]/40 bg-[var(--secondary)] text-transparent",
-          )}
-          aria-label={isSelected ? "Deselect persona" : "Select persona"}
         >
-          <Check size="0.75rem" />
+          <Check size="0.75rem" aria-hidden="true" />
         </button>
       )}
 
-      <button
-        type="button"
-        onClick={(event) => onAvatarClick(event, persona.id)}
-        className="group/avatar relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-400 to-teal-500 text-white shadow-sm"
-        title="Change avatar"
-        aria-label={`Change avatar for ${persona.name}`}
-      >
-        {persona.avatarPath ? (
-          <PersonaAvatarImage persona={persona} alt="" className="h-full w-full rounded-xl object-cover" />
-        ) : (
-          <User size="1rem" />
-        )}
-        <div className="absolute inset-0 flex items-center justify-center rounded-xl bg-black/40 opacity-0 transition-opacity group-hover/avatar:opacity-100">
-          <Camera size="0.75rem" className="text-white" />
+      {showActions ? (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onUploadAvatar(persona.id);
+          }}
+          aria-label={`Change avatar for ${personaName}`}
+          title={`Change avatar for ${personaName}`}
+          className={cn(
+            "group/avatar relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-400 to-teal-500 text-white shadow-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
+            isActive && "ring-2 ring-emerald-400/70",
+          )}
+        >
+          {avatarContent}
+          <span
+            aria-hidden="true"
+            className="absolute inset-0 flex items-center justify-center rounded-xl bg-black/50 opacity-0 transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
+          >
+            <Camera size="0.875rem" className="text-white" />
+          </span>
+        </button>
+      ) : (
+        <div
+          className={cn(
+            "relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-400 to-teal-500 text-white shadow-sm",
+            isActive && !isAssigning && "ring-2 ring-emerald-400/70",
+          )}
+        >
+          {avatarContent}
         </div>
-        {active && (
-          <div className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-400 shadow-sm">
-            <Star size="0.5rem" className="text-white" />
-          </div>
-        )}
-      </button>
+      )}
 
-      {/* The row's own buttons sit outside this block, so it can be the row's button. */}
       <div
         role="button"
         tabIndex={0}
         data-row-action
         aria-label={rowActionLabel}
-        aria-current={active ? "true" : undefined}
-        aria-pressed={selectionMode ? isSelected : targetGroup ? isInTargetGroup : undefined}
-        onKeyDown={handleRowKeyDown}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          if (event.repeat) return;
+          activateRow();
+        }}
         className="min-w-0 flex-1 outline-none"
       >
-        <div className="truncate text-sm font-medium">{persona.name}</div>
-        {persona.comment && (
-          <div className="truncate text-[0.625rem] italic text-[var(--muted-foreground)]">{persona.comment}</div>
-        )}
-        <div className="truncate text-[0.6875rem] text-[var(--muted-foreground)]">
-          {assigningToGroup
-            ? isInTargetGroup
-              ? "In folder - click to remove"
-              : "Click to move to folder"
-            : persona.description || "No description"}
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-sm font-medium">{personaName}</span>
+          {isActive && (
+            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/15 px-1.5 py-px text-[0.5625rem] font-semibold text-emerald-400 ring-1 ring-emerald-400/30">
+              Active
+            </span>
+          )}
         </div>
+
+        {(isAssigning || subtitle) && (
+          <div className="truncate text-[0.625rem] text-[var(--muted-foreground)]">
+            {isAssigning ? (isInTargetGroup ? "In folder - click to remove" : "Click to move to folder") : subtitle}
+          </div>
+        )}
+
+        {!isAssigning && tags.length > 0 && (
+          <div className="mt-0.5 flex flex-wrap gap-0.5">
+            {tags.slice(0, 3).map((tag) => (
+              <span
+                key={tag}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onCycleTag(tag);
+                }}
+                className="cursor-pointer rounded-full bg-emerald-400/10 px-1.5 py-px text-[0.5625rem] font-medium text-emerald-400/80 transition-all hover:bg-emerald-400/20 hover:text-emerald-400"
+              >
+                {tag}
+              </span>
+            ))}
+            {tags.length > 3 && (
+              <span className="rounded-full bg-[var(--secondary)] px-1.5 py-px text-[0.5625rem] text-[var(--muted-foreground)]">
+                +{tags.length - 3}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
-      {!selectionMode && <CatalogRowActions actions={rowActions} />}
+      {showActions && <CatalogRowActions actions={rowActions} />}
     </div>
   );
 }

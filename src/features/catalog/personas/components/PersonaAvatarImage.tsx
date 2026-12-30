@@ -1,14 +1,22 @@
 import type { CSSProperties } from "react";
-
 import { AvatarImage, type AvatarImageSizeHint } from "../../../../shared/components/ui/AvatarImage";
 
-export type PersonaAvatarImageSource = {
+type PersonaAvatarImageSource = {
   name?: string | null;
   avatarPath?: string | null;
   avatarFilePath?: string | null;
   avatarFilename?: string | null;
   avatarCrop?: unknown;
 };
+
+export interface PersonaAvatarImageProps {
+  persona: PersonaAvatarImageSource;
+  alt?: string;
+  className?: string;
+  draggable?: boolean;
+  style?: CSSProperties;
+  thumbnailSize?: AvatarImageSizeHint;
+}
 
 export function PersonaAvatarImage({
   persona,
@@ -17,14 +25,7 @@ export function PersonaAvatarImage({
   draggable = false,
   style,
   thumbnailSize,
-}: {
-  persona: PersonaAvatarImageSource;
-  alt?: string;
-  className?: string;
-  draggable?: boolean;
-  style?: CSSProperties;
-  thumbnailSize?: AvatarImageSizeHint;
-}) {
+}: PersonaAvatarImageProps) {
   return (
     <AvatarImage
       src={persona.avatarPath}

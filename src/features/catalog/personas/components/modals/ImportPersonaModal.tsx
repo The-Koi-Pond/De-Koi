@@ -1,47 +1,104 @@
-// ──────────────────────────────────────────────
-// Modal: Import Persona (JSON / Marinara export)
-// ──────────────────────────────────────────────
-import { useState, useRef } from "react";
-import { Modal } from "../../../../../shared/components/ui/Modal";
-import { Download, FileJson, CheckCircle, XCircle, Loader2 } from "lucide-react";
+import { useRef, useState, type DragEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { invalidatePersonaCollectionQueries } from "../../hooks/use-personas";
+import { CheckCircle, Download, FileJson, Loader2, XCircle } from "lucide-react";
 import { importApi } from "../../../../../shared/api/import-api";
 import { storageApi } from "../../../../../shared/api/storage-api";
+import { Modal } from "../../../../../shared/components/ui/Modal";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { invalidatePersonaCollectionQueries } from "../../hooks/use-personas";
 import { normalizePersonaTags } from "../../lib/persona-tags";
 
-interface Props {
+interface ImportPersonaModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-function stringField(value: unknown) {
-  return typeof value === "string" ? value : "";
+interface ImportFileResult {
+  filename: string;
+  success: boolean;
+  message: string;
 }
 
-function jsonStringField(value: unknown, fallback?: string) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value) || (value && typeof value === "object")) return JSON.stringify(value);
-  return fallback;
+async function isZipArchive(file: File): Promise<boolean> {
+  if (file.size < 2) return false;
+  const header = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  return header[0] === 0x50 && header[1] === 0x4b;
 }
 
-function jsonObjectStringField(value: unknown, fallback?: string) {
-  if (typeof value === "string") return value;
-  if (value && typeof value === "object" && !Array.isArray(value)) return JSON.stringify(value);
-  return fallback;
+function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
 }
 
-export function ImportPersonaModal({ open, onClose }: Props) {
+function normalizeJsonObjectOrArray(value: unknown): unknown {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  return value;
+}
+
+function normalizeDirectPersonaPayload(json: Record<string, unknown>, filename: string): Record<string, unknown> {
+  const fallbackName = filename.replace(/\.(json|marinara)$/i, "").trim() || "Imported Persona";
+  const name = asString(json.name).trim() || fallbackName;
+
+  const rawTags = typeof json.tags === "string" ? normalizeJsonObjectOrArray(json.tags) : json.tags;
+  const rawAvatarCrop = json.avatarCrop;
+  const avatarCrop =
+    typeof rawAvatarCrop === "string"
+      ? rawAvatarCrop
+      : rawAvatarCrop && typeof rawAvatarCrop === "object"
+        ? JSON.stringify(rawAvatarCrop)
+        : null;
+
+  const personaStats = normalizeJsonObjectOrArray(json.personaStats);
+  const altDescriptions = normalizeJsonObjectOrArray(json.altDescriptions);
+  const trackerCardColors =
+    typeof json.trackerCardColors === "string"
+      ? json.trackerCardColors
+      : json.trackerCardColors && typeof json.trackerCardColors === "object"
+        ? JSON.stringify(json.trackerCardColors)
+        : undefined;
+
+  return {
+    name,
+    comment: asString(json.comment),
+    description: asString(json.description),
+    personality: asString(json.personality),
+    scenario: asString(json.scenario),
+    backstory: asString(json.backstory),
+    appearance: asString(json.appearance),
+    nameColor: asString(json.nameColor),
+    dialogueColor: asString(json.dialogueColor),
+    boxColor: asString(json.boxColor),
+    avatarCrop,
+    ...(personaStats && typeof personaStats === "object" ? { personaStats } : {}),
+    ...(Array.isArray(altDescriptions) ? { altDescriptions } : {}),
+    ...(trackerCardColors !== undefined ? { trackerCardColors } : {}),
+    tags: normalizePersonaTags(rawTags),
+  };
+}
+
+export function ImportPersonaModal({ open, onClose }: ImportPersonaModalProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<"idle" | "loading" | "done">("idle");
-  const [results, setResults] = useState<Array<{ filename: string; success: boolean; message: string }>>([]);
+  const [results, setResults] = useState<ImportFileResult[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const qc = useQueryClient();
 
-  const isZipFile = async (file: File): Promise<boolean> => {
-    if (file.size < 4) return false;
-    const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-    return head[0] === 0x50 && head[1] === 0x4b;
+  const reset = () => {
+    setStatus("idle");
+    setResults([]);
+    setDragOver(false);
+  };
+
+  const handleClose = () => {
+    reset();
+    onClose();
   };
 
   const handleFiles = async (files: File[]) => {
@@ -49,20 +106,19 @@ export function ImportPersonaModal({ open, onClose }: Props) {
     setStatus("loading");
     setResults([]);
 
-    const nextResults: Array<{ filename: string; success: boolean; message: string }> = [];
+    const nextResults: ImportFileResult[] = [];
     for (const file of files) {
+      const timestamps = {
+        createdAt: file.lastModified,
+        updatedAt: file.lastModified,
+      };
+
       try {
-        // Marinara native files are .marinara files (zip with data.json +
-        // avatar binary). Detect via the zip signature so a renamed file
-        // still works.
-        if (await isZipFile(file)) {
+        if (await isZipArchive(file)) {
           const data = await importApi.marinaraFile<{ success: boolean; name?: string; error?: string }>({
             file,
             fields: {
-              timestampOverrides: JSON.stringify({
-                createdAt: file.lastModified,
-                updatedAt: file.lastModified,
-              }),
+              timestampOverrides: JSON.stringify(timestamps),
             },
           });
           nextResults.push({
@@ -74,57 +130,41 @@ export function ImportPersonaModal({ open, onClose }: Props) {
         }
 
         const text = await file.text();
-        const json = JSON.parse(text) as Record<string, unknown>;
+        const parsed = JSON.parse(text) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("File must contain a valid JSON object.");
+        }
+        const json = parsed as Record<string, unknown>;
 
         const isMarinaraEnvelope =
-          json.version === 1 && typeof json.type === "string" && (json.type as string).startsWith("marinara_");
+          json.version === 1 && typeof json.type === "string" && json.type.startsWith("marinara_");
 
         if (isMarinaraEnvelope) {
           const data = await importApi.marinara<{ success: boolean; name?: string; error?: string }>({
             ...json,
-            timestampOverrides: {
-              createdAt: file.lastModified,
-              updatedAt: file.lastModified,
-            },
+            timestampOverrides: timestamps,
           });
           nextResults.push({
             filename: file.name,
             success: data.success,
             message: data.success ? `Imported "${data.name ?? file.name}"` : (data.error ?? "Import failed"),
           });
-          continue;
+        } else {
+          const payload = normalizeDirectPersonaPayload(json, file.name);
+          await storageApi.create("personas", payload);
+          nextResults.push({
+            filename: file.name,
+            success: true,
+            message: `Imported "${String(payload.name)}"`,
+          });
         }
-
-        const name = typeof json.name === "string" ? json.name : "Imported Persona";
-        const data = await storageApi.create<{ id?: string; error?: string }>("personas", {
-          name,
-          description: stringField(json.description),
-          personality: stringField(json.personality),
-          scenario: stringField(json.scenario),
-          backstory: stringField(json.backstory),
-          appearance: stringField(json.appearance),
-          comment: stringField(json.comment),
-          nameColor: stringField(json.nameColor),
-          dialogueColor: stringField(json.dialogueColor),
-          boxColor: stringField(json.boxColor),
-          trackerCardColors: jsonStringField(json.trackerCardColors),
-          personaStats: jsonObjectStringField(json.personaStats, ""),
-          altDescriptions: jsonStringField(json.altDescriptions, "[]"),
-          tags: normalizePersonaTags(json.tags),
-          avatarCrop: jsonStringField(json.avatarCrop, ""),
-          createdAt: file.lastModified,
-          updatedAt: file.lastModified,
-        });
-        nextResults.push({
-          filename: file.name,
-          success: !!data.id,
-          message: data.id ? `Imported "${name}"` : (data.error ?? "Import failed"),
-        });
-      } catch (err) {
+      } catch (error) {
         nextResults.push({
           filename: file.name,
           success: false,
-          message: err instanceof Error ? err.message : "Failed to parse file",
+          message: toUserMessage(error, {
+            fallback: error instanceof Error && error.message.trim() ? error.message : "Failed to import file",
+          }),
         });
       }
     }
@@ -136,37 +176,27 @@ export function ImportPersonaModal({ open, onClose }: Props) {
     }
   };
 
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
     setDragOver(false);
-    handleFiles(Array.from(e.dataTransfer.files));
+    void handleFiles(Array.from(event.dataTransfer.files));
   };
 
-  const reset = () => {
-    setStatus("idle");
-    setResults([]);
-  };
+  const succeededCount = results.filter((result) => result.success).length;
+  const failedCount = results.length - succeededCount;
 
   return (
-    <Modal
-      open={open}
-      onClose={() => {
-        reset();
-        onClose();
-      }}
-      title="Import Persona"
-    >
+    <Modal open={open} onClose={handleClose} title="Import Persona">
       <div className="flex flex-col gap-4">
-        {/* Drop zone */}
         <div
           onDrop={handleDrop}
-          onDragOver={(e) => {
-            e.preventDefault();
+          onDragOver={(event) => {
+            event.preventDefault();
             setDragOver(true);
           }}
           onDragLeave={() => setDragOver(false)}
           onClick={() => fileRef.current?.click()}
-          className={`flex cursor-pointer flex-col items-center gap-3 rounded-xl border-2 border-dashed p-8 transition-all ${
+          className={`flex cursor-pointer flex-col items-center gap-3 rounded-xl border-2 border-dashed p-8 text-center transition-all ${
             dragOver
               ? "border-[var(--primary)] bg-[var(--primary)]/10"
               : "border-[var(--border)] hover:border-[var(--muted-foreground)] hover:bg-[var(--secondary)]/50"
@@ -174,20 +204,13 @@ export function ImportPersonaModal({ open, onClose }: Props) {
         >
           <Download
             size="2rem"
-            className={`transition-colors ${dragOver ? "text-[var(--primary)]" : "text-[var(--muted-foreground)]"}`}
+            className={dragOver ? "text-[var(--primary)]" : "text-[var(--muted-foreground)]"}
+            aria-hidden="true"
           />
-          <div className="text-center">
-            <p className="text-sm font-medium">Drop one or more files here or click to browse</p>
-            <p className="mt-1 text-xs text-[var(--muted-foreground)]">Supports JSON and Marinara persona exports</p>
-          </div>
-          <div className="flex gap-2">
-            <span className="flex items-center gap-1 rounded-full bg-[var(--secondary)] px-2.5 py-1 text-xs text-[var(--muted-foreground)]">
-              <FileJson size="0.75rem" /> .json
-            </span>
-            <span className="flex items-center gap-1 rounded-full bg-[var(--secondary)] px-2.5 py-1 text-xs text-[var(--muted-foreground)]">
-              <FileJson size="0.75rem" /> .marinara
-            </span>
-          </div>
+          <p className="text-sm font-medium">Drop one or more persona files here or click to browse</p>
+          <span className="flex items-center gap-1 rounded-full bg-[var(--secondary)] px-2.5 py-1 text-xs text-[var(--muted-foreground)]">
+            <FileJson size="0.75rem" aria-hidden="true" /> .json, .marinara
+          </span>
         </div>
 
         <input
@@ -196,42 +219,52 @@ export function ImportPersonaModal({ open, onClose }: Props) {
           accept=".json,.marinara"
           multiple
           className="hidden"
-          onChange={(e) => {
-            handleFiles(Array.from(e.target.files ?? []));
-            e.target.value = "";
+          onChange={(event) => {
+            void handleFiles(Array.from(event.target.files ?? []));
+            event.target.value = "";
           }}
         />
 
-        {/* Status */}
         {status === "loading" && (
           <div className="flex items-center gap-2 rounded-lg bg-[var(--secondary)] p-3 text-xs">
-            <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" />
-            Importing...
+            <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" aria-hidden="true" />
+            Importing…
           </div>
         )}
+
         {status === "done" && results.length > 0 && (
           <div className="flex flex-col gap-2">
             <div
               className={`flex items-center gap-2 rounded-lg p-3 text-xs ${
-                results.some((result) => result.success)
+                succeededCount > 0
                   ? "bg-emerald-500/10 text-emerald-400"
                   : "bg-[var(--destructive)]/10 text-[var(--destructive)]"
               }`}
             >
-              {results.some((result) => result.success) ? <CheckCircle size="0.875rem" /> : <XCircle size="0.875rem" />}
-              {results.filter((result) => result.success).length} succeeded,{" "}
-              {results.filter((result) => !result.success).length} failed
+              {succeededCount > 0 ? (
+                <CheckCircle size="0.875rem" aria-hidden="true" />
+              ) : (
+                <XCircle size="0.875rem" aria-hidden="true" />
+              )}
+              <span>
+                {succeededCount} succeeded, {failedCount} failed
+              </span>
             </div>
+
             <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border)]">
-              {results.map((result) => (
+              {results.map((result, index) => (
                 <div
-                  key={`${result.filename}-${result.message}`}
+                  key={`${result.filename}-${index}`}
                   className="flex items-start gap-2 border-b border-[var(--border)] px-3 py-2 text-xs last:border-b-0"
                 >
                   {result.success ? (
-                    <CheckCircle size="0.8125rem" className="mt-0.5 shrink-0 text-emerald-400" />
+                    <CheckCircle size="0.8125rem" className="mt-0.5 shrink-0 text-emerald-400" aria-hidden="true" />
                   ) : (
-                    <XCircle size="0.8125rem" className="mt-0.5 shrink-0 text-[var(--destructive)]" />
+                    <XCircle
+                      size="0.8125rem"
+                      className="mt-0.5 shrink-0 text-[var(--destructive)]"
+                      aria-hidden="true"
+                    />
                   )}
                   <div className="min-w-0">
                     <div className="truncate font-medium">{result.filename}</div>
@@ -243,14 +276,10 @@ export function ImportPersonaModal({ open, onClose }: Props) {
           </div>
         )}
 
-        {/* Footer */}
         <div className="flex justify-end border-t border-[var(--border)] pt-3">
           <button
             type="button"
-            onClick={() => {
-              reset();
-              onClose();
-            }}
+            onClick={handleClose}
             className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
           >
             Close

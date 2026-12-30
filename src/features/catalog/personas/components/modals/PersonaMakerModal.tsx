@@ -1,66 +1,101 @@
-// ──────────────────────────────────────────────
-// Modal: AI Persona Maker
-// Streams persona generation and lets user review/edit before saving.
-// ──────────────────────────────────────────────
-import { useState, useRef, useCallback, useMemo } from "react";
-import { Modal } from "../../../../../shared/components/ui/Modal";
-import { useConnections } from "../../../connections/index";
-import { useCreatePersona } from "../../hooks/use-personas";
-import { useUIStore } from "../../../../../shared/stores/ui.store";
-import { Sparkles, Loader2, Wand2, CheckCircle, AlertCircle, ChevronDown, User, Save } from "lucide-react";
-import { DekiWorkingWindow } from "../../../../../shared/components/ui/DekiWorkingWindow";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Check, Loader2, Sparkles, Wand2 } from "lucide-react";
 import { generatePersonaMaker } from "../../../../../engine/generation/makers";
 import { llmApi } from "../../../../../shared/api/llm-api";
+import { DekiWorkingWindow } from "../../../../../shared/components/ui/DekiWorkingWindow";
+import { Modal } from "../../../../../shared/components/ui/Modal";
 import { filterLanguageGenerationConnections } from "../../../../../shared/lib/connection-filters";
 import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { useConnections } from "../../../connections/index";
+import { useCreatePersona } from "../../hooks/use-personas";
 
-interface Props {
+interface PersonaMakerModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-type ConnectionRow = {
+interface ConnectionOption {
   id: string;
-  name: string;
-  provider: string;
-  model: string;
-};
+  name?: string | null;
+  provider?: string | null;
+  model?: string | null;
+}
 
-type GeneratedData = {
+interface GeneratedPersonaData {
   name?: string;
   description?: string;
   personality?: string;
   scenario?: string;
   backstory?: string;
   appearance?: string;
-};
+}
 
-export function PersonaMakerModal({ open, onClose }: Props) {
-  const { data: rawConnections } = useConnections();
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error || (typeof error === "object" && error !== null)) &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+function readString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export function PersonaMakerModal({ open, onClose }: PersonaMakerModalProps) {
+  const openPersonaDetail = useUIStore((state) => state.openPersonaDetail);
+  const enableStreaming = useUIStore((state) => state.enableStreaming);
+  const { data: connectionsData } = useConnections();
   const createPersona = useCreatePersona();
-  const openPersonaDetail = useUIStore((s) => s.openPersonaDetail);
-  const enableStreaming = useUIStore((s) => s.enableStreaming);
-
-  const [prompt, setPrompt] = useState("");
-  const [connectionId, setConnectionId] = useState("");
-  const [streaming, setStreaming] = useState(false);
-  const [streamText, setStreamText] = useState("");
-  const [generated, setGenerated] = useState<GeneratedData | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
 
   const connections = useMemo(
-    () => filterLanguageGenerationConnections(rawConnections as ConnectionRow[] | undefined) as ConnectionRow[],
-    [rawConnections],
+    () => filterLanguageGenerationConnections(connectionsData as ConnectionOption[] | undefined),
+    [connectionsData],
   );
 
-  if (!connectionId && connections.length > 0) {
-    setConnectionId(connections[0].id);
-  }
+  const [prompt, setPrompt] = useState("");
+  const [selectedConnectionId, setSelectedConnectionId] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [streamText, setStreamText] = useState("");
+  const [generated, setGenerated] = useState<GeneratedPersonaData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  const handleGenerate = useCallback(async () => {
-    if (!prompt.trim() || !connectionId) return;
+  const abortRef = useRef<AbortController | null>(null);
+
+  const effectiveConnectionId =
+    selectedConnectionId && connections.some((connection) => connection.id === selectedConnectionId)
+      ? selectedConnectionId
+      : (connections[0]?.id ?? "");
+
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    },
+    [],
+  );
+
+  const resetState = () => {
+    setPrompt("");
+    setSelectedConnectionId("");
+    setStreamText("");
+    setGenerated(null);
+    setError(null);
+  };
+
+  const handleClose = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setStreaming(false);
+    resetState();
+    onClose();
+  };
+
+  const handleGenerate = async () => {
+    if (!prompt.trim() || !effectiveConnectionId || streaming) return;
 
     setStreaming(true);
     setStreamText("");
@@ -70,55 +105,71 @@ export function PersonaMakerModal({ open, onClose }: Props) {
     const abort = new AbortController();
     abortRef.current = abort;
 
+    let fullText = "";
+    let parsed: GeneratedPersonaData | null = null;
+
     try {
-      let fullText = "";
-      let parsed: GeneratedData | null = null;
-      for await (const event of generatePersonaMaker(
+      const stream = generatePersonaMaker(
         { llm: llmApi },
-        { prompt, connectionId, streaming: enableStreaming },
+        {
+          prompt: prompt.trim(),
+          connectionId: effectiveConnectionId,
+          streaming: enableStreaming,
+        },
         abort.signal,
-      )) {
+      );
+
+      for await (const event of stream) {
         if (event.type === "token") {
           fullText += event.data;
           setStreamText(fullText);
         } else if (event.type === "done") {
-          parsed = JSON.parse(event.data) as GeneratedData;
+          try {
+            const candidate = JSON.parse(event.data) as unknown;
+            if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+              parsed = candidate as GeneratedPersonaData;
+            }
+          } catch {
+            parsed = null;
+          }
         }
       }
 
-      if (parsed) setGenerated(parsed);
-      else setError("Generated text wasn't valid JSON. You can try again.");
+      if (abort.signal.aborted) return;
+
+      if (parsed && (readString(parsed.name).trim() || readString(parsed.description).trim())) {
+        setGenerated(parsed);
+      } else {
+        setError("Generated text wasn't valid JSON. You can try again.");
+      }
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if (!isAbortError(err)) {
         setError(toUserMessage(err, { fallback: "Generation failed. Try again." }));
       }
     } finally {
       setStreaming(false);
       abortRef.current = null;
     }
-  }, [prompt, connectionId, enableStreaming]);
+  };
 
   const handleSave = async () => {
-    if (!generated?.name) return;
+    if (!generated || saving) return;
+
     setSaving(true);
+    setError(null);
+
     try {
-      const result = await createPersona.mutateAsync({
-        name: generated.name,
-        description: generated.description ?? "",
-        personality: generated.personality ?? "",
-        scenario: generated.scenario ?? "",
-        backstory: generated.backstory ?? "",
-        appearance: generated.appearance ?? "",
-      });
+      const created = (await createPersona.mutateAsync({
+        name: readString(generated.name).trim() || "Generated Persona",
+        description: readString(generated.description),
+        personality: readString(generated.personality),
+        scenario: readString(generated.scenario),
+        backstory: readString(generated.backstory),
+        appearance: readString(generated.appearance),
+      })) as { id?: unknown } | null | undefined;
+      const personaId = typeof created?.id === "string" && created.id.trim() ? created.id : null;
 
-      const personaId = (result as { id: string })?.id;
-
-      onClose();
-      setPrompt("");
-      setStreamText("");
-      setGenerated(null);
-      setError(null);
-
+      handleClose();
       if (personaId) {
         openPersonaDetail(personaId);
       }
@@ -129,151 +180,179 @@ export function PersonaMakerModal({ open, onClose }: Props) {
     }
   };
 
-  const handleClose = () => {
-    if (abortRef.current) abortRef.current.abort();
-    onClose();
-  };
-
   return (
-    <Modal open={open} onClose={handleClose} title="✦ AI Persona Maker" width="max-w-lg">
+    <Modal open={open} onClose={handleClose} title="AI Persona Maker" width="max-w-lg">
       <DekiWorkingWindow visible={streaming || saving} />
-      <div className="space-y-4">
-        {/* Connection selector */}
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium text-[var(--muted-foreground)]">API Connection</label>
-          <div className="relative">
-            <select
-              value={connectionId}
-              onChange={(e) => setConnectionId(e.target.value)}
-              className="w-full appearance-none rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 pr-8 text-sm outline-none focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
-            >
-              {connections.length === 0 && <option value="">No connections available</option>}
-              {connections.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.model})
+
+      <div className="flex flex-col gap-3.5">
+        <div>
+          <label
+            htmlFor="persona-maker-connection"
+            className="mb-1 block text-xs font-medium text-[var(--muted-foreground)]"
+          >
+            Connection
+          </label>
+          <select
+            id="persona-maker-connection"
+            value={effectiveConnectionId}
+            onChange={(event) => setSelectedConnectionId(event.target.value)}
+            disabled={streaming || connections.length === 0}
+            className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)] disabled:opacity-50"
+          >
+            {connections.length === 0 ? (
+              <option value="">No language connections available</option>
+            ) : (
+              connections.map((connection) => (
+                <option key={connection.id} value={connection.id}>
+                  {connection.name || connection.id}
+                  {connection.model ? ` (${connection.model})` : ""}
                 </option>
-              ))}
-            </select>
-            <ChevronDown
-              size="0.875rem"
-              className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
-            />
-          </div>
+              ))
+            )}
+          </select>
         </div>
 
-        {/* Prompt input */}
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium text-[var(--muted-foreground)]">Persona Concept</label>
+        <div>
+          <label
+            htmlFor="persona-maker-prompt"
+            className="mb-1 block text-xs font-medium text-[var(--muted-foreground)]"
+          >
+            Persona Concept
+          </label>
           <textarea
+            id="persona-maker-prompt"
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            rows={3}
-            className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm outline-none placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
-            placeholder="Describe your persona... e.g. 'A wandering bard with a mysterious past who speaks in riddles and carries a silver lute'"
+            onChange={(event) => setPrompt(event.target.value)}
+            disabled={streaming}
+            rows={4}
+            placeholder="Describe the persona you want to play as — role, vibe, background, appearance..."
+            className="w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm leading-relaxed outline-none ring-1 ring-transparent transition-shadow placeholder:text-[var(--muted-foreground)]/50 focus:ring-[var(--primary)] disabled:opacity-50"
           />
         </div>
 
-        {/* Generate button */}
         <button
-          onClick={handleGenerate}
-          disabled={streaming || !prompt.trim() || !connectionId}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-400 to-fuchsia-500 px-4 py-2.5 text-sm font-medium text-white shadow-md shadow-violet-500/20 transition-all hover:shadow-lg hover:shadow-violet-500/30 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+          type="button"
+          onClick={() => void handleGenerate()}
+          disabled={streaming || !prompt.trim() || !effectiveConnectionId}
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {streaming ? (
             <>
-              <Loader2 size="0.9375rem" className="animate-spin" />
-              Generating…
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+              <span>Generating…</span>
             </>
           ) : (
             <>
-              <Wand2 size="0.9375rem" />
-              Generate Persona
+              <Wand2 size="0.875rem" aria-hidden="true" />
+              <span>Generate Persona</span>
             </>
           )}
         </button>
 
-        {/* Streaming preview */}
         {streaming && streamText && (
-          <div className="max-h-48 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--card)] p-3">
-            <div className="flex items-center gap-1.5 mb-2">
-              <Sparkles size="0.75rem" className="animate-pulse text-violet-400" />
-              <span className="text-[0.625rem] font-medium text-violet-400">Generating…</span>
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-[var(--primary)]">
+              <Sparkles size="0.8125rem" className="animate-pulse" aria-hidden="true" />
+              <span>Generating…</span>
             </div>
-            <pre className="whitespace-pre-wrap text-xs text-[var(--muted-foreground)] font-mono">
+            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">
               {streamText.slice(-500)}
             </pre>
           </div>
         )}
 
-        {/* Error */}
         {error && (
-          <div className="flex items-start gap-2 rounded-xl border border-[var(--destructive)]/30 bg-[var(--destructive)]/5 p-3">
-            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0 text-[var(--destructive)]" />
-            <p className="text-xs text-[var(--destructive)]">{error}</p>
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-500"
+          >
+            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
           </div>
         )}
 
-        {/* Generated preview */}
         {generated && (
           <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
-            <div className="flex items-center gap-2">
-              <CheckCircle size="0.875rem" className="text-emerald-500" />
-              <span className="text-xs font-medium text-emerald-500">Persona Generated!</span>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="truncate text-sm font-semibold text-[var(--foreground)]">
+                {readString(generated.name).trim() || "Generated Persona"}
+              </h3>
+              <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[0.6875rem] font-medium text-emerald-400">
+                Preview
+              </span>
             </div>
 
-            {/* Preview card */}
-            <div className="flex items-start gap-3 rounded-xl bg-[var(--card)] p-3">
-              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-400 to-teal-500 shadow-md">
-                <User size="1.25rem" className="text-white" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <h4 className="font-bold">{generated.name}</h4>
-                <p className="mt-0.5 text-xs text-[var(--muted-foreground)] line-clamp-2">
-                  {generated.description?.slice(0, 200)}
+            {readString(generated.description).trim() && (
+              <div>
+                <p className="text-[0.6875rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                  Description
+                </p>
+                <p className="mt-0.5 line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed text-[var(--foreground)]">
+                  {generated.description}
                 </p>
               </div>
-            </div>
+            )}
 
-            {/* Preview sections */}
-            <div className="grid gap-2 text-xs">
-              {generated.personality && <PreviewSection label="Personality" text={generated.personality} />}
-              {generated.backstory && <PreviewSection label="Backstory" text={generated.backstory} />}
-              {generated.appearance && <PreviewSection label="Appearance" text={generated.appearance} />}
-              {generated.scenario && <PreviewSection label="Scenario" text={generated.scenario} />}
-            </div>
+            {readString(generated.personality).trim() && (
+              <div>
+                <p className="text-[0.6875rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                  Personality
+                </p>
+                <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap text-xs leading-relaxed text-[var(--foreground)]">
+                  {generated.personality}
+                </p>
+              </div>
+            )}
 
-            {/* Save button */}
+            {readString(generated.appearance).trim() && (
+              <div>
+                <p className="text-[0.6875rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                  Appearance
+                </p>
+                <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap text-xs leading-relaxed text-[var(--foreground)]">
+                  {generated.appearance}
+                </p>
+              </div>
+            )}
+
+            {readString(generated.backstory).trim() && (
+              <div>
+                <p className="text-[0.6875rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                  Backstory
+                </p>
+                <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap text-xs leading-relaxed text-[var(--foreground)]">
+                  {generated.backstory}
+                </p>
+              </div>
+            )}
+
+            {readString(generated.scenario).trim() && (
+              <div>
+                <p className="text-[0.6875rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                  Scenario
+                </p>
+                <p className="mt-0.5 line-clamp-2 whitespace-pre-wrap text-xs leading-relaxed text-[var(--foreground)]">
+                  {generated.scenario}
+                </p>
+              </div>
+            )}
+
             <button
-              onClick={handleSave}
+              type="button"
+              onClick={() => void handleSave()}
               disabled={saving}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-400 to-teal-500 px-4 py-2.5 text-sm font-medium text-white shadow-md shadow-emerald-500/20 transition-all hover:shadow-lg active:scale-[0.98] disabled:opacity-50"
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving ? (
-                <>
-                  <Loader2 size="0.9375rem" className="animate-spin" />
-                  Saving…
-                </>
+                <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
               ) : (
-                <>
-                  <Save size="0.9375rem" />
-                  Save & Edit Persona
-                </>
+                <Check size="0.875rem" aria-hidden="true" />
               )}
+              <span>{saving ? "Saving…" : "Save & Edit Persona"}</span>
             </button>
           </div>
         )}
       </div>
     </Modal>
-  );
-}
-
-function PreviewSection({ label, text }: { label: string; text: string }) {
-  return (
-    <div className="rounded-lg bg-[var(--secondary)] p-2.5">
-      <span className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-        {label}
-      </span>
-      <p className="mt-1 text-[var(--foreground)] line-clamp-3">{text}</p>
-    </div>
   );
 }

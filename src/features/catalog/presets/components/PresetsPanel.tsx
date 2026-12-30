@@ -1,48 +1,41 @@
-// ──────────────────────────────────────────────
-// Panel: Presets (overhauled — search, assign, edit, duplicate)
-// ──────────────────────────────────────────────
-import { useState, useMemo, useCallback, type DragEvent, type ReactNode } from "react";
+import { useCallback, useMemo, useState, type DragEvent, type ReactNode } from "react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FolderOpen,
+  FolderPlus,
+  Pencil,
+  Plus,
+  Sliders,
+  Star,
+  ToggleLeft,
+  ToggleRight,
+  Trash2,
+  Wrench,
+} from "lucide-react";
 import { toast } from "sonner";
-import { usePresets, useDeletePreset, useDuplicatePreset, useSetDefaultPreset } from "../hooks/use-presets";
-import { useUpdateChat, useUpdateChatMetadata } from "../../chats/index";
+import type { PromptPreset } from "../../../../engine/contracts/types/prompt";
+import { boolish } from "../../../../engine/generation/runtime-records";
+import { isRecord } from "../../../../engine/shared/value-readers";
+import { exportApi } from "../../../../shared/api/export-api";
+import { storageApi } from "../../../../shared/api/storage-api";
+import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
+import { toUserMessage } from "../../../../shared/lib/error-message";
+import { cn } from "../../../../shared/lib/utils";
+import { useChatStore } from "../../../../shared/stores/chat.store";
+import { useUIStore } from "../../../../shared/stores/ui.store";
 import {
   useCustomToolCapabilities,
   useCustomTools,
   useDeleteCustomTool,
   useSetCustomToolEnabled,
-  type CustomToolCapabilities,
   type CustomToolRow,
 } from "../../agents/index";
-import { RegexScriptsSection } from "../../regex-scripts/shell";
-import { useChatStore } from "../../../../shared/stores/chat.store";
-import { useUIStore } from "../../../../shared/stores/ui.store";
-import { exportApi } from "../../../../shared/api/export-api";
-import { storageApi } from "../../../../shared/api/storage-api";
-import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
-import { ChoiceSelectionModal } from "./ChoiceSelectionModal";
-import {
-  Plus,
-  Upload,
-  FileText,
-  Trash2,
-  Check,
-  Copy,
-  Code2,
-  Hash,
-  Star,
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
-  FolderPlus,
-  Pencil,
-  ToggleLeft,
-  ToggleRight,
-  Wrench,
-} from "lucide-react";
-import { cn } from "../../../../shared/lib/utils";
-import { boolish } from "../../../../engine/generation/runtime-records";
-import { isRecord } from "../../../../engine/shared/value-readers";
-import { normalizeChoiceSelections, type ChoiceSelections } from "../lib/choice-selections";
+import { useUpdateChat, useUpdateChatMetadata } from "../../chats/index";
+import { CatalogListRow, CatalogListState } from "../../components/CatalogListPrimitives";
 import {
   CatalogActionBar,
   CatalogRowActions,
@@ -58,200 +51,206 @@ import {
   useMoveLibraryItem,
   useUpdateLibraryFolder,
 } from "../../library-folders";
-import { toUserMessage } from "../../../../shared/lib/error-message";
-
-type PresetRow = {
-  id: string;
-  name: string;
-  description: string;
-  wrapFormat?: string;
-  isDefault?: string | boolean;
-  author?: string;
-  sectionOrder?: string | string[];
-  folderId?: string | null;
-};
-
-type PresetChoices = ChoiceSelections;
+import { RegexScriptsSection } from "../../regex-scripts/shell";
+import { useDeletePreset, useDuplicatePreset, usePresets, useSetDefaultPreset } from "../hooks/use-presets";
+import { normalizeChoiceSelections } from "../lib/choice-selections";
+import { ChoiceSelectionModal } from "./ChoiceSelectionModal";
 
 const PRESET_LIBRARY_DRAG_MIME = "application/x-de-koi-preset-id";
-
-// The selection toolbar's folder picker: "" is its prompt, this value means "out of any folder".
 const MOVE_TO_UNFILED = "__unfiled__";
 
-function getPresetChoices(metadata: unknown): PresetChoices {
-  if (typeof metadata === "string") {
-    try {
-      return getPresetChoices(JSON.parse(metadata));
-    } catch {
-      return {};
-    }
-  }
-  return normalizeChoiceSelections(isRecord(metadata) ? metadata.presetChoices : undefined);
+function isDefaultPreset(preset: PromptPreset): boolean {
+  return boolish(preset.isDefault ?? (preset as { default?: unknown }).default, false);
+}
+
+function countToolParameters(schema: unknown): number {
+  if (!isRecord(schema)) return 0;
+  const props = schema.properties;
+  if (!isRecord(props)) return 0;
+  return Object.keys(props).length;
+}
+
+function isToolEnabled(value: unknown): boolean {
+  return boolish(value, false);
 }
 
 export function PresetsPanel() {
   const { data: presets, isLoading } = usePresets();
-  const { data: customTools } = useCustomTools();
-  const { data: customToolCapabilities } = useCustomToolCapabilities();
   const deletePreset = useDeletePreset();
   const duplicatePreset = useDuplicatePreset();
   const setDefaultPreset = useSetDefaultPreset();
-  const setCustomToolEnabled = useSetCustomToolEnabled();
+  const updateChat = useUpdateChat();
+  const updateMetadata = useUpdateChatMetadata();
+
+  const { data: customTools } = useCustomTools();
+  const { data: customToolCapabilities } = useCustomToolCapabilities();
   const deleteCustomTool = useDeleteCustomTool();
+  const setCustomToolEnabled = useSetCustomToolEnabled();
+
   const {
     data: presetFolders,
-    isLoading: presetFoldersLoading,
-    isError: presetFoldersError,
-    refetch: refetchPresetFolders,
+    isLoading: foldersLoading,
+    isError: foldersError,
+    refetch: refetchFolders,
   } = useLibraryFolders("presets");
   const createPresetFolder = useCreateLibraryFolder("presets");
   const updatePresetFolder = useUpdateLibraryFolder("presets");
   const deletePresetFolder = useDeleteLibraryFolder("presets");
   const movePresetItem = useMoveLibraryItem("presets");
-  const openModal = useUIStore((s) => s.openModal);
-  const openPresetDetail = useUIStore((s) => s.openPresetDetail);
-  const openToolDetail = useUIStore((s) => s.openToolDetail);
-  const activeChat = useChatStore((s) => s.activeChat);
-  const updateChat = useUpdateChat();
-  const updateMetadata = useUpdateChatMetadata();
-  const [search, setSearch] = useState("");
-  const [choiceModalPresetId, setChoiceModalPresetId] = useState<string | null>(null);
+
+  const activeChat = useChatStore((state) => state.activeChat);
+  const openModal = useUIStore((state) => state.openModal);
+  const openPresetDetail = useUIStore((state) => state.openPresetDetail);
+  const openToolDetail = useUIStore((state) => state.openToolDetail);
+
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedPresetIds, setSelectedPresetIds] = useState<Set<string>>(new Set());
   const [exportingSelected, setExportingSelected] = useState(false);
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editFolderName, setEditFolderName] = useState("");
   const [draggedPresetId, setDraggedPresetId] = useState<string | null>(null);
-  const [presetDropTargetId, setPresetDropTargetId] = useState<string | null | undefined>(undefined);
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | null | undefined>(undefined);
+  const [choiceModalPresetId, setChoiceModalPresetId] = useState<string | null>(null);
 
-  const canAssignToActiveChat = !!activeChat && activeChat.mode !== "conversation";
-  const activePresetId = canAssignToActiveChat ? (activeChat?.promptPresetId ?? null) : null;
+  const presetList = useMemo(() => (presets ?? []) as PromptPreset[], [presets]);
+  const folderList = useMemo(() => presetFolders ?? [], [presetFolders]);
+  const customToolRows = useMemo(() => (customTools ?? []) as CustomToolRow[], [customTools]);
 
   const filteredPresets = useMemo(() => {
-    if (!presets) return [];
-    if (!search.trim()) return presets as unknown as PresetRow[];
-    const q = search.toLowerCase();
-    return (presets as unknown as PresetRow[]).filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        (p.description ?? "").toLowerCase().includes(q) ||
-        (p.author ?? "").toLowerCase().includes(q),
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return presetList;
+    return presetList.filter(
+      (preset) => preset.name.toLowerCase().includes(query) || (preset.description ?? "").toLowerCase().includes(query),
     );
-  }, [presets, search]);
+  }, [presetList, searchQuery]);
 
-  const presetFolderList = useMemo(() => presetFolders ?? [], [presetFolders]);
-  const customToolRows = useMemo(() => (customTools ?? []) as CustomToolRow[], [customTools]);
-  const presetLibraryLoading = isLoading || presetFoldersLoading;
-  const presetFolderDataReady = !presetFoldersLoading && !presetFoldersError;
-  const presetFiltersActive = search.trim().length > 0;
-
-  const presetFolderIds = useMemo(() => new Set(presetFolderList.map((folder) => folder.id)), [presetFolderList]);
+  const folderIds = useMemo(() => new Set(folderList.map((folder) => folder.id)), [folderList]);
+  const foldersReady = !foldersLoading && !foldersError;
+  const libraryLoading = isLoading || foldersLoading;
+  const searchActive = searchQuery.trim().length > 0;
 
   const rootPresets = useMemo(
-    () => filteredPresets.filter((preset) => !preset.folderId || !presetFolderIds.has(preset.folderId)),
-    [filteredPresets, presetFolderIds],
+    () => filteredPresets.filter((preset) => !preset.folderId || !folderIds.has(preset.folderId)),
+    [filteredPresets, folderIds],
   );
 
   const presetsByFolder = useMemo(() => {
-    const byFolder = new Map<string, PresetRow[]>();
-    for (const folder of presetFolderList) byFolder.set(folder.id, []);
+    const map = new Map<string, PromptPreset[]>();
+    for (const folder of folderList) map.set(folder.id, []);
     for (const preset of filteredPresets) {
-      if (preset.folderId && byFolder.has(preset.folderId)) {
-        byFolder.get(preset.folderId)?.push(preset);
+      if (preset.folderId && map.has(preset.folderId)) {
+        map.get(preset.folderId)?.push(preset);
       }
     }
-    return byFolder;
-  }, [filteredPresets, presetFolderList]);
+    return map;
+  }, [filteredPresets, folderList]);
 
-  const displayedPresetFolders = useMemo(() => {
-    if (!presetFiltersActive) return presetFolderList;
-    return presetFolderList.filter((folder) => (presetsByFolder.get(folder.id)?.length ?? 0) > 0);
-  }, [presetFiltersActive, presetFolderList, presetsByFolder]);
+  const displayedFolders = useMemo(() => {
+    if (!searchActive) return folderList;
+    return folderList.filter((folder) => (presetsByFolder.get(folder.id)?.length ?? 0) > 0);
+  }, [folderList, presetsByFolder, searchActive]);
 
-  const selectPreset = async (presetId: string) => {
-    if (!activeChat) return;
-    if (activeChat.mode === "conversation") {
-      toast.error("Prompt presets don't apply to Conversation chats. Open a Roleplay chat to use one.");
-      return;
-    }
-    const newId = activePresetId === presetId ? null : presetId;
-    const previousId = activePresetId;
-    let presetUpdated = false;
+  const canAssignToActiveChat = Boolean(activeChat && activeChat.mode !== "conversation");
+  const canDragPresets = foldersReady && folderList.length > 0 && !selectionMode;
 
-    try {
-      await updateChat.mutateAsync({ id: activeChat.id, promptPresetId: newId });
-      presetUpdated = true;
-      await updateMetadata.mutateAsync({ id: activeChat.id, presetChoices: {} });
-    } catch (error) {
-      if (presetUpdated) {
-        try {
-          await updateChat.mutateAsync({ id: activeChat.id, promptPresetId: previousId });
-        } catch (rollbackError) {
-          toast.error("Preset switch needs attention", {
-            description:
-              rollbackError instanceof Error
-                ? `Choices were preserved, but the previous preset could not be restored: ${rollbackError.message}`
-                : "Choices were preserved, but the previous preset could not be restored.",
-          });
-          return;
-        }
-      }
-      toast.error("Failed to change prompt preset", {
-        description: toUserMessage(error, { fallback: "The current preset and choices were kept. Try again." }),
-      });
-      return;
-    }
-
-    if (!newId) {
-      setChoiceModalPresetId(null);
-      return;
-    }
-
-    try {
-      const choiceBlocks = await storageApi.list("prompt-variables", { filters: { presetId: newId } });
-      setChoiceModalPresetId(choiceBlocks.length > 0 ? newId : null);
-    } catch {
-      setChoiceModalPresetId(null);
-    }
-  };
-
-  const getSectionCount = (preset: PresetRow) => (Array.isArray(preset.sectionOrder) ? preset.sectionOrder.length : 0);
-
-  const exitSelectionMode = () => {
+  const exitSelectionMode = useCallback(() => {
     setSelectionMode(false);
     setSelectedPresetIds(new Set());
-  };
+  }, []);
 
-  const toggleSelection = (presetId: string) => {
+  const toggleSelection = useCallback((presetId: string) => {
     setSelectedPresetIds((prev) => {
       const next = new Set(prev);
       if (next.has(presetId)) next.delete(presetId);
       else next.add(presetId);
       return next;
     });
-  };
+  }, []);
 
-  const handleExportSelected = async () => {
-    if (selectedPresetIds.size === 0) return;
-    setExportingSelected(true);
-    try {
-      exportApi.triggerDownload(await exportApi.promptsBulk([...selectedPresetIds]));
-      toast.success(`Exported ${selectedPresetIds.size} preset${selectedPresetIds.size === 1 ? "" : "s"}`);
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't export presets. Try again." }));
-    } finally {
-      setExportingSelected(false);
-    }
-  };
+  const selectPreset = useCallback(
+    async (newId: string | null) => {
+      if (!activeChat) return;
+      if (activeChat.mode === "conversation") {
+        toast.warning("Prompt presets are not used in Conversation mode.");
+        return;
+      }
+
+      const previousId = activeChat.promptPresetId ?? null;
+      try {
+        await updateChat.mutateAsync({ id: activeChat.id, promptPresetId: newId });
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't update chat preset. Try again." }));
+        return;
+      }
+
+      try {
+        await updateMetadata.mutateAsync({ id: activeChat.id, presetChoices: {} });
+      } catch (error) {
+        try {
+          await updateChat.mutateAsync({ id: activeChat.id, promptPresetId: previousId });
+          toast.error(toUserMessage(error, { fallback: "Couldn't reset preset choices. Previous preset restored." }));
+        } catch (rollbackError) {
+          toast.error(
+            toUserMessage(rollbackError, {
+              fallback: "Couldn't reset preset choices or restore the previous preset.",
+            }),
+          );
+        }
+        return;
+      }
+
+      if (newId) {
+        try {
+          const variables = await storageApi.list<unknown>("prompt-variables", { filters: { presetId: newId } });
+          if (Array.isArray(variables) && variables.length > 0) {
+            setChoiceModalPresetId(newId);
+          }
+        } catch {
+          // Non-fatal: the preset is assigned; choices can be configured from chat settings.
+        }
+      }
+    },
+    [activeChat, updateChat, updateMetadata],
+  );
+
+  const handleMoveSelectedToFolder = useCallback(
+    async (folderId: string | null) => {
+      const presetById = new Map(presetList.map((preset) => [preset.id, preset]));
+      const ids = [...selectedPresetIds].filter((id) => {
+        const existingFolderId = presetById.get(id)?.folderId ?? null;
+        const normalizedFolderId = existingFolderId && folderIds.has(existingFolderId) ? existingFolderId : null;
+        return normalizedFolderId !== folderId;
+      });
+      if (ids.length === 0) return;
+
+      const results = await Promise.allSettled(ids.map((id) => movePresetItem.mutateAsync({ itemId: id, folderId })));
+      const failedCount = results.filter((result) => result.status === "rejected").length;
+      const movedCount = ids.length - failedCount;
+      const folderName = folderId ? folderList.find((folder) => folder.id === folderId)?.name : null;
+
+      if (movedCount > 0) {
+        const plural = movedCount === 1 ? "" : "s";
+        toast.success(
+          folderName
+            ? `Moved ${movedCount} preset${plural} to "${folderName}"`
+            : `Moved ${movedCount} preset${plural} out of folders`,
+        );
+      }
+      if (failedCount > 0) {
+        toast.error(`Couldn't move ${failedCount} preset${failedCount === 1 ? "" : "s"}. Try again.`);
+      }
+    },
+    [folderIds, folderList, movePresetItem, presetList, selectedPresetIds],
+  );
 
   const handleDeleteSelected = useCallback(async () => {
     const ids = [...selectedPresetIds];
     if (ids.length === 0) return;
-
     if (
       !(await showConfirmDialog({
         title: "Delete Presets",
-        message: `Delete ${ids.length} preset${ids.length === 1 ? "" : "s"}?`,
+        message: `Delete ${ids.length} preset${ids.length === 1 ? "" : "s"}? This cannot be undone.`,
         confirmLabel: "Delete",
         tone: "destructive",
       }))
@@ -266,36 +265,39 @@ export function PresetsPanel() {
     if (deletedCount > 0) {
       toast.success(`Deleted ${deletedCount} preset${deletedCount === 1 ? "" : "s"}`);
     }
-
     if (failedIds.length > 0) {
       setSelectedPresetIds(new Set(failedIds));
       toast.error(`Couldn't delete ${failedIds.length} preset${failedIds.length === 1 ? "" : "s"}. Try again.`);
       return;
     }
-
     exitSelectionMode();
-  }, [selectedPresetIds, deletePreset]);
+  }, [deletePreset, exitSelectionMode, selectedPresetIds]);
+
+  const handleExportSelected = useCallback(async () => {
+    const ids = [...selectedPresetIds];
+    if (ids.length === 0) return;
+    setExportingSelected(true);
+    try {
+      exportApi.triggerDownload(await exportApi.promptsBulk(ids));
+      toast.success(`Exported ${ids.length} preset${ids.length === 1 ? "" : "s"}`);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't export presets. Try again." }));
+    } finally {
+      setExportingSelected(false);
+    }
+  }, [selectedPresetIds]);
 
   const handleCreateFolder = useCallback(() => {
-    createPresetFolder.mutate({ name: getNextUnnamedLibraryFolderName(presetFolderList) });
-  }, [createPresetFolder, presetFolderList]);
-
-  const handleStartRenameFolder = useCallback((folderId: string, name: string) => {
-    setEditingFolderId(folderId);
-    setEditFolderName(name);
-  }, []);
+    createPresetFolder.mutate({ name: getNextUnnamedLibraryFolderName(folderList) });
+  }, [createPresetFolder, folderList]);
 
   const handleRenameFolder = useCallback(
     (folderId: string) => {
-      const name = editFolderName.trim();
-      if (!name) {
-        setEditingFolderId(null);
-        setEditFolderName("");
-        return;
-      }
-      updatePresetFolder.mutate({ id: folderId, name });
+      const trimmed = editFolderName.trim();
       setEditingFolderId(null);
       setEditFolderName("");
+      if (!trimmed) return;
+      updatePresetFolder.mutate({ id: folderId, name: trimmed });
     },
     [editFolderName, updatePresetFolder],
   );
@@ -317,79 +319,10 @@ export function PresetsPanel() {
     [deletePresetFolder],
   );
 
-  const handleToggleFolderCollapsed = useCallback(
-    (folderId: string, collapsed: boolean) => {
-      updatePresetFolder.mutate({ id: folderId, collapsed });
-    },
-    [updatePresetFolder],
-  );
-
-  const clearPresetDragState = useCallback(() => {
+  const clearDragState = useCallback(() => {
     setDraggedPresetId(null);
-    setPresetDropTargetId(undefined);
+    setDropTargetFolderId(undefined);
   }, []);
-
-  const canDragPresets = presetFolderDataReady && presetFolderList.length > 0 && !selectionMode;
-  const presetFolderMoveOptions = presetFolderDataReady ? presetFolderList : [];
-
-  const handleDeletePreset = useCallback(
-    async (preset: PresetRow) => {
-      if (
-        await showConfirmDialog({
-          title: "Delete Preset",
-          message: `Delete "${preset.name}"?`,
-          confirmLabel: "Delete",
-          tone: "destructive",
-        })
-      ) {
-        deletePreset.mutate(preset.id);
-      }
-    },
-    [deletePreset],
-  );
-
-  const handleDuplicate = useCallback(
-    async (preset: PresetRow) => {
-      try {
-        await duplicatePreset.mutateAsync(preset.id);
-        toast.success(`Copied "${preset.name}"`);
-      } catch (error) {
-        toast.error(toUserMessage(error, { fallback: `Couldn't copy "${preset.name}". Try again.` }));
-      }
-    },
-    [duplicatePreset],
-  );
-
-  // Moving by folder picker (the keyboard- and touch-friendly way; dragging also works on desktop).
-  const handleMoveSelectedToFolder = useCallback(
-    async (folderId: string | null) => {
-      const presetById = new Map(((presets ?? []) as unknown as PresetRow[]).map((preset) => [preset.id, preset]));
-      const ids = [...selectedPresetIds].filter((id) => {
-        const existingFolderId = presetById.get(id)?.folderId ?? null;
-        const currentFolderId = existingFolderId && presetFolderIds.has(existingFolderId) ? existingFolderId : null;
-        return currentFolderId !== folderId;
-      });
-      if (ids.length === 0) return;
-
-      const results = await Promise.allSettled(ids.map((id) => movePresetItem.mutateAsync({ itemId: id, folderId })));
-      const failedCount = results.filter((result) => result.status === "rejected").length;
-      const movedCount = ids.length - failedCount;
-      const folderName = folderId ? presetFolderList.find((folder) => folder.id === folderId)?.name : null;
-
-      if (movedCount > 0) {
-        const plural = movedCount === 1 ? "" : "s";
-        toast.success(
-          folderName
-            ? `Moved ${movedCount} preset${plural} to "${folderName}"`
-            : `Moved ${movedCount} preset${plural} out of folders`,
-        );
-      }
-      if (failedCount > 0) {
-        toast.error(`Couldn't move ${failedCount} preset${failedCount === 1 ? "" : "s"}. Try again.`);
-      }
-    },
-    [movePresetItem, presetFolderIds, presetFolderList, presets, selectedPresetIds],
-  );
 
   const handlePresetDragStart = useCallback(
     (event: DragEvent<HTMLDivElement>, presetId: string) => {
@@ -406,24 +339,24 @@ export function PresetsPanel() {
     [canDragPresets],
   );
 
-  const handlePresetDragOver = useCallback(
+  const handleDragOverTarget = useCallback(
     (event: DragEvent<HTMLDivElement>, folderId: string | null) => {
       if (!draggedPresetId) return;
       event.preventDefault();
       event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      setPresetDropTargetId((current) => (current === folderId ? current : folderId));
+      setDropTargetFolderId((current) => (current === folderId ? current : folderId));
     },
     [draggedPresetId],
   );
 
-  const handlePresetDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
-    const relatedTarget = event.relatedTarget instanceof Node ? event.relatedTarget : null;
-    if (relatedTarget && event.currentTarget.contains(relatedTarget)) return;
-    setPresetDropTargetId(undefined);
+  const handleDragLeaveTarget = useCallback((event: DragEvent<HTMLDivElement>) => {
+    const related = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (related && event.currentTarget.contains(related)) return;
+    setDropTargetFolderId(undefined);
   }, []);
 
-  const handlePresetDrop = useCallback(
+  const handleDropOnTarget = useCallback(
     (event: DragEvent<HTMLDivElement>, folderId: string | null) => {
       event.preventDefault();
       event.stopPropagation();
@@ -432,176 +365,176 @@ export function PresetsPanel() {
         event.dataTransfer.getData(PRESET_LIBRARY_DRAG_MIME) ||
         event.dataTransfer.getData("text/plain");
       if (!presetId) {
-        clearPresetDragState();
+        clearDragState();
         return;
       }
-
-      const existingFolderId = filteredPresets.find((preset) => preset.id === presetId)?.folderId ?? null;
-      const currentFolderId = existingFolderId && presetFolderIds.has(existingFolderId) ? existingFolderId : null;
-      if (currentFolderId !== folderId) {
+      const existingFolderId = presetList.find((preset) => preset.id === presetId)?.folderId ?? null;
+      const normalizedFolderId = existingFolderId && folderIds.has(existingFolderId) ? existingFolderId : null;
+      if (normalizedFolderId !== folderId) {
         movePresetItem.mutate({ itemId: presetId, folderId });
       }
-      clearPresetDragState();
+      clearDragState();
     },
-    [clearPresetDragState, draggedPresetId, filteredPresets, movePresetItem, presetFolderIds],
+    [clearDragState, draggedPresetId, folderIds, movePresetItem, presetList],
   );
 
-  const renderPresetRow = (preset: PresetRow) => {
-    const isSelected = activePresetId === preset.id;
-    const isBulkSelected = selectedPresetIds.has(preset.id);
-    const sectionCount = getSectionCount(preset);
-    const wrapFormat = (preset.wrapFormat ?? "xml") as string;
-    const isDefault = boolish(preset.isDefault ?? (preset as PresetRow & { default?: unknown }).default, false);
+  const renderPresetRow = (preset: PromptPreset) => {
+    const isAssigned = activeChat?.promptPresetId === preset.id;
+    const isDefault = isDefaultPreset(preset);
+    const isSelected = selectedPresetIds.has(preset.id);
+    const sectionCount = Array.isArray(preset.sectionOrder) ? preset.sectionOrder.length : 0;
+    const assignTitle = isAssigned ? "Unassign from chat" : "Assign to chat";
 
-    // Assign to the open chat (when it takes presets), set as default, copy and delete, stacked down
-    // the row's right edge.
-    const assignTitle = isSelected ? "Unassign from chat" : "Assign to chat";
-    const rowActions: CatalogRowAction[] = [
-      ...(canAssignToActiveChat
-        ? [
-            {
-              key: "assign",
-              title: assignTitle,
-              label: `${assignTitle}: ${preset.name}`,
-              icon: <Check size="0.75rem" aria-hidden="true" />,
-              className: isSelected
-                ? "bg-purple-400/15 text-purple-400"
-                : "text-[var(--muted-foreground)] hover:bg-[var(--primary)]/10 hover:text-[var(--primary)]",
-              onClick: () => void selectPreset(preset.id),
-            },
-          ]
-        : []),
+    const actions: CatalogRowAction[] = [];
+    if (canAssignToActiveChat) {
+      actions.push({
+        key: "assign",
+        label: assignTitle,
+        title: assignTitle,
+        icon: <Check size="0.75rem" aria-hidden="true" />,
+        className: isAssigned
+          ? "text-[var(--primary)] hover:bg-[var(--primary)]/15"
+          : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--primary)]",
+        onClick: () => void selectPreset(isAssigned ? null : preset.id),
+      });
+    }
+    actions.push(
       {
         key: "default",
+        label: isDefault ? "Default preset" : "Set as default",
         title: isDefault ? "Default preset" : "Set as default",
-        label: isDefault ? `${preset.name} is the default preset` : `Set ${preset.name} as default`,
-        icon: <Star size="0.75rem" aria-hidden="true" className={isDefault ? "fill-yellow-500" : ""} />,
+        icon: <Star size="0.75rem" className={cn(isDefault && "fill-current")} aria-hidden="true" />,
         className: isDefault
-          ? "text-yellow-500 hover:bg-yellow-500/10"
-          : "text-[var(--muted-foreground)] hover:bg-yellow-500/10 hover:text-yellow-500",
+          ? "text-amber-400 hover:bg-amber-400/15"
+          : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-amber-400",
         onClick: () => setDefaultPreset.mutate(preset.id),
       },
       {
-        key: "duplicate",
+        key: "copy",
+        label: "Copy",
         title: "Copy",
-        label: `Copy ${preset.name}`,
         icon: <Copy size="0.75rem" aria-hidden="true" />,
-        className: "text-[var(--muted-foreground)] hover:bg-sky-400/10 hover:text-sky-400",
-        onClick: () => void handleDuplicate(preset),
+        className: "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+        onClick: () => duplicatePreset.mutate(preset.id),
       },
       {
         key: "delete",
+        label: "Delete",
         title: "Delete",
-        label: `Delete ${preset.name}`,
         icon: <Trash2 size="0.75rem" aria-hidden="true" />,
-        className: "text-[var(--destructive)] hover:bg-[var(--destructive)]/15",
-        onClick: () => void handleDeletePreset(preset),
+        className: "text-[var(--muted-foreground)] hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)]",
+        onClick: async () => {
+          if (
+            await showConfirmDialog({
+              title: "Delete Preset",
+              message: `Delete "${preset.name}"? This cannot be undone.`,
+              confirmLabel: "Delete",
+              tone: "destructive",
+            })
+          ) {
+            deletePreset.mutate(preset.id);
+          }
+        },
       },
-    ];
-    const rowActionsProps = catalogRowActionsRowProps(rowActions.length);
+    );
+
+    const rowActionProps = catalogRowActionsRowProps(actions.length);
 
     return (
       <div
         key={preset.id}
         draggable={canDragPresets}
         onDragStart={(event) => handlePresetDragStart(event, preset.id)}
-        onDragEnd={clearPresetDragState}
-        style={selectionMode ? undefined : rowActionsProps.style}
+        onDragEnd={clearDragState}
+        onClick={() => {
+          if (selectionMode) toggleSelection(preset.id);
+          else openPresetDetail(preset.id);
+        }}
+        style={selectionMode ? undefined : rowActionProps.style}
         className={cn(
-          "group relative flex cursor-pointer items-center gap-3 rounded-xl p-2.5 transition-all hover:bg-[var(--sidebar-accent)]",
-          !selectionMode && rowActionsProps.className,
-          selectionMode && isBulkSelected && "ring-1 ring-purple-400/40 bg-purple-400/10",
-          isSelected && "ring-1 ring-purple-400/40 bg-purple-400/5",
-          draggedPresetId === preset.id && "opacity-55 ring-1 ring-[var(--primary)]/30",
+          "group relative flex cursor-pointer items-center gap-2.5 rounded-xl border p-2.5 transition-colors hover:bg-[var(--sidebar-accent)]",
+          !selectionMode && rowActionProps.className,
+          isAssigned ? "border-[var(--primary)]/45 bg-[var(--primary)]/8" : "border-transparent",
+          isSelected && "border-[var(--primary)]/50 bg-[var(--primary)]/12",
+          draggedPresetId === preset.id && "opacity-45",
         )}
       >
-        {/* Click to open editor */}
-        <div
-          className="flex min-w-0 flex-1 items-center gap-3"
-          onClick={() => {
-            if (selectionMode) toggleSelection(preset.id);
-            else openPresetDetail(preset.id);
-          }}
-        >
-          {selectionMode && (
-            <div
-              className={cn(
-                "flex h-5 w-5 shrink-0 items-center justify-center rounded border-2 transition-colors",
-                isBulkSelected
-                  ? "border-purple-400 bg-purple-400 text-white"
-                  : "border-[var(--muted-foreground)]/40 bg-[var(--secondary)] text-transparent",
-              )}
-            >
-              <Check size="0.75rem" />
-            </div>
+        {selectionMode && (
+          <input
+            type="checkbox"
+            checked={isSelected}
+            onChange={() => toggleSelection(preset.id)}
+            onClick={(event) => event.stopPropagation()}
+            aria-label={`Select ${preset.name}`}
+            className="h-4 w-4 shrink-0 accent-[var(--primary)]"
+          />
+        )}
+
+        <span
+          className={cn(
+            "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl",
+            isAssigned
+              ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+              : "bg-[var(--secondary)] text-[var(--muted-foreground)]",
           )}
-          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-purple-400 to-violet-500 text-white shadow-sm">
-            <FileText size="1rem" />
-            {isSelected && (
-              <div className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-purple-400 shadow-sm">
-                <Check size="0.625rem" className="text-white" />
-              </div>
+        >
+          <Sliders size="0.875rem" aria-hidden="true" />
+        </span>
+
+        <div className={cn("min-w-0 flex-1", !selectionMode && "pr-8 max-md:pr-0")}>
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-xs font-medium text-[var(--foreground)]">{preset.name}</span>
+            {isDefault && (
+              <span className="shrink-0 rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[0.5625rem] font-medium text-amber-400">
+                Default
+              </span>
+            )}
+            {isAssigned && (
+              <span className="shrink-0 rounded-full bg-[var(--primary)]/15 px-1.5 py-0.5 text-[0.5625rem] font-medium text-[var(--primary)]">
+                Active
+              </span>
             )}
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="truncate text-sm font-medium">{preset.name}</span>
-              {isDefault && (
-                <span className="shrink-0 rounded bg-purple-400/15 px-1 py-0.5 text-[0.5625rem] font-medium text-purple-400">
-                  DEFAULT
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-2 text-[0.6875rem] text-[var(--muted-foreground)]">
-              <span className="flex items-center gap-0.5">
-                {wrapFormat === "xml" ? <Code2 size="0.5625rem" /> : <Hash size="0.5625rem" />}
-                {wrapFormat.toUpperCase()}
-              </span>
-              <span>{sectionCount} sections</span>
-              {preset.author && <span className="truncate">by {preset.author}</span>}
-            </div>
+          {preset.description && (
+            <div className="mt-0.5 truncate text-[0.625rem] text-[var(--muted-foreground)]">{preset.description}</div>
+          )}
+          <div className="mt-0.5 text-[0.5625rem] text-[var(--muted-foreground)]">
+            {sectionCount} section{sectionCount === 1 ? "" : "s"}
           </div>
         </div>
 
-        {!selectionMode && <CatalogRowActions actions={rowActions} />}
+        {!selectionMode && <CatalogRowActions actions={actions} collapseOnPhone />}
       </div>
     );
   };
 
-  const showPresetEmptyState =
-    !presetLibraryLoading &&
-    filteredPresets.length === 0 &&
-    (presetFoldersError || presetFiltersActive || displayedPresetFolders.length === 0);
-  const showPresetList =
-    !presetLibraryLoading && !presetFoldersError && (filteredPresets.length > 0 || displayedPresetFolders.length > 0);
-  const showPresetFlatFallback = !presetLibraryLoading && presetFoldersError && filteredPresets.length > 0;
-
-  const renderPresetFolder = (folder: (typeof presetFolderList)[number]) => {
+  const renderFolder = (folder: (typeof folderList)[number]) => {
     const folderPresets = presetsByFolder.get(folder.id) ?? [];
     const isExpanded = !folder.collapsed;
-    const isDropTarget = presetDropTargetId === folder.id;
+    const isDropTarget = dropTargetFolderId === folder.id;
+
     return (
       <div
         key={folder.id}
         data-preset-library-folder-id={folder.id}
-        onDragOver={(event) => handlePresetDragOver(event, folder.id)}
-        onDragLeave={handlePresetDragLeave}
-        onDrop={(event) => handlePresetDrop(event, folder.id)}
+        onDragOver={(event) => handleDragOverTarget(event, folder.id)}
+        onDragLeave={handleDragLeaveTarget}
+        onDrop={(event) => handleDropOnTarget(event, folder.id)}
         className={cn(
           "rounded-xl border border-transparent bg-[var(--secondary)]/35 transition-colors",
-          isDropTarget && "border-purple-400/35 bg-purple-400/10",
+          isDropTarget && "border-[var(--primary)]/40 bg-[var(--primary)]/10",
         )}
       >
         <div className="flex items-center gap-1.5 px-2 py-1.5">
           <button
             type="button"
-            onClick={() => handleToggleFolderCollapsed(folder.id, !folder.collapsed)}
+            onClick={() => updatePresetFolder.mutate({ id: folder.id, collapsed: !folder.collapsed })}
             className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
             title={isExpanded ? "Collapse folder" : "Expand folder"}
           >
             <ChevronRight size="0.75rem" className={cn("transition-transform", isExpanded && "rotate-90")} />
           </button>
-          <FolderOpen size="0.875rem" className="shrink-0 text-purple-400" />
+          <FolderOpen size="0.875rem" className="shrink-0 text-[var(--primary)]" />
           {editingFolderId === folder.id ? (
             <input
               autoFocus
@@ -616,12 +549,12 @@ export function PresetsPanel() {
                   setEditFolderName("");
                 }
               }}
-              className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs outline-none focus:border-purple-400/50"
+              className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs outline-none focus:border-[var(--primary)]"
             />
           ) : (
             <button
               type="button"
-              onClick={() => handleToggleFolderCollapsed(folder.id, !folder.collapsed)}
+              onClick={() => updatePresetFolder.mutate({ id: folder.id, collapsed: !folder.collapsed })}
               className="min-w-0 flex-1 truncate text-left text-xs font-medium text-[var(--foreground)]"
               title={folder.name}
             >
@@ -635,7 +568,10 @@ export function PresetsPanel() {
             <>
               <button
                 type="button"
-                onClick={() => handleStartRenameFolder(folder.id, folder.name)}
+                onClick={() => {
+                  setEditingFolderId(folder.id);
+                  setEditFolderName(folder.name);
+                }}
                 className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
                 title="Rename folder"
               >
@@ -643,7 +579,7 @@ export function PresetsPanel() {
               </button>
               <button
                 type="button"
-                onClick={() => handleDeleteFolder(folder.id, folder.name)}
+                onClick={() => void handleDeleteFolder(folder.id, folder.name)}
                 className="rounded-md p-1 text-[var(--destructive)] transition-colors hover:bg-[var(--destructive)]/15"
                 title="Delete folder"
               >
@@ -667,8 +603,11 @@ export function PresetsPanel() {
     );
   };
 
+  const scriptExecutionEnabled = customToolCapabilities?.scriptExecutionEnabled;
+  const showEmptyState =
+    !libraryLoading && filteredPresets.length === 0 && (foldersError || searchActive || displayedFolders.length === 0);
+
   return (
-    // The tool strips touch the panel's edges; only the list below has padding.
     <div className="flex flex-col">
       <CatalogActionBar
         tone="koi"
@@ -681,333 +620,258 @@ export function PresetsPanel() {
         }}
       />
 
-      <CatalogSearchStrip search={search} onSearchChange={setSearch} placeholder="Search presets" />
+      <CatalogSearchStrip search={searchQuery} onSearchChange={setSearchQuery} placeholder="Search presets" />
 
-      <div className="flex flex-col gap-2 px-3 pb-3 pt-0.5">
-        {selectionMode && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 px-3 py-2">
-            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">
-              {selectedPresetIds.size} selected
-            </span>
-            <button
-              onClick={() => setSelectedPresetIds(new Set(filteredPresets.map((preset) => preset.id)))}
-              disabled={filteredPresets.length === 0}
-              className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-purple-400 transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
+      {selectionMode && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)]/60 bg-[var(--secondary)]/40 px-3 py-2 text-[0.6875rem]">
+          <button
+            type="button"
+            onClick={() => setSelectedPresetIds(new Set(filteredPresets.map((preset) => preset.id)))}
+            className="rounded-md bg-[var(--secondary)] px-2 py-1 text-[var(--foreground)] hover:bg-[var(--accent)]"
+          >
+            Select visible
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedPresetIds(new Set())}
+            disabled={selectedPresetIds.size === 0}
+            className="rounded-md bg-[var(--secondary)] px-2 py-1 text-[var(--muted-foreground)] hover:bg-[var(--accent)] disabled:opacity-40"
+          >
+            Clear
+          </button>
+          {foldersReady && folderList.length > 0 && (
+            <select
+              aria-label="Move selected presets to folder"
+              value=""
+              disabled={selectedPresetIds.size === 0 || movePresetItem.isPending}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (!value) return;
+                void handleMoveSelectedToFolder(value === MOVE_TO_UNFILED ? null : value);
+              }}
+              className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-[0.6875rem] text-[var(--foreground)] disabled:opacity-40"
             >
-              Select visible
-            </button>
-            <button
-              onClick={() => setSelectedPresetIds(new Set())}
-              disabled={selectedPresetIds.size === 0}
-              className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40"
-            >
-              Clear
-            </button>
-            {presetFolderMoveOptions.length > 0 && (
-              <select
-                value=""
-                disabled={selectedPresetIds.size === 0 || movePresetItem.isPending}
-                aria-label="Move selected presets to folder"
-                title="Move to folder"
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (!value) return;
-                  void handleMoveSelectedToFolder(value === MOVE_TO_UNFILED ? null : value);
-                }}
-                className="h-6 max-w-[9rem] rounded-lg border border-[var(--border)] bg-[var(--background)] px-1.5 text-[0.625rem] font-medium text-[var(--foreground)] outline-none transition-colors focus:border-purple-400/50 disabled:opacity-40"
-              >
-                <option value="">Move to folder…</option>
-                <option value={MOVE_TO_UNFILED}>Unfiled</option>
-                {presetFolderMoveOptions.map((folder) => (
-                  <option key={folder.id} value={folder.id}>
-                    {folder.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            <button
-              onClick={handleDeleteSelected}
-              disabled={selectedPresetIds.size === 0}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--destructive)]/12 px-2.5 py-1 text-[0.625rem] font-medium text-[var(--destructive)] transition-all hover:bg-[var(--destructive)]/20 disabled:opacity-40"
-            >
-              <Trash2 size="0.6875rem" />
-              Delete
-            </button>
-            <button
-              onClick={handleExportSelected}
-              disabled={selectedPresetIds.size === 0 || exportingSelected}
-              className="inline-flex items-center gap-1 rounded-lg bg-purple-500 px-2.5 py-1 text-[0.625rem] font-medium text-white transition-all hover:opacity-90 disabled:opacity-40"
-            >
-              <Upload size="0.6875rem" />
-              {exportingSelected ? "Exporting..." : "Export ZIP"}
-            </button>
-            <button
-              onClick={exitSelectionMode}
-              className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-            >
-              Done
-            </button>
-          </div>
-        )}
+              <option value="">Move to folder…</option>
+              <option value={MOVE_TO_UNFILED}>Main list (unfiled)</option>
+              {folderList.map((folder) => (
+                <option key={folder.id} value={folder.id}>
+                  {folder.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleDeleteSelected()}
+            disabled={selectedPresetIds.size === 0}
+            className="rounded-md bg-[var(--destructive)]/15 px-2 py-1 text-[var(--destructive)] hover:bg-[var(--destructive)]/25 disabled:opacity-40"
+          >
+            Delete
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExportSelected()}
+            disabled={selectedPresetIds.size === 0 || exportingSelected}
+            className="inline-flex items-center gap-1 rounded-md bg-[var(--primary)]/15 px-2 py-1 text-[var(--primary)] hover:bg-[var(--primary)]/25 disabled:opacity-40"
+          >
+            <Download size="0.6875rem" aria-hidden="true" />
+            Export ZIP
+          </button>
+          <button
+            type="button"
+            onClick={exitSelectionMode}
+            className="ml-auto rounded-md px-2 py-1 font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
+          >
+            Done
+          </button>
+        </div>
+      )}
 
-        {/* Library folders: the heading's button makes one; presets move in by dragging or the
-          selection toolbar's folder picker. */}
-        {!presetLibraryLoading && !presetFoldersError && (
-          <div className="mt-1">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1.5 px-1 py-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-                <FolderOpen size="0.6875rem" aria-hidden="true" />
-                Folders ({presetFolderList.length})
-              </span>
-              <button
-                type="button"
-                onClick={handleCreateFolder}
-                className="rounded-lg p-1 text-[var(--muted-foreground)] transition-all hover:bg-[var(--accent)] hover:text-purple-400"
-                title="Create folder"
-                aria-label="Create folder"
-              >
-                <FolderPlus size="0.8125rem" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="mt-1 flex flex-col gap-1">{displayedPresetFolders.map(renderPresetFolder)}</div>
-          </div>
-        )}
-
-        {/* Loading */}
-        {presetLibraryLoading && (
-          <div className="flex flex-col gap-2 py-2">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="shimmer h-16 rounded-xl" />
-            ))}
-          </div>
-        )}
-
-        {!presetLibraryLoading && presetFoldersError && (
-          <div className="rounded-xl border border-[var(--destructive)]/25 bg-[var(--destructive)]/10 px-3 py-2 text-xs text-[var(--destructive)]">
-            <p>Could not load preset folders.</p>
+      <div className="flex flex-col gap-2 p-2.5">
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[0.6875rem] font-semibold text-[var(--muted-foreground)]">
+            Presets ({filteredPresets.length})
+          </span>
+          {foldersReady && !selectionMode && (
             <button
               type="button"
-              onClick={() => void refetchPresetFolders()}
-              className="mt-1 rounded-md px-2 py-1 text-[0.625rem] font-medium ring-1 ring-[var(--destructive)]/30 hover:bg-[var(--destructive)]/10"
+              onClick={handleCreateFolder}
+              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              title="New folder"
+            >
+              <FolderPlus size="0.75rem" aria-hidden="true" /> Folder
+            </button>
+          )}
+        </div>
+
+        {foldersError && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-2 text-[0.6875rem] text-red-300">
+            <span>Couldn&apos;t load preset folders.</span>
+            <button
+              type="button"
+              onClick={() => void refetchFolders()}
+              className="shrink-0 font-semibold underline underline-offset-2"
             >
               Retry
             </button>
           </div>
         )}
 
-        {/* Empty state */}
-        {showPresetEmptyState && (
-          <div className="flex flex-col items-center gap-2 py-8 text-center">
-            <div className="animate-float flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-purple-400/20 to-violet-500/20">
-              <FileText size="1.25rem" className="text-purple-400" />
+        {libraryLoading ? (
+          <div className="space-y-2">
+            <div className="shimmer h-14 rounded-xl bg-[var(--secondary)]/60" />
+            <div className="shimmer h-14 rounded-xl bg-[var(--secondary)]/60" />
+            <div className="shimmer h-14 rounded-xl bg-[var(--secondary)]/60" />
+          </div>
+        ) : showEmptyState ? (
+          <CatalogListState
+            state="empty"
+            label="presets"
+            message={searchActive ? "No presets match your search." : undefined}
+          />
+        ) : foldersError ? (
+          <div className="flex flex-col gap-1">{filteredPresets.map(renderPresetRow)}</div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {displayedFolders.length > 0 && (
+              <div className="flex flex-col gap-1.5">{displayedFolders.map(renderFolder)}</div>
+            )}
+            <div
+              data-preset-library-root
+              onDragOver={(event) => handleDragOverTarget(event, null)}
+              onDragLeave={handleDragLeaveTarget}
+              onDrop={(event) => handleDropOnTarget(event, null)}
+              className={cn(
+                "flex flex-col gap-1 rounded-xl border border-transparent transition-colors",
+                dropTargetFolderId === null && "border-[var(--primary)]/40 bg-[var(--primary)]/10 p-1",
+              )}
+            >
+              {rootPresets.map(renderPresetRow)}
             </div>
-            <p className="text-xs text-[var(--muted-foreground)]">
-              {search ? "No matching presets" : "No presets yet"}
-            </p>
           </div>
-        )}
-
-        {/* Preset list */}
-        {showPresetFlatFallback && (
-          <div className="stagger-children flex flex-col gap-1">{filteredPresets.map(renderPresetRow)}</div>
-        )}
-
-        {showPresetList && (
-          <div
-            data-preset-library-root
-            onDragOver={(event) => handlePresetDragOver(event, null)}
-            onDragLeave={handlePresetDragLeave}
-            onDrop={(event) => handlePresetDrop(event, null)}
-            className={cn(
-              "stagger-children flex min-h-8 flex-col gap-1 rounded-xl transition-colors",
-              draggedPresetId && "p-1",
-              presetDropTargetId === null && "bg-purple-400/10 ring-1 ring-purple-400/35",
-            )}
-          >
-            {rootPresets.map(renderPresetRow)}
-            {rootPresets.length === 0 && draggedPresetId && (
-              <div className="rounded-lg border border-dashed border-[var(--border)] px-2 py-2 text-center text-[0.625rem] text-[var(--muted-foreground)]">
-                Drop here to remove folder
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeChat && !selectionMode && (
-          <p className="px-1 text-[0.625rem] text-[var(--muted-foreground)]/60">
-            {canAssignToActiveChat
-              ? "Click a preset to edit · point at it and press ✓ to use it in this chat"
-              : "Click a preset to edit"}
-          </p>
         )}
 
         <RegexScriptsSection title="Regexes" className="mt-1" />
 
-        <FunctionsSection
-          customToolRows={customToolRows}
-          customToolCapabilities={customToolCapabilities}
-          openToolDetail={openToolDetail}
-          setCustomToolEnabled={setCustomToolEnabled}
-          deleteCustomTool={deleteCustomTool}
-        />
+        <PanelSection
+          title="Functions"
+          icon={<Wrench size="0.8125rem" />}
+          action={
+            <button
+              type="button"
+              onClick={() => openToolDetail("__new__")}
+              className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--primary)]"
+              title="Create custom tool"
+            >
+              <Plus size="0.8125rem" aria-hidden="true" />
+            </button>
+          }
+        >
+          {customToolRows.length === 0 ? (
+            <CatalogListState state="empty" label="functions" />
+          ) : (
+            <div className="flex flex-col gap-1">
+              {customToolRows.map((tool) => {
+                const pendingEnabled = setCustomToolEnabled.pendingEnabledById?.get(tool.id);
+                const enabled = pendingEnabled ?? isToolEnabled(tool.enabled);
+                const togglePending = setCustomToolEnabled.pendingEnabledById?.has(tool.id) ?? false;
+                const paramCount = countToolParameters(tool.parametersSchema);
+                const scriptDisabled = tool.executionType === "script" && scriptExecutionEnabled === false;
 
-        {/* Choice selection modal */}
-        {activeChat && (
-          <ChoiceSelectionModal
-            open={!!choiceModalPresetId}
-            onClose={() => setChoiceModalPresetId(null)}
-            presetId={choiceModalPresetId}
-            chatId={activeChat.id}
-            existingChoices={getPresetChoices(activeChat.metadata)}
-          />
-        )}
+                return (
+                  <CatalogListRow
+                    key={tool.id}
+                    className={cn("group relative flex items-center gap-2 p-2", !enabled && "opacity-55")}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openToolDetail(tool.id)}
+                      className="min-w-0 flex-1 pr-20 text-left max-md:pr-0"
+                    >
+                      <div className="truncate font-mono text-xs font-medium text-[var(--foreground)]">{tool.name}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.5625rem] text-[var(--muted-foreground)]">
+                        <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">{tool.executionType}</span>
+                        <span>
+                          {paramCount} param{paramCount === 1 ? "" : "s"}
+                        </span>
+                        {scriptDisabled && (
+                          <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-400">Script disabled</span>
+                        )}
+                      </div>
+                    </button>
+                    <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:static max-md:translate-y-0 max-md:opacity-100">
+                      <button
+                        type="button"
+                        disabled={togglePending}
+                        aria-busy={togglePending}
+                        title={enabled ? "Disable function" : "Enable function"}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (setCustomToolEnabled.setEnabled) {
+                            setCustomToolEnabled.setEnabled({ id: tool.id, enabled: !enabled });
+                          } else {
+                            setCustomToolEnabled.mutate({ id: tool.id, enabled: !enabled });
+                          }
+                        }}
+                        className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--primary)] disabled:cursor-wait disabled:opacity-60"
+                      >
+                        {enabled ? (
+                          <ToggleRight size="0.875rem" className="text-[var(--primary)]" aria-hidden="true" />
+                        ) : (
+                          <ToggleLeft size="0.875rem" aria-hidden="true" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        title="Edit function"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openToolDetail(tool.id);
+                        }}
+                        className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--primary)]"
+                      >
+                        <Pencil size="0.75rem" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        title="Delete function"
+                        onClick={async (event) => {
+                          event.stopPropagation();
+                          if (
+                            await showConfirmDialog({
+                              title: "Delete Function",
+                              message: `Delete "${tool.name}"?`,
+                              confirmLabel: "Delete",
+                              tone: "destructive",
+                            })
+                          ) {
+                            deleteCustomTool.mutate(tool.id);
+                          }
+                        }}
+                        className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--destructive)]"
+                      >
+                        <Trash2 size="0.75rem" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </CatalogListRow>
+                );
+              })}
+            </div>
+          )}
+        </PanelSection>
       </div>
+
+      {activeChat && (
+        <ChoiceSelectionModal
+          open={Boolean(choiceModalPresetId)}
+          onClose={() => setChoiceModalPresetId(null)}
+          presetId={choiceModalPresetId}
+          chatId={activeChat.id}
+          existingChoices={normalizeChoiceSelections(activeChat.metadata?.presetChoices)}
+        />
+      )}
     </div>
   );
-}
-
-function FunctionsSection({
-  customToolRows,
-  customToolCapabilities,
-  openToolDetail,
-  setCustomToolEnabled,
-  deleteCustomTool,
-}: {
-  customToolRows: CustomToolRow[];
-  customToolCapabilities?: CustomToolCapabilities;
-  openToolDetail: (id: string) => void;
-  setCustomToolEnabled: ReturnType<typeof useSetCustomToolEnabled>;
-  deleteCustomTool: ReturnType<typeof useDeleteCustomTool>;
-}) {
-  return (
-    <PanelSection
-      title="Functions"
-      icon={<Wrench size="0.6875rem" />}
-      action={
-        <button
-          type="button"
-          onClick={() => openToolDetail("__new__")}
-          className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--primary)]"
-          title="Create function"
-        >
-          <Plus size="0.8125rem" />
-        </button>
-      }
-    >
-      <div className="mb-1.5 text-[0.625rem] text-[var(--muted-foreground)]">
-        Custom function calls available from Chat Settings.
-      </div>
-      {customToolRows.length === 0 ? (
-        <p className="px-1 py-2 text-[0.625rem] text-[var(--muted-foreground)]">No functions yet.</p>
-      ) : (
-        customToolRows.map((tool) => {
-          const pendingEnabled = setCustomToolEnabled.pendingEnabledById.get(tool.id);
-          const enabled = pendingEnabled ?? boolish(tool.enabled, false);
-          const togglePending = setCustomToolEnabled.pendingEnabledById.has(tool.id);
-          const scriptUnavailable =
-            tool.executionType === "script" && customToolCapabilities?.scriptExecutionEnabled === false;
-          const parameterCount = getFunctionParameterCount(tool.parametersSchema);
-
-          return (
-            <div
-              key={tool.id}
-              className={cn(
-                "flex items-start gap-2.5 rounded-lg p-2 transition-colors hover:bg-[var(--sidebar-accent)]",
-                !enabled && "opacity-50",
-              )}
-            >
-              <Wrench size="0.875rem" className="mt-0.5 shrink-0 text-purple-400" />
-              <button className="min-w-0 flex-1 text-left" onClick={() => openToolDetail(tool.id)}>
-                <div className="truncate font-mono text-xs font-medium">{tool.name}</div>
-                <div className="mt-0.5 flex min-w-0 items-center gap-1">
-                  <span className="rounded bg-[var(--secondary)] px-1 py-0.5 text-[0.5625rem] text-[var(--muted-foreground)]">
-                    {formatFunctionExecutionType(tool.executionType)}
-                  </span>
-                  <span className="rounded bg-[var(--secondary)] px-1 py-0.5 text-[0.5625rem] text-[var(--muted-foreground)]">
-                    {parameterCount} param{parameterCount === 1 ? "" : "s"}
-                  </span>
-                  {scriptUnavailable && (
-                    <span className="rounded bg-amber-500/10 px-1 py-0.5 text-[0.5625rem] text-amber-400">
-                      Script disabled
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 truncate text-[0.5625rem] text-[var(--muted-foreground)]">
-                  {tool.description || "No description"}
-                </div>
-              </button>
-              <button
-                className="mt-0.5 shrink-0 text-[var(--muted-foreground)] transition-colors hover:text-[var(--primary)] disabled:cursor-wait disabled:opacity-60"
-                title={togglePending ? "Saving function state…" : enabled ? "Disable function" : "Enable function"}
-                disabled={togglePending}
-                aria-busy={togglePending}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setCustomToolEnabled.setEnabled({ id: tool.id, enabled: !enabled });
-                }}
-              >
-                {enabled ? <ToggleRight size="0.875rem" className="text-purple-400" /> : <ToggleLeft size="0.875rem" />}
-              </button>
-              <button
-                className="mt-0.5 shrink-0 text-[var(--muted-foreground)] transition-colors hover:text-[var(--primary)]"
-                title="Edit function"
-                onClick={() => openToolDetail(tool.id)}
-              >
-                <Pencil size="0.8125rem" />
-              </button>
-              <button
-                className="mt-0.5 shrink-0 text-[var(--muted-foreground)] transition-colors hover:text-[var(--destructive)]"
-                title="Delete function"
-                onClick={async () => {
-                  if (
-                    await showConfirmDialog({
-                      title: "Delete Function",
-                      message: `Delete "${tool.name}"?`,
-                      confirmLabel: "Delete",
-                      tone: "destructive",
-                    })
-                  ) {
-                    deleteCustomTool.mutate(tool.id);
-                  }
-                }}
-              >
-                <Trash2 size="0.8125rem" />
-              </button>
-            </div>
-          );
-        })
-      )}
-    </PanelSection>
-  );
-}
-
-function formatFunctionExecutionType(executionType: string) {
-  if (executionType === "webhook") return "Webhook";
-  if (executionType === "script") return "Script";
-  return "Static";
-}
-
-function getFunctionParameterCount(parametersSchema: Record<string, unknown> | string | null | undefined) {
-  const schema = parseFunctionParametersSchema(parametersSchema);
-  const properties = schema.properties;
-  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return 0;
-  return Object.keys(properties).length;
-}
-
-function parseFunctionParametersSchema(
-  parametersSchema: Record<string, unknown> | string | null | undefined,
-): Record<string, unknown> {
-  if (!parametersSchema) return {};
-  if (typeof parametersSchema === "string") {
-    try {
-      const parsed = JSON.parse(parametersSchema);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
-    }
-  }
-  return parametersSchema;
 }
 
 function PanelSection({
@@ -1027,21 +891,18 @@ function PanelSection({
 
   return (
     <div className="mb-1 border-b border-[var(--border)] pb-1 last:border-b-0">
-      {/* Styled like the library's "Folders (n)" heading: a small uppercase label, its buttons at the end. */}
-      <div className="flex items-center justify-between gap-1.5">
+      <div className="flex items-center gap-1.5 px-1 py-1.5">
         <button
           type="button"
-          onClick={() => setOpen((o) => !o)}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1 text-left text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]"
+          onClick={() => setOpen((current) => !current)}
+          className="flex flex-1 items-center gap-1.5 text-left"
         >
-          {open ? (
-            <ChevronDown size="0.75rem" aria-hidden="true" />
-          ) : (
-            <ChevronRight size="0.75rem" aria-hidden="true" />
-          )}
-          <span aria-hidden="true">{icon}</span>
-          {title}
+          <span className="text-[var(--muted-foreground)]">{icon}</span>
+          <span className="text-[0.6875rem] font-semibold">{title}</span>
+          <ChevronDown
+            size="0.6875rem"
+            className={cn("text-[var(--muted-foreground)] transition-transform", open && "rotate-180")}
+          />
         </button>
         {action}
       </div>

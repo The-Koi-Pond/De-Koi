@@ -1,8 +1,4 @@
-// ──────────────────────────────────────────────
-// React Query: Preset, Group, Section & Choice hooks
-// ──────────────────────────────────────────────
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
 import {
   createChoiceBlockSchema,
   createPromptGroupSchema,
@@ -12,25 +8,22 @@ import {
   updatePromptPresetSchema,
   updatePromptSectionSchema,
 } from "../../../../engine/contracts/schemas/prompt.schema";
+import type { ChoiceBlock, PromptGroup, PromptPreset, PromptSection } from "../../../../engine/contracts/types/prompt";
 import { boolish } from "../../../../engine/generation/runtime-records";
-import type { StorageEntity } from "../../../../engine/capabilities/storage";
 import { promptNestedApi } from "../../../../shared/api/prompt-nested-api";
 import { promptPresetApi } from "../../../../shared/api/prompt-preset-api";
 import { storageApi } from "../../../../shared/api/storage-api";
 import { storageCommandsApi } from "../../../../shared/api/storage-commands-api";
-import type { PromptPreset, PromptGroup, PromptSection, ChoiceBlock } from "../../../../engine/contracts/types/prompt";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { presetKeys } from "../query-keys";
+
 export { presetKeys } from "../query-keys";
 
-type PromptNestedKind = "groups" | "sections" | "variables";
-
-export type PromptPresetSummary = Pick<PromptPreset, "id" | "name" | "isDefault"> & {
-  description?: string;
-  wrapFormat?: string;
-  author?: string;
-  folderId?: string | null;
-  sectionOrder?: string | string[];
-  default?: boolean | string;
+export type PromptPresetSummary = Pick<
+  PromptPreset,
+  "id" | "name" | "description" | "wrapFormat" | "isDefault" | "author" | "folderId" | "sectionOrder"
+> & {
+  default?: boolean;
 };
 
 export interface PresetFullData {
@@ -44,120 +37,46 @@ const PRESET_SUMMARY_OPTIONS = {
   fields: ["id", "name", "description", "wrapFormat", "isDefault", "default", "author", "folderId", "sectionOrder"],
 };
 
-const promptNestedEntity: Record<PromptNestedKind, StorageEntity> = {
-  groups: "prompt-groups",
-  sections: "prompt-sections",
-  variables: "prompt-variables",
-};
-const promptOrderField: Record<PromptNestedKind, string> = {
-  groups: "groupOrder",
-  sections: "sectionOrder",
-  variables: "variableOrder",
-};
+type PresetOrderField = "groupOrder" | "sectionOrder" | "variableOrder";
+type PresetWithVariableOrder = PromptPreset & { variableOrder?: string[] };
 
 const presetOrderQueues = new Map<string, Promise<void>>();
 
-function parseOrderIds(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
-}
-
-async function runPresetOrderUpdate<T>(presetId: string, task: () => Promise<T>): Promise<T> {
-  const previous = presetOrderQueues.get(presetId) ?? Promise.resolve();
-  let release: () => void = () => undefined;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.then(() => current);
-  presetOrderQueues.set(presetId, tail);
-  await previous;
-  try {
-    return await task();
-  } finally {
-    release();
-    if (presetOrderQueues.get(presetId) === tail) presetOrderQueues.delete(presetId);
-  }
-}
-
-async function listPromptNested<T>(presetId: string, kind: PromptNestedKind): Promise<T[]> {
-  return storageApi.list<T>(promptNestedEntity[kind], { filters: { presetId } });
-}
-
-function parsePromptNestedCreate(kind: PromptNestedKind, presetId: string, data: Record<string, unknown>) {
-  const payload = { ...data, presetId };
-  switch (kind) {
-    case "groups":
-      return createPromptGroupSchema.parse(payload);
-    case "sections":
-      return createPromptSectionSchema.parse(payload);
-    case "variables":
-      return createChoiceBlockSchema.parse(payload);
-  }
-}
-
-function parsePromptNestedUpdate(kind: PromptNestedKind, data: Record<string, unknown>) {
-  switch (kind) {
-    case "groups":
-      return updatePromptGroupSchema.parse(data);
-    case "sections":
-      return updatePromptSectionSchema.parse(data);
-    case "variables":
-      return updateChoiceBlockSchema.parse(data);
-  }
-}
-
-async function createPromptNested<T>(
-  presetId: string,
-  kind: PromptNestedKind,
-  data: Record<string, unknown>,
-): Promise<T> {
-  const created = await storageApi.create<T>(promptNestedEntity[kind], parsePromptNestedCreate(kind, presetId, data));
-  const newId = (created as Record<string, unknown>).id as string | undefined;
-  if (newId) {
-    await runPresetOrderUpdate(presetId, async () => {
-      const preset = await storageApi.get<Record<string, unknown>>("prompts", presetId);
-      if (!preset) return;
-      const orderField = promptOrderField[kind];
-      let currentOrder: string[] = [];
-      try {
-        currentOrder = parseOrderIds(preset[orderField]);
-      } catch (error) {
-        console.warn(`[presets] Ignoring invalid ${orderField} order for preset ${presetId}`, error);
-        currentOrder = [];
+function enqueuePresetOrderAppend(presetId: string, orderField: PresetOrderField, newId: string): Promise<void> {
+  const runTask = async () => {
+    const preset = await storageApi.get<PresetWithVariableOrder>("prompts", presetId);
+    if (!preset) return;
+    const existing = preset[orderField];
+    const currentOrder = Array.isArray(existing) ? existing : [];
+    if (currentOrder.includes(newId)) return;
+    await storageApi.update(
+      "prompts",
+      presetId,
+      updatePromptPresetSchema.parse({ [orderField]: [...currentOrder, newId] }),
+    );
+  };
+  const previous = presetOrderQueues.get(presetId);
+  const next = previous ? previous.then(runTask, runTask) : runTask();
+  presetOrderQueues.set(presetId, next);
+  void next.then(
+    () => {
+      if (presetOrderQueues.get(presetId) === next) {
+        presetOrderQueues.delete(presetId);
       }
-      if (!currentOrder.includes(newId)) {
-        await storageApi.update(
-          "prompts",
-          presetId,
-          updatePromptPresetSchema.parse({
-            [orderField]: [...currentOrder, newId],
-          }),
-        );
+    },
+    () => {
+      if (presetOrderQueues.get(presetId) === next) {
+        presetOrderQueues.delete(presetId);
       }
-    });
-  }
-  return created;
+    },
+  );
+  return next;
 }
-
-async function updatePromptNested<T>(kind: PromptNestedKind, id: string, data: Record<string, unknown>): Promise<T> {
-  return storageApi.update<T>(promptNestedEntity[kind], id, parsePromptNestedUpdate(kind, data));
-}
-
-async function deletePromptNested(kind: PromptNestedKind, id: string) {
-  return storageApi.delete(promptNestedEntity[kind], id);
-}
-
-async function reorderPromptNested<T>(presetId: string, kind: PromptNestedKind, ids: string[]): Promise<T[]> {
-  return promptNestedApi.reorder<T>({ presetId, kind, ids });
-}
-
-// ═══════════════════════════════════════════════
-//  Presets
-// ═══════════════════════════════════════════════
 
 export function usePresets() {
   return useQuery({
     queryKey: presetKeys.list(),
-    queryFn: () => storageApi.list<PromptPresetSummary>("prompts", PRESET_SUMMARY_OPTIONS),
+    queryFn: () => storageApi.list<PromptPreset>("prompts"),
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
@@ -172,24 +91,20 @@ export function usePresetSummaries() {
   });
 }
 
-/** Fetch preset + all sections, groups, choice blocks in one call. */
 export function usePresetFull(id: string | null) {
   return useQuery({
     queryKey: presetKeys.full(id ?? ""),
     queryFn: async (): Promise<PresetFullData> => {
       const preset = await storageApi.get<PromptPreset>("prompts", id!);
-      if (!preset) throw new Error("Preset not found");
+      if (!preset) {
+        throw new Error("Preset not found");
+      }
       const [sections, groups, choiceBlocks] = await Promise.all([
-        listPromptNested<PromptSection>(id!, "sections"),
-        listPromptNested<PromptGroup>(id!, "groups"),
-        listPromptNested<ChoiceBlock>(id!, "variables"),
+        storageApi.list<PromptSection>("prompt-sections", { filters: { presetId: id! } }),
+        storageApi.list<PromptGroup>("prompt-groups", { filters: { presetId: id! } }),
+        storageApi.list<ChoiceBlock>("prompt-variables", { filters: { presetId: id! } }),
       ]);
-      return {
-        preset,
-        sections,
-        groups,
-        choiceBlocks,
-      };
+      return { preset, sections, groups, choiceBlocks };
     },
     enabled: !!id,
     staleTime: 5 * 60_000,
@@ -200,11 +115,12 @@ export function usePresetFull(id: string | null) {
 export function useDefaultPresetSummary() {
   return useQuery({
     queryKey: presetKeys.defaultSummary(),
-    queryFn: async () => {
+    queryFn: async (): Promise<PromptPresetSummary | null> => {
       const presets = await storageApi.list<PromptPresetSummary>("prompts", PRESET_SUMMARY_OPTIONS);
       return presets.find((preset) => boolish(preset.isDefault ?? preset.default, false)) ?? null;
     },
     staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
   });
 }
 
@@ -213,9 +129,10 @@ export function useUpdatePreset() {
   return useMutation({
     mutationFn: ({ id, ...data }: { id: string } & Record<string, unknown>) =>
       storageApi.update<PromptPreset>("prompts", id, updatePromptPresetSchema.parse(data)),
-    onSuccess: (_data, variables) => {
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.id) });
       qc.invalidateQueries({ queryKey: presetKeys.list() });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.id) });
+      qc.invalidateQueries({ queryKey: presetKeys.default() });
     },
   });
 }
@@ -235,7 +152,7 @@ export function useDuplicatePreset() {
   return useMutation({
     mutationFn: (id: string) => storageCommandsApi.duplicate<PromptPreset>("prompts", id),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: presetKeys.list() });
+      qc.invalidateQueries({ queryKey: presetKeys.all });
     },
   });
 }
@@ -245,25 +162,23 @@ export function useSetDefaultPreset() {
   return useMutation({
     mutationFn: (id: string) => promptPresetApi.setDefault(id),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: presetKeys.list() });
-      qc.invalidateQueries({ queryKey: presetKeys.default() });
-      qc.invalidateQueries({ queryKey: presetKeys.defaultSummary() });
+      qc.invalidateQueries({ queryKey: presetKeys.all });
     },
   });
 }
 
-// ═══════════════════════════════════════════════
-//  Groups
-// ═══════════════════════════════════════════════
-
 export function useCreateGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ presetId, ...data }: { presetId: string } & Record<string, unknown>) =>
-      createPromptNested<PromptGroup>(presetId, "groups", data),
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.groups(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    mutationFn: async (data: { presetId: string } & Record<string, unknown>) => {
+      const created = await storageApi.create<PromptGroup>("prompt-groups", createPromptGroupSchema.parse(data));
+      if (typeof created?.id === "string" && created.id) {
+        await enqueuePresetOrderAppend(data.presetId, "groupOrder", created.id);
+      }
+      return created;
+    },
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
@@ -271,13 +186,14 @@ export function useCreateGroup() {
 export function useUpdateGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ presetId, groupId, ...data }: { presetId: string; groupId: string } & Record<string, unknown>) => {
-      void presetId;
-      return updatePromptNested<PromptGroup>("groups", groupId, data);
-    },
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.groups(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    mutationFn: ({
+      presetId: _presetId,
+      groupId,
+      ...data
+    }: { presetId: string; groupId: string } & Record<string, unknown>) =>
+      storageApi.update<PromptGroup>("prompt-groups", groupId, updatePromptGroupSchema.parse(data)),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
@@ -285,27 +201,26 @@ export function useUpdateGroup() {
 export function useDeleteGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ groupId }: { presetId: string; groupId: string }) => deletePromptNested("groups", groupId),
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.groups(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.sections(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    mutationFn: ({ groupId }: { presetId: string; groupId: string }) => storageApi.delete("prompt-groups", groupId),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
 
-// ═══════════════════════════════════════════════
-//  Sections
-// ═══════════════════════════════════════════════
-
 export function useCreateSection() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ presetId, ...data }: { presetId: string } & Record<string, unknown>) =>
-      createPromptNested<PromptSection>(presetId, "sections", data),
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.sections(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    mutationFn: async (data: { presetId: string } & Record<string, unknown>) => {
+      const created = await storageApi.create<PromptSection>("prompt-sections", createPromptSectionSchema.parse(data));
+      if (typeof created?.id === "string" && created.id) {
+        await enqueuePresetOrderAppend(data.presetId, "sectionOrder", created.id);
+      }
+      return created;
+    },
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
+      qc.invalidateQueries({ queryKey: presetKeys.list() });
     },
   });
 }
@@ -314,16 +229,13 @@ export function useUpdateSection() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
-      presetId,
+      presetId: _presetId,
       sectionId,
       ...data
-    }: { presetId: string; sectionId: string } & Record<string, unknown>) => {
-      void presetId;
-      return updatePromptNested<PromptSection>("sections", sectionId, data);
-    },
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.sections(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    }: { presetId: string; sectionId: string } & Record<string, unknown>) =>
+      storageApi.update<PromptSection>("prompt-sections", sectionId, updatePromptSectionSchema.parse(data)),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
@@ -331,10 +243,11 @@ export function useUpdateSection() {
 export function useDeleteSection() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ sectionId }: { presetId: string; sectionId: string }) => deletePromptNested("sections", sectionId),
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.sections(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    mutationFn: ({ sectionId }: { presetId: string; sectionId: string }) =>
+      storageApi.delete("prompt-sections", sectionId),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
+      qc.invalidateQueries({ queryKey: presetKeys.list() });
     },
   });
 }
@@ -343,40 +256,44 @@ export function useReorderSections() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ presetId, sectionIds }: { presetId: string; sectionIds: string[] }) =>
-      reorderPromptNested<PromptSection>(presetId, "sections", sectionIds),
+      promptNestedApi.reorder<PromptSection>({ presetId, kind: "sections", ids: sectionIds }),
     onMutate: async ({ presetId, sectionIds }) => {
       await qc.cancelQueries({ queryKey: presetKeys.full(presetId) });
-      const prev = qc.getQueryData<PresetFullData>(presetKeys.full(presetId));
-      if (prev?.preset?.sectionOrder) {
-        qc.setQueryData(presetKeys.full(presetId), {
-          ...prev,
-          preset: { ...prev.preset, sectionOrder: sectionIds },
+      const previous = qc.getQueryData<PresetFullData>(presetKeys.full(presetId));
+      if (previous) {
+        qc.setQueryData<PresetFullData>(presetKeys.full(presetId), {
+          ...previous,
+          preset: {
+            ...previous.preset,
+            sectionOrder: sectionIds,
+          },
         });
       }
-      return { prev };
+      return { previous };
     },
-    onError: (_err, { presetId }, ctx) => {
-      if (ctx?.prev) qc.setQueryData(presetKeys.full(presetId), ctx.prev);
+    onError: (_error, vars, context) => {
+      if (context?.previous) {
+        qc.setQueryData(presetKeys.full(vars.presetId), context.previous);
+      }
     },
-    onSettled: (_data, _err, { presetId }) => {
-      qc.invalidateQueries({ queryKey: presetKeys.sections(presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(presetId) });
+    onSettled: (_data, _error, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
 
-// ═══════════════════════════════════════════════
-//  Preset Variables (Choice Blocks)
-// ═══════════════════════════════════════════════
-
 export function useCreateVariable() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ presetId, ...data }: { presetId: string } & Record<string, unknown>) =>
-      createPromptNested<ChoiceBlock>(presetId, "variables", data),
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.choiceBlocks(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    mutationFn: async (data: { presetId: string } & Record<string, unknown>) => {
+      const created = await storageApi.create<ChoiceBlock>("prompt-variables", createChoiceBlockSchema.parse(data));
+      if (typeof created?.id === "string" && created.id) {
+        await enqueuePresetOrderAppend(data.presetId, "variableOrder", created.id);
+      }
+      return created;
+    },
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
@@ -385,16 +302,13 @@ export function useUpdateVariable() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
-      presetId,
+      presetId: _presetId,
       variableId,
       ...data
-    }: { presetId: string; variableId: string } & Record<string, unknown>) => {
-      void presetId;
-      return updatePromptNested<ChoiceBlock>("variables", variableId, data);
-    },
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.choiceBlocks(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+    }: { presetId: string; variableId: string } & Record<string, unknown>) =>
+      storageApi.update<ChoiceBlock>("prompt-variables", variableId, updateChoiceBlockSchema.parse(data)),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
@@ -403,10 +317,9 @@ export function useDeleteVariable() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ variableId }: { presetId: string; variableId: string }) =>
-      deletePromptNested("variables", variableId),
-    onSuccess: (_data, variables) => {
-      qc.invalidateQueries({ queryKey: presetKeys.choiceBlocks(variables.presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(variables.presetId) });
+      storageApi.delete("prompt-variables", variableId),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }
@@ -415,23 +328,31 @@ export function useReorderVariables() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ presetId, variableIds }: { presetId: string; variableIds: string[] }) =>
-      reorderPromptNested<ChoiceBlock>(presetId, "variables", variableIds),
+      promptNestedApi.reorder<ChoiceBlock>({ presetId, kind: "variables", ids: variableIds }),
     onMutate: async ({ presetId, variableIds }) => {
       await qc.cancelQueries({ queryKey: presetKeys.full(presetId) });
-      const prev = qc.getQueryData<PresetFullData>(presetKeys.full(presetId));
-      if (prev?.choiceBlocks) {
-        const idOrder = new Map(variableIds.map((id, i) => [id, i]));
-        const sorted = [...prev.choiceBlocks].sort((a, b) => (idOrder.get(a.id) ?? 0) - (idOrder.get(b.id) ?? 0));
-        qc.setQueryData(presetKeys.full(presetId), { ...prev, choiceBlocks: sorted });
+      const previous = qc.getQueryData<PresetFullData>(presetKeys.full(presetId));
+      if (previous) {
+        const orderIndex = new Map(variableIds.map((id, index) => [id, index]));
+        const sortedBlocks = [...previous.choiceBlocks].sort((left, right) => {
+          const leftPos = orderIndex.get(left.id) ?? Number.POSITIVE_INFINITY;
+          const rightPos = orderIndex.get(right.id) ?? Number.POSITIVE_INFINITY;
+          return leftPos - rightPos;
+        });
+        qc.setQueryData<PresetFullData>(presetKeys.full(presetId), {
+          ...previous,
+          choiceBlocks: sortedBlocks,
+        });
       }
-      return { prev };
+      return { previous };
     },
-    onError: (_err, { presetId }, ctx) => {
-      if (ctx?.prev) qc.setQueryData(presetKeys.full(presetId), ctx.prev);
+    onError: (_error, vars, context) => {
+      if (context?.previous) {
+        qc.setQueryData(presetKeys.full(vars.presetId), context.previous);
+      }
     },
-    onSettled: (_data, _err, { presetId }) => {
-      qc.invalidateQueries({ queryKey: presetKeys.choiceBlocks(presetId) });
-      qc.invalidateQueries({ queryKey: presetKeys.full(presetId) });
+    onSettled: (_data, _error, vars) => {
+      qc.invalidateQueries({ queryKey: presetKeys.full(vars.presetId) });
     },
   });
 }

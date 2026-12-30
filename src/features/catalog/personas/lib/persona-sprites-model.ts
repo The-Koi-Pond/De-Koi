@@ -1,5 +1,7 @@
 export type PersonaSpriteCategory = "expressions" | "full-body";
 
+const FULL_BODY_PREFIX_RE = /^full_/i;
+
 const DEFAULT_PERSONA_SPRITE_EXPRESSIONS = [
   "neutral",
   "happy",
@@ -13,58 +15,48 @@ const DEFAULT_PERSONA_SPRITE_EXPRESSIONS = [
   "crying",
   "blushing",
   "smirk",
-];
+] as const;
 
-interface SpriteExpression {
+type SpriteWithExpression = {
   expression: string;
-}
-
-const FULL_BODY_PREFIX_PATTERN = /^full_/i;
-
-function hasFullBodyPrefix(expression: string): boolean {
-  return FULL_BODY_PREFIX_PATTERN.test(expression);
-}
-
-function stripFullBodyPrefix(expression: string): string {
-  return expression.replace(FULL_BODY_PREFIX_PATTERN, "");
-}
+};
 
 export function normalizeSpriteExpression(raw: string, category: PersonaSpriteCategory): string {
   const cleaned = raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]/g, "_");
-  if (!cleaned) return "";
-  if (category === "full-body") {
-    return hasFullBodyPrefix(cleaned) ? cleaned : `full_${cleaned}`;
-  }
-  return stripFullBodyPrefix(cleaned);
+  const base = cleaned.replace(FULL_BODY_PREFIX_RE, "");
+  if (!base) return "";
+  return category === "full-body" ? `full_${base}` : base;
 }
 
 export function displaySpriteExpression(stored: string, category: PersonaSpriteCategory): string {
-  return category === "full-body" ? stripFullBodyPrefix(stored) : stored;
+  return category === "full-body" ? stored.replace(FULL_BODY_PREFIX_RE, "") : stored;
 }
 
-export function getPortraitExpressionNames(sprites: SpriteExpression[]): string[] {
-  return sprites.filter((sprite) => !hasFullBodyPrefix(sprite.expression)).map((sprite) => sprite.expression);
+export function getPortraitExpressionNames(sprites: readonly SpriteWithExpression[]): string[] {
+  return sprites.filter((sprite) => !FULL_BODY_PREFIX_RE.test(sprite.expression)).map((sprite) => sprite.expression);
 }
 
-export function getVisibleSprites<TSprite extends SpriteExpression>(
-  sprites: TSprite[],
+export function getVisibleSprites<T extends SpriteWithExpression>(
+  sprites: readonly T[],
   category: PersonaSpriteCategory,
-): TSprite[] {
+): T[] {
   return sprites.filter((sprite) =>
-    category === "full-body" ? hasFullBodyPrefix(sprite.expression) : !hasFullBodyPrefix(sprite.expression),
+    category === "full-body"
+      ? FULL_BODY_PREFIX_RE.test(sprite.expression)
+      : !FULL_BODY_PREFIX_RE.test(sprite.expression),
   );
 }
 
 export function getExistingSpriteExpressions(
-  sprites: SpriteExpression[],
+  visibleSprites: readonly SpriteWithExpression[],
   category: PersonaSpriteCategory,
 ): Set<string> {
-  return new Set(sprites.map((sprite) => displaySpriteExpression(sprite.expression, category)));
+  return new Set(visibleSprites.map((sprite) => displaySpriteExpression(sprite.expression, category).toLowerCase()));
 }
 
-export function getSuggestedSpriteExpressions(existingExpressions: Set<string>): string[] {
+export function getSuggestedSpriteExpressions(existingExpressions: ReadonlySet<string>): string[] {
   return DEFAULT_PERSONA_SPRITE_EXPRESSIONS.filter((expression) => !existingExpressions.has(expression));
 }

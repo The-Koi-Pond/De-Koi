@@ -1,30 +1,24 @@
-// ──────────────────────────────────────────────
-// Choice Selection Modal
-// Shows when a preset with variables is assigned
-// to a chat — user picks option(s) per variable.
-// Supports single-select and multi-select modes.
-// ──────────────────────────────────────────────
-import { useState, useMemo, useCallback, useRef, useEffect } from "react";
-import { Modal } from "../../../../shared/components/ui/Modal";
-import { usePresetFull, useUpdatePreset } from "../hooks/use-presets";
-import { useUpdateChatMetadata } from "../../chats/index";
-import { CheckCircle2, Circle, CheckSquare2, Square, Sparkles, ListChecks, Shuffle, Save } from "lucide-react";
-import { cn } from "../../../../shared/lib/utils";
-import type { ChoiceBlock, ChoiceOption, ChoiceVisibilityRule } from "../../../../engine/contracts/types/prompt";
-import { choiceOptionDisplayText, choiceVariableVisible } from "../lib/choice-display";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Loader2, Shuffle } from "lucide-react";
+import type { ChoiceOption, ChoiceVisibilityRule } from "../../../../engine/contracts/types/prompt";
+import { boolish } from "../../../../engine/generation/runtime-records";
 import { isRecord } from "../../../../engine/shared/value-readers";
+import { Modal } from "../../../../shared/components/ui/Modal";
+import { cn } from "../../../../shared/lib/utils";
+import { useUpdateChatMetadata } from "../../chats/index";
+import { usePresetFull, useUpdatePreset } from "../hooks/use-presets";
+import { choiceOptionDisplayText, choiceVariableVisible } from "../lib/choice-display";
 import { normalizeChoiceSelections, type ChoiceSelections } from "../lib/choice-selections";
 
-interface ChoiceSelectionModalProps {
+export interface ChoiceSelectionModalProps {
   open: boolean;
   onClose: () => void;
   presetId: string | null;
   chatId: string;
-  /** Existing selections to pre-populate (variableName → value or values) */
   existingChoices?: ChoiceSelections;
 }
 
-interface VariableData {
+interface NormalizedChoiceVariable {
   id: string;
   variableName: string;
   question: string;
@@ -34,98 +28,95 @@ interface VariableData {
   visibilityRule: ChoiceVisibilityRule | null;
 }
 
-function stringField(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.length > 0 ? value : fallback;
-}
-
-function boolishChoice(value: unknown): boolean {
-  return value === true || value === "true";
-}
-
-function isChoiceOption(value: unknown): value is ChoiceOption {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.label === "string" &&
-    typeof value.value === "string"
-  );
-}
-
-function legacyField(block: ChoiceBlock, field: string): unknown {
-  return (block as unknown as Record<string, unknown>)[field];
-}
-
-function primitiveChoiceOptionValue(value: unknown): string | null {
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : null;
-}
-
-function rawChoiceOptions(value: unknown): unknown[] {
-  if (Array.isArray(value)) return value;
-  if (typeof value !== "string" || !value.trim()) return [];
+function parseJsonMaybe(value: unknown): unknown {
+  if (typeof value !== "string") return value;
   try {
-    const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? parsed : [];
+    return JSON.parse(value);
   } catch {
-    return [];
+    return value;
   }
 }
 
-function normalizeChoiceOption(value: unknown, index: number): ChoiceOption | null {
-  if (isChoiceOption(value)) return value;
-
-  const rawValue = isRecord(value) ? primitiveChoiceOptionValue(value.value) : primitiveChoiceOptionValue(value);
-  if (rawValue === null) return null;
-
-  return {
-    id: isRecord(value) ? stringField(value.id, `option-${index}-${rawValue}`) : `option-${index}-${rawValue}`,
-    label: isRecord(value) ? stringField(value.label, rawValue) : rawValue,
-    description: isRecord(value) ? stringField(value.description, "") || undefined : undefined,
-    value: rawValue,
-  };
+function normalizeChoiceOptions(raw: unknown): ChoiceOption[] {
+  const parsed = parseJsonMaybe(raw);
+  if (!Array.isArray(parsed)) return [];
+  const options: ChoiceOption[] = [];
+  for (let index = 0; index < parsed.length; index += 1) {
+    const item = parsed[index];
+    if (!isRecord(item)) continue;
+    const value = typeof item.value === "string" ? item.value : String(item.value ?? "");
+    const label = typeof item.label === "string" && item.label.trim() ? item.label : value;
+    const id = typeof item.id === "string" && item.id ? item.id : `opt_${index}`;
+    const description = typeof item.description === "string" ? item.description : undefined;
+    options.push({ id, label, value, ...(description !== undefined ? { description } : {}) });
+  }
+  return options;
 }
 
-function normalizeVisibilityRule(value: unknown): ChoiceVisibilityRule | null {
-  if (!isRecord(value)) return null;
-  const variableName = stringField(value.variableName, stringField(value.variable_name, ""));
-  const values = Array.isArray(value.values)
-    ? value.values.filter((entry): entry is string => typeof entry === "string")
+function normalizeVisibilityRule(raw: unknown): ChoiceVisibilityRule | null {
+  const parsed = parseJsonMaybe(raw);
+  if (!isRecord(parsed)) return null;
+  const variableName =
+    typeof parsed.variableName === "string"
+      ? parsed.variableName.trim()
+      : typeof parsed.variable_name === "string"
+        ? parsed.variable_name.trim()
+        : "";
+  const values = Array.isArray(parsed.values)
+    ? parsed.values.filter((item): item is string => typeof item === "string")
     : [];
-  return variableName && values.length > 0 ? { variableName, values } : null;
+  if (!variableName || values.length === 0) return null;
+  return { variableName, values };
 }
 
-function choiceSelectionCandidates(selection: ChoiceSelections[string] | undefined): string[] {
-  if (Array.isArray(selection)) return selection;
-  return selection === undefined ? [] : [selection];
+function normalizeChoiceVariables(rawBlocks: unknown): NormalizedChoiceVariable[] {
+  if (!Array.isArray(rawBlocks)) return [];
+  const variables: NormalizedChoiceVariable[] = [];
+  for (let index = 0; index < rawBlocks.length; index += 1) {
+    const block = rawBlocks[index];
+    if (!isRecord(block)) continue;
+    const variableName =
+      typeof block.variableName === "string"
+        ? block.variableName.trim()
+        : typeof block.variable_name === "string"
+          ? block.variable_name.trim()
+          : "";
+    const options = normalizeChoiceOptions(block.options);
+    if (!variableName || options.length === 0) continue;
+    const id = typeof block.id === "string" && block.id ? block.id : `choice_${index}`;
+    const question =
+      typeof block.question === "string" && block.question.trim() ? block.question.trim() : "Choose an option";
+    const multiSelect = boolish(block.multiSelect ?? block.multi_select, false);
+    const randomPick = boolish(block.randomPick ?? block.random_pick, false);
+    const visibilityRule = normalizeVisibilityRule(block.visibilityRule ?? block.visibility_rule);
+    variables.push({ id, variableName, question, options, multiSelect, randomPick, visibilityRule });
+  }
+  return variables;
 }
 
-function sanitizeChoiceSelection(
-  variable: VariableData,
-  selection: ChoiceSelections[string] | undefined,
-): ChoiceSelections[string] | undefined {
-  if (selection === undefined) return undefined;
+function normalizePresetDefaultChoices(preset: unknown): ChoiceSelections {
+  if (!isRecord(preset)) return {};
+  const raw = parseJsonMaybe(preset.defaultChoices ?? preset.default_choices);
+  return normalizeChoiceSelections(raw);
+}
+
+function sanitizeSelectionForVariable(
+  variable: NormalizedChoiceVariable,
+  candidate: string | string[] | undefined,
+): string | string[] | undefined {
+  if (candidate === undefined) return undefined;
   const validValues = new Set(variable.options.map((option) => option.value));
-  const candidates = choiceSelectionCandidates(selection);
+  const isBooleanToggle = !variable.multiSelect && variable.options.length === 1;
 
   if (variable.multiSelect) {
-    return candidates.filter((value, index) => validValues.has(value) && candidates.indexOf(value) === index);
+    const values = Array.isArray(candidate) ? candidate : [candidate];
+    return values.filter((value) => validValues.has(value));
   }
 
-  if (selection === "" && variable.options.length === 1) return "";
-
-  return candidates.find((value) => validValues.has(value));
-}
-
-function emptyChoiceSelection(variable: VariableData): ChoiceSelections[string] {
-  return variable.multiSelect ? [] : "";
-}
-
-function ChoiceOptionValue({ value }: { value: string }) {
-  if (!value) return null;
-  return (
-    <p className="mt-0.5 whitespace-pre-wrap break-words text-[0.625rem] leading-snug text-[var(--muted-foreground)] [overflow-wrap:anywhere]">
-      {value}
-    </p>
-  );
+  const singleValue = Array.isArray(candidate) ? candidate[0] : candidate;
+  if (typeof singleValue !== "string") return undefined;
+  if (isBooleanToggle && singleValue === "") return "";
+  return validValues.has(singleValue) ? singleValue : undefined;
 }
 
 export function ChoiceSelectionModal({
@@ -135,291 +126,269 @@ export function ChoiceSelectionModal({
   chatId,
   existingChoices = {},
 }: ChoiceSelectionModalProps) {
-  const { data, isError, isLoading } = usePresetFull(presetId);
+  const { data, isLoading, isError } = usePresetFull(presetId);
   const updateMetadata = useUpdateChatMetadata();
   const updatePreset = useUpdatePreset();
-
-  const [saveAsDefault, setSaveAsDefault] = useState(false);
-
-  // Parse variables from preset data
-  const variables = useMemo<VariableData[]>(() => {
-    if (!data?.choiceBlocks) return [];
-    return data.choiceBlocks.map((cb) => {
-      const rawOptions = legacyField(cb, "options");
-      const options = rawChoiceOptions(rawOptions).flatMap(
-        (option, index) => normalizeChoiceOption(option, index) ?? [],
-      );
-      return {
-        id: cb.id,
-        variableName: stringField(cb.variableName, stringField(legacyField(cb, "variable_name"), "unknown")),
-        question: stringField(cb.question, "Choose an option"),
-        options,
-        multiSelect: boolishChoice(cb.multiSelect) || boolishChoice(legacyField(cb, "multi_select")),
-        randomPick: boolishChoice(cb.randomPick) || boolishChoice(legacyField(cb, "random_pick")),
-        visibilityRule: normalizeVisibilityRule(cb.visibilityRule ?? legacyField(cb, "visibility_rule")),
-      };
-    });
-  }, [data?.choiceBlocks]);
-
-  // Parse saved default choices from preset
-  const defaultChoices = useMemo<ChoiceSelections>(() => {
-    if (!data?.preset) return {};
-    const preset = data.preset as unknown as Record<string, unknown>;
-    return normalizeChoiceSelections(preset.defaultChoices ?? preset.default_choices);
-  }, [data?.preset]);
-
-  // Base selections derived from existing choices / defaults / first option.
-  // Pure derivation — no setState, no flicker on open.
-  const baseSelections = useMemo<ChoiceSelections>(() => {
-    if (!variables.length) return {};
-    const initial: ChoiceSelections = {};
-    for (const v of variables) {
-      const existing = existingChoices[v.variableName];
-      const saved = defaultChoices[v.variableName];
-      if (existing !== undefined) {
-        initial[v.variableName] = sanitizeChoiceSelection(v, existing) ?? emptyChoiceSelection(v);
-      } else if (saved !== undefined) {
-        initial[v.variableName] = sanitizeChoiceSelection(v, saved) ?? emptyChoiceSelection(v);
-      } else if (v.multiSelect) {
-        initial[v.variableName] = [];
-      } else if (v.options.length > 0) {
-        initial[v.variableName] = v.options[0].value;
-      }
-    }
-    return initial;
-  }, [variables, existingChoices, defaultChoices]);
-
-  // User overrides (only written when user clicks an option).
-  // Reset when modal re-opens so stale overrides don't persist.
   const [overrides, setOverrides] = useState<ChoiceSelections>({});
-  const prevOpenRef = useRef(false);
+  const [saveAsDefault, setSaveAsDefault] = useState(false);
+  const wasOpenRef = useRef(open);
+
+  const variables = useMemo(() => normalizeChoiceVariables(data?.choiceBlocks), [data?.choiceBlocks]);
+  const presetDefaults = useMemo(() => normalizePresetDefaultChoices(data?.preset), [data?.preset]);
+  const normalizedExisting = useMemo(() => normalizeChoiceSelections(existingChoices), [existingChoices]);
+
   useEffect(() => {
-    if (open && !prevOpenRef.current) {
+    if (open && !wasOpenRef.current) {
       setOverrides({});
+      setSaveAsDefault(false);
     }
-    prevOpenRef.current = open;
+    wasOpenRef.current = open;
   }, [open]);
 
   useEffect(() => {
-    if (!open || !presetId || isLoading) return;
-    if (isError || variables.length === 0) {
+    if (open && presetId && !isLoading && (isError || variables.length === 0)) {
       onClose();
     }
   }, [isError, isLoading, onClose, open, presetId, variables.length]);
 
-  // Merged view: base + user overrides
-  const selections = useMemo(() => ({ ...baseSelections, ...overrides }), [baseSelections, overrides]);
+  const baseSelections = useMemo<ChoiceSelections>(() => {
+    const result: ChoiceSelections = {};
+    for (const variable of variables) {
+      const fromExisting = sanitizeSelectionForVariable(variable, normalizedExisting[variable.variableName]);
+      if (fromExisting !== undefined) {
+        result[variable.variableName] = fromExisting;
+        continue;
+      }
+      const fromDefault = sanitizeSelectionForVariable(variable, presetDefaults[variable.variableName]);
+      if (fromDefault !== undefined) {
+        result[variable.variableName] = fromDefault;
+        continue;
+      }
+      result[variable.variableName] = variable.multiSelect ? [] : (variable.options[0]?.value ?? "");
+    }
+    return result;
+  }, [normalizedExisting, presetDefaults, variables]);
+
+  const selections = useMemo<ChoiceSelections>(
+    () => ({ ...baseSelections, ...overrides }),
+    [baseSelections, overrides],
+  );
+
   const visibleVariables = useMemo(
-    () => variables.filter((v) => choiceVariableVisible(v.visibilityRule, selections)),
+    () => variables.filter((variable) => choiceVariableVisible(variable.visibilityRule, selections)),
     [selections, variables],
   );
 
-  const allSelected = visibleVariables.every((v) => {
-    const sel = selections[v.variableName];
-    if (v.multiSelect) return Array.isArray(sel) && sel.length > 0;
-    // Single-option variables are boolean toggles — both ON and OFF are valid
-    if (v.options.length === 1) return sel !== undefined;
-    return sel !== undefined && sel !== "";
-  });
+  const setSingleValue = (variableName: string, value: string) => {
+    setOverrides((current) => ({ ...current, [variableName]: value }));
+  };
 
-  const handleConfirm = useCallback(() => {
-    // Save selections to chat metadata
-    updateMetadata.mutate({ id: chatId, presetChoices: selections }, { onSuccess: () => onClose() });
-    // Optionally save as default for this preset
+  const toggleMultiValue = (variableName: string, value: string) => {
+    setOverrides((current) => {
+      const active = current[variableName] ?? baseSelections[variableName];
+      const list = Array.isArray(active) ? active : [];
+      const next = list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+      return { ...current, [variableName]: next };
+    });
+  };
+
+  const handleConfirm = () => {
     if (saveAsDefault && presetId) {
       updatePreset.mutate({ id: presetId, defaultChoices: selections });
     }
-  }, [chatId, presetId, selections, saveAsDefault, updateMetadata, updatePreset, onClose]);
-
-  // Toggle a single option in a multi-select variable
-  const toggleMulti = useCallback(
-    (varName: string, value: string) => {
-      setOverrides((prev) => {
-        const current = Array.isArray(prev[varName])
-          ? (prev[varName] as string[])
-          : Array.isArray(baseSelections[varName])
-            ? (baseSelections[varName] as string[])
-            : [];
-        const next = current.includes(value) ? current.filter((v) => v !== value) : [...current, value];
-        return { ...prev, [varName]: next };
-      });
-    },
-    [baseSelections],
-  );
+    updateMetadata.mutate(
+      { id: chatId, presetChoices: selections },
+      {
+        onSuccess: () => onClose(),
+      },
+    );
+  };
 
   return (
     <Modal open={open} onClose={onClose} title="Story options" width="max-w-lg">
-      {variables.length === 0 ? (
-        isLoading ? (
-          <div className="flex items-center justify-center p-8">
-            <div className="h-5 w-5 animate-spin rounded-full border-2 border-purple-400 border-t-transparent" />
-          </div>
-        ) : null
+      {isLoading ? (
+        <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--muted-foreground)]">
+          <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+          Loading story options...
+        </div>
       ) : (
-        <div className="space-y-4 p-4">
-          <p className="text-xs text-[var(--muted-foreground)]">
-            This preset has a few options for how the story is written. Sensible picks are already selected, so you can
-            confirm right away and change them any time from Chat Settings.
-          </p>
+        <div className="flex flex-col gap-4">
+          <div className="space-y-4">
+            {visibleVariables.map((variable) => {
+              const current = selections[variable.variableName];
+              const isBooleanToggle = !variable.multiSelect && variable.options.length === 1;
+              const badgeLabel = variable.multiSelect
+                ? variable.randomPick
+                  ? "Random pick"
+                  : "Multi-select"
+                : isBooleanToggle
+                  ? "Boolean toggle"
+                  : null;
 
-          {visibleVariables.map((v) => (
-            <div key={v.id} className="rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-3">
-              <h4
-                className="mb-1 text-xs font-semibold text-[var(--foreground)]"
-                title={`Preset variable {{${v.variableName}}}`}
-              >
-                {v.question}
-              </h4>
-              <div className="mb-2 flex items-center gap-2 empty:hidden">
-                {v.options.length === 1 && !v.multiSelect && (
-                  <span className="flex items-center gap-0.5 rounded bg-purple-400/15 px-1.5 py-0.5 text-[0.5625rem] font-medium text-purple-400">
-                    Boolean toggle
-                  </span>
-                )}
-                {v.multiSelect && (
-                  <span className="flex items-center gap-0.5 rounded bg-purple-400/15 px-1.5 py-0.5 text-[0.5625rem] font-medium text-purple-400">
-                    {v.randomPick ? (
-                      <>
-                        <Shuffle size="0.5625rem" /> Random pick
-                      </>
-                    ) : (
-                      <>
-                        <ListChecks size="0.5625rem" /> Multi-select
-                      </>
+              return (
+                <div
+                  key={variable.id}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/30 p-3.5"
+                >
+                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                    <h4
+                      title={`Preset variable {{${variable.variableName}}}`}
+                      className="text-sm font-medium text-[var(--foreground)]"
+                    >
+                      {variable.question}
+                    </h4>
+                    {badgeLabel && (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--primary)]/12 px-2 py-0.5 text-[0.625rem] font-medium text-[var(--primary)]">
+                        {variable.multiSelect && variable.randomPick && <Shuffle size="0.625rem" aria-hidden="true" />}
+                        {badgeLabel}
+                      </span>
                     )}
-                  </span>
-                )}
-              </div>
-              <div className="space-y-1.5">
-                {v.multiSelect
-                  ? // ── Multi-select: checkboxes ──
-                    v.options.map((opt) => {
-                      const selected = Array.isArray(selections[v.variableName])
-                        ? (selections[v.variableName] as string[])
-                        : [];
-                      const isSelected = selected.includes(opt.value);
+                  </div>
+
+                  {isBooleanToggle ? (
+                    (() => {
+                      const option = variable.options[0]!;
+                      const enabled = current === option.value;
+                      const detail = choiceOptionDisplayText(option);
                       return (
                         <button
-                          key={opt.id}
-                          onClick={() => toggleMulti(v.variableName, opt.value)}
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          onClick={() => setSingleValue(variable.variableName, enabled ? "" : option.value)}
                           className={cn(
-                            "flex w-full items-start gap-2.5 rounded-lg p-2.5 text-left transition-all",
-                            isSelected ? "bg-purple-400/10 ring-1 ring-purple-400/30" : "hover:bg-[var(--accent)]",
+                            "flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors",
+                            enabled
+                              ? "border-[var(--primary)]/50 bg-[var(--primary)]/10 text-[var(--foreground)]"
+                              : "border-[var(--border)] bg-[var(--background)]/60 text-[var(--muted-foreground)] hover:bg-[var(--accent)]/50",
                           )}
                         >
-                          {isSelected ? (
-                            <CheckSquare2 size="0.875rem" className="mt-0.5 shrink-0 text-purple-400" />
-                          ) : (
-                            <Square size="0.875rem" className="mt-0.5 shrink-0 text-[var(--muted-foreground)]" />
-                          )}
                           <div className="min-w-0 flex-1">
-                            <span className={cn("text-xs font-medium", isSelected && "text-purple-400")}>
-                              {opt.label}
-                            </span>
-                            <ChoiceOptionValue value={choiceOptionDisplayText(opt)} />
+                            <div className="text-xs font-medium text-[var(--foreground)]">{option.label}</div>
+                            {detail && detail !== option.label && (
+                              <div className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">{detail}</div>
+                            )}
                           </div>
+                          <span
+                            className={cn(
+                              "flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors",
+                              enabled ? "bg-[var(--primary)] justify-end" : "bg-[var(--muted)] justify-start",
+                            )}
+                          >
+                            <span className="h-4 w-4 rounded-full bg-white shadow-sm" />
+                          </span>
                         </button>
                       );
-                    })
-                  : v.options.length === 1
-                    ? // ── Boolean toggle: single option ──
-                      (() => {
-                        const opt = v.options[0];
-                        const isOn = selections[v.variableName] === opt.value;
+                    })()
+                  ) : variable.multiSelect ? (
+                    <div className="space-y-1.5">
+                      {variable.options.map((option) => {
+                        const selectedValues = Array.isArray(current) ? current : [];
+                        const checked = selectedValues.includes(option.value);
+                        const detail = choiceOptionDisplayText(option);
                         return (
-                          <button
-                            onClick={() =>
-                              setOverrides((prev) => ({
-                                ...prev,
-                                [v.variableName]: isOn ? "" : opt.value,
-                              }))
-                            }
+                          <label
+                            key={option.id}
                             className={cn(
-                              "flex w-full items-center justify-between gap-2.5 rounded-lg p-2.5 text-left transition-all",
-                              isOn ? "bg-purple-400/10 ring-1 ring-purple-400/30" : "hover:bg-[var(--accent)]",
+                              "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors",
+                              checked
+                                ? "border-[var(--primary)]/50 bg-[var(--primary)]/10"
+                                : "border-[var(--border)] bg-[var(--background)]/60 hover:bg-[var(--accent)]/40",
                             )}
                           >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleMultiValue(variable.variableName, option.value)}
+                              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--primary)]"
+                            />
                             <div className="min-w-0 flex-1">
-                              <span className={cn("text-xs font-medium", isOn && "text-purple-400")}>{opt.label}</span>
-                              <ChoiceOptionValue value={choiceOptionDisplayText(opt)} />
-                            </div>
-                            <div
-                              className={cn(
-                                "relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors",
-                                isOn ? "bg-purple-400" : "bg-[var(--border)]",
+                              <div className="text-xs font-medium text-[var(--foreground)]">{option.label}</div>
+                              {detail && detail !== option.label && (
+                                <div className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">{detail}</div>
                               )}
-                            >
-                              <span
-                                className={cn(
-                                  "pointer-events-none inline-block h-3 w-3 translate-y-0.5 rounded-full bg-white shadow transition-transform",
-                                  isOn ? "translate-x-3.5" : "translate-x-0.5",
-                                )}
-                              />
                             </div>
-                          </button>
-                        );
-                      })()
-                    : // ── Single-select: radio-style ──
-                      v.options.map((opt) => {
-                        const isSelected = selections[v.variableName] === opt.value;
-                        return (
-                          <button
-                            key={opt.id}
-                            onClick={() => setOverrides((prev) => ({ ...prev, [v.variableName]: opt.value }))}
-                            className={cn(
-                              "flex w-full items-start gap-2.5 rounded-lg p-2.5 text-left transition-all",
-                              isSelected ? "bg-purple-400/10 ring-1 ring-purple-400/30" : "hover:bg-[var(--accent)]",
-                            )}
-                          >
-                            {isSelected ? (
-                              <CheckCircle2 size="0.875rem" className="mt-0.5 shrink-0 text-purple-400" />
-                            ) : (
-                              <Circle size="0.875rem" className="mt-0.5 shrink-0 text-[var(--muted-foreground)]" />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <span className={cn("text-xs font-medium", isSelected && "text-purple-400")}>
-                                {opt.label}
-                              </span>
-                              <ChoiceOptionValue value={choiceOptionDisplayText(opt)} />
-                            </div>
-                          </button>
+                          </label>
                         );
                       })}
-              </div>
-            </div>
-          ))}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5" role="radiogroup" aria-label={variable.question}>
+                      {variable.options.map((option) => {
+                        const checked = current === option.value;
+                        const detail = choiceOptionDisplayText(option);
+                        return (
+                          <label
+                            key={option.id}
+                            className={cn(
+                              "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors",
+                              checked
+                                ? "border-[var(--primary)]/50 bg-[var(--primary)]/10"
+                                : "border-[var(--border)] bg-[var(--background)]/60 hover:bg-[var(--accent)]/40",
+                            )}
+                          >
+                            <input
+                              type="radio"
+                              name={`choice-${variable.id}`}
+                              checked={checked}
+                              onChange={() => setSingleValue(variable.variableName, option.value)}
+                              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--primary)]"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-medium text-[var(--foreground)]">{option.label}</div>
+                              {detail && detail !== option.label && (
+                                <div className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">{detail}</div>
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
 
-          {/* Pinned to the bottom so Confirm stays reachable without scrolling past every option. */}
-          <div className="sticky -bottom-4 z-10 -mx-9 -mb-8 flex items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--card)] px-9 py-3 backdrop-blur">
-            <label className="flex cursor-pointer items-center gap-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+          <div className="sticky -bottom-4 z-10 -mx-5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--card)] px-5 py-3">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={saveAsDefault}
+              onClick={() => setSaveAsDefault((current) => !current)}
+              className="flex items-center gap-2 text-xs text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
+            >
+              <span
+                className={cn(
+                  "flex h-4 w-7 items-center rounded-full p-0.5 transition-colors",
+                  saveAsDefault ? "bg-[var(--primary)] justify-end" : "bg-[var(--muted)] justify-start",
+                )}
+              >
+                <span className="h-3 w-3 rounded-full bg-white shadow-sm" />
+              </span>
+              Save as default
+            </button>
+
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                role="switch"
-                aria-checked={saveAsDefault}
-                onClick={() => setSaveAsDefault((v) => !v)}
-                className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${saveAsDefault ? "bg-purple-500" : "bg-[var(--border)]"}`}
-              >
-                <span
-                  className={`inline-block h-3 w-3 rounded-full bg-white shadow transition-transform ${saveAsDefault ? "translate-x-3.5" : "translate-x-0.5"}`}
-                />
-              </button>
-              <Save size="0.75rem" />
-              Save as default
-            </label>
-            <div className="flex gap-2">
-              <button
                 onClick={onClose}
-                className="rounded-xl px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] hover:bg-[var(--accent)]"
+                className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
               >
                 Skip
               </button>
               <button
+                type="button"
                 onClick={handleConfirm}
-                disabled={!allSelected || updateMetadata.isPending}
-                className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-purple-400 to-violet-500 px-4 py-2 text-xs font-medium text-white shadow-md transition-all hover:shadow-lg active:scale-[0.98] disabled:opacity-50"
+                disabled={updateMetadata.isPending}
+                className="flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
               >
-                <Sparkles size="0.8125rem" />
-                {updateMetadata.isPending ? "Saving…" : "Confirm Choices"}
+                {updateMetadata.isPending ? (
+                  <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Check size="0.75rem" aria-hidden="true" />
+                )}
+                Confirm Choices
               </button>
             </div>
           </div>

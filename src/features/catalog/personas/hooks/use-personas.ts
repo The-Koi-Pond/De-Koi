@@ -1,16 +1,16 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
-import { personaKeys } from "../query-keys";
-import { personaApi } from "../../../../shared/api/persona-api";
+import { boolish } from "../../../../engine/generation/runtime-records";
 import { galleryApi } from "../../../../shared/api/image-generation-api";
 import { resolveGalleryFileUrl } from "../../../../shared/api/local-file-api";
-import type { CustomKind, CustomTagPatch } from "../../../../shared/lib/custom-emoji";
+import { personaApi } from "../../../../shared/api/persona-api";
 import { storageApi } from "../../../../shared/api/storage-api";
-import { runGalleryUploadBatch } from "../../../../shared/lib/gallery-upload";
 import { storageCommandsApi } from "../../../../shared/api/storage-commands-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
+import type { CustomKind, CustomTagPatch } from "../../../../shared/lib/custom-emoji";
+import { runGalleryUploadBatch } from "../../../../shared/lib/gallery-upload";
 import { personaAvatarUrl, type PersonaAvatarSource } from "../lib/persona-avatar-url";
 import { PERSONA_SUMMARY_FIELDS } from "../lib/persona-summary-fields";
-import { isRecord } from "../../../../engine/shared/value-readers";
+import { personaKeys } from "../query-keys";
 
 export { personaKeys } from "../query-keys";
 
@@ -23,64 +23,84 @@ export type PersonaSummary = {
   scenario?: string;
   backstory?: string;
   appearance?: string;
-  altDescriptions?: Array<{ active?: boolean; content?: string }>;
-  tags?: string[];
+  tags?: unknown;
   avatarPath?: string | null;
   avatarFilePath?: string | null;
   avatarFilename?: string | null;
   avatarCrop?: unknown;
-  isActive?: string | boolean;
-  active?: string | boolean;
+  isActive?: boolean | string;
+  active?: boolean | string;
   createdAt?: string;
   nameColor?: string;
   dialogueColor?: string;
   boxColor?: string;
 };
 
-const PERSONA_SUMMARY_OPTIONS = {
-  fields: [...PERSONA_SUMMARY_FIELDS],
-};
-const PERSONA_CHAT_SUMMARY_OPTIONS = {
-  fields: [...PERSONA_SUMMARY_FIELDS, "altDescriptions"],
-};
-
-function personaIsActive(persona: PersonaSummary): boolean {
-  return (
-    persona.isActive === true || persona.isActive === "true" || persona.active === true || persona.active === "true"
-  );
+export interface PersonaGalleryImage {
+  id: string;
+  personaId: string;
+  filePath: string;
+  filename?: string | null;
+  prompt: string;
+  provider: string;
+  model: string;
+  width: number | null;
+  height: number | null;
+  createdAt: string;
+  url: string;
+  customKind?: CustomKind | null;
+  customName?: string | null;
 }
 
-function normalizePersonaAvatarFields<T>(persona: T): T {
-  if (!isRecord(persona)) return persona;
-  const avatarPath = personaAvatarUrl(persona as PersonaAvatarSource);
-  const hasAvatarPath = Object.prototype.hasOwnProperty.call(persona, "avatarPath");
-  const currentAvatarPath = persona.avatarPath as string | null | undefined;
-  if (hasAvatarPath && currentAvatarPath === avatarPath) return persona;
-  return { ...persona, avatarPath } as T;
+const PERSONA_STALE_TIME_MS = 5 * 60_000;
+
+const PERSONA_SUMMARY_LIST_OPTIONS = {
+  fields: [...PERSONA_SUMMARY_FIELDS],
+};
+
+function readTrimmed(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizePersonaAvatar<T>(row: T): T {
+  if (!row || typeof row !== "object") return row;
+  const record = row as PersonaAvatarSource & Record<string, unknown>;
+  const resolved = personaAvatarUrl(record);
+  if (resolved === record.avatarPath) return row;
+  return { ...record, avatarPath: resolved } as T;
 }
 
 async function listPersonas(): Promise<unknown[]> {
-  const personas = await storageApi.list<unknown>("personas");
-  return personas.map(normalizePersonaAvatarFields);
-}
-
-async function getPersona(id: string): Promise<unknown> {
-  return normalizePersonaAvatarFields(await storageApi.get<unknown>("personas", id));
-}
-
-async function getPersonaSummary(id: string): Promise<PersonaSummary | null> {
-  const persona = await storageApi.get<PersonaSummary | null>("personas", id, PERSONA_CHAT_SUMMARY_OPTIONS);
-  return persona ? normalizePersonaAvatarFields(persona) : null;
+  const rows = await storageApi.list<unknown>("personas");
+  return rows.map(normalizePersonaAvatar);
 }
 
 async function listPersonaSummaries(): Promise<PersonaSummary[]> {
-  const personas = await storageApi.list<PersonaSummary>("personas", PERSONA_SUMMARY_OPTIONS);
-  return personas.map(normalizePersonaAvatarFields);
+  const rows = await storageApi.list<PersonaSummary>("personas", PERSONA_SUMMARY_LIST_OPTIONS);
+  return rows.map(normalizePersonaAvatar);
 }
 
-async function getActivePersonaSummary(): Promise<PersonaSummary | null> {
-  const activePersona = (await listPersonaSummaries()).find(personaIsActive);
-  return activePersona?.id ? getPersonaSummary(activePersona.id) : null;
+async function getPersona(id: string): Promise<unknown> {
+  return normalizePersonaAvatar(await storageApi.get<unknown>("personas", id));
+}
+
+async function getPersonaSummary(id: string): Promise<PersonaSummary | null> {
+  return normalizePersonaAvatar(await storageApi.get<PersonaSummary>("personas", id, PERSONA_SUMMARY_LIST_OPTIONS));
+}
+
+async function normalizePersonaGalleryImage(image: PersonaGalleryImage): Promise<PersonaGalleryImage> {
+  const resolvedUrl = await resolveGalleryFileUrl(image.filename, image.filePath).catch(() => null);
+  return {
+    ...image,
+    url: resolvedUrl || readTrimmed(image.url) || readTrimmed(image.filePath),
+  };
+}
+
+export function invalidatePersonaCollectionQueries(qc: Pick<QueryClient, "invalidateQueries">): void {
+  void qc.invalidateQueries({ queryKey: personaKeys.presence, exact: true });
+  void qc.invalidateQueries({ queryKey: personaKeys.list, exact: true });
+  void qc.invalidateQueries({ queryKey: personaKeys.summaries, exact: true });
+  void qc.invalidateQueries({ queryKey: personaKeys.activeSummary, exact: true });
 }
 
 export function usePersonas(enabled = true) {
@@ -88,7 +108,7 @@ export function usePersonas(enabled = true) {
     queryKey: personaKeys.list,
     queryFn: listPersonas,
     enabled,
-    staleTime: 5 * 60_000,
+    staleTime: PERSONA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }
@@ -98,27 +118,27 @@ export function usePersonaSummaries(enabled = true) {
     queryKey: personaKeys.summaries,
     queryFn: listPersonaSummaries,
     enabled,
-    staleTime: 5 * 60_000,
+    staleTime: PERSONA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }
 
-export function usePersonaSummary(id: string | null, enabled = true) {
+export function usePersonaSummary(id: string | null | undefined, enabled = true) {
   return useQuery({
     queryKey: personaKeys.summaryDetail(id ?? ""),
     queryFn: () => getPersonaSummary(id!),
     enabled: enabled && !!id,
-    staleTime: 5 * 60_000,
+    staleTime: PERSONA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }
 
-export function usePersona(id: string | null, enabled = true) {
+export function usePersona(id: string | null | undefined, enabled = true) {
   return useQuery({
     queryKey: personaKeys.detail(id ?? ""),
     queryFn: () => getPersona(id!),
     enabled: enabled && !!id,
-    staleTime: 5 * 60_000,
+    staleTime: PERSONA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }
@@ -126,40 +146,20 @@ export function usePersona(id: string | null, enabled = true) {
 export function useActivePersonaSummary(enabled = true) {
   return useQuery({
     queryKey: personaKeys.activeSummary,
-    queryFn: getActivePersonaSummary,
+    queryFn: async (): Promise<PersonaSummary | null> => {
+      const summaries = await listPersonaSummaries();
+      return summaries.find((persona) => boolish(persona.isActive ?? persona.active, false)) ?? null;
+    },
     enabled,
-    staleTime: 5 * 60_000,
+    staleTime: PERSONA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
-}
-
-export function invalidatePersonaCollectionQueries(queryClient: Pick<QueryClient, "invalidateQueries">): void {
-  queryClient.invalidateQueries({ queryKey: personaKeys.presence, exact: true });
-  queryClient.invalidateQueries({ queryKey: personaKeys.list, exact: true });
-  queryClient.invalidateQueries({ queryKey: personaKeys.summaries, exact: true });
-  queryClient.invalidateQueries({ queryKey: personaKeys.activeSummary, exact: true });
 }
 
 export function useCreatePersona() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: {
-      name: string;
-      description?: string;
-      comment?: string;
-      personality?: string;
-      scenario?: string;
-      backstory?: string;
-      appearance?: string;
-      nameColor?: string;
-      dialogueColor?: string;
-      boxColor?: string;
-      trackerCardColors?: string;
-      personaStats?: unknown;
-      altDescriptions?: unknown[];
-      tags?: string[];
-      avatarCrop?: unknown;
-    }) => storageApi.create("personas", data),
+    mutationFn: (data: Record<string, unknown>) => storageApi.create<Record<string, unknown>>("personas", data),
     onSuccess: () => {
       invalidatePersonaCollectionQueries(qc);
     },
@@ -169,47 +169,48 @@ export function useCreatePersona() {
 export function useUpdatePersona() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({
-      id,
-      ...data
-    }: {
-      id: string;
-      name?: string;
-      comment?: string;
-      description?: string;
-      personality?: string;
-      scenario?: string;
-      backstory?: string;
-      appearance?: string;
-      nameColor?: string;
-      dialogueColor?: string;
-      boxColor?: string;
-      trackerCardColors?: string;
-      tags?: string[];
-      altDescriptions?: unknown[];
-      avatarCrop?: unknown;
-      personaStats?: unknown;
-    }) => storageApi.update("personas", id, data),
-    onSuccess: (updatedPersona, variables) => {
-      const normalizedPersona = normalizePersonaAvatarFields(updatedPersona);
-      qc.setQueryData(personaKeys.detail(variables.id), normalizedPersona);
-      qc.setQueryData<unknown[] | undefined>(personaKeys.list, (old) => {
-        if (!Array.isArray(old)) return old;
-        const updatedId = (normalizedPersona as { id?: string } | null)?.id ?? variables.id;
-        if (!updatedId) return old;
+    mutationFn: ({ id, ...data }: { id: string } & Record<string, unknown>) =>
+      storageApi.update<Record<string, unknown>>("personas", id, data),
+    onMutate: async ({ id, ...patch }) => {
+      const detailKey = personaKeys.detail(id);
+      await qc.cancelQueries({ queryKey: detailKey });
+      await qc.cancelQueries({ queryKey: personaKeys.list, exact: true });
 
-        return old.map((persona) => {
-          const row = persona as Record<string, unknown> & { id?: string };
-          if (row?.id !== updatedId) return persona;
-          if (!normalizedPersona || typeof normalizedPersona !== "object") return persona;
-          return { ...row, ...(normalizedPersona as Record<string, unknown>) };
-        });
+      const previousDetail = qc.getQueryData<Record<string, unknown> | null>(detailKey);
+      const previousList = qc.getQueryData<Record<string, unknown>[]>(personaKeys.list);
+
+      qc.setQueryData<Record<string, unknown> | null | undefined>(detailKey, (current) => {
+        if (!current || typeof current !== "object") return current;
+        return normalizePersonaAvatar({ ...current, ...patch });
       });
 
+      qc.setQueryData<Record<string, unknown>[] | undefined>(personaKeys.list, (current) => {
+        if (!Array.isArray(current)) return current;
+        return current.map((row) =>
+          row && typeof row === "object" && row.id === id ? normalizePersonaAvatar({ ...row, ...patch }) : row,
+        );
+      });
+
+      return { previousDetail, previousList };
+    },
+    onError: (_error, variables, context) => {
+      if (!context) return;
+      if (context.previousDetail !== undefined) {
+        qc.setQueryData(personaKeys.detail(variables.id), context.previousDetail);
+      }
+      if (context.previousList !== undefined) {
+        qc.setQueryData(personaKeys.list, context.previousList);
+      }
+    },
+    onSuccess: (updated, variables) => {
+      if (updated && typeof updated === "object") {
+        qc.setQueryData(personaKeys.detail(variables.id), normalizePersonaAvatar(updated));
+      }
+    },
+    onSettled: (_data, _error, variables) => {
+      void qc.invalidateQueries({ queryKey: personaKeys.detail(variables.id) });
+      void qc.invalidateQueries({ queryKey: personaKeys.summaryDetail(variables.id) });
       invalidatePersonaCollectionQueries(qc);
-      qc.invalidateQueries({ queryKey: personaKeys.detail(variables.id) });
-      qc.invalidateQueries({ queryKey: personaKeys.summaryDetail(variables.id) });
-      qc.invalidateQueries({ queryKey: personaKeys.activeSummary });
     },
   });
 }
@@ -221,8 +222,8 @@ export function useDeletePersona() {
     onSuccess: (_data, id) => {
       qc.removeQueries({ queryKey: personaKeys.detail(id) });
       qc.removeQueries({ queryKey: personaKeys.summaryDetail(id) });
+      qc.removeQueries({ queryKey: personaKeys.gallery(id) });
       invalidatePersonaCollectionQueries(qc);
-      qc.invalidateQueries({ queryKey: personaKeys.activeSummary });
     },
   });
 }
@@ -241,9 +242,10 @@ export function useActivatePersona() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => personaApi.activate(id),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       invalidatePersonaCollectionQueries(qc);
-      qc.invalidateQueries({ queryKey: personaKeys.activeSummary });
+      void qc.invalidateQueries({ queryKey: personaKeys.detail(id) });
+      void qc.invalidateQueries({ queryKey: personaKeys.summaryDetail(id) });
     },
   });
 }
@@ -255,45 +257,10 @@ export function useUploadPersonaAvatar() {
       personaApi.uploadAvatar(id, avatar, filename),
     onSuccess: (_data, variables) => {
       invalidatePersonaCollectionQueries(qc);
-      qc.invalidateQueries({ queryKey: personaKeys.detail(variables.id) });
-      qc.invalidateQueries({ queryKey: personaKeys.summaryDetail(variables.id) });
-      qc.invalidateQueries({ queryKey: personaKeys.activeSummary });
+      void qc.invalidateQueries({ queryKey: personaKeys.detail(variables.id) });
+      void qc.invalidateQueries({ queryKey: personaKeys.summaryDetail(variables.id) });
     },
   });
-}
-
-// ── Persona Gallery ──
-// Mirrors the character gallery: images live in their own `persona-gallery`
-// collection keyed by personaId, so they persist independently of any chat and
-// are cleaned up when the persona is deleted (DeletePersonaGallery cleanup).
-
-export interface PersonaGalleryImage {
-  id: string;
-  personaId: string;
-  filePath: string;
-  filename?: string | null;
-  prompt: string;
-  provider: string;
-  model: string;
-  width: number | null;
-  height: number | null;
-  createdAt: string;
-  url: string;
-  /** Set when this image is tagged as a custom emoji or sticker. */
-  customKind?: CustomKind | null;
-  customName?: string | null;
-}
-
-function readTrimmedValue(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-async function normalizePersonaGalleryImage(image: PersonaGalleryImage): Promise<PersonaGalleryImage> {
-  const managedUrl = await resolveGalleryFileUrl(image.filename, image.filePath).catch(() => null);
-  return {
-    ...image,
-    url: managedUrl || readTrimmedValue(image.url) || readTrimmedValue(image.filePath),
-  };
 }
 
 export function usePersonaGalleryImages(personaId: string | null) {
@@ -306,7 +273,7 @@ export function usePersonaGalleryImages(personaId: string | null) {
         ),
       ),
     enabled: !!personaId,
-    staleTime: 5 * 60_000,
+    staleTime: PERSONA_STALE_TIME_MS,
   });
 }
 
@@ -316,7 +283,7 @@ export function useUploadPersonaGalleryImage(personaId: string) {
     mutationFn: (files: File[]) =>
       runGalleryUploadBatch(files, (file) => galleryApi.uploadPersona<PersonaGalleryImage>(personaId, file)),
     onSettled: () => {
-      qc.invalidateQueries({ queryKey: personaKeys.gallery(personaId) });
+      void qc.invalidateQueries({ queryKey: personaKeys.gallery(personaId) });
     },
   });
 }
@@ -326,7 +293,7 @@ export function useDeletePersonaGalleryImage(personaId: string) {
   return useMutation({
     mutationFn: (imageId: string) => storageApi.delete("persona-gallery", imageId),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: personaKeys.gallery(personaId) });
+      void qc.invalidateQueries({ queryKey: personaKeys.gallery(personaId) });
     },
   });
 }
@@ -337,7 +304,7 @@ export function useTagPersonaGalleryImage(personaId: string) {
     mutationFn: ({ imageId, patch }: { imageId: string; patch: CustomTagPatch }) =>
       storageApi.update("persona-gallery", imageId, patch),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: personaKeys.gallery(personaId) });
+      void qc.invalidateQueries({ queryKey: personaKeys.gallery(personaId) });
     },
   });
 }
@@ -347,6 +314,8 @@ export function usePersonaGroups(enabled = true) {
     queryKey: personaKeys.groups,
     queryFn: () => storageApi.list<unknown>("persona-groups", { orderBy: "updatedAt", descending: true }),
     enabled,
+    staleTime: PERSONA_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 }
 
@@ -355,7 +324,9 @@ export function useCreatePersonaGroup() {
   return useMutation({
     mutationFn: (data: { name: string; description?: string; personaIds?: string[] }) =>
       storageApi.create("persona-groups", data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: personaKeys.groups }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: personaKeys.groups });
+    },
   });
 }
 
@@ -364,7 +335,10 @@ export function useUpdatePersonaGroup() {
   return useMutation({
     mutationFn: ({ id, ...data }: { id: string; name?: string; description?: string; personaIds?: string[] }) =>
       storageApi.update("persona-groups", id, data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: personaKeys.groups }),
+    onSuccess: (_data, variables) => {
+      void qc.invalidateQueries({ queryKey: personaKeys.groups });
+      void qc.invalidateQueries({ queryKey: personaKeys.groupDetail(variables.id) });
+    },
   });
 }
 
@@ -372,6 +346,9 @@ export function useDeletePersonaGroup() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("persona-groups", id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: personaKeys.groups }),
+    onSuccess: (_data, id) => {
+      qc.removeQueries({ queryKey: personaKeys.groupDetail(id) });
+      void qc.invalidateQueries({ queryKey: personaKeys.groups });
+    },
   });
 }
