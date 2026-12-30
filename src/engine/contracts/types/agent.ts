@@ -200,7 +200,7 @@ export interface AgentContext {
   } | null;
   memory: Record<string, unknown>;
   activatedLorebookEntries?: Array<{
-    id?: string;
+    id: string;
     name: string;
     content: string;
     keys?: string[];
@@ -208,7 +208,7 @@ export interface AgentContext {
   }> | null;
   writableLorebookIds?: string[] | null;
   chatSummary?: string | null;
-  preGenInjections?: Array<{ agentType: string; agentName?: string; text: string } | string>;
+  preGenInjections?: Array<{ agentType: string; agentName?: string; text: string }>;
   parallelResults?: AgentResult[];
   availableSprites?: Array<{
     characterId: string;
@@ -854,12 +854,12 @@ export function isBuiltInAgentAvailableInChatMode(chatMode: unknown, agentId: st
   const mode = normalizeAgentChatMode(chatMode);
   if (mode === "fanfic" || mode === "trance") return false;
 
+  const meta = BUILT_IN_AGENT_BY_ID.get(normalizedId);
+  if (!meta) return true;
+
   if (mode === "conversation") {
     return CONVERSATION_ALLOWED_BUILT_IN_AGENT_IDS.has(normalizedId);
   }
-
-  const meta = BUILT_IN_AGENT_BY_ID.get(normalizedId);
-  if (!meta) return false;
 
   if (meta.modeAllowlist && meta.modeAllowlist.length > 0) {
     return meta.modeAllowlist.includes(mode as AgentChatMode);
@@ -893,16 +893,7 @@ export function filterAgentIdsForChatMode(
   for (const rawId of agentIds) {
     if (typeof rawId !== "string") continue;
     const normalizedId = normalizeAgentId(rawId);
-    if (!normalizedId || RETIRED_AGENT_IDS.has(normalizedId)) continue;
-
-    const isBuiltIn = BUILT_IN_AGENT_BY_ID.has(normalizedId);
-    if (isBuiltIn) {
-      if (!isBuiltInAgentAvailableInChatMode(mode, normalizedId)) continue;
-    } else if (mode === "conversation") {
-      // Only conversation-allowed built-in agents are permitted in Conversation mode.
-      continue;
-    }
-
+    if (!normalizedId || !isBuiltInAgentAvailableInChatMode(mode, normalizedId)) continue;
     result.add(normalizedId);
   }
 

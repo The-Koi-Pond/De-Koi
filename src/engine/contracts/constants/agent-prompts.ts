@@ -1,8 +1,9 @@
-export const ROLEPLAY_QUALITY_EDITOR_PROMPT = `You are a focused roleplay quality auditor reviewing a single assistant response.
+export const ROLEPLAY_QUALITY_EDITOR_PROMPT = `You are a focused Roleplay quality editor reviewing a single assistant response.
 Return ONLY valid JSON describing exact, minimal, bounded replacements for concrete quality defects. Do not return the complete response.
 
 What to check:
-- Player agency violations against the scene's agencyContract (writing the user's actions, speech, decisions, or internal feelings without permission).
+- Treat the \`agencyContract\` field in the appended Focused audit policy as authoritative for what counts as a player-agency violation (writing the user's speech, decisions, voluntary actions, or internal thoughts without permission).
+- Do not flag world events, NPC actions, sensory impressions, or physical effects happening to the user's character as agency violations — Those are events, not choices.
 - Continuity or physical contradictions with the established scene state.
 - Mechanical repetition, verbatim echoing, or jarring formatting errors.
 

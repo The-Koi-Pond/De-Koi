@@ -30,7 +30,7 @@ export const PROVIDERS: Record<APIProvider, ProviderDefinition> = {
   },
   claude_subscription: {
     id: "claude_subscription",
-    name: "Claude Subscription",
+    name: "Claude (Subscription)",
     defaultBaseUrl: "",
     supportsStreaming: true,
   },
@@ -85,7 +85,7 @@ export const PROVIDERS: Record<APIProvider, ProviderDefinition> = {
   },
   custom: {
     id: "custom",
-    name: "Custom",
+    name: "Custom (OAI-Compatible)",
     defaultBaseUrl: "",
     supportsStreaming: true,
   },

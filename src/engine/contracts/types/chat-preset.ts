@@ -36,7 +36,6 @@ export const CHAT_PRESET_EXCLUDED_METADATA_KEYS = [
   "agentVariables",
   "agentGameStateUpdates",
   "characterWebResearchGrant",
-  "appliedChatPresetId",
   "roleplayWorkflowApplication",
   "roleplayContinuityDirector",
   "roleplayCampaign",
