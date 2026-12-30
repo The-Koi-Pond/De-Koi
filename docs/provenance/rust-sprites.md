@@ -18,6 +18,7 @@ This specification defines the exact `pub(crate)` behavioral, image-processing, 
 ## Detailed Specification (`src-tauri/src/commands/storage/sprites.rs`)
 
 ### Constants
+
 - `SPRITE_EXTENSIONS = &["png", "jpg", "jpeg", "gif", "webp", "avif", "svg"]`
 - `CLEANUP_EXTENSIONS = &["png", "jpg", "jpeg", "webp"]`
 - Decode guards: `MAX_SPRITE_IMAGE_DIMENSION = 8192`, `MAX_SPRITE_IMAGE_PIXELS = 50_000_000`, `MAX_SPRITE_IMAGE_ALLOC_BYTES = 256 * 1024 * 1024`.
@@ -26,6 +27,7 @@ This specification defines the exact `pub(crate)` behavioral, image-processing, 
 - Timeouts: `SPRITE_GENERATION_DEFAULT_TIMEOUT_MS = 300_000` (overridable via `SPRITE_GENERATION_TIMEOUT_MS` / `IMAGE_GEN_TIMEOUT_MS`), `BACKGROUNDREMOVER_DEFAULT_TIMEOUT_MS = 600_000` (overridable via `BACKGROUNDREMOVER_TIMEOUT_MS`), poll interval `50ms`.
 
 ### `pub(crate)` Types & Functions
+
 1. `#[derive(Clone, Copy, Eq, PartialEq)] pub(crate) enum SpriteOwnerKind { Character, Persona }`
    - Parses `None | Some("character") => Character`, `Some("persona") => Persona`, else `invalid_input("Invalid sprite owner type")`.
    - Directory: `Character` -> `data_dir/sprites/<id>` (rejects `id.eq_ignore_ascii_case("personas")` with `invalid_input("Invalid character id")` and validates single safe path segment); `Persona` -> migrates legacy `data_dir/sprites/<id>` into `data_dir/sprites/personas/<id>` only if unambiguous (not `"personas"`, exists, no character with same id, no filename conflicts on merge) then returns `data_dir/sprites/personas/<id>`.
@@ -68,6 +70,7 @@ This specification defines the exact `pub(crate)` behavioral, image-processing, 
     - Best-effort removal WITHOUT triggering persona legacy migration; validates safe segment, rejects `"personas"` for `Character`, rejects symlinks, enforces canonical containment strictly inside `data_dir/sprites`.
 
 ### Built-In Matte Cleanup & External `backgroundremover` Runtime
+
 - Built-in cleanup (`cleanup_image`): estimates border matte via median of bright low-spread border pixels, BFS flood-fills border-connected matte pixels (`hard_cutoff`, `soft_cutoff`, `luma_floor`, `spread_limit`), second pass for broad horizontal/vertical gutters (`>= 34%` row/col width), sets matte alpha to `0`, and de-fringes/color-bleeds halo pixels bordering matte toward nearest opaque foreground neighbors.
 - External `backgroundremover` resolution order: bundled runtime (`state.resource_dir` + `CARGO_MANIFEST_DIR/resources/background-remover`, platform subdirs `{os}-{arch}`, `{os}`, `common`, root) -> `BACKGROUNDREMOVER_COMMAND` -> `BACKGROUNDREMOVER_PYTHON` (`-m backgroundremover.cmd.cli`) -> local venv `data_dir/background-remover/.venv` -> `PATH`.
 - Runs in drop-cleaned temp work & capture dirs (`stdout.log`/`stderr.log`), sets `KMP_DUPLICATE_LIB_OK=TRUE` (default) and `U2NET_HOME`/`U2NET_PATH`/`U2NETP_PATH` to `data_dir/background-remover/models`, tracks process tree (Windows Job Object / Unix process group) for clean timeout termination, and retries ONCE after clearing managed model cache if failure detail indicates corrupt model cache (`unpicklingerror`, `pytorchstreamreader`, `unexpected eof`, etc.).
