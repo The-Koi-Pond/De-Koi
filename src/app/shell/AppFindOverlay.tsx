@@ -1,55 +1,45 @@
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-function isVisibleElement(element: HTMLElement) {
-  if (element.closest("[data-app-find-overlay]")) return false;
-  if (element.closest("[inert]")) return false;
+const FIND_ACTIVE_ATTR = "data-marinara-find-active";
+const FIND_DEBOUNCE_MS = 120;
+const MAX_SEED_SELECTION_LENGTH = 120;
+const EXCLUDED_ANCESTOR_SELECTOR = "[data-app-find-overlay], [inert], script, style, noscript, svg";
+
+function isSearchableElement(element: HTMLElement): boolean {
+  if (element.closest(EXCLUDED_ANCESTOR_SELECTOR)) return false;
   const style = window.getComputedStyle(element);
   return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
 }
 
-function nearestSearchableElement(node: Node): HTMLElement | null {
-  let element = node.parentElement;
-  while (element && element !== document.body) {
-    const tag = element.tagName.toLowerCase();
-    if (["script", "style", "noscript", "svg"].includes(tag)) return null;
-    if (isVisibleElement(element)) return element;
-    element = element.parentElement;
-  }
-  return null;
-}
+function collectMatches(rawQuery: string): HTMLElement[] {
+  const needle = rawQuery.trim().toLowerCase();
+  if (!needle || !document.body) return [];
 
-const FIND_SEARCH_DEBOUNCE_MS = 120;
-
-function collectMatches(query: string): HTMLElement[] {
-  const needle = query.trim().toLocaleLowerCase();
-  if (!needle) return [];
+  const matched: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
 
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
-      const text = node.textContent?.trim();
-      if (!text || !text.toLocaleLowerCase().includes(needle)) return NodeFilter.FILTER_REJECT;
-      return nearestSearchableElement(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      const text = node.textContent?.trim().toLowerCase();
+      if (!text || !text.includes(needle)) return NodeFilter.FILTER_REJECT;
+      const parent = node.parentElement;
+      if (!parent || !isSearchableElement(parent)) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
     },
   });
 
-  const matches: HTMLElement[] = [];
-  const seen = new Set<HTMLElement>();
-  let node = walker.nextNode();
-  while (node) {
-    const element = nearestSearchableElement(node);
-    if (element && !seen.has(element)) {
-      seen.add(element);
-      matches.push(element);
+  let current = walker.nextNode();
+  while (current) {
+    const host = current.parentElement;
+    if (host && !seen.has(host)) {
+      seen.add(host);
+      matched.push(host);
     }
-    node = walker.nextNode();
+    current = walker.nextNode();
   }
-  return matches;
-}
 
-function selectedTextForFind() {
-  const selection = window.getSelection()?.toString().trim() ?? "";
-  return selection.length > 0 && selection.length <= 120 && !selection.includes("\n") ? selection : "";
+  return matched;
 }
 
 export function AppFindOverlay() {
@@ -57,60 +47,37 @@ export function AppFindOverlay() {
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<HTMLElement[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const activeElementRef = useRef<HTMLElement | null>(null);
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const clearActiveElement = useCallback(() => {
-    activeElementRef.current?.removeAttribute("data-marinara-find-active");
-    activeElementRef.current = null;
+  const clearActiveHighlight = useCallback(() => {
+    if (activeElementRef.current) {
+      activeElementRef.current.removeAttribute(FIND_ACTIVE_ATTR);
+      activeElementRef.current = null;
+    }
   }, []);
 
-  const focusActiveMatch = useCallback(
-    (nextMatches: HTMLElement[], nextIndex: number) => {
-      clearActiveElement();
-      const element = nextMatches[nextIndex];
-      if (!element) return;
-      element.setAttribute("data-marinara-find-active", "true");
-      activeElementRef.current = element;
-      element.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
-    },
-    [clearActiveElement],
-  );
+  const closeOverlay = useCallback(() => {
+    clearActiveHighlight();
+    setOpen(false);
+  }, [clearActiveHighlight]);
 
-  const runSearch = useCallback(
-    (value: string) => {
-      const nextMatches = collectMatches(value);
-      setMatches(nextMatches);
-      setActiveIndex(0);
-      focusActiveMatch(nextMatches, 0);
-    },
-    [focusActiveMatch],
-  );
-
-  const step = useCallback(
+  const stepMatch = useCallback(
     (direction: 1 | -1) => {
       if (matches.length === 0) return;
-      const nextIndex = (activeIndex + direction + matches.length) % matches.length;
-      setActiveIndex(nextIndex);
-      focusActiveMatch(matches, nextIndex);
+      setActiveIndex((prev) => (prev + direction + matches.length) % matches.length);
     },
-    [activeIndex, focusActiveMatch, matches],
+    [matches.length],
   );
-
-  const close = useCallback(() => {
-    setOpen(false);
-    clearActiveElement();
-  }, [clearActiveElement]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      const isFindShortcut = (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f";
-      if (isFindShortcut) {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
-        const selected = selectedTextForFind();
-        if (selected) {
-          setQuery(selected);
+        const selection = window.getSelection()?.toString().trim() ?? "";
+        if (selection && selection.length <= MAX_SEED_SELECTION_LENGTH && !selection.includes("\n")) {
+          setQuery(selection);
         }
         setOpen(true);
         window.requestAnimationFrame(() => {
@@ -121,101 +88,106 @@ export function AppFindOverlay() {
       }
 
       if (!open) return;
+
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        close();
+        closeOverlay();
         return;
       }
+
       if (event.key === "Enter" && event.target === inputRef.current) {
         event.preventDefault();
-        step(event.shiftKey ? -1 : 1);
+        stepMatch(event.shiftKey ? -1 : 1);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [close, open, step]);
+  }, [closeOverlay, open, stepMatch]);
 
   useEffect(() => {
-    if (!open) return;
-    if (searchTimerRef.current) {
-      clearTimeout(searchTimerRef.current);
+    if (!open) {
+      clearActiveHighlight();
+      setMatches([]);
+      setActiveIndex(0);
+      return;
     }
-    searchTimerRef.current = setTimeout(() => {
-      searchTimerRef.current = null;
-      runSearch(query);
-    }, FIND_SEARCH_DEBOUNCE_MS);
-    return () => {
-      if (searchTimerRef.current) {
-        clearTimeout(searchTimerRef.current);
-        searchTimerRef.current = null;
-      }
-    };
-  }, [open, query, runSearch]);
 
-  useEffect(
-    () => () => {
-      if (searchTimerRef.current) {
-        clearTimeout(searchTimerRef.current);
-        searchTimerRef.current = null;
+    const timer = window.setTimeout(() => {
+      const nextMatches = collectMatches(query);
+      setMatches(nextMatches);
+      setActiveIndex(0);
+    }, FIND_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [clearActiveHighlight, open, query]);
+
+  useEffect(() => {
+    clearActiveHighlight();
+    if (!open || matches.length === 0) return;
+
+    const target = matches[activeIndex];
+    if (target && target.isConnected) {
+      target.setAttribute(FIND_ACTIVE_ATTR, "true");
+      activeElementRef.current = target;
+      if (typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
       }
-      clearActiveElement();
-    },
-    [clearActiveElement],
-  );
+    }
+
+    return () => clearActiveHighlight();
+  }, [activeIndex, clearActiveHighlight, matches, open]);
 
   if (!open) return null;
+
+  const matchCounter = matches.length > 0 ? `${activeIndex + 1}/${matches.length}` : query.trim() ? "0/0" : "";
 
   return (
     <div
       data-app-find-overlay
       className="fixed right-4 top-[4.6rem] z-[80] flex min-w-[18rem] max-w-[calc(100vw-2rem)] items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--popover)]/95 p-1.5 text-xs text-[var(--foreground)] shadow-2xl backdrop-blur-xl"
     >
-      <style>
-        {`[data-marinara-find-active="true"] {
-  outline: 2px solid var(--primary);
-  outline-offset: 3px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--primary) 14%, transparent);
-}`}
-      </style>
-      <Search size="0.875rem" className="ml-1 shrink-0 text-[var(--muted-foreground)]" />
+      <style>{`[${FIND_ACTIVE_ATTR}="true"] { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 0.25rem; background-color: color-mix(in srgb, var(--primary) 18%, transparent); }`}</style>
+      <Search size="0.875rem" className="ml-1 shrink-0 text-[var(--muted-foreground)]" aria-hidden />
       <input
         ref={inputRef}
+        type="text"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
         placeholder="Find..."
-        className="min-w-0 flex-1 bg-transparent px-1 py-1 outline-none placeholder:text-[var(--muted-foreground)]"
+        aria-label="Find..."
+        className="min-w-0 flex-1 bg-transparent px-1 py-0.5 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none"
       />
-      <span className="shrink-0 px-1 text-[0.65rem] tabular-nums text-[var(--muted-foreground)]">
-        {query.trim() ? (matches.length > 0 ? `${activeIndex + 1}/${matches.length}` : "0/0") : ""}
-      </span>
+      <span className="shrink-0 px-1 text-[0.6875rem] tabular-nums text-[var(--muted-foreground)]">{matchCounter}</span>
       <button
         type="button"
-        onClick={() => step(-1)}
+        onClick={() => stepMatch(-1)}
         disabled={matches.length === 0}
-        className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-40"
         title="Previous match"
+        aria-label="Previous match"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40"
       >
-        <ChevronUp size="0.875rem" />
+        <ChevronUp size="0.875rem" aria-hidden />
       </button>
       <button
         type="button"
-        onClick={() => step(1)}
+        onClick={() => stepMatch(1)}
         disabled={matches.length === 0}
-        className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-40"
         title="Next match"
+        aria-label="Next match"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40"
       >
-        <ChevronDown size="0.875rem" />
+        <ChevronDown size="0.875rem" aria-hidden />
       </button>
       <button
         type="button"
-        onClick={close}
-        className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+        onClick={closeOverlay}
         title="Close find"
+        aria-label="Close find"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
       >
-        <X size="0.875rem" />
+        <X size="0.875rem" aria-hidden />
       </button>
     </div>
   );

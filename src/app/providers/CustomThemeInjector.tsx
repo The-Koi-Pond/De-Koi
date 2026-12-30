@@ -1,28 +1,38 @@
-// ──────────────────────────────────────────────
-// CustomThemeInjector: Injects active custom theme
-// CSS and enabled extension CSS/JS into the DOM
-// ──────────────────────────────────────────────
 import { useEffect, useState } from "react";
-import { useExtensions, useThemes } from "../../features/shell/settings/customization";
-import { stripDangerousCss } from "../../shared/lib/chat-css";
-import { extensionHasRunnableJavaScript } from "../../shared/lib/extension-import";
-import { executeCustomExtensionJavaScript } from "./extension-runtime";
 import { isInjectableExtensionCss, isInjectableThemeCss } from "../../engine/contracts/customization-content";
+import { extensionCompatibilityAllowsActivation } from "../../engine/contracts/extension-compatibility";
+import type { InstalledExtension } from "../../engine/contracts/types/extension";
+import type { Theme } from "../../engine/contracts/types/theme";
+import { useExtensions, useThemes } from "../../features/shell/settings/customization";
+import { currentRuntimeConsentScope } from "../../shared/api/customization-api";
+import { stripDangerousCss } from "../../shared/lib/chat-css";
 import {
   EXTENSION_CONSENT_CHANGED_EVENT,
   extensionConsentEventAffects,
   extensionConsentFingerprint,
   extensionDeviceConsentStore,
 } from "../../shared/lib/extension-device-consent";
-import { currentRuntimeConsentScope } from "../../shared/api/customization-api";
-import { extensionCompatibilityAllowsActivation } from "../../engine/contracts/extension-compatibility";
-import type { InstalledExtension } from "../../engine/contracts/types/extension";
-import type { Theme } from "../../engine/contracts/types/theme";
+import { extensionHasRunnableJavaScript } from "../../shared/lib/extension-import";
+import { executeCustomExtensionJavaScript } from "./extension-runtime";
 
 const EMPTY_EXTENSIONS: InstalledExtension[] = [];
 const EMPTY_THEMES: Theme[] = [];
+const CUSTOM_THEME_STYLE_ID = "marinara-custom-theme";
+const EXTENSION_CSS_PREFIX = "marinara-ext-";
+const EXTENSION_JS_PREFIX = "marinara-ext-js-";
 
-function extensionCanRun(extension: InstalledExtension) {
+interface ExtensionActivationFlags {
+  css: boolean;
+  javascript: boolean;
+}
+
+interface VerifiedActivationSnapshot {
+  extensions: InstalledExtension[];
+  runtimeScope: string;
+  activation: Record<string, ExtensionActivationFlags>;
+}
+
+function extensionCanRun(extension: InstalledExtension): boolean {
   try {
     return extensionCompatibilityAllowsActivation(extension);
   } catch {
@@ -30,155 +40,160 @@ function extensionCanRun(extension: InstalledExtension) {
   }
 }
 
+function removeExtensionStyleNodes(): void {
+  document.querySelectorAll(`style[id^="${EXTENSION_CSS_PREFIX}"]`).forEach((node) => node.remove());
+}
+
+function removeExtensionJsNodes(): void {
+  document.querySelectorAll(`[id^="${EXTENSION_JS_PREFIX}"]`).forEach((node) => node.remove());
+}
+
 export function CustomThemeInjector() {
-  const { data: installedExtensionRows } = useExtensions();
-  const { data: customThemeRows } = useThemes();
-  const installedExtensions = installedExtensionRows ?? EMPTY_EXTENSIONS;
-  const customThemes = customThemeRows ?? EMPTY_THEMES;
-  const activeTheme = customThemes.find((theme) => theme && typeof theme === "object" && theme.isActive) ?? null;
+  const { data: themesData } = useThemes();
+  const { data: extensionsData } = useExtensions();
+  const customThemes = themesData ?? EMPTY_THEMES;
+  const installedExtensions = extensionsData ?? EMPTY_EXTENSIONS;
+
+  const activeTheme =
+    customThemes.find((theme): theme is Theme => Boolean(theme && typeof theme === "object" && theme.isActive)) ?? null;
+
   const [consentRevision, setConsentRevision] = useState(0);
-  const [verifiedActivation, setVerifiedActivation] = useState<{
-    extensions: InstalledExtension[];
-    runtimeScope: string;
-    activation: Record<string, { css: boolean; javascript: boolean }>;
-  }>({
-    extensions: EMPTY_EXTENSIONS,
-    runtimeScope: "",
-    activation: {},
-  });
+  const [verifiedActivation, setVerifiedActivation] = useState<VerifiedActivationSnapshot | null>(null);
 
   useEffect(() => {
-    const refresh = (event: Event) => {
-      const runtimeScope = currentRuntimeConsentScope();
-      const extensionIds = installedExtensions.map((extension) => extension.id);
-      if (extensionConsentEventAffects(event, runtimeScope, extensionIds)) {
+    const extensionIds = installedExtensions
+      .filter((ext): ext is InstalledExtension => Boolean(ext && typeof ext === "object" && typeof ext.id === "string"))
+      .map((ext) => ext.id);
+
+    const handleConsentChanged = (event: Event) => {
+      if (extensionConsentEventAffects(event, currentRuntimeConsentScope(), extensionIds)) {
         setConsentRevision((revision) => revision + 1);
       }
     };
-    globalThis.addEventListener(EXTENSION_CONSENT_CHANGED_EVENT, refresh);
-    return () => globalThis.removeEventListener(EXTENSION_CONSENT_CHANGED_EVENT, refresh);
+
+    globalThis.addEventListener?.(EXTENSION_CONSENT_CHANGED_EVENT, handleConsentChanged);
+    return () => {
+      globalThis.removeEventListener?.(EXTENSION_CONSENT_CHANGED_EVENT, handleConsentChanged);
+    };
   }, [installedExtensions]);
 
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      const next: Record<string, { css: boolean; javascript: boolean }> = {};
-      const runtimeScope = currentRuntimeConsentScope();
+    const runtimeScope = currentRuntimeConsentScope();
+
+    const verifyDeviceConsent = async () => {
       try {
-        for (const extension of installedExtensions) {
-          if (!extension?.enabled) continue;
-          if (!extensionCanRun(extension)) continue;
-          const fingerprint = await extensionConsentFingerprint(extension);
-          const consent = extensionDeviceConsentStore.read(runtimeScope, extension.id, fingerprint);
-          if (consent) next[extension.id] = { css: consent.css, javascript: consent.javascript };
+        const activation: Record<string, ExtensionActivationFlags> = {};
+        for (const ext of installedExtensions) {
+          if (!ext || typeof ext !== "object" || !ext.enabled || !extensionCanRun(ext)) continue;
+          const fingerprint = await extensionConsentFingerprint(ext);
+          if (cancelled) return;
+          const consent = extensionDeviceConsentStore.read(runtimeScope, ext.id, fingerprint);
+          if (consent) {
+            activation[ext.id] = {
+              css: Boolean(consent.css),
+              javascript: Boolean(consent.javascript),
+            };
+          }
+        }
+        if (!cancelled) {
+          setVerifiedActivation({
+            extensions: installedExtensions,
+            runtimeScope,
+            activation,
+          });
         }
       } catch (error) {
-        console.error("[Extensions] Device activation could not be verified:", error);
+        if (!cancelled) {
+          console.error("[Extensions] Device activation could not be verified:", error);
+        }
       }
-      if (!cancelled) {
-        setVerifiedActivation({
-          extensions: installedExtensions,
-          runtimeScope,
-          activation: next,
-        });
-      }
-    })();
+    };
+
+    void verifyDeviceConsent();
     return () => {
       cancelled = true;
     };
   }, [installedExtensions, consentRevision]);
 
-  // Inject active custom theme CSS
   useEffect(() => {
-    const id = "marinara-custom-theme";
-    let style = document.getElementById(id) as HTMLStyleElement | null;
-
     if (!activeTheme || !isInjectableThemeCss(activeTheme.css)) {
-      style?.remove();
+      document.getElementById(CUSTOM_THEME_STYLE_ID)?.remove();
       return;
     }
 
-    if (!style) {
-      style = document.createElement("style");
-      style.id = id;
-      document.head.appendChild(style);
+    let styleEl = document.getElementById(CUSTOM_THEME_STYLE_ID);
+    if (!(styleEl instanceof HTMLStyleElement)) {
+      styleEl?.remove();
+      styleEl = document.createElement("style");
+      styleEl.id = CUSTOM_THEME_STYLE_ID;
+      document.head.appendChild(styleEl);
     }
-    // Theme CSS is injected raw into document.head, so it bypasses the card-CSS
-    // sanitizer. Strip the network-exfil and script-injection vectors while leaving
-    // a theme's legitimate token/!important/position overrides intact.
-    style.textContent = stripDangerousCss(activeTheme.css);
+    styleEl.textContent = stripDangerousCss(activeTheme.css);
 
     return () => {
-      style?.remove();
+      document.getElementById(CUSTOM_THEME_STYLE_ID)?.remove();
     };
   }, [activeTheme]);
 
-  // Inject enabled extension CSS
   useEffect(() => {
-    const prefix = "marinara-ext-";
-
-    // Remove old extension styles
-    document.querySelectorAll(`style[id^="${prefix}"]`).forEach((el) => el.remove());
+    removeExtensionStyleNodes();
 
     const runtimeScope = currentRuntimeConsentScope();
-    if (verifiedActivation.extensions !== installedExtensions || verifiedActivation.runtimeScope !== runtimeScope) {
+    if (
+      !verifiedActivation ||
+      verifiedActivation.extensions !== installedExtensions ||
+      verifiedActivation.runtimeScope !== runtimeScope
+    ) {
       return;
     }
 
-    // Inject enabled ones
     for (const ext of installedExtensions) {
-      if (!ext) continue;
-      if (
-        !ext.enabled ||
-        !extensionCanRun(ext) ||
-        !verifiedActivation.activation[ext.id]?.css ||
-        !isInjectableExtensionCss(ext.css)
-      )
-        continue;
-      const style = document.createElement("style");
-      style.id = `${prefix}${ext.id}`;
-      style.textContent = stripDangerousCss(ext.css);
-      document.head.appendChild(style);
+      if (!ext || typeof ext !== "object" || !ext.enabled || !extensionCanRun(ext)) continue;
+      if (!verifiedActivation.activation[ext.id]?.css) continue;
+      if (!isInjectableExtensionCss(ext.css)) continue;
+
+      const styleEl = document.createElement("style");
+      styleEl.id = `${EXTENSION_CSS_PREFIX}${ext.id}`;
+      styleEl.textContent = stripDangerousCss(ext.css);
+      document.head.appendChild(styleEl);
     }
 
     return () => {
-      document.querySelectorAll(`style[id^="${prefix}"]`).forEach((el) => el.remove());
+      removeExtensionStyleNodes();
     };
   }, [installedExtensions, verifiedActivation]);
 
-  // Execute enabled extension JS
   useEffect(() => {
-    const cleanupFns: Array<() => void> = [];
-    const prefix = "marinara-ext-js-";
-
-    // Remove old extension scripts
-    document.querySelectorAll(`[id^="${prefix}"]`).forEach((el) => el.remove());
+    removeExtensionJsNodes();
 
     const runtimeScope = currentRuntimeConsentScope();
-    if (verifiedActivation.extensions !== installedExtensions || verifiedActivation.runtimeScope !== runtimeScope) {
+    if (
+      !verifiedActivation ||
+      verifiedActivation.extensions !== installedExtensions ||
+      verifiedActivation.runtimeScope !== runtimeScope
+    ) {
       return;
     }
 
+    const cleanups: Array<() => void> = [];
     for (const ext of installedExtensions) {
-      if (!ext) continue;
-      if (
-        !ext.enabled ||
-        !extensionCanRun(ext) ||
-        !verifiedActivation.activation[ext.id]?.javascript ||
-        !extensionHasRunnableJavaScript(ext)
-      )
-        continue;
+      if (!ext || typeof ext !== "object" || !ext.enabled || !extensionCanRun(ext)) continue;
+      if (!verifiedActivation.activation[ext.id]?.javascript) continue;
+      if (!extensionHasRunnableJavaScript(ext)) continue;
 
       try {
-        const runningExtension = executeCustomExtensionJavaScript(ext);
-        cleanupFns.push(runningExtension.cleanup);
-      } catch (e) {
-        console.error(`[Extension:${ext.name}] Failed to execute:`, e);
+        const running = executeCustomExtensionJavaScript(ext);
+        cleanups.push(running.cleanup);
+      } catch (error) {
+        console.error(`[Extension:${ext.name}] Failed to execute:`, error);
       }
     }
 
     return () => {
-      cleanupFns.forEach((fn) => fn());
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
     };
   }, [installedExtensions, verifiedActivation]);
 

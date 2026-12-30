@@ -1,133 +1,97 @@
-// Layout: Right Panel (polished with panel transitions)
-import { lazy, Suspense, useRef, type ComponentType, type LazyExoticComponent } from "react";
-import { X } from "lucide-react";
-import { useEscapeOverlay } from "../../shared/hooks/use-escape-overlay";
-import { useUIStore } from "../../shared/stores/ui.store";
+import { Loader2, X } from "lucide-react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useRef,
+  type ComponentType,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type LazyExoticComponent,
+} from "react";
+
 import {
   PEOPLE_PANELS,
   SHELL_ACCENT_STYLES,
   SHELL_PANEL_BY_DESTINATION,
-  type ShellPanelDestination,
 } from "../../shared/components/shell-navigation";
+import { useEscapeOverlay } from "../../shared/hooks/use-escape-overlay";
 import { cn } from "../../shared/lib/utils";
+import { useUIStore } from "../../shared/stores/ui.store";
 import { ColumnCollapseButton } from "./ColumnCollapseButton";
 import { preloadRightPanelPanel, RIGHT_PANEL_LOADERS } from "./right-panel-loaders";
 
-const BotBrowserPanel = lazy(RIGHT_PANEL_LOADERS["bot-browser"]);
-const CharactersPanel = lazy(RIGHT_PANEL_LOADERS.characters);
-const LorebooksPanel = lazy(RIGHT_PANEL_LOADERS.lorebooks);
-const PresetsPanel = lazy(RIGHT_PANEL_LOADERS.presets);
-const ConnectionsPanel = lazy(RIGHT_PANEL_LOADERS.connections);
-const AgentsPanel = lazy(RIGHT_PANEL_LOADERS.agents);
-const PersonasPanel = lazy(RIGHT_PANEL_LOADERS.personas);
-const GlobalGalleryPanel = lazy(RIGHT_PANEL_LOADERS.gallery);
-const SettingsPanel = lazy(RIGHT_PANEL_LOADERS.settings);
-const HelpPanel = lazy(RIGHT_PANEL_LOADERS.help);
+type RightPanelKey = keyof typeof RIGHT_PANEL_LOADERS;
 
-const PANELS: Record<string, LazyExoticComponent<ComponentType>> = {
-  "bot-browser": BotBrowserPanel,
-  characters: CharactersPanel,
-  lorebooks: LorebooksPanel,
-  presets: PresetsPanel,
-  connections: ConnectionsPanel,
-  agents: AgentsPanel,
-  personas: PersonasPanel,
-  gallery: GlobalGalleryPanel,
-  settings: SettingsPanel,
-  help: HelpPanel,
+const PANEL_COMPONENTS: Record<RightPanelKey, LazyExoticComponent<ComponentType>> = {
+  "bot-browser": lazy(() => RIGHT_PANEL_LOADERS["bot-browser"]()),
+  characters: lazy(() => RIGHT_PANEL_LOADERS.characters()),
+  lorebooks: lazy(() => RIGHT_PANEL_LOADERS.lorebooks()),
+  presets: lazy(() => RIGHT_PANEL_LOADERS.presets()),
+  connections: lazy(() => RIGHT_PANEL_LOADERS.connections()),
+  agents: lazy(() => RIGHT_PANEL_LOADERS.agents()),
+  personas: lazy(() => RIGHT_PANEL_LOADERS.personas()),
+  gallery: lazy(() => RIGHT_PANEL_LOADERS.gallery()),
+  settings: lazy(() => RIGHT_PANEL_LOADERS.settings()),
+  help: lazy(() => RIGHT_PANEL_LOADERS.help()),
 };
+
+const EDITABLE_ELEMENT_SELECTOR = "input:not([type=checkbox]):not([type=radio]):not([type=button]), textarea, select";
 
 function isEditableElement(element: Element | null): element is HTMLElement {
   if (!(element instanceof HTMLElement)) return false;
-  if (element.isContentEditable) return true;
-  return element.matches("input:not([type=checkbox]):not([type=radio]):not([type=button]), textarea, select");
+  return element.isContentEditable || element.matches(EDITABLE_ELEMENT_SELECTOR);
 }
 
-/**
- * Characters and Personas share one menu tab; this switch in the panel's title bar moves between them.
- * Two tabs in an inset track; the chosen one glows (styles: `.de-koi-people-switch` in 04-surfaces-components.css).
- */
-function PeoplePanelSwitch({ panel }: { panel: (typeof PEOPLE_PANELS)[number] }) {
-  const openRightPanel = useUIStore((s) => s.openRightPanel);
-
-  const select = (next: (typeof PEOPLE_PANELS)[number], focus = false) => {
-    preloadRightPanelPanel(next);
-    openRightPanel(next);
-    if (focus) document.getElementById(`people-panel-tab-${next}`)?.focus();
-  };
-
-  return (
-    <div
-      role="tablist"
-      aria-label="Characters or personas"
-      className="de-koi-people-switch min-w-0 flex-1"
-      onKeyDown={(event) => {
-        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-        event.preventDefault();
-        select(panel === "characters" ? "personas" : "characters", true);
-      }}
-    >
-      {PEOPLE_PANELS.map((option) => {
-        const selected = option === panel;
-        return (
-          <button
-            key={option}
-            id={`people-panel-tab-${option}`}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => select(option)}
-            onPointerEnter={() => preloadRightPanelPanel(option)}
-            className="de-koi-people-switch-tab px-3"
-          >
-            <span className="truncate">{SHELL_PANEL_BY_DESTINATION[option].label}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
+function isRightPanelKey(value: string): value is RightPanelKey {
+  return Object.hasOwn(PANEL_COMPONENTS, value);
 }
 
-function isPeoplePanel(panel: string): panel is (typeof PEOPLE_PANELS)[number] {
-  return (PEOPLE_PANELS as readonly string[]).includes(panel);
+function isPeoplePanelKey(value: RightPanelKey): value is (typeof PEOPLE_PANELS)[number] {
+  return (PEOPLE_PANELS as readonly string[]).includes(value);
 }
 
-function PanelFallback() {
-  return (
-    <div className="flex h-full items-center justify-center text-sm text-[var(--muted-foreground)]">Loading...</div>
-  );
-}
-
-/**
- * `onCollapse`: the panel sits in the Pond rail's column, so its header gets the
- * fold-away "‹" on the left instead of the close ✕.
- */
 export function RightPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
-  const panel = useUIStore((s) => s.rightPanel);
-  const close = useUIStore((s) => s.closeRightPanel);
-  const open = useUIStore((s) => s.rightPanelOpen);
+  const rightPanel = useUIStore((s) => s.rightPanel);
+  const rightPanelOpen = useUIStore((s) => s.rightPanelOpen);
+  const openRightPanel = useUIStore((s) => s.openRightPanel);
+  const closeRightPanel = useUIStore((s) => s.closeRightPanel);
+
   const panelRef = useRef<HTMLElement>(null);
 
-  // Escape closes the panel. Typing elsewhere is left alone, and while a field inside the panel is
-  // focused the first Escape only leaves the field (blur-saved fields save, drafts stay visible);
-  // the next Escape closes the panel. Modals opened from the panel register later and win.
-  useEscapeOverlay(() => {
+  const handleEscape = useCallback(() => {
     const active = document.activeElement;
     if (isEditableElement(active)) {
       if (!panelRef.current?.contains(active)) return false;
       active.blur();
       return true;
     }
-    close();
+    closeRightPanel();
     return true;
-  }, open);
+  }, [closeRightPanel]);
 
-  const config = SHELL_PANEL_BY_DESTINATION[panel as ShellPanelDestination];
-  const ActivePanel = PANELS[panel];
-  const Icon = config?.icon;
-  const title = config?.label ?? "Panel";
-  const accent = SHELL_ACCENT_STYLES[config?.accentRole ?? "muted"];
+  useEscapeOverlay(handleEscape, rightPanelOpen);
+
+  const panelKey: RightPanelKey = isRightPanelKey(rightPanel) ? rightPanel : "settings";
+  const panelMeta = SHELL_PANEL_BY_DESTINATION[panelKey];
+  const title = panelMeta?.label ?? "Panel";
+  const Icon = panelMeta?.icon;
+  const accent = panelMeta ? SHELL_ACCENT_STYLES[panelMeta.accentRole] : SHELL_ACCENT_STYLES.primary;
+  const ActivePanel = PANEL_COMPONENTS[panelKey];
+  const showPeopleSwitch = isPeoplePanelKey(panelKey);
+
+  const handlePeopleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    current: (typeof PEOPLE_PANELS)[number],
+  ) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const index = PEOPLE_PANELS.indexOf(current);
+    const step = event.key === "ArrowRight" ? 1 : -1;
+    const next = PEOPLE_PANELS[(index + step + PEOPLE_PANELS.length) % PEOPLE_PANELS.length]!;
+    preloadRightPanelPanel(next);
+    openRightPanel(next);
+    document.getElementById(`people-panel-tab-${next}`)?.focus();
+  };
 
   return (
     <section
@@ -136,46 +100,76 @@ export function RightPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       aria-label={title}
       className="mari-right-panel-content flex h-full flex-col"
     >
-      {/* Header - OS window style. The fold-away tab sits against the left edge, the ✕ (outside the
-          Pond rail's column) is a flush cell at the right edge. */}
       <div
         className={cn(
-          "mari-right-panel-header relative flex h-12 flex-shrink-0 items-center bg-[var(--card)]/80 backdrop-blur-sm",
-          isPeoplePanel(panel) && "gap-1",
-          isPeoplePanel(panel) && (onCollapse ? "pr-1" : "pl-1"),
+          "mari-right-panel-header flex h-12 flex-shrink-0 items-center justify-between gap-2 bg-[var(--card)]/80 px-3 backdrop-blur-sm",
+          onCollapse && "pl-0",
         )}
       >
-        <div className="absolute inset-x-0 bottom-0 h-px bg-[var(--border)]/30" />
-        {onCollapse && <ColumnCollapseButton onCollapse={onCollapse} />}
-        {/* Characters and Personas share the tab: the switch takes the title's place. */}
-        {isPeoplePanel(panel) ? (
-          <PeoplePanelSwitch panel={panel} />
-        ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-2.5 self-stretch px-4">
-            <div className={cn("flex h-6 w-6 items-center justify-center rounded-lg shadow-sm", accent.icon)}>
-              {Icon ? <Icon size="0.875rem" /> : null}
+        <div className="flex min-w-0 flex-1 items-center gap-2 self-stretch">
+          {onCollapse && <ColumnCollapseButton onCollapse={onCollapse} />}
+          {showPeopleSwitch ? (
+            <div role="tablist" aria-label="Characters or personas" className="de-koi-people-switch min-w-0 flex-1">
+              {PEOPLE_PANELS.map((option) => {
+                const selected = panelKey === option;
+                const optionLabel = SHELL_PANEL_BY_DESTINATION[option].label;
+                return (
+                  <button
+                    key={option}
+                    id={`people-panel-tab-${option}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    tabIndex={selected ? 0 : -1}
+                    onPointerEnter={() => preloadRightPanelPanel(option)}
+                    onClick={() => {
+                      preloadRightPanelPanel(option);
+                      openRightPanel(option);
+                    }}
+                    onKeyDown={(event) => handlePeopleTabKeyDown(event, option)}
+                    className="de-koi-people-switch-tab px-3"
+                  >
+                    {optionLabel}
+                  </button>
+                );
+              })}
             </div>
-            <h2 className="de-koi-display-title truncate text-sm font-semibold text-[var(--foreground)]">{title}</h2>
-          </div>
-        )}
+          ) : (
+            <div className="flex min-w-0 items-center gap-2">
+              {Icon && (
+                <div className={cn("flex h-7 w-7 shrink-0 items-center justify-center rounded-lg", accent.icon)}>
+                  <Icon size="0.875rem" aria-hidden />
+                </div>
+              )}
+              <h2 className="de-koi-display-title truncate text-sm font-semibold text-[var(--foreground)]">{title}</h2>
+            </div>
+          )}
+        </div>
         {!onCollapse && (
           <button
             type="button"
-            onClick={close}
+            onClick={closeRightPanel}
             aria-label={`Close ${title}`}
-            className="flex w-12 shrink-0 items-center justify-center self-stretch border-l border-[var(--border)]/40 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
+            title={`Close ${title}`}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-accent)] hover:text-[var(--foreground)] active:scale-90"
           >
-            <X size="0.875rem" aria-hidden="true" />
+            <X size="1rem" aria-hidden />
           </button>
         )}
       </div>
-
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {ActivePanel ? (
-          <Suspense fallback={<PanelFallback />}>
-            <ActivePanel />
-          </Suspense>
-        ) : null}
+        <Suspense
+          fallback={
+            <div className="flex h-full items-center justify-center">
+              <div className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs font-medium text-[var(--muted-foreground)] shadow-sm">
+                <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" aria-hidden />
+                <span>Loading...</span>
+              </div>
+            </div>
+          }
+        >
+          <ActivePanel />
+        </Suspense>
       </div>
     </section>
   );

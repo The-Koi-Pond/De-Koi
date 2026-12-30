@@ -3,27 +3,14 @@ import type { InstalledExtension } from "../../engine/contracts/types/extension"
 import { storageApi } from "../../shared/api/storage-api";
 import { createExtensionStorageApi } from "./extension-storage-api";
 
-type ExtensionGlobal = typeof globalThis & {
-  __marinaraExtensionApis?: Map<string, unknown>;
-};
-
-type ExtensionStorageSource = Pick<StorageGateway, "list" | "get" | "create" | "update" | "delete">;
-
-type ExtensionRuntimeConsole = Pick<Console, "error" | "warn">;
-
-type RunnableExtension = Pick<
-  InstalledExtension,
-  "id" | "name" | "js" | "storageNamespaceId" | "source" | "manifestVersion" | "permissions"
-> & { js: string };
-
 export type ExtensionRuntimeDeps = {
-  console?: ExtensionRuntimeConsole;
+  console?: Pick<Console, "error" | "warn">;
   createObjectUrl?: (blob: Blob) => string;
   importModule?: (url: string) => Promise<unknown>;
   now?: () => number;
   random?: () => number;
   revokeObjectUrl?: (url: string) => void;
-  storage?: ExtensionStorageSource;
+  storage?: Pick<StorageGateway, "list" | "get" | "create" | "update" | "delete">;
 };
 
 export type RunningExtensionScript = {
@@ -31,185 +18,214 @@ export type RunningExtensionScript = {
   execution: Promise<void>;
 };
 
-function getExtensionGlobal() {
-  return globalThis as ExtensionGlobal;
+type RunnableExtension = Pick<
+  InstalledExtension,
+  "id" | "name" | "js" | "storageNamespaceId" | "source" | "manifestVersion" | "permissions"
+> & {
+  js: string;
+};
+
+type ExtensionRuntimeGlobal = typeof globalThis & {
+  __marinaraExtensionApis?: Map<string, unknown>;
+};
+
+interface ExtensionRuntimeApi {
+  extensionId: string;
+  extensionName: string;
+  addStyle?: (css: string) => HTMLStyleElement;
+  addElement?: (parent: Element | string, tag: string, attrs?: Record<string, string>) => HTMLElement | null;
+  storage?: ReturnType<typeof createExtensionStorageApi>;
+  on?: (target: EventTarget, event: string, handler: EventListenerOrEventListenerObject) => void;
+  setInterval?: (fn: () => void, ms: number) => number;
+  setTimeout?: (fn: () => void, ms: number) => number;
+  observe?: (
+    target: Element | string,
+    callback: MutationCallback,
+    options?: MutationObserverInit,
+  ) => MutationObserver | null;
+  onCleanup?: (fn: () => void) => void;
 }
 
-function sanitizeExtensionSourceName(name: string) {
-  return (
-    name
-      .replace(/[^a-zA-Z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 80) || "extension"
-  );
+function getExtensionApiRegistry(): Map<string, unknown> {
+  const runtimeGlobal = globalThis as ExtensionRuntimeGlobal;
+  if (!runtimeGlobal.__marinaraExtensionApis) {
+    runtimeGlobal.__marinaraExtensionApis = new Map<string, unknown>();
+  }
+  return runtimeGlobal.__marinaraExtensionApis;
 }
 
-function buildExtensionModuleSource(apiKey: string, extensionName: string, js: string) {
-  const sourceName = sanitizeExtensionSourceName(extensionName);
-  return [
-    `const marinara = globalThis.__marinaraExtensionApis?.get(${JSON.stringify(apiKey)});`,
-    `if (!marinara) throw new Error("Extension API is no longer available.");`,
-    `const executeExtension = function(marinara) {`,
-    js,
-    `};`,
-    // Bind `this` to globalThis so classic-script-style extensions that rely on
-    // `this === window` (e.g. for top-level `this.foo = bar` global assignment)
-    // still work under module strict mode.
-    `executeExtension.call(globalThis, marinara);`,
-    `export {};`,
-    `//# sourceURL=marinara-extension-${sourceName}.js`,
-  ].join("\n");
+function sanitizeSourceUrlName(name: string): string {
+  const sanitized = name
+    .replace(/[^A-Za-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return sanitized || "extension";
 }
 
-function importExtensionModule(url: string) {
-  return import(/* @vite-ignore */ url);
+function resolveTargetElement(target: Element | string): Element | null {
+  return typeof target === "string" ? document.querySelector(target) : target;
 }
 
 export function executeCustomExtensionJavaScript(
   ext: RunnableExtension,
   deps: ExtensionRuntimeDeps = {},
 ): RunningExtensionScript {
-  const extensionCleanups: Array<() => void> = [];
-  const extensionGlobal = getExtensionGlobal();
+  const logger = deps.console ?? console;
   const now = deps.now ?? Date.now;
   const random = deps.random ?? Math.random;
-  const logger = deps.console ?? console;
   const createObjectUrl = deps.createObjectUrl ?? URL.createObjectURL.bind(URL);
   const revokeObjectUrl = deps.revokeObjectUrl ?? URL.revokeObjectURL.bind(URL);
-  const importModule = deps.importModule ?? importExtensionModule;
+  const importModule = deps.importModule ?? ((url: string) => import(/* @vite-ignore */ url));
   const extensionStorage = deps.storage ?? storageApi;
+
+  const registry = getExtensionApiRegistry();
   const apiKey = `${ext.id}-${now()}-${random().toString(36).slice(2)}`;
-  const prefix = "marinara-ext-js-";
+  const cleanups: Array<() => void> = [];
   let disposed = false;
-  let objectUrl: string | null = null;
+  let revoked = false;
 
-  const runExtensionCleanups = () => {
-    const cleanups = extensionCleanups.splice(0);
-    cleanups.forEach((cleanup) => {
-      try {
-        cleanup();
-      } catch (e) {
-        logger.warn(`[Extension:${ext.name}] Cleanup error:`, e);
-      }
-    });
+  const runSingleCleanup = (fn: () => void) => {
+    try {
+      fn();
+    } catch (error) {
+      logger.warn(`[Extension:${ext.name}] Cleanup failed:`, error);
+    }
   };
 
-  const revokeCurrentObjectUrl = () => {
-    if (!objectUrl) return;
-    revokeObjectUrl(objectUrl);
-    objectUrl = null;
+  const registerCleanup = (fn: () => void) => {
+    if (disposed) {
+      runSingleCleanup(fn);
+      return;
+    }
+    cleanups.push(fn);
   };
 
-  const cleanup = () => {
-    disposed = true;
-    revokeCurrentObjectUrl();
-    extensionGlobal.__marinaraExtensionApis?.delete(apiKey);
-    runExtensionCleanups();
+  const runAllCleanups = () => {
+    const pending = cleanups.splice(0, cleanups.length);
+    for (const fn of pending) {
+      runSingleCleanup(fn);
+    }
   };
 
-  const extensionAPI = {
+  const extensionAPI: ExtensionRuntimeApi = {
     extensionId: ext.id,
     extensionName: ext.name,
-
-    // Inject CSS with auto-cleanup
-    addStyle: (css: string) => {
-      const style = document.createElement("style");
-      style.id = `${prefix}style-${ext.id}-${now()}`;
-      style.textContent = css;
-      document.head.appendChild(style);
-      extensionCleanups.push(() => style.remove());
-      return style;
+    addStyle(css: string) {
+      const styleEl = document.createElement("style");
+      styleEl.id = `marinara-ext-js-style-${ext.id}-${now()}`;
+      styleEl.textContent = css;
+      document.head.appendChild(styleEl);
+      registerCleanup(() => styleEl.remove());
+      return styleEl;
     },
-
-    // Inject DOM element with auto-cleanup
-    addElement: (parent: Element | string, tag: string, attrs?: Record<string, string>) => {
-      const target = typeof parent === "string" ? document.querySelector(parent) : parent;
+    addElement(parent: Element | string, tag: string, attrs?: Record<string, string>) {
+      const target = resolveTargetElement(parent);
       if (!target) return null;
-      const el = document.createElement(tag);
+      const element = document.createElement(tag);
       if (attrs) {
-        Object.entries(attrs).forEach(([k, v]) => {
-          if (k === "innerHTML") el.innerHTML = v;
-          else if (k === "textContent") el.textContent = v;
-          else el.setAttribute(k, v);
-        });
+        for (const [key, value] of Object.entries(attrs)) {
+          if (key === "innerHTML") {
+            element.innerHTML = value;
+          } else if (key === "textContent") {
+            element.textContent = value;
+          } else {
+            element.setAttribute(key, value);
+          }
+        }
       }
-      target.appendChild(el);
-      extensionCleanups.push(() => el.remove());
-      return el;
+      target.appendChild(element);
+      registerCleanup(() => element.remove());
+      return element;
     },
-
     storage: createExtensionStorageApi(extensionStorage, ext.storageNamespaceId ?? ext.id),
-
-    // addEventListener with auto-cleanup
-    on: (target: EventTarget, event: string, handler: EventListenerOrEventListenerObject) => {
+    on(target: EventTarget, event: string, handler: EventListenerOrEventListenerObject) {
       target.addEventListener(event, handler);
-      extensionCleanups.push(() => target.removeEventListener(event, handler));
+      registerCleanup(() => target.removeEventListener(event, handler));
     },
-
-    // setInterval with auto-cleanup
-    setInterval: (fn: () => void, ms: number) => {
-      const id = window.setInterval(fn, ms);
-      extensionCleanups.push(() => window.clearInterval(id));
-      return id;
+    setInterval(fn: () => void, ms: number) {
+      const timerId = window.setInterval(fn, ms);
+      registerCleanup(() => window.clearInterval(timerId));
+      return timerId;
     },
-
-    // setTimeout with auto-cleanup
-    setTimeout: (fn: () => void, ms: number) => {
-      const id = window.setTimeout(fn, ms);
-      extensionCleanups.push(() => window.clearTimeout(id));
-      return id;
+    setTimeout(fn: () => void, ms: number) {
+      const timerId = window.setTimeout(fn, ms);
+      registerCleanup(() => window.clearTimeout(timerId));
+      return timerId;
     },
-
-    // MutationObserver with auto-cleanup
-    observe: (target: Element | string, callback: MutationCallback, options?: MutationObserverInit) => {
-      const el = typeof target === "string" ? document.querySelector(target) : target;
-      if (!el) return null;
+    observe(target: Element | string, callback: MutationCallback, options?: MutationObserverInit) {
+      const resolved = resolveTargetElement(target);
+      if (!resolved) return null;
       const observer = new MutationObserver(callback);
-      observer.observe(el, options || { childList: true, subtree: true });
-      extensionCleanups.push(() => observer.disconnect());
+      observer.observe(resolved, options || { childList: true, subtree: true });
+      registerCleanup(() => observer.disconnect());
       return observer;
     },
-
-    // Register a cleanup function manually
-    onCleanup: (fn: () => void) => {
-      if (disposed) {
-        fn();
-        return;
-      }
-      extensionCleanups.push(fn);
+    onCleanup(fn: () => void) {
+      registerCleanup(fn);
     },
   };
 
   if (ext.source === "package" || ext.manifestVersion != null) {
     const permissions = new Set(ext.permissions ?? []);
-    const filteredApi = extensionAPI as Record<string, unknown>;
-    if (!permissions.has("ui:styles")) delete filteredApi.addStyle;
-    if (!permissions.has("storage:plugin-memory")) delete filteredApi.storage;
+    if (!permissions.has("ui:styles")) {
+      delete extensionAPI.addStyle;
+    }
+    if (!permissions.has("storage:plugin-memory")) {
+      delete extensionAPI.storage;
+    }
     if (!permissions.has("runtime:dom")) {
-      for (const helper of ["addElement", "on", "setInterval", "setTimeout", "observe", "onCleanup"]) {
-        delete filteredApi[helper];
-      }
+      delete extensionAPI.addElement;
+      delete extensionAPI.on;
+      delete extensionAPI.setInterval;
+      delete extensionAPI.setTimeout;
+      delete extensionAPI.observe;
+      delete extensionAPI.onCleanup;
     }
   }
 
-  const moduleSource = buildExtensionModuleSource(apiKey, ext.name, ext.js);
+  const sourceName = sanitizeSourceUrlName(ext.name);
+  const moduleSource = [
+    `const marinara = globalThis.__marinaraExtensionApis?.get(${JSON.stringify(apiKey)});`,
+    `if (!marinara) throw new Error("Extension runtime API was unavailable.");`,
+    `const executeExtension = function(marinara) {`,
+    ext.js,
+    `};`,
+    `executeExtension.call(globalThis, marinara);`,
+    `export {};`,
+    `//# sourceURL=marinara-extension-${sourceName}.js`,
+  ].join("\n");
+
   const blob = new Blob([moduleSource], { type: "text/javascript" });
-  objectUrl = createObjectUrl(blob);
+  const objectUrl = createObjectUrl(blob);
 
-  extensionGlobal.__marinaraExtensionApis ??= new Map();
-  extensionGlobal.__marinaraExtensionApis.set(apiKey, extensionAPI);
+  const revokeUrlOnce = () => {
+    if (revoked) return;
+    revoked = true;
+    revokeObjectUrl(objectUrl);
+  };
 
-  const execution = importModule(objectUrl)
-    .catch((e) => {
+  registry.set(apiKey, extensionAPI);
+
+  const execution = (async () => {
+    try {
+      await importModule(objectUrl);
+    } catch (error) {
       if (!disposed) {
-        logger.error(`[Extension:${ext.name}] Failed to execute:`, e);
-        runExtensionCleanups();
+        logger.error(`[Extension:${ext.name}] Failed to execute:`, error);
+        runAllCleanups();
       }
-    })
-    .finally(() => {
-      revokeCurrentObjectUrl();
-      extensionGlobal.__marinaraExtensionApis?.delete(apiKey);
-    });
+    } finally {
+      revokeUrlOnce();
+      registry.delete(apiKey);
+    }
+  })();
+
+  const cleanup = () => {
+    disposed = true;
+    revokeUrlOnce();
+    registry.delete(apiKey);
+    runAllCleanups();
+  };
 
   return { cleanup, execution };
 }

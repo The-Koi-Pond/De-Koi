@@ -1,98 +1,108 @@
-function syncRangeSliderProgress(input: HTMLInputElement) {
+const RANGE_VALUE_SETTER_PATCHED = Symbol("de-koi.range-slider-sync.value-setter");
+const RANGE_SYNC_EVENTS = ["input", "change", "focusin", "pointerover"] as const;
+
+type PatchedInputValueSetter = ((this: HTMLInputElement, value: string) => void) & {
+  [RANGE_VALUE_SETTER_PATCHED]?: boolean;
+};
+
+const nativeInputValueDescriptor =
+  typeof HTMLInputElement !== "undefined" ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value") : null;
+
+function syncRangeProgress(input: HTMLInputElement): void {
   const min = Number(input.min || 0);
   const max = Number(input.max || 100);
   const value = Number(input.value || 0);
   const span = max - min;
-  const percent = Number.isFinite(span) && span > 0 ? ((value - min) / span) * 100 : 0;
-  input.style.setProperty("--range-progress", `${Math.max(0, Math.min(100, percent))}%`);
+  const rawPercent = Number.isFinite(span) && span > 0 ? ((value - min) / span) * 100 : 0;
+  const clampedPercent = Number.isFinite(rawPercent) ? Math.max(0, Math.min(100, rawPercent)) : 0;
+  input.style.setProperty("--range-progress", `${clampedPercent}%`);
 }
 
-// Capture the genuine native value descriptor once, at module load, before
-// anything can wrap it. Re-installs (HMR, React StrictMode, concurrent remount)
-// must never capture an already-wrapped setter as the "original", or a later
-// disposer can leave the prototype permanently patched.
-const NATIVE_VALUE_DESCRIPTOR = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-const RANGE_SYNC_PATCHED = Symbol("rangeSliderSyncPatched");
+function syncRangeInputsWithin(node: Node): void {
+  if (node instanceof HTMLInputElement) {
+    if (node.type === "range") {
+      syncRangeProgress(node);
+    }
+    return;
+  }
+  if (node instanceof Element) {
+    node.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRangeProgress);
+  }
+}
 
-type PatchedSetter = ((value: string) => void) & { [RANGE_SYNC_PATCHED]?: true };
-
-// Patch the shared HTMLInputElement value setter so a programmatic value
-// assignment on a range input re-syncs its track fill. React updates a
-// controlled slider by assigning the existing node's .value with no input/change
-// event, so the listeners in installRangeSliderSync never fire. Idempotent and
-// self-aware: it won't double-wrap, and its disposer only restores when our
-// setter is still the active one (so a later third-party patch isn't clobbered).
 function patchRangeValueSetter(): () => void {
-  const nativeSetter = NATIVE_VALUE_DESCRIPTOR?.set;
-  if (!NATIVE_VALUE_DESCRIPTOR || !nativeSetter) return () => {};
-
-  const activeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set as
-    PatchedSetter | undefined;
-  if (activeSetter?.[RANGE_SYNC_PATCHED]) {
-    // Already patched by a prior install that hasn't disposed yet; leave it.
+  if (
+    typeof HTMLInputElement === "undefined" ||
+    !nativeInputValueDescriptor?.set ||
+    !nativeInputValueDescriptor.configurable
+  ) {
     return () => {};
   }
 
-  const patchedSetter: PatchedSetter = function (this: HTMLInputElement, next: string) {
-    nativeSetter.call(this, next);
+  const currentDescriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  if ((currentDescriptor?.set as PatchedInputValueSetter | undefined)?.[RANGE_VALUE_SETTER_PATCHED]) {
+    return () => {};
+  }
+
+  const nativeSetter = nativeInputValueDescriptor.set;
+  const wrappedSetter: PatchedInputValueSetter = function (this: HTMLInputElement, nextValue: string) {
+    nativeSetter.call(this, nextValue);
     if (this.type === "range") {
-      syncRangeSliderProgress(this);
+      syncRangeProgress(this);
     }
   };
-  patchedSetter[RANGE_SYNC_PATCHED] = true;
+  wrappedSetter[RANGE_VALUE_SETTER_PATCHED] = true;
 
   Object.defineProperty(HTMLInputElement.prototype, "value", {
-    ...NATIVE_VALUE_DESCRIPTOR,
-    set: patchedSetter,
+    ...nativeInputValueDescriptor,
+    set: wrappedSetter,
   });
 
   return () => {
-    const current = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    if (current === patchedSetter) {
-      Object.defineProperty(HTMLInputElement.prototype, "value", NATIVE_VALUE_DESCRIPTOR);
+    const latestDescriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    if (latestDescriptor?.set === wrappedSetter) {
+      Object.defineProperty(HTMLInputElement.prototype, "value", nativeInputValueDescriptor);
     }
   };
 }
 
-export function installRangeSliderSync() {
-  const syncAll = () => {
-    document.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRangeSliderProgress);
-  };
-  const syncNode = (node: Node) => {
-    if (node instanceof HTMLInputElement && node.type === "range") {
-      syncRangeSliderProgress(node);
-      return;
-    }
-    if (node instanceof Element) {
-      node.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRangeSliderProgress);
-    }
-  };
-  const syncEventTarget = (event: Event) => {
-    if (event.target instanceof HTMLInputElement && event.target.type === "range") {
-      syncRangeSliderProgress(event.target);
+export function installRangeSliderSync(): () => void {
+  if (typeof document === "undefined") {
+    return () => {};
+  }
+
+  document.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRangeProgress);
+
+  const handleRangeEvent = (event: Event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.type === "range") {
+      syncRangeProgress(target);
     }
   };
 
-  syncAll();
-  const observer = new MutationObserver((mutations) => {
-    mutations.forEach((mutation) => {
-      mutation.addedNodes.forEach(syncNode);
+  for (const eventName of RANGE_SYNC_EVENTS) {
+    document.addEventListener(eventName, handleRangeEvent, true);
+  }
+
+  let observer: MutationObserver | null = null;
+  if (document.body && typeof MutationObserver !== "undefined") {
+    observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        for (const addedNode of mutation.addedNodes) {
+          syncRangeInputsWithin(addedNode);
+        }
+      }
     });
-  });
-  observer.observe(document.body, { childList: true, subtree: true });
-  document.addEventListener("input", syncEventTarget, true);
-  document.addEventListener("change", syncEventTarget, true);
-  document.addEventListener("focusin", syncEventTarget, true);
-  document.addEventListener("pointerover", syncEventTarget, true);
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
 
   const disposeValueSetter = patchRangeValueSetter();
 
   return () => {
-    observer.disconnect();
-    document.removeEventListener("input", syncEventTarget, true);
-    document.removeEventListener("change", syncEventTarget, true);
-    document.removeEventListener("focusin", syncEventTarget, true);
-    document.removeEventListener("pointerover", syncEventTarget, true);
+    observer?.disconnect();
+    for (const eventName of RANGE_SYNC_EVENTS) {
+      document.removeEventListener(eventName, handleRangeEvent, true);
+    }
     disposeValueSetter();
   };
 }

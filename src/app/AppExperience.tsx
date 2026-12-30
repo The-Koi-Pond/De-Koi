@@ -1,35 +1,18 @@
 import { useEffect } from "react";
 import { Toaster } from "sonner";
+import { CoreModuleRuntimeProvider } from "../features/shell/plugins/shell";
+import { resolveFontFileUrl } from "../shared/api/local-file-api";
+import { fontsApi } from "../shared/api/settings-assets-api";
+import { AppDialogRenderer } from "../shared/components/ui/AppDialogRenderer";
+import { useUIStore } from "../shared/stores/ui.store";
+import { CustomThemeInjector } from "./providers/CustomThemeInjector";
 import { AppShell } from "./shell/AppShell";
 import { ModalRenderer } from "./shell/ModalRenderer";
-import { CustomThemeInjector } from "./providers/CustomThemeInjector";
-import { CoreModuleRuntimeProvider } from "../features/shell/plugins/shell";
-import { AppDialogRenderer } from "../shared/components/ui/AppDialogRenderer";
-import { fontsApi } from "../shared/api/settings-assets-api";
-import { resolveFontFileUrl } from "../shared/api/local-file-api";
-import { useUIStore } from "../shared/stores/ui.store";
 import { useChatSwitchEffects } from "./startup/chat-switch-effects";
 import { installRangeSliderSync } from "./startup/range-slider-sync";
 import { useRemoteRuntimeStartupHealthCheck } from "./startup/remote-runtime-health";
 
-function stripFontFamilyQuotes(family: string): string {
-  const trimmed = family.trim();
-  if (trimmed.length < 2) return trimmed;
-
-  const quote = trimmed[0];
-  if ((quote !== `"` && quote !== `'`) || trimmed[trimmed.length - 1] !== quote) {
-    return trimmed;
-  }
-
-  return trimmed.slice(1, -1).trim();
-}
-
-function toCssFontFamilyValue(family: string): string {
-  const cleanFamily = stripFontFamilyQuotes(family);
-  return `"${cleanFamily.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
-type CustomFontFace = {
+interface CustomFontFace {
   filename: string;
   family: string;
   url?: string;
@@ -37,7 +20,61 @@ type CustomFontFace = {
   weight?: string;
   style?: string;
   unicodeRange?: string | null;
-};
+}
+
+const CUSTOM_FONTS_STYLE_ID = "marinara-custom-fonts";
+const FONTS_UPDATED_EVENT = "marinara-fonts-updated";
+
+function escapeCssDoubleQuoted(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function normalizeUserFontFamily(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function detectFontFormat(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".woff2")) return "woff2";
+  if (lower.endsWith(".woff")) return "woff";
+  if (lower.endsWith(".otf")) return "opentype";
+  return "truetype";
+}
+
+function buildFontFaceRule(font: CustomFontFace, sourceUrl: string): string {
+  const format = detectFontFormat(font.filename);
+  const lines = [
+    "@font-face {",
+    `  font-family: "${escapeCssDoubleQuoted(font.family)}";`,
+    `  src: url("${escapeCssDoubleQuoted(sourceUrl)}") format("${format}");`,
+    `  font-weight: ${font.weight ?? "400"};`,
+    `  font-style: ${font.style ?? "normal"};`,
+    "  font-display: swap;",
+  ];
+  if (font.unicodeRange) {
+    lines.push(`  unicode-range: ${font.unicodeRange};`);
+  }
+  lines.push("}");
+  return lines.join("\n");
+}
+
+function upsertCustomFontsStyle(cssText: string): void {
+  let styleElement = document.getElementById(CUSTOM_FONTS_STYLE_ID);
+  if (!(styleElement instanceof HTMLStyleElement)) {
+    styleElement?.remove();
+    styleElement = document.createElement("style");
+    styleElement.id = CUSTOM_FONTS_STYLE_ID;
+    document.head.appendChild(styleElement);
+  }
+  styleElement.textContent = cssText;
+}
 
 export function AppExperience() {
   const theme = useUIStore((s) => s.theme);
@@ -53,80 +90,79 @@ export function AppExperience() {
 
   useEffect(() => installRangeSliderSync(), []);
 
-  // "Match system": follow the device's light/dark setting, including when it changes while De-Koi is open.
   useEffect(() => {
     if (!followSystemTheme || typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia("(prefers-color-scheme: light)");
-    const sync = () => setTheme(query.matches ? "light" : "dark");
-    sync();
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
+    const mediaQuery = window.matchMedia("(prefers-color-scheme: light)");
+    const applyMatches = (matches: boolean) => {
+      setTheme(matches ? "light" : "dark");
+    };
+    applyMatches(mediaQuery.matches);
+    const handleChange = (event: MediaQueryListEvent) => applyMatches(event.matches);
+    mediaQuery.addEventListener("change", handleChange);
+    return () => {
+      mediaQuery.removeEventListener("change", handleChange);
+    };
   }, [followSystemTheme, setTheme]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    document.documentElement.style.colorScheme = theme;
-  }, [theme]);
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme;
 
-  useEffect(() => {
     if (visualTheme && visualTheme !== "default") {
-      document.documentElement.dataset.visualTheme = visualTheme;
+      root.dataset.visualTheme = visualTheme;
     } else {
-      delete document.documentElement.dataset.visualTheme;
+      delete root.dataset.visualTheme;
     }
-  }, [visualTheme]);
 
-  useEffect(() => {
-    document.documentElement.style.fontSize = `${fontSize}px`;
-  }, [fontSize]);
+    root.style.fontSize = `${fontSize}px`;
+    root.lang = language;
 
-  useEffect(() => {
-    document.documentElement.lang = language;
-  }, [language]);
-
-  useEffect(() => {
-    const family = fontFamily ? stripFontFamilyQuotes(fontFamily) : "";
-    if (family) {
-      document.documentElement.style.setProperty("--font-user", toCssFontFamilyValue(family));
+    const normalizedFamily = normalizeUserFontFamily(fontFamily);
+    if (normalizedFamily) {
+      root.style.setProperty("--font-user", `"${escapeCssDoubleQuoted(normalizedFamily)}"`);
     } else {
-      document.documentElement.style.removeProperty("--font-user");
+      root.style.removeProperty("--font-user");
     }
-  }, [fontFamily]);
+  }, [theme, visualTheme, fontSize, language, fontFamily]);
 
   useEffect(() => {
     let cancelled = false;
+    let loadSequence = 0;
 
-    const loadFonts = () => {
-      fontsApi
-        .list<CustomFontFace[]>()
-        .then(async (fonts) => {
-          if (cancelled) return;
-          const cssParts = await Promise.all(
-            fonts.map(async (font) => {
-              const source = (await resolveFontFileUrl(font.filename, font.absolutePath).catch(() => "")) || font.url;
-              if (!source || !font.family) return "";
-              const unicodeRange = font.unicodeRange ? `  unicode-range: ${font.unicodeRange};\n` : "";
-              return `@font-face {\n  font-family: "${font.family.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}";\n  src: url("${source}") format("${font.filename.endsWith(".woff2") ? "woff2" : font.filename.endsWith(".woff") ? "woff" : font.filename.endsWith(".otf") ? "opentype" : "truetype"}");\n  font-weight: ${font.weight ?? "400"};\n  font-style: ${font.style ?? "normal"};\n  font-display: swap;\n${unicodeRange}}`;
-            }),
-          );
-          if (cancelled) return;
-          const css = cssParts.filter(Boolean).join("\n");
-          let style = document.getElementById("marinara-custom-fonts") as HTMLStyleElement | null;
-          if (!style) {
-            style = document.createElement("style");
-            style.id = "marinara-custom-fonts";
-            document.head.appendChild(style);
-          }
-          style.textContent = css;
-        })
-        .catch(() => {});
+    const loadCustomFonts = async () => {
+      const sequence = ++loadSequence;
+      try {
+        const fonts = await fontsApi.list<CustomFontFace[]>();
+        if (cancelled || sequence !== loadSequence) return;
+
+        const entries = Array.isArray(fonts) ? fonts : [];
+        const rules = await Promise.all(
+          entries.map(async (font) => {
+            if (!font?.family || !font?.filename) return null;
+            const resolvedUrl =
+              (await resolveFontFileUrl(font.filename, font.absolutePath).catch(() => "")) || font.url;
+            if (!resolvedUrl) return null;
+            return buildFontFaceRule(font, resolvedUrl);
+          }),
+        );
+        if (cancelled || sequence !== loadSequence) return;
+
+        upsertCustomFontsStyle(rules.filter((rule): rule is string => rule !== null).join("\n\n"));
+      } catch {
+        // Ignore font-list fetch failures so shell startup stays resilient.
+      }
     };
 
-    loadFonts();
-    window.addEventListener("marinara-fonts-updated", loadFonts);
+    const handleFontsUpdated = () => {
+      void loadCustomFonts();
+    };
+
+    void loadCustomFonts();
+    window.addEventListener(FONTS_UPDATED_EVENT, handleFontsUpdated);
     return () => {
       cancelled = true;
-      window.removeEventListener("marinara-fonts-updated", loadFonts);
+      window.removeEventListener(FONTS_UPDATED_EVENT, handleFontsUpdated);
     };
   }, []);
 
@@ -141,7 +177,6 @@ export function AppExperience() {
         position="top-center"
         theme={theme}
         closeButton
-        // On phones a toast at the very top sat over the header, so its close X landed on the chat-list button (#1783).
         mobileOffset={{ top: "calc(env(safe-area-inset-top, 0px) + 3.75rem)" }}
         toastOptions={{
           style: {

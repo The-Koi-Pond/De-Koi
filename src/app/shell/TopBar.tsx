@@ -1,50 +1,47 @@
-// Mobile app top bar
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, HelpCircle } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import {
+  CharacterAvatarImage,
+  useChatSurfaceCharacterSummariesByIds,
+  type ChatSurfaceCharacterSummary,
+} from "../../features/catalog/characters/index";
 import { useChat } from "../../features/catalog/chats/index";
-import { useChatStore } from "../../shared/stores/chat.store";
-import { useUIStore } from "../../shared/stores/ui.store";
+import { getConversationCharacterStatusDetail } from "../../features/modes/conversation/status-display";
+import { resolveConversationStatusDisplay } from "../../features/modes/shared/chat-ui/status-display";
+import { conversationSettingsApi, conversationSettingsKeys } from "../../shared/api/conversation-settings-api";
+import { useTopBarActions } from "../../shared/components/mobile-shell-actions";
 import {
   getConnectedChatDisplayName,
   normalizeChatCharacterIds,
   parseChatMetadata,
 } from "../../shared/lib/chat-display";
-import { useChatSurfaceCharacterSummariesByIds, CharacterAvatarImage } from "../../features/catalog/characters/index";
-import { getConversationCharacterStatusDetail } from "../../features/modes/conversation/status-display";
-import { resolveConversationStatusDisplay } from "../../features/modes/shared/chat-ui/status-display";
-import { conversationSettingsApi, conversationSettingsKeys } from "../../shared/api/conversation-settings-api";
-import { useTopBarActions } from "../../shared/components/mobile-shell-actions";
-import { cn } from "../../shared/lib/utils";
 import { presenceDotClass } from "../../shared/lib/status-shapes";
+import { cn } from "../../shared/lib/utils";
+import { useChatStore } from "../../shared/stores/chat.store";
+import { useUIStore } from "../../shared/stores/ui.store";
 
-type ConversationStatus = "online" | "idle" | "dnd" | "offline";
+type ValidPresenceStatus = "online" | "idle" | "dnd" | "offline";
 
-function readConversationStatus(extensions: Record<string, unknown>): ConversationStatus | undefined {
-  const status = extensions.conversationStatus;
-  return status === "online" || status === "idle" || status === "dnd" || status === "offline" ? status : undefined;
+const MAX_STACKED_AVATARS = 3;
+const STACKED_AVATAR_OFFSET_PX = 20;
+
+function toValidPresenceStatus(value: unknown): ValidPresenceStatus | undefined {
+  return value === "online" || value === "idle" || value === "dnd" || value === "offline" ? value : undefined;
 }
 
-function readString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
+function getCharacterInitial(name: string | undefined): string {
+  const trimmed = name?.trim();
+  return trimmed ? trimmed.charAt(0).toUpperCase() : "?";
 }
 
-function getMobileConversationStatusDetail(
-  character: { data?: { name?: string; extensions?: unknown } },
-  chatMeta: Record<string, unknown>,
-  statusMessagesEnabledByDefault: boolean,
-): string {
-  const extensions = (character.data?.extensions ?? {}) as Record<string, unknown>;
-  const statusDisplay = resolveConversationStatusDisplay(extensions, chatMeta, statusMessagesEnabledByDefault);
-  return (
-    getConversationCharacterStatusDetail({
-      name: character.data?.name ?? "Character",
-      conversationStatus: readConversationStatus(extensions),
-      conversationStatusMessage: statusDisplay.conversationStatusMessage,
-      conversationActivity: statusDisplay.conversationActivity,
-      conversationAvailabilityExplanation: readString(extensions.conversationAvailabilityExplanation),
-    }) ?? ""
-  );
+interface TopBarProps {
+  dekiOpen?: boolean;
+  onOpenDeki?: () => void;
+  onGoHome?: () => void;
+  onShowChatList?: () => void;
+  onOpenHelp?: () => void;
 }
 
 export function TopBar({
@@ -53,13 +50,7 @@ export function TopBar({
   onGoHome,
   onShowChatList,
   onOpenHelp,
-}: {
-  dekiOpen?: boolean;
-  onOpenDeki?: () => void;
-  onGoHome?: () => void;
-  onShowChatList?: () => void;
-  onOpenHelp?: () => void;
-}) {
+}: TopBarProps) {
   const activeChatId = useChatStore((s) => s.activeChatId);
   const activeChat = useChatStore((s) => s.activeChat);
   const setActiveChatId = useChatStore((s) => s.setActiveChatId);
@@ -67,56 +58,55 @@ export function TopBar({
   const setTrackerPanelOpen = useUIStore((s) => s.setTrackerPanelOpen);
   const closeAllDetails = useUIStore((s) => s.closeAllDetails);
 
-  // Load chat directly so TopBar doesn't have to wait for the chat surface to hydrate the store.
   const { data: queriedChat } = useChat(activeChatId);
-  const chat = activeChat && activeChat.id === activeChatId ? activeChat : (queriedChat ?? null);
+  const chat = activeChat?.id === activeChatId ? activeChat : (queriedChat ?? null);
 
   const characterIds = useMemo(() => normalizeChatCharacterIds(chat?.characterIds), [chat?.characterIds]);
   const { data: characters } = useChatSurfaceCharacterSummariesByIds(characterIds, characterIds.length > 0);
-  const firstChar = characters?.[0];
-
   const { rightSlot } = useTopBarActions();
-  const chatName = getConnectedChatDisplayName(chat);
+
   const showStatus = chat?.mode === "conversation";
   const chatMeta = useMemo(() => parseChatMetadata(chat?.metadata), [chat?.metadata]);
-  const conversationSettingsQuery = useQuery({
+  const { data: conversationSettings } = useQuery({
     queryKey: conversationSettingsKeys.settings,
     queryFn: conversationSettingsApi.settings.get,
     enabled: showStatus,
   });
-  const statusMessagesEnabledByDefault = conversationSettingsQuery.data?.statusMessagesEnabledByDefault === true;
+  const statusMessagesEnabledByDefault = conversationSettings?.statusMessagesEnabledByDefault === true;
 
-  const extensions = (firstChar?.data?.extensions ?? {}) as Record<string, unknown>;
-  const status = showStatus ? readConversationStatus(extensions) : undefined;
-  const activity =
-    showStatus && firstChar
-      ? getMobileConversationStatusDetail(firstChar, chatMeta, statusMessagesEnabledByDefault)
-      : "";
+  const getStatusInfo = useCallback(
+    (character: ChatSurfaceCharacterSummary | undefined) => {
+      if (!character || !showStatus) {
+        return { status: undefined as ValidPresenceStatus | undefined, detail: null as string | null };
+      }
+      const extensions = (character.data?.extensions ?? {}) as Record<string, unknown>;
+      const status = toValidPresenceStatus(extensions.conversationStatus);
+      const resolved = resolveConversationStatusDisplay(extensions, chatMeta, statusMessagesEnabledByDefault);
+      const availabilityExplanation =
+        typeof extensions.conversationAvailabilityExplanation === "string"
+          ? extensions.conversationAvailabilityExplanation
+          : undefined;
+      const detail = getConversationCharacterStatusDetail({
+        name: character.data?.name ?? "Character",
+        conversationStatus: status,
+        conversationStatusMessage: resolved.conversationStatusMessage,
+        conversationActivity: resolved.conversationActivity,
+        conversationAvailabilityExplanation: availabilityExplanation,
+      });
+      return { status, detail };
+    },
+    [chatMeta, showStatus, statusMessagesEnabledByDefault],
+  );
 
-  const statusColor = status ? presenceDotClass(status) : "";
+  const chatName = getConnectedChatDisplayName(chat) || "Chat";
+  const firstChar = characters?.[0];
+  const firstCharacterName = firstChar?.data?.name?.trim() || chatName;
+  const firstCharStatusInfo = getStatusInfo(firstChar);
+  const activity = firstCharStatusInfo.detail;
+  const showSingleCharacterStatus = Boolean(activity) && (!characters || characters.length <= 1);
 
   const [charPopup, setCharPopup] = useState<number | null>(null);
   const [statusPopupOpen, setStatusPopupOpen] = useState(false);
-  const firstCharacterName = firstChar?.data?.name ?? chatName ?? "Character";
-  const statusPopupId = "mobile-character-status-popover";
-  const showSingleCharacterStatus = Boolean(activity) && (!characters || characters.length <= 1);
-
-  const charStatusColor = (ext: Record<string, unknown>) => {
-    if (!showStatus) return "";
-    const s = readConversationStatus(ext);
-    return s ? presenceDotClass(s) : "";
-  };
-
-  useEffect(() => {
-    if (charPopup === null && !statusPopupOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      setCharPopup(null);
-      setStatusPopupOpen(false);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [charPopup, statusPopupOpen]);
 
   useEffect(() => {
     setCharPopup(null);
@@ -124,12 +114,31 @@ export function TopBar({
   }, [activeChatId]);
 
   useEffect(() => {
-    if (!showSingleCharacterStatus) setStatusPopupOpen(false);
+    if (!showSingleCharacterStatus) {
+      setStatusPopupOpen(false);
+    }
   }, [showSingleCharacterStatus]);
 
-  const backFromChat = () => {
+  useEffect(() => {
+    if (charPopup === null && !statusPopupOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setCharPopup(null);
+      setStatusPopupOpen(false);
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [charPopup, statusPopupOpen]);
+
+  if (!activeChatId) return null;
+
+  const dismissPopovers = () => {
     setCharPopup(null);
     setStatusPopupOpen(false);
+  };
+
+  const handleBack = () => {
+    dismissPopovers();
     setActiveChatId(null);
     closeAllDetails();
     closeRightPanel();
@@ -138,180 +147,182 @@ export function TopBar({
     onGoHome?.();
   };
 
-  if (!activeChatId) return null;
+  const visibleStackedChars = characters && characters.length > 1 ? characters.slice(0, MAX_STACKED_AVATARS) : [];
+  const extraCharCount =
+    characters && characters.length > MAX_STACKED_AVATARS ? characters.length - MAX_STACKED_AVATARS : 0;
+  const activePopupChar = charPopup !== null ? visibleStackedChars[charPopup] : undefined;
+  const activePopupStatus = activePopupChar ? getStatusInfo(activePopupChar) : null;
 
   return (
     <header
       data-component="TopBar"
       className="mari-topbar relative z-30 flex h-[3.25rem] flex-shrink-0 items-center gap-2 px-2 md:hidden"
     >
-      <button
-        type="button"
-        onClick={backFromChat}
-        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-all active:scale-90 hover:text-[var(--foreground)]"
-        title="Back"
-        aria-label="Back"
-      >
-        <ArrowLeft size="1.15rem" aria-hidden />
-      </button>
-
       {(charPopup !== null || statusPopupOpen) && (
-        <div
-          className="fixed inset-0 z-40"
-          onClick={() => {
-            setCharPopup(null);
-            setStatusPopupOpen(false);
-          }}
-          aria-hidden
-        />
+        <div className="fixed inset-0 z-40" onClick={dismissPopovers} aria-hidden />
       )}
 
-      {characters && characters.length > 1 ? (
-        // Multi-char: stacked avatars with status dots, each clickable to show activity
-        <div
-          className="relative flex shrink-0 items-center"
-          style={{ width: `${characters.length > 3 ? 92 : 20 * Math.min(characters.length, 3) + 12}px`, height: 32 }}
-        >
-          {characters.slice(0, 3).map((c, i) => {
-            const ext = (c.data?.extensions ?? {}) as Record<string, unknown>;
-            const dotColor = charStatusColor(ext);
-            const cActivity = showStatus
-              ? getMobileConversationStatusDetail(c, chatMeta, statusMessagesEnabledByDefault)
-              : "";
-            const isOpen = charPopup === i;
-            return (
-              <div key={c.id ?? i} className="absolute top-0" style={{ left: i * 20, zIndex: isOpen ? 10 : 3 - i }}>
+      <button
+        type="button"
+        onClick={handleBack}
+        aria-label="Back"
+        title="Back"
+        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-all active:scale-90 hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
+      >
+        <ArrowLeft size="1.125rem" aria-hidden />
+      </button>
+
+      {visibleStackedChars.length > 1 ? (
+        <div className="relative flex shrink-0 items-center">
+          <div
+            className="relative h-8"
+            style={{
+              width: `${(visibleStackedChars.length - 1) * STACKED_AVATAR_OFFSET_PX + 32 + (extraCharCount > 0 ? STACKED_AVATAR_OFFSET_PX : 0)}px`,
+            }}
+          >
+            {visibleStackedChars.map((character, index) => {
+              const charName = character.data?.name ?? "Character";
+              const { status } = getStatusInfo(character);
+              return (
                 <button
+                  key={character.id}
                   type="button"
-                  onClick={() => setCharPopup(isOpen ? null : i)}
-                  className="relative block active:scale-90 transition-transform"
-                  aria-label={c.data?.name ?? "Character"}
+                  aria-label={charName}
+                  onClick={() => {
+                    setStatusPopupOpen(false);
+                    setCharPopup((prev) => (prev === index ? null : index));
+                  }}
+                  style={{ left: `${index * STACKED_AVATAR_OFFSET_PX}px`, zIndex: visibleStackedChars.length - index }}
+                  className="absolute top-0 h-8 w-8 rounded-xl border border-[var(--sidebar)] bg-[var(--secondary)] text-xs font-semibold text-[var(--foreground)] shadow-sm transition-transform active:scale-95"
                 >
-                  {c.avatarPath ? (
+                  {character.avatarPath ? (
                     <CharacterAvatarImage
-                      src={c.avatarPath}
-                      avatarFilePath={c.avatarFilePath}
-                      avatarFilename={c.avatarFilename}
-                      alt={c.data?.name ?? ""}
-                      crop={ext.avatarCrop}
-                      className="h-8 w-8 rounded-xl object-cover ring-2 ring-[var(--background)]"
+                      src={character.avatarPath}
+                      avatarFilePath={character.avatarFilePath}
+                      avatarFilename={character.avatarFilename}
+                      alt={charName}
+                      crop={character.data?.extensions?.avatarCrop}
                       thumbnailSize={128}
                       upgradeToFullResolution
+                      className="h-full w-full rounded-xl object-cover"
                     />
                   ) : (
-                    <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)] text-xs font-bold text-[var(--muted-foreground)] ring-2 ring-[var(--background)]">
-                      {(c.data?.name ?? "?")[0]?.toUpperCase()}
-                    </div>
+                    <span className="flex h-full w-full items-center justify-center rounded-xl">
+                      {getCharacterInitial(charName)}
+                    </span>
                   )}
-                  {dotColor && (
+                  {status && (
                     <span
                       className={cn(
-                        "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-[1.5px] ring-[var(--background)]",
-                        dotColor,
+                        "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--sidebar)]",
+                        presenceDotClass(status),
                       )}
+                      aria-hidden
                     />
                   )}
                 </button>
-                {isOpen && (
-                  <div className="absolute left-1/2 top-full mt-1.5 z-50 min-w-[7rem] -translate-x-1/2 rounded-xl border border-[var(--border)]/60 bg-[var(--card)] px-3 py-2 shadow-lg backdrop-blur-xl">
-                    <p className="text-[0.7rem] font-semibold text-[var(--foreground)] leading-tight">{c.data?.name}</p>
-                    {cActivity && (
-                      <p className="mt-0.5 text-[0.6rem] text-[var(--muted-foreground)]/70 leading-tight">
-                        {cActivity}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {characters.length > 3 && (
-            <div
-              className="absolute top-0 flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)] text-[0.6rem] font-bold text-[var(--muted-foreground)] ring-2 ring-[var(--background)]"
-              style={{ left: 3 * 20, zIndex: 0 }}
-            >
-              +{characters.length - 3}
+              );
+            })}
+            {extraCharCount > 0 && (
+              <span
+                style={{ left: `${visibleStackedChars.length * STACKED_AVATAR_OFFSET_PX}px` }}
+                className="absolute top-0 flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--sidebar)] bg-[var(--secondary)] text-[0.6875rem] font-semibold text-[var(--muted-foreground)]"
+              >
+                +{extraCharCount}
+              </span>
+            )}
+          </div>
+          {activePopupChar && (
+            <div className="absolute left-0 top-full z-50 mt-2 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border)] bg-[var(--popover)] p-3 text-xs text-[var(--popover-foreground)] shadow-xl">
+              <div className="font-semibold text-[var(--foreground)]">{activePopupChar.data?.name ?? "Character"}</div>
+              {activePopupStatus?.detail && (
+                <p className="mt-1 leading-relaxed text-[var(--muted-foreground)]">{activePopupStatus.detail}</p>
+              )}
             </div>
           )}
         </div>
       ) : firstChar ? (
-        <div className="relative shrink-0">
+        <div className="relative h-8 w-8 shrink-0">
           {firstChar.avatarPath ? (
             <CharacterAvatarImage
               src={firstChar.avatarPath}
               avatarFilePath={firstChar.avatarFilePath}
               avatarFilename={firstChar.avatarFilename}
-              alt={firstChar.data?.name ?? ""}
-              crop={extensions.avatarCrop}
-              className="h-8 w-8 rounded-xl object-cover ring-1 ring-[var(--border)]/50"
+              alt={firstCharacterName}
+              crop={firstChar.data?.extensions?.avatarCrop}
               thumbnailSize={128}
               upgradeToFullResolution
+              className="h-8 w-8 rounded-xl object-cover"
             />
           ) : (
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)] text-xs font-bold text-[var(--muted-foreground)] ring-1 ring-[var(--border)]/50">
-              {(firstChar.data?.name ?? chatName ?? "?")[0]?.toUpperCase()}
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--secondary)] text-xs font-semibold text-[var(--foreground)]">
+              {getCharacterInitial(firstCharacterName)}
             </div>
           )}
-          {status && (
+          {firstCharStatusInfo.status && (
             <span
               className={cn(
-                "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-[1.5px] ring-[var(--border)]",
-                statusColor,
+                "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--sidebar)]",
+                presenceDotClass(firstCharStatusInfo.status),
               )}
+              aria-hidden
             />
           )}
         </div>
       ) : (
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-xs font-bold text-[var(--muted-foreground)]">
-          {(chatName || "?")[0]?.toUpperCase()}
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--secondary)] text-xs font-semibold text-[var(--foreground)]">
+          {getCharacterInitial(chatName)}
         </div>
       )}
 
-      <div className={cn("relative min-w-0 flex-1", statusPopupOpen && "z-50")}>
-        <span className="block truncate text-sm font-semibold leading-tight text-[var(--foreground)]">
+      <div className="relative flex min-w-0 flex-1 flex-col justify-center">
+        <span className="truncate text-sm font-semibold leading-tight text-[var(--foreground)]">
           {chatName || "Chat"}
         </span>
-        {showSingleCharacterStatus && (
-          <button
-            type="button"
-            className="block max-w-full truncate text-left text-[0.65rem] leading-tight text-[var(--muted-foreground)]/60"
-            onClick={() => setStatusPopupOpen((open) => !open)}
-            aria-label={`Show full status for ${firstCharacterName}`}
-            aria-expanded={statusPopupOpen}
-            aria-haspopup="dialog"
-            aria-controls={statusPopupId}
-          >
-            {activity}
-          </button>
-        )}
-        {statusPopupOpen && (
-          <div
-            id={statusPopupId}
-            role="dialog"
-            aria-label={`Full status for ${firstCharacterName}`}
-            className="absolute left-0 right-0 top-full z-50 mt-1.5 max-h-[40dvh] overflow-y-auto rounded-xl border border-[var(--border)]/60 bg-[var(--card)] px-3 py-2 text-xs leading-relaxed text-[var(--foreground)] shadow-lg [overflow-wrap:anywhere]"
-          >
-            {activity}
-          </div>
+        {showSingleCharacterStatus && activity && (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setCharPopup(null);
+                setStatusPopupOpen((prev) => !prev);
+              }}
+              aria-label={`Show full status for ${firstCharacterName}`}
+              aria-expanded={statusPopupOpen}
+              aria-haspopup="dialog"
+              aria-controls="mobile-character-status-popover"
+              className="mt-0.5 max-w-full truncate text-left text-xs text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
+            >
+              {activity}
+            </button>
+            {statusPopupOpen && (
+              <div
+                id="mobile-character-status-popover"
+                role="dialog"
+                aria-label={`Full status for ${firstCharacterName}`}
+                className="absolute left-0 top-full z-50 mt-2 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border)] bg-[var(--popover)] p-3 text-xs leading-relaxed text-[var(--popover-foreground)] shadow-xl"
+              >
+                {activity}
+              </div>
+            )}
+          </>
         )}
       </div>
 
-      {(onOpenHelp || rightSlot) && (
-        <div className="flex items-center gap-0.5">
-          {onOpenHelp && (
-            <button
-              type="button"
-              onClick={onOpenHelp}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-all active:scale-90 hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
-              title="Help"
-              aria-label="Help"
-            >
-              <HelpCircle size="1.05rem" aria-hidden />
-            </button>
-          )}
-          {rightSlot}
-        </div>
-      )}
+      <div className="flex shrink-0 items-center gap-1">
+        {onOpenHelp && (
+          <button
+            type="button"
+            onClick={onOpenHelp}
+            aria-label="Help"
+            title="Help"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-all active:scale-90 hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
+          >
+            <HelpCircle size="1.05rem" aria-hidden />
+          </button>
+        )}
+        {rightSlot}
+      </div>
     </header>
   );
 }
