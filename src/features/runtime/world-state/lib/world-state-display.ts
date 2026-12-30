@@ -1,336 +1,372 @@
 import type { WorldTemperatureUnit } from "../types";
 
-const WORLD_MONTH_LABELS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-
-const WORLD_MONTH_ALIASES: Record<string, number> = {
-  jan: 0,
-  january: 0,
-  feb: 1,
-  february: 1,
-  mar: 2,
-  march: 2,
-  apr: 3,
-  april: 3,
-  may: 4,
-  jun: 5,
-  june: 5,
-  jul: 6,
-  july: 6,
-  aug: 7,
-  august: 7,
-  sep: 8,
-  sept: 8,
-  september: 8,
-  oct: 9,
-  october: 9,
-  nov: 10,
-  november: 10,
-  dec: 11,
-  december: 11,
-};
-
-function visibleWorldText(value: string | number | null | undefined, fallback = "Unknown") {
-  if (value === null || value === undefined) return fallback;
-  const text = String(value).trim();
-  return text.length > 0 ? text : fallback;
-}
-
-function getFreeformDateParts(text: string) {
-  const normalized = text.replace(/\s+/g, " ").trim();
-  const ofMatch = normalized.match(/^(.+?)\s+of\s+(.+)$/i);
-  if (ofMatch) {
-    return {
-      main: ofMatch[2]!.trim(),
-      detail: ofMatch[1]!.trim(),
-    };
-  }
-
-  const commaParts = normalized.split(/\s*,\s*/).filter(Boolean);
-  if (commaParts.length > 1) {
-    return {
-      main: commaParts[0]!,
-      detail: commaParts.slice(1).join(", "),
-    };
-  }
-
-  const words = normalized.split(" ");
-  if (words.length > 2) {
-    return {
-      main: words.slice(0, 2).join(" "),
-      detail: words.slice(2).join(" "),
-    };
-  }
-
-  return {
-    main: normalized,
-    detail: "",
-  };
-}
-
-function getFreeformDateFallbackDay(text: string) {
-  const firstNumber = text.match(/\b(\d{1,2})(?:st|nd|rd|th)?\b/i);
-  if (firstNumber) return String(Number(firstNumber[1])).padStart(2, "0");
-  return text.slice(0, 3).toUpperCase();
-}
-
-function getCalendarDateDisplay({
-  month,
-  day,
-  year = "",
-  raw,
-}: {
+interface WorldDateDisplay {
+  kind: "empty" | "calendar" | "freeform";
   month: string;
   day: string;
-  year?: string;
+  year: string | null;
   raw: string;
-}) {
+  main: string;
+  detail: string | null;
+}
+
+interface WorldTimeDisplay {
+  main: string;
+  suffix: string | null;
+  raw: string;
+  hour: number | null;
+  minute: number | null;
+}
+
+interface TemperatureGaugeDisplay {
+  color: string;
+  label: string;
+  percent: number;
+}
+
+const MONTH_ABBRS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"] as const;
+
+const MONTH_INDEX_BY_PREFIX: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+const MONTH_NAME_SOURCE =
+  "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+
+const ISO_DATE_PATTERN = /\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/;
+const NUMERIC_DATE_PATTERN = /\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/;
+const MONTH_FIRST_DATE_PATTERN = new RegExp(
+  `\\b(${MONTH_NAME_SOURCE})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*,?\\s*(\\d{2,4}))?\\b`,
+  "i",
+);
+const DAY_FIRST_DATE_PATTERN = new RegExp(
+  `\\b(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+(${MONTH_NAME_SOURCE})\\.?(?:\\s*,?\\s*(\\d{2,4}))?\\b`,
+  "i",
+);
+
+const MERIDIEM_TIME_PATTERN = /\b(\d{1,2})(?:[:.h](\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i;
+const CLOCK_24_TIME_PATTERN = /\b(\d{1,2})[:.h](\d{2})\b/i;
+
+const TIME_KEYWORD_HOURS: ReadonlyArray<[RegExp, number]> = [
+  [/\bmidnight\b/i, 0],
+  [/\b(dawn|sunrise|daybreak)\b/i, 6],
+  [/\bmorning\b/i, 9],
+  [/\b(noon|midday)\b/i, 12],
+  [/\bafternoon\b/i, 15],
+  [/\b(dusk|sunset|evening|twilight)\b/i, 18],
+  [/\bnight\b/i, 22],
+];
+
+const WEATHER_EMOJI_RULES: ReadonlyArray<[RegExp, string]> = [
+  [/\b(thunder\w*|lightning|storm\w*|tempest|squall|hurricane|typhoon|tornado)\b/i, "⛈️"],
+  [/\b(blizzard|sleet|hail|snowstorm|heavy\s+snow|flurries)\b/i, "🌨️"],
+  [/\b(sunshower|drizzle|light\s+rain|sprinkle|scattered\s+showers?)\b/i, "🌦️"],
+  [/\b(rain\w*|downpour|shower\w*|monsoon|pouring)\b/i, "🌧️"],
+  [/\b(icy|ice|freezing\s+rain|glacial|black\s+ice)\b/i, "🧊"],
+  [/\b(snow\w*|frost\w*|wintry)\b/i, "❄️"],
+  [/\b(fog\w*|mist\w*|haze|hazy|smog|murky)\b/i, "🌫️"],
+  [/\b(sandstorm|dust\w*|arid|desert|drought)\b/i, "🏜️"],
+  [/\b(ash\w*|volcan\w*|cinder\w*)\b/i, "🌋"],
+  [/\b(fire|wildfire|smoke|smoky|ember\w*|inferno)\b/i, "🔥"],
+  [/\b(wind\w*|gale\w*|breez\w*|gust\w*|blustery)\b/i, "💨"],
+  [/\b(blossom\w*|petal\w*|spring|pollen)\b/i, "🌸"],
+  [/\b(star\w*|aurora|night|moon\w*|cosmic|eclipse)\b/i, "🌌"],
+  [/\b(cloud\w*|overcast|grey|gray|gloomy|dull)\b/i, "☁️"],
+  [/\b(sun\w*|clear|bright|fair|golden|blue\s+sk\w*)\b/i, "☀️"],
+  [/\b(scorch\w*|swelter\w*|heatwave|boiling|muggy|humid|hot)\b/i, "🥵"],
+  [/\b(freez\w*|frigid|bitter|chilly|cold)\b/i, "🥶"],
+];
+
+const TEMPERATURE_KEYWORD_RULES: ReadonlyArray<[RegExp, number]> = [
+  [/\b(freez\w*|frigid|subzero|arctic|bitter|icy|frostbite)\b/i, -10],
+  [/\b(cold|chilly|frosty|crisp|nippy|wintry)\b/i, 2],
+  [/\b(cool|brisk|fresh)\b/i, 12],
+  [/\b(mild|moderate|temperate|pleasant|comfortable|room\s+temp\w*)\b/i, 20],
+  [/\b(warm|balmy|humid|muggy|toasty)\b/i, 28],
+  [/\b(hot|scorch\w*|swelter\w*|boiling|searing|blister\w*|torrid|heatwave)\b/i, 38],
+];
+
+const WATER_LOCATION_PATTERN =
+  /\b(water|ocean|sea|lake|river|stream|creek|pond|bay|harbou?r|port|dock|pier|beach|coast\w*|shore|island|cove|lagoon|fjord|ship|boat|vessel|marsh|swamp|waterfall|canal|bridge|pool)\b/i;
+const MOUNTAIN_CAVE_LOCATION_PATTERN =
+  /\b(mountain\w*|peak|cliff|ridge|crag|volcan\w*|cave|cavern|mine|tunnel|canyon|gorge|ravine|summit|pass|underground|dungeon|crypt|catacomb\w*|ruin\w*)\b/i;
+const CITY_INN_LOCATION_PATTERN =
+  /\b(city|town|village|capital|metropolis|district|street|alley|plaza|square|market|shop|store|tavern|inn|pub|bar|castle|palace|fortress|citadel|keep|tower|temple|church|cathedral|guild|station|academy|school|hospital|hotel|club|cafe|restaurant)\b/i;
+const ROOM_INTERIOR_LOCATION_PATTERN =
+  /\b(room|chamber|hall|corridor|hallway|bedroom|kitchen|library|study|office|lab(?:oratory)?|cellar|basement|attic|cabin|hut|house|home|apartment|manor|mansion|lodge|cottage|tent|interior|indoors|loft|parlor|salon|dorm|suite|cell|ward|vault)\b/i;
+
+function makeCalendarDateDisplay(
+  monthIndex: number,
+  dayNumber: number,
+  yearText: string | null,
+  raw: string,
+): WorldDateDisplay | null {
+  if (monthIndex < 0 || monthIndex > 11 || dayNumber < 1 || dayNumber > 31) {
+    return null;
+  }
+  const month = MONTH_ABBRS[monthIndex]!;
+  const day = String(dayNumber);
+  const year = yearText ? yearText.trim() : null;
   return {
-    kind: "calendar" as const,
+    kind: "calendar",
     month,
     day,
     year,
     raw,
-    main: "",
-    detail: "",
+    main: `${month} ${day}`,
+    detail: year,
   };
 }
 
-export function getWorldDateDisplay(date: string | null | undefined) {
-  const text = (date ?? "").trim();
-  if (!text) return { kind: "empty" as const, month: "DATE", day: "--", year: "", raw: "", main: "", detail: "" };
+function monthIndexFromName(name: string): number {
+  const prefix = name.slice(0, 3).toLowerCase();
+  return MONTH_INDEX_BY_PREFIX[prefix] ?? -1;
+}
 
-  const isoMatch = text.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
+export function getWorldDateDisplay(date: string | null | undefined): WorldDateDisplay {
+  const raw = (date ?? "").trim();
+  if (!raw) {
+    return {
+      kind: "empty",
+      month: "---",
+      day: "--",
+      year: null,
+      raw: "",
+      main: "--",
+      detail: null,
+    };
+  }
+
+  const isoMatch = raw.match(ISO_DATE_PATTERN);
   if (isoMatch) {
-    const monthIndex = Number(isoMatch[2]) - 1;
-    return getCalendarDateDisplay({
-      month: WORLD_MONTH_LABELS[monthIndex] ?? "DATE",
-      day: String(Number(isoMatch[3])).padStart(2, "0"),
-      year: isoMatch[1]!,
-      raw: text,
-    });
+    const calendar = makeCalendarDateDisplay(Number(isoMatch[2]) - 1, Number(isoMatch[3]), isoMatch[1] ?? null, raw);
+    if (calendar) return calendar;
   }
 
-  const numericDate = text.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b/);
-  if (numericDate) {
-    const first = Number(numericDate[1]);
-    const second = Number(numericDate[2]);
-    const day = first > 12 ? first : second;
-    const monthIndex = (first > 12 ? second : first) - 1;
-    return getCalendarDateDisplay({
-      month: WORLD_MONTH_LABELS[monthIndex] ?? "DATE",
-      day: String(day).padStart(2, "0"),
-      year: numericDate[3]!,
-      raw: text,
-    });
+  const monthFirstMatch = raw.match(MONTH_FIRST_DATE_PATTERN);
+  if (monthFirstMatch) {
+    const monthIndex = monthIndexFromName(monthFirstMatch[1]!);
+    const calendar = makeCalendarDateDisplay(monthIndex, Number(monthFirstMatch[2]), monthFirstMatch[3] ?? null, raw);
+    if (calendar) return calendar;
   }
 
-  const namedMonthFirst = text.match(
-    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{2,4}))?\b/i,
-  );
-  if (namedMonthFirst) {
-    const monthIndex = WORLD_MONTH_ALIASES[namedMonthFirst[1]!.toLowerCase()];
-    return getCalendarDateDisplay({
-      month: monthIndex === undefined ? "DATE" : (WORLD_MONTH_LABELS[monthIndex] ?? "DATE"),
-      day: String(Number(namedMonthFirst[2])).padStart(2, "0"),
-      year: namedMonthFirst[3] ?? "",
-      raw: text,
-    });
+  const dayFirstMatch = raw.match(DAY_FIRST_DATE_PATTERN);
+  if (dayFirstMatch) {
+    const monthIndex = monthIndexFromName(dayFirstMatch[2]!);
+    const calendar = makeCalendarDateDisplay(monthIndex, Number(dayFirstMatch[1]), dayFirstMatch[3] ?? null, raw);
+    if (calendar) return calendar;
   }
 
-  const dayFirst = text.match(
-    /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\.|,)?(?:\s+(\d{2,4}))?\b/i,
-  );
-  if (dayFirst) {
-    const monthIndex = WORLD_MONTH_ALIASES[dayFirst[2]!.toLowerCase()];
-    return getCalendarDateDisplay({
-      month: monthIndex === undefined ? "DATE" : (WORLD_MONTH_LABELS[monthIndex] ?? "DATE"),
-      day: String(Number(dayFirst[1])).padStart(2, "0"),
-      year: dayFirst[3] ?? "",
-      raw: text,
-    });
+  const numericMatch = raw.match(NUMERIC_DATE_PATTERN);
+  if (numericMatch) {
+    const first = Number(numericMatch[1]);
+    const second = Number(numericMatch[2]);
+    const yearText = numericMatch[3] ?? null;
+    const calendar =
+      first > 12
+        ? makeCalendarDateDisplay(second - 1, first, yearText, raw)
+        : makeCalendarDateDisplay(first - 1, second, yearText, raw);
+    if (calendar) return calendar;
   }
 
-  const freeform = getFreeformDateParts(text);
+  const fallbackDayMatch = raw.match(/\b(\d{1,2})\b/);
+  const fallbackDay = fallbackDayMatch?.[1] ?? raw.slice(0, 3).toUpperCase();
+  const fallbackMonth = raw.slice(0, 3).toUpperCase();
+
+  let main = raw;
+  let detail: string | null = null;
+
+  const ofMatch = raw.match(/^(.+?)\s+of\s+(.+)$/i);
+  if (ofMatch) {
+    main = ofMatch[1]!.trim();
+    detail = ofMatch[2]!.trim() || null;
+  } else if (raw.includes(",")) {
+    const commaIndex = raw.indexOf(",");
+    const left = raw.slice(0, commaIndex).trim();
+    const right = raw.slice(commaIndex + 1).trim();
+    if (left) {
+      main = left;
+      detail = right || null;
+    }
+  } else {
+    const words = raw.split(/\s+/).filter(Boolean);
+    if (words.length > 2) {
+      main = words.slice(0, 2).join(" ");
+      detail = words.slice(2).join(" ");
+    }
+  }
+
   return {
-    kind: "freeform" as const,
-    month: "DATE",
-    day: getFreeformDateFallbackDay(text),
-    year: "",
-    raw: text,
-    main: freeform.main,
-    detail: freeform.detail,
+    kind: "freeform",
+    month: fallbackMonth,
+    day: fallbackDay,
+    year: null,
+    raw,
+    main,
+    detail,
   };
 }
 
-function keywordHour(text: string) {
-  const normalized = text.toLowerCase();
-  if (normalized.includes("midnight")) return 0;
-  if (normalized.includes("dawn") || normalized.includes("sunrise")) return 6;
-  if (normalized.includes("morning")) return 9;
-  if (normalized.includes("noon") || normalized.includes("midday")) return 12;
-  if (normalized.includes("afternoon")) return 15;
-  if (normalized.includes("dusk") || normalized.includes("sunset") || normalized.includes("evening")) return 18;
-  if (normalized.includes("night")) return 22;
-  return null;
-}
-
-export function getWorldTimeDisplay(time: string | null | undefined) {
-  const text = (time ?? "").trim();
-  if (!text) return { main: "--:--", suffix: "", raw: "", hour: null as number | null, minute: null as number | null };
-
-  // Try meridiem (12-hour with AM/PM) before the 24-hour pattern: a spaced time like
-  // "6:00 PM" would otherwise match the 24-hour regex on "6:00" and drop the PM suffix.
-  const meridiem = text.match(/\b(1[0-2]|0?\d)(?::([0-5]\d))?\s*([ap])\.?m?\.?\b/i);
-  if (meridiem) {
-    const displayHour = Number(meridiem[1]);
-    const minute = Number(meridiem[2] ?? "00");
-    const marker = meridiem[3]!.toLowerCase();
-    const hour = marker === "p" ? (displayHour % 12) + 12 : displayHour % 12;
+export function getWorldTimeDisplay(time: string | null | undefined): WorldTimeDisplay {
+  const raw = (time ?? "").trim();
+  if (!raw) {
     return {
-      main: `${meridiem[1]!.padStart(2, "0")}:${meridiem[2] ?? "00"}`,
-      suffix: `${meridiem[3]!.toUpperCase()}M`,
-      hour,
-      minute,
-      raw: text,
+      main: "--:--",
+      suffix: null,
+      raw: "",
+      hour: null,
+      minute: null,
     };
   }
 
-  const twentyFourHour = text.match(/\b([01]?\d|2[0-3])[:.h]([0-5]\d)\b/i);
-  if (twentyFourHour) {
-    const hour = Number(twentyFourHour[1]);
-    const minute = Number(twentyFourHour[2]);
-    return {
-      main: `${twentyFourHour[1]!.padStart(2, "0")}:${twentyFourHour[2]}`,
-      suffix: "",
-      hour,
-      minute,
-      raw: text,
-    };
+  const meridiemMatch = raw.match(MERIDIEM_TIME_PATTERN);
+  if (meridiemMatch) {
+    const hour12 = Number(meridiemMatch[1]);
+    const minute = meridiemMatch[2] !== undefined ? Number(meridiemMatch[2]) : 0;
+    if (hour12 >= 1 && hour12 <= 12 && minute >= 0 && minute <= 59) {
+      const isPm = meridiemMatch[3]!.toLowerCase().startsWith("p");
+      const hour24 = (hour12 % 12) + (isPm ? 12 : 0);
+      return {
+        main: `${hour12}:${String(minute).padStart(2, "0")}`,
+        suffix: isPm ? "PM" : "AM",
+        raw,
+        hour: hour24,
+        minute,
+      };
+    }
   }
 
-  const hour = keywordHour(text);
-  return { main: text, suffix: "", raw: text, hour, minute: hour === null ? null : 0 };
+  const clock24Match = raw.match(CLOCK_24_TIME_PATTERN);
+  if (clock24Match) {
+    const hour = Number(clock24Match[1]);
+    const minute = Number(clock24Match[2]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return {
+        main: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`,
+        suffix: null,
+        raw,
+        hour,
+        minute,
+      };
+    }
+  }
+
+  for (const [pattern, hour] of TIME_KEYWORD_HOURS) {
+    if (pattern.test(raw)) {
+      return {
+        main: raw,
+        suffix: null,
+        raw,
+        hour,
+        minute: 0,
+      };
+    }
+  }
+
+  return {
+    main: raw,
+    suffix: null,
+    raw,
+    hour: null,
+    minute: null,
+  };
 }
 
-export function getWeatherEmoji(weather: string | null | undefined) {
-  const text = (weather ?? "").toLowerCase();
-  if (text.includes("thunder") || text.includes("lightning")) return "⛈️";
-  if (text.includes("blizzard")) return "🌨️";
-  if (text.includes("heavy rain") || text.includes("downpour") || text.includes("storm")) return "🌧️";
-  if (text.includes("rain") || text.includes("drizzle") || text.includes("shower")) return "🌦️";
-  if (text.includes("hail")) return "🧊";
-  if (text.includes("snow") || text.includes("sleet") || text.includes("frost")) return "❄️";
-  if (text.includes("fog") || text.includes("mist") || text.includes("haze")) return "🌫️";
-  if (text.includes("sand") || text.includes("dust")) return "🏜️";
-  if (text.includes("ash") || text.includes("volcanic") || text.includes("smoke")) return "🌋";
-  if (text.includes("ember") || text.includes("fire") || text.includes("inferno")) return "🔥";
-  if (text.includes("wind") || text.includes("breez") || text.includes("gust")) return "💨";
-  if (text.includes("cherry") || text.includes("blossom") || text.includes("petal")) return "🌸";
-  if (text.includes("aurora") || text.includes("northern light")) return "🌌";
-  if (text.includes("cloud") || text.includes("overcast") || text.includes("grey") || text.includes("gray"))
-    return "☁️";
-  if (text.includes("clear") || text.includes("sunny") || text.includes("bright")) return "☀️";
-  if (text.includes("hot") || text.includes("swelter")) return "🥵";
-  if (text.includes("cold") || text.includes("freez")) return "🥶";
+export function getWeatherEmoji(weather: string | null | undefined): string {
+  const raw = (weather ?? "").trim();
+  if (!raw) return "🌤️";
+  for (const [pattern, emoji] of WEATHER_EMOJI_RULES) {
+    if (pattern.test(raw)) return emoji;
+  }
   return "🌤️";
 }
 
-export function parseTemperatureValue(temperature: string | null | undefined) {
-  const match = (temperature ?? "").match(/-?\d+(\.\d+)?/);
+export function parseTemperatureValue(temperature: string | null | undefined): number | null {
+  const raw = (temperature ?? "").trim().replace(/\u2212/g, "-");
+  if (!raw) return null;
+
+  const match = raw.match(/([+-]?\d+(?:\.\d+)?)\s*(?:°\s*|deg(?:rees?)?\s*)?(f(?:ahrenheit)?|c(?:elsius)?)?\b/i);
   if (!match) return null;
-  const numeric = parseFloat(match[0]!);
-  if (/(?:^|[^a-z])(?:°\s*f\b|f\b|fahrenheit\b)/i.test(temperature ?? "")) {
-    return Math.round((numeric - 32) * (5 / 9));
+
+  const numeric = Number(match[1]);
+  if (!Number.isFinite(numeric)) return null;
+
+  const unitToken = (match[2] ?? "").toLowerCase();
+  const isFahrenheit = unitToken.startsWith("f") || /\bfahrenheit\b|°\s*f\b/i.test(raw);
+  if (isFahrenheit) {
+    return Math.round(((numeric - 32) * 5) / 9);
   }
   return Math.round(numeric);
 }
 
-export function getTemperatureKeywordHint(temperature: string | null | undefined) {
-  const text = (temperature ?? "").toLowerCase();
-  if (/\b(freez|frigid|arctic|glacial|sub-?zero|blizzard)/.test(text)) return -10;
-  if (/\b(cold|chill|frost|wintry|icy|bitter|nipp)/.test(text)) return 2;
-  if (/\b(cool|brisk|crisp|refresh)/.test(text)) return 12;
-  if (/\b(mild|pleasant|comfort|temperate|fair)/.test(text)) return 20;
-  if (/\b(warm|balmy|toasty|muggy|humid|stuffy|sultry)/.test(text)) return 28;
-  if (/\b(hot|swelter|blaz|scorch|burn|heat|boil|sear|bak)/.test(text)) return 38;
+export function getTemperatureKeywordHint(temperature: string | null | undefined): number | null {
+  const raw = (temperature ?? "").trim();
+  if (!raw) return null;
+  for (const [pattern, estimate] of TEMPERATURE_KEYWORD_RULES) {
+    if (pattern.test(raw)) return estimate;
+  }
   return null;
 }
 
-export function getTemperatureColor(temperature: string | null | undefined) {
-  const parsed = parseTemperatureValue(temperature);
-  const value = parsed ?? getTemperatureKeywordHint(temperature);
-  if (value === null) return "text-rose-400/50";
-  if (value < 0) return "text-blue-400";
-  if (value < 15) return "text-sky-400";
-  if (value < 30) return "text-amber-400";
+export function getTemperatureColor(temperature: string | null | undefined): string {
+  const tempC = parseTemperatureValue(temperature) ?? getTemperatureKeywordHint(temperature);
+  if (tempC === null) return "text-rose-400/50";
+  if (tempC <= 0) return "text-blue-400";
+  if (tempC <= 12) return "text-sky-400";
+  if (tempC <= 26) return "text-amber-400";
   return "text-red-400";
 }
 
 export function getTemperatureGaugeDisplay(
   temperature: string | null | undefined,
   unit: WorldTemperatureUnit = "celsius",
-) {
-  const parsed = parseTemperatureValue(temperature);
-  const hinted = getTemperatureKeywordHint(temperature);
-  const value = parsed ?? hinted;
-  const displayValue = parsed !== null && unit === "fahrenheit" ? Math.round(parsed * (9 / 5) + 32) : parsed;
-  const unitLabel = unit === "fahrenheit" ? "F" : "C";
-  const percent =
-    value === null ? 42 : Math.max(8, Math.min(96, Math.round(((Math.max(-12, Math.min(42, value)) + 12) / 54) * 100)));
-  const color =
-    value === null
-      ? "color-mix(in srgb, var(--primary) 42%, var(--muted-foreground) 28%)"
-      : value < 0
-        ? "rgb(96 165 250)"
-        : value < 15
-          ? "rgb(56 189 248)"
-          : value < 30
-            ? "rgb(163 230 53)"
-            : "rgb(248 113 113)";
+): TemperatureGaugeDisplay {
+  const raw = (temperature ?? "").trim();
+  const parsedC = parseTemperatureValue(raw);
+  const effectiveC = parsedC ?? getTemperatureKeywordHint(raw);
 
-  return {
-    color,
-    label: displayValue !== null ? `${displayValue}°${unitLabel}` : visibleWorldText(temperature, "--"),
-    percent,
-  };
+  const percent = effectiveC === null ? 42 : Math.round(Math.max(8, Math.min(96, 8 + ((effectiveC + 12) / 54) * 88)));
+
+  let color = "#94a3b8";
+  if (effectiveC !== null) {
+    if (effectiveC <= 0) color = "#60a5fa";
+    else if (effectiveC <= 12) color = "#38bdf8";
+    else if (effectiveC <= 26) color = "#fbbf24";
+    else color = "#f87171";
+  }
+
+  let label: string;
+  if (parsedC !== null) {
+    if (unit === "fahrenheit") {
+      const displayValue = Math.round((parsedC * 9) / 5 + 32);
+      label = `${displayValue}°F`;
+    } else {
+      label = `${parsedC}°C`;
+    }
+  } else {
+    label = raw || "--";
+  }
+
+  return { color, label, percent };
 }
 
-export function getLocationPinColor(location: string | null | undefined) {
-  const text = (location ?? "").toLowerCase();
-  if (
-    /\b(sea|ocean|lake|river|pond|creek|bay|shore|beach|harbor|harbour|port|coast|marsh|swamp|waterfall|spring|well|dock|canal|dam|reef|lagoon|estuary|fjord|cove)\b/.test(
-      text,
-    )
-  ) {
-    return "text-blue-400";
-  }
-  if (
-    /\b(mountain|hill|cliff|peak|ridge|canyon|gorge|cave|cavern|mine|quarry|summit|bluff|crag|volcano|crater|mesa|plateau|ravine|boulder)\b/.test(
-      text,
-    )
-  ) {
-    return "text-amber-700";
-  }
-  if (
-    /\b(city|town|village|castle|palace|fortress|market|shop|inn|tavern|bar|pub|guild|district|quarter|bazaar|temple|church|cathedral|shrine|tower|gate|square|plaza|street|alley|arena|throne|court|capitol|capital|metro|subway)\b/.test(
-      text,
-    )
-  ) {
-    return "text-purple-400";
-  }
-  if (
-    /\b(room|hall|chamber|dungeon|cellar|basement|attic|library|study|bedroom|kitchen|office|lab|laboratory|vault|corridor|passage|cabin|hut|tent|interior|house|home|building|apartment|manor|lodge|dormitor|warehouse|prison|cell|jail)\b/.test(
-      text,
-    )
-  ) {
-    return "text-amber-300";
-  }
-  if (
-    /\b(forest|wood|grove|jungle|garden|park|field|meadow|glade|clearing|plain|prairie|steppe|savanna|farm|ranch|orchard|vineyard|glen|vale|valley|thicket|copse|heath|moor|desert|tundra|waste|wild|trail|path|road)\b/.test(
-      text,
-    )
-  ) {
-    return "text-emerald-400";
-  }
+export function getLocationPinColor(location: string | null | undefined): string {
+  const raw = (location ?? "").trim();
+  if (!raw) return "text-emerald-400";
+  if (WATER_LOCATION_PATTERN.test(raw)) return "text-blue-400";
+  if (MOUNTAIN_CAVE_LOCATION_PATTERN.test(raw)) return "text-amber-700";
+  if (CITY_INN_LOCATION_PATTERN.test(raw)) return "text-purple-400";
+  if (ROOM_INTERIOR_LOCATION_PATTERN.test(raw)) return "text-amber-300";
   return "text-emerald-400";
 }

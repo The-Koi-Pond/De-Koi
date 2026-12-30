@@ -1,11 +1,11 @@
 import type {
   CharacterStat,
   CustomTrackerField,
-  TrackerState,
   InventoryItem,
   PlayerStats,
   PresentCharacter,
   QuestProgress,
+  TrackerState,
 } from "../../../engine/contracts/types/tracker-state";
 import type { TemperatureUnit } from "../../../shared/lib/temperature-units";
 
@@ -19,16 +19,7 @@ export type WorldStatePatchField = Extract<
 
 export type WorldTemperatureUnit = TemperatureUnit;
 
-export interface TrackerStatePatchValue {
-  date: TrackerState["date"];
-  time: TrackerState["time"];
-  location: TrackerState["location"];
-  weather: TrackerState["weather"];
-  temperature: TrackerState["temperature"];
-  presentCharacters: TrackerState["presentCharacters"];
-  playerStats: TrackerState["playerStats"];
-  personaStats: TrackerState["personaStats"];
-}
+export type TrackerStatePatchValue = Pick<TrackerState, TrackerStatePatchField>;
 
 export interface TrackerStateSnapshot {
   gameState: TrackerState | null;
