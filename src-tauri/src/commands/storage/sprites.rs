@@ -1,136 +1,50 @@
-use super::images::{
-    generate_image_with_options, image_generation_options, image_prompt_override,
-    is_openai_gpt_image_model, ImageGenerationOptions, ImagePromptOverride,
+use super::connection_secrets;
+use super::images;
+use super::media_uploads::{
+    decode_image_payload, extension_for_image_mime, extension_from_filename, file_path_asset_url,
 };
-use super::shared::*;
-use super::*;
-use crate::storage_commands::media_uploads::{
-    decode_image_payload, extension_for_image_mime, file_path_asset_url,
-};
-
+use super::prompt_overrides;
+use super::shared::{required_string, string_array_from_value};
+use super::{write_managed_file_atomically, AppError, AppResult, AppState};
+use base64::{engine::general_purpose, Engine as _};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
+use marinara_core::{new_id, now_iso, now_millis};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::env;
+use std::fs;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const SPRITE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "avif", "svg"];
 const CLEANUP_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
 const MAX_SPRITE_IMAGE_DIMENSION: u32 = 8192;
 const MAX_SPRITE_IMAGE_PIXELS: u64 = 50_000_000;
 const MAX_SPRITE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
 const SPRITE_CLEANUP_RESTORE_POINTS_DIR: &str = ".cleanup-restore-points";
 const SPRITE_CLEANUP_RESTORE_POINT_LIMIT: usize = 5;
-const SPRITE_PORTRAIT_SINGLE_PROMPT_KEY: &str = "sprite.portraitSingle";
-const SPRITE_EXPRESSION_SHEET_PROMPT_KEY: &str = "sprite.expressionSheet";
-const SPRITE_FULL_BODY_SINGLE_PROMPT_KEY: &str = "sprite.fullBodySingle";
-const SPRITE_FULL_BODY_SHEET_PROMPT_KEY: &str = "sprite.fullBodySheet";
-const SPRITE_FULL_BODY_EXPRESSION_SHEET_PROMPT_KEY: &str = "sprite.fullBodyExpressionSheet";
+
+const PROMPT_KEY_PORTRAIT_SINGLE: &str = "sprite.portraitSingle";
+const PROMPT_KEY_EXPRESSION_SHEET: &str = "sprite.expressionSheet";
+const PROMPT_KEY_FULL_BODY_SINGLE: &str = "sprite.fullBodySingle";
+const PROMPT_KEY_FULL_BODY_SHEET: &str = "sprite.fullBodySheet";
+const PROMPT_KEY_FULL_BODY_EXPRESSION_SHEET: &str = "sprite.fullBodyExpressionSheet";
+
 const SPRITE_GENERATION_DEFAULT_TIMEOUT_MS: u64 = 300_000;
-const BACKGROUNDREMOVER_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+const BACKGROUNDREMOVER_DEFAULT_TIMEOUT_MS: u64 = 600_000;
 const BACKGROUNDREMOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Clone)]
-struct SpritePlan {
-    expressions: Vec<String>,
-    appearance: String,
-    cols: u32,
-    rows: u32,
-    sprite_type: String,
-    generate_individually: bool,
-    model: String,
-    prompt: String,
-    prompt_key: &'static str,
-    sheet_width: u32,
-    sheet_height: u32,
-    cell_width: u32,
-    cell_height: u32,
-}
+const MAX_CAPTURE_LOG_BYTES: usize = 16 * 1024;
+const SOLID_WHITE_STUDIO_BG_PHRASE: &str = "solid white studio background";
 
-struct SpriteCleanupOutput {
-    bytes: Vec<u8>,
-    engine: String,
-}
-
-struct SpriteCleanupRestorePoint {
-    id: String,
-    created_millis: u128,
-    path: PathBuf,
-}
-
-#[derive(Clone, Copy)]
-struct SpriteGenerationDeadline {
-    started: Instant,
-    timeout: Duration,
-}
-
-enum BackgroundRemoverProcessOutput {
-    Completed(Output),
-    TimedOut,
-}
-
-struct BackgroundRemoverFailure {
-    code: &'static str,
-    message: String,
-}
-
-struct BackgroundRemoverWorkDir {
-    path: PathBuf,
-}
-
-impl BackgroundRemoverWorkDir {
-    fn create() -> std::io::Result<Self> {
-        let path = backgroundremover_temp_root().join(format!(
-            "marinara-bgrem-{}-{}",
-            now_millis(),
-            new_id()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for BackgroundRemoverWorkDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct BackgroundRemoverCaptureDir {
-    path: PathBuf,
-}
-
-impl BackgroundRemoverCaptureDir {
-    fn create() -> std::io::Result<Self> {
-        let path = backgroundremover_temp_root().join(format!(
-            "marinara-bgrem-output-{}-{}",
-            now_millis(),
-            new_id()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for BackgroundRemoverCaptureDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SpriteOwnerKind {
     Character,
     Persona,
@@ -139,17 +53,9 @@ pub(crate) enum SpriteOwnerKind {
 impl SpriteOwnerKind {
     fn from_request(value: Option<&str>) -> AppResult<Self> {
         match value.map(str::trim) {
-            None => Ok(Self::Character),
-            Some("character") => Ok(Self::Character),
+            None | Some("character") => Ok(Self::Character),
             Some("persona") => Ok(Self::Persona),
             _ => Err(AppError::invalid_input("Invalid sprite owner type")),
-        }
-    }
-
-    fn owner_label(self) -> &'static str {
-        match self {
-            Self::Character => "character ID",
-            Self::Persona => "persona ID",
         }
     }
 
@@ -159,40 +65,230 @@ impl SpriteOwnerKind {
             Self::Persona => "persona",
         }
     }
+
+    fn invalid_id_message(self) -> &'static str {
+        match self {
+            Self::Character => "Invalid character id",
+            Self::Persona => "Invalid persona id",
+        }
+    }
 }
 
-#[derive(Clone)]
-struct BackgroundRemoverCommand {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CleanupEngineChoice {
+    Auto,
+    BackgroundRemover,
+    Builtin,
+}
+
+impl CleanupEngineChoice {
+    fn from_request(raw: Option<&str>) -> AppResult<Self> {
+        match raw.map(str::trim).filter(|v| !v.is_empty()) {
+            None | Some("auto") => Ok(Self::Auto),
+            Some("backgroundremover") => Ok(Self::BackgroundRemover),
+            Some("builtin") => Ok(Self::Builtin),
+            _ => Err(AppError::invalid_input("Invalid sprite cleanup engine")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::BackgroundRemover => "backgroundremover",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BackgroundRemoverRuntime {
     command: PathBuf,
     args_prefix: Vec<String>,
-    label: String,
     source: &'static str,
 }
 
+#[derive(Clone, Debug)]
+struct BackgroundRemoverStatus {
+    runtime: Option<BackgroundRemoverRuntime>,
+    runtime_dir: PathBuf,
+    reason: Option<String>,
+}
+
+impl BackgroundRemoverStatus {
+    fn background_remover_json(&self) -> Value {
+        let installed = self.runtime.is_some();
+        let command = self
+            .runtime
+            .as_ref()
+            .map(|rt| Value::String(rt.command.to_string_lossy().to_string()))
+            .unwrap_or(Value::Null);
+        let source = self
+            .runtime
+            .as_ref()
+            .map(|rt| Value::String(rt.source.to_string()))
+            .unwrap_or(Value::Null);
+        json!({
+            "engine": "backgroundremover",
+            "installed": installed,
+            "command": command,
+            "source": source,
+            "runtimeDir": self.runtime_dir.to_string_lossy(),
+            "reason": self.reason,
+        })
+    }
+
+    fn cleanup_engine_json(&self) -> Value {
+        if let Some(rt) = &self.runtime {
+            json!({
+                "engine": "backgroundremover",
+                "installed": true,
+                "command": rt.command.to_string_lossy(),
+                "source": rt.source,
+                "runtimeDir": self.runtime_dir.to_string_lossy(),
+                "reason": Value::Null,
+            })
+        } else {
+            json!({
+                "engine": "builtin",
+                "installed": true,
+                "command": Value::Null,
+                "source": "builtin",
+                "runtimeDir": self.runtime_dir.to_string_lossy(),
+                "reason": Value::Null,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestorePointEntry {
+    expression: String,
+    original_filename: String,
+    cleaned_filename: String,
+    #[serde(default)]
+    cleaned_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestorePointManifest {
+    id: String,
+    created_at: String,
+    entries: Vec<RestorePointEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct SpritePlan {
+    cols: usize,
+    rows: usize,
+    sprite_type: String,
+    full_body_expression_mode: bool,
+    single_portrait: bool,
+    generate_individually: bool,
+    expressions: Vec<String>,
+    sheet_width: u64,
+    sheet_height: u64,
+    cell_width: u64,
+    cell_height: u64,
+    model: String,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledSpriteItem {
+    id: String,
+    title: String,
+    prompt: String,
+    negative_prompt: Option<String>,
+    width: u64,
+    height: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpriteGenerationDeadline {
+    deadline: Instant,
+    total_timeout_ms: u64,
+}
+
+impl SpriteGenerationDeadline {
+    fn start(multiplier: usize) -> Self {
+        let base_ms = sprite_generation_timeout_ms();
+        let total_timeout_ms = base_ms.saturating_mul(multiplier.max(1) as u64);
+        Self {
+            deadline: Instant::now() + Duration::from_millis(total_timeout_ms),
+            total_timeout_ms,
+        }
+    }
+
+    fn remaining(&self) -> AppResult<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(self.timeout_error());
+        }
+        Ok(self.deadline.saturating_duration_since(now))
+    }
+
+    fn timeout_error(&self) -> AppError {
+        AppError::new(
+            "sprite_generation_timeout",
+            format!(
+                "Sprite generation timed out after {} ms",
+                self.total_timeout_ms
+            ),
+        )
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> AppResult<Self> {
+        let path = env::temp_dir().join(format!("{prefix}-{}-{}", now_millis(), new_id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+// ============================================================================
+// Public (crate) API
+// ============================================================================
+
 pub(crate) fn sprite_capabilities(state: &AppState) -> AppResult<Value> {
-    let cleanup_engine = cleanup_engine_status(state);
-    let background_remover = background_remover_status(state);
+    let status = resolve_background_remover_status(state);
     Ok(json!({
         "imageProcessingAvailable": true,
         "spriteGenerationAvailable": true,
         "backgroundRemovalAvailable": true,
         "reason": Value::Null,
-        "cleanupEngine": cleanup_engine,
-        "backgroundRemover": background_remover
+        "cleanupEngine": status.cleanup_engine_json(),
+        "backgroundRemover": status.background_remover_json(),
     }))
 }
 
 pub(crate) fn sprite_cleanup_status(state: &AppState) -> AppResult<Value> {
-    let cleanup_engine = cleanup_engine_status(state);
-    let background_remover = background_remover_status(state);
+    let status = resolve_background_remover_status(state);
+    let cleanup_engine = status.cleanup_engine_json();
+    let background_remover = status.background_remover_json();
     Ok(json!({
         "available": true,
-        "engine": cleanup_engine.get("engine").cloned().unwrap_or_else(|| json!("auto")),
-        "installed": cleanup_engine.get("installed").and_then(Value::as_bool).unwrap_or(true),
-        "source": cleanup_engine.get("source").cloned().unwrap_or(Value::Null),
+        "engine": cleanup_engine.get("engine").cloned().unwrap_or_else(|| json!("builtin")),
+        "installed": cleanup_engine.get("installed").cloned().unwrap_or(Value::Bool(true)),
+        "source": cleanup_engine.get("source").cloned().unwrap_or_else(|| json!("builtin")),
         "reason": cleanup_engine.get("reason").cloned().unwrap_or(Value::Null),
         "cleanupEngine": cleanup_engine,
-        "backgroundRemover": background_remover
+        "backgroundRemover": background_remover,
     }))
 }
 
@@ -200,274 +296,214 @@ pub(crate) async fn generate_sprite_sheet_preview(
     state: &AppState,
     body: Value,
 ) -> AppResult<Value> {
-    validate_sprite_generation_body(state, &body)?;
-    let connection_id = required_string(&body, "connectionId")?;
-    let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    let plan = build_sprite_plan(&body, Some(&connection));
-    let image_options = image_generation_options(&body);
-    if plan.should_generate_individually() {
-        let items = plan
-            .expressions
-            .iter()
-            .map(|expression| {
-                let prompt_id =
-                    sprite_prompt_review_id("expression", &plan.sprite_type, expression);
-                let prompt_override = image_prompt_override(&body, &prompt_id);
-                let prompt = prompt_override
-                    .as_ref()
-                    .map(|item| item.prompt.clone())
-                    .unwrap_or_else(|| {
-                        let default_prompt = single_sprite_prompt(
-                            &plan.sprite_type,
-                            &plan.appearance,
-                            expression,
-                            &body,
-                            &plan.model,
-                        );
-                        registered_sprite_prompt(
-                            state,
-                            SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                            default_prompt,
-                            &plan,
-                            Some(expression),
-                        )
-                    });
-                let negative_prompt =
-                    negative_prompt_for_review_item(&image_options, prompt_override.as_ref());
-                json!({
-                    "id": prompt_id,
-                    "kind": "sprite",
-                    "title": format!("Expression: {}", expression.replace('_', " ")),
-                    "prompt": prompt,
-                    "negativePrompt": negative_prompt,
-                    "width": 1024,
-                    "height": 1024
-                })
-            })
-            .collect::<Vec<_>>();
-        return Ok(json!({ "items": items }));
-    }
-    let prompt_id = sprite_prompt_review_id(
-        "sheet",
-        &plan.sprite_type,
-        &format!("{}x{}-{}", plan.cols, plan.rows, plan.expressions.join(",")),
-    );
-    let prompt_override = image_prompt_override(&body, &prompt_id);
-    let prompt = prompt_override
-        .as_ref()
-        .map(|item| item.prompt.clone())
-        .unwrap_or_else(|| {
-            registered_sprite_prompt(state, plan.prompt_key, plan.prompt.clone(), &plan, None)
-        });
-    let prompt = sprite_sheet_layout_prompt(prompt, &plan);
-    let negative_prompt = sprite_sheet_layout_negative_prompt(
-        negative_prompt_for_review_item(&image_options, prompt_override.as_ref()),
-        &plan,
-    );
+    let (connection, appearance, plan) = prepare_sprite_generation(state, &body)?;
+    let _ = connection;
+    let items = compile_sprite_items(state, &body, &appearance, &plan);
     Ok(json!({
-        "items": [{
-            "id": prompt_id,
-            "kind": "sprite",
-            "title": if plan.sprite_type == "full-body" {
-                format!("Full-body sprites: {}x{}", plan.cols, plan.rows)
-            } else {
-                format!("Expression sprites: {}x{}", plan.cols, plan.rows)
-            },
-            "prompt": prompt,
-            "negativePrompt": negative_prompt,
-            "width": plan.sheet_width,
-            "height": plan.sheet_height
-        }]
+        "items": items.into_iter().map(|item| {
+            json!({
+                "id": item.id,
+                "kind": "sprite",
+                "title": item.title,
+                "prompt": item.prompt,
+                "negativePrompt": item.negative_prompt,
+                "width": item.width,
+                "height": item.height,
+            })
+        }).collect::<Vec<_>>()
     }))
 }
 
 pub(crate) async fn generate_sprite_sheet(state: &AppState, body: Value) -> AppResult<Value> {
-    let timeout = sprite_generation_timeout_for_request(state, &body)
-        .unwrap_or_else(|_| sprite_generation_timeout());
-    let deadline = SpriteGenerationDeadline::new(timeout);
-    match tokio::time::timeout(
-        deadline.remaining()?,
-        generate_sprite_sheet_inner(state, body, deadline),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(sprite_generation_timeout_error(timeout)),
-    }
-}
+    let (connection, appearance, plan) = prepare_sprite_generation(state, &body)?;
+    let items = compile_sprite_items(state, &body, &appearance, &plan);
 
-async fn generate_sprite_sheet_inner(
-    state: &AppState,
-    body: Value,
-    deadline: SpriteGenerationDeadline,
-) -> AppResult<Value> {
-    validate_sprite_generation_body(state, &body)?;
-    let connection_id = required_string(&body, "connectionId")?;
-    let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    let image_options = image_generation_options(&body);
-    let plan = build_sprite_plan(&body, Some(&connection));
-    let reference_note = if image_options.reference_images.is_empty() {
-        ""
-    } else {
-        " Use the provided reference image(s) to preserve face, hair, body, outfit, colors, and distinctive features."
-    };
+    let no_background = body
+        .get("noBackground")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cleanup_strength = parse_cleanup_strength(&body);
+    let cleanup_engine =
+        CleanupEngineChoice::from_request(body.get("engine").and_then(Value::as_str))?;
+    let base_options = images::image_generation_options(&body);
+    let is_gpt_image_2 = is_gpt_image_2_model(&plan.model);
 
-    if plan.should_generate_individually() {
+    if plan.generate_individually {
+        let deadline = SpriteGenerationDeadline::start(plan.expressions.len().max(1));
         let mut cells = Vec::new();
-        let mut failed = Vec::new();
-        for expression in &plan.expressions {
-            let prompt_id = sprite_prompt_review_id("expression", &plan.sprite_type, expression);
-            let prompt_override = image_prompt_override(&body, &prompt_id);
-            let prompt = prompt_override
-                .as_ref()
-                .map(|item| item.prompt.clone())
-                .unwrap_or_else(|| {
-                    let default_prompt = single_sprite_prompt(
-                        &plan.sprite_type,
-                        &plan.appearance,
-                        expression,
-                        &body,
-                        &plan.model,
-                    );
-                    registered_sprite_prompt(
-                        state,
-                        SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                        default_prompt,
-                        &plan,
-                        Some(expression),
-                    )
-                });
-            let request_options =
-                image_options_for_prompt_override(&image_options, prompt_override.as_ref());
-            match generate_image_with_options(
-                &connection,
-                &format!("{prompt}{reference_note}"),
-                1024,
-                1024,
-                request_options,
-            )
-            .await
-            {
-                Ok((base64, _mime_type)) => {
-                    let base64 = if body
-                        .get("noBackground")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        general_purpose::STANDARD.encode(
-                            cleanup_image_base64_for_generation(
-                                state,
-                                base64,
-                                cleanup_strength(&body),
-                                cleanup_engine(&body),
-                                deadline,
-                            )
-                            .await?
-                            .bytes,
-                        )
-                    } else {
-                        base64
-                    };
-                    cells.push(json!({ "expression": expression, "base64": base64 }));
-                }
-                Err(error) => {
-                    failed.push(json!({ "expression": expression, "error": error.message }))
-                }
+        let mut failed_expressions = Vec::new();
+
+        for (expression, item) in plan.expressions.iter().zip(items.iter()) {
+            let remaining = deadline.remaining()?;
+            let mut options = base_options.clone();
+            options.negative_prompt = item.negative_prompt.clone();
+            if is_gpt_image_2 {
+                options.transparent_background = false;
             }
+            let generated = tokio::time::timeout(
+                remaining,
+                images::generate_image_with_options(
+                    &connection,
+                    &item.prompt,
+                    item.width,
+                    item.height,
+                    options,
+                ),
+            )
+            .await;
+
+            let (raw_base64, _mime) = match generated {
+                Err(_) => return Err(deadline.timeout_error()),
+                Ok(Err(error)) => {
+                    failed_expressions.push(json!({
+                        "expression": expression,
+                        "error": error.message,
+                    }));
+                    continue;
+                }
+                Ok(Ok(result)) => result,
+            };
+
+            let final_base64 = if no_background {
+                let bytes = decode_raw_or_data_url_image(&raw_base64)?;
+                let remaining = deadline.remaining()?;
+                let (cleaned, _) = run_cleanup_with_deadline(
+                    state,
+                    &bytes,
+                    cleanup_strength,
+                    cleanup_engine,
+                    Some(remaining),
+                )?;
+                general_purpose::STANDARD.encode(cleaned)
+            } else {
+                raw_base64
+            };
+
+            cells.push(json!({
+                "expression": expression,
+                "base64": final_base64,
+            }));
         }
+
         if cells.is_empty() {
             return Err(AppError::new(
                 "sprite_generation_failed",
                 "All expression generations failed",
             ));
         }
+
         return Ok(json!({
             "sheetBase64": "",
             "cells": cells,
-            "failedExpressions": failed
+            "failedExpressions": failed_expressions,
         }));
     }
 
-    let prompt_id = sprite_prompt_review_id(
-        "sheet",
-        &plan.sprite_type,
-        &format!("{}x{}-{}", plan.cols, plan.rows, plan.expressions.join(",")),
-    );
-    let prompt_override = image_prompt_override(&body, &prompt_id);
-    let prompt = prompt_override
-        .as_ref()
-        .map(|item| item.prompt.clone())
-        .unwrap_or_else(|| {
-            registered_sprite_prompt(state, plan.prompt_key, plan.prompt.clone(), &plan, None)
-        });
-    let request_options =
-        image_options_for_prompt_override(&image_options, prompt_override.as_ref());
-    let prompt = sprite_sheet_layout_prompt(prompt, &plan);
-    let request_options = sprite_sheet_layout_options(request_options, &plan);
-    let (sheet_base64, _mime_type) = generate_image_with_options(
-        &connection,
-        &format!("{prompt}{reference_note}"),
-        plan.sheet_width as u64,
-        plan.sheet_height as u64,
-        request_options,
+    let deadline = SpriteGenerationDeadline::start(1);
+    let item = items
+        .first()
+        .ok_or_else(|| AppError::invalid_input("At least one expression is required"))?;
+    let mut options = base_options;
+    options.negative_prompt = item.negative_prompt.clone();
+    if is_gpt_image_2 {
+        options.transparent_background = false;
+    }
+
+    let remaining = deadline.remaining()?;
+    let (raw_sheet_base64, _mime) = match tokio::time::timeout(
+        remaining,
+        images::generate_image_with_options(
+            &connection,
+            &item.prompt,
+            item.width,
+            item.height,
+            options,
+        ),
     )
-    .await?;
-    let sheet_base64 = if body
-        .get("noBackground")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    .await
     {
-        general_purpose::STANDARD.encode(
-            cleanup_image_base64_for_generation(
-                state,
-                sheet_base64,
-                cleanup_strength(&body),
-                cleanup_engine(&body),
-                deadline,
-            )
-            .await?
-            .bytes,
-        )
-    } else {
-        sheet_base64
+        Err(_) => return Err(deadline.timeout_error()),
+        Ok(result) => result?,
     };
-    let cells = slice_sprite_sheet(&sheet_base64, &plan)?;
-    Ok(json!({ "sheetBase64": sheet_base64, "cells": cells }))
+
+    let mut sheet_bytes = decode_raw_or_data_url_image(&raw_sheet_base64)?;
+    if no_background {
+        let remaining = deadline.remaining()?;
+        let (cleaned, _) = run_cleanup_with_deadline(
+            state,
+            &sheet_bytes,
+            cleanup_strength,
+            cleanup_engine,
+            Some(remaining),
+        )?;
+        sheet_bytes = cleaned;
+    }
+
+    let sheet_image = decode_sprite_image(&sheet_bytes)?;
+    let sheet_png_bytes = if no_background {
+        sheet_bytes
+    } else {
+        encode_dynamic_image_png(&sheet_image)?
+    };
+    let sheet_base64 = general_purpose::STANDARD.encode(&sheet_png_bytes);
+
+    let cells = slice_sheet_cells(&sheet_image, plan.cols, plan.rows, &plan.expressions)?;
+
+    Ok(json!({
+        "sheetBase64": sheet_base64,
+        "cells": cells,
+    }))
 }
 
 pub(crate) fn cleanup_generated_sprites(state: &AppState, body: Value) -> AppResult<Value> {
-    let cells = body
+    let raw_cells = body
         .get("cells")
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty())
-        .ok_or_else(|| AppError::invalid_input("At least one cell is required"))?;
-    let strength = cleanup_strength(&body);
-    let requested_engine = cleanup_engine(&body);
-    let mut processed = Vec::new();
+        .ok_or_else(|| AppError::invalid_input("At least one sprite cell is required"))?;
+    let cleanup_strength = parse_cleanup_strength(&body);
+    let requested_engine =
+        CleanupEngineChoice::from_request(body.get("engine").and_then(Value::as_str))?;
+
+    let mut cleaned_cells = Vec::with_capacity(raw_cells.len());
+    let mut external_cleanup_processed = 0usize;
     let mut background_remover_processed = 0usize;
     let mut builtin_processed = 0usize;
-    for cell in cells {
-        let expression = cell.get("expression").and_then(Value::as_str).unwrap_or("");
-        let base64 = cell.get("base64").and_then(Value::as_str).ok_or_else(|| {
-            AppError::invalid_input(format!("Invalid base64 image for expression: {expression}"))
-        })?;
-        let cleaned = cleanup_image_base64(state, base64, strength, &requested_engine)?;
-        if cleaned.engine == "backgroundremover" {
+
+    for cell in raw_cells {
+        let expression = cell
+            .get("expression")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AppError::invalid_input("Sprite cell expression is required"))?;
+        let raw_base64 = cell
+            .get("base64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AppError::invalid_input("Sprite cell image data is required"))?;
+        let (_mime, bytes) = decode_image_payload(raw_base64, "base64")?;
+        let (cleaned_bytes, used_external) =
+            run_cleanup_with_deadline(state, &bytes, cleanup_strength, requested_engine, None)?;
+        if used_external {
+            external_cleanup_processed += 1;
             background_remover_processed += 1;
         } else {
             builtin_processed += 1;
         }
-        processed.push(json!({
+        cleaned_cells.push(json!({
             "expression": expression,
-            "base64": general_purpose::STANDARD.encode(cleaned.bytes)
+            "base64": general_purpose::STANDARD.encode(cleaned_bytes),
         }));
     }
+
     Ok(json!({
-        "cells": processed,
-        "engine": requested_engine,
-        "externalCleanupProcessed": background_remover_processed,
+        "cells": cleaned_cells,
+        "engine": requested_engine.as_str(),
+        "externalCleanupProcessed": external_cleanup_processed,
         "backgroundRemoverProcessed": background_remover_processed,
-        "builtinProcessed": builtin_processed
+        "builtinProcessed": builtin_processed,
     }))
 }
 
@@ -477,9 +513,19 @@ pub(crate) fn list_sprites(
     owner_type: Option<&str>,
 ) -> AppResult<Value> {
     let owner_kind = SpriteOwnerKind::from_request(owner_type)?;
-    let dir = sprites_dir(state, owner_kind, character_id)?;
+    let dir = resolve_owner_sprite_dir(state, owner_kind, character_id)?;
     fs::create_dir_all(&dir)?;
-    list_sprites_for_dir(&dir, owner_kind, character_id)
+    Ok(Value::Array(list_sprite_items(
+        &dir,
+        character_id,
+        owner_kind,
+    )?))
+}
+
+struct StagedRestorePoint {
+    id: String,
+    dir: PathBuf,
+    originals: Vec<(String, String)>,
 }
 
 pub(crate) fn upload_sprite(
@@ -489,162 +535,127 @@ pub(crate) fn upload_sprite(
     owner_type: Option<&str>,
 ) -> AppResult<Value> {
     let owner_kind = SpriteOwnerKind::from_request(owner_type)?;
-    let dir = sprites_dir(state, owner_kind, character_id)?;
-    let expression = body
-        .get("expression")
-        .and_then(Value::as_str)
-        .map(normalize_sprite_expression)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::invalid_input("Expression label is required"))?;
-    let raw_expression = body.get("expression").and_then(Value::as_str).unwrap_or("");
-    let image = body
-        .get("image")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::invalid_input("No image data provided"))?;
-    let (bytes, ext) = decode_image_value(image)?;
+    let dir = resolve_owner_sprite_dir(state, owner_kind, character_id)?;
     fs::create_dir_all(&dir)?;
-    let output_filename = format!("{expression}.{ext}");
-    let path = dir.join(&output_filename);
-    // The saved-sprite editors ask for a restore point, so an edit can be undone like a cleanup.
-    let restore_point = if body.get("keepRestorePoint").and_then(Value::as_bool) == Some(true) {
-        stage_upload_restore_point(&dir, raw_expression, &expression, &output_filename)?
-    } else {
-        None
-    };
-    let saved = write_managed_file_atomically(&path, &bytes).and_then(|()| {
-        remove_replaced_sprite_files(&dir, raw_expression, &expression, &[path.as_path()])
-    });
-    if let Err(error) = saved {
-        if let Some((restore_point_dir, _, _)) = &restore_point {
-            let _ = fs::remove_dir_all(restore_point_dir);
+
+    let raw_expression = required_string(&body, "expression")?.trim();
+    let normalized_expression = normalize_expression(raw_expression);
+    if normalized_expression.is_empty() {
+        return Err(AppError::invalid_input("expression is required"));
+    }
+
+    let image = required_string(&body, "image")?;
+    let (mime, bytes) = decode_image_payload(image, "image")?;
+    let ext = resolve_upload_extension(&mime, body.get("filename").and_then(Value::as_str));
+    let target_filename = format!("{normalized_expression}.{ext}");
+    let target_path = dir.join(&target_filename);
+
+    let keep_restore_point = body
+        .get("keepRestorePoint")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let replaced_files = find_matching_sprite_files(&dir, raw_expression, &normalized_expression)?;
+    let mut staged_restore_point: Option<StagedRestorePoint> = None;
+
+    if keep_restore_point && !replaced_files.is_empty() {
+        let restore_point_id = format!("{}-{}", now_millis(), new_id());
+        let restore_dir = dir
+            .join(SPRITE_CLEANUP_RESTORE_POINTS_DIR)
+            .join(&restore_point_id);
+        fs::create_dir_all(&restore_dir)?;
+        let mut staged_originals = Vec::new();
+        for old_path in &replaced_files {
+            let Some(original_filename) = old_path.file_name().and_then(|v| v.to_str()) else {
+                continue;
+            };
+            let stem = old_path
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .unwrap_or(normalized_expression.as_str())
+                .to_string();
+            if let Err(error) = fs::copy(old_path, restore_dir.join(original_filename)) {
+                let _ = fs::remove_dir_all(&restore_dir);
+                return Err(error.into());
+            }
+            staged_originals.push((stem, original_filename.to_string()));
+        }
+        staged_restore_point = Some(StagedRestorePoint {
+            id: restore_point_id,
+            dir: restore_dir,
+            originals: staged_originals,
+        });
+    }
+
+    if let Err(error) = write_managed_file_atomically(&target_path, &bytes) {
+        if let Some(staged) = staged_restore_point {
+            let _ = fs::remove_dir_all(&staged.dir);
         }
         return Err(error);
     }
-    let mut info = sprite_info_from_path(&path, owner_kind, character_id)?;
-    if let Some((restore_point_dir, restore_point_id, entries)) = restore_point {
-        let entries = entries
-            .into_iter()
-            .map(|mut entry| {
-                entry["cleanedSha256"] = json!(sha256_hex(&bytes));
-                entry
-            })
-            .collect::<Vec<_>>();
-        write_restore_point_manifest(&restore_point_dir, &restore_point_id, entries)?;
-        prune_sprite_cleanup_restore_points(
-            &dir,
-            SPRITE_CLEANUP_RESTORE_POINT_LIMIT,
-            Some(restore_point_id.as_str()),
-        );
-        if let Some(object) = info.as_object_mut() {
-            object.insert("restorePointId".to_string(), json!(restore_point_id));
-        }
-    }
-    Ok(info)
-}
 
-/// Copies the files a save under `expression` will replace into a new restore point, in the same layout as a
-/// cleanup's, so `restore_sprite_cleanup_point` can put them back. None when nothing is replaced (a new sprite).
-fn stage_upload_restore_point(
-    dir: &Path,
-    raw_expression: &str,
-    expression: &str,
-    output_filename: &str,
-) -> AppResult<Option<(PathBuf, String, Vec<Value>)>> {
-    let raw_expression = raw_expression.trim();
-    let replaced = sprite_file_paths(dir)?
-        .into_iter()
-        .filter(|path| {
-            let stem = expression_from_path(path);
-            stem == expression || (!raw_expression.is_empty() && stem == raw_expression)
-        })
-        .collect::<Vec<_>>();
-    if replaced.is_empty() {
-        return Ok(None);
-    }
-    let restore_point_id = format!("{}-{}", now_millis(), new_id());
-    let restore_point_dir = sprite_cleanup_restore_points_dir(dir).join(&restore_point_id);
-    fs::create_dir_all(&restore_point_dir)?;
-    let mut entries = Vec::new();
-    for path in replaced {
-        let filename = file_name(&path)?;
-        if let Err(error) = fs::copy(&path, restore_point_dir.join(&filename)) {
-            let _ = fs::remove_dir_all(&restore_point_dir);
-            return Err(error.into());
-        }
-        entries.push(json!({
-            "expression": expression_from_path(&path),
-            "originalFilename": filename,
-            "cleanedFilename": output_filename,
-            "restorePointFilename": filename
-        }));
-    }
-    Ok(Some((restore_point_dir, restore_point_id, entries)))
-}
-
-fn write_restore_point_manifest(
-    restore_point_dir: &Path,
-    id: &str,
-    entries: Vec<Value>,
-) -> AppResult<()> {
-    let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "id": id,
-        "createdAt": now_iso(),
-        "entries": entries
-    }))?;
-    write_managed_file_atomically(&restore_point_dir.join("manifest.json"), &manifest_bytes)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// A saved sprite has one file. After a save under `expression`, remove the files it replaces: the same name with
-/// another extension (`happy.jpg` when `happy.png` is saved), and the file the caller named before the name rule
-/// changed it (`Very Happy.png` when the editor saves it as `very_happy.png`). Files in `keep` (everything this save
-/// wrote) always stay.
-fn remove_replaced_sprite_files(
-    dir: &Path,
-    raw_expression: &str,
-    expression: &str,
-    keep: &[&Path],
-) -> AppResult<()> {
-    let raw_expression = raw_expression.trim();
-    for path in sprite_file_paths(dir)? {
-        let stem = expression_from_path(&path);
-        if stem != expression && (raw_expression.is_empty() || stem != raw_expression) {
+    for old_path in &replaced_files {
+        if same_file::is_same_file(old_path, &target_path).unwrap_or(false) {
             continue;
         }
-        // On a case-insensitive disk `Happy.png` and `happy.png` are the same file.
-        if keep_file(&path, keep)? {
-            continue;
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
+        if let Err(error) = fs::remove_file(old_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(AppError::new(
                     "sprite_old_file_not_removed",
                     format!(
-                        "Saved {expression} but couldn't remove its old file {}: {error}",
-                        file_name(&path)?
+                        "Saved new sprite, but could not remove replaced file {}: {error}",
+                        old_path.display()
                     ),
                 ));
             }
         }
     }
-    Ok(())
-}
 
-fn keep_file(path: &Path, keep: &[&Path]) -> AppResult<bool> {
-    for kept in keep {
-        if same_file::is_same_file(path, kept)? {
-            return Ok(true);
+    let mut sprite_item = build_sprite_item(&target_path, character_id, owner_kind)?;
+
+    if let Some(staged) = staged_restore_point {
+        let restore_point_id = staged.id;
+        let restore_dir = staged.dir;
+        let staged_originals = staged.originals;
+        let cleaned_sha256 = sha256_hex(&bytes);
+        let manifest = RestorePointManifest {
+            id: restore_point_id.clone(),
+            created_at: now_iso(),
+            entries: staged_originals
+                .into_iter()
+                .map(|(expression, original_filename)| RestorePointEntry {
+                    expression,
+                    original_filename,
+                    cleaned_filename: target_filename.clone(),
+                    cleaned_sha256: Some(cleaned_sha256.clone()),
+                })
+                .collect(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| AppError::new("sprite_manifest_error", error.to_string()))?;
+        write_managed_file_atomically(&restore_dir.join("manifest.json"), &manifest_bytes)?;
+        prune_restore_points(&dir, Some(&restore_point_id))?;
+        if let Some(object) = sprite_item.as_object_mut() {
+            object.insert(
+                "restorePointId".to_string(),
+                Value::String(restore_point_id),
+            );
         }
     }
-    Ok(false)
+
+    Ok(sprite_item)
+}
+
+struct PreparedBatchUpload {
+    raw_expression: String,
+    normalized_expression: String,
+    target_path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+struct BatchRollbackEntry {
+    path: PathBuf,
+    previous_bytes: Option<Vec<u8>>,
 }
 
 pub(crate) fn upload_sprites(
@@ -653,108 +664,205 @@ pub(crate) fn upload_sprites(
     body: Value,
     owner_type: Option<&str>,
 ) -> AppResult<Value> {
+    upload_sprites_inner(
+        state,
+        character_id,
+        body,
+        owner_type,
+        write_managed_file_atomically,
+    )
+}
+
+fn upload_sprites_inner<W>(
+    state: &AppState,
+    character_id: &str,
+    body: Value,
+    owner_type: Option<&str>,
+    mut writer: W,
+) -> AppResult<Value>
+where
+    W: FnMut(&Path, &[u8]) -> AppResult<()>,
+{
     let owner_kind = SpriteOwnerKind::from_request(owner_type)?;
-    let dir = sprites_dir(state, owner_kind, character_id)?;
-    let uploads = body
+    let dir = resolve_owner_sprite_dir(state, owner_kind, character_id)?;
+    fs::create_dir_all(&dir)?;
+
+    let raw_items = body
         .get("sprites")
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty())
         .ok_or_else(|| AppError::invalid_input("At least one sprite is required"))?;
-    fs::create_dir_all(&dir)?;
-    let mut prepared = Vec::new();
+
+    let mut prepared = Vec::with_capacity(raw_items.len());
     let mut failed = Vec::new();
 
-    for item in uploads {
-        let raw_expression = item.get("expression").and_then(Value::as_str).unwrap_or("");
-        let expression = normalize_sprite_expression(raw_expression);
-        if expression.is_empty() {
-            failed.push(json!({
-                "expression": raw_expression,
-                "error": "Expression label is required"
-            }));
+    for item in raw_items {
+        let raw_expression = item
+            .get("expression")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let filename_hint = item
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+
+        let normalized_expression = normalize_expression(raw_expression);
+        if raw_expression.is_empty() || normalized_expression.is_empty() {
+            let mut failure = Map::new();
+            failure.insert(
+                "expression".to_string(),
+                Value::String(raw_expression.to_string()),
+            );
+            if let Some(filename) = filename_hint {
+                failure.insert("filename".to_string(), Value::String(filename.to_string()));
+            }
+            failure.insert(
+                "error".to_string(),
+                Value::String("expression is required".to_string()),
+            );
+            failed.push(Value::Object(failure));
             continue;
         }
-        let Some(image) = item.get("image").and_then(Value::as_str) else {
-            failed.push(json!({
-                "expression": expression,
-                "error": "No image data provided"
-            }));
+
+        let Some(image) = item
+            .get("image")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+        else {
+            let mut failure = Map::new();
+            failure.insert(
+                "expression".to_string(),
+                Value::String(raw_expression.to_string()),
+            );
+            if let Some(filename) = filename_hint {
+                failure.insert("filename".to_string(), Value::String(filename.to_string()));
+            }
+            failure.insert(
+                "error".to_string(),
+                Value::String("image is required".to_string()),
+            );
+            failed.push(Value::Object(failure));
             continue;
         };
-        let (bytes, ext) = match decode_image_value(image) {
-            Ok(value) => value,
+
+        let (mime, bytes) = match decode_image_payload(image, "image") {
+            Ok(decoded) => decoded,
             Err(error) => {
-                failed.push(json!({
-                    "expression": expression,
-                    "error": error.message
-                }));
+                let mut failure = Map::new();
+                failure.insert(
+                    "expression".to_string(),
+                    Value::String(raw_expression.to_string()),
+                );
+                if let Some(filename) = filename_hint {
+                    failure.insert("filename".to_string(), Value::String(filename.to_string()));
+                }
+                failure.insert("error".to_string(), Value::String(error.message));
+                failed.push(Value::Object(failure));
                 continue;
             }
         };
-        let filename = format!("{expression}.{ext}");
-        let path = dir.join(&filename);
-        prepared.push((raw_expression, expression, filename, path, bytes));
+
+        let ext = resolve_upload_extension(&mime, filename_hint);
+        let target_path = dir.join(format!("{normalized_expression}.{ext}"));
+        prepared.push(PreparedBatchUpload {
+            raw_expression: raw_expression.to_string(),
+            normalized_expression,
+            target_path,
+            bytes,
+        });
     }
 
     if !failed.is_empty() {
         return Ok(json!({
             "imported": 0,
             "failed": failed,
-            "sprites": list_sprites_for_dir(&dir, owner_kind, character_id)?
+            "sprites": list_sprite_items(&dir, character_id, owner_kind)?,
         }));
     }
 
-    let mut written: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for (_raw_expression, _expression, filename, path, bytes) in &prepared {
-        let previous = if path.exists() {
-            Some(fs::read(path)?)
-        } else {
-            None
-        };
-        if let Err(error) = write_managed_file_atomically(path, bytes) {
+    let mut rollback_entries: Vec<BatchRollbackEntry> = Vec::new();
+    let mut written_paths: Vec<PathBuf> = Vec::new();
+
+    for upload in &prepared {
+        let already_recorded = rollback_entries
+            .iter()
+            .any(|entry| same_path_or_file(&entry.path, &upload.target_path));
+        if !already_recorded {
+            let previous_bytes = if upload.target_path.is_file() {
+                Some(fs::read(&upload.target_path)?)
+            } else {
+                None
+            };
+            rollback_entries.push(BatchRollbackEntry {
+                path: upload.target_path.clone(),
+                previous_bytes,
+            });
+        }
+
+        if let Err(write_error) = writer(&upload.target_path, &upload.bytes) {
             let mut rollback_errors = Vec::new();
-            for (written_path, previous_bytes) in written.into_iter().rev() {
-                let rollback_result = match previous_bytes {
-                    Some(bytes) => write_managed_file_atomically(&written_path, &bytes),
-                    None => match fs::remove_file(&written_path) {
+            for entry in rollback_entries.iter().rev() {
+                let rollback_result = match &entry.previous_bytes {
+                    Some(previous) => write_managed_file_atomically(&entry.path, previous),
+                    None => match fs::remove_file(&entry.path) {
                         Ok(()) => Ok(()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(error) => Err(error.into()),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(err) => Err(AppError::from(err)),
                     },
                 };
-                if let Err(error) = rollback_result {
-                    rollback_errors.push(format!("{}: {}", written_path.display(), error.message));
+                if let Err(err) = rollback_result {
+                    rollback_errors.push(format!("{}: {}", entry.path.display(), err.message));
                 }
             }
-            if rollback_errors.is_empty() {
-                return Err(AppError::new(
-                    "sprite_batch_write_failed",
-                    format!("Failed to write sprite {filename}: {}", error.message),
+            if !rollback_errors.is_empty() {
+                return Err(AppError::with_details(
+                    "sprite_batch_rollback_failed",
+                    "Sprite batch upload failed and rollback encountered errors",
+                    json!({
+                        "writeError": write_error.message,
+                        "rollbackErrors": rollback_errors,
+                    }),
                 ));
             }
-            return Err(AppError::new(
-                "sprite_batch_rollback_failed",
-                format!(
-                    "Failed to write sprite {filename}: {}; rollback also failed for {}",
-                    error.message,
-                    rollback_errors.join(", ")
-                ),
+            return Err(AppError::with_details(
+                "sprite_batch_write_failed",
+                format!("Sprite batch upload failed: {}", write_error.message),
+                json!({ "writeError": write_error.message }),
             ));
         }
-        written.push((path.clone(), previous));
+        written_paths.push(upload.target_path.clone());
     }
-    let kept: Vec<&Path> = prepared
-        .iter()
-        .map(|(_, _, _, path, _)| path.as_path())
-        .collect();
-    for (raw_expression, expression, _filename, _path, _bytes) in &prepared {
-        remove_replaced_sprite_files(&dir, raw_expression, expression, &kept)?;
+
+    for upload in &prepared {
+        let candidates = find_matching_sprite_files(
+            &dir,
+            &upload.raw_expression,
+            &upload.normalized_expression,
+        )?;
+        for old_path in candidates {
+            if written_paths
+                .iter()
+                .any(|kept| same_path_or_file(&old_path, kept))
+            {
+                continue;
+            }
+            if let Err(error) = fs::remove_file(&old_path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "could not remove replaced sprite file {}: {error}",
+                        old_path.display()
+                    );
+                }
+            }
+        }
     }
 
     Ok(json!({
         "imported": prepared.len(),
-        "failed": failed,
-        "sprites": list_sprites_for_dir(&dir, owner_kind, character_id)?
+        "failed": [],
+        "sprites": list_sprite_items(&dir, character_id, owner_kind)?,
     }))
 }
 
@@ -765,92 +873,223 @@ pub(crate) fn clean_saved_sprites(
     owner_type: Option<&str>,
 ) -> AppResult<Value> {
     let owner_kind = SpriteOwnerKind::from_request(owner_type)?;
-    let dir = sprites_dir(state, owner_kind, character_id)?;
-    if !dir.exists() {
+    let dir = resolve_owner_sprite_dir(state, owner_kind, character_id)?;
+    if !dir.is_dir() {
         return Err(AppError::not_found("No sprites found"));
     }
-    let requested = string_array_from_value(body.get("expressions"))
+
+    let all_files = list_sprite_file_paths(&dir)?;
+    if all_files.is_empty() {
+        return Err(AppError::not_found("No sprites found"));
+    }
+
+    let expressions_supplied = body.get("expressions").is_some();
+    let requested_expressions = string_array_from_value(body.get("expressions"))
         .into_iter()
-        .map(|expr| normalize_sprite_expression(&expr))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
         .collect::<Vec<_>>();
-    let targets = sprite_file_paths(&dir)?
-        .into_iter()
-        .filter(|path| {
-            if requested.is_empty() {
-                return true;
-            }
-            let expr = expression_from_path(path);
-            requested.iter().any(|item| item == &expr)
-        })
-        .collect::<Vec<_>>();
+    if expressions_supplied && requested_expressions.is_empty() {
+        return Err(AppError::not_found("No matching sprites found"));
+    }
+
+    let targets: Vec<PathBuf> = if requested_expressions.is_empty() {
+        all_files
+    } else {
+        let requested_lower: HashSet<String> = requested_expressions
+            .iter()
+            .map(|value| value.to_ascii_lowercase())
+            .collect();
+        let requested_normalized: HashSet<String> = requested_expressions
+            .iter()
+            .map(|value| normalize_expression(value))
+            .collect();
+        all_files
+            .into_iter()
+            .filter(|path| {
+                let stem = path
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_default();
+                requested_lower.contains(&stem.to_ascii_lowercase())
+                    || requested_normalized.contains(&normalize_expression(stem))
+            })
+            .collect()
+    };
+
     if targets.is_empty() {
         return Err(AppError::not_found("No matching sprites found"));
     }
 
+    let cleanup_strength = parse_cleanup_strength(&body);
+    let requested_engine =
+        CleanupEngineChoice::from_request(body.get("engine").and_then(Value::as_str))?;
+
+    let mut cleanable_targets = Vec::new();
+    let mut unsupported_errors: Vec<(String, String)> = Vec::new();
+
+    for path in targets {
+        let stem = path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if let Err(error) = validate_cleanup_extension(&ext) {
+            unsupported_errors.push((stem, error.message));
+        } else {
+            cleanable_targets.push(path);
+        }
+    }
+
+    if cleanable_targets.is_empty() {
+        let message = unsupported_errors
+            .first()
+            .map(|(_, msg)| msg.clone())
+            .unwrap_or_else(|| {
+                "Only PNG, JPEG, and WEBP sprites can be background-cleaned".to_string()
+            });
+        return Err(AppError::invalid_input(message));
+    }
+
     let restore_point_id = format!("{}-{}", now_millis(), new_id());
-    let restore_point_dir = sprite_cleanup_restore_points_dir(&dir).join(&restore_point_id);
-    fs::create_dir_all(&restore_point_dir)?;
-    let mut entries = Vec::new();
-    let mut failed = Vec::new();
+    let restore_dir = dir
+        .join(SPRITE_CLEANUP_RESTORE_POINTS_DIR)
+        .join(&restore_point_id);
+    fs::create_dir_all(&restore_dir)?;
+
     let mut processed = 0usize;
+    let mut external_cleanup_processed = 0usize;
     let mut background_remover_processed = 0usize;
     let mut builtin_processed = 0usize;
-    let requested_engine = cleanup_engine(&body);
-    for path in targets {
-        let expression = expression_from_path(&path);
-        let filename = file_name(&path)?;
-        if !is_cleanup_file(&path) {
-            failed.push(
-                json!({ "expression": expression, "error": cleanup_file_rejection_message(&path) }),
-            );
+    let mut failed: Vec<Value> = unsupported_errors
+        .into_iter()
+        .map(|(expression, error)| json!({ "expression": expression, "error": error }))
+        .collect();
+    let mut manifest_entries = Vec::new();
+
+    for original_path in cleanable_targets {
+        let Some(original_filename) = original_path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let expression = original_path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or(&original_filename)
+            .to_string();
+
+        let original_bytes = match fs::read(&original_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failed.push(json!({ "expression": expression, "error": error.to_string() }));
+                continue;
+            }
+        };
+
+        let (cleaned_bytes, used_external) = match run_cleanup_with_deadline(
+            state,
+            &original_bytes,
+            cleanup_strength,
+            requested_engine,
+            None,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                failed.push(json!({ "expression": expression, "error": error.message }));
+                continue;
+            }
+        };
+
+        if let Err(error) = fs::copy(&original_path, restore_dir.join(&original_filename)) {
+            failed.push(json!({ "expression": expression, "error": error.to_string() }));
             continue;
         }
-        match cleanup_file_to_png(state, &path, cleanup_strength(&body), &requested_engine) {
-            Ok(cleaned) => {
-                fs::copy(&path, restore_point_dir.join(&filename))?;
-                let output_filename = format!("{expression}.png");
-                let output_path = dir.join(&output_filename);
-                write_managed_file_atomically(&output_path, &cleaned.bytes)?;
-                if path != output_path {
-                    let _ = fs::remove_file(&path);
+
+        let cleaned_filename = format!("{expression}.png");
+        let target_path = dir.join(&cleaned_filename);
+        if let Err(error) = write_managed_file_atomically(&target_path, &cleaned_bytes) {
+            let _ = fs::remove_file(restore_dir.join(&original_filename));
+            failed.push(json!({ "expression": expression, "error": error.message }));
+            continue;
+        }
+
+        if !same_path_or_file(&original_path, &target_path) {
+            if let Err(error) = fs::remove_file(&original_path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "could not remove replaced pre-cleanup sprite {}: {error}",
+                        original_path.display()
+                    );
                 }
-                entries.push(json!({
-                    "expression": expression,
-                    "originalFilename": filename,
-                    "cleanedFilename": output_filename,
-                    "restorePointFilename": filename,
-                    "cleanedSha256": sha256_hex(&cleaned.bytes)
-                }));
-                if cleaned.engine == "backgroundremover" {
-                    background_remover_processed += 1;
-                } else {
-                    builtin_processed += 1;
-                }
-                processed += 1;
             }
-            Err(error) => failed.push(json!({ "expression": expression, "error": error.message })),
+        }
+
+        let cleaned_sha256 = sha256_hex(&cleaned_bytes);
+        manifest_entries.push(RestorePointEntry {
+            expression,
+            original_filename,
+            cleaned_filename,
+            cleaned_sha256: Some(cleaned_sha256),
+        });
+        processed += 1;
+        if used_external {
+            external_cleanup_processed += 1;
+            background_remover_processed += 1;
+        } else {
+            builtin_processed += 1;
         }
     }
-    if entries.is_empty() {
-        let _ = fs::remove_dir_all(&restore_point_dir);
+
+    let final_restore_point_id = if processed > 0 {
+        let manifest = RestorePointManifest {
+            id: restore_point_id.clone(),
+            created_at: now_iso(),
+            entries: manifest_entries,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| AppError::new("sprite_manifest_error", error.to_string()))?;
+        write_managed_file_atomically(&restore_dir.join("manifest.json"), &manifest_bytes)?;
+        prune_restore_points(&dir, Some(&restore_point_id))?;
+        Some(restore_point_id)
     } else {
-        write_restore_point_manifest(&restore_point_dir, &restore_point_id, entries)?;
-        prune_sprite_cleanup_restore_points(
-            &dir,
-            SPRITE_CLEANUP_RESTORE_POINT_LIMIT,
-            Some(restore_point_id.as_str()),
-        );
-    }
-    Ok(json!({
+        let _ = fs::remove_dir_all(&restore_dir);
+        None
+    };
+
+    let sprites = list_sprite_items(&dir, character_id, owner_kind)?;
+    let mut response = json!({
         "processed": processed,
         "failed": failed,
-        "restorePointId": if processed > 0 { json!(restore_point_id) } else { Value::Null },
-        "engine": requested_engine,
-        "externalCleanupProcessed": background_remover_processed,
+        "restorePointId": final_restore_point_id,
+        "engine": requested_engine.as_str(),
+        "externalCleanupProcessed": external_cleanup_processed,
         "backgroundRemoverProcessed": background_remover_processed,
         "builtinProcessed": builtin_processed,
-        "sprites": list_sprites_for_dir(&dir, owner_kind, character_id)?
-    }))
+        "sprites": sprites,
+    });
+    if processed == 0 {
+        if let Some(first_error) = response
+            .get("failed")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            if let Some(object) = response.as_object_mut() {
+                object.insert("error".to_string(), Value::String(first_error));
+            }
+        }
+    }
+    Ok(response)
 }
 
 pub(crate) fn restore_sprite_cleanup_point(
@@ -860,123 +1099,146 @@ pub(crate) fn restore_sprite_cleanup_point(
     owner_type: Option<&str>,
 ) -> AppResult<Value> {
     let owner_kind = SpriteOwnerKind::from_request(owner_type)?;
-    let restore_point_id = body
-        .get("restorePointId")
-        .and_then(Value::as_str)
-        .filter(|id| id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-'))
-        .ok_or_else(|| AppError::invalid_input("Invalid cleanup restore point ID"))?;
-    let dir = sprites_dir(state, owner_kind, character_id)?;
-    let restore_point_dir = sprite_cleanup_restore_points_dir(&dir).join(restore_point_id);
-    let manifest_path = restore_point_dir.join("manifest.json");
-    if !manifest_path.exists() {
-        return Err(AppError::not_found("Cleanup restore point was not found"));
+    let dir = resolve_owner_sprite_dir(state, owner_kind, character_id)?;
+
+    let restore_point_id = required_string(&body, "restorePointId")?.trim();
+    if restore_point_id.is_empty()
+        || !restore_point_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    {
+        return Err(AppError::invalid_input("Invalid restorePointId"));
     }
-    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    let entries = manifest
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    // A sprite saved, edited or deleted after this restore point was made would be overwritten without a word, so
-    // report those sprites and restore nothing until the caller confirms with `overwriteChanged`.
-    if body.get("overwriteChanged").and_then(Value::as_bool) != Some(true) {
-        let changed = sprites_changed_since_restore_point(&dir, &entries);
-        if !changed.is_empty() {
+
+    let restore_dir = dir
+        .join(SPRITE_CLEANUP_RESTORE_POINTS_DIR)
+        .join(restore_point_id);
+    let manifest_path = restore_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(AppError::not_found(
+            "Sprite cleanup restore point was not found",
+        ));
+    }
+
+    let manifest_raw = fs::read_to_string(&manifest_path)?;
+    let manifest: RestorePointManifest = serde_json::from_str(&manifest_raw).map_err(|error| {
+        AppError::new(
+            "sprite_manifest_error",
+            format!("Invalid restore point manifest: {error}"),
+        )
+    })?;
+
+    let overwrite_changed = body
+        .get("overwriteChanged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !overwrite_changed {
+        let mut changed_since = Vec::new();
+        let mut seen_changed = HashSet::new();
+        for entry in &manifest.entries {
+            let Some(expected_hash) = entry
+                .cleaned_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                continue;
+            };
+            if !is_safe_single_filename(&entry.cleaned_filename) {
+                continue;
+            }
+            let current_path = dir.join(&entry.cleaned_filename);
+            let changed = match fs::read(&current_path) {
+                Ok(current_bytes) => sha256_hex(&current_bytes) != expected_hash,
+                Err(_) => true,
+            };
+            if changed && seen_changed.insert(entry.expression.clone()) {
+                changed_since.push(entry.expression.clone());
+            }
+        }
+
+        if !changed_since.is_empty() {
             return Ok(json!({
                 "restored": 0,
                 "failed": [],
-                "changedSince": changed,
-                "sprites": list_sprites_for_dir(&dir, owner_kind, character_id)?
+                "changedSince": changed_since,
+                "sprites": list_sprite_items(&dir, character_id, owner_kind)?,
             }));
         }
     }
+
     let mut restored = 0usize;
     let mut failed = Vec::new();
-    for entry in entries {
-        let expression = entry
-            .get("expression")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let restore_point_filename = entry
-            .get("restorePointFilename")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let original_filename = entry
-            .get("originalFilename")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let cleaned_filename = entry
-            .get("cleanedFilename")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if [restore_point_filename, original_filename, cleaned_filename]
-            .iter()
-            .any(|name| validate_safe_segment(name, "restore point filename").is_err())
+
+    for entry in &manifest.entries {
+        if !is_safe_single_filename(&entry.original_filename)
+            || !is_safe_single_filename(&entry.cleaned_filename)
         {
-            failed.push(json!({ "expression": expression, "error": "Restore point entry has an invalid filename" }));
+            failed.push(json!({
+                "expression": entry.expression,
+                "error": "Unsafe filename in restore point manifest",
+            }));
             continue;
         }
-        match fs::copy(
-            restore_point_dir.join(restore_point_filename),
-            dir.join(original_filename),
-        ) {
-            Ok(_) => {
-                if cleaned_filename != original_filename {
-                    let _ = fs::remove_file(dir.join(cleaned_filename));
-                }
-                restored += 1;
-            }
+
+        let backup_path = restore_dir.join(&entry.original_filename);
+        let backup_bytes = match fs::read(&backup_path) {
+            Ok(bytes) => bytes,
             Err(error) => {
-                failed.push(json!({ "expression": expression, "error": error.to_string() }))
+                failed.push(json!({
+                    "expression": entry.expression,
+                    "error": format!("Backup file could not be read: {error}"),
+                }));
+                continue;
+            }
+        };
+
+        let original_target = dir.join(&entry.original_filename);
+        if let Err(error) = write_managed_file_atomically(&original_target, &backup_bytes) {
+            failed.push(json!({
+                "expression": entry.expression,
+                "error": error.message,
+            }));
+            continue;
+        }
+
+        if entry.cleaned_filename != entry.original_filename {
+            let cleaned_path = dir.join(&entry.cleaned_filename);
+            if cleaned_path.exists() && !same_path_or_file(&cleaned_path, &original_target) {
+                if let Err(error) = fs::remove_file(&cleaned_path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        failed.push(json!({
+                            "expression": entry.expression,
+                            "error": format!("Restored original, but could not remove cleaned file: {error}"),
+                        }));
+                        continue;
+                    }
+                }
             }
         }
+
+        restored += 1;
     }
+
     if restored > 0 && failed.is_empty() {
-        let _ = fs::remove_dir_all(&restore_point_dir);
+        let _ = fs::remove_dir_all(&restore_dir);
     }
+
     if restored == 0 && !failed.is_empty() {
-        return Err(AppError::new(
+        return Err(AppError::with_details(
             "sprite_restore_failed",
-            "No saved sprites were restored",
+            "Failed to restore sprites from cleanup restore point",
+            json!({ "failed": failed }),
         ));
     }
+
     Ok(json!({
         "restored": restored,
         "failed": failed,
         "changedSince": [],
-        "sprites": list_sprites_for_dir(&dir, owner_kind, character_id)?
+        "sprites": list_sprite_items(&dir, character_id, owner_kind)?,
     }))
-}
-
-/// The expressions whose saved file no longer matches what the restore point recorded writing: changed by a later
-/// save or deleted. Entries from restore points made before the hash was recorded are not checked.
-fn sprites_changed_since_restore_point(dir: &Path, entries: &[Value]) -> Vec<String> {
-    let mut changed = Vec::new();
-    for entry in entries {
-        let (Some(expected), Some(cleaned_filename)) = (
-            entry.get("cleanedSha256").and_then(Value::as_str),
-            entry.get("cleanedFilename").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if validate_safe_segment(cleaned_filename, "restore point filename").is_err() {
-            continue;
-        }
-        let current = fs::read(dir.join(cleaned_filename)).map(|bytes| sha256_hex(&bytes));
-        if current.as_deref().ok() == Some(expected) {
-            continue;
-        }
-        let expression = entry
-            .get("expression")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if !changed.contains(&expression) {
-            changed.push(expression);
-        }
-    }
-    changed
 }
 
 pub(crate) fn delete_sprite(
@@ -986,1594 +1248,296 @@ pub(crate) fn delete_sprite(
     owner_type: Option<&str>,
 ) -> AppResult<Value> {
     let owner_kind = SpriteOwnerKind::from_request(owner_type)?;
-    let dir = sprites_dir(state, owner_kind, character_id)?;
-    let normalized = normalize_sprite_expression(expression);
+    let dir = resolve_owner_sprite_dir(state, owner_kind, character_id)?;
+
+    let raw_trimmed = expression.trim();
+    if raw_trimmed.is_empty() {
+        return Err(AppError::invalid_input("expression is required"));
+    }
+    let normalized = normalize_expression(raw_trimmed);
+
     let mut deleted = false;
-    if dir.exists() {
-        let paths = sprite_file_paths(&dir)?;
-        // The tab sends the name as listed, which is the file's own name: a hand-placed `Very Happy.png` lists as
-        // `Very Happy`, which the name rule would turn into `very_happy` and never find. That exact name wins, so
-        // deleting it leaves a separate `very_happy.png` alone; otherwise the name rule's form is used.
-        let exact = expression.trim();
-        let matches_exact =
-            |path: &PathBuf| !exact.is_empty() && expression_from_path(path) == exact;
-        let targets: Vec<PathBuf> = if paths.iter().any(matches_exact) {
-            paths.into_iter().filter(matches_exact).collect()
+    if dir.is_dir() {
+        let files = list_sprite_file_paths(&dir)?;
+        let exact_matches: Vec<PathBuf> = files
+            .iter()
+            .filter(|path| path.file_stem().and_then(|v| v.to_str()) == Some(raw_trimmed))
+            .cloned()
+            .collect();
+
+        let to_delete = if !exact_matches.is_empty() {
+            exact_matches
         } else {
-            paths
+            files
                 .into_iter()
-                .filter(|path| expression_from_path(path) == normalized)
+                .filter(|path| {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or_default();
+                    normalize_expression(stem) == normalized
+                })
                 .collect()
         };
-        for path in targets {
-            fs::remove_file(path)?;
-            deleted = true;
+
+        for path in to_delete {
+            match fs::remove_file(&path) {
+                Ok(()) => deleted = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
+
     if !deleted && owner_kind == SpriteOwnerKind::Character {
-        for sprite in match list_collection(state, "sprites", Some(("characterId", character_id)))?
-        {
-            Value::Array(rows) => rows,
-            _ => Vec::new(),
-        } {
-            if sprite
-                .get("expression")
-                .and_then(Value::as_str)
-                .map(normalize_sprite_expression)
-                == Some(normalized.clone())
-            {
-                if let Some(id) = sprite.get("id").and_then(Value::as_str) {
-                    state.storage.delete("sprites", id)?;
-                    deleted = true;
+        let mut filters = Map::new();
+        filters.insert(
+            "characterId".to_string(),
+            Value::String(character_id.to_string()),
+        );
+        if let Ok(records) = state.storage.list_where("sprites", &filters) {
+            for record in records {
+                let record_expr = record
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let matches_record =
+                    record_expr == raw_trimmed || normalize_expression(record_expr) == normalized;
+                if matches_record {
+                    if let Some(id) = record.get("id").and_then(Value::as_str) {
+                        if state.storage.delete("sprites", id)? {
+                            deleted = true;
+                        }
+                    }
                 }
             }
         }
     }
+
     Ok(json!({ "deleted": deleted }))
 }
 
-fn validate_sprite_generation_body(state: &AppState, body: &Value) -> AppResult<()> {
-    let connection_id = required_string(body, "connectionId")?;
-    let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    if connection.get("provider").and_then(Value::as_str) != Some("image_generation") {
-        return Err(AppError::invalid_input(
-            "Image generation connection not found or could not be decrypted",
-        ));
-    }
-    required_string(body, "appearance")?;
-    if string_array_from_value(body.get("expressions")).is_empty() {
-        return Err(AppError::invalid_input(
-            "At least one expression is required",
-        ));
-    }
-    Ok(())
-}
-
-impl SpritePlan {
-    fn should_generate_individually(&self) -> bool {
-        self.generate_individually
-    }
-}
-
-fn build_sprite_plan(body: &Value, connection: Option<&Value>) -> SpritePlan {
-    let cols = body
-        .get("cols")
-        .and_then(Value::as_u64)
-        .unwrap_or(2)
-        .clamp(1, 6) as u32;
-    let rows = body
-        .get("rows")
-        .and_then(Value::as_u64)
-        .unwrap_or(3)
-        .clamp(1, 6) as u32;
-    let sprite_type = body
-        .get("spriteType")
-        .and_then(Value::as_str)
-        .unwrap_or("expressions")
-        .to_string();
-    let full_body_expression_mode = body
-        .get("fullBodyExpressionMode")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && sprite_type == "full-body";
-    let expressions = string_array_from_value(body.get("expressions"))
-        .into_iter()
-        .take((cols * rows) as usize)
-        .collect::<Vec<_>>();
-    let appearance = body
-        .get("appearance")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let model = connection
-        .and_then(|value| value.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let single_portrait =
-        sprite_type != "full-body" && expressions.len() == 1 && cols == 1 && rows == 1;
-    let single_full_body =
-        sprite_type == "full-body" && expressions.len() == 1 && cols == 1 && rows == 1;
-    let generate_individually = sprite_type != "full-body"
-        && !single_portrait
-        && is_openai_gpt_image_model(model)
-        && !is_gpt_image_2_model(model);
-    let (sheet_width, sheet_height, cell_width, cell_height) =
-        resolve_canvas(cols, rows, &sprite_type, model);
-    let (prompt_key, prompt) = if full_body_expression_mode {
-        (
-            SPRITE_FULL_BODY_EXPRESSION_SHEET_PROMPT_KEY,
-            full_body_expression_sheet_prompt(
-                cols,
-                rows,
-                &expressions,
-                &appearance,
-                sheet_width,
-                sheet_height,
-                cell_width,
-                cell_height,
-            ),
-        )
-    } else if single_full_body {
-        (
-            SPRITE_FULL_BODY_SINGLE_PROMPT_KEY,
-            single_full_body_prompt(
-                &appearance,
-                expressions.first().map(String::as_str).unwrap_or("idle"),
-                body,
-                model,
-            ),
-        )
-    } else if sprite_type == "full-body" {
-        (
-            SPRITE_FULL_BODY_SHEET_PROMPT_KEY,
-            full_body_sheet_prompt(
-                cols,
-                rows,
-                &expressions,
-                &appearance,
-                sheet_width,
-                sheet_height,
-                cell_width,
-                cell_height,
-            ),
-        )
-    } else if single_portrait {
-        (
-            SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-            single_portrait_prompt(
-                &appearance,
-                expressions.first().map(String::as_str).unwrap_or("neutral"),
-                body,
-                model,
-            ),
-        )
-    } else {
-        (
-            SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-            expression_sheet_prompt(cols, rows, &expressions, &appearance, body, model),
-        )
-    };
-    let prompt = transparent_prompt(prompt, body, model);
-    SpritePlan {
-        expressions,
-        appearance,
-        cols,
-        rows,
-        sprite_type,
-        generate_individually,
-        model: model.to_string(),
-        prompt,
-        prompt_key,
-        sheet_width,
-        sheet_height,
-        cell_width,
-        cell_height,
-    }
-}
-
-fn negative_prompt_for_review_item(
-    base_options: &ImageGenerationOptions,
-    prompt_override: Option<&ImagePromptOverride>,
-) -> Option<String> {
-    match prompt_override {
-        Some(prompt_override) if prompt_override.has_negative_prompt => {
-            prompt_override.negative_prompt.clone()
-        }
-        _ => base_options.negative_prompt.clone(),
-    }
-}
-
-fn image_options_for_prompt_override(
-    base_options: &ImageGenerationOptions,
-    prompt_override: Option<&ImagePromptOverride>,
-) -> ImageGenerationOptions {
-    let mut options = base_options.clone();
-    if let Some(prompt_override) = prompt_override.filter(|item| item.has_negative_prompt) {
-        options.negative_prompt = prompt_override.negative_prompt.clone();
-    }
-    options
-}
-
-fn resolve_canvas(cols: u32, rows: u32, sprite_type: &str, model: &str) -> (u32, u32, u32, u32) {
-    let cell_width = 512;
-    let cell_height = if sprite_type == "full-body" { 768 } else { 512 };
-    let requested_width = cols * cell_width;
-    let requested_height = rows * cell_height;
-    if is_openai_gpt_image_model(model)
-        && (sprite_type == "full-body" || !is_gpt_image_2_model(model))
-    {
-        let ratio = requested_width as f64 / requested_height.max(1) as f64;
-        let (sheet_width, sheet_height) = if ratio > 1.12 {
-            (1536, 1024)
-        } else if ratio < 0.88 {
-            (1024, 1536)
-        } else {
-            (1024, 1024)
-        };
-        return (
-            sheet_width,
-            sheet_height,
-            sheet_width / cols.max(1),
-            sheet_height / rows.max(1),
-        );
-    }
-    (requested_width, requested_height, cell_width, cell_height)
-}
-
-fn sprite_sheet_layout_prompt(prompt: String, plan: &SpritePlan) -> String {
-    if plan.should_generate_individually() {
-        return prompt;
-    }
-    let total_cells = plan.cols * plan.rows;
-    let expression_list = plan
-        .expressions
-        .iter()
-        .map(|expression| format_sprite_label_for_prompt(expression))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let wrong_nine_cell_guard = if total_cells == 9 {
-        String::new()
-    } else {
-        " Do not return a 3x3 grid, 9 cells, or fewer cells than requested.".to_string()
-    };
-    let layout_contract = [
-        format!(
-            "MANDATORY SPRITE SHEET LAYOUT: return one {}x{}px image containing exactly {total_cells} separate cells in a strict {} columns by {} rows grid.",
-            plan.sheet_width, plan.sheet_height, plan.cols, plan.rows
-        ),
-        format!(
-            "Each cell is exactly {}x{}px; vertical grid cuts are every {}px and horizontal grid cuts are every {}px.",
-            plan.cell_width, plan.cell_height, plan.cell_width, plan.cell_height
-        ),
-        format!(
-            "Fill every cell. The first {} cells, read left-to-right then top-to-bottom, must be: {expression_list}.",
-            plan.expressions.len()
-        ),
-        format!(
-            "No missing cells, no extra cells, no merged cells, no blank cells, no uneven grid, and no one-large-image composition.{wrong_nine_cell_guard}"
-        ),
-    ]
-    .join(" ");
-    format!("{prompt}\n\n{layout_contract}")
-}
-
-fn sprite_sheet_layout_negative_prompt(
-    negative_prompt: Option<String>,
-    plan: &SpritePlan,
-) -> Option<String> {
-    if plan.should_generate_individually() {
-        return negative_prompt;
-    }
-    let total_cells = plan.cols * plan.rows;
-    let mut parts = Vec::new();
-    if let Some(value) = negative_prompt.filter(|value| !value.trim().is_empty()) {
-        parts.push(value);
-    }
-    parts.push(format!(
-        "missing cells, fewer than {total_cells} cells, extra cells, merged cells, blank cells, uneven grid, one large image spanning cells"
-    ));
-    if total_cells != 9 {
-        parts.push("3x3 grid, 9 cells".to_string());
-    }
-    Some(parts.join(", "))
-}
-
-fn sprite_sheet_layout_options(
-    mut options: ImageGenerationOptions,
-    plan: &SpritePlan,
-) -> ImageGenerationOptions {
-    options.negative_prompt = sprite_sheet_layout_negative_prompt(options.negative_prompt, plan);
-    options
-}
-
-fn format_sprite_label_for_prompt(label: &str) -> String {
-    label.trim().replace(['_', '-'], " ")
-}
-
-fn is_gpt_image_2_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower == "gpt-image-2" || lower.starts_with("gpt-image-2-")
-}
-
-fn expression_sheet_prompt(
-    cols: u32,
-    rows: u32,
-    expressions: &[String],
-    appearance: &str,
-    body: &Value,
-    model: &str,
-) -> String {
-    let expression_list = expressions
-        .iter()
-        .map(|expression| format_sprite_label_for_prompt(expression))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let prompt = format!(
-        "character expression sprite sheet source image, designed to be sliced into cells, EXACTLY {} total portrait cells and every cell must be filled, strict {cols} columns by {rows} rows grid, no extra rows, no extra columns, no extra panels, solid white background, thin straight borders or clean gutters separating every cell, same character in every cell, same outfit, same camera distance, same lighting, consistent art style, expressions left-to-right top-to-bottom, one cell per expression, no duplicates and none missing: {}, {appearance}, each cell shows one head-and-shoulders portrait with the requested facial expression, centered with no cropping, no text, no labels, no numbers, no captions, no watermark",
-        expressions.len(),
-        expression_list
-    );
-    transparent_prompt(prompt, body, model)
-}
-
-fn single_portrait_prompt(appearance: &str, expression: &str, body: &Value, model: &str) -> String {
-    let expression = format_sprite_label_for_prompt(expression);
-    transparent_prompt(format!("single character portrait sprite, one character only, head and shoulders portrait, centered in frame, no cropping, solid white studio background, {appearance}, facial expression: {expression}, anime/game sprite style, consistent character design, no grid, no panel borders, no text, no labels, no watermark"), body, model)
-}
-
-fn single_full_body_prompt(appearance: &str, pose: &str, body: &Value, model: &str) -> String {
-    let pose = format_sprite_label_for_prompt(pose);
-    transparent_prompt(format!("single full-body character sprite, one character only, entire body visible from head to toe, centered in frame, no cropping, solid white studio background, {appearance}, pose/action: {pose}, anime/game sprite style, consistent character design, no grid, no panel borders, no text, no labels, no watermark"), body, model)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn full_body_sheet_prompt(
-    cols: u32,
-    rows: u32,
-    expressions: &[String],
-    appearance: &str,
-    sheet_width: u32,
-    sheet_height: u32,
-    cell_width: u32,
-    cell_height: u32,
-) -> String {
-    let cell_count = cols * rows;
-    let readable = expressions
-        .iter()
-        .map(|expression| format_sprite_label_for_prompt(expression))
-        .collect::<Vec<_>>();
-    let filler_count = cell_count.saturating_sub(readable.len() as u32);
-    [
-        "full-body character pose sprite sheet source image, designed to be sliced into cells,".to_string(),
-        format!("target output canvas is {sheet_width}x{sheet_height} pixels, with each cell exactly {cell_width}x{cell_height} pixels,"),
-        format!("EXACTLY {cell_count} total grid cells and every cell must be filled, strict {cols} columns by {rows} rows grid,"),
-        "all vertical grid cuts are evenly spaced, solid white background, thin straight borders or clean gutters separating every cell,".to_string(),
-        "same character in every cell, same outfit, same proportions, same scale, consistent art style,".to_string(),
-        format!("first {} cells left-to-right top-to-bottom must match these poses: {},", readable.len(), readable.join(", ")),
-        if filler_count > 0 {
-            format!("fill the remaining {filler_count} cells with neutral idle filler sprites; filler cells are ignored after slicing,")
-        } else {
-            String::new()
-        },
-        format!("{appearance},"),
-        "each cell shows one complete full-body character from head to toe, centered upright, feet visible, no cropping,".to_string(),
-        "the character must use no more than 78% of the cell height; leave padding above the head and below the feet inside every cell,".to_string(),
-        "keep every sprite fully inside its own cell; no hair, feet, clothing, weapons, shadows, or effects may cross into another cell,".to_string(),
-        "do not make one single large full-body image, do not make a poster, comic page, collage, diagonal layout, or merged composition,".to_string(),
-        "all cells same size, perfectly aligned, no overlapping, no merged cells, no blank cells, no text, no labels, no numbers, no captions, no watermark".to_string(),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn full_body_expression_sheet_prompt(
-    cols: u32,
-    rows: u32,
-    expressions: &[String],
-    appearance: &str,
-    sheet_width: u32,
-    sheet_height: u32,
-    cell_width: u32,
-    cell_height: u32,
-) -> String {
-    let cell_count = cols * rows;
-    let readable = expressions
-        .iter()
-        .map(|expression| format_sprite_label_for_prompt(expression))
-        .collect::<Vec<_>>();
-    let filler_count = cell_count.saturating_sub(readable.len() as u32);
-    [
-        "full-body character expression sprite sheet source image, designed to be sliced into cells,".to_string(),
-        format!("target output canvas is {sheet_width}x{sheet_height} pixels, with each cell exactly {cell_width}x{cell_height} pixels,"),
-        format!("strict {cols} columns by {rows} rows grid, exactly {cell_count} equally sized tall rectangular cells,"),
-        format!("all vertical grid cuts are evenly spaced every {cell_width} pixels and all horizontal grid cuts every {cell_height} pixels,"),
-        "solid white background, thin straight borders or clean gutters separating every cell,".to_string(),
-        "same character in every cell, same outfit, same proportions, same scale, consistent art style,".to_string(),
-        format!("first {} cells left-to-right top-to-bottom must match these facial expressions while keeping the same relaxed standing idle pose: {},", readable.len(), readable.join(", ")),
-        if filler_count > 0 {
-            format!("fill the remaining {filler_count} cells with neutral relaxed standing idle filler sprites; filler cells are ignored after slicing,")
-        } else {
-            String::new()
-        },
-        format!("{appearance},"),
-        "each cell shows one complete full-body character from head to toe, centered upright, feet visible, no cropping,".to_string(),
-        "the character must use no more than 78% of the cell height; leave at least 10% empty padding above the head and 12% empty padding below the feet inside every cell,".to_string(),
-        "feet and shoes must be clearly above the bottom border or gutter, especially in the final row, never touching or cut by the cell edge,".to_string(),
-        "keep every sprite fully inside its own cell; no hair, feet, clothing, weapons, shadows, or effects may cross into another cell,".to_string(),
-        "only the face and mood change between the expression cells; body pose stays idle and relaxed,".to_string(),
-        "do not create action, walking, running, attack, casting, combat, jumping, sitting, or victory poses,".to_string(),
-        "do not make one single large full-body image, do not make a poster, comic page, collage, diagonal layout, or merged composition,".to_string(),
-        "all cells same size, perfectly aligned, no overlapping, no merged cells, no blank cells, no text, no labels, no numbers, no captions, no watermark".to_string(),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ")
-}
-
-fn single_sprite_prompt(
-    sprite_type: &str,
-    appearance: &str,
-    expression: &str,
-    body: &Value,
-    model: &str,
-) -> String {
-    if sprite_type == "full-body" {
-        single_full_body_prompt(appearance, expression, body, model)
-    } else {
-        single_portrait_prompt(appearance, expression, body, model)
-    }
-}
-
-fn registered_sprite_prompt(
-    state: &AppState,
-    key: &str,
-    default_prompt: String,
-    plan: &SpritePlan,
-    expression: Option<&str>,
-) -> String {
-    let expression_value = expression
-        .or_else(|| plan.expressions.first().map(String::as_str))
-        .unwrap_or("");
-    let expression_label = format_sprite_label_for_prompt(expression_value);
-    let expressions = if let Some(expression) = expression {
-        format_sprite_label_for_prompt(expression)
-    } else {
-        plan.expressions
-            .iter()
-            .map(|expression| format_sprite_label_for_prompt(expression))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let expression_count = plan.expressions.len();
-    let cell_count = plan.cols * plan.rows;
-    let context = Map::from_iter([
-        ("defaultPrompt".to_string(), json!(default_prompt)),
-        ("appearance".to_string(), json!(plan.appearance.as_str())),
-        ("expression".to_string(), json!(expression_label.as_str())),
-        ("expressions".to_string(), json!(expressions.as_str())),
-        ("expressionCount".to_string(), json!(expression_count)),
-        ("expressionList".to_string(), json!(expressions.as_str())),
-        ("pose".to_string(), json!(expression_label.as_str())),
-        ("poseCount".to_string(), json!(expression_count)),
-        ("poseList".to_string(), json!(expressions.as_str())),
-        ("spriteType".to_string(), json!(plan.sprite_type.as_str())),
-        ("cols".to_string(), json!(plan.cols)),
-        ("rows".to_string(), json!(plan.rows)),
-        ("sheetWidth".to_string(), json!(plan.sheet_width)),
-        ("sheetHeight".to_string(), json!(plan.sheet_height)),
-        ("cellWidth".to_string(), json!(plan.cell_width)),
-        ("cellHeight".to_string(), json!(plan.cell_height)),
-        ("cellCount".to_string(), json!(cell_count)),
-    ]);
-    let default_prompt = context
-        .get("defaultPrompt")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    prompt_overrides::resolve_registered_prompt_override(state, key, &context, default_prompt)
-}
-
-fn transparent_prompt(prompt: String, body: &Value, model: &str) -> String {
-    if !body
-        .get("nativeTransparentPng")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return prompt;
-    }
-    let cleanup_friendly = is_gpt_image_2_model(model);
-    let replacement = if cleanup_friendly {
-        "no background, png format. If transparent output is unsupported, use a perfectly flat pure white #ffffff background with no shadows, gradients, scenery, floor line, or texture behind the character"
-    } else {
-        "no background, png format"
-    };
-    let mut updated = prompt
-        .replace("solid white studio background", replacement)
-        .replace("solid white background", replacement)
-        .replace("plain white background", replacement)
-        .replace("white studio background", replacement)
-        .replace("white background", replacement);
-    let lower = updated.to_ascii_lowercase();
-    let has_transparent_instruction = lower.contains("no background")
-        || lower.contains("transparent background")
-        || lower.contains("transparent png")
-        || lower.contains("png format");
-    if updated == prompt && !has_transparent_instruction {
-        updated.push_str(", ");
-        updated.push_str(replacement);
-    } else if cleanup_friendly && !lower.contains("flat pure white") && has_transparent_instruction
-    {
-        updated.push_str(". If transparent output is unsupported, use a perfectly flat pure white #ffffff background with no shadows, gradients, scenery, floor line, or texture behind the character");
-    }
-    updated
-}
-
-fn sprite_prompt_review_id(kind: &str, sprite_type: &str, label: &str) -> String {
-    let normalized = label
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, ',' | '_' | '-') {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(120)
-        .collect::<String>();
-    format!(
-        "sprite:{}:{kind}:{}",
-        if sprite_type.is_empty() {
-            "expressions"
-        } else {
-            sprite_type
-        },
-        if normalized.is_empty() {
-            "request"
-        } else {
-            &normalized
-        }
-    )
-}
-
-fn sprite_decode_limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SPRITE_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_SPRITE_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_SPRITE_IMAGE_ALLOC_BYTES);
-    limits
-}
-
-fn decode_sprite_image(bytes: &[u8]) -> AppResult<DynamicImage> {
-    let (width, height) = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(AppError::from)?
-        .into_dimensions()
-        .map_err(image_error)?;
-    let pixels = u64::from(width) * u64::from(height);
-    if width > MAX_SPRITE_IMAGE_DIMENSION
-        || height > MAX_SPRITE_IMAGE_DIMENSION
-        || pixels > MAX_SPRITE_IMAGE_PIXELS
-    {
-        return Err(AppError::invalid_input(
-            "Sprite image dimensions are too large",
-        ));
-    }
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(AppError::from)?;
-    reader.limits(sprite_decode_limits());
-    reader.decode().map_err(image_error)
-}
-
-fn slice_sprite_sheet(sheet_base64: &str, plan: &SpritePlan) -> AppResult<Vec<Value>> {
-    let bytes = general_purpose::STANDARD
-        .decode(extract_base64_image_data(sheet_base64))
-        .map_err(|error| {
-            AppError::invalid_input(format!("Invalid generated sheet image: {error}"))
-        })?;
-    let image = decode_sprite_image(&bytes)?;
-    let (width, height) = image.dimensions();
-    let cell_width = width / plan.cols.max(1);
-    let cell_height = height / plan.rows.max(1);
-    let mut cells = Vec::new();
-    for row in 0..plan.rows {
-        for col in 0..plan.cols {
-            let index = (row * plan.cols + col) as usize;
-            if index >= plan.expressions.len() {
-                break;
-            }
-            let crop = image.crop_imm(col * cell_width, row * cell_height, cell_width, cell_height);
-            cells.push(json!({
-                "expression": plan.expressions[index],
-                "base64": encode_png_base64(crop)?
-            }));
-        }
-    }
-    Ok(cells)
-}
-
-fn cleanup_file_to_png(
-    state: &AppState,
-    path: &Path,
-    strength: u8,
-    requested_engine: &str,
-) -> AppResult<SpriteCleanupOutput> {
-    let bytes = fs::read(path)?;
-    cleanup_image_bytes(state, &bytes, strength, requested_engine)
-}
-
-fn cleanup_image_base64(
-    state: &AppState,
-    value: &str,
-    strength: u8,
-    requested_engine: &str,
-) -> AppResult<SpriteCleanupOutput> {
-    cleanup_image_base64_with_timeout(state, value, strength, requested_engine, None)
-}
-
-async fn cleanup_image_base64_for_generation(
-    state: &AppState,
-    value: String,
-    strength: u8,
-    requested_engine: String,
-    deadline: SpriteGenerationDeadline,
-) -> AppResult<SpriteCleanupOutput> {
-    let remaining = deadline.remaining()?;
-    let state = state.clone();
-    let handle = tokio::task::spawn_blocking(move || {
-        let cleanup_timeout = deadline.remaining()?;
-        cleanup_image_base64_with_timeout(
-            &state,
-            &value,
-            strength,
-            &requested_engine,
-            Some(cleanup_timeout),
-        )
-    });
-
-    match tokio::time::timeout(remaining, handle).await {
-        Ok(joined) => match joined.map_err(|error| {
-            AppError::new(
-                "sprite_cleanup_failed",
-                format!("Sprite cleanup task failed: {error}"),
-            )
-        })? {
-            Ok(output) => Ok(output),
-            Err(error) if error.code == "backgroundremover_timeout" => {
-                Err(sprite_generation_timeout_error(deadline.timeout()))
-            }
-            Err(error) => Err(error),
-        },
-        Err(_) => Err(sprite_generation_timeout_error(deadline.timeout())),
-    }
-}
-
-fn cleanup_image_base64_with_timeout(
-    state: &AppState,
-    value: &str,
-    strength: u8,
-    requested_engine: &str,
-    backgroundremover_timeout_override: Option<Duration>,
-) -> AppResult<SpriteCleanupOutput> {
-    let bytes = general_purpose::STANDARD
-        .decode(extract_base64_image_data(value))
-        .map_err(|error| AppError::invalid_input(format!("Invalid base64 image: {error}")))?;
-    cleanup_image_bytes_with_timeout(
-        state,
-        &bytes,
-        strength,
-        requested_engine,
-        backgroundremover_timeout_override,
-    )
-}
-
-fn cleanup_image_bytes(
-    state: &AppState,
-    bytes: &[u8],
-    strength: u8,
-    requested_engine: &str,
-) -> AppResult<SpriteCleanupOutput> {
-    cleanup_image_bytes_with_timeout(state, bytes, strength, requested_engine, None)
-}
-
-fn cleanup_image_bytes_with_timeout(
-    state: &AppState,
-    bytes: &[u8],
-    strength: u8,
-    requested_engine: &str,
-    backgroundremover_timeout_override: Option<Duration>,
-) -> AppResult<SpriteCleanupOutput> {
-    #[cfg(test)]
-    sprite_cleanup_test_delay();
-
-    if requested_engine != "builtin" {
-        if let Some(bytes) = try_remove_background_with_backgroundremover(
-            state,
-            bytes,
-            requested_engine == "backgroundremover",
-            backgroundremover_timeout_override,
-        )? {
-            return Ok(SpriteCleanupOutput {
-                bytes,
-                engine: "backgroundremover".to_string(),
-            });
-        }
-    }
-    let image = decode_sprite_image(bytes)?;
-    Ok(SpriteCleanupOutput {
-        bytes: encode_png(cleanup_image(image, strength))?,
-        engine: "builtin".to_string(),
-    })
-}
-
-fn cleanup_image(image: DynamicImage, strength: u8) -> DynamicImage {
-    let mut rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
-        return DynamicImage::ImageRgba8(rgba);
-    }
-
-    let matte = estimate_border_matte(&rgba, strength);
-    let pixel_count = (width as usize).saturating_mul(height as usize);
-    let mut matte_mask = vec![false; pixel_count];
-    let mut queue = VecDeque::new();
-    let strength_f = strength.min(100) as f32;
-    let hard_cutoff = 14.0 + (strength_f / 100.0) * 32.0;
-    let soft_cutoff = hard_cutoff + 30.0 + (strength_f / 100.0) * 42.0;
-    let halo_cutoff = soft_cutoff + 12.0 + (strength_f / 100.0) * 18.0;
-    let matte_luma = rgb_luma(matte);
-    let luma_floor = 178.0_f32.max(matte_luma - (30.0 + strength_f * 0.46));
-    let spread_limit = 18.0 + (strength_f / 100.0) * 38.0;
-
-    for x in 0..width {
-        enqueue_matte_candidate(
-            &rgba,
-            &mut matte_mask,
-            &mut queue,
-            width,
-            x,
-            0,
-            matte,
-            soft_cutoff,
-            luma_floor,
-            spread_limit,
-        );
-        enqueue_matte_candidate(
-            &rgba,
-            &mut matte_mask,
-            &mut queue,
-            width,
-            x,
-            height - 1,
-            matte,
-            soft_cutoff,
-            luma_floor,
-            spread_limit,
-        );
-    }
-    for y in 0..height {
-        enqueue_matte_candidate(
-            &rgba,
-            &mut matte_mask,
-            &mut queue,
-            width,
-            0,
-            y,
-            matte,
-            soft_cutoff,
-            luma_floor,
-            spread_limit,
-        );
-        enqueue_matte_candidate(
-            &rgba,
-            &mut matte_mask,
-            &mut queue,
-            width,
-            width - 1,
-            y,
-            matte,
-            soft_cutoff,
-            luma_floor,
-            spread_limit,
-        );
-    }
-    drain_matte_queue(
-        &rgba,
-        &mut matte_mask,
-        &mut queue,
-        width,
-        height,
-        matte,
-        soft_cutoff,
-        luma_floor,
-        spread_limit,
-    );
-
-    let strict_cutoff = (hard_cutoff + 22.0).min(soft_cutoff * 0.88);
-    let mut row_counts = vec![0u32; height as usize];
-    let mut col_counts = vec![0u32; width as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let index = pixel_index(width, x, y);
-            if matte_mask[index] {
-                continue;
-            }
-            if is_matte_candidate(
-                &rgba,
-                x,
-                y,
-                matte,
-                strict_cutoff,
-                luma_floor + 10.0,
-                spread_limit - 8.0,
-            ) {
-                row_counts[y as usize] += 1;
-                col_counts[x as usize] += 1;
-            }
-        }
-    }
-    let broad_row_threshold = width as f32 * 0.34;
-    let broad_col_threshold = height as f32 * 0.34;
-    for y in 0..height {
-        for x in 0..width {
-            let index = pixel_index(width, x, y);
-            if matte_mask[index] {
-                continue;
-            }
-            let is_broad_axis = row_counts[y as usize] as f32 >= broad_row_threshold
-                || col_counts[x as usize] as f32 >= broad_col_threshold;
-            if is_broad_axis
-                && is_matte_candidate(
-                    &rgba,
-                    x,
-                    y,
-                    matte,
-                    strict_cutoff,
-                    luma_floor + 10.0,
-                    spread_limit - 8.0,
-                )
-            {
-                matte_mask[index] = true;
-                queue.push_back(index);
-            }
-        }
-    }
-    drain_matte_queue(
-        &rgba,
-        &mut matte_mask,
-        &mut queue,
-        width,
-        height,
-        matte,
-        soft_cutoff,
-        luma_floor,
-        spread_limit,
-    );
-
-    let original = rgba.clone();
-    for y in 0..height {
-        for x in 0..width {
-            let index = pixel_index(width, x, y);
-            let pixel = rgba.get_pixel_mut(x, y);
-            let Rgba([r, g, b, a]) = *pixel;
-            if matte_mask[index] {
-                *pixel = Rgba([r, g, b, 0]);
-                continue;
-            }
-            let matte_neighbors = matte_neighbor_weight(&matte_mask, width, height, x, y);
-            if matte_neighbors <= 0.0 {
-                continue;
-            }
-            let distance = rgb_distance(read_rgb(&original, x, y), matte);
-            if distance > halo_cutoff {
-                continue;
-            }
-            let fade = 1.0
-                - ((distance - hard_cutoff) / (halo_cutoff - hard_cutoff).max(1.0)).clamp(0.0, 1.0);
-            let cleanup_weight = fade * (matte_neighbors / 3.2).clamp(0.0, 1.0);
-            if cleanup_weight <= 0.0 {
-                continue;
-            }
-            if let Some(neighbor) =
-                foreground_neighbor_color(&original, &matte_mask, width, height, x, y)
-            {
-                let blend = (cleanup_weight * (0.55 + strength_f / 400.0)).clamp(0.0, 1.0);
-                *pixel = Rgba([
-                    lerp_u8(r, neighbor.0, blend),
-                    lerp_u8(g, neighbor.1, blend),
-                    lerp_u8(b, neighbor.2, blend),
-                    ((a as f32) * (1.0 - cleanup_weight * (0.18 + strength_f / 280.0))).round()
-                        as u8,
-                ]);
-            }
-        }
-    }
-    DynamicImage::ImageRgba8(rgba)
-}
-
-fn pixel_index(width: u32, x: u32, y: u32) -> usize {
-    (y as usize * width as usize) + x as usize
-}
-
-fn read_rgb(image: &RgbaImage, x: u32, y: u32) -> (u8, u8, u8) {
-    let Rgba([r, g, b, _]) = *image.get_pixel(x, y);
-    (r, g, b)
-}
-
-fn rgb_luma(color: (u8, u8, u8)) -> f32 {
-    color.0 as f32 * 0.2126 + color.1 as f32 * 0.7152 + color.2 as f32 * 0.0722
-}
-
-fn rgb_spread(color: (u8, u8, u8)) -> f32 {
-    let max = color.0.max(color.1).max(color.2) as f32;
-    let min = color.0.min(color.1).min(color.2) as f32;
-    max - min
-}
-
-fn rgb_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
-    ((a.0 as f32 - b.0 as f32).powi(2)
-        + (a.1 as f32 - b.1 as f32).powi(2)
-        + (a.2 as f32 - b.2 as f32).powi(2))
-    .sqrt()
-}
-
-fn estimate_border_matte(image: &RgbaImage, strength: u8) -> (u8, u8, u8) {
-    let (width, height) = image.dimensions();
-    let step = (width.min(height) / 96).max(1);
-    let mut red = Vec::new();
-    let mut green = Vec::new();
-    let mut blue = Vec::new();
-    let mut accept = |x: u32, y: u32| {
-        let Rgba([r, g, b, a]) = *image.get_pixel(x, y);
-        if a <= 4 {
-            return;
-        }
-        let color = (r, g, b);
-        if rgb_luma(color) < 172.0 - strength as f32 * 0.18
-            || rgb_spread(color) > 38.0 + strength as f32 * 0.3
-        {
-            return;
-        }
-        red.push(r);
-        green.push(g);
-        blue.push(b);
-    };
-    let mut x = 0;
-    while x < width {
-        accept(x, 0);
-        accept(x, height - 1);
-        x = x.saturating_add(step);
-    }
-    let mut y = 0;
-    while y < height {
-        accept(0, y);
-        accept(width - 1, y);
-        y = y.saturating_add(step);
-    }
-    (
-        median_u8(red, 255),
-        median_u8(green, 255),
-        median_u8(blue, 255),
-    )
-}
-
-fn median_u8(mut values: Vec<u8>, fallback: u8) -> u8 {
-    if values.is_empty() {
-        return fallback;
-    }
-    values.sort_unstable();
-    values[values.len() / 2]
-}
-
-fn is_matte_candidate(
-    image: &RgbaImage,
-    x: u32,
-    y: u32,
-    matte: (u8, u8, u8),
-    cutoff: f32,
-    luma_floor: f32,
-    spread_limit: f32,
-) -> bool {
-    let Rgba([r, g, b, a]) = *image.get_pixel(x, y);
-    if a <= 4 {
-        return true;
-    }
-    let color = (r, g, b);
-    rgb_luma(color) >= luma_floor
-        && rgb_spread(color) <= spread_limit.max(0.0)
-        && rgb_distance(color, matte) <= cutoff
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enqueue_matte_candidate(
-    image: &RgbaImage,
-    matte_mask: &mut [bool],
-    queue: &mut VecDeque<usize>,
-    width: u32,
-    x: u32,
-    y: u32,
-    matte: (u8, u8, u8),
-    cutoff: f32,
-    luma_floor: f32,
-    spread_limit: f32,
-) {
-    let index = pixel_index(width, x, y);
-    if matte_mask[index]
-        || !is_matte_candidate(image, x, y, matte, cutoff, luma_floor, spread_limit)
-    {
-        return;
-    }
-    matte_mask[index] = true;
-    queue.push_back(index);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drain_matte_queue(
-    image: &RgbaImage,
-    matte_mask: &mut [bool],
-    queue: &mut VecDeque<usize>,
-    width: u32,
-    height: u32,
-    matte: (u8, u8, u8),
-    cutoff: f32,
-    luma_floor: f32,
-    spread_limit: f32,
-) {
-    while let Some(index) = queue.pop_front() {
-        let x = (index % width as usize) as u32;
-        let y = (index / width as usize) as u32;
-        if x > 0 {
-            enqueue_matte_candidate(
-                image,
-                matte_mask,
-                queue,
-                width,
-                x - 1,
-                y,
-                matte,
-                cutoff,
-                luma_floor,
-                spread_limit,
-            );
-        }
-        if x + 1 < width {
-            enqueue_matte_candidate(
-                image,
-                matte_mask,
-                queue,
-                width,
-                x + 1,
-                y,
-                matte,
-                cutoff,
-                luma_floor,
-                spread_limit,
-            );
-        }
-        if y > 0 {
-            enqueue_matte_candidate(
-                image,
-                matte_mask,
-                queue,
-                width,
-                x,
-                y - 1,
-                matte,
-                cutoff,
-                luma_floor,
-                spread_limit,
-            );
-        }
-        if y + 1 < height {
-            enqueue_matte_candidate(
-                image,
-                matte_mask,
-                queue,
-                width,
-                x,
-                y + 1,
-                matte,
-                cutoff,
-                luma_floor,
-                spread_limit,
-            );
-        }
-    }
-}
-
-fn matte_neighbor_weight(matte_mask: &[bool], width: u32, height: u32, x: u32, y: u32) -> f32 {
-    let mut weight = 0.0;
-    for y_offset in -1..=1 {
-        for x_offset in -1..=1 {
-            if x_offset == 0 && y_offset == 0 {
-                continue;
-            }
-            let Some(sample_x) = x.checked_add_signed(x_offset) else {
-                continue;
-            };
-            let Some(sample_y) = y.checked_add_signed(y_offset) else {
-                continue;
-            };
-            if sample_x >= width || sample_y >= height {
-                continue;
-            }
-            if matte_mask[pixel_index(width, sample_x, sample_y)] {
-                weight += if x_offset == 0 || y_offset == 0 {
-                    1.0
-                } else {
-                    0.7
-                };
-            }
-        }
-    }
-    weight
-}
-
-fn foreground_neighbor_color(
-    image: &RgbaImage,
-    matte_mask: &[bool],
-    width: u32,
-    height: u32,
-    x: u32,
-    y: u32,
-) -> Option<(u8, u8, u8)> {
-    let mut red = 0.0;
-    let mut green = 0.0;
-    let mut blue = 0.0;
-    let mut total = 0.0;
-    for radius in 1..=4 {
-        for y_offset in -radius..=radius {
-            for x_offset in -radius..=radius {
-                let Some(sample_x) = x.checked_add_signed(x_offset) else {
-                    continue;
-                };
-                let Some(sample_y) = y.checked_add_signed(y_offset) else {
-                    continue;
-                };
-                if sample_x >= width || sample_y >= height {
-                    continue;
-                }
-                if matte_mask[pixel_index(width, sample_x, sample_y)] {
-                    continue;
-                }
-                let Rgba([r, g, b, a]) = *image.get_pixel(sample_x, sample_y);
-                if a <= 16 {
-                    continue;
-                }
-                let distance = ((x_offset * x_offset + y_offset * y_offset) as f32)
-                    .sqrt()
-                    .max(1.0);
-                let weight = (a as f32 / 255.0) / distance;
-                red += r as f32 * weight;
-                green += g as f32 * weight;
-                blue += b as f32 * weight;
-                total += weight;
-            }
-        }
-        if total > 0.0 {
-            break;
-        }
-    }
-    (total > 0.0).then(|| {
-        (
-            (red / total).round().clamp(0.0, 255.0) as u8,
-            (green / total).round().clamp(0.0, 255.0) as u8,
-            (blue / total).round().clamp(0.0, 255.0) as u8,
-        )
-    })
-}
-
-fn lerp_u8(from: u8, to: u8, amount: f32) -> u8 {
-    (from as f32 + (to as f32 - from as f32) * amount)
-        .round()
-        .clamp(0.0, 255.0) as u8
-}
-
-fn encode_png_base64(image: DynamicImage) -> AppResult<String> {
-    Ok(general_purpose::STANDARD.encode(encode_png(image)?))
-}
-
-fn encode_png(image: DynamicImage) -> AppResult<Vec<u8>> {
-    let mut cursor = Cursor::new(Vec::new());
-    image
-        .write_to(&mut cursor, ImageFormat::Png)
-        .map_err(image_error)?;
-    Ok(cursor.into_inner())
-}
-
-fn decode_image_value(value: &str) -> AppResult<(Vec<u8>, String)> {
-    let (mime, bytes) = decode_image_payload(value, "image")?;
-    let ext = extension_for_image_mime(&mime).unwrap_or("png");
-    Ok((bytes, ext.to_string()))
-}
-
-fn extract_base64_image_data(value: &str) -> &str {
-    value
-        .split_once(',')
-        .map(|(_, data)| data)
-        .unwrap_or(value)
-        .trim()
-}
-
-fn sprite_info_from_path(
-    path: &Path,
-    owner_kind: SpriteOwnerKind,
-    owner_id: &str,
-) -> AppResult<Value> {
-    let filename = file_name(path)?;
-    let expression = expression_from_path(path);
-    let metadata = fs::metadata(path)?;
-    let cache_key = sprite_cache_key(&metadata);
-    let mut url = file_path_asset_url(path);
-    url.push_str("?v=");
-    url.push_str(&cache_key);
-    Ok(json!({
-        "expression": expression,
-        "filename": filename,
-        "absolutePath": path.to_string_lossy(),
-        "ownerId": owner_id,
-        "ownerType": owner_kind.as_str(),
-        "size": metadata.len(),
-        "cacheKey": cache_key,
-        "url": url
-    }))
-}
-
-fn sprite_cache_key(metadata: &fs::Metadata) -> String {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis().to_string())
-        .unwrap_or_else(|| metadata.len().to_string())
-}
-
-fn list_sprites_for_dir(
-    dir: &Path,
-    owner_kind: SpriteOwnerKind,
-    owner_id: &str,
-) -> AppResult<Value> {
-    let mut items = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() || !is_sprite_file(&path) {
-            continue;
-        }
-        items.push(sprite_info_from_path(&path, owner_kind, owner_id)?);
-    }
-    items.sort_by(|a, b| {
-        a.get("expression")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .cmp(b.get("expression").and_then(Value::as_str).unwrap_or(""))
-    });
-    Ok(Value::Array(items))
-}
-
-fn sprite_cleanup_restore_points_dir(sprite_dir: &Path) -> PathBuf {
-    sprite_dir.join(SPRITE_CLEANUP_RESTORE_POINTS_DIR)
-}
-
-fn cleanup_restore_point_created_millis(id: &str) -> Option<u128> {
-    let (prefix, suffix) = id.split_once('-')?;
-    if prefix.is_empty() || suffix.is_empty() {
-        return None;
-    }
-    prefix.parse::<u128>().ok()
-}
-
-fn collect_sprite_cleanup_restore_points(sprite_dir: &Path) -> Vec<SpriteCleanupRestorePoint> {
-    let restore_points_dir = sprite_cleanup_restore_points_dir(sprite_dir);
-    if !restore_points_dir.exists() {
-        return Vec::new();
-    }
-
-    let entries = match fs::read_dir(&restore_points_dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            log::warn!(
-                "could not inspect sprite cleanup restore points at {}: {error}",
-                restore_points_dir.display()
-            );
-            return Vec::new();
-        }
-    };
-
-    let mut points = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                log::warn!(
-                    "could not inspect sprite cleanup restore point entry under {}: {error}",
-                    restore_points_dir.display()
-                );
-                continue;
-            }
-        };
-        match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => {}
-            Ok(_) => continue,
-            Err(error) => {
-                log::warn!(
-                    "could not inspect sprite cleanup restore point at {}: {error}",
-                    entry.path().display()
-                );
-                continue;
-            }
-        }
-        let id = entry.file_name().to_string_lossy().to_string();
-        let Some(created_millis) = cleanup_restore_point_created_millis(&id) else {
-            continue;
-        };
-        points.push(SpriteCleanupRestorePoint {
-            id,
-            created_millis,
-            path: entry.path(),
-        });
-    }
-    points
-}
-
-fn prune_sprite_cleanup_restore_points(
-    sprite_dir: &Path,
-    keep_latest: usize,
-    protected_restore_point_id: Option<&str>,
-) {
-    let mut points = collect_sprite_cleanup_restore_points(sprite_dir);
-    if points.len() <= keep_latest {
-        return;
-    }
-
-    points.sort_by(|a, b| {
-        b.created_millis
-            .cmp(&a.created_millis)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-
-    let mut keep_ids = protected_restore_point_id
-        .map(|id| vec![id.to_string()])
-        .unwrap_or_default();
-    for point in &points {
-        if keep_ids.len() >= keep_latest {
-            break;
-        }
-        if keep_ids.iter().any(|id| id == &point.id) {
-            continue;
-        }
-        keep_ids.push(point.id.clone());
-    }
-
-    for point in points {
-        if keep_ids.iter().any(|id| id == &point.id) {
-            continue;
-        }
-        if let Err(error) = fs::remove_dir_all(&point.path) {
-            log::warn!(
-                "could not prune sprite cleanup restore point {} at {}: {error}",
-                point.id,
-                point.path.display()
-            );
-        }
-    }
-}
-
-fn sprites_dir(
-    state: &AppState,
-    owner_kind: SpriteOwnerKind,
-    owner_id: &str,
-) -> AppResult<PathBuf> {
-    validate_safe_segment(owner_id, owner_kind.owner_label())?;
-    if owner_kind == SpriteOwnerKind::Character && owner_id.eq_ignore_ascii_case("personas") {
-        return Err(AppError::invalid_input("Invalid character id"));
-    }
-    match owner_kind {
-        SpriteOwnerKind::Character => Ok(state.data_dir.join("sprites").join(owner_id)),
-        SpriteOwnerKind::Persona => {
-            migrate_legacy_persona_sprites_if_unambiguous(state, owner_id)?;
-            Ok(persona_sprites_dir(state, owner_id))
-        }
-    }
-}
-
-fn persona_sprites_dir(state: &AppState, persona_id: &str) -> PathBuf {
-    state
-        .data_dir
-        .join("sprites")
-        .join("personas")
-        .join(persona_id)
-}
-
-/// Best-effort removal of an owner's entire sprite directory on entity delete.
-/// Mirrors the avatar-cleanup pattern: failures are logged, never propagated, so a
-/// missing or locked sprite dir can't block the delete.
-///
-/// Resolves the canonical sprite directory WITHOUT running legacy migration: destructive
-/// cleanup must not depend on migration succeeding (a migration error would otherwise leak the
-/// namespaced dir), and it must never remove the legacy `sprites/<id>` path for a persona, since
-/// that path can belong to a character that shares the id. The owner id is validated first so a
-/// malformed value can't escape the sprites tree.
 pub(crate) fn remove_owned_sprite_dir(
     state: &AppState,
     owner_kind: SpriteOwnerKind,
     owner_id: &str,
 ) {
-    if validate_safe_segment(owner_id, owner_kind.owner_label()).is_err() {
+    if !is_safe_single_path_segment(owner_id) {
         return;
     }
     if owner_kind == SpriteOwnerKind::Character && owner_id.eq_ignore_ascii_case("personas") {
         return;
     }
+
     let sprites_root = state.data_dir.join("sprites");
-    let Ok(canonical_sprites_root) = fs::canonicalize(&sprites_root) else {
-        return;
-    };
-    let dir = match owner_kind {
+    let target = match owner_kind {
         SpriteOwnerKind::Character => sprites_root.join(owner_id),
-        SpriteOwnerKind::Persona => persona_sprites_dir(state, owner_id),
+        SpriteOwnerKind::Persona => sprites_root.join("personas").join(owner_id),
     };
-    if !dir.exists() {
-        return;
-    }
-    if fs::symlink_metadata(&dir)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return;
-    }
-    let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+
+    let Ok(meta) = fs::symlink_metadata(&target) else {
         return;
     };
-    if !canonical_dir.starts_with(&canonical_sprites_root)
-        || canonical_dir == canonical_sprites_root
-    {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return;
     }
-    if let Err(error) = fs::remove_dir_all(&canonical_dir) {
+
+    let Ok(canonical_root) = fs::canonicalize(&sprites_root) else {
+        return;
+    };
+    let Ok(canonical_target) = fs::canonicalize(&target) else {
+        return;
+    };
+    if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+        return;
+    }
+    if owner_kind == SpriteOwnerKind::Persona {
+        if let Ok(canonical_personas_root) = fs::canonicalize(sprites_root.join("personas")) {
+            if !canonical_target.starts_with(&canonical_personas_root)
+                || canonical_target == canonical_personas_root
+            {
+                return;
+            }
+        }
+    }
+
+    if let Err(error) = fs::remove_dir_all(&canonical_target) {
         log::warn!(
-            "could not remove {} sprite directory at {}: {error}",
-            owner_kind.as_str(),
-            canonical_dir.display()
+            "could not remove owned sprite directory {}: {error}",
+            canonical_target.display()
         );
     }
 }
 
-fn legacy_persona_sprites_dir(state: &AppState, persona_id: &str) -> PathBuf {
-    state.data_dir.join("sprites").join(persona_id)
-}
+// ============================================================================
+// Owner Directory Resolution & Persona Legacy Migration
+// ============================================================================
 
-fn migrate_legacy_persona_sprites_if_unambiguous(
-    state: &AppState,
-    persona_id: &str,
-) -> AppResult<()> {
-    let legacy_dir = legacy_persona_sprites_dir(state, persona_id);
-    let persona_namespace_dir = state.data_dir.join("sprites").join("personas");
-    if legacy_dir == persona_namespace_dir
-        || !legacy_dir.exists()
-        || state.storage.get("characters", persona_id)?.is_some()
+fn is_safe_single_path_segment(value: &str) -> bool {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains(':')
+        || value.contains('\0')
+        || value != value.trim()
     {
-        return Ok(());
+        return false;
+    }
+    let mut components = Path::new(value).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn is_safe_single_filename(value: &str) -> bool {
+    is_safe_single_path_segment(value)
+}
+
+fn resolve_owner_sprite_dir(
+    state: &AppState,
+    owner_kind: SpriteOwnerKind,
+    owner_id: &str,
+) -> AppResult<PathBuf> {
+    if !is_safe_single_path_segment(owner_id) {
+        return Err(AppError::invalid_input(owner_kind.invalid_id_message()));
     }
 
-    let next_dir = persona_sprites_dir(state, persona_id);
-    if next_dir.exists() {
-        move_directory_contents_without_overwrite(&legacy_dir, &next_dir)?;
+    let sprites_root = state.data_dir.join("sprites");
+    match owner_kind {
+        SpriteOwnerKind::Character => {
+            if owner_id.eq_ignore_ascii_case("personas") {
+                return Err(AppError::invalid_input("Invalid character id"));
+            }
+            Ok(sprites_root.join(owner_id))
+        }
+        SpriteOwnerKind::Persona => {
+            let personas_root = sprites_root.join("personas");
+            let persona_dir = personas_root.join(owner_id);
+            migrate_legacy_persona_sprite_dir(state, &sprites_root, &persona_dir, owner_id);
+            Ok(persona_dir)
+        }
+    }
+}
+
+fn migrate_legacy_persona_sprite_dir(
+    state: &AppState,
+    sprites_root: &Path,
+    persona_dir: &Path,
+    persona_id: &str,
+) {
+    if persona_id.eq_ignore_ascii_case("personas") {
+        return;
+    }
+    let legacy_dir = sprites_root.join(persona_id);
+    let Ok(legacy_meta) = fs::symlink_metadata(&legacy_dir) else {
+        return;
+    };
+    if legacy_meta.file_type().is_symlink() || !legacy_meta.is_dir() {
+        return;
+    }
+
+    // Do not migrate if a character record shares the same id.
+    if state
+        .storage
+        .get("characters", persona_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+
+    let Some(personas_root) = persona_dir.parent() else {
+        return;
+    };
+    if fs::create_dir_all(personas_root).is_err() {
+        return;
+    }
+
+    if !persona_dir.exists() {
+        if fs::rename(&legacy_dir, persona_dir).is_ok() {
+            return;
+        }
+        if fs::create_dir_all(persona_dir).is_err() {
+            return;
+        }
     } else {
-        if let Some(parent) = next_dir.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&legacy_dir, &next_dir)?;
-    }
-    Ok(())
-}
-
-fn move_directory_contents_without_overwrite(src_dir: &Path, dst_dir: &Path) -> AppResult<()> {
-    fs::create_dir_all(dst_dir)?;
-    ensure_directory_merge_has_no_conflicts(src_dir, dst_dir)?;
-
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst_dir.join(entry.file_name());
-
-        if dst_path.exists() {
-            return Err(AppError::invalid_input(format!(
-                "Persona sprite migration destination already exists: {}",
-                dst_path.display()
-            )));
-        }
-
-        if entry.file_type()?.is_dir() {
-            fs::create_dir_all(&dst_path)?;
-            move_directory_contents_without_overwrite(&src_path, &dst_path)?;
-        } else {
-            fs::rename(&src_path, &dst_path)?;
+        let Ok(target_meta) = fs::symlink_metadata(persona_dir) else {
+            return;
+        };
+        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+            return;
         }
     }
 
-    fs::remove_dir_all(src_dir)?;
-    Ok(())
-}
+    let Ok(legacy_entries) = fs::read_dir(&legacy_dir) else {
+        return;
+    };
+    let legacy_paths: Vec<PathBuf> = legacy_entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
 
-fn ensure_directory_merge_has_no_conflicts(src_dir: &Path, dst_dir: &Path) -> AppResult<()> {
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        let dst_path = dst_dir.join(entry.file_name());
+    let Ok(target_entries) = fs::read_dir(persona_dir) else {
+        return;
+    };
+    let target_names: HashSet<String> = target_entries
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.to_ascii_lowercase()))
+        })
+        .collect();
 
-        if dst_path.exists() {
-            return Err(AppError::invalid_input(format!(
-                "Persona sprite migration destination already exists: {}",
-                dst_path.display()
-            )));
+    // Abort merge if any entry collides (case-insensitive) with an existing entry.
+    for path in &legacy_paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        if target_names.contains(&name.to_ascii_lowercase()) {
+            return;
         }
     }
 
-    Ok(())
-}
-
-fn sprite_file_paths(dir: &Path) -> AppResult<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file() && is_sprite_file(&path) {
-            paths.push(path);
+    let mut moved_all = true;
+    for path in legacy_paths {
+        let Some(name) = path.file_name() else {
+            moved_all = false;
+            continue;
+        };
+        let dest = persona_dir.join(name);
+        if fs::rename(&path, &dest).is_err() {
+            if path.is_file() {
+                if fs::copy(&path, &dest).is_ok() {
+                    let _ = fs::remove_file(&path);
+                } else {
+                    moved_all = false;
+                }
+            } else {
+                moved_all = false;
+            }
         }
     }
-    Ok(paths)
-}
 
-fn file_name(path: &Path) -> AppResult<String> {
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| AppError::invalid_input("Invalid sprite filename"))
-}
-
-fn expression_from_path(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn is_sprite_file(path: &Path) -> bool {
-    extension(path).is_some_and(|ext| SPRITE_EXTENSIONS.contains(&ext.as_str()))
-}
-
-fn is_cleanup_file(path: &Path) -> bool {
-    extension(path).is_some_and(|ext| CLEANUP_EXTENSIONS.contains(&ext.as_str()))
-}
-
-fn cleanup_file_rejection_message(path: &Path) -> &'static str {
-    if extension(path).is_some_and(|ext| ext == "avif") {
-        return "AVIF sprites are supported for storage, but background cleanup does not support AVIF yet";
+    if moved_all {
+        let _ = fs::remove_dir(&legacy_dir);
     }
-    "Only PNG, JPEG, and WEBP sprites can be background-cleaned"
 }
 
-fn extension(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase())
-}
+// ============================================================================
+// Sprite File Helpers & Restore Points
+// ============================================================================
 
-fn normalize_sprite_expression(raw: &str) -> String {
-    raw.trim()
+fn normalize_expression(value: &str) -> String {
+    value
+        .trim()
         .to_ascii_lowercase()
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-' {
                 ch
             } else {
                 '_'
@@ -2582,131 +1546,1278 @@ fn normalize_sprite_expression(raw: &str) -> String {
         .collect()
 }
 
-fn cleanup_strength(body: &Value) -> u8 {
-    body.get("cleanupStrength")
-        .and_then(Value::as_u64)
-        .unwrap_or(35)
-        .min(100) as u8
-}
-
-fn cleanup_engine(body: &Value) -> String {
-    match body
-        .get("engine")
-        .and_then(Value::as_str)
-        .unwrap_or("auto")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "backgroundremover" | "background-remover" | "ai" => "backgroundremover".to_string(),
-        "builtin" | "built-in" | "matte" | "white" => "builtin".to_string(),
-        _ => "auto".to_string(),
+fn resolve_upload_extension(mime: &str, filename_hint: Option<&str>) -> &'static str {
+    let candidate = extension_for_image_mime(mime)
+        .or_else(|| filename_hint.and_then(extension_from_filename))
+        .unwrap_or("png");
+    if SPRITE_EXTENSIONS.contains(&candidate) {
+        candidate
+    } else {
+        "png"
     }
 }
 
-fn env_bool(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+fn validate_cleanup_extension(ext: &str) -> AppResult<()> {
+    let lower = ext.to_ascii_lowercase();
+    if CLEANUP_EXTENSIONS.contains(&lower.as_str()) {
+        return Ok(());
+    }
+    if lower == "avif" {
+        return Err(AppError::invalid_input(
+            "AVIF sprites cannot be background-cleaned yet. Convert the sprite to PNG, JPEG, or WEBP first.",
+        ));
+    }
+    Err(AppError::invalid_input(
+        "Only PNG, JPEG, and WEBP sprites can be background-cleaned",
+    ))
 }
 
-#[cfg(test)]
-fn sprite_cleanup_test_delay() {
-    if let Ok(value) = env::var("SPRITE_CLEANUP_TEST_DELAY_MS") {
-        if let Ok(delay_ms) = value.trim().parse::<u64>() {
-            if delay_ms > 0 {
-                thread::sleep(Duration::from_millis(delay_ms));
+fn is_sprite_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|v| v.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .is_some_and(|ext| SPRITE_EXTENSIONS.contains(&ext.as_str()))
+}
+
+fn list_sprite_file_paths(dir: &Path) -> AppResult<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if is_sprite_extension(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn find_matching_sprite_files(
+    dir: &Path,
+    raw_expression: &str,
+    normalized_expression: &str,
+) -> AppResult<Vec<PathBuf>> {
+    let raw_trimmed = raw_expression.trim();
+    let mut matched = Vec::new();
+    for path in list_sprite_file_paths(dir)? {
+        let stem = path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        if stem == raw_trimmed
+            || stem.eq_ignore_ascii_case(raw_trimmed)
+            || stem == normalized_expression
+            || normalize_expression(stem) == normalized_expression
+        {
+            matched.push(path);
+        }
+    }
+    Ok(matched)
+}
+
+fn build_sprite_item(path: &Path, owner_id: &str, owner_kind: SpriteOwnerKind) -> AppResult<Value> {
+    let filename = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| AppError::invalid_input("Sprite path is missing a filename"))?
+        .to_string();
+    let expression = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or(&filename)
+        .to_string();
+    let metadata = fs::metadata(path)?;
+    let size = metadata.len();
+    let cache_key = metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(size);
+    let url = format!("{}?v={cache_key}", file_path_asset_url(path));
+
+    Ok(json!({
+        "expression": expression,
+        "filename": filename,
+        "absolutePath": path.to_string_lossy(),
+        "ownerId": owner_id,
+        "ownerType": owner_kind.as_str(),
+        "size": size,
+        "cacheKey": cache_key,
+        "url": url,
+    }))
+}
+
+fn list_sprite_items(
+    dir: &Path,
+    owner_id: &str,
+    owner_kind: SpriteOwnerKind,
+) -> AppResult<Vec<Value>> {
+    let mut items = Vec::new();
+    for path in list_sprite_file_paths(dir)? {
+        items.push(build_sprite_item(&path, owner_id, owner_kind)?);
+    }
+    items.sort_by(|a, b| {
+        let a_expr = a.get("expression").and_then(Value::as_str).unwrap_or("");
+        let b_expr = b.get("expression").and_then(Value::as_str).unwrap_or("");
+        a_expr.cmp(b_expr)
+    });
+    Ok(items)
+}
+
+fn same_path_or_file(a: &Path, b: &Path) -> bool {
+    a == b || same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn restore_point_sort_key(path: &Path) -> (u128, u128, String) {
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let parsed_millis = name
+        .split('-')
+        .next()
+        .and_then(|prefix| prefix.parse::<u128>().ok())
+        .unwrap_or(0);
+    let mtime_millis = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    (parsed_millis, mtime_millis, name)
+}
+
+fn prune_restore_points(dir: &Path, keep_id: Option<&str>) -> AppResult<()> {
+    let root = dir.join(SPRITE_CLEANUP_RESTORE_POINTS_DIR);
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let path = entry?.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        dirs.push(path);
+    }
+
+    if dirs.len() <= SPRITE_CLEANUP_RESTORE_POINT_LIMIT {
+        return Ok(());
+    }
+
+    dirs.sort_by_key(|p| std::cmp::Reverse(restore_point_sort_key(p)));
+
+    let mut kept = HashSet::new();
+    if let Some(keep) = keep_id {
+        kept.insert(keep.to_string());
+    }
+    for path in &dirs {
+        if kept.len() >= SPRITE_CLEANUP_RESTORE_POINT_LIMIT {
+            break;
+        }
+        if let Some(name) = path.file_name().and_then(|v| v.to_str()) {
+            kept.insert(name.to_string());
+        }
+    }
+
+    for path in dirs {
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        if !kept.contains(name) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Sprite Generation Planning & Prompt Compilation
+// ============================================================================
+
+fn sprite_generation_timeout_ms() -> u64 {
+    parse_timeout_env("SPRITE_GENERATION_TIMEOUT_MS")
+        .or_else(|| parse_timeout_env("IMAGE_GEN_TIMEOUT_MS"))
+        .unwrap_or(SPRITE_GENERATION_DEFAULT_TIMEOUT_MS)
+}
+
+fn backgroundremover_timeout_ms() -> u64 {
+    parse_timeout_env("BACKGROUNDREMOVER_TIMEOUT_MS")
+        .unwrap_or(BACKGROUNDREMOVER_DEFAULT_TIMEOUT_MS)
+}
+
+fn parse_timeout_env(name: &str) -> Option<u64> {
+    env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
+fn is_gpt_image_2_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower == "gpt-image-2" || lower.starts_with("gpt-image-2-")
+}
+
+fn prepare_sprite_generation(
+    state: &AppState,
+    body: &Value,
+) -> AppResult<(Value, String, SpritePlan)> {
+    let connection_id = required_string(body, "connectionId")?;
+    let connection = connection_secrets::connection_for_runtime(state, connection_id)
+        .ok()
+        .filter(|conn| conn.get("provider").and_then(Value::as_str) == Some("image_generation"))
+        .ok_or_else(|| {
+            AppError::not_found("Image generation connection not found or could not be decrypted")
+        })?;
+
+    let appearance = required_string(body, "appearance")?.trim().to_string();
+    let mut expressions = string_array_from_value(body.get("expressions"))
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if expressions.is_empty() {
+        return Err(AppError::invalid_input(
+            "At least one expression is required",
+        ));
+    }
+
+    let cols = body
+        .get("cols")
+        .and_then(Value::as_u64)
+        .unwrap_or(2)
+        .clamp(1, 6) as usize;
+    let rows = body
+        .get("rows")
+        .and_then(Value::as_u64)
+        .unwrap_or(3)
+        .clamp(1, 6) as usize;
+    let sprite_type = match body
+        .get("spriteType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some("full-body") => "full-body".to_string(),
+        _ => "expressions".to_string(),
+    };
+    let full_body_expression_mode = sprite_type == "full-body"
+        && body
+            .get("fullBodyExpressionMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    expressions.truncate(cols * rows);
+    let single_portrait = cols == 1 && rows == 1 && expressions.len() == 1;
+
+    let provider = images::image_generation_source(&connection);
+    let model = images::image_generation_model(&connection, &provider).unwrap_or_default();
+    let is_gpt_image = images::is_openai_gpt_image_model(&model);
+    let is_gpt_image_2 = is_gpt_image_2_model(&model);
+
+    let generate_individually =
+        sprite_type != "full-body" && !single_portrait && is_gpt_image && !is_gpt_image_2;
+
+    let base_cell_width = 512u64;
+    let base_cell_height = if sprite_type == "full-body" {
+        768u64
+    } else {
+        512u64
+    };
+    let raw_sheet_width = base_cell_width * cols as u64;
+    let raw_sheet_height = base_cell_height * rows as u64;
+
+    let (sheet_width, sheet_height, cell_width, cell_height) =
+        if is_gpt_image && (sprite_type == "full-body" || !is_gpt_image_2) {
+            let ratio = raw_sheet_width as f64 / raw_sheet_height.max(1) as f64;
+            let (sw, sh) = if ratio > 1.12 {
+                (1536u64, 1024u64)
+            } else if ratio < 0.88 {
+                (1024u64, 1536u64)
+            } else {
+                (1024u64, 1024u64)
+            };
+            (sw, sh, sw / cols as u64, sh / rows as u64)
+        } else {
+            (
+                raw_sheet_width,
+                raw_sheet_height,
+                base_cell_width,
+                base_cell_height,
+            )
+        };
+
+    let plan = SpritePlan {
+        cols,
+        rows,
+        sprite_type,
+        full_body_expression_mode,
+        single_portrait,
+        generate_individually,
+        expressions,
+        sheet_width,
+        sheet_height,
+        cell_width,
+        cell_height,
+        model,
+    };
+
+    Ok((connection, appearance, plan))
+}
+
+fn compile_sprite_items(
+    state: &AppState,
+    body: &Value,
+    appearance: &str,
+    plan: &SpritePlan,
+) -> Vec<CompiledSpriteItem> {
+    let native_transparent_png = body
+        .get("nativeTransparentPng")
+        .or_else(|| body.get("transparentBackground"))
+        .or_else(|| body.get("transparent_background"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let base_negative = body
+        .get("negativePrompt")
+        .or_else(|| body.get("negative_prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let is_gpt_image_2 = is_gpt_image_2_model(&plan.model);
+
+    if plan.generate_individually {
+        return plan
+            .expressions
+            .iter()
+            .map(|expression| {
+                let id = format!("sprite-{}", normalize_expression(expression));
+                let default_prompt = format!(
+                    "single character portrait sprite, one character only, head and shoulders portrait, centered in frame, no cropping, {SOLID_WHITE_STUDIO_BG_PHRASE}, {appearance}, facial expression: {expression}, anime/game sprite style, consistent character design, no grid, no panel borders, no text, no labels, no watermark"
+                );
+                let mut ctx = Map::new();
+                ctx.insert("defaultPrompt".to_string(), json!(default_prompt));
+                ctx.insert("appearance".to_string(), json!(appearance));
+                ctx.insert("expression".to_string(), json!(expression));
+                ctx.insert("spriteType".to_string(), json!(plan.sprite_type));
+
+                let mut prompt = prompt_overrides::resolve_registered_prompt_override(
+                    state,
+                    PROMPT_KEY_PORTRAIT_SINGLE,
+                    &ctx,
+                    default_prompt,
+                );
+                if native_transparent_png {
+                    prompt = apply_native_transparent_png_prompt(&prompt, is_gpt_image_2);
+                }
+
+                let (final_prompt, final_negative) =
+                    apply_review_override(body, &id, prompt, base_negative.clone());
+
+                CompiledSpriteItem {
+                    id,
+                    title: format!("Sprite: {expression}"),
+                    prompt: final_prompt,
+                    negative_prompt: final_negative,
+                    width: 1024,
+                    height: 1024,
+                }
+            })
+            .collect();
+    }
+
+    if plan.single_portrait {
+        let expression = plan
+            .expressions
+            .first()
+            .map(String::as_str)
+            .unwrap_or("neutral");
+        let id = format!("sprite-{}", normalize_expression(expression));
+        let is_full_body = plan.sprite_type == "full-body";
+        let (key, default_prompt) = if is_full_body {
+            (
+                PROMPT_KEY_FULL_BODY_SINGLE,
+                format!(
+                    "single full-body character sprite, one character only, entire body visible from head to toe, centered in frame, no cropping, {SOLID_WHITE_STUDIO_BG_PHRASE}, {appearance}, pose/action: {expression}, anime/game sprite style, consistent character design, no grid, no panel borders, no text, no labels, no watermark"
+                ),
+            )
+        } else {
+            (
+                PROMPT_KEY_PORTRAIT_SINGLE,
+                format!(
+                    "single character portrait sprite, one character only, head and shoulders portrait, centered in frame, no cropping, {SOLID_WHITE_STUDIO_BG_PHRASE}, {appearance}, facial expression: {expression}, anime/game sprite style, consistent character design, no grid, no panel borders, no text, no labels, no watermark"
+                ),
+            )
+        };
+
+        let mut ctx = Map::new();
+        ctx.insert("defaultPrompt".to_string(), json!(default_prompt));
+        ctx.insert("appearance".to_string(), json!(appearance));
+        ctx.insert("expression".to_string(), json!(expression));
+        ctx.insert("spriteType".to_string(), json!(plan.sprite_type));
+        if is_full_body {
+            ctx.insert("pose".to_string(), json!(expression));
+        }
+
+        let mut prompt =
+            prompt_overrides::resolve_registered_prompt_override(state, key, &ctx, default_prompt);
+        if native_transparent_png {
+            prompt = apply_native_transparent_png_prompt(&prompt, is_gpt_image_2);
+        }
+
+        let (final_prompt, final_negative) =
+            apply_review_override(body, &id, prompt, base_negative);
+
+        return vec![CompiledSpriteItem {
+            id,
+            title: format!("Sprite: {expression}"),
+            prompt: final_prompt,
+            negative_prompt: final_negative,
+            width: plan.sheet_width,
+            height: plan.sheet_height,
+        }];
+    }
+
+    // Sheet generation
+    let id = "sprite-sheet".to_string();
+    let expressions_csv = plan.expressions.join(", ");
+    let total_cells = plan.cols * plan.rows;
+    let count = plan.expressions.len();
+
+    let (key, default_prompt, title) = if plan.sprite_type == "full-body" {
+        if plan.full_body_expression_mode {
+            (
+                PROMPT_KEY_FULL_BODY_EXPRESSION_SHEET,
+                format!(
+                    "full-body character expression sprite sheet source image, designed to be sliced into cells, target output canvas is {}x{} pixels, with each cell exactly {}x{} pixels, strict {} columns by {} rows grid, same character in every cell, first {count} cells must match these facial expressions while keeping the same relaxed standing idle pose: {expressions_csv}, {appearance}, {SOLID_WHITE_STUDIO_BG_PHRASE}, no text, no labels, no watermark",
+                    plan.sheet_width,
+                    plan.sheet_height,
+                    plan.cell_width,
+                    plan.cell_height,
+                    plan.cols,
+                    plan.rows,
+                ),
+                "Full-Body Sprite Sheet".to_string(),
+            )
+        } else {
+            (
+                PROMPT_KEY_FULL_BODY_SHEET,
+                format!(
+                    "full-body character pose sprite sheet source image, designed to be sliced into cells, target output canvas is {}x{} pixels, with each cell exactly {}x{} pixels, strict {} columns by {} rows grid, same character in every cell, first {count} cells must match these poses: {expressions_csv}, {appearance}, {SOLID_WHITE_STUDIO_BG_PHRASE}, no text, no labels, no watermark",
+                    plan.sheet_width,
+                    plan.sheet_height,
+                    plan.cell_width,
+                    plan.cell_height,
+                    plan.cols,
+                    plan.rows,
+                ),
+                "Full-Body Sprite Sheet".to_string(),
+            )
+        }
+    } else {
+        (
+            PROMPT_KEY_EXPRESSION_SHEET,
+            format!(
+                "character expression sprite sheet source image, designed to be sliced into cells, EXACTLY {total_cells} total portrait cells and every cell must be filled, strict {} columns by {} rows grid, same character in every cell, expressions left-to-right top-to-bottom: {expressions_csv}, {appearance}, {SOLID_WHITE_STUDIO_BG_PHRASE}, no text, no labels, no watermark",
+                plan.cols,
+                plan.rows,
+            ),
+            "Expression Sprite Sheet".to_string(),
+        )
+    };
+
+    let mut ctx = Map::new();
+    ctx.insert("defaultPrompt".to_string(), json!(default_prompt));
+    ctx.insert("appearance".to_string(), json!(appearance));
+    ctx.insert("expressions".to_string(), json!(expressions_csv));
+    ctx.insert("cols".to_string(), json!(plan.cols));
+    ctx.insert("rows".to_string(), json!(plan.rows));
+    ctx.insert("sheetWidth".to_string(), json!(plan.sheet_width));
+    ctx.insert("sheetHeight".to_string(), json!(plan.sheet_height));
+    ctx.insert("cellWidth".to_string(), json!(plan.cell_width));
+    ctx.insert("cellHeight".to_string(), json!(plan.cell_height));
+    if key == PROMPT_KEY_EXPRESSION_SHEET {
+        ctx.insert("expressionList".to_string(), json!(expressions_csv));
+        ctx.insert("expressionCount".to_string(), json!(count));
+    } else if key == PROMPT_KEY_FULL_BODY_SHEET {
+        ctx.insert("poseList".to_string(), json!(expressions_csv));
+        ctx.insert("poseCount".to_string(), json!(count));
+        ctx.insert("cellCount".to_string(), json!(total_cells));
+    }
+
+    let mut prompt =
+        prompt_overrides::resolve_registered_prompt_override(state, key, &ctx, default_prompt);
+    if native_transparent_png {
+        prompt = apply_native_transparent_png_prompt(&prompt, is_gpt_image_2);
+    }
+
+    let (reviewed_prompt, reviewed_negative) =
+        apply_review_override(body, &id, prompt, base_negative);
+
+    let final_prompt = enforce_sheet_layout_prompt(&reviewed_prompt, plan);
+    let final_negative = Some(enforce_sheet_negative_prompt(
+        reviewed_negative.as_deref(),
+        plan,
+    ));
+
+    vec![CompiledSpriteItem {
+        id,
+        title,
+        prompt: final_prompt,
+        negative_prompt: final_negative,
+        width: plan.sheet_width,
+        height: plan.sheet_height,
+    }]
+}
+
+fn apply_native_transparent_png_prompt(prompt: &str, is_gpt_image_2: bool) -> String {
+    let replacement = if is_gpt_image_2 {
+        "flat #ffffff solid white background (keep background flat #ffffff for clean cutout)"
+    } else {
+        "transparent background, true alpha transparency, no backdrop"
+    };
+
+    if let Some(pos) = prompt
+        .to_ascii_lowercase()
+        .find(SOLID_WHITE_STUDIO_BG_PHRASE)
+    {
+        let mut out = String::with_capacity(prompt.len() + replacement.len());
+        out.push_str(&prompt[..pos]);
+        out.push_str(replacement);
+        out.push_str(&prompt[pos + SOLID_WHITE_STUDIO_BG_PHRASE.len()..]);
+        out
+    } else if prompt.trim().is_empty() {
+        replacement.to_string()
+    } else {
+        format!("{}, {replacement}", prompt.trim_end_matches([',', ' ']))
+    }
+}
+
+fn apply_review_override(
+    body: &Value,
+    id: &str,
+    default_prompt: String,
+    default_negative: Option<String>,
+) -> (String, Option<String>) {
+    let Some(review) = images::image_prompt_override(body, id) else {
+        return (default_prompt, default_negative);
+    };
+    let negative = if review.has_negative_prompt {
+        review.negative_prompt
+    } else {
+        default_negative
+    };
+    (review.prompt, negative)
+}
+
+fn enforce_sheet_layout_prompt(prompt: &str, plan: &SpritePlan) -> String {
+    let lower = prompt.to_ascii_lowercase();
+    let grid_phrase = format!("strict {} columns by {} rows grid", plan.cols, plan.rows);
+    let alt_grid = format!("{}x{}", plan.cols, plan.rows);
+    if lower.contains(&grid_phrase) || (lower.contains(&alt_grid) && lower.contains("grid")) {
+        return prompt.to_string();
+    }
+    let total_cells = plan.cols * plan.rows;
+    let layout_clause = format!(
+        "{grid_phrase}, EXACTLY {total_cells} equal cells ({}x{} canvas, {}x{} per cell), expressions left-to-right top-to-bottom: {}",
+        plan.sheet_width,
+        plan.sheet_height,
+        plan.cell_width,
+        plan.cell_height,
+        plan.expressions.join(", "),
+    );
+    if prompt.trim().is_empty() {
+        layout_clause
+    } else {
+        format!("{}. {layout_clause}", prompt.trim_end_matches(['.', ' ']))
+    }
+}
+
+fn mandatory_sheet_negative_terms(plan: &SpritePlan) -> Vec<&'static str> {
+    let mut terms = vec![
+        "text",
+        "labels",
+        "numbers",
+        "captions",
+        "watermark",
+        "blank cells",
+        "missing cells",
+        "extra cells",
+        "extra rows",
+        "extra columns",
+        "merged cells",
+        "uneven grid",
+        "diagonal layout",
+        "duplicate expressions",
+        "cropped face",
+    ];
+    if plan.sprite_type == "full-body" {
+        terms.extend([
+            "cropped body",
+            "cut off feet",
+            "missing feet",
+            "single poster composition",
+        ]);
+    }
+    if plan.full_body_expression_mode {
+        terms.extend([
+            "action pose",
+            "walking pose",
+            "running pose",
+            "combat pose",
+            "different body poses",
+        ]);
+    }
+    terms
+}
+
+fn enforce_sheet_negative_prompt(existing: Option<&str>, plan: &SpritePlan) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(raw) = existing {
+        for fragment in raw.split(',') {
+            let trimmed = fragment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+
+    for term in mandatory_sheet_negative_terms(plan) {
+        if seen.insert(term.to_ascii_lowercase()) {
+            parts.push(term.to_string());
+        }
+    }
+
+    parts.join(", ")
+}
+
+// ============================================================================
+// Image Decode Guards & Slicing
+// ============================================================================
+
+fn decode_raw_or_data_url_image(value: &str) -> AppResult<Vec<u8>> {
+    let (_, bytes) = decode_image_payload(value, "image")?;
+    Ok(bytes)
+}
+
+fn decode_sprite_image(bytes: &[u8]) -> AppResult<DynamicImage> {
+    if bytes.is_empty() {
+        return Err(AppError::new("invalid_image", "Sprite image data is empty"));
+    }
+
+    let dim_reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| {
+            AppError::new(
+                "invalid_image",
+                format!("Could not read sprite image header: {error}"),
+            )
+        })?;
+    let (width, height) = dim_reader.into_dimensions().map_err(|error| {
+        AppError::new(
+            "invalid_image",
+            format!("Could not inspect sprite image dimensions: {error}"),
+        )
+    })?;
+
+    if width == 0 || height == 0 {
+        return Err(AppError::new(
+            "invalid_image",
+            "Sprite image dimensions must be non-zero",
+        ));
+    }
+    if width > MAX_SPRITE_IMAGE_DIMENSION || height > MAX_SPRITE_IMAGE_DIMENSION {
+        return Err(AppError::new(
+            "sprite_image_too_large",
+            format!(
+                "Sprite image dimensions {width}x{height} exceed the {MAX_SPRITE_IMAGE_DIMENSION}px limit"
+            ),
+        ));
+    }
+    let total_pixels = (width as u64).saturating_mul(height as u64);
+    if total_pixels > MAX_SPRITE_IMAGE_PIXELS {
+        return Err(AppError::new(
+            "sprite_image_too_large",
+            format!(
+                "Sprite image pixel count {total_pixels} exceeds the {MAX_SPRITE_IMAGE_PIXELS} pixel limit"
+            ),
+        ));
+    }
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SPRITE_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_SPRITE_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_SPRITE_IMAGE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| {
+            AppError::new(
+                "invalid_image",
+                format!("Could not read sprite image format: {error}"),
+            )
+        })?;
+    reader.limits(limits);
+    reader.decode().map_err(|error| {
+        AppError::new(
+            "invalid_image",
+            format!("Could not decode sprite image: {error}"),
+        )
+    })
+}
+
+fn encode_dynamic_image_png(image: &DynamicImage) -> AppResult<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    image
+        .write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|error| AppError::new("sprite_encode_error", error.to_string()))?;
+    Ok(cursor.into_inner())
+}
+
+fn encode_rgba_png(image: &RgbaImage) -> AppResult<Vec<u8>> {
+    encode_dynamic_image_png(&DynamicImage::ImageRgba8(image.clone()))
+}
+
+fn slice_sheet_cells(
+    sheet: &DynamicImage,
+    cols: usize,
+    rows: usize,
+    expressions: &[String],
+) -> AppResult<Vec<Value>> {
+    let (sheet_w, sheet_h) = sheet.dimensions();
+    let cols_u64 = cols.max(1) as u64;
+    let rows_u64 = rows.max(1) as u64;
+    let mut cells = Vec::with_capacity(expressions.len());
+
+    for (index, expression) in expressions.iter().enumerate() {
+        let row = (index / cols.max(1)) as u64;
+        let col = (index % cols.max(1)) as u64;
+        let x0 = ((col * sheet_w as u64) / cols_u64) as u32;
+        let x1 = (((col + 1) * sheet_w as u64) / cols_u64) as u32;
+        let y0 = ((row * sheet_h as u64) / rows_u64) as u32;
+        let y1 = (((row + 1) * sheet_h as u64) / rows_u64) as u32;
+        let crop_w = x1.saturating_sub(x0).max(1).min(sheet_w.saturating_sub(x0));
+        let crop_h = y1.saturating_sub(y0).max(1).min(sheet_h.saturating_sub(y0));
+        let cell = sheet.crop_imm(x0, y0, crop_w, crop_h);
+        let cell_bytes = encode_dynamic_image_png(&cell)?;
+        cells.push(json!({
+            "expression": expression,
+            "base64": general_purpose::STANDARD.encode(cell_bytes),
+        }));
+    }
+    Ok(cells)
+}
+
+// ============================================================================
+// Built-In Matte Cleanup
+// ============================================================================
+
+fn parse_cleanup_strength(body: &Value) -> u32 {
+    body.get("cleanupStrength")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|v| v.round().clamp(0.0, 100.0) as u64))
+        })
+        .unwrap_or(35)
+        .min(100) as u32
+}
+
+fn pixel_luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32)
+}
+
+fn pixel_spread(r: u8, g: u8, b: u8) -> u8 {
+    r.max(g).max(b) - r.min(g).min(b)
+}
+
+fn matte_distance(r: u8, g: u8, b: u8, matte: (u8, u8, u8)) -> f32 {
+    let dr = r as f32 - matte.0 as f32;
+    let dg = g as f32 - matte.1 as f32;
+    let db = b as f32 - matte.2 as f32;
+    ((dr * dr + dg * dg + db * db) / 3.0).sqrt()
+}
+
+fn median_u8(mut values: Vec<u8>) -> u8 {
+    if values.is_empty() {
+        return 255;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        ((values[mid - 1] as u16 + values[mid] as u16) / 2) as u8
+    }
+}
+
+fn estimate_border_matte(rgba: &RgbaImage, luma_floor: f32, spread_limit: f32) -> (u8, u8, u8) {
+    let (w, h) = rgba.dimensions();
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+
+    let min_luma = luma_floor.min(175.0);
+    let max_spread = spread_limit.max(36.0);
+
+    let mut sample = |x: u32, y: u32| {
+        let Rgba([r, g, b, a]) = *rgba.get_pixel(x, y);
+        if a < 180 {
+            return;
+        }
+        let luma = pixel_luma(r, g, b);
+        let spread = pixel_spread(r, g, b) as f32;
+        if luma >= min_luma && spread <= max_spread {
+            rs.push(r);
+            gs.push(g);
+            bs.push(b);
+        }
+    };
+
+    for x in 0..w {
+        sample(x, 0);
+        if h > 1 {
+            sample(x, h - 1);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        sample(0, y);
+        if w > 1 {
+            sample(w - 1, y);
+        }
+    }
+
+    if rs.is_empty() {
+        (255, 255, 255)
+    } else {
+        (median_u8(rs), median_u8(gs), median_u8(bs))
+    }
+}
+
+fn cleanup_image(bytes: &[u8], strength: u32) -> AppResult<Vec<u8>> {
+    let decoded = decode_sprite_image(bytes)?;
+    let mut rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return encode_rgba_png(&rgba);
+    }
+
+    let t = (strength.min(100) as f32) / 100.0;
+    let hard_cutoff = 16.0 + 36.0 * t;
+    let soft_cutoff = 32.0 + 64.0 * t;
+    let luma_floor = 225.0 - 80.0 * t;
+    let spread_limit = 20.0 + 48.0 * t;
+
+    let matte = estimate_border_matte(&rgba, luma_floor, spread_limit);
+
+    let width = w as usize;
+    let height = h as usize;
+    let total = width * height;
+    let mut matte_mask = vec![false; total];
+    let mut queue = VecDeque::new();
+
+    let is_hard_matte = |pixel: Rgba<u8>| -> bool {
+        let [r, g, b, a] = pixel.0;
+        if a <= 16 {
+            return true;
+        }
+        let luma = pixel_luma(r, g, b);
+        let spread = pixel_spread(r, g, b) as f32;
+        let dist = matte_distance(r, g, b, matte);
+        dist <= hard_cutoff && luma >= luma_floor && spread <= spread_limit
+    };
+
+    // Pass 1: seed BFS from all four borders.
+    let try_seed = |x: usize, y: usize, mask: &mut [bool], q: &mut VecDeque<(usize, usize)>| {
+        let idx = y * width + x;
+        if !mask[idx] && is_hard_matte(*rgba.get_pixel(x as u32, y as u32)) {
+            mask[idx] = true;
+            q.push_back((x, y));
+        }
+    };
+
+    for x in 0..width {
+        try_seed(x, 0, &mut matte_mask, &mut queue);
+        if height > 1 {
+            try_seed(x, height - 1, &mut matte_mask, &mut queue);
+        }
+    }
+    for y in 1..height.saturating_sub(1) {
+        try_seed(0, y, &mut matte_mask, &mut queue);
+        if width > 1 {
+            try_seed(width - 1, y, &mut matte_mask, &mut queue);
+        }
+    }
+
+    flood_fill_matte(
+        &rgba,
+        width,
+        height,
+        &mut matte_mask,
+        &mut queue,
+        &is_hard_matte,
+    );
+
+    // Pass 2: detect broad interior horizontal/vertical gutters (>= 34% row/col span) and flood-fill.
+    let min_row_gutter = ((width as f32) * 0.34).ceil().max(2.0) as usize;
+    let min_col_gutter = ((height as f32) * 0.34).ceil().max(2.0) as usize;
+
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            let idx = y * width + x;
+            if matte_mask[idx] || !is_hard_matte(*rgba.get_pixel(x as u32, y as u32)) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width {
+                let run_idx = y * width + x;
+                if matte_mask[run_idx] || !is_hard_matte(*rgba.get_pixel(x as u32, y as u32)) {
+                    break;
+                }
+                x += 1;
+            }
+            if x - start >= min_row_gutter {
+                for gx in start..x {
+                    let gidx = y * width + gx;
+                    if !matte_mask[gidx] {
+                        matte_mask[gidx] = true;
+                        queue.push_back((gx, y));
+                    }
+                }
+            }
+        }
+    }
+
+    for x in 0..width {
+        let mut y = 0;
+        while y < height {
+            let idx = y * width + x;
+            if matte_mask[idx] || !is_hard_matte(*rgba.get_pixel(x as u32, y as u32)) {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < height {
+                let run_idx = y * width + x;
+                if matte_mask[run_idx] || !is_hard_matte(*rgba.get_pixel(x as u32, y as u32)) {
+                    break;
+                }
+                y += 1;
+            }
+            if y - start >= min_col_gutter {
+                for gy in start..y {
+                    let gidx = gy * width + x;
+                    if !matte_mask[gidx] {
+                        matte_mask[gidx] = true;
+                        queue.push_back((x, gy));
+                    }
+                }
+            }
+        }
+    }
+
+    flood_fill_matte(
+        &rgba,
+        width,
+        height,
+        &mut matte_mask,
+        &mut queue,
+        &is_hard_matte,
+    );
+
+    // Clear matte pixels.
+    for y in 0..height {
+        for x in 0..width {
+            if matte_mask[y * width + x] {
+                rgba.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+
+    // Pass 3: de-fringe and color-bleed halo pixels bordering matte toward nearest opaque foreground neighbors.
+    let snapshot = rgba.clone();
+    let halo_luma_floor = (luma_floor - 25.0).max(0.0);
+    let halo_spread_limit = spread_limit + 20.0;
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            if matte_mask[idx] {
+                continue;
+            }
+            let Rgba([r, g, b, a]) = *snapshot.get_pixel(x as u32, y as u32);
+            if a == 0 {
+                continue;
+            }
+            if !has_matte_neighbor(x, y, width, height, &matte_mask) {
+                continue;
+            }
+
+            let dist = matte_distance(r, g, b, matte);
+            let luma = pixel_luma(r, g, b);
+            let spread = pixel_spread(r, g, b) as f32;
+
+            if dist <= soft_cutoff && luma >= halo_luma_floor && spread <= halo_spread_limit {
+                let ramp =
+                    ((dist - hard_cutoff) / (soft_cutoff - hard_cutoff).max(1.0)).clamp(0.0, 1.0);
+                let new_alpha = ((a as f32) * ramp).round().clamp(0.0, 255.0) as u8;
+                if new_alpha <= 8 {
+                    rgba.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 0]));
+                    continue;
+                }
+                let (nr, ng, nb) = nearest_foreground_color(
+                    &snapshot,
+                    &matte_mask,
+                    x,
+                    y,
+                    width,
+                    height,
+                    matte,
+                    soft_cutoff,
+                )
+                .unwrap_or((r, g, b));
+                let bleed = 1.0 - ramp * 0.5;
+                let out_r = blend_channel(r, nr, bleed);
+                let out_g = blend_channel(g, ng, bleed);
+                let out_b = blend_channel(b, nb, bleed);
+                rgba.put_pixel(x as u32, y as u32, Rgba([out_r, out_g, out_b, new_alpha]));
+            }
+        }
+    }
+
+    encode_rgba_png(&rgba)
+}
+
+fn flood_fill_matte<F>(
+    rgba: &RgbaImage,
+    width: usize,
+    height: usize,
+    matte_mask: &mut [bool],
+    queue: &mut VecDeque<(usize, usize)>,
+    is_hard_matte: &F,
+) where
+    F: Fn(Rgba<u8>) -> bool,
+{
+    while let Some((x, y)) = queue.pop_front() {
+        let neighbors = [
+            (x.wrapping_sub(1), y, x > 0),
+            (x + 1, y, x + 1 < width),
+            (x, y.wrapping_sub(1), y > 0),
+            (x, y + 1, y + 1 < height),
+        ];
+        for (nx, ny, in_bounds) in neighbors {
+            if !in_bounds {
+                continue;
+            }
+            let nidx = ny * width + nx;
+            if matte_mask[nidx] {
+                continue;
+            }
+            if is_hard_matte(*rgba.get_pixel(nx as u32, ny as u32)) {
+                matte_mask[nidx] = true;
+                queue.push_back((nx, ny));
             }
         }
     }
 }
 
-fn backgroundremover_timeout() -> Duration {
-    env::var("BACKGROUNDREMOVER_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_millis(BACKGROUNDREMOVER_DEFAULT_TIMEOUT_MS))
-}
-
-fn sprite_generation_timeout() -> Duration {
-    env::var("SPRITE_GENERATION_TIMEOUT_MS")
-        .or_else(|_| env::var("IMAGE_GEN_TIMEOUT_MS"))
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_millis(SPRITE_GENERATION_DEFAULT_TIMEOUT_MS))
-}
-
-impl SpriteGenerationDeadline {
-    fn new(timeout: Duration) -> Self {
-        Self {
-            started: Instant::now(),
-            timeout,
+fn has_matte_neighbor(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    matte_mask: &[bool],
+) -> bool {
+    let x_min = x.saturating_sub(1);
+    let x_max = (x + 1).min(width - 1);
+    let y_min = y.saturating_sub(1);
+    let y_max = (y + 1).min(height - 1);
+    for ny in y_min..=y_max {
+        for nx in x_min..=x_max {
+            if (nx != x || ny != y) && matte_mask[ny * width + nx] {
+                return true;
+            }
         }
     }
+    false
+}
 
-    fn timeout(self) -> Duration {
-        self.timeout
-    }
-
-    fn remaining(self) -> AppResult<Duration> {
-        let remaining = self.timeout.saturating_sub(self.started.elapsed());
-        if remaining.is_zero() {
-            Err(sprite_generation_timeout_error(self.timeout))
-        } else {
-            Ok(remaining)
+#[allow(clippy::too_many_arguments)]
+fn nearest_foreground_color(
+    rgba: &RgbaImage,
+    matte_mask: &[bool],
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    matte: (u8, u8, u8),
+    soft_cutoff: f32,
+) -> Option<(u8, u8, u8)> {
+    for radius in 1..=2usize {
+        let x_min = x.saturating_sub(radius);
+        let x_max = (x + radius).min(width - 1);
+        let y_min = y.saturating_sub(radius);
+        let y_max = (y + radius).min(height - 1);
+        let mut sum_r = 0u32;
+        let mut sum_g = 0u32;
+        let mut sum_b = 0u32;
+        let mut count = 0u32;
+        for ny in y_min..=y_max {
+            for nx in x_min..=x_max {
+                if nx == x && ny == y {
+                    continue;
+                }
+                if matte_mask[ny * width + nx] {
+                    continue;
+                }
+                let Rgba([r, g, b, a]) = *rgba.get_pixel(nx as u32, ny as u32);
+                if a < 200 {
+                    continue;
+                }
+                if matte_distance(r, g, b, matte) > soft_cutoff {
+                    sum_r += r as u32;
+                    sum_g += g as u32;
+                    sum_b += b as u32;
+                    count += 1;
+                }
+            }
+        }
+        if let (Some(avg_r), Some(avg_g), Some(avg_b)) = (
+            sum_r.checked_div(count),
+            sum_g.checked_div(count),
+            sum_b.checked_div(count),
+        ) {
+            return Some((avg_r as u8, avg_g as u8, avg_b as u8));
         }
     }
+    None
 }
 
-fn sprite_generation_timeout_error(timeout: Duration) -> AppError {
-    AppError::new(
-        "sprite_generation_timeout",
-        format!(
-            "Sprite generation timed out after {} seconds",
-            timeout.as_secs()
-        ),
-    )
+fn blend_channel(from: u8, to: u8, weight: f32) -> u8 {
+    let w = weight.clamp(0.0, 1.0);
+    ((from as f32) * (1.0 - w) + (to as f32) * w)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
-fn sprite_generation_timeout_for_request(state: &AppState, body: &Value) -> AppResult<Duration> {
-    let connection_id = required_string(body, "connectionId")?;
-    let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    let plan = build_sprite_plan(body, Some(&connection));
-    let sequential_calls = if plan.should_generate_individually() {
-        plan.expressions.len().max(1) as u32
+// ============================================================================
+// External `backgroundremover` Runtime & Process-Tree Management
+// ============================================================================
+
+fn resolve_background_remover_status(state: &AppState) -> BackgroundRemoverStatus {
+    let runtime_dir = state.data_dir.join("background-remover");
+    if let Some(runtime) = resolve_background_remover_runtime(state) {
+        BackgroundRemoverStatus {
+            runtime: Some(runtime),
+            runtime_dir,
+            reason: None,
+        }
     } else {
-        1
-    };
-    Ok(sprite_generation_timeout().saturating_mul(sequential_calls))
-}
-
-fn preferred_background_removal_engine() -> String {
-    let raw = env::var("SPRITE_BACKGROUND_REMOVAL_ENGINE")
-        .or_else(|_| env::var("BACKGROUND_REMOVAL_ENGINE"))
-        .unwrap_or_else(|_| "auto".to_string())
-        .trim()
-        .to_ascii_lowercase();
-    match raw.as_str() {
-        "backgroundremover" | "background-remover" | "ai" => "backgroundremover".to_string(),
-        "builtin" | "built-in" | "sharp" | "matte" | "white" => "builtin".to_string(),
-        _ => "auto".to_string(),
+        BackgroundRemoverStatus {
+            runtime: None,
+            runtime_dir,
+            reason: Some(
+                "backgroundremover runtime was not found; using built-in matte cleanup."
+                    .to_string(),
+            ),
+        }
     }
 }
 
-fn background_remover_runtime_dir(state: &AppState) -> PathBuf {
-    state.data_dir.join("background-remover")
+fn resolve_background_remover_runtime(state: &AppState) -> Option<BackgroundRemoverRuntime> {
+    if let Some(rt) = resolve_bundled_background_remover(state) {
+        return Some(rt);
+    }
+    if let Some(raw) = env::var("BACKGROUNDREMOVER_COMMAND")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        if let Some(path) = resolve_executable_candidate(&raw) {
+            return Some(BackgroundRemoverRuntime {
+                command: path,
+                args_prefix: Vec::new(),
+                source: "env",
+            });
+        }
+    }
+    if let Some(raw) = env::var("BACKGROUNDREMOVER_PYTHON")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        if let Some(path) = resolve_executable_candidate(&raw) {
+            return Some(BackgroundRemoverRuntime {
+                command: path,
+                args_prefix: vec!["-m".to_string(), "backgroundremover.cmd.cli".to_string()],
+                source: "env",
+            });
+        }
+    }
+    if let Some(rt) = resolve_local_venv_background_remover(&state.data_dir) {
+        return Some(rt);
+    }
+    for name in background_remover_binary_names() {
+        if let Some(path) = find_executable_in_path(name) {
+            return Some(BackgroundRemoverRuntime {
+                command: path,
+                args_prefix: Vec::new(),
+                source: "path",
+            });
+        }
+    }
+    None
 }
 
-fn bundled_background_remover_roots(state: &AppState) -> Vec<PathBuf> {
+fn background_remover_binary_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[
+            "backgroundremover.exe",
+            "backgroundremover.cmd",
+            "backgroundremover.bat",
+            "backgroundremover",
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &["backgroundremover"]
+    }
+}
+
+fn resolve_bundled_background_remover(state: &AppState) -> Option<BackgroundRemoverRuntime> {
     let mut roots = Vec::new();
     if let Some(resource_dir) = &state.resource_dir {
         roots.push(resource_dir.join("resources").join("background-remover"));
@@ -2717,2811 +2828,1303 @@ fn bundled_background_remover_roots(state: &AppState) -> Vec<PathBuf> {
             .join("resources")
             .join("background-remover"),
     );
-    roots
-}
 
-fn platform_runtime_dirs(root: &Path) -> Vec<PathBuf> {
-    let os = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "unknown"
-    };
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x64"
-    } else if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "generic"
-    };
-    vec![
-        root.join(format!("{os}-{arch}")),
-        root.join(os),
-        root.join("common"),
-        root.to_path_buf(),
-    ]
-}
+    let platform_arch = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    let subdirs = [platform_arch.as_str(), env::consts::OS, "common", ""];
 
-fn executable_exists(path: &Path) -> bool {
-    path.is_file()
-}
-
-fn local_venv_executable(state: &AppState, name: &str) -> PathBuf {
-    let venv = background_remover_runtime_dir(state).join(".venv");
-    if cfg!(windows) {
-        venv.join("Scripts").join(if name == "python" {
-            "python.exe"
-        } else {
-            "backgroundremover.exe"
-        })
-    } else {
-        venv.join("bin").join(name)
-    }
-}
-
-fn path_executable_names(name: &str) -> Vec<String> {
-    if !cfg!(windows) {
-        return vec![name.to_string()];
-    }
-    env::var("PATHEXT")
-        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
-        .split(';')
-        .filter_map(|ext| {
-            let ext = ext.trim();
-            (!ext.is_empty()).then(|| format!("{name}{}", ext.to_ascii_lowercase()))
-        })
-        .collect()
-}
-
-/// Where backgroundremover work and capture dirs go. Tests point this at a
-/// scratch folder instead of changing the process-wide TMP/TEMP, which every
-/// concurrently running test also reads.
-fn backgroundremover_temp_root() -> PathBuf {
-    #[cfg(test)]
-    if let Some(root) = env::var_os("BACKGROUNDREMOVER_TEST_TEMP_ROOT") {
-        return PathBuf::from(root);
-    }
-    env::temp_dir()
-}
-
-/// Tests override the search path here instead of clearing the process-wide
-/// PATH, which would break every concurrently running test that spawns a process.
-fn executable_search_path() -> Option<std::ffi::OsString> {
-    #[cfg(test)]
-    if let Some(path) = env::var_os("SPRITE_TEST_EXECUTABLE_PATH") {
-        return Some(path);
-    }
-    env::var_os("PATH")
-}
-
-fn find_executable_on_path(name: &str) -> Option<PathBuf> {
-    let path = executable_search_path()?;
-    for entry in env::split_paths(&path) {
-        for executable in path_executable_names(name) {
-            let candidate = entry.join(executable);
-            if executable_exists(&candidate) {
-                return Some(candidate);
-            }
+    for root in roots {
+        if !root.is_dir() {
+            continue;
         }
-    }
-    None
-}
-
-fn bundled_runtime_executable(dir: &Path, name: &str) -> Option<PathBuf> {
-    for executable in path_executable_names(name) {
-        for parent in [dir.to_path_buf(), dir.join("bin"), dir.join("Scripts")] {
-            let candidate = parent.join(&executable);
-            if executable_exists(&candidate) {
-                return Some(candidate);
+        for subdir in subdirs {
+            let base = if subdir.is_empty() {
+                root.clone()
+            } else {
+                root.join(subdir)
+            };
+            if !base.is_dir() {
+                continue;
             }
-        }
-    }
-    None
-}
-
-fn resolve_bundled_backgroundremover_command(state: &AppState) -> Option<BackgroundRemoverCommand> {
-    for root in bundled_background_remover_roots(state) {
-        for dir in platform_runtime_dirs(&root) {
-            if let Some(command) = bundled_runtime_executable(&dir, "backgroundremover") {
-                return Some(BackgroundRemoverCommand {
-                    label: command.to_string_lossy().to_string(),
+            if let Some(command) = find_background_remover_in_dir(&base) {
+                return Some(BackgroundRemoverRuntime {
                     command,
                     args_prefix: Vec::new(),
                     source: "bundled",
                 });
             }
-            if let Some(command) = bundled_runtime_executable(&dir, "python") {
-                return Some(BackgroundRemoverCommand {
-                    label: format!("{} -m backgroundremover.cmd.cli", command.to_string_lossy()),
-                    command,
-                    args_prefix: vec!["-m".to_string(), "backgroundremover.cmd.cli".to_string()],
-                    source: "bundled",
-                });
+        }
+    }
+    None
+}
+
+fn resolve_local_venv_background_remover(data_dir: &Path) -> Option<BackgroundRemoverRuntime> {
+    let venv_dir = data_dir.join("background-remover").join(".venv");
+    if !venv_dir.is_dir() {
+        return None;
+    }
+    find_background_remover_in_dir(&venv_dir).map(|command| BackgroundRemoverRuntime {
+        command,
+        args_prefix: Vec::new(),
+        source: "local",
+    })
+}
+
+fn find_background_remover_in_dir(base: &Path) -> Option<PathBuf> {
+    let bin_dirs = [
+        base.to_path_buf(),
+        base.join("Scripts"),
+        base.join("bin"),
+        base.join(".venv").join("Scripts"),
+        base.join(".venv").join("bin"),
+    ];
+    for dir in bin_dirs {
+        for name in background_remover_binary_names() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
     None
 }
 
-fn resolve_backgroundremover_command(state: &AppState) -> Option<BackgroundRemoverCommand> {
-    if let Some(command) = resolve_bundled_backgroundremover_command(state) {
-        return Some(command);
+fn resolve_executable_candidate(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    if path.is_file() {
+        return Some(path);
     }
-    if let Ok(command) = env::var("BACKGROUNDREMOVER_COMMAND") {
-        let command = command.trim();
-        if !command.is_empty() {
-            return Some(BackgroundRemoverCommand {
-                command: PathBuf::from(command),
-                args_prefix: Vec::new(),
-                label: command.to_string(),
-                source: "env",
-            });
-        }
+    if !raw.contains('/') && !raw.contains('\\') {
+        return find_executable_in_path(raw);
     }
-    if let Ok(python) = env::var("BACKGROUNDREMOVER_PYTHON") {
-        let python = python.trim();
-        if !python.is_empty() {
-            return Some(BackgroundRemoverCommand {
-                command: PathBuf::from(python),
-                args_prefix: vec!["-m".to_string(), "backgroundremover.cmd.cli".to_string()],
-                label: format!("{python} -m backgroundremover.cmd.cli"),
-                source: "env",
-            });
-        }
-    }
-    let local_cli = local_venv_executable(state, "backgroundremover");
-    if executable_exists(&local_cli) {
-        return Some(BackgroundRemoverCommand {
-            label: local_cli.to_string_lossy().to_string(),
-            command: local_cli,
-            args_prefix: Vec::new(),
-            source: "local",
-        });
-    }
-    let local_python = local_venv_executable(state, "python");
-    if executable_exists(&local_python) {
-        return Some(BackgroundRemoverCommand {
-            label: format!(
-                "{} -m backgroundremover.cmd.cli",
-                local_python.to_string_lossy()
-            ),
-            command: local_python,
-            args_prefix: vec!["-m".to_string(), "backgroundremover.cmd.cli".to_string()],
-            source: "local",
-        });
-    }
-    find_executable_on_path("backgroundremover").map(|command| BackgroundRemoverCommand {
-        label: command.to_string_lossy().to_string(),
-        command,
-        args_prefix: Vec::new(),
-        source: "path",
-    })
+    None
 }
 
-fn background_remover_status(state: &AppState) -> Value {
-    let engine = preferred_background_removal_engine();
-    let disabled = env_bool("BACKGROUNDREMOVER_DISABLED");
-    let command = if disabled || engine == "builtin" {
-        None
-    } else {
-        resolve_backgroundremover_command(state)
-    };
-    json!({
-        "engine": engine,
-        "installed": command.is_some(),
-        "command": command.as_ref().map(|command| command.label.clone()),
-        "source": command.as_ref().map(|command| command.source),
-        "runtimeDir": background_remover_runtime_dir(state).to_string_lossy(),
-        "reason": if disabled {
-            Value::String("backgroundremover is disabled by BACKGROUNDREMOVER_DISABLED".to_string())
-        } else if engine == "builtin" {
-            Value::String("Built-in matte cleanup is forced by SPRITE_BACKGROUND_REMOVAL_ENGINE".to_string())
-        } else if command.is_some() {
-            Value::Null
-        } else {
-            Value::String("No bundled backgroundremover runtime was found for this platform. De-Koi will use built-in matte cleanup unless BACKGROUNDREMOVER_COMMAND/BACKGROUNDREMOVER_PYTHON or PATH provides backgroundremover.".to_string())
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
-    })
-}
-
-fn cleanup_engine_status(state: &AppState) -> Value {
-    let engine = preferred_background_removal_engine();
-    let background_remover = background_remover_status(state);
-    let background_remover_installed = background_remover
-        .get("installed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let background_remover_reason = background_remover
-        .get("reason")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let forced_background_remover = engine == "backgroundremover";
-    let installed = !forced_background_remover || background_remover_installed;
-    json!({
-        "engine": engine,
-        "installed": installed,
-        "command": background_remover.get("command").cloned().unwrap_or(Value::Null),
-        "source": if background_remover_installed {
-            background_remover.get("source").cloned().unwrap_or(Value::Null)
-        } else if installed {
-            json!("builtin")
-        } else {
-            Value::Null
-        },
-        "runtimeDir": background_remover_runtime_dir(state).to_string_lossy(),
-        "reason": if installed {
-            if engine == "builtin" {
-                background_remover_reason.clone().as_str().map_or_else(|| {
-                    Value::String("Built-in matte cleanup is forced by SPRITE_BACKGROUND_REMOVAL_ENGINE".to_string())
-                }, |_| background_remover_reason.clone())
-            } else if background_remover_installed {
-                Value::Null
-            } else if background_remover_reason
-                .as_str()
-                .map(|reason| reason.contains("disabled"))
-                .unwrap_or(false)
-            {
-                background_remover_reason.clone()
-            } else {
-                Value::String("Using built-in matte cleanup; no bundled or external backgroundremover runtime is available.".to_string())
+        #[cfg(windows)]
+        {
+            if Path::new(name).extension().is_none() {
+                for ext in ["exe", "cmd", "bat"] {
+                    let with_ext = dir.join(format!("{name}.{ext}"));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
             }
-        } else {
-            background_remover_reason.as_str().map_or_else(|| {
-                Value::String("backgroundremover is required but unavailable.".to_string())
-            }, |_| background_remover_reason.clone())
         }
-    })
+    }
+    None
 }
 
-fn backgroundremover_process_output(
-    mut process: Command,
-    timeout: Duration,
-) -> std::io::Result<BackgroundRemoverProcessOutput> {
-    let capture_dir = BackgroundRemoverCaptureDir::create()?;
-    let stdout_path = capture_dir.path().join("stdout.log");
-    let stderr_path = capture_dir.path().join("stderr.log");
-    process.stdout(Stdio::from(fs::File::create(&stdout_path)?));
-    process.stderr(Stdio::from(fs::File::create(&stderr_path)?));
-    configure_backgroundremover_process_tree(&mut process);
-    let started = Instant::now();
-    let mut child = process.spawn()?;
-    let process_tree = BackgroundRemoverProcessTree::track(&child);
-    loop {
-        let status = match child.try_wait() {
-            Ok(status) => status,
+fn run_cleanup_with_deadline(
+    state: &AppState,
+    bytes: &[u8],
+    strength: u32,
+    engine: CleanupEngineChoice,
+    deadline_remaining: Option<Duration>,
+) -> AppResult<(Vec<u8>, bool)> {
+    match engine {
+        CleanupEngineChoice::Builtin => Ok((cleanup_image(bytes, strength)?, false)),
+        CleanupEngineChoice::BackgroundRemover => {
+            let runtime = resolve_background_remover_runtime(state).ok_or_else(|| {
+                AppError::new(
+                    "backgroundremover_unavailable",
+                    "backgroundremover is not installed",
+                )
+            })?;
+            let cleaned = run_background_remover(state, &runtime, bytes, deadline_remaining)?;
+            Ok((cleaned, true))
+        }
+        CleanupEngineChoice::Auto => {
+            if let Some(runtime) = resolve_background_remover_runtime(state) {
+                match run_background_remover(state, &runtime, bytes, deadline_remaining) {
+                    Ok(cleaned) => return Ok((cleaned, true)),
+                    Err(error) => {
+                        if error.code == "sprite_generation_timeout" {
+                            return Err(error);
+                        }
+                        log::warn!(
+                            "backgroundremover failed in auto mode ({}), falling back to built-in cleanup: {}",
+                            error.code,
+                            error.message
+                        );
+                    }
+                }
+            }
+            Ok((cleanup_image(bytes, strength)?, false))
+        }
+    }
+}
+
+fn is_corrupt_model_cache_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    let direct_markers = [
+        "unpicklingerror",
+        "pytorchstreamreader",
+        "unexpected eof",
+        "file is not a zip file",
+        "badzipfile",
+        "invalid load key",
+        "failed finding central directory",
+        "ran out of input",
+        "eof reached",
+        "invalid protobuf",
+        "protobuf parsing failed",
+    ];
+    if direct_markers.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    (lower.contains("zip archive") && lower.contains("corrupt"))
+        || (lower.contains("checksum") && lower.contains("mismatch"))
+}
+
+fn clear_directory_contents(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_capped_log(path: &Path) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let slice = if bytes.len() > MAX_CAPTURE_LOG_BYTES {
+        &bytes[bytes.len() - MAX_CAPTURE_LOG_BYTES..]
+    } else {
+        &bytes
+    };
+    String::from_utf8_lossy(slice).trim().to_string()
+}
+
+fn run_background_remover(
+    state: &AppState,
+    runtime: &BackgroundRemoverRuntime,
+    input_bytes: &[u8],
+    deadline_remaining: Option<Duration>,
+) -> AppResult<Vec<u8>> {
+    // Validate input image with decode guards before passing to external binary.
+    let decoded = decode_sprite_image(input_bytes)?;
+    let normalized_png = encode_dynamic_image_png(&decoded)?;
+
+    let models_dir = state.data_dir.join("background-remover").join("models");
+    fs::create_dir_all(&models_dir)?;
+
+    let default_timeout = Duration::from_millis(backgroundremover_timeout_ms());
+    let timeout = match deadline_remaining {
+        Some(rem) => rem.min(default_timeout),
+        None => default_timeout,
+    };
+
+    for attempt in 0..2 {
+        let result = run_background_remover_once(runtime, &models_dir, &normalized_png, timeout);
+        match result {
+            Ok(output_bytes) => {
+                // Validate external output before returning.
+                let _ = decode_sprite_image(&output_bytes)?;
+                return Ok(output_bytes);
+            }
             Err(error) => {
-                process_tree.kill(&mut child);
-                let _ = child.wait();
+                if attempt == 0
+                    && error.code != "backgroundremover_timeout"
+                    && is_corrupt_model_cache_error(&error.message)
+                {
+                    log::warn!(
+                        "backgroundremover reported corrupt model cache; clearing {} and retrying once",
+                        models_dir.display()
+                    );
+                    clear_directory_contents(&models_dir);
+                    continue;
+                }
                 return Err(error);
             }
+        }
+    }
+
+    Err(AppError::new(
+        "backgroundremover_failed",
+        "backgroundremover did not produce output",
+    ))
+}
+
+fn run_background_remover_once(
+    runtime: &BackgroundRemoverRuntime,
+    models_dir: &Path,
+    input_png: &[u8],
+    timeout: Duration,
+) -> AppResult<Vec<u8>> {
+    let work_dir = TempDirGuard::new("dekoi-bgremover-work")?;
+    let capture_dir = TempDirGuard::new("dekoi-bgremover-logs")?;
+
+    let input_path = work_dir.path().join("input.png");
+    let output_path = work_dir.path().join("output.png");
+    fs::write(&input_path, input_png)?;
+
+    let stdout_log = capture_dir.path().join("stdout.log");
+    let stderr_log = capture_dir.path().join("stderr.log");
+    let stdout_file = fs::File::create(&stdout_log)?;
+    let stderr_file = fs::File::create(&stderr_log)?;
+
+    let mut command = Command::new(&runtime.command);
+    command
+        .args(&runtime.args_prefix)
+        .arg("-i")
+        .arg(&input_path)
+        .arg("-o")
+        .arg(&output_path)
+        .current_dir(work_dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .env("U2NET_HOME", models_dir)
+        .env("U2NET_PATH", models_dir)
+        .env("U2NETP_PATH", models_dir);
+
+    if env::var_os("KMP_DUPLICATE_LIB_OK").is_none() {
+        command.env("KMP_DUPLICATE_LIB_OK", "TRUE");
+    }
+
+    configure_process_tree_command(&mut command);
+
+    let child = command.spawn().map_err(|error| {
+        AppError::new(
+            "backgroundremover_spawn_failed",
+            format!(
+                "Failed to spawn backgroundremover ({}): {error}",
+                runtime.command.display()
+            ),
+        )
+    })?;
+
+    let mut tracked = ProcessTreeChild::attach(child);
+    let started = Instant::now();
+
+    let status = loop {
+        match tracked.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    tracked.terminate_tree();
+                    return Err(AppError::new(
+                        "backgroundremover_timeout",
+                        format!(
+                            "backgroundremover timed out after {} ms",
+                            timeout.as_millis()
+                        ),
+                    ));
+                }
+                thread::sleep(BACKGROUNDREMOVER_POLL_INTERVAL);
+            }
+            Err(error) => {
+                tracked.terminate_tree();
+                return Err(AppError::new(
+                    "backgroundremover_failed",
+                    format!("Failed waiting for backgroundremover: {error}"),
+                ));
+            }
+        }
+    };
+
+    if !status.success() {
+        let stderr_text = read_capped_log(&stderr_log);
+        let stdout_text = read_capped_log(&stdout_log);
+        let detail = match (stderr_text.is_empty(), stdout_text.is_empty()) {
+            (false, false) => format!("{stderr_text}\n{stdout_text}"),
+            (false, true) => stderr_text,
+            (true, false) => stdout_text,
+            (true, true) => format!("exit status {status}"),
         };
-        if let Some(status) = status {
-            #[cfg(test)]
-            if env_bool("BACKGROUNDREMOVER_TEST_DELETE_CAPTURE_STDOUT_BEFORE_READ") {
-                let _ = fs::remove_file(&stdout_path);
-            }
-            let output = Output {
-                status,
-                stdout: fs::read(&stdout_path)?,
-                stderr: fs::read(&stderr_path)?,
-            };
-            return Ok(BackgroundRemoverProcessOutput::Completed(output));
-        }
-        if started.elapsed() >= timeout {
-            process_tree.kill(&mut child);
-            let _ = child.wait();
-            return Ok(BackgroundRemoverProcessOutput::TimedOut);
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        thread::sleep(remaining.min(BACKGROUNDREMOVER_POLL_INTERVAL));
+        return Err(AppError::new(
+            "backgroundremover_failed",
+            format!("backgroundremover failed ({status}): {detail}"),
+        ));
     }
+
+    if !output_path.is_file() {
+        let stderr_text = read_capped_log(&stderr_log);
+        return Err(AppError::new(
+            "backgroundremover_failed",
+            if stderr_text.is_empty() {
+                "backgroundremover exited successfully without writing an output image".to_string()
+            } else {
+                format!("backgroundremover exited without writing an output image: {stderr_text}")
+            },
+        ));
+    }
+
+    fs::read(&output_path).map_err(AppError::from)
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn configure_process_tree_command(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(unix)]
-fn configure_backgroundremover_process_tree(process: &mut Command) {
+fn configure_process_tree_command(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    process.process_group(0);
+    command.process_group(0);
 }
 
-#[cfg(not(unix))]
-fn configure_backgroundremover_process_tree(_process: &mut Command) {}
-
-/// The backgroundremover process and everything it starts. On Unix that is
-/// its process group. On Windows it is a Job Object the child joins right after
-/// spawning; processes it starts join the job too, so a timeout ends the whole
-/// tree at once without running taskkill.
-struct BackgroundRemoverProcessTree {
-    #[cfg(windows)]
-    job: Option<windows_job::Job>,
-}
-
-impl BackgroundRemoverProcessTree {
-    #[cfg(windows)]
-    fn track(child: &Child) -> Self {
-        Self {
-            job: windows_job::Job::assign(child),
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn track(_child: &Child) -> Self {
-        Self {}
-    }
-
-    #[cfg(unix)]
-    fn kill(&self, child: &mut Child) {
-        if let Ok(process_group_id) = i32::try_from(child.id()) {
-            unix_process_group::kill_group(process_group_id);
-        }
-        let _ = child.kill();
-    }
-
-    #[cfg(windows)]
-    fn kill(&self, child: &mut Child) {
-        match &self.job {
-            Some(job) => job.terminate(),
-            None => {
-                // The job could not be created or joined; fall back to
-                // taskkill, without letting it open a console window.
-                use std::os::windows::process::CommandExt;
-                let pid = child.id().to_string();
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid, "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x08000000)
-                    .status();
-            }
-        }
-        let _ = child.kill();
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn kill(&self, child: &mut Child) {
-        let _ = child.kill();
-    }
-}
-
-#[cfg(unix)]
-mod unix_process_group {
-    use std::os::raw::c_int;
-
-    const SIGKILL: c_int = 9;
-
-    unsafe extern "C" {
-        #[link_name = "kill"]
-        fn unix_kill(pid: c_int, sig: c_int) -> c_int;
-    }
-
-    pub(super) fn kill_group(process_group_id: c_int) {
-        if process_group_id <= 0 {
-            return;
-        }
-        unsafe {
-            let _ = unix_kill(-process_group_id, SIGKILL);
-        }
-    }
-}
+#[cfg(not(any(windows, unix)))]
+fn configure_process_tree_command(_command: &mut Command) {}
 
 #[cfg(windows)]
 mod windows_job {
     use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
+    use std::mem::size_of;
+    use std::os::windows::io::RawHandle;
+    use std::ptr;
 
-    type Handle = *mut c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
 
     #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
-    /// An anonymous Job Object holding one child process and its descendants.
-    pub(super) struct Job(Handle);
+    pub(super) struct WindowsJobObject {
+        handle: *mut c_void,
+    }
 
-    impl Job {
-        pub(super) fn assign(child: &Child) -> Option<Self> {
-            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() {
-                return None;
-            }
-            let job = Self(handle);
-            let assigned =
-                unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as Handle) };
-            (assigned != 0).then_some(job)
-        }
-
-        pub(super) fn terminate(&self) {
+    impl WindowsJobObject {
+        pub(super) fn create_and_assign(process_handle: RawHandle) -> Option<Self> {
             unsafe {
-                let _ = TerminateJobObject(self.0, 1);
-            }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-fn backgroundremover_failure_detail(output: &Output) -> String {
-    [
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    ]
-    .into_iter()
-    .filter(|value| !value.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
-}
-
-fn is_corrupt_backgroundremover_model_cache(detail: &str) -> bool {
-    let detail = detail.to_ascii_lowercase();
-    [
-        "unpicklingerror",
-        "invalid load key",
-        "pickle data was truncated",
-        "pytorchstreamreader",
-        "failed finding central directory",
-        "not a zip archive",
-        "bad magic number",
-        "unexpected eof",
-        "file is corrupted",
-        "corrupt model",
-        "corrupted model",
-    ]
-    .iter()
-    .any(|pattern| detail.contains(pattern))
-}
-
-fn clear_backgroundremover_managed_model_cache(model_dir: &Path) -> AppResult<()> {
-    #[cfg(test)]
-    if env_bool("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR") {
-        return Err(AppError::new(
-            "backgroundremover_cache_clear_failed",
-            "forced managed model cache clear failure",
-        ));
-    }
-    if model_dir.exists() {
-        fs::remove_dir_all(model_dir)?;
-    }
-    fs::create_dir_all(model_dir)?;
-    Ok(())
-}
-
-fn backgroundremover_model_env_paths(model_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    (
-        env::var_os("U2NET_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| model_dir.to_path_buf()),
-        env::var_os("U2NET_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| model_dir.join("u2net.pth")),
-        env::var_os("U2NETP_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| model_dir.join("u2netp.pth")),
-    )
-}
-
-fn backgroundremover_uses_managed_model_cache(model_dir: &Path) -> bool {
-    let (home, u2net, u2netp) = backgroundremover_model_env_paths(model_dir);
-    [home, u2net, u2netp]
-        .iter()
-        .any(|path| path.starts_with(model_dir))
-}
-
-fn run_backgroundremover_once(
-    command: &BackgroundRemoverCommand,
-    args: &[String],
-    model_dir: &Path,
-    output_path: &Path,
-    timeout: Duration,
-) -> Result<Option<Vec<u8>>, BackgroundRemoverFailure> {
-    let (u2net_home, u2net_path, u2netp_path) = backgroundremover_model_env_paths(model_dir);
-    let mut process = Command::new(&command.command);
-    process.args(args).env(
-        "KMP_DUPLICATE_LIB_OK",
-        env::var("KMP_DUPLICATE_LIB_OK").unwrap_or_else(|_| "TRUE".to_string()),
-    );
-    process.env("U2NET_HOME", u2net_home);
-    process.env("U2NET_PATH", u2net_path);
-    process.env("U2NETP_PATH", u2netp_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        process.creation_flags(0x08000000);
-    }
-
-    match backgroundremover_process_output(process, timeout) {
-        Ok(BackgroundRemoverProcessOutput::Completed(output))
-            if output.status.success() && output_path.exists() =>
-        {
-            fs::read(output_path)
-                .map(Some)
-                .map_err(|error| BackgroundRemoverFailure {
-                    code: "backgroundremover_failed",
-                    message: error.to_string(),
-                })
-        }
-        Ok(BackgroundRemoverProcessOutput::Completed(output)) => {
-            let detail = backgroundremover_failure_detail(&output);
-            Err(BackgroundRemoverFailure {
-                code: "backgroundremover_failed",
-                message: if detail.trim().is_empty() {
-                    "backgroundremover did not write an output image".to_string()
-                } else {
-                    detail
-                },
-            })
-        }
-        Ok(BackgroundRemoverProcessOutput::TimedOut) => Err(BackgroundRemoverFailure {
-            code: "backgroundremover_timeout",
-            message: format!(
-                "backgroundremover timed out after {} ms",
-                timeout.as_millis()
-            ),
-        }),
-        Err(error) => Err(BackgroundRemoverFailure {
-            code: "backgroundremover_failed",
-            message: error.to_string(),
-        }),
-    }
-}
-
-fn try_remove_background_with_backgroundremover(
-    state: &AppState,
-    input: &[u8],
-    required: bool,
-    timeout_override: Option<Duration>,
-) -> AppResult<Option<Vec<u8>>> {
-    let engine = preferred_background_removal_engine();
-    let disabled = env_bool("BACKGROUNDREMOVER_DISABLED");
-    if engine == "builtin" || disabled {
-        if required {
-            return Err(AppError::new(
-                "backgroundremover_unavailable",
-                if disabled {
-                    "backgroundremover is disabled by BACKGROUNDREMOVER_DISABLED."
-                } else {
-                    "backgroundremover cannot run while SPRITE_BACKGROUND_REMOVAL_ENGINE is set to builtin."
-                },
-            ));
-        }
-        return Ok(None);
-    }
-    let Some(command) = resolve_backgroundremover_command(state) else {
-        if required || engine == "backgroundremover" {
-            return Err(AppError::new(
-                "backgroundremover_unavailable",
-                "backgroundremover is not available. Add a bundled runtime or set BACKGROUNDREMOVER_COMMAND/BACKGROUNDREMOVER_PYTHON.",
-            ));
-        }
-        return Ok(None);
-    };
-    let runtime_dir = background_remover_runtime_dir(state);
-    let model_dir = runtime_dir.join("models");
-    fs::create_dir_all(&model_dir)?;
-    let work_dir = BackgroundRemoverWorkDir::create()?;
-    let input_path = work_dir.path().join("input.png");
-    let output_path = work_dir.path().join("output.png");
-    let png_input = encode_png(decode_sprite_image(input)?)?;
-    fs::write(&input_path, png_input)?;
-
-    let mut args = command.args_prefix.clone();
-    args.push("-i".to_string());
-    args.push(input_path.to_string_lossy().to_string());
-    args.push("-o".to_string());
-    args.push(output_path.to_string_lossy().to_string());
-
-    let mut backgroundremover_bytes = None;
-    let mut last_failure = None;
-    let cleanup_started = Instant::now();
-    for attempt in 0..2 {
-        let process_timeout = if let Some(timeout) = timeout_override {
-            let remaining = timeout.saturating_sub(cleanup_started.elapsed());
-            if remaining.is_zero() {
-                return Err(AppError::new(
-                    "backgroundremover_timeout",
-                    "backgroundremover timed out before it could start",
-                ));
-            }
-            remaining
-        } else {
-            backgroundremover_timeout()
-        };
-        match run_backgroundremover_once(&command, &args, &model_dir, &output_path, process_timeout)
-        {
-            Ok(bytes) => {
-                backgroundremover_bytes = bytes;
-                last_failure = None;
-                break;
-            }
-            Err(failure)
-                if attempt == 0
-                    && backgroundremover_uses_managed_model_cache(&model_dir)
-                    && is_corrupt_backgroundremover_model_cache(&failure.message) =>
-            {
-                log::warn!(
-                    "backgroundremover managed model cache appears corrupt; clearing {} and retrying once",
-                    model_dir.display()
+                let handle = CreateJobObjectW(ptr::null_mut(), ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let configured = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
                 );
-                match clear_backgroundremover_managed_model_cache(&model_dir) {
-                    Ok(()) => {
-                        last_failure = Some(failure);
-                    }
-                    Err(error) => {
-                        last_failure = Some(BackgroundRemoverFailure {
-                            code: "backgroundremover_cache_clear_failed",
-                            message: error.message,
-                        });
-                        break;
-                    }
+                if configured == 0 {
+                    CloseHandle(handle);
+                    return None;
                 }
-            }
-            Err(failure) => {
-                last_failure = Some(failure);
-                break;
+                let assigned = AssignProcessToJobObject(handle, process_handle.cast::<c_void>());
+                if assigned == 0 {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
             }
         }
-        let _ = fs::remove_file(&output_path);
-    }
-    let result = if let Some(bytes) = backgroundremover_bytes {
-        Ok(Some(bytes))
-    } else if let Some(failure) = last_failure {
-        if required || engine == "backgroundremover" {
-            Err(AppError::new(failure.code, failure.message))
-        } else {
-            Ok(None)
-        }
-    } else {
-        Ok(None)
-    };
-    let _ = fs::remove_file(&input_path);
-    let _ = fs::remove_file(&output_path);
-    result
-}
 
-fn validate_safe_segment(value: &str, label: &str) -> AppResult<()> {
-    let mut components = Path::new(value).components();
-    let is_single_normal = matches!(
-        (components.next(), components.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    );
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.contains('/')
-        || value.contains('\\')
-        || value.contains(':')
-        || value.contains('\0')
-        || !is_single_normal
-    {
-        Err(AppError::invalid_input(format!("Invalid {label}")))
-    } else {
-        Ok(())
-    }
-}
-
-fn image_error(error: image::ImageError) -> AppError {
-    AppError::new("image_processing_error", error.to_string())
-}
-
-#[cfg(test)]
-mod sprite_decode_guard_tests {
-    use super::*;
-
-    fn encode_test_png(width: u32, height: u32) -> Vec<u8> {
-        let image = RgbaImage::from_pixel(width, height, Rgba([255, 0, 0, 255]));
-        let mut bytes = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-            .expect("test image should encode");
-        bytes
-    }
-
-    #[test]
-    fn rejects_oversized_sprite_dimensions_before_decode() {
-        let error = decode_sprite_image(&encode_test_png(MAX_SPRITE_IMAGE_DIMENSION + 1, 1))
-            .expect_err("oversized sprite image should reject");
-        assert_eq!(error.code, "invalid_input");
-        assert!(error
-            .message
-            .contains("Sprite image dimensions are too large"));
-    }
-
-    #[test]
-    fn decodes_in_bounds_sprite_image() {
-        assert!(decode_sprite_image(&encode_test_png(4, 4)).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod sprite_prompt_override_tests {
-    use super::*;
-    use std::fs;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    fn test_state(label: &str) -> (AppState, PathBuf) {
-        let root = env::temp_dir().join(format!("marinara-sprite-prompt-{label}-{}", now_millis()));
-        let data_dir = root.join("data");
-        let state = AppState::from_data_dir_with_resource_dir(data_dir, Vec::new(), None)
-            .expect("test state should initialize");
-        state
-            .storage
-            .upsert_with_id(
-                "connections",
-                "image-conn",
-                json!({
-                    "provider": "image_generation",
-                    "model": "stable-diffusion"
-                }),
-            )
-            .expect("image connection should write");
-        state
-            .storage
-            .upsert_with_id(
-                "connections",
-                "image-conn-gpt",
-                json!({
-                    "provider": "image_generation",
-                    "model": "gpt-image-1"
-                }),
-            )
-            .expect("gpt image connection should write");
-        state
-            .storage
-            .upsert_with_id(
-                "connections",
-                "image-conn-gpt2",
-                json!({
-                    "provider": "image_generation",
-                    "model": "gpt-image-2"
-                }),
-            )
-            .expect("gpt image 2 connection should write");
-        (state, root)
-    }
-
-    async fn preview_item(state: &AppState, body: Value) -> Value {
-        generate_sprite_sheet_preview(state, body)
-            .await
-            .expect("sprite preview should build")
-            .get("items")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .cloned()
-            .expect("preview item should be returned")
-    }
-
-    async fn preview_prompt(state: &AppState, body: Value) -> String {
-        let item = preview_item(state, body).await;
-        item.get("prompt")
-            .and_then(Value::as_str)
-            .expect("preview prompt should be returned")
-            .to_string()
-    }
-
-    fn base_body(sprite_type: &str, expressions: Vec<&str>, cols: u32, rows: u32) -> Value {
-        json!({
-            "connectionId": "image-conn",
-            "appearance": "silver hair, green cloak",
-            "expressions": expressions,
-            "cols": cols,
-            "rows": rows,
-            "spriteType": sprite_type
-        })
-    }
-
-    fn test_png_base64(width: u32, height: u32) -> String {
-        let image = RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));
-        let mut bytes = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-            .expect("test image should encode");
-        general_purpose::STANDARD.encode(bytes)
-    }
-
-    fn find_header_end(bytes: &[u8]) -> Option<usize> {
-        bytes.windows(4).position(|window| window == b"\r\n\r\n")
-    }
-
-    fn content_length(headers: &str) -> usize {
-        headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                if name.eq_ignore_ascii_case("content-length") {
-                    value.trim().parse::<usize>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0)
-    }
-
-    async fn serve_openai_sprite_image_response() -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test image server should bind");
-        let address = listener
-            .local_addr()
-            .expect("test image server address should be readable");
-        let image = test_png_base64(32, 32);
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .expect("test image server should accept one request");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            loop {
-                let read = stream
-                    .read(&mut buffer)
-                    .await
-                    .expect("test image server should read request");
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(header_end) = find_header_end(&request) {
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let expected_len = header_end + 4 + content_length(&headers);
-                    if request.len() >= expected_len {
-                        break;
-                    }
-                }
-            }
-            let body = format!(r#"{{"data":[{{"b64_json":"{image}"}}]}}"#);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("test image server should write response");
-            String::from_utf8_lossy(&request).to_string()
-        });
-        (format!("http://{address}"), handle)
-    }
-
-    /// Sets env vars for one test and restores them on drop, including when
-    /// the test panics. Hold `PROCESS_ENV_TEST_LOCK` for as long as it lives.
-    struct ScopedEnv {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl ScopedEnv {
-        fn set(vars: &[(&'static str, &str)]) -> Self {
-            let saved = vars
-                .iter()
-                .map(|(name, value)| {
-                    let old = env::var_os(name);
-                    env::set_var(name, value);
-                    (*name, old)
-                })
-                .collect();
-            Self { saved }
+        pub(super) fn terminate(&self) -> bool {
+            unsafe { TerminateJobObject(self.handle, 1) != 0 }
         }
     }
 
-    impl Drop for ScopedEnv {
+    impl Drop for WindowsJobObject {
         fn drop(&mut self) {
-            for (name, old) in self.saved.drain(..).rev() {
-                match old {
-                    Some(value) => env::set_var(name, value),
-                    None => env::remove_var(name),
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
                 }
+                self.handle = ptr::null_mut();
             }
         }
     }
+}
 
-    #[tokio::test]
-    async fn sprite_preview_uses_registered_overrides_for_all_builder_keys() {
-        let (state, root) = test_state("all-keys");
-        for key in [
-            SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-            SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-            SPRITE_FULL_BODY_SINGLE_PROMPT_KEY,
-            SPRITE_FULL_BODY_SHEET_PROMPT_KEY,
-            SPRITE_FULL_BODY_EXPRESSION_SHEET_PROMPT_KEY,
-        ] {
-            state
-                .storage
-                .upsert_with_id(
-                    "prompt-overrides",
-                    key,
-                    json!({
-                        "id": key,
-                        "key": key,
-                        "template": format!("REGISTERED {key} ${{defaultPrompt}}"),
-                        "enabled": true
-                    }),
-                )
-                .expect("prompt override should write");
+struct ProcessTreeChild {
+    child: Child,
+    finished: bool,
+    #[cfg(windows)]
+    job: Option<windows_job::WindowsJobObject>,
+}
+
+impl ProcessTreeChild {
+    fn attach(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            windows_job::WindowsJobObject::create_and_assign(child.as_raw_handle())
+        };
+        Self {
+            child,
+            finished: false,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.finished = true;
+        }
+        Ok(status)
+    }
+
+    fn terminate_tree(&mut self) {
+        if self.finished {
+            return;
+        }
+        let pid = self.child.id();
+
+        #[cfg(windows)]
+        {
+            let job_terminated = self.job.as_ref().is_some_and(|job| job.terminate());
+            if !job_terminated {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
 
-        let cases = [
-            (
-                SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                base_body("expressions", vec!["happy"], 1, 1),
-            ),
-            (
-                SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-                base_body("expressions", vec!["neutral", "happy"], 2, 1),
-            ),
-            (
-                SPRITE_FULL_BODY_SINGLE_PROMPT_KEY,
-                base_body("full-body", vec!["idle"], 1, 1),
-            ),
-            (
-                SPRITE_FULL_BODY_SHEET_PROMPT_KEY,
-                base_body("full-body", vec!["idle", "attack"], 2, 1),
-            ),
-            (SPRITE_FULL_BODY_EXPRESSION_SHEET_PROMPT_KEY, {
-                let mut body = base_body("full-body", vec!["neutral", "happy"], 2, 1);
-                body.as_object_mut()
-                    .expect("body should be object")
-                    .insert("fullBodyExpressionMode".to_string(), json!(true));
-                body
-            }),
-            (SPRITE_PORTRAIT_SINGLE_PROMPT_KEY, {
-                let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-                body.as_object_mut()
-                    .expect("body should be object")
-                    .insert("connectionId".to_string(), json!("image-conn-gpt"));
-                body
-            }),
-        ];
-
-        for (key, body) in cases {
-            let prompt = preview_prompt(&state, body).await;
-            assert!(
-                prompt.starts_with(&format!("REGISTERED {key} ")),
-                "{key} should use the registered prompt override"
-            );
+        #[cfg(unix)]
+        {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
         }
 
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn sprite_preview_supports_legacy_sprite_override_aliases() {
-        let (state, root) = test_state("legacy-aliases");
-        for (key, template) in [
-            (
-                SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-                "LEGACY ${expressionList} ${expressionCount} ${cellWidth}x${cellHeight}",
-            ),
-            (SPRITE_FULL_BODY_SINGLE_PROMPT_KEY, "LEGACY ${pose}"),
-            (
-                SPRITE_FULL_BODY_SHEET_PROMPT_KEY,
-                "LEGACY ${poseList} ${poseCount} ${cellCount} ${cellWidth}x${cellHeight}",
-            ),
-        ] {
-            state
-                .storage
-                .upsert_with_id(
-                    "prompt-overrides",
-                    key,
-                    json!({
-                        "id": key,
-                        "key": key,
-                        "template": template,
-                        "enabled": true
-                    }),
-                )
-                .expect("prompt override should write");
-        }
-
-        assert!(preview_prompt(
-            &state,
-            base_body("expressions", vec!["neutral", "happy"], 2, 1)
-        )
-        .await
-        .starts_with("LEGACY neutral, happy 2 512x512\n\nMANDATORY SPRITE SHEET LAYOUT"));
-        assert!(
-            preview_prompt(&state, base_body("full-body", vec!["idle"], 1, 1))
-                .await
-                .starts_with("LEGACY idle\n\nMANDATORY SPRITE SHEET LAYOUT")
-        );
-        assert!(
-            preview_prompt(&state, base_body("full-body", vec!["idle", "attack"], 2, 1))
-                .await
-                .starts_with("LEGACY idle, attack 2 2 512x768\n\nMANDATORY SPRITE SHEET LAYOUT")
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn gpt_image_2_expression_sheet_keeps_sheet_plan_and_layout_contract() {
-        let (state, root) = test_state("gpt-image-2-sheet");
-        let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        body.as_object_mut()
-            .expect("body should be object")
-            .insert("connectionId".to_string(), json!("image-conn-gpt2"));
-
-        let item = preview_item(&state, body).await;
-
-        assert_eq!(item.get("width").and_then(Value::as_u64), Some(1024));
-        assert_eq!(item.get("height").and_then(Value::as_u64), Some(512));
-        assert!(item
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("MANDATORY SPRITE SHEET LAYOUT"));
-        let negative_prompt = item
-            .get("negativePrompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(negative_prompt.contains("missing cells"));
-        assert!(negative_prompt.contains("3x3 grid"));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn sprite_generation_timeout_scales_for_sequential_expression_calls() {
-        let (state, root) = test_state("sequential-timeout");
-        let mut gpt_body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        gpt_body
-            .as_object_mut()
-            .expect("body should be object")
-            .insert("connectionId".to_string(), json!("image-conn-gpt"));
-        let mut gpt2_body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        gpt2_body
-            .as_object_mut()
-            .expect("body should be object")
-            .insert("connectionId".to_string(), json!("image-conn-gpt2"));
-        let base = sprite_generation_timeout();
-
-        assert_eq!(
-            sprite_generation_timeout_for_request(&state, &gpt_body)
-                .expect("timeout should resolve"),
-            base.saturating_mul(2)
-        );
-        assert_eq!(
-            sprite_generation_timeout_for_request(&state, &gpt2_body)
-                .expect("timeout should resolve"),
-            base
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn sprite_sheet_cleanup_obeys_generation_timeout() {
-        let _env_lock = PROCESS_ENV_TEST_LOCK.lock().await;
-        let _env = ScopedEnv::set(&[
-            ("IMAGE_PROVIDER_LOCAL_URLS_ENABLED", "1"),
-            ("SPRITE_CLEANUP_TEST_DELAY_MS", "500"),
-        ]);
-
-        let (state, root) = test_state("sheet-cleanup-timeout");
-        let (base_url, request_handle) = serve_openai_sprite_image_response().await;
-        state
-            .storage
-            .upsert_with_id(
-                "connections",
-                "image-conn-gpt2",
-                json!({
-                    "provider": "image_generation",
-                    "imageGenerationSource": "openai",
-                    "baseUrl": base_url,
-                    "model": "gpt-image-2"
-                }),
-            )
-            .expect("gpt image 2 connection should write");
-        let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        body.as_object_mut()
-            .expect("body should be object")
-            .extend([
-                ("connectionId".to_string(), json!("image-conn-gpt2")),
-                ("noBackground".to_string(), json!(true)),
-            ]);
-
-        let error = generate_sprite_sheet_inner(
-            &state,
-            body,
-            SpriteGenerationDeadline::new(Duration::from_millis(50)),
-        )
-        .await
-        .expect_err("slow sheet cleanup should hit sprite generation timeout");
-
-        assert_eq!(error.code, "sprite_generation_timeout");
-        assert!(request_handle
-            .await
-            .expect("test server should return captured request")
-            .starts_with("POST /v1/images/generations "));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn individual_expression_cleanup_obeys_generation_timeout() {
-        let _env_lock = PROCESS_ENV_TEST_LOCK.lock().await;
-        let _env = ScopedEnv::set(&[
-            ("IMAGE_PROVIDER_LOCAL_URLS_ENABLED", "1"),
-            ("SPRITE_CLEANUP_TEST_DELAY_MS", "500"),
-        ]);
-
-        let (state, root) = test_state("individual-cleanup-timeout");
-        let (base_url, request_handle) = serve_openai_sprite_image_response().await;
-        state
-            .storage
-            .upsert_with_id(
-                "connections",
-                "image-conn-gpt",
-                json!({
-                    "provider": "image_generation",
-                    "imageGenerationSource": "openai",
-                    "baseUrl": base_url,
-                    "model": "gpt-image-1"
-                }),
-            )
-            .expect("gpt image connection should write");
-        let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        body.as_object_mut()
-            .expect("body should be object")
-            .extend([
-                ("connectionId".to_string(), json!("image-conn-gpt")),
-                ("noBackground".to_string(), json!(true)),
-            ]);
-
-        let error = generate_sprite_sheet_inner(
-            &state,
-            body,
-            SpriteGenerationDeadline::new(Duration::from_millis(50)),
-        )
-        .await
-        .expect_err("slow individual cleanup should hit sprite generation timeout");
-
-        assert_eq!(error.code, "sprite_generation_timeout");
-        assert!(request_handle
-            .await
-            .expect("test server should return captured request")
-            .starts_with("POST /v1/images/generations "));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn transparent_prompt_recognizes_existing_transparent_instructions() {
-        let prompt = transparent_prompt(
-            "single character sprite, transparent png".to_string(),
-            &json!({ "nativeTransparentPng": true }),
-            "gpt-image-2",
-        );
-
-        assert!(!prompt.contains("transparent png, no background"));
-        assert!(prompt.contains("flat pure white"));
-    }
-
-    #[tokio::test]
-    async fn sprite_preview_round_trips_negative_prompts() {
-        let (state, root) = test_state("negative-prompts");
-        let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        body.as_object_mut()
-            .expect("body should be object")
-            .insert("negativePrompt".to_string(), json!("bad anatomy"));
-
-        let item = preview_item(&state, body.clone()).await;
-        let negative_prompt = item
-            .get("negativePrompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(negative_prompt.starts_with("bad anatomy, missing cells"));
-
-        let prompt_id = sprite_prompt_review_id("sheet", "expressions", "2x1-neutral,happy");
-        body.as_object_mut().expect("body should be object").insert(
-            "promptOverrides".to_string(),
-            json!([{ "id": prompt_id, "prompt": "EDITED PROMPT", "negativePrompt": "edited negative" }]),
-        );
-        let item = preview_item(&state, body.clone()).await;
-        assert!(item
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .starts_with("EDITED PROMPT\n\nMANDATORY SPRITE SHEET LAYOUT"));
-        let negative_prompt = item
-            .get("negativePrompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(negative_prompt.starts_with("edited negative, missing cells"));
-
-        body.as_object_mut().expect("body should be object").insert(
-            "promptOverrides".to_string(),
-            json!([{ "id": prompt_id, "prompt": "EDITED PROMPT", "negativePrompt": "" }]),
-        );
-        let item = preview_item(&state, body).await;
-        let negative_prompt = item
-            .get("negativePrompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(negative_prompt.starts_with("missing cells"));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn sprite_prompt_override_negative_prompt_replaces_generation_options() {
-        let base_options = ImageGenerationOptions {
-            negative_prompt: Some("base negative".to_string()),
-            reference_images: vec!["reference-image".to_string()],
-            transparent_background: true,
-            apply_prompt_defaults: true,
-        };
-        let edited = ImagePromptOverride {
-            prompt: "edited prompt".to_string(),
-            negative_prompt: Some("edited negative".to_string()),
-            has_negative_prompt: true,
-        };
-        let options = image_options_for_prompt_override(&base_options, Some(&edited));
-        assert_eq!(options.negative_prompt, Some("edited negative".to_string()));
-        assert_eq!(options.reference_images, base_options.reference_images);
-        assert!(options.transparent_background);
-
-        let cleared = ImagePromptOverride {
-            prompt: "edited prompt".to_string(),
-            negative_prompt: None,
-            has_negative_prompt: true,
-        };
-        assert_eq!(
-            image_options_for_prompt_override(&base_options, Some(&cleared)).negative_prompt,
-            None
-        );
-
-        let prompt_only = ImagePromptOverride {
-            prompt: "edited prompt".to_string(),
-            negative_prompt: None,
-            has_negative_prompt: false,
-        };
-        assert_eq!(
-            image_options_for_prompt_override(&base_options, Some(&prompt_only)).negative_prompt,
-            Some("base negative".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn sprite_preview_falls_back_when_registered_override_is_invalid_or_disabled() {
-        let (state, root) = test_state("fallback");
-        state
-            .storage
-            .upsert_with_id(
-                "prompt-overrides",
-                SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                json!({
-                    "id": SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                    "key": SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                    "template": "BROKEN ${missing}",
-                    "enabled": true
-                }),
-            )
-            .expect("prompt override should write");
-
-        let prompt = preview_prompt(&state, base_body("expressions", vec!["happy"], 1, 1)).await;
-
-        assert!(prompt.contains("single character portrait sprite"));
-        assert!(!prompt.contains("BROKEN"));
-
-        state
-            .storage
-            .upsert_with_id(
-                "prompt-overrides",
-                SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                json!({
-                    "id": SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                    "key": SPRITE_PORTRAIT_SINGLE_PROMPT_KEY,
-                    "template": "DISABLED ${defaultPrompt}",
-                    "enabled": false
-                }),
-            )
-            .expect("prompt override should write");
-
-        let prompt = preview_prompt(&state, base_body("expressions", vec!["happy"], 1, 1)).await;
-
-        assert!(prompt.contains("single character portrait sprite"));
-        assert!(!prompt.contains("DISABLED"));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn sprite_preview_transient_override_wins_over_registered_override() {
-        let (state, root) = test_state("transient-wins");
-        state
-            .storage
-            .upsert_with_id(
-                "prompt-overrides",
-                SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-                json!({
-                    "id": SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-                    "key": SPRITE_EXPRESSION_SHEET_PROMPT_KEY,
-                    "template": "REGISTERED ${defaultPrompt}",
-                    "enabled": true
-                }),
-            )
-            .expect("prompt override should write");
-
-        let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        let prompt_id = sprite_prompt_review_id("sheet", "expressions", "2x1-neutral,happy");
-        body.as_object_mut().expect("body should be object").insert(
-            "promptOverrides".to_string(),
-            json!([{ "id": prompt_id, "prompt": "TRANSIENT PROMPT" }]),
-        );
-
-        let prompt = preview_prompt(&state, body).await;
-
-        assert!(prompt.starts_with("TRANSIENT PROMPT\n\nMANDATORY SPRITE SHEET LAYOUT"));
-
-        let mut body = base_body("expressions", vec!["neutral", "happy"], 2, 1);
-        let prompt_id = sprite_prompt_review_id("expression", "expressions", "neutral");
-        body.as_object_mut()
-            .expect("body should be object")
-            .insert("connectionId".to_string(), json!("image-conn-gpt"));
-        body.as_object_mut().expect("body should be object").insert(
-            "promptOverrides".to_string(),
-            json!([{ "id": prompt_id, "prompt": "GPT TRANSIENT PROMPT" }]),
-        );
-
-        let prompt = preview_prompt(&state, body).await;
-
-        assert_eq!(prompt, "GPT TRANSIENT PROMPT");
-
-        let _ = fs::remove_dir_all(root);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.finished = true;
     }
 }
 
+impl Drop for ProcessTreeChild {
+    fn drop(&mut self) {
+        self.terminate_tree();
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
 #[cfg(test)]
-mod sprite_cleanup_restore_point_tests {
+mod tests {
     use super::*;
-    use std::fs;
+    use crate::storage_commands::shared::PROCESS_ENV_TEST_LOCK;
+    use std::time::SystemTime;
 
-    fn test_sprite_dir(label: &str) -> (PathBuf, PathBuf) {
-        let root = env::temp_dir().join(format!(
-            "marinara-sprite-restore-prune-{label}-{}",
-            now_millis()
-        ));
-        let sprite_dir = root.join("data").join("sprites").join("character-1");
-        fs::create_dir_all(&sprite_dir).expect("sprite dir should be created");
-        (root, sprite_dir)
+    fn test_state(label: &str) -> AppState {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("dekoi-sprites-test-{label}-{nonce}"));
+        AppState::from_data_dir(dir, Vec::new()).expect("test app state should initialize")
     }
 
-    fn test_state(label: &str) -> (AppState, PathBuf, PathBuf) {
-        let root = env::temp_dir().join(format!(
-            "marinara-sprite-restore-prune-{label}-{}",
-            now_millis()
-        ));
-        let data_dir = root.join("data");
-        let state = AppState::from_data_dir_with_resource_dir(data_dir, Vec::new(), None)
-            .expect("test state should initialize");
-        let sprite_dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&sprite_dir).expect("sprite dir should be created");
-        (state, root, sprite_dir)
+    fn make_png_bytes(width: u32, height: u32, pixel: Rgba<u8>) -> Vec<u8> {
+        let img = RgbaImage::from_pixel(width, height, pixel);
+        encode_rgba_png(&img).expect("png encoding should succeed")
     }
 
-    fn seed_restore_point(sprite_dir: &Path, id: &str) -> PathBuf {
-        let path = sprite_cleanup_restore_points_dir(sprite_dir).join(id);
-        fs::create_dir_all(&path).expect("restore point dir should be created");
-        fs::write(path.join("manifest.json"), b"{}").expect("manifest should be written");
-        path
-    }
-
-    #[test]
-    fn prune_restore_points_keeps_latest_generated_dirs_and_manual_dirs() {
-        let (root, sprite_dir) = test_sprite_dir("latest");
-        let old = seed_restore_point(&sprite_dir, "100-old");
-        let middle = seed_restore_point(&sprite_dir, "200-middle");
-        let newest = seed_restore_point(&sprite_dir, "300-newest");
-        let manual = sprite_cleanup_restore_points_dir(&sprite_dir).join("manual-backup");
-        fs::create_dir_all(&manual).expect("manual dir should be created");
-        let loose_file = sprite_cleanup_restore_points_dir(&sprite_dir).join("999-loose-file");
-        fs::write(&loose_file, b"not a dir").expect("loose file should be written");
-
-        prune_sprite_cleanup_restore_points(&sprite_dir, 2, None);
-
-        assert!(!old.exists());
-        assert!(middle.exists());
-        assert!(newest.exists());
-        assert!(manual.exists());
-        assert!(loose_file.exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn clean_saved_sprites_does_not_prune_restore_points_when_nothing_processed() {
-        let (state, root, sprite_dir) = test_state("all-failed");
-        let old_points = (1..=6)
-            .map(|index| seed_restore_point(&sprite_dir, &format!("{}-old", index * 100)))
-            .collect::<Vec<_>>();
-        fs::write(sprite_dir.join("neutral.gif"), b"not cleaned")
-            .expect("unsupported sprite should be written");
-
-        let result =
-            clean_saved_sprites(&state, "character-1", json!({ "engine": "builtin" }), None)
-                .expect("all-failed cleanup should still return partial result");
-
-        assert_eq!(result.get("processed").and_then(Value::as_u64), Some(0));
-        assert!(result.get("restorePointId").is_some_and(Value::is_null));
-        assert_eq!(
-            result.get("failed").and_then(Value::as_array).map(Vec::len),
-            Some(1)
-        );
-        for point in old_points {
-            assert!(point.exists());
-        }
-        assert_eq!(collect_sprite_cleanup_restore_points(&sprite_dir).len(), 6);
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn clean_saved_sprites_reports_avif_cleanup_as_unsupported() {
-        let (state, root, sprite_dir) = test_state("avif-unsupported");
-        fs::write(sprite_dir.join("neutral.avif"), b"not decoded")
-            .expect("avif sprite should be written");
-
-        let result = clean_saved_sprites(
-            &state,
-            "character-1",
-            json!({ "engine": "builtin", "expressions": ["neutral"] }),
-            None,
+    fn png_data_url(bytes: &[u8]) -> String {
+        format!(
+            "data:image/png;base64,{}",
+            general_purpose::STANDARD.encode(bytes)
         )
-        .expect("unsupported avif cleanup should return partial result");
+    }
 
-        assert_eq!(result.get("processed").and_then(Value::as_u64), Some(0));
-        assert!(result.get("restorePointId").is_some_and(Value::is_null));
-        let failed = result
-            .get("failed")
-            .and_then(Value::as_array)
-            .expect("avif cleanup should report failure");
-        assert_eq!(failed.len(), 1);
-        assert_eq!(
-            failed[0].get("error").and_then(Value::as_str),
-            Some(
-                "AVIF sprites are supported for storage, but background cleanup does not support AVIF yet"
+    fn insert_image_connection(state: &AppState, id: &str, model: &str) {
+        state
+            .storage
+            .upsert_with_id(
+                "connections",
+                id,
+                json!({
+                    "id": id,
+                    "name": "Test Image Gen",
+                    "provider": "image_generation",
+                    "imageGenerationSource": "openai",
+                    "model": model,
+                    "apiKey": "sk-test-key"
+                }),
             )
-        );
-        assert!(sprite_dir.join("neutral.avif").exists());
+            .expect("test connection should insert");
+    }
 
-        let _ = fs::remove_dir_all(root);
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_with_ihdr_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut png = make_png_bytes(1, 1, Rgba([255, 0, 0, 255]));
+        // PNG IHDR layout: 8-byte signature, 4-byte length (13), 4-byte "IHDR" (12..16),
+        // 4-byte width (16..20), 4-byte height (20..24), 5-byte flags (24..29), 4-byte CRC (29..33).
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = png_crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
     }
 
     #[test]
-    fn clean_saved_sprites_prunes_after_manifest_backed_restore_point_exists() {
-        let (state, root, sprite_dir) = test_state("success");
-        let old_points = (1..=5)
-            .map(|index| seed_restore_point(&sprite_dir, &format!("{}-old", index * 100)))
-            .collect::<Vec<_>>();
-        let png = encode_png(DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-            2,
-            2,
-            Rgba([255, 255, 255, 255]),
-        )))
-        .expect("sprite png should encode");
-        fs::write(sprite_dir.join("neutral.png"), png).expect("sprite should be written");
+    fn decode_guards_reject_oversized_dimensions_and_pixel_count() {
+        // Width = 9000, height = 100 (exceeds MAX_SPRITE_IMAGE_DIMENSION = 8192).
+        let big_dim = png_with_ihdr_dimensions(9000, 100);
+        let err = decode_sprite_image(&big_dim).expect_err("oversized dimension should fail");
+        assert_eq!(err.code, "sprite_image_too_large");
 
-        let result = clean_saved_sprites(
+        // 8000x7000 = 56,000,000 pixels (exceeds MAX_SPRITE_IMAGE_PIXELS = 50,000,000).
+        let big_pixels = png_with_ihdr_dimensions(8000, 7000);
+        let err = decode_sprite_image(&big_pixels).expect_err("oversized pixel count should fail");
+        assert_eq!(err.code, "sprite_image_too_large");
+    }
+
+    #[test]
+    fn upload_sprite_replaces_old_extension_and_creates_restore_point() {
+        let state = test_state("upload-replace-restore");
+        let dir = state.data_dir.join("sprites").join("char-1");
+        fs::create_dir_all(&dir).expect("dir should create");
+
+        // Seed an old JPEG sprite for "Happy Face".
+        let mut jpeg_buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, Rgba([20, 40, 200, 255])))
+            .to_rgb8()
+            .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
+            .expect("jpeg should encode");
+        fs::write(dir.join("happy_face.jpg"), jpeg_buf.into_inner()).expect("seed jpg");
+
+        let new_png = make_png_bytes(4, 4, Rgba([200, 40, 20, 255]));
+        let uploaded = upload_sprite(
             &state,
-            "character-1",
-            json!({ "engine": "builtin", "expressions": ["neutral"] }),
+            "char-1",
+            json!({
+                "expression": "Happy Face",
+                "image": png_data_url(&new_png),
+                "keepRestorePoint": true,
+            }),
             None,
         )
-        .expect("successful cleanup should return result");
+        .expect("upload should succeed");
 
-        let restore_point_id = result
-            .get("restorePointId")
-            .and_then(Value::as_str)
-            .expect("successful cleanup should return restore point");
-        let restore_point_dir =
-            sprite_cleanup_restore_points_dir(&sprite_dir).join(restore_point_id);
-        assert!(restore_point_dir.join("manifest.json").exists());
-        assert!(!old_points[0].exists());
-        for point in old_points.iter().skip(1) {
-            assert!(point.exists());
-        }
-        assert_eq!(
-            collect_sprite_cleanup_restore_points(&sprite_dir).len(),
-            SPRITE_CLEANUP_RESTORE_POINT_LIMIT
+        assert_eq!(uploaded["expression"], "happy_face");
+        assert_eq!(uploaded["filename"], "happy_face.png");
+        let restore_point_id = uploaded["restorePointId"]
+            .as_str()
+            .expect("restorePointId should be present")
+            .to_string();
+        assert!(
+            !dir.join("happy_face.jpg").exists(),
+            "old jpg should be removed"
         );
+        assert!(dir.join("happy_face.png").is_file(), "new png should exist");
 
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn prune_restore_points_keeps_protected_point_inside_cap() {
-        let (root, sprite_dir) = test_sprite_dir("protected");
-        let protected = seed_restore_point(&sprite_dir, "100-protected");
-        let middle = seed_restore_point(&sprite_dir, "200-middle");
-        let newest = seed_restore_point(&sprite_dir, "300-newest");
-
-        prune_sprite_cleanup_restore_points(&sprite_dir, 2, Some("100-protected"));
-
-        assert!(protected.exists());
-        assert!(!middle.exists());
-        assert!(newest.exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn restore_point_fails_when_no_saved_sprite_restores() {
-        let (state, root, sprite_dir) = test_state("restore-all-failed");
-        let restore_point_id = "100-all-failed";
-        let restore_point_dir =
-            sprite_cleanup_restore_points_dir(&sprite_dir).join(restore_point_id);
-        fs::create_dir_all(&restore_point_dir).expect("restore point dir should be created");
-        fs::write(
-            restore_point_dir.join("manifest.json"),
-            serde_json::to_vec_pretty(&json!({
-                "id": restore_point_id,
-                "entries": [{
-                    "expression": "neutral",
-                    "originalFilename": "neutral.png",
-                    "cleanedFilename": "neutral-cleaned.png",
-                    "restorePointFilename": "missing-neutral.png"
-                }]
-            }))
-            .expect("manifest should serialize"),
-        )
-        .expect("manifest should be written");
-
-        let error = restore_sprite_cleanup_point(
+        // Restore should bring back happy_face.jpg and remove happy_face.png.
+        let restored = restore_sprite_cleanup_point(
             &state,
-            "character-1",
+            "char-1",
             json!({ "restorePointId": restore_point_id }),
             None,
         )
-        .expect_err("all-failed restore should fail visibly");
-
-        assert_eq!(error.code, "sprite_restore_failed");
-        assert_eq!(error.message, "No saved sprites were restored");
-
-        let _ = fs::remove_dir_all(root);
-    }
-}
-
-#[cfg(test)]
-mod sprite_upload_tests {
-    use super::*;
-    use std::fs;
-
-    const TINY_GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-    const TINY_PNG: &str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-
-    fn test_state(label: &str) -> (AppState, PathBuf) {
-        let root = env::temp_dir().join(format!("marinara-sprite-upload-{label}-{}", now_millis()));
-        let data_dir = root.join("data");
-        let state = AppState::from_data_dir_with_resource_dir(data_dir, Vec::new(), None)
-            .expect("test state should initialize");
-        (state, root)
-    }
-
-    fn sprite_dir_names(state: &AppState, owner_id: &str) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(state.data_dir.join("sprites").join(owner_id))
-            .expect("sprite dir should exist")
-            .map(|entry| {
-                entry
-                    .expect("dir entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .filter(|name| !name.starts_with('.'))
-            .collect();
-        names.sort();
-        names
+        .expect("restore should succeed");
+        assert_eq!(restored["restored"], 1);
+        assert!(dir.join("happy_face.jpg").is_file());
+        assert!(!dir.join("happy_face.png").exists());
     }
 
     #[test]
-    fn saving_a_png_replaces_the_same_sprite_in_another_format() {
-        let (state, root) = test_state("replace-other-format");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("sad.jpg"), b"old jpeg").expect("old jpg");
-        fs::write(dir.join("sad_2.png"), b"other").expect("other sprite");
-        fs::write(dir.join("happy.webp"), b"other").expect("other sprite");
+    fn upload_sprites_prevalidates_and_rolls_back_on_write_failure() {
+        let state = test_state("batch-rollback");
+        let dir = state.data_dir.join("sprites").join("char-batch");
+        fs::create_dir_all(&dir).expect("dir should create");
+
+        let existing_png = make_png_bytes(2, 2, Rgba([10, 20, 30, 255]));
+        fs::write(dir.join("neutral.png"), &existing_png).expect("seed neutral");
+
+        // 1) Pre-validation failure writes nothing.
+        let bad_result = upload_sprites(
+            &state,
+            "char-batch",
+            json!({
+                "sprites": [
+                    { "expression": "happy", "image": png_data_url(&make_png_bytes(2, 2, Rgba([0, 255, 0, 255]))) },
+                    { "expression": "broken", "image": "data:image/png;base64,bm9wZQ==" }
+                ]
+            }),
+            None,
+        )
+        .expect("prevalidation failure should return structured result");
+        assert_eq!(bad_result["imported"], 0);
+        assert_eq!(bad_result["failed"].as_array().unwrap().len(), 1);
+        assert!(
+            !dir.join("happy.png").exists(),
+            "nothing should be written on prevalidation failure"
+        );
+
+        // 2) Simulated failure on second file rolls back both overwritten and newly created files.
+        let mut call_count = 0usize;
+        let err = upload_sprites_inner(
+            &state,
+            "char-batch",
+            json!({
+                "sprites": [
+                    { "expression": "neutral", "image": png_data_url(&make_png_bytes(2, 2, Rgba([255, 0, 0, 255]))) },
+                    { "expression": "sad", "image": png_data_url(&make_png_bytes(2, 2, Rgba([0, 0, 255, 255]))) },
+                    { "expression": "angry", "image": png_data_url(&make_png_bytes(2, 2, Rgba([255, 255, 0, 255]))) }
+                ]
+            }),
+            None,
+            |path, bytes| {
+                call_count += 1;
+                if call_count == 3 {
+                    return Err(AppError::new("simulated_disk_full", "disk full"));
+                }
+                write_managed_file_atomically(path, bytes)
+            },
+        )
+        .expect_err("batch write failure should error");
+
+        assert_eq!(err.code, "sprite_batch_write_failed");
+        assert_eq!(
+            fs::read(dir.join("neutral.png")).expect("neutral should be restored"),
+            existing_png
+        );
+        assert!(
+            !dir.join("sad.png").exists(),
+            "newly added sad.png should be rolled back"
+        );
+        assert!(!dir.join("angry.png").exists());
+    }
+
+    #[test]
+    fn restore_point_sha256_overwrite_guard_and_five_point_pruning() {
+        let state = test_state("restore-guard-prune");
+        let char_id = "char-rp";
+        let white_bg_sprite = {
+            let mut img = RgbaImage::from_pixel(16, 16, Rgba([255, 255, 255, 255]));
+            for y in 4..12 {
+                for x in 4..12 {
+                    img.put_pixel(x, y, Rgba([30, 60, 180, 255]));
+                }
+            }
+            encode_rgba_png(&img).expect("png")
+        };
 
         upload_sprite(
             &state,
-            "character-1",
-            json!({ "expression": "sad", "image": format!("data:image/png;base64,{TINY_PNG}") }),
+            char_id,
+            json!({ "expression": "happy", "image": png_data_url(&white_bg_sprite) }),
             None,
         )
         .expect("upload should succeed");
 
-        assert_eq!(
-            sprite_dir_names(&state, "character-1"),
-            ["happy.webp", "sad.png", "sad_2.png"]
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn saving_under_a_hand_placed_name_replaces_that_file() {
-        let (state, root) = test_state("replace-raw-name");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("Very Happy.png"), b"old").expect("old sprite");
-        fs::write(dir.join("very happy too.png"), b"other").expect("other sprite");
-
-        upload_sprite(
-            &state,
-            "character-1",
-            json!({ "expression": "Very Happy", "image": format!("data:image/png;base64,{TINY_PNG}") }),
-            None,
-        )
-        .expect("upload should succeed");
-
-        assert_eq!(
-            sprite_dir_names(&state, "character-1"),
-            ["very happy too.png", "very_happy.png"]
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn saving_the_same_png_again_keeps_it() {
-        let (state, root) = test_state("replace-same-file");
-        for _ in 0..2 {
-            upload_sprite(
+        // Run cleanup 7 times -> should prune restore points to 5.
+        let mut last_rp_id = String::new();
+        for _ in 0..7 {
+            // Re-seed original before each clean so we test multiple restore points.
+            let dir = state.data_dir.join("sprites").join(char_id);
+            fs::write(dir.join("happy.png"), &white_bg_sprite).expect("re-seed");
+            let res = clean_saved_sprites(
                 &state,
-                "character-1",
-                json!({ "expression": "happy", "image": format!("data:image/png;base64,{TINY_PNG}") }),
+                char_id,
+                json!({ "engine": "builtin", "cleanupStrength": 35 }),
                 None,
             )
-            .expect("upload should succeed");
+            .expect("cleanup should succeed");
+            last_rp_id = res["restorePointId"]
+                .as_str()
+                .expect("restorePointId")
+                .to_string();
         }
-        assert_eq!(sprite_dir_names(&state, "character-1"), ["happy.png"]);
-        let _ = fs::remove_dir_all(root);
+
+        let rp_root = state
+            .data_dir
+            .join("sprites")
+            .join(char_id)
+            .join(SPRITE_CLEANUP_RESTORE_POINTS_DIR);
+        let rp_count = fs::read_dir(&rp_root)
+            .expect("rp dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .count();
+        assert_eq!(rp_count, SPRITE_CLEANUP_RESTORE_POINT_LIMIT);
+        assert!(rp_root.join(&last_rp_id).is_dir());
+
+        // Modify cleaned sprite after restore point -> SHA-256 guard must block without overwriteChanged.
+        let dir = state.data_dir.join("sprites").join(char_id);
+        let edited_bytes = make_png_bytes(4, 4, Rgba([10, 200, 10, 255]));
+        fs::write(dir.join("happy.png"), &edited_bytes).expect("edit sprite");
+
+        let blocked = restore_sprite_cleanup_point(
+            &state,
+            char_id,
+            json!({ "restorePointId": last_rp_id }),
+            None,
+        )
+        .expect("blocked restore should return changedSince");
+        assert_eq!(blocked["restored"], 0);
+        assert_eq!(blocked["changedSince"], json!(["happy"]));
+        assert_eq!(
+            fs::read(dir.join("happy.png")).expect("edited file should remain untouched"),
+            edited_bytes
+        );
+
+        // With overwriteChanged: true, restore overwrites and removes restore point.
+        let forced = restore_sprite_cleanup_point(
+            &state,
+            char_id,
+            json!({ "restorePointId": last_rp_id, "overwriteChanged": true }),
+            None,
+        )
+        .expect("forced restore should succeed");
+        assert_eq!(forced["restored"], 1);
+        assert_eq!(
+            fs::read(dir.join("happy.png")).expect("original should be restored"),
+            white_bg_sprite
+        );
+        assert!(!rp_root.join(&last_rp_id).exists());
     }
 
     #[test]
-    fn persona_save_only_replaces_the_persona_sprite() {
-        let (state, root) = test_state("replace-persona");
+    fn persona_legacy_migration_and_remove_owned_sprite_dir() {
+        let state = test_state("persona-migration");
+        let png = make_png_bytes(2, 2, Rgba([90, 20, 180, 255]));
+
+        // 1) Unambiguous persona legacy dir migrates into sprites/personas/<id>.
+        let legacy_dir = state.data_dir.join("sprites").join("persona-solo");
+        fs::create_dir_all(&legacy_dir).expect("create legacy");
+        fs::write(legacy_dir.join("smile.png"), &png).expect("write legacy sprite");
+
+        let listed =
+            list_sprites(&state, "persona-solo", Some("persona")).expect("list persona sprites");
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert!(state
+            .data_dir
+            .join("sprites/personas/persona-solo/smile.png")
+            .is_file());
+        assert!(!legacy_dir.exists());
+
+        // 2) Ambiguous legacy dir (same id character exists) is NOT migrated.
         state
             .storage
-            .create(
-                "characters",
-                json!({ "id": "shared-id", "data": { "name": "Shared Character" } }),
-            )
-            .expect("character should be created");
-        let character_dir = state.data_dir.join("sprites").join("shared-id");
-        fs::create_dir_all(&character_dir).expect("character dir");
-        fs::write(character_dir.join("sad.jpg"), b"character jpg").expect("character sprite");
-        let persona_dir = state
-            .data_dir
-            .join("sprites")
-            .join("personas")
-            .join("shared-id");
-        fs::create_dir_all(&persona_dir).expect("persona dir");
-        fs::write(persona_dir.join("sad.jpg"), b"persona jpg").expect("persona sprite");
+            .upsert_with_id("characters", "shared-id", json!({ "id": "shared-id" }))
+            .expect("create character with shared id");
+        let shared_legacy = state.data_dir.join("sprites").join("shared-id");
+        fs::create_dir_all(&shared_legacy).expect("create shared legacy");
+        fs::write(shared_legacy.join("neutral.png"), &png).expect("write character sprite");
 
+        let persona_list = list_sprites(&state, "shared-id", Some("persona"))
+            .expect("list persona with shared id");
+        assert_eq!(persona_list.as_array().unwrap().len(), 0);
+        assert!(shared_legacy.join("neutral.png").is_file());
+
+        // 3) Rejects "personas" as a character id.
+        let err = list_sprites(&state, "personas", Some("character"))
+            .expect_err("character id 'personas' must be rejected");
+        assert_eq!(err.message, "Invalid character id");
+
+        // 4) remove_owned_sprite_dir for Persona does NOT trigger legacy migration or delete legacy dir.
+        let legacy_only = state.data_dir.join("sprites").join("persona-del");
+        let namespaced = state.data_dir.join("sprites/personas/persona-del");
+        fs::create_dir_all(&legacy_only).expect("create legacy_only");
+        fs::write(legacy_only.join("keep.png"), &png).expect("write keep");
+        fs::create_dir_all(&namespaced).expect("create namespaced");
+        fs::write(namespaced.join("gone.png"), &png).expect("write gone");
+
+        remove_owned_sprite_dir(&state, SpriteOwnerKind::Persona, "persona-del");
+        assert!(!namespaced.exists());
+        assert!(legacy_only.join("keep.png").is_file());
+
+        // Character removal of "personas" must be a no-op.
+        let other_persona = state.data_dir.join("sprites/personas/persona-solo");
+        assert!(other_persona.is_dir());
+        remove_owned_sprite_dir(&state, SpriteOwnerKind::Character, "personas");
+        assert!(other_persona.is_dir());
+    }
+
+    #[tokio::test]
+    async fn prompt_compilation_layout_transparent_and_overrides() {
+        let state = test_state("prompt-compile");
+        insert_image_connection(&state, "conn-gpt1", "gpt-image-1");
+        insert_image_connection(&state, "conn-gpt2", "gpt-image-2");
+        insert_image_connection(&state, "conn-other", "flux-dev");
+
+        // 1) gpt-image-1 expression multi-cell -> individual 1024x1024 items + transparent prompt.
+        let preview_indiv = generate_sprite_sheet_preview(
+            &state,
+            json!({
+                "connectionId": "conn-gpt1",
+                "appearance": "silver hair, green eyes",
+                "expressions": ["happy", "sad"],
+                "cols": 2,
+                "rows": 1,
+                "spriteType": "expressions",
+                "nativeTransparentPng": true,
+            }),
+        )
+        .await
+        .expect("individual preview should succeed");
+        let items = preview_indiv["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["width"], 1024);
+        assert_eq!(items[0]["height"], 1024);
+        assert!(items[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("transparent background"));
+
+        // 2) gpt-image-2 full-body expression sheet -> flat #ffffff fallback, 1536x1024/1024x1536/1024x1024 canvas,
+        //    review promptOverrides (with empty negativePrompt cleared) + mandatory layout/negative contract.
+        let preview_gpt2 = generate_sprite_sheet_preview(
+            &state,
+            json!({
+                "connectionId": "conn-gpt2",
+                "appearance": "silver hair, cloak",
+                "expressions": ["neutral", "happy", "angry", "sad"],
+                "cols": 2,
+                "rows": 2,
+                "spriteType": "full-body",
+                "fullBodyExpressionMode": true,
+                "nativeTransparentPng": true,
+                "negativePrompt": "user-ignored-by-empty-override",
+                "promptOverrides": [{
+                    "id": "sprite-sheet",
+                    "prompt": "custom reviewed prompt without grid",
+                    "negativePrompt": ""
+                }]
+            }),
+        )
+        .await
+        .expect("gpt-image-2 preview should succeed");
+        let sheet_item = &preview_gpt2["items"].as_array().unwrap()[0];
+        // 2*512 = 1024, 2*768 = 1536 -> ratio = 0.667 < 0.88 -> 1024x1536.
+        assert_eq!(sheet_item["width"], 1024);
+        assert_eq!(sheet_item["height"], 1536);
+        let sheet_prompt = sheet_item["prompt"].as_str().unwrap();
+        assert!(sheet_prompt.contains("custom reviewed prompt without grid"));
+        assert!(sheet_prompt.contains("strict 2 columns by 2 rows grid"));
+        let sheet_neg = sheet_item["negativePrompt"].as_str().unwrap();
+        assert!(!sheet_neg.contains("user-ignored-by-empty-override"));
+        assert!(sheet_neg.contains("different body poses"));
+        assert!(sheet_neg.contains("missing feet"));
+
+        // 3) gpt-image-2 transparent fallback without review override mentions flat #ffffff.
+        let preview_gpt2_default = generate_sprite_sheet_preview(
+            &state,
+            json!({
+                "connectionId": "conn-gpt2",
+                "appearance": "silver hair",
+                "expressions": ["neutral", "happy"],
+                "cols": 2,
+                "rows": 1,
+                "spriteType": "expressions",
+                "nativeTransparentPng": true,
+            }),
+        )
+        .await
+        .expect("gpt-image-2 expression sheet preview");
+        let item = &preview_gpt2_default["items"].as_array().unwrap()[0];
+        assert_eq!(item["width"], 1024);
+        assert_eq!(item["height"], 512);
+        assert!(item["prompt"].as_str().unwrap().contains("flat #ffffff"));
+
+        // 4) Registered prompt override is applied.
+        state
+            .storage
+            .upsert_with_id(
+                "prompt-overrides",
+                PROMPT_KEY_PORTRAIT_SINGLE,
+                json!({
+                    "id": PROMPT_KEY_PORTRAIT_SINGLE,
+                    "key": PROMPT_KEY_PORTRAIT_SINGLE,
+                    "template": "OVERRIDE(${expression}): ${appearance}",
+                    "enabled": true
+                }),
+            )
+            .expect("save prompt override");
+
+        let preview_override = generate_sprite_sheet_preview(
+            &state,
+            json!({
+                "connectionId": "conn-other",
+                "appearance": "blue scarf",
+                "expressions": ["smug"],
+                "cols": 1,
+                "rows": 1,
+            }),
+        )
+        .await
+        .expect("override preview should succeed");
+        assert_eq!(
+            preview_override["items"][0]["prompt"],
+            "OVERRIDE(smug): blue scarf"
+        );
+    }
+
+    #[test]
+    fn builtin_matte_cleanup_clears_border_and_gutters_and_preserves_subject() {
+        // 30x30 white studio canvas:
+        // - Red subject ring from x=6..24, y=6..24
+        // - Broad horizontal white gutter across x=7..23 (17px >= 34% of 30 = 11px) at y=14..16
+        // - Small interior white eye-highlight 2x2 at (10..12, 10..12) (< 34%, must survive)
+        // - Soft halo ring pixel around edge of subject
+        let mut img = RgbaImage::from_pixel(30, 30, Rgba([255, 255, 255, 255]));
+        for y in 6..24 {
+            for x in 6..24 {
+                img.put_pixel(x, y, Rgba([180, 35, 35, 255]));
+            }
+        }
+        // Soft off-white halo on outer edge of subject at (5, 10).
+        img.put_pixel(5, 10, Rgba([220, 215, 215, 255]));
+        // Broad horizontal interior gutter (not connected to border).
+        for y in 14..16 {
+            for x in 8..22 {
+                img.put_pixel(x, y, Rgba([254, 254, 254, 255]));
+            }
+        }
+        // Tiny white highlight inside subject (should NOT be removed).
+        for y in 9..11 {
+            for x in 9..11 {
+                img.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+
+        let input = encode_rgba_png(&img).expect("encode input");
+        let cleaned = cleanup_image(&input, 35).expect("cleanup should succeed");
+        let out = decode_sprite_image(&cleaned)
+            .expect("decode cleaned")
+            .to_rgba8();
+
+        // Outer border cleared.
+        assert_eq!(out.get_pixel(0, 0)[3], 0);
+        assert_eq!(out.get_pixel(29, 29)[3], 0);
+        // Broad interior gutter cleared.
+        assert_eq!(out.get_pixel(15, 15)[3], 0);
+        // Subject interior preserved.
+        assert_eq!(out.get_pixel(15, 8)[3], 255);
+        // Small interior white highlight preserved.
+        assert_eq!(out.get_pixel(9, 9)[3], 255);
+        // Halo pixel softened or cleared.
+        assert!(out.get_pixel(5, 10)[3] < 255);
+    }
+
+    #[test]
+    fn clean_saved_sprites_rejects_avif_and_other_non_cleanup_extensions() {
+        let state = test_state("reject-non-cleanup");
+        let dir = state.data_dir.join("sprites").join("char-ext");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("a.avif"), b"fake-avif").expect("write avif");
+
+        let avif_err = clean_saved_sprites(&state, "char-ext", json!({}), None)
+            .expect_err("avif must be rejected");
+        assert!(avif_err.message.to_ascii_lowercase().contains("avif"));
+
+        fs::remove_file(dir.join("a.avif")).expect("remove avif");
+        fs::write(dir.join("b.svg"), b"<svg></svg>").expect("write svg");
+        let svg_err = clean_saved_sprites(&state, "char-ext", json!({}), None)
+            .expect_err("svg must be rejected");
+        assert_eq!(
+            svg_err.message,
+            "Only PNG, JPEG, and WEBP sprites can be background-cleaned"
+        );
+    }
+
+    #[tokio::test]
+    async fn backgroundremover_status_timeout_and_corrupt_cache_single_retry() {
+        let _env_guard = PROCESS_ENV_TEST_LOCK.lock().await;
+        let state = test_state("bgremover-runtime");
+        let script_dir = TempDirGuard::new("dekoi-bgremover-scripts").expect("script dir");
+
+        let prev_cmd = env::var_os("BACKGROUNDREMOVER_COMMAND");
+        let prev_py = env::var_os("BACKGROUNDREMOVER_PYTHON");
+        let prev_timeout = env::var_os("BACKGROUNDREMOVER_TIMEOUT_MS");
+
+        // Ensure clean env restoration even on assertion failure.
+        struct EnvReset {
+            cmd: Option<std::ffi::OsString>,
+            py: Option<std::ffi::OsString>,
+            timeout: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match &self.cmd {
+                    Some(v) => env::set_var("BACKGROUNDREMOVER_COMMAND", v),
+                    None => env::remove_var("BACKGROUNDREMOVER_COMMAND"),
+                }
+                match &self.py {
+                    Some(v) => env::set_var("BACKGROUNDREMOVER_PYTHON", v),
+                    None => env::remove_var("BACKGROUNDREMOVER_PYTHON"),
+                }
+                match &self.timeout {
+                    Some(v) => env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", v),
+                    None => env::remove_var("BACKGROUNDREMOVER_TIMEOUT_MS"),
+                }
+            }
+        }
+        let _reset = EnvReset {
+            cmd: prev_cmd,
+            py: prev_py,
+            timeout: prev_timeout,
+        };
+        env::remove_var("BACKGROUNDREMOVER_PYTHON");
+
+        // 1) Corrupt model cache triggers ONE clear + retry and succeeds on attempt 2.
+        let models_dir = state.data_dir.join("background-remover").join("models");
+        fs::create_dir_all(&models_dir).expect("models dir");
+        let corrupt_marker = models_dir.join("u2net.pth");
+        fs::write(&corrupt_marker, b"corrupt-model-bytes").expect("seed corrupt model");
+
+        #[cfg(windows)]
+        let retry_script = {
+            let p = script_dir.path().join("retry_bg.cmd");
+            fs::write(
+                &p,
+                "@echo off\r\nif exist \"%U2NET_HOME%\\u2net.pth\" (\r\n  echo UnpicklingError: corrupted model 1>&2\r\n  exit /b 1\r\n)\r\nset INP=\r\nset OUTP=\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"%~1\"==\"-i\" (set INP=%~2& shift& shift& goto loop)\r\nif \"%~1\"==\"-o\" (set OUTP=%~2& shift& shift& goto loop)\r\nshift\r\ngoto loop\r\n:done\r\ncopy /Y \"%INP%\" \"%OUTP%\" >nul\r\nexit /b 0\r\n",
+            )
+            .expect("write retry cmd");
+            p
+        };
+        #[cfg(unix)]
+        let retry_script = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = script_dir.path().join("retry_bg.sh");
+            fs::write(
+                &p,
+                "#!/bin/sh\nif [ -f \"$U2NET_HOME/u2net.pth\" ]; then\n  echo \"UnpicklingError: corrupted model\" >&2\n  exit 1\nfi\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -i) INP=\"$2\"; shift 2 ;;\n    -o) OUTP=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$INP\" \"$OUTP\"\n",
+            )
+            .expect("write retry sh");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod");
+            p
+        };
+
+        env::set_var("BACKGROUNDREMOVER_COMMAND", &retry_script);
+        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "15000");
+
+        let status = sprite_cleanup_status(&state).expect("status should succeed");
+        assert_eq!(status["available"], true);
+        assert_eq!(status["engine"], "backgroundremover");
+        assert_eq!(status["source"], "env");
+        assert_eq!(status["backgroundRemover"]["installed"], true);
+
+        let sample_png = make_png_bytes(4, 4, Rgba([255, 255, 255, 255]));
+        let cleaned = cleanup_generated_sprites(
+            &state,
+            json!({
+                "engine": "backgroundremover",
+                "cells": [{ "expression": "happy", "base64": png_data_url(&sample_png) }]
+            }),
+        )
+        .expect("retry after corrupt cache clear should succeed");
+        assert_eq!(cleaned["externalCleanupProcessed"], 1);
+        assert_eq!(cleaned["backgroundRemoverProcessed"], 1);
+        assert_eq!(cleaned["builtinProcessed"], 0);
+        assert!(
+            !corrupt_marker.exists(),
+            "corrupt model cache should have been cleared on retry"
+        );
+
+        // 2) Timeout kills the process tree and reports backgroundremover_timeout.
+        #[cfg(windows)]
+        let sleep_script = {
+            let p = script_dir.path().join("sleep_bg.cmd");
+            fs::write(&p, "@echo off\r\nping -n 10 127.0.0.1 >nul\r\n").expect("write sleep cmd");
+            p
+        };
+        #[cfg(unix)]
+        let sleep_script = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = script_dir.path().join("sleep_bg.sh");
+            fs::write(&p, "#!/bin/sh\nsleep 10\n").expect("write sleep sh");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod");
+            p
+        };
+
+        env::set_var("BACKGROUNDREMOVER_COMMAND", &sleep_script);
+        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "200");
+
+        let timeout_err = cleanup_generated_sprites(
+            &state,
+            json!({
+                "engine": "backgroundremover",
+                "cells": [{ "expression": "happy", "base64": png_data_url(&sample_png) }]
+            }),
+        )
+        .expect_err("slow external command should time out");
+        assert_eq!(timeout_err.code, "backgroundremover_timeout");
+
+        // 3) Auto mode falls back to built-in cleanup when backgroundremover fails.
+        let fallback = cleanup_generated_sprites(
+            &state,
+            json!({
+                "engine": "auto",
+                "cells": [{ "expression": "happy", "base64": png_data_url(&sample_png) }]
+            }),
+        )
+        .expect("auto mode should fall back to builtin");
+        assert_eq!(fallback["externalCleanupProcessed"], 0);
+        assert_eq!(fallback["backgroundRemoverProcessed"], 0);
+        assert_eq!(fallback["builtinProcessed"], 1);
+    }
+
+    #[test]
+    fn delete_sprite_prefers_exact_match_and_falls_back_to_legacy_storage() {
+        let state = test_state("delete-sprite");
+        let png = make_png_bytes(2, 2, Rgba([10, 10, 200, 255]));
         upload_sprite(
             &state,
-            "shared-id",
-            json!({ "expression": "sad", "image": format!("data:image/png;base64,{TINY_PNG}") }),
-            Some("persona"),
+            "char-del",
+            json!({ "expression": "happy", "image": png_data_url(&png) }),
+            None,
         )
         .expect("upload should succeed");
 
-        assert!(character_dir.join("sad.jpg").exists());
-        assert!(!persona_dir.join("sad.jpg").exists());
-        assert!(persona_dir.join("sad.png").exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bulk_upload_replaces_old_formats_but_keeps_everything_it_wrote() {
-        let (state, root) = test_state("bulk-replace");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("angry.gif"), b"old gif").expect("old gif");
-        fs::write(dir.join("calm.png"), b"other").expect("other sprite");
-
-        let result = upload_sprites(
-            &state,
-            "character-1",
-            json!({
-                "sprites": [
-                    { "expression": "angry", "image": format!("data:image/png;base64,{TINY_PNG}") },
-                    { "expression": "happy", "image": format!("data:image/png;base64,{TINY_PNG}") },
-                    { "expression": "happy", "image": format!("data:image/gif;base64,{TINY_GIF}") }
-                ]
-            }),
-            None,
-        )
-        .expect("bulk upload should succeed");
-
-        assert_eq!(result.get("imported").and_then(Value::as_u64), Some(3));
+        let deleted = delete_sprite(&state, "char-del", "happy", None).expect("delete file");
+        assert_eq!(deleted["deleted"], true);
         assert_eq!(
-            sprite_dir_names(&state, "character-1"),
-            ["angry.png", "calm.png", "happy.gif", "happy.png"]
+            list_sprites(&state, "char-del", None)
+                .expect("list")
+                .as_array()
+                .unwrap()
+                .len(),
+            0
         );
-        let _ = fs::remove_dir_all(root);
-    }
 
-    #[test]
-    fn deleting_a_hand_placed_name_removes_that_file_only() {
-        let (state, root) = test_state("delete-hand-placed");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("Very Happy.png"), b"hand placed").expect("hand-placed sprite");
-        fs::write(dir.join("very_happy.png"), b"other").expect("separate sprite");
-        fs::write(dir.join("sad.jpg"), b"other").expect("other sprite");
-
-        let result = delete_sprite(&state, "character-1", "Very Happy", None)
-            .expect("delete should succeed");
-
-        assert_eq!(result.get("deleted").and_then(Value::as_bool), Some(true));
-        assert!(!dir.join("Very Happy.png").exists());
-        assert!(dir.join("very_happy.png").exists());
-        assert!(dir.join("sad.jpg").exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn deleting_by_the_rule_form_still_finds_every_format() {
-        let (state, root) = test_state("delete-rule-form");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("happy.png"), b"png").expect("png");
-        fs::write(dir.join("happy.jpg"), b"jpg").expect("jpg");
-        fs::write(dir.join("happy_2.png"), b"other").expect("other sprite");
-
-        let result =
-            delete_sprite(&state, "character-1", " Happy ", None).expect("delete should succeed");
-
-        assert_eq!(result.get("deleted").and_then(Value::as_bool), Some(true));
-        assert!(!dir.join("happy.png").exists());
-        assert!(!dir.join("happy.jpg").exists());
-        assert!(dir.join("happy_2.png").exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bulk_upload_validation_failures_do_not_write_partial_sprites() {
-        let (state, root) = test_state("bulk");
-        let result = upload_sprites(
-            &state,
-            "character-1",
-            json!({
-                "sprites": [
-                    { "expression": "Happy Face", "image": format!("data:image/png;base64,{TINY_PNG}") },
-                    { "expression": "missing-image" },
-                    { "expression": "bad-image", "image": "not base64!" }
-                ]
-            }),
-            None,
-        )
-        .expect("bulk upload should report validation failures without partial writes");
-
-        assert_eq!(result.get("imported").and_then(Value::as_u64), Some(0));
-        assert_eq!(
-            result.get("failed").and_then(Value::as_array).map(Vec::len),
-            Some(2)
-        );
-        let sprites = result
-            .get("sprites")
-            .and_then(Value::as_array)
-            .expect("sprites list should be returned");
-        assert!(sprites.is_empty());
-        assert!(!state
-            .data_dir
-            .join("sprites")
-            .join("characters")
-            .join("character-1")
-            .join("happy_face.png")
-            .exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bulk_upload_rejects_unsafe_character_id() {
-        let (state, root) = test_state("unsafe-id");
-        let error = upload_sprites(
-            &state,
-            "../character-1",
-            json!({ "sprites": [{ "expression": "happy", "image": format!("data:image/png;base64,{TINY_PNG}") }] }),
-            None,
-        )
-        .expect_err("unsafe character IDs should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn blank_sprite_owner_type_is_rejected() {
-        let (state, root) = test_state("blank-owner-type");
-        let error = list_sprites(&state, "character-1", Some(" "))
-            .expect_err("blank owner types should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn persona_sprite_owner_is_namespaced_from_character_with_same_id() {
-        let (state, root) = test_state("owner-namespace");
+        // Legacy storage record fallback for Character.
         state
             .storage
-            .create(
-                "characters",
+            .upsert_with_id(
+                "sprites",
+                "legacy-sprite-1",
                 json!({
-                    "id": "shared-id",
-                    "data": { "name": "Shared Character" }
+                    "id": "legacy-sprite-1",
+                    "characterId": "char-del",
+                    "expression": "surprised"
                 }),
             )
-            .expect("character should be created");
-
-        upload_sprite(
-            &state,
-            "shared-id",
-            json!({ "expression": "neutral", "image": format!("data:image/png;base64,{TINY_PNG}") }),
-            None,
-        )
-        .expect("character sprite upload should succeed");
-        upload_sprite(
-            &state,
-            "shared-id",
-            json!({ "expression": "neutral", "image": format!("data:image/png;base64,{TINY_PNG}") }),
-            Some("persona"),
-        )
-        .expect("persona sprite upload should succeed");
-
-        let character_path = state
-            .data_dir
-            .join("sprites")
-            .join("shared-id")
-            .join("neutral.png");
-        let persona_path = state
-            .data_dir
-            .join("sprites")
-            .join("personas")
-            .join("shared-id")
-            .join("neutral.png");
-        assert!(character_path.exists());
-        assert!(persona_path.exists());
-
-        delete_sprite(&state, "shared-id", "neutral", Some("persona"))
-            .expect("persona sprite delete should succeed");
-
-        assert!(character_path.exists());
-        assert!(!persona_path.exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn persona_sprite_owner_migrates_legacy_dir_when_no_character_conflicts() {
-        let (state, root) = test_state("legacy-persona");
-        let legacy_dir = state.data_dir.join("sprites").join("persona-legacy");
-        fs::create_dir_all(&legacy_dir).expect("legacy dir should be created");
-        fs::write(legacy_dir.join("happy.png"), b"legacy")
-            .expect("legacy sprite should be written");
-
-        let sprites = list_sprites(&state, "persona-legacy", Some("persona"))
-            .expect("legacy persona sprites should list");
-
-        assert_eq!(
-            sprites
-                .as_array()
-                .and_then(|items| items.first())
-                .and_then(|item| item.get("expression"))
-                .and_then(Value::as_str),
-            Some("happy"),
-        );
-        assert!(!legacy_dir.exists());
+            .expect("seed legacy sprite record");
+        let deleted_legacy =
+            delete_sprite(&state, "char-del", "surprised", None).expect("delete legacy record");
+        assert_eq!(deleted_legacy["deleted"], true);
         assert!(state
-            .data_dir
-            .join("sprites")
-            .join("personas")
-            .join("persona-legacy")
-            .join("happy.png")
-            .exists());
-
-        let _ = fs::remove_dir_all(root);
+            .storage
+            .get("sprites", "legacy-sprite-1")
+            .expect("get")
+            .is_none());
     }
 
     #[test]
-    fn persona_sprite_owner_merges_legacy_dir_when_target_exists() {
-        let (state, root) = test_state("legacy-persona-merge");
-        let legacy_dir = state.data_dir.join("sprites").join("persona-merge");
-        let next_dir = state
-            .data_dir
-            .join("sprites")
-            .join("personas")
-            .join("persona-merge");
-        fs::create_dir_all(&legacy_dir).expect("legacy dir should be created");
-        fs::create_dir_all(&next_dir).expect("target dir should be created");
-        fs::write(legacy_dir.join("happy.png"), b"legacy")
-            .expect("legacy sprite should be written");
-        fs::write(next_dir.join("sad.png"), b"target").expect("target sprite should be written");
-
-        let sprites = list_sprites(&state, "persona-merge", Some("persona"))
-            .expect("legacy persona sprites should merge into existing target");
-
-        let expressions: Vec<_> = sprites
-            .as_array()
-            .expect("sprites should be an array")
-            .iter()
-            .filter_map(|item| item.get("expression").and_then(Value::as_str))
-            .collect();
-        assert_eq!(expressions, vec!["happy", "sad"]);
-        assert!(!legacy_dir.exists());
-        assert!(next_dir.join("happy.png").exists());
-        assert!(next_dir.join("sad.png").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn persona_sprite_owner_rejects_legacy_merge_conflicts() {
-        let (state, root) = test_state("legacy-persona-conflict");
-        let legacy_dir = state.data_dir.join("sprites").join("persona-conflict");
-        let next_dir = state
-            .data_dir
-            .join("sprites")
-            .join("personas")
-            .join("persona-conflict");
-        fs::create_dir_all(&legacy_dir).expect("legacy dir should be created");
-        fs::create_dir_all(&next_dir).expect("target dir should be created");
-        fs::write(legacy_dir.join("happy.png"), b"legacy")
-            .expect("legacy sprite should be written");
-        fs::write(next_dir.join("happy.png"), b"target").expect("target sprite should be written");
-
-        let error = list_sprites(&state, "persona-conflict", Some("persona"))
-            .expect_err("conflicting legacy persona sprites should fail");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(legacy_dir.join("happy.png").exists());
-        assert_eq!(
-            fs::read(next_dir.join("happy.png")).expect("target sprite should remain readable"),
-            b"target"
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn persona_sprite_owner_does_not_migrate_namespace_root() {
-        let (state, root) = test_state("namespace-root");
-        let namespace_dir = state.data_dir.join("sprites").join("personas");
-        fs::create_dir_all(&namespace_dir).expect("namespace dir should be created");
-
-        let sprites = list_sprites(&state, "personas", Some("persona"))
-            .expect("persona namespace ID should list safely");
-
-        assert!(sprites.as_array().is_some_and(Vec::is_empty));
-        assert!(namespace_dir.exists());
-        assert!(namespace_dir.join("personas").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    fn editor_save(
-        state: &AppState,
-        expression: &str,
-        image: &str,
-        keep_restore_point: bool,
-    ) -> Value {
-        upload_sprite(
-            state,
-            "character-1",
-            json!({ "expression": expression, "image": image, "keepRestorePoint": keep_restore_point }),
-            None,
+    fn slice_sheet_cells_splits_grid_into_expected_dimensions() {
+        let mut sheet = RgbaImage::from_pixel(40, 20, Rgba([0, 0, 0, 255]));
+        for y in 0..20 {
+            for x in 0..20 {
+                sheet.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+            for x in 20..40 {
+                sheet.put_pixel(x, y, Rgba([0, 255, 0, 255]));
+            }
+        }
+        let cells = slice_sheet_cells(
+            &DynamicImage::ImageRgba8(sheet),
+            2,
+            1,
+            &["left".to_string(), "right".to_string()],
         )
-        .expect("upload should succeed")
-    }
+        .expect("slice should succeed");
+        assert_eq!(cells.len(), 2);
 
-    fn restore(state: &AppState, restore_point_id: &str, overwrite_changed: bool) -> Value {
-        restore_sprite_cleanup_point(
-            state,
-            "character-1",
-            json!({ "restorePointId": restore_point_id, "overwriteChanged": overwrite_changed }),
-            None,
-        )
-        .expect("restore should succeed")
-    }
+        let left_bytes = general_purpose::STANDARD
+            .decode(cells[0]["base64"].as_str().unwrap())
+            .expect("decode left");
+        let left_img = decode_sprite_image(&left_bytes).unwrap().to_rgba8();
+        assert_eq!(left_img.dimensions(), (20, 20));
+        assert_eq!(*left_img.get_pixel(5, 5), Rgba([255, 0, 0, 255]));
 
-    #[test]
-    fn an_editor_save_keeps_a_restore_point_that_undoes_it() {
-        let (state, root) = test_state("editor-restore-point");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("sad.jpg"), b"old jpeg").expect("old jpg");
-
-        let saved = editor_save(
-            &state,
-            "sad",
-            &format!("data:image/png;base64,{TINY_PNG}"),
-            true,
-        );
-        let restore_point_id = saved
-            .get("restorePointId")
-            .and_then(Value::as_str)
-            .expect("an editor save over a sprite keeps a restore point")
-            .to_string();
-        assert_eq!(sprite_dir_names(&state, "character-1"), ["sad.png"]);
-
-        let result = restore(&state, &restore_point_id, false);
-
-        assert_eq!(result.get("restored").and_then(Value::as_u64), Some(1));
-        assert_eq!(sprite_dir_names(&state, "character-1"), ["sad.jpg"]);
-        assert_eq!(
-            fs::read(dir.join("sad.jpg")).expect("restored jpg"),
-            b"old jpeg"
-        );
-        assert!(!sprite_cleanup_restore_points_dir(&dir)
-            .join(&restore_point_id)
-            .exists());
-        let _ = fs::remove_dir_all(root);
+        let right_bytes = general_purpose::STANDARD
+            .decode(cells[1]["base64"].as_str().unwrap())
+            .expect("decode right");
+        let right_img = decode_sprite_image(&right_bytes).unwrap().to_rgba8();
+        assert_eq!(right_img.dimensions(), (20, 20));
+        assert_eq!(*right_img.get_pixel(5, 5), Rgba([0, 255, 0, 255]));
     }
 
     #[test]
-    fn plain_uploads_and_new_sprites_keep_no_restore_point() {
-        let (state, root) = test_state("no-restore-point");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        let image = format!("data:image/png;base64,{TINY_PNG}");
-
-        let new_sprite = editor_save(&state, "happy", &image, true);
-        let replaced_without_asking = editor_save(&state, "happy", &image, false);
-
-        assert!(new_sprite.get("restorePointId").is_none());
-        assert!(replaced_without_asking.get("restorePointId").is_none());
-        assert!(!sprite_cleanup_restore_points_dir(&dir).exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn restoring_over_a_sprite_saved_since_asks_first() {
-        let (state, root) = test_state("changed-since");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("sad.jpg"), b"old jpeg").expect("old jpg");
-        let saved = editor_save(
-            &state,
-            "sad",
-            &format!("data:image/png;base64,{TINY_PNG}"),
-            true,
-        );
-        let restore_point_id = saved
-            .get("restorePointId")
-            .and_then(Value::as_str)
-            .expect("restore point")
-            .to_string();
-        // A later save of the same sprite, from anywhere (another editor save, a generation run, an upload).
-        editor_save(
-            &state,
-            "sad",
-            &format!("data:image/gif;base64,{TINY_GIF}"),
-            false,
-        );
-
-        let asked = restore(&state, &restore_point_id, false);
-
-        assert_eq!(asked.get("restored").and_then(Value::as_u64), Some(0));
-        assert_eq!(asked.get("changedSince"), Some(&json!(["sad"])));
-        assert_eq!(sprite_dir_names(&state, "character-1"), ["sad.gif"]);
-        assert!(sprite_cleanup_restore_points_dir(&dir)
-            .join(&restore_point_id)
-            .exists());
-
-        let confirmed = restore(&state, &restore_point_id, true);
-
-        assert_eq!(confirmed.get("restored").and_then(Value::as_u64), Some(1));
-        assert_eq!(confirmed.get("changedSince"), Some(&json!([])));
-        assert!(sprite_dir_names(&state, "character-1").contains(&"sad.jpg".to_string()));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn restoring_a_sprite_deleted_since_asks_first() {
-        let (state, root) = test_state("deleted-since");
-        let dir = state.data_dir.join("sprites").join("character-1");
-        fs::create_dir_all(&dir).expect("sprite dir");
-        fs::write(dir.join("sad.png"), b"old png").expect("old png");
-        let saved = editor_save(
-            &state,
-            "sad",
-            &format!("data:image/png;base64,{TINY_PNG}"),
-            true,
-        );
-        let restore_point_id = saved
-            .get("restorePointId")
-            .and_then(Value::as_str)
-            .expect("restore point")
-            .to_string();
-        fs::remove_file(dir.join("sad.png")).expect("delete the edited sprite");
-
-        let asked = restore(&state, &restore_point_id, false);
-
-        assert_eq!(asked.get("changedSince"), Some(&json!(["sad"])));
-        assert!(sprite_dir_names(&state, "character-1").is_empty());
-        let _ = fs::remove_dir_all(root);
-    }
-}
-
-#[cfg(test)]
-mod background_remover_runtime_tests {
-    use super::*;
-    use std::fs;
-
-    fn temp_path(label: &str) -> PathBuf {
-        env::temp_dir().join(format!("marinara-bgrem-{label}-{}", now_millis()))
-    }
-
-    fn test_state(data_dir: PathBuf, resource_dir: Option<PathBuf>) -> AppState {
-        AppState::from_data_dir_with_resource_dir(data_dir, Vec::new(), resource_dir)
-            .expect("test state should initialize")
-    }
-
-    fn encode_test_png() -> Vec<u8> {
-        let image = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
-        let mut bytes = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-            .expect("test image should encode");
-        bytes
-    }
-
-    fn write_corrupt_backgroundremover_command(root: &Path) -> PathBuf {
-        if cfg!(windows) {
-            let command = root.join("fake-backgroundremover.cmd");
-            fs::write(
-                &command,
-                "@echo _pickle.UnpicklingError: invalid load key 1>&2\r\nexit /b 1\r\n",
-            )
-            .expect("fake command should write");
-            command
-        } else {
-            let command = root.join("fake-backgroundremover.sh");
-            fs::write(
-                &command,
-                "#!/bin/sh\necho '_pickle.UnpicklingError: invalid load key' >&2\nexit 1\n",
-            )
-            .expect("fake command should write");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = fs::metadata(&command)
-                    .expect("fake command metadata")
-                    .permissions();
-                permissions.set_mode(0o755);
-                fs::set_permissions(&command, permissions)
-                    .expect("fake command should be executable");
-            }
-            command
-        }
-    }
-
-    #[test]
-    fn bundled_backgroundremover_is_preferred_before_env_and_path() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_command = env::var_os("BACKGROUNDREMOVER_COMMAND");
-        env::set_var("BACKGROUNDREMOVER_COMMAND", "external-backgroundremover");
-
-        let root = temp_path("bundled");
-        let data_dir = root.join("data");
-        let resource_dir = root.join("resources-root");
-        let bundled_dir = resource_dir
-            .join("resources")
-            .join("background-remover")
-            .join(
-                platform_runtime_dirs(Path::new(""))
-                    .into_iter()
-                    .next()
-                    .expect("platform dir"),
-            );
-        fs::create_dir_all(&bundled_dir).expect("runtime dir");
-        let command_path = bundled_dir.join(if cfg!(windows) {
-            "backgroundremover.exe"
-        } else {
-            "backgroundremover"
-        });
-        fs::write(&command_path, b"fake").expect("fake command");
-
-        let state = test_state(data_dir, Some(resource_dir));
-        let command = resolve_backgroundremover_command(&state).expect("bundled runtime");
-
-        assert_eq!(command.source, "bundled");
-        assert_eq!(command.command, command_path);
-
-        if let Some(value) = old_command {
-            env::set_var("BACKGROUNDREMOVER_COMMAND", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_COMMAND");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn builtin_fallback_reports_builtin_source() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_engine = env::var_os("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", "builtin");
-
-        let root = temp_path("builtin");
-        let state = test_state(root.join("data"), Some(root.join("resources-root")));
-        let status = cleanup_engine_status(&state);
-
-        assert_eq!(
-            status.get("source").and_then(Value::as_str),
-            Some("builtin")
-        );
-        assert!(status
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("Built-in matte cleanup is forced"));
-
-        if let Some(value) = old_engine {
-            env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", value);
-        } else {
-            env::remove_var("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn forced_backgroundremover_unavailable_does_not_claim_builtin_source() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_engine = env::var_os("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        let old_command = env::var_os("BACKGROUNDREMOVER_COMMAND");
-        let old_python = env::var_os("BACKGROUNDREMOVER_PYTHON");
-        let old_path = env::var_os("SPRITE_TEST_EXECUTABLE_PATH");
-        env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", "backgroundremover");
-        env::remove_var("BACKGROUNDREMOVER_COMMAND");
-        env::remove_var("BACKGROUNDREMOVER_PYTHON");
-        env::set_var("SPRITE_TEST_EXECUTABLE_PATH", "");
-
-        let root = temp_path("required-missing");
-        let state = test_state(root.join("data"), Some(root.join("resources-root")));
-        let status = cleanup_engine_status(&state);
-
-        assert_eq!(
-            status.get("installed").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(status.get("source").and_then(Value::as_str), None);
-        assert!(status
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("No bundled backgroundremover runtime"));
-
-        if let Some(value) = old_engine {
-            env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", value);
-        } else {
-            env::remove_var("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        }
-        if let Some(value) = old_command {
-            env::set_var("BACKGROUNDREMOVER_COMMAND", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_COMMAND");
-        }
-        if let Some(value) = old_python {
-            env::set_var("BACKGROUNDREMOVER_PYTHON", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_PYTHON");
-        }
-        if let Some(value) = old_path {
-            env::set_var("SPRITE_TEST_EXECUTABLE_PATH", value);
-        } else {
-            env::remove_var("SPRITE_TEST_EXECUTABLE_PATH");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn backgroundremover_timeout_uses_env_override_and_default() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_timeout = env::var_os("BACKGROUNDREMOVER_TIMEOUT_MS");
-
-        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "1234");
-        assert_eq!(backgroundremover_timeout(), Duration::from_millis(1234));
-
-        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "0");
-        assert_eq!(
-            backgroundremover_timeout(),
-            Duration::from_millis(BACKGROUNDREMOVER_DEFAULT_TIMEOUT_MS)
-        );
-
-        if let Some(value) = old_timeout {
-            env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TIMEOUT_MS");
-        }
-    }
-
-    #[test]
-    fn backgroundremover_process_is_killed_after_timeout() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_timeout = env::var_os("BACKGROUNDREMOVER_TIMEOUT_MS");
-        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "100");
-
-        let command = if cfg!(windows) {
-            let mut command = Command::new("powershell");
-            command.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"]);
-            command
-        } else {
-            let mut command = Command::new("sleep");
-            command.arg("5");
-            command
-        };
-        let started = Instant::now();
-        let output = backgroundremover_process_output(command, backgroundremover_timeout())
-            .expect("process should spawn");
-
-        assert!(matches!(output, BackgroundRemoverProcessOutput::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        if let Some(value) = old_timeout {
-            env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TIMEOUT_MS");
-        }
-    }
-
-    #[test]
-    fn backgroundremover_timeout_returns_with_descendant_output_handle_open() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_timeout = env::var_os("BACKGROUNDREMOVER_TIMEOUT_MS");
-        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "100");
-
-        let command = if cfg!(windows) {
-            let mut command = Command::new("powershell");
-            command.args([
-                "-NoProfile",
-                "-Command",
-                "Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 5' -NoNewWindow; Start-Sleep -Seconds 5",
-            ]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", "(sleep 5 >&2) & sleep 5"]);
-            command
-        };
-        let started = Instant::now();
-        let output = backgroundremover_process_output(command, backgroundremover_timeout())
-            .expect("process should spawn");
-
-        assert!(matches!(output, BackgroundRemoverProcessOutput::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        if let Some(value) = old_timeout {
-            env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TIMEOUT_MS");
-        }
-    }
-
-    #[test]
-    fn backgroundremover_timeout_kills_descendant_processes() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_timeout = env::var_os("BACKGROUNDREMOVER_TIMEOUT_MS");
-        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "100");
-
-        let root = temp_path("timeout-process-tree");
-        fs::create_dir_all(&root).expect("marker root");
-        let marker_path = root.join("descendant-survived.txt");
-        let mut command = if cfg!(windows) {
-            let mut command = Command::new("powershell");
-            command.args([
-                "-NoProfile",
-                "-Command",
-                // A windowless descendant, like backgroundremover's own workers.
-                "$i = New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command \"Start-Sleep -Seconds 2; Set-Content -LiteralPath $env:MARINARA_BGREM_MARKER -Value alive\"'; $i.UseShellExecute = $false; $i.CreateNoWindow = $true; [System.Diagnostics.Process]::Start($i) | Out-Null; Start-Sleep -Seconds 5",
-            ]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args([
-                "-c",
-                "(sleep 2; printf alive > \"$MARINARA_BGREM_MARKER\") & sleep 5",
-            ]);
-            command
-        };
-        command.env("MARINARA_BGREM_MARKER", &marker_path);
-
-        let output = backgroundremover_process_output(command, backgroundremover_timeout())
-            .expect("process should spawn");
-
-        assert!(matches!(output, BackgroundRemoverProcessOutput::TimedOut));
-        thread::sleep(Duration::from_secs(3));
-        assert!(
-            !marker_path.exists(),
-            "timeout should terminate descendant processes before they continue the cleanup job"
-        );
-
-        if let Some(value) = old_timeout {
-            env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TIMEOUT_MS");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn backgroundremover_windows_job_ends_the_whole_tree() {
-        let root = temp_path("windows-job-tree");
-        fs::create_dir_all(&root).expect("marker root");
-        let marker_path = root.join("descendant-survived.txt");
-        let mut command = Command::new("powershell");
-        command.args([
-            "-NoProfile",
-            "-Command",
-            "$i = New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command \"Start-Sleep -Seconds 2; Set-Content -LiteralPath $env:MARINARA_BGREM_MARKER -Value alive\"'; $i.UseShellExecute = $false; $i.CreateNoWindow = $true; [System.Diagnostics.Process]::Start($i) | Out-Null; Start-Sleep -Seconds 10",
-        ]);
-        command.env("MARINARA_BGREM_MARKER", &marker_path);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-
-        let mut child = command.spawn().expect("process should spawn");
-        let process_tree = BackgroundRemoverProcessTree::track(&child);
-        assert!(
-            process_tree.job.is_some(),
-            "the child should join a Job Object so its descendants can be ended with it"
-        );
-        // Let the descendant start, then end the tree through the job alone.
-        thread::sleep(Duration::from_millis(1500));
-        process_tree.job.as_ref().expect("job").terminate();
-        let _ = child.wait();
-
-        thread::sleep(Duration::from_secs(3));
-        assert!(
-            !marker_path.exists(),
-            "terminating the job should also end processes the child started"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn backgroundremover_process_drains_large_output_while_waiting() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_timeout = env::var_os("BACKGROUNDREMOVER_TIMEOUT_MS");
-        // A full output pipe would block the child forever, so this timeout only has to catch a hang. Keep it well
-        // above a cold PowerShell start on a busy Windows runner, which took 5 s once in CI.
-        env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", "30000");
-
-        let command = if cfg!(windows) {
-            let mut command = Command::new("powershell");
-            command.args([
-                "-NoProfile",
-                "-Command",
-                "$text = 'x' * 200000; [Console]::Error.Write($text)",
-            ]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args([
-                "-c",
-                "i=0; while [ $i -lt 5000 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' >&2; i=$((i+1)); done",
-            ]);
-            command
-        };
-        let output = backgroundremover_process_output(command, backgroundremover_timeout())
-            .expect("process should spawn");
-
-        match output {
-            BackgroundRemoverProcessOutput::Completed(output) => {
-                assert!(output.status.success());
-                assert!(output.stderr.len() >= 200_000);
-            }
-            BackgroundRemoverProcessOutput::TimedOut => {
-                panic!("large-output subprocess should not block until timeout");
-            }
-        }
-
-        if let Some(value) = old_timeout {
-            env::set_var("BACKGROUNDREMOVER_TIMEOUT_MS", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TIMEOUT_MS");
-        }
-    }
-
-    #[test]
-    fn backgroundremover_output_read_failure_cleans_capture_dir() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_delete_capture =
-            env::var_os("BACKGROUNDREMOVER_TEST_DELETE_CAPTURE_STDOUT_BEFORE_READ");
-        let old_temp_root = env::var_os("BACKGROUNDREMOVER_TEST_TEMP_ROOT");
-
-        let root = temp_path("capture-read-failure-cleanup");
-        let temp_root = root.join("tmp");
-        fs::create_dir_all(&temp_root).expect("temp root should exist");
-        env::set_var(
-            "BACKGROUNDREMOVER_TEST_DELETE_CAPTURE_STDOUT_BEFORE_READ",
-            "1",
-        );
-        env::set_var("BACKGROUNDREMOVER_TEST_TEMP_ROOT", &temp_root);
-
-        let command = if cfg!(windows) {
-            let mut command = Command::new("powershell");
-            command.args(["-NoProfile", "-Command", "Write-Output done"]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", "printf done"]);
-            command
-        };
-
-        let error = match backgroundremover_process_output(command, backgroundremover_timeout()) {
-            Ok(_) => panic!("forced capture read failure should return an error"),
-            Err(error) => error,
-        };
-
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        let leaked_capture_dirs = fs::read_dir(&temp_root)
-            .expect("temp root should be readable")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("marinara-bgrem-output-")
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            leaked_capture_dirs.is_empty(),
-            "post-spawn output read failure should not leak capture dirs"
-        );
-
-        if let Some(value) = old_delete_capture {
-            env::set_var(
-                "BACKGROUNDREMOVER_TEST_DELETE_CAPTURE_STDOUT_BEFORE_READ",
-                value,
-            );
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TEST_DELETE_CAPTURE_STDOUT_BEFORE_READ");
-        }
-        if let Some(value) = old_temp_root {
-            env::set_var("BACKGROUNDREMOVER_TEST_TEMP_ROOT", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TEST_TEMP_ROOT");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn corrupt_backgroundremover_model_cache_errors_are_detected() {
-        assert!(is_corrupt_backgroundremover_model_cache(
-            "_pickle.UnpicklingError: invalid load key"
-        ));
-        assert!(is_corrupt_backgroundremover_model_cache(
-            "PytorchStreamReader failed finding central directory"
-        ));
-        assert!(!is_corrupt_backgroundremover_model_cache(
-            "backgroundremover did not write an output image"
-        ));
-    }
-
-    #[test]
-    fn clear_backgroundremover_managed_model_cache_removes_only_model_dir() {
-        // The cache-clear failure test forces this function to fail through env.
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let root = temp_path("clear-model-cache");
-        let model_dir = root.join("models");
-        let sibling_dir = root.join("other-cache");
-        fs::create_dir_all(&model_dir).expect("model dir");
-        fs::create_dir_all(&sibling_dir).expect("sibling dir");
-        fs::write(model_dir.join("u2net.pth"), b"corrupt").expect("model");
-        fs::write(sibling_dir.join("keep.txt"), b"keep").expect("sibling");
-
-        clear_backgroundremover_managed_model_cache(&model_dir).expect("cache clears");
-
-        assert!(model_dir.exists());
-        assert!(!model_dir.join("u2net.pth").exists());
-        assert!(sibling_dir.join("keep.txt").exists());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn backgroundremover_managed_cache_detection_respects_custom_model_paths() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_home = env::var_os("U2NET_HOME");
-        let old_u2net = env::var_os("U2NET_PATH");
-        let old_u2netp = env::var_os("U2NETP_PATH");
-        let root = temp_path("managed-model-env");
-        let model_dir = root.join("models");
-        let custom_dir = root.join("custom");
-
-        env::remove_var("U2NET_HOME");
-        env::remove_var("U2NET_PATH");
-        env::remove_var("U2NETP_PATH");
-        assert!(backgroundremover_uses_managed_model_cache(&model_dir));
-
-        env::set_var("U2NET_HOME", custom_dir.join("home"));
-        env::set_var("U2NET_PATH", custom_dir.join("u2net.pth"));
-        env::set_var("U2NETP_PATH", custom_dir.join("u2netp.pth"));
-        assert!(!backgroundremover_uses_managed_model_cache(&model_dir));
-
-        if let Some(value) = old_home {
-            env::set_var("U2NET_HOME", value);
-        } else {
-            env::remove_var("U2NET_HOME");
-        }
-        if let Some(value) = old_u2net {
-            env::set_var("U2NET_PATH", value);
-        } else {
-            env::remove_var("U2NET_PATH");
-        }
-        if let Some(value) = old_u2netp {
-            env::set_var("U2NETP_PATH", value);
-        } else {
-            env::remove_var("U2NETP_PATH");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn backgroundremover_cache_clear_failure_cleans_temp_work_dir() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_engine = env::var_os("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        let old_command = env::var_os("BACKGROUNDREMOVER_COMMAND");
-        let old_home = env::var_os("U2NET_HOME");
-        let old_u2net = env::var_os("U2NET_PATH");
-        let old_u2netp = env::var_os("U2NETP_PATH");
-        let old_fail_clear = env::var_os("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR");
-        let old_temp_root = env::var_os("BACKGROUNDREMOVER_TEST_TEMP_ROOT");
-
-        let root = temp_path("cache-clear-failure-cleanup");
-        let temp_root = root.join("tmp");
-        fs::create_dir_all(&temp_root).expect("temp root should exist");
-        let state = test_state(root.join("data"), Some(root.join("resources-root")));
-        let command = write_corrupt_backgroundremover_command(&root);
-
-        env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", "backgroundremover");
-        env::set_var("BACKGROUNDREMOVER_COMMAND", &command);
-        env::remove_var("U2NET_HOME");
-        env::remove_var("U2NET_PATH");
-        env::remove_var("U2NETP_PATH");
-        env::set_var("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR", "1");
-        env::set_var("BACKGROUNDREMOVER_TEST_TEMP_ROOT", &temp_root);
-
-        let error =
-            try_remove_background_with_backgroundremover(&state, &encode_test_png(), true, None)
-                .expect_err("forced cache-clear failure should return an error");
-
-        assert_eq!(error.code, "backgroundremover_cache_clear_failed");
-        let leaked_work_dirs = fs::read_dir(&temp_root)
-            .expect("temp root should be readable")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("marinara-bgrem-")
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            leaked_work_dirs.is_empty(),
-            "cache-clear failure should not leak temp backgroundremover work dirs"
-        );
-
-        if let Some(value) = old_engine {
-            env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", value);
-        } else {
-            env::remove_var("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        }
-        if let Some(value) = old_command {
-            env::set_var("BACKGROUNDREMOVER_COMMAND", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_COMMAND");
-        }
-        if let Some(value) = old_home {
-            env::set_var("U2NET_HOME", value);
-        } else {
-            env::remove_var("U2NET_HOME");
-        }
-        if let Some(value) = old_u2net {
-            env::set_var("U2NET_PATH", value);
-        } else {
-            env::remove_var("U2NET_PATH");
-        }
-        if let Some(value) = old_u2netp {
-            env::set_var("U2NETP_PATH", value);
-        } else {
-            env::remove_var("U2NETP_PATH");
-        }
-        if let Some(value) = old_fail_clear {
-            env::set_var("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR");
-        }
-        if let Some(value) = old_temp_root {
-            env::set_var("BACKGROUNDREMOVER_TEST_TEMP_ROOT", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TEST_TEMP_ROOT");
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn optional_backgroundremover_cache_clear_failure_falls_back() {
-        let _guard = PROCESS_ENV_TEST_LOCK.blocking_lock();
-        let old_engine = env::var_os("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        let old_legacy_engine = env::var_os("BACKGROUND_REMOVAL_ENGINE");
-        let old_command = env::var_os("BACKGROUNDREMOVER_COMMAND");
-        let old_home = env::var_os("U2NET_HOME");
-        let old_u2net = env::var_os("U2NET_PATH");
-        let old_u2netp = env::var_os("U2NETP_PATH");
-        let old_fail_clear = env::var_os("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR");
-
-        let root = temp_path("optional-cache-clear-failure-fallback");
-        let state = test_state(root.join("data"), Some(root.join("resources-root")));
-        let command = write_corrupt_backgroundremover_command(&root);
-
-        env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", "auto");
-        env::remove_var("BACKGROUND_REMOVAL_ENGINE");
-        env::set_var("BACKGROUNDREMOVER_COMMAND", &command);
-        env::remove_var("U2NET_HOME");
-        env::remove_var("U2NET_PATH");
-        env::remove_var("U2NETP_PATH");
-        env::set_var("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR", "1");
-
-        let result =
-            try_remove_background_with_backgroundremover(&state, &encode_test_png(), false, None)
-                .expect("optional cache-clear failure should fall back");
-
-        assert!(
-            result.is_none(),
-            "optional cache-clear failure should allow built-in fallback"
-        );
-
-        if let Some(value) = old_engine {
-            env::set_var("SPRITE_BACKGROUND_REMOVAL_ENGINE", value);
-        } else {
-            env::remove_var("SPRITE_BACKGROUND_REMOVAL_ENGINE");
-        }
-        if let Some(value) = old_legacy_engine {
-            env::set_var("BACKGROUND_REMOVAL_ENGINE", value);
-        } else {
-            env::remove_var("BACKGROUND_REMOVAL_ENGINE");
-        }
-        if let Some(value) = old_command {
-            env::set_var("BACKGROUNDREMOVER_COMMAND", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_COMMAND");
-        }
-        if let Some(value) = old_home {
-            env::set_var("U2NET_HOME", value);
-        } else {
-            env::remove_var("U2NET_HOME");
-        }
-        if let Some(value) = old_u2net {
-            env::set_var("U2NET_PATH", value);
-        } else {
-            env::remove_var("U2NET_PATH");
-        }
-        if let Some(value) = old_u2netp {
-            env::set_var("U2NETP_PATH", value);
-        } else {
-            env::remove_var("U2NETP_PATH");
-        }
-        if let Some(value) = old_fail_clear {
-            env::set_var("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR", value);
-        } else {
-            env::remove_var("BACKGROUNDREMOVER_TEST_FAIL_MANAGED_CACHE_CLEAR");
-        }
-        let _ = fs::remove_dir_all(root);
+    fn sprite_capabilities_and_owner_validation_report_expected_shapes() {
+        let state = test_state("caps-check");
+        let caps = sprite_capabilities(&state).expect("capabilities should succeed");
+        assert_eq!(caps["imageProcessingAvailable"], true);
+        assert_eq!(caps["spriteGenerationAvailable"], true);
+        assert_eq!(caps["backgroundRemovalAvailable"], true);
+        assert!(caps["cleanupEngine"].is_object());
+        assert!(caps["backgroundRemover"].is_object());
+
+        let err = SpriteOwnerKind::from_request(Some("invalid"))
+            .expect_err("invalid owner type should fail");
+        assert_eq!(err.message, "Invalid sprite owner type");
     }
 }
