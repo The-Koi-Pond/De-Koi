@@ -30,7 +30,7 @@ import {
   splitTTSChunks,
   withTTSVoiceRequestCacheKeys,
 } from "./tts-dialogue";
-import type { TTSConfig } from "../../engine/contracts/types/tts";
+import { ttsConfigSchema, type TTSConfig } from "../../engine/contracts/types/tts";
 
 describe("TB-1a golden black-box contracts", () => {
   describe("creator-notes-css", () => {
@@ -140,7 +140,7 @@ describe("TB-1a golden black-box contracts", () => {
   });
 
   describe("tts-dialogue & tts-audio-cache golden helpers", () => {
-    const baseConfig: TTSConfig = {
+    const baseConfig: TTSConfig = ttsConfigSchema.parse({
       enabled: true,
       source: "openai",
       baseUrl: "http://localhost:8880/v1",
@@ -148,7 +148,6 @@ describe("TB-1a golden black-box contracts", () => {
       model: "kokoro",
       voice: "af_heart",
       speed: 1.25,
-      autoPlay: false,
       dialogueOnly: false,
       dialogueScope: "all",
       dialogueCharacterName: "",
@@ -162,7 +161,7 @@ describe("TB-1a golden black-box contracts", () => {
       npcDefaultVoicesEnabled: false,
       npcDefaultMaleVoices: [],
       npcDefaultFemaleVoices: [],
-    };
+    });
 
     it("computes playback rate, narrator voice, normalized names, chunks, and cache keys", () => {
       expect(clientSidePlaybackRate(baseConfig)).toBe(1.25);
