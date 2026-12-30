@@ -41,6 +41,7 @@
 ## 1. `src-tauri/src/commands/storage/integrations.rs` & `commands/integrations.rs`
 
 ### `integrations.rs` (`pub(crate)`)
+
 - `tts_call(state, method, rest, body)` -> delegates to `tts::tts_call`.
 - `music_call(state, method, rest, body)`:
   - `rest.first()` == `Some("settings")` -> `music_spotify::settings(state)`
@@ -54,7 +55,9 @@
 - `is_valid_discord_webhook_url(raw)` -> `discord::is_valid_discord_webhook_url(raw)`
 
 ### `commands/integrations.rs` (`#[tauri::command]`)
+
 Preserve exact command names and signatures matching `src-tauri/src/lib.rs`:
+
 - `tts_config` (`GET ["config"]`), `tts_update_config` (`PUT ["config"]`), `tts_voices` (`GET ["voices"]`), `tts_speak` (`POST ["speak"]`), `tts_voice_note` (`POST ["voice-note"]`), `stt_transcribe` (`POST ["transcribe"]`)
 - `translate_text_command` -> `translation::translate_text(&state, input).await`
 - `discord_webhook_send` -> `integrations::discord_webhook_send(body).await`
@@ -123,6 +126,7 @@ Preserve exact command names and signatures matching `src-tauri/src/lib.rs`:
 ## 4. `src-tauri/src/commands/storage/agents.rs` & `commands/agents.rs`
 
 ### `agents.rs` (`pub(crate)`)
+
 - Built-in agent catalog (24 agents): `continuity`, `echo-chamber`, `prompt-reviewer`, `world-state`, `expression`, `quest`, `background`, `character-tracker`, `persona-stats`, `custom-tracker`, `illustrator`, `lorebook-keeper`, `card-evolution-auditor`, `combat`, `html`, `chat-summary`, `music-dj` (name `"Music Player"`), `editor`, `knowledge-retrieval`, `knowledge-router`, `schedule-planner`, `response-orchestrator`, `autonomous-messenger`, `cyoa`. All `enabled_by_default: false`, credit `"Marinara Dev Team"`, default `maxTokens: 4096`.
   - Default `runInterval`: `5` for `director`, `illustrator`, `chat-summary`; `8` for `lorebook-keeper`, `card-evolution-auditor`.
   - Default `injectAsSection: true` for `director`, `world-state`, `quest`, `character-tracker`, `persona-stats`, `custom-tracker`, `secret-plot-driver`.
@@ -149,6 +153,7 @@ Preserve exact command names and signatures matching `src-tauri/src/lib.rs`:
 - `echo_messages(state, method, chat_id) -> AppResult<Value>`: `GET` lists `agent-runs` with `resultType`/`result_type == "echo_message"`; `DELETE` deletes them and returns `{ "deleted": count }`.
 
 ### `commands/agents.rs` (`#[tauri::command]`)
+
 Exact command wrappers matching `lib.rs`: `custom_tool_execute`, `custom_tool_capabilities`, `agent_patch_by_type`, `agent_toggle_by_type`, `agent_cadence_status`, `admin_expunge_command`, `admin_clear_all_command`, `agent_memory_get`, `agent_memory_patch`, `agent_memory_clear`, `agent_runs_clear_for_chat`, `agent_runs_list_for_chat`, `agent_echo_messages_clear`.
 
 ---
