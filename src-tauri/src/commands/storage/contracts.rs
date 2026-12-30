@@ -94,469 +94,665 @@ const fn boolish(name: &'static str) -> TypedJsonField {
     }
 }
 
+const NO_CREATE_DEFAULT_FIELDS: &[&str] = &[];
+const NO_TYPED_JSON_FIELDS: &[TypedJsonField] = &[];
+const NO_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[];
+
+const REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS: &[DeleteCleanup] = &[DeleteCleanup::RemoveOwnedMedia];
+
+const CHARACTER_CREATE_DEFAULT_FIELDS: &[&str] = &["data", "comment", "avatarPath"];
+const CHARACTER_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[
+    DeleteCleanup::DeleteCharacterVersions,
+    DeleteCleanup::RemoveOwnedMedia,
+    DeleteCleanup::DeleteCharacterGallery,
+];
+
+const CHARACTER_GROUP_TYPED_JSON_FIELDS: &[TypedJsonField] = &[array("characterIds")];
+
+const PERSONA_CREATE_DEFAULT_FIELDS: &[&str] = &[
+    "description",
+    "comment",
+    "personality",
+    "scenario",
+    "backstory",
+    "appearance",
+    "avatarPath",
+    "isActive",
+    "tags",
+    "altDescriptions",
+    "avatarCrop",
+];
+const PERSONA_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("tags"),
+    array("altDescriptions"),
+    boolish("isActive"),
+    boolish("active"),
+    nullable_object("avatarCrop"),
+    nullable_object("personaStats"),
+];
+const PERSONA_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[
+    DeleteCleanup::RemoveOwnedMedia,
+    DeleteCleanup::DeletePersonaGallery,
+];
+
+const PERSONA_GROUP_TYPED_JSON_FIELDS: &[TypedJsonField] = &[array("personaIds")];
+
+const LOREBOOK_CREATE_DEFAULT_FIELDS: &[&str] = &[
+    "description",
+    "category",
+    "imagePath",
+    "scanDepth",
+    "tokenBudget",
+    "recursiveScanning",
+    "maxRecursionDepth",
+    "characterId",
+    "characterIds",
+    "personaId",
+    "personaIds",
+    "chatId",
+    "scope",
+    "isGlobal",
+    "enabled",
+    "excludeFromVectorization",
+    "tags",
+    "folderId",
+    "generatedBy",
+    "sourceAgentId",
+];
+const LOREBOOK_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("tags"),
+    array("characterIds"),
+    array("personaIds"),
+    object("scope"),
+];
+const LOREBOOK_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[
+    DeleteCleanup::DeleteLorebookChildren,
+    DeleteCleanup::ClearLorebookReferences,
+    DeleteCleanup::RemoveOwnedMedia,
+];
+
+const LIBRARY_FOLDER_CREATE_DEFAULT_FIELDS: &[&str] = &["collapsed", "sortOrder", "order"];
+const COLLAPSED_TYPED_JSON_FIELDS: &[TypedJsonField] = &[boolish("collapsed")];
+const LOREBOOK_LIBRARY_FOLDER_CLEANUP_ACTIONS: &[DeleteCleanup] =
+    &[DeleteCleanup::ClearLorebookLibraryFolder];
+
+const LOREBOOK_ENTRY_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("keys"),
+    array("secondaryKeys"),
+    array("characterFilterIds"),
+    array("characterTagFilters"),
+    array("generationTriggerFilters"),
+    array("additionalMatchingSources"),
+    array("activationConditions"),
+    boolish("enabled"),
+    boolish("constant"),
+    boolish("selective"),
+    boolish("matchWholeWords"),
+    boolish("caseSensitive"),
+    boolish("useRegex"),
+    boolish("preventRecursion"),
+    boolish("excludeRecursion"),
+    boolish("delayUntilRecursion"),
+    boolish("groupOverride"),
+    boolish("useGroupScoring"),
+    boolish("locked"),
+    boolish("excludeFromVectorization"),
+    nullable_object("relationships"),
+    nullable_object("dynamicState"),
+    nullable_object("schedule"),
+];
+
+const PROMPT_CREATE_DEFAULT_FIELDS: &[&str] = &[
+    "description",
+    "sectionOrder",
+    "groupOrder",
+    "variableGroups",
+    "variableValues",
+    "parameters",
+    "defaultChoices",
+    "isDefault",
+    "folderId",
+];
+const PROMPT_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("sectionOrder"),
+    array("groupOrder"),
+    array("variableOrder"),
+    object("variableValues"),
+    object("parameters"),
+    object("defaultChoices"),
+    array("variableGroups"),
+    boolish("isDefault"),
+    boolish("default"),
+];
+const PROMPT_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[DeleteCleanup::DeletePromptChildren];
+
+const PRESET_FOLDER_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[DeleteCleanup::ClearPresetFolder];
+
+const PROMPT_SECTION_TYPED_JSON_FIELDS: &[TypedJsonField] = &[nullable_object("markerConfig")];
+const PROMPT_VARIABLE_TYPED_JSON_FIELDS: &[TypedJsonField] = &[array("options")];
+
+const CHAT_PRESET_CREATE_DEFAULT_FIELDS: &[&str] =
+    &["settings", "isDefault", "default", "isActive", "active"];
+const CHAT_PRESET_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    object("parameters"),
+    object("settings"),
+    boolish("isDefault"),
+    boolish("default"),
+    boolish("isActive"),
+    boolish("active"),
+];
+const CHAT_PRESET_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] =
+    &[DeleteCleanup::ActivateDefaultChatPreset];
+
+const AGENT_CREATE_DEFAULT_FIELDS: &[&str] = &["enabled", "credit", "imagePath"];
+const AGENT_TYPED_JSON_FIELDS: &[TypedJsonField] = &[object("settings")];
+
+const MEMORY_CAPTURE_JOB_TYPED_JSON_FIELDS: &[TypedJsonField] =
+    &[array("sourceMessageIds"), array("sourceMessages")];
+
+const STORY_CONSOLIDATION_JOB_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("sourceMessageIds"),
+    array("sourceEpisodeIds"),
+    array("sourceMessages"),
+    array("sourceEpisodes"),
+];
+
+const MEMORY_MAINTENANCE_JOB_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    object("target"),
+    array("recentFingerprints"),
+    nullable_object("lastResult"),
+];
+
+const CANONICAL_MEMORY_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    object("scope"),
+    object("provenance"),
+    array("tags"),
+    object("payload"),
+];
+
+const MEMORY_KNOWLEDGE_EDGE_TYPED_JSON_FIELDS: &[TypedJsonField] =
+    &[object("holder"), array("provenance")];
+
+// `vector` is intentionally excluded because it is stored as an encoded string.
+const MEMORY_INDEX_ROW_TYPED_JSON_FIELDS: &[TypedJsonField] = &[array("lexicalTokens")];
+
+const CONNECTION_CREATE_DEFAULT_FIELDS: &[&str] = &["enabled", "imagePath"];
+const CONNECTION_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    nullable_object("defaultParameters"),
+    nullable_object("capabilities"),
+    nullable_object("providerMetadata"),
+    boolish("isDefault"),
+    boolish("default"),
+    boolish("useForRandom"),
+    boolish("defaultForAgents"),
+    boolish("useOwnSamplingSettings"),
+];
+
+const COLORED_FOLDER_CREATE_DEFAULT_FIELDS: &[&str] = &["color", "collapsed", "sortOrder", "order"];
+const CONNECTION_FOLDER_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] =
+    &[DeleteCleanup::ClearConnectionFolder];
+
+const CHAT_CREATE_DEFAULT_FIELDS: &[&str] = &["metadata", "gameState", "characterIds"];
+const CHAT_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("characterIds"),
+    array("activeLorebookIds"),
+    array("activeAgentIds"),
+    array("activeToolIds"),
+    array("memories"),
+    array("notes"),
+    nullable_object("metadata"),
+    nullable_object("gameState"),
+];
+
+const CHAT_FOLDER_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] = &[DeleteCleanup::ClearChatFolder];
+
+const MESSAGE_CREATE_DEFAULT_FIELDS: &[&str] = &["extra"];
+const MESSAGE_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("swipes"),
+    array("images"),
+    array("attachments"),
+    nullable_object("extra"),
+];
+const MESSAGE_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] =
+    &[DeleteCleanup::DeleteMessageTrackerSnapshots];
+
+const DEKI_SESSION_TYPED_JSON_FIELDS: &[TypedJsonField] = &[nullable_object("compaction")];
+const DEKI_MESSAGE_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    nullable_object("action"),
+    nullable_object("actionApplication"),
+    array("workspaceTrace"),
+    array("workspaceHistory"),
+];
+
+const MESSAGE_SWIPE_TYPED_JSON_FIELDS: &[TypedJsonField] = &[nullable_object("extra")];
+
+const CUSTOM_TOOL_TYPED_JSON_FIELDS: &[TypedJsonField] = &[object("parametersSchema")];
+
+const REGEX_SCRIPT_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("placement"),
+    array("trimStrings"),
+    array("targetCharacterIds"),
+];
+
+const GALLERY_FOLDER_DELETE_CLEANUP_ACTIONS: &[DeleteCleanup] =
+    &[DeleteCleanup::ClearGalleryFolder];
+
+const GAME_STATE_SNAPSHOT_TYPED_JSON_FIELDS: &[TypedJsonField] = &[
+    array("presentCharacters"),
+    array("recentEvents"),
+    nullable_object("playerStats"),
+    nullable_object("metadata"),
+    nullable_array("personaStats"),
+];
+
 pub(crate) const COLLECTIONS: &[StorageCollectionContract] = &[
     contract(
         "characters",
         true,
         true,
-        &["data", "comment", "avatarPath"],
-        &[],
-        &[
-            DeleteCleanup::DeleteCharacterVersions,
-            DeleteCleanup::RemoveOwnedMedia,
-            DeleteCleanup::DeleteCharacterGallery,
-        ],
+        CHARACTER_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        CHARACTER_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "character-groups",
         true,
         true,
-        &[],
-        &[array("characterIds")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        CHARACTER_GROUP_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "character-versions",
         true,
         false,
-        &[],
-        &[],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
     contract(
         "personas",
         true,
         true,
-        &[
-            "description",
-            "comment",
-            "personality",
-            "scenario",
-            "backstory",
-            "appearance",
-            "avatarPath",
-            "isActive",
-            "tags",
-            "altDescriptions",
-            "avatarCrop",
-        ],
-        &[
-            array("tags"),
-            array("altDescriptions"),
-            boolish("isActive"),
-            boolish("active"),
-            nullable_object("avatarCrop"),
-            nullable_object("personaStats"),
-        ],
-        &[
-            DeleteCleanup::RemoveOwnedMedia,
-            DeleteCleanup::DeletePersonaGallery,
-        ],
+        PERSONA_CREATE_DEFAULT_FIELDS,
+        PERSONA_TYPED_JSON_FIELDS,
+        PERSONA_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "persona-groups",
         true,
         true,
-        &[],
-        &[array("personaIds")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        PERSONA_GROUP_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "lorebooks",
         true,
         true,
-        &[
-            "description",
-            "category",
-            "imagePath",
-            "scanDepth",
-            "tokenBudget",
-            "recursiveScanning",
-            "maxRecursionDepth",
-            "characterId",
-            "characterIds",
-            "personaId",
-            "personaIds",
-            "chatId",
-            "scope",
-            "isGlobal",
-            "enabled",
-            "excludeFromVectorization",
-            "tags",
-            "folderId",
-            "generatedBy",
-            "sourceAgentId",
-        ],
-        &[
-            array("tags"),
-            array("characterIds"),
-            array("personaIds"),
-            object("scope"),
-        ],
-        &[
-            DeleteCleanup::DeleteLorebookChildren,
-            DeleteCleanup::ClearLorebookReferences,
-            DeleteCleanup::RemoveOwnedMedia,
-        ],
+        LOREBOOK_CREATE_DEFAULT_FIELDS,
+        LOREBOOK_TYPED_JSON_FIELDS,
+        LOREBOOK_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "lorebook-library-folders",
         true,
         false,
-        &["collapsed", "sortOrder", "order"],
-        &[boolish("collapsed")],
-        &[DeleteCleanup::ClearLorebookLibraryFolder],
+        LIBRARY_FOLDER_CREATE_DEFAULT_FIELDS,
+        COLLAPSED_TYPED_JSON_FIELDS,
+        LOREBOOK_LIBRARY_FOLDER_CLEANUP_ACTIONS,
     ),
     contract(
         "lorebook-entries",
         true,
         true,
-        &[],
-        &[
-            array("keys"),
-            array("secondaryKeys"),
-            array("characterFilterIds"),
-            array("characterTagFilters"),
-            array("generationTriggerFilters"),
-            array("additionalMatchingSources"),
-            array("activationConditions"),
-            boolish("enabled"),
-            boolish("constant"),
-            boolish("selective"),
-            boolish("matchWholeWords"),
-            boolish("caseSensitive"),
-            boolish("useRegex"),
-            boolish("preventRecursion"),
-            boolish("excludeRecursion"),
-            boolish("delayUntilRecursion"),
-            boolish("groupOverride"),
-            boolish("useGroupScoring"),
-            boolish("locked"),
-            boolish("excludeFromVectorization"),
-            nullable_object("relationships"),
-            nullable_object("dynamicState"),
-            nullable_object("schedule"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        LOREBOOK_ENTRY_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
-    contract("lorebook-folders", true, false, &[], &[], &[]),
+    contract(
+        "lorebook-folders",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "prompts",
         true,
         true,
-        &[
-            "description",
-            "sectionOrder",
-            "groupOrder",
-            "variableGroups",
-            "variableValues",
-            "parameters",
-            "defaultChoices",
-            "isDefault",
-            "folderId",
-        ],
-        &[
-            array("sectionOrder"),
-            array("groupOrder"),
-            array("variableOrder"),
-            object("variableValues"),
-            object("parameters"),
-            object("defaultChoices"),
-            array("variableGroups"),
-            boolish("isDefault"),
-            boolish("default"),
-        ],
-        &[DeleteCleanup::DeletePromptChildren],
+        PROMPT_CREATE_DEFAULT_FIELDS,
+        PROMPT_TYPED_JSON_FIELDS,
+        PROMPT_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "preset-folders",
         true,
         false,
-        &["collapsed", "sortOrder", "order"],
-        &[boolish("collapsed")],
-        &[DeleteCleanup::ClearPresetFolder],
+        LIBRARY_FOLDER_CREATE_DEFAULT_FIELDS,
+        COLLAPSED_TYPED_JSON_FIELDS,
+        PRESET_FOLDER_DELETE_CLEANUP_ACTIONS,
     ),
-    contract("prompt-groups", true, false, &[], &[], &[]),
+    contract(
+        "prompt-groups",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "prompt-sections",
         true,
         true,
-        &[],
-        &[nullable_object("markerConfig")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        PROMPT_SECTION_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "prompt-variables",
         true,
         true,
-        &[],
-        &[array("options")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        PROMPT_VARIABLE_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
-    contract("prompt-overrides", true, false, &[], &[], &[]),
+    contract(
+        "prompt-overrides",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "chat-presets",
         true,
         true,
-        &["settings", "isDefault", "default", "isActive", "active"],
-        &[
-            object("parameters"),
-            object("settings"),
-            boolish("isDefault"),
-            boolish("default"),
-            boolish("isActive"),
-            boolish("active"),
-        ],
-        &[DeleteCleanup::ActivateDefaultChatPreset],
+        CHAT_PRESET_CREATE_DEFAULT_FIELDS,
+        CHAT_PRESET_TYPED_JSON_FIELDS,
+        CHAT_PRESET_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "agents",
         true,
         true,
-        &["enabled", "credit", "imagePath"],
-        &[object("settings")],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        AGENT_CREATE_DEFAULT_FIELDS,
+        AGENT_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
-    contract("agent-runs", true, false, &[], &[], &[]),
-    contract("agent-memory", true, false, &[], &[], &[]),
-    contract("themes", true, false, &[], &[], &[]),
-    contract("extensions", true, false, &[], &[], &[]),
-    contract("plugin-memory", true, false, &[], &[], &[]),
-    contract("extension-data-retention", true, false, &[], &[], &[]),
-    contract("background-jobs", false, false, &[], &[], &[]),
+    contract(
+        "agent-runs",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "agent-memory",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "themes",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "extensions",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "plugin-memory",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "extension-data-retention",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "background-jobs",
+        false,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "memory-capture-jobs",
         true,
         false,
-        &[],
-        &[array("sourceMessageIds"), array("sourceMessages")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        MEMORY_CAPTURE_JOB_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "story-consolidation-jobs",
         true,
         false,
-        &[],
-        &[
-            array("sourceMessageIds"),
-            array("sourceEpisodeIds"),
-            array("sourceMessages"),
-            array("sourceEpisodes"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        STORY_CONSOLIDATION_JOB_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "memory-maintenance-jobs",
         true,
         false,
-        &[],
-        &[
-            object("target"),
-            array("recentFingerprints"),
-            nullable_object("lastResult"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        MEMORY_MAINTENANCE_JOB_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "canonical-memories",
         true,
         false,
-        &[],
-        &[
-            object("scope"),
-            object("provenance"),
-            array("tags"),
-            object("payload"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        CANONICAL_MEMORY_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "memory-knowledge-edges",
         true,
         false,
-        &[],
-        &[object("holder"), array("provenance")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        MEMORY_KNOWLEDGE_EDGE_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
-    // `vector` is intentionally excluded because it is stored as an encoded string.
     contract(
         "memory-index-rows",
         true,
         false,
-        &[],
-        &[array("lexicalTokens")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        MEMORY_INDEX_ROW_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
-    contract("music-dj-playlists", true, false, &[], &[], &[]),
+    contract(
+        "music-dj-playlists",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "connections",
         true,
         true,
-        &["enabled", "imagePath"],
-        &[
-            nullable_object("defaultParameters"),
-            nullable_object("capabilities"),
-            nullable_object("providerMetadata"),
-            boolish("isDefault"),
-            boolish("default"),
-            boolish("useForRandom"),
-            boolish("defaultForAgents"),
-            boolish("useOwnSamplingSettings"),
-        ],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        CONNECTION_CREATE_DEFAULT_FIELDS,
+        CONNECTION_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
     contract(
         "connection-folders",
         true,
         false,
-        &["color", "collapsed", "sortOrder", "order"],
-        &[],
-        &[DeleteCleanup::ClearConnectionFolder],
+        COLORED_FOLDER_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        CONNECTION_FOLDER_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "chats",
         true,
         true,
-        &["metadata", "gameState", "characterIds"],
-        &[
-            array("characterIds"),
-            array("activeLorebookIds"),
-            array("activeAgentIds"),
-            array("activeToolIds"),
-            array("memories"),
-            array("notes"),
-            nullable_object("metadata"),
-            nullable_object("gameState"),
-        ],
-        &[],
+        CHAT_CREATE_DEFAULT_FIELDS,
+        CHAT_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "chat-folders",
         true,
         false,
-        &["color", "collapsed", "sortOrder", "order"],
-        &[boolish("collapsed")],
-        &[DeleteCleanup::ClearChatFolder],
+        COLORED_FOLDER_CREATE_DEFAULT_FIELDS,
+        COLLAPSED_TYPED_JSON_FIELDS,
+        CHAT_FOLDER_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "messages",
         true,
         false,
-        &["extra"],
-        &[
-            array("swipes"),
-            array("images"),
-            array("attachments"),
-            nullable_object("extra"),
-        ],
-        &[DeleteCleanup::DeleteMessageTrackerSnapshots],
+        MESSAGE_CREATE_DEFAULT_FIELDS,
+        MESSAGE_TYPED_JSON_FIELDS,
+        MESSAGE_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "deki-sessions",
         true,
         true,
-        &[],
-        &[nullable_object("compaction")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        DEKI_SESSION_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "deki-messages",
         true,
         true,
-        &[],
-        &[
-            nullable_object("action"),
-            nullable_object("actionApplication"),
-            array("workspaceTrace"),
-            array("workspaceHistory"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        DEKI_MESSAGE_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "message-swipes",
         true,
         true,
-        &[],
-        &[nullable_object("extra")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        MESSAGE_SWIPE_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "custom-tools",
         true,
         true,
-        &[],
-        &[object("parametersSchema")],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        CUSTOM_TOOL_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
     contract(
         "regex-scripts",
         true,
         true,
-        &[],
-        &[
-            array("placement"),
-            array("trimStrings"),
-            array("targetCharacterIds"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        REGEX_SCRIPT_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
-    contract("app-settings", true, false, &[], &[], &[]),
+    contract(
+        "app-settings",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "gallery",
         true,
         false,
-        &[],
-        &[],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
     contract(
         "character-gallery",
         true,
         false,
-        &[],
-        &[],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
     contract(
         "persona-gallery",
         true,
         false,
-        &[],
-        &[],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
     contract(
         "global-gallery",
         true,
         false,
-        &[],
-        &[],
-        &[DeleteCleanup::RemoveOwnedMedia],
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        REMOVE_OWNED_MEDIA_CLEANUP_ACTIONS,
     ),
     contract(
         "gallery-folders",
         true,
         false,
-        &[],
-        &[],
-        &[DeleteCleanup::ClearGalleryFolder],
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        GALLERY_FOLDER_DELETE_CLEANUP_ACTIONS,
     ),
-    contract("background-metadata", true, false, &[], &[], &[]),
-    contract("sprites", true, false, &[], &[], &[]),
-    contract("knowledge-sources", true, false, &[], &[], &[]),
+    contract(
+        "background-metadata",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "sprites",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
+    contract(
+        "knowledge-sources",
+        true,
+        false,
+        NO_CREATE_DEFAULT_FIELDS,
+        NO_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
+    ),
     contract(
         "game-state-snapshots",
         true,
         true,
-        &[],
-        &[
-            array("presentCharacters"),
-            array("recentEvents"),
-            nullable_object("playerStats"),
-            nullable_object("metadata"),
-            nullable_array("personaStats"),
-        ],
-        &[],
+        NO_CREATE_DEFAULT_FIELDS,
+        GAME_STATE_SNAPSHOT_TYPED_JSON_FIELDS,
+        NO_DELETE_CLEANUP_ACTIONS,
     ),
 ];
 
