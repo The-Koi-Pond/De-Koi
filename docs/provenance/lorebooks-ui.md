@@ -7,6 +7,7 @@ Issue: `#1580` (Batch TA-4b)
 Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this specification alone without copying legacy source text:
 
 ### Editor (`src/features/catalog/lorebooks/components/editor/`)
+
 1. `lorebook-editor-utils.ts`
 2. `LorebookUnsavedWarning.tsx`
 3. `LorebookEditorHeader.tsx`
@@ -23,12 +24,14 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 14. `LorebookEditor.tsx`
 
 ### Panel (`src/features/catalog/lorebooks/components/panel/`)
+
 15. `lorebook-panel-config.ts`
 16. `lorebook-panel-model.ts`
 17. `LorebookRow.tsx`
 18. `LorebooksPanel.tsx`
 
 ### Dialogs (`src/features/catalog/lorebooks/components/dialogs/`)
+
 19. `CreateLorebookModal.tsx`
 20. `ImportLorebookModal.tsx`
 21. `LorebookKeeperReviewModal.tsx`
@@ -37,6 +40,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 24. `lorebook-maker/LorebookMakerModal.tsx`
 
 ### Assignment (`src/features/catalog/lorebooks/components/assignment/`)
+
 25. `LorebookAssignmentSection.tsx`
 
 ## Global Constraints
@@ -57,6 +61,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 ## Group A: Editor (`components/editor/`)
 
 ### 1. `lorebook-editor-utils.ts`
+
 - `export function readBoolFlag(value: unknown): boolean`:
   - `boolean` -> returns `value`.
   - `number` -> returns `value !== 0`.
@@ -64,10 +69,12 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
   - Any other type -> `false`.
 
 ### 2. `LorebookUnsavedWarning.tsx`
+
 - `export function LorebookUnsavedWarning({ onKeepEditing, onDiscardAndClose, onSaveAndClose })`:
   - Renders `<div role="alert" className="flex items-center gap-3 bg-amber-500/10 px-4 py-2.5 text-xs">` with `<AlertTriangle>` (`aria-hidden="true"`), `"You have unsaved changes"`, and 3 buttons: `"Keep editing"`, `"Discard & close"`, `"Save & close"`.
 
 ### 3. `LorebookEditorHeader.tsx`
+
 - `export function LorebookEditorHeader({ name, category, entryCount, dirty, saving, onClose, onSave, onExport, onDelete })`:
   - Renders top header bar (`border-b border-[var(--border)] px-4 py-3`):
     - Back button (`<ArrowLeft>`) calling `onClose`.
@@ -78,11 +85,13 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
     - Delete button (`title="Delete lorebook"`, `<Trash2>`).
 
 ### 4. `LorebookEditorTabs.tsx`
+
 - Exports `type LorebookEditorTabId = "overview" | "entries"` and `export function LorebookEditorTabs({ activeTab, entriesCount, onChange })`.
 - Responsive `<nav>`: vertical `w-44` sidebar on wide viewports, horizontal scrollable row at `@max-5xl`.
 - Two tabs: `"Overview"` (`Settings2`) and `"Entries"` (`FileText`, showing count badge `{entriesCount}`). Highlights active tab with amber/orange tint and ring.
 
 ### 5. `LorebookKeywordTestPanel.tsx`
+
 - Exports:
   - `export function getKeywordTraceSummary(traceEntries: LorebookActivationTraceEntry[], visibleTraceEntryIds: string[], visibleEnabledEntryCount: number)`:
     - Filters `traceEntries` to those whose `entryId` is in `new Set(visibleTraceEntryIds)`.
@@ -93,6 +102,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
     - When `open`, shows helper description, `<textarea>` (`placeholder="Paste a paragraph or sample messages here…"`, `rows={4}`), clear button (`aria-label="Clear keyword test"`, `title="Clear keyword test"`, `<X>`) when `text` is non-empty, and when `previewActive` shows summary lines (`No visible entries would activate on this text.` or `${displayedMatchCount} of ${enabledEntryCount} visible enabled entry/entries would activate.`, `${traceScopeLabel}: ${includedCount} included, ${matchedCount} matched, ${skippedCount} skipped`, and optional `First skipped: ${firstSkipped.name} - ${firstSkipped.hint}`).
 
 ### 6. `LorebookEntriesToolbar.tsx`
+
 - Exports:
   - `export type EntrySortKey = "order" | "name-asc" | "name-desc" | "tokens" | "keys" | "newest" | "oldest"`.
   - `export function LorebookEntriesToolbar({ search, sort, selectionMode, onSearchChange, onSortChange, onToggleSelectionMode, onAddFolder, onAddEntry })`:
@@ -101,6 +111,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
     - Bulk selection bar showing `{selectedCount} selected`, `"Select all"`, `"Clear"`, target lorebook `<select>` (shows `"Create another lorebook first"` when empty), `"Copy"`, `"Move"`, `"Unvectorize"`, and `"Done"`.
 
 ### 7. `LinkedResourcePicker.tsx`
+
 - Exports `export type LinkedResourceItem = { id: string; name: string; description?: string | null; searchText?: string[]; deleted?: boolean }` and `export function LinkedResourcePicker(props)`.
 - Props: `label`, `help`, `emptyText`, `addLabel`, `searchPlaceholder`, `icon`, `items`, `selectedIds`, `search`, `onSearchChange`, `isLoading = false`, `isError = false`, `isOpen`, `onOpen`, `onClose`, `onAdd`, `onRemove`.
 - Displays label + `<HelpTooltip text={help} />`.
@@ -110,6 +121,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Empty states: `"Loading..."`, `${label} could not be loaded.`, `All ${label.toLowerCase()} already added.`, or `"No matches."`.
 
 ### 8. `LorebookVectorizeSection.tsx`
+
 - Exports `export function LorebookVectorizeSection({ lorebookId, entries, excludeFromVectorization, hasUnsavedVectorizationToggle })`.
 - Uses `useQueryClient()`, `useBulkUnvectorizeLorebookEntries()`, and `useConnections()` from `../../../connections/index`.
 - Filters embedding-capable connections: excludes `id === "__local_sidecar__"`, `provider === "openai_chatgpt"`, `provider === "claude_subscription"`, and requires non-empty trimmed string `embeddingModel`.
@@ -120,6 +132,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Displays status pill (`{vectorizedCount}/{vectorizableEntryCount} entries vectorized`), unsaved toggle / No Vector / no embedding connection notices, connection select, Vectorize/Re-vectorize button, and `"Unvectorize all"` button.
 
 ### 9. `use-lorebook-overview-form.ts`
+
 - Exports `export function useLorebookOverviewForm({ lorebook, lorebookId, onUpdateLorebook })`.
 - Manages form states (`formName`, `formDescription`, `formCategory`, `formEnabled`, `formIsGlobal`, `formExcludeFromVectorization`, `formScanDepth`, `formTokenBudget`, `formRecursive`, `formMaxRecursionDepth`, `formCharacterIds`, `formPersonaIds`, `formTags`, `newTag`, `characterLinkSearch`, `personaLinkSearch`, `characterLinkPickerOpen`, `personaLinkPickerOpen`, `lorebookDirty`, `saving`) and all setters + `markLorebookDirty` + `handleSaveLorebook`.
 - Loads form values from `lorebook` whenever `loadedLorebookIdRef.current !== lorebook.id`, deduplicating `characterIds` (falling back to `[lorebook.characterId]`) and `personaIds` (falling back to `[lorebook.personaId]`), resetting `dirtyVersionRef` and `lorebookDirty = false`.
@@ -128,6 +141,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - On error, toasts via `toUserMessage(error, { fallback: "Couldn't save lorebook. Try again." })` and returns `false`; on success returns `true`.
 
 ### 10. `use-lorebook-entry-selection.ts`
+
 - Exports `export function useLorebookEntrySelection({ lorebookId, lorebooks, entries, filteredEntries, folders, showFolderGrouping, collapsedFolderIds, onTransferEntries, onUnvectorizeEntries })`.
 - Computes `transferTargetLorebooks` (other lorebooks sorted alphabetically), `hiddenFolderIds = collectHiddenFolderIds(folders, collapsedFolderIds)`, and `visibleEntryIds` (when `showFolderGrouping`, entries whose `folderId` is null or not in `hiddenFolderIds`; otherwise `filteredEntries`).
 - Resets selection when `lorebookId` changes, keeps `entryTransferTargetId` pointed at a valid target, and prunes deleted entry IDs from `selectedEntryIds`.
@@ -136,6 +150,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Returns `{ entrySelectionMode, selectedEntryIds, visibleEntryIds, transferTargetLorebooks, entryTransferTargetId, setEntryTransferTargetId, toggleEntrySelectionMode, selectAllVisibleEntries, clearEntrySelection, exitEntrySelectionMode, toggleEntrySelection, transferSelectedEntries, unvectorizeSelectedEntries }`.
 
 ### 11. `use-lorebook-editor-drag-drop.ts`
+
 - Exports `export type FolderDropTarget = { id: string; zone: "before" | "inside" | "after" }` and `export function useLorebookEditorDragDrop(params)`.
 - Computes `canReorderEntries = showFolderGrouping && entries.length > 1 && !reorderEntriesPending` and `canReorderFolders = showFolderGrouping && folders.length > 1 && !reorderFoldersPending`.
 - Supports entry drag within same container (reordering via `onReorderEntries({ lorebookId, entryIds, folderId })`) or across containers (folder header, folder body, root list) using midpoint calculation (`clientY < rect.top + rect.height / 2`) and `entryDragReadyRef` drag-handle gating.
@@ -143,17 +158,20 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Returns all state, refs, reset helpers, and event handlers consumed by `LorebookEditor` and `LorebookEntriesTab`.
 
 ### 12. `LorebookOverviewTab.tsx`
+
 - Exports `export type LorebookOverviewScopeSummary` and `export function LorebookOverviewTab(props)`.
 - Renders Name input, Description `<ExpandableTextarea>`, `<TagInput tone="amber">`, Category button group (icons `Globe`, `Users`, `UserRound`, `Wand2`, `BookOpen` over `LOREBOOK_CATEGORY_OPTIONS`), linked Characters & Personas `<LinkedResourcePicker>` grid (hidden when `global` is true), Enabled toggle + Scope summary card (`Linked To:`) + Global toggle, Scan Depth / Token Budget / Recursive (+ conditional Max Depth 1–10) / No Vector controls with `<HelpTooltip>`, and `<LorebookVectorizeSection>` passing `hasUnsavedVectorizationToggle={excludeFromVectorization !== readBoolFlag(persistedExcludeFromVectorization)}`.
 - Marks dirty via `onDirty()` on every field change.
 
 ### 13. `LorebookEntriesTab.tsx`
+
 - Exports `export function LorebookEntriesTab(props)`.
 - Renders `<LorebookKeywordTestPanel>`, `<LorebookEntriesToolbar>`, conditional `<LorebookEntrySelectionToolbar>`, summary metrics row (entry count, folder count, estimated total tokens, `"Folder view paused..."` notice when `!showFolderGrouping && folders.length > 0`), empty state when no entries and no folders.
 - When `showFolderGrouping` is true: recursively renders `folderForest.roots` (guarding cycles with a `renderedFolderIds` Set) using `<LorebookFolderRow>` + indented collapsible child container (showing empty drop hint, `<LorebookEntryRow>` items with before/after amber drop indicator bars, and nested child folders passing `ancestorDisabled || folder.enabled === false`), followed by root drop container (`ref={entryListRef}`) with root `<LorebookEntryRow>` items.
 - When `!showFolderGrouping`: renders flat `filteredEntries` with `draggable={false}` (or `"No entries match your search"` empty state).
 
 ### 14. `LorebookEditor.tsx`
+
 - Exports `export function LorebookEditor()`.
 - Reads `lorebookDetailId`, `lorebookEntryDetailId`, `closeLorebookDetail`, `clearLorebookEntryDetail`, `setEditorDirty` from `useUIStore`, and `activeChat` from `useChatStore`.
 - Loads lorebook, lorebooks, entries, folders, personas, linked characters (`useCharacterSummariesByIds`), and conditionally all characters (`useCharacterSummaries` when character picker is open or entries tab is active, with 180ms debounced search).
@@ -169,9 +187,11 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 ## Group B: Panel (`components/panel/`)
 
 ### 15. `lorebook-panel-config.ts`
+
 - Exports `type LorebookPanelCategory = LorebookCategory | "all" | "active"`, `LOREBOOK_PANEL_CATEGORIES` (all/active/world/character/npc/spellbook/uncategorized with labels `"All"`, `"Active"`, `"World"`, `"Character"`, `"NPC"`, `"Spellbook"`, `"Other"` and lucide icons `Layers`, `Zap`, `Globe`, `Users`, `UserRound`, `Wand2`, `BookOpen`), and `LOREBOOK_CATEGORY_COLORS` gradient classes.
 
 ### 16. `lorebook-panel-model.ts`
+
 - Exports:
   - `type LorebookPanelSort = "name-asc" | "name-desc" | "newest" | "oldest" | "tokens"`
   - `type LorebookPanelActiveFilter = "all" | "active"`
@@ -187,6 +207,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
   - `groupLorebooksByCategory(lorebooks)` returning `Map<string, Lorebook[]>` keyed by `lorebook.category || "uncategorized"`.
 
 ### 17. `LorebookRow.tsx`
+
 - Exports `export function LorebookRow(props)`.
 - Resolves `lorebook.imagePath` via `resolveManagedLocalAssetThumbnailUrl(lorebook.imagePath, 64)` with cancellation guard.
 - Shows thumbnail image (with hover/focus camera upload overlay button when not in selection mode) or category gradient + icon, plus amber glowing dot lantern when enabled (`lorebook.enabled !== false`) and grayscale + dimmed opacity when disabled.
@@ -196,6 +217,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Selection checkbox button when `selectionMode` is active; draggable support.
 
 ### 18. `LorebooksPanel.tsx`
+
 - Exports `export function LorebooksPanel()`.
 - Full library panel with:
   - Hidden `<input type="file" accept="image/*">` for per-lorebook cover picture uploads (validates `file.type.startsWith("image/")`, reads via `FileReader.readAsDataURL`, calls `useUploadLorebookImage`).
@@ -211,6 +233,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 ## Group C: Dialogs & Assignment (`components/dialogs/`, `components/assignment/`)
 
 ### 19. `CreateLorebookModal.tsx`
+
 - Exports `export type CreateLorebookModalDefaults = { defaultCategory?: LorebookCategory; characterId?: string | null; personaId?: string | null; defaultScope?: LorebookScope | null }` and `export function CreateLorebookModal(props)`.
 - Uses `useMutation` from `../../../../../shared/hooks/use-mutation` calling `storageApi.create("lorebooks", createLorebookSchema.parse({ ...data, ...(characterId ? { characterIds: [characterId] } : {}), ...(personaId ? { personaIds: [personaId] } : {}), ...(defaultScope ? { scope: defaultScope } : {}) }))`.
 - Syncs `form.category` to `defaultCategory` when `open` becomes true.
@@ -218,6 +241,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Renders `<Modal open={open} onClose={onClose} title="Create Lorebook">` with Name `*` (`autoFocus`), Description textarea, Category select (`LOREBOOK_CATEGORY_OPTIONS`), error alert, Cancel and `"Create Lorebook"` buttons.
 
 ### 20. `ImportLorebookModal.tsx`
+
 - Exports `export function ImportLorebookModal({ open, onClose })`.
 - Multi-file drag-and-drop + hidden `<input type="file" accept=".json" multiple>` inside `<Modal title="Import Lorebook">`.
 - For each file: parses JSON; detects Marinara envelope (`json.version === 1 && typeof json.type === "string" && json.type.startsWith("marinara_")`).
@@ -226,6 +250,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Collects per-file `{ filename, success, message }`, invalidates `["lorebooks"]` if any succeeded, renders summary banner + per-file scrollable list, resets state on close.
 
 ### 21. `LorebookKeeperReviewModal.tsx`
+
 - Exports `export function LorebookKeeperReviewModal({ open, onClose })`.
 - Reads `pendingLorebookUpdates` and `dismissPendingLorebookUpdate` from `useAgentStore`. Displays `pending[0] ?? null` (returns `null` if empty).
 - `handleApprove`: sets `applying = true`, clears `error`, calls `approveLorebookKeeperProposal(entry)`.
@@ -237,12 +262,14 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Renders `<Modal open={open} onClose={() => void closeAndAdvance()} title="Review Lorebook Keeper Update" width="max-w-2xl">` showing entry name, agent/action/lorebook/queue note, optional reason, proposed facts list (`entry.newFacts.length > 0 ? entry.newFacts : entry.content ? [entry.content] : []`), keys pills, error box, and `"Reject"` / `"Approve"` buttons.
 
 ### 22. `SaveMomentLoreDraftModal.tsx`
+
 - Exports `export interface SaveMomentLoreDraftModalProps { open: boolean; onClose: () => void; source?: SaveMomentLoreDraftSource | null }` and `export function SaveMomentLoreDraftModal`.
 - Uses `buildSaveMomentLoreDraft(source)`, `useLorebooks()`, `useCreateLorebookEntry()`, and `useUIStore(s => s.openLorebookEntryDetail)`.
 - Initializes fields (`name`, `description`, `content`, `keys` comma-joined) from `draft` when opened; defaults `targetLorebookId` to first lorebook ID.
 - Creates disabled entry (`enabled: false`, deduped comma-split `keys`, `sourceChatId`, `sourceMessageId`), closes modal, opens `openLorebookEntryDetail(targetLorebookId, entryId)` when created `id` is returned, and shows `"Lore draft created"` toast.
 
 ### 23. `lorebook-maker/lorebook-maker-helpers.ts`
+
 - Exports:
   - Constants: `NEW_LOREBOOK_TARGET = "__new__"`, `DEFAULT_ENTRY_COUNT = 10`, `MIN_ENTRY_COUNT = 1`, `MAX_ENTRY_COUNT = 200`.
   - Types: `GeneratedLorebookEntry`, `GeneratedLorebookPayload`, `BatchProgress`.
@@ -252,6 +279,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
   - `buildValidatedLorebookEntry(lorebookId: string, entry: GeneratedLorebookEntry)`: calls `createLorebookEntrySchema.parse(...)` with defaults (`name: entry.name || "Untitled"`, `content: entry.content ?? ""`, `keys: entry.keys ?? []`, `secondaryKeys: entry.secondary_keys ?? entry.secondaryKeys ?? []`, `tag: entry.tag ?? ""`, `constant: entry.constant ?? false`, `order: entry.order ?? 100`).
 
 ### 24. `lorebook-maker/LorebookMakerModal.tsx`
+
 - Exports `export function LorebookMakerModal({ open, onClose })`.
 - Filters connections via `filterLanguageGenerationConnections(connectionsData)` and auto-selects first valid connection.
 - Labels (matched by tests via `<label htmlFor=...>`): `"API Connection"`, `"Target Lorebook"` (with `"✦ Create new lorebook"` option for `NEW_LOREBOOK_TARGET`), `"Entries"` (number input clamped via `clampEntryCount`), `"World / Topic"` textarea.
@@ -270,6 +298,7 @@ Rebuild the following 25 files under `src/features/catalog/lorebooks/` from this
 - Renders `<Modal open={open} onClose={handleClose} title="✦ AI Lorebook Maker" width="max-w-lg">` with `<DekiWorkingWindow visible={streaming || saving} />` and `<LorebookMakerPreview ... />`.
 
 ### 25. `assignment/LorebookAssignmentSection.tsx`
+
 - Exports `export function LorebookAssignmentSection({ ownerType, ownerId, ownerName })`.
 - Uses `useLorebooks()`, `useChatSummaries()`, `useUpdateLorebook()`, `useUIStore` (`openModal`, `openLorebookDetail`), and helpers from `../../lib/lorebook-assignment-model`.
 - Filters out global lorebooks (`!lorebook.isGlobal`) for owner assignment.
