@@ -26,22 +26,9 @@ import {
 } from "./prompts";
 import { readFanficState } from "./request";
 import { readFanficVersion } from "./versions";
+import { readFanficCommentThread } from "./comment-thread";
 
 export const FANFIC_COMMENT_MAX_CHARS = 4000;
-
-export function readFanficCommentThread(metadata: unknown): FanficCommentThread | null {
-  const raw = parseRecord(parseRecord(metadata).fanficComment);
-  const ficChatId = readString(raw.ficChatId).trim();
-  const chapterMessageId = readString(raw.chapterMessageId).trim();
-  if (raw.version !== 1 || !ficChatId || !chapterMessageId) return null;
-  return {
-    version: 1,
-    ficChatId,
-    chapterMessageId,
-    chapterLabel: readString(raw.chapterLabel).trim(),
-    textKey: readString(raw.textKey),
-  };
-}
 
 /** The fic's own chat, refusing a comment thread (threads don't nest) and anything that isn't a fic. */
 async function readFic(storage: StorageGateway, ficChatId: string): Promise<{ chat: JsonRecord; state: FanficState }> {
