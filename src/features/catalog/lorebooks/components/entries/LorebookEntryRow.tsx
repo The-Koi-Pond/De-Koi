@@ -1,36 +1,21 @@
-// ──────────────────────────────────────────────
-// Lorebook Entry Row
-// Compact one-line row with inline controls + expandable drawer.
-// Replaces the previous "click to navigate to entry sub-view" pattern.
-// Inspired by SillyTavern's World Info card layout.
-// ──────────────────────────────────────────────
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type DragEvent as ReactDragEvent,
-  type MouseEvent as ReactMouseEvent,
-} from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from "react";
 import {
   Ban,
-  ChevronDown,
+  Check,
   CheckCircle2,
-  CheckSquare2,
+  ChevronRight,
   CircleDashed,
   Copy,
   GripVertical,
-  Hash,
   Lock,
-  MoreHorizontal,
-  Regex,
-  Sparkles,
-  Square,
+  SlidersHorizontal,
   ToggleLeft,
   ToggleRight,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import type { LorebookEntry, LorebookFolder } from "../../../../../engine/contracts/types/lorebook";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { cn } from "../../../../../shared/lib/utils";
 import {
   useCreateLorebookEntry,
@@ -38,56 +23,88 @@ import {
   useDuplicateLorebookEntry,
   useUpdateLorebookEntry,
 } from "../../hooks/use-lorebooks";
-import type { LorebookEntry, LorebookFolder } from "../../../../../engine/contracts/types/lorebook";
 import { estimateTokens } from "../shared/LorebookFormFields";
 import { LorebookEntryDrawer } from "./LorebookEntryDrawer";
 import { CompactNumber, CompactSelect, MobileNumber, MobileSelect } from "./LorebookEntryRowControls";
 import {
-  type EntryStatus,
   deriveStatus,
   getNextStatus,
+  STATUS_DESCRIPTION,
   STATUS_DOT_CLASS,
   STATUS_LABEL,
   statusToFlags,
+  type EntryStatus,
 } from "./lorebook-entry-row-status";
 
-interface Props {
-  entry: LorebookEntry;
-  lorebookId: string;
-  isExpanded: boolean;
-  onToggleExpand: () => void;
-  characters: Array<{ id: string; name: string; tags: string[] }>;
-  characterTags: string[];
-  /**
-   * All folders in the parent lorebook. Used to populate the folder selector
-   * on the row. May be empty — when empty, the selector is hidden because
-   * "(none)" → "(none)" is meaningless.
-   */
-  folders: LorebookFolder[];
-  // Drag-and-drop wiring (lifted in the parent because cross-row state).
-  draggable: boolean;
-  isDragging: boolean;
-  onDragHandleMouseDown: () => void;
-  onDragStart: (e: ReactDragEvent<HTMLDivElement>) => void;
-  onDragOver: (e: ReactDragEvent<HTMLDivElement>) => void;
-  onDrop: (e: ReactDragEvent<HTMLDivElement>) => void;
-  onDragEnd: () => void;
-  selectionMode?: boolean;
-  isSelected?: boolean;
-  onToggleSelected?: () => void;
-  /**
-   * When the editor's "Keyword test" panel has text in it, the editor
-   * computes which entries that text would activate and passes the verdict
-   * down per-row. `"matched"` = the entry's keys would trigger; `"constant"`
-   * = the entry activates regardless (no keys required). `undefined` = no
-   * preview active. Adds a side accent + chip; does not change behavior.
-   */
-  previewMatch?: "matched" | "constant";
+const DESKTOP_POSITION_OPTIONS = [
+  { value: "0", label: "↑Char" },
+  { value: "1", label: "↓Char" },
+  { value: "2", label: "@Depth" },
+] as const;
+
+const MOBILE_POSITION_OPTIONS = [
+  { value: "0", label: "↑Char (Before)" },
+  { value: "1", label: "↓Char (After)" },
+  { value: "2", label: "@Depth" },
+] as const;
+
+function buildEntryRestorePayload(entry: LorebookEntry, lorebookId: string) {
+  return {
+    lorebookId,
+    name: entry.name,
+    content: entry.content,
+    description: entry.description,
+    sourceChatId: entry.sourceChatId ?? null,
+    sourceMessageId: entry.sourceMessageId ?? null,
+    keys: entry.keys,
+    secondaryKeys: entry.secondaryKeys,
+    enabled: entry.enabled,
+    constant: entry.constant,
+    selective: entry.selective,
+    selectiveLogic: entry.selectiveLogic,
+    probability: entry.probability,
+    scanDepth: entry.scanDepth,
+    matchWholeWords: entry.matchWholeWords,
+    caseSensitive: entry.caseSensitive,
+    useRegex: entry.useRegex,
+    characterFilterMode: entry.characterFilterMode,
+    characterFilterIds: entry.characterFilterIds,
+    characterTagFilterMode: entry.characterTagFilterMode,
+    characterTagFilters: entry.characterTagFilters,
+    generationTriggerFilterMode: entry.generationTriggerFilterMode,
+    generationTriggerFilters: entry.generationTriggerFilters,
+    additionalMatchingSources: entry.additionalMatchingSources,
+    position: entry.position,
+    depth: entry.depth,
+    order: entry.order,
+    ...(entry.sortOrder !== undefined ? { sortOrder: entry.sortOrder } : {}),
+    role: entry.role,
+    sticky: entry.sticky,
+    cooldown: entry.cooldown,
+    delay: entry.delay,
+    ephemeral: entry.ephemeral,
+    preventRecursion: entry.preventRecursion,
+    excludeRecursion: entry.excludeRecursion,
+    delayUntilRecursion: entry.delayUntilRecursion,
+    group: entry.group,
+    groupWeight: entry.groupWeight,
+    groupOverride: entry.groupOverride,
+    useGroupScoring: entry.useGroupScoring,
+    folderId: entry.folderId,
+    locked: entry.locked,
+    excludeFromVectorization: entry.excludeFromVectorization ?? false,
+    tag: entry.tag,
+    relationships: entry.relationships,
+    dynamicState: entry.dynamicState,
+    activationConditions: entry.activationConditions,
+    schedule: entry.schedule,
+    ...(entry.embedding !== undefined ? { embedding: entry.embedding } : {}),
+    ...(entry.embeddingModel !== undefined ? { embeddingModel: entry.embeddingModel } : {}),
+    ...(entry.embeddingConnectionId !== undefined ? { embeddingConnectionId: entry.embeddingConnectionId } : {}),
+    ...(entry.embeddingUpdatedAt !== undefined ? { embeddingUpdatedAt: entry.embeddingUpdatedAt } : {}),
+  };
 }
 
-/** A compact lorebook-entry list row with inline-editable status / position / depth / order /
- *  probability / enable, plus an expandable drawer with the rest of the entry editor.
- */
 export function LorebookEntryRow({
   entry,
   lorebookId,
@@ -107,570 +124,682 @@ export function LorebookEntryRow({
   isSelected = false,
   onToggleSelected,
   previewMatch,
-}: Props) {
-  const createEntry = useCreateLorebookEntry();
+}: {
+  entry: LorebookEntry;
+  lorebookId: string;
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  characters: Array<{ id: string; name: string; tags: string[] }>;
+  characterTags: string[];
+  folders: LorebookFolder[];
+  draggable: boolean;
+  isDragging: boolean;
+  onDragHandleMouseDown: () => void;
+  onDragStart: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onDragOver: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onDrop: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onDragEnd: () => void;
+  selectionMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelected?: () => void;
+  previewMatch?: "matched" | "constant";
+}) {
   const updateEntry = useUpdateLorebookEntry();
-  const deleteEntry = useDeleteLorebookEntry();
   const duplicateEntry = useDuplicateLorebookEntry();
+  const deleteEntry = useDeleteLorebookEntry();
+  const createEntry = useCreateLorebookEntry();
 
-  // ── Inline-control optimistic state ──
-  // We keep a local mirror of the entry's fields so the inputs feel snappy
-  // while the mutation flushes. React Query invalidation will reconcile.
   const [localEnabled, setLocalEnabled] = useState(entry.enabled);
-  const [localStatus, setLocalStatus] = useState<EntryStatus>(deriveStatus(entry));
+  const [localStatus, setLocalStatus] = useState<EntryStatus>(() => deriveStatus(entry));
   const [localPosition, setLocalPosition] = useState(entry.position);
   const [localDepth, setLocalDepth] = useState(entry.depth);
   const [localOrder, setLocalOrder] = useState(entry.order);
-  const [localProbability, setLocalProbability] = useState<number>(entry.probability ?? 100);
+  const [localProbability, setLocalProbability] = useState(entry.probability ?? 100);
   const [localName, setLocalName] = useState(entry.name);
-  const [localUseRegex, setLocalUseRegex] = useState(entry.useRegex ?? false);
-  const [showVectorStatus, setShowVectorStatus] = useState(false);
-  const [showMobileControls, setShowMobileControls] = useState(false);
+  const [localUseRegex, setLocalUseRegex] = useState(entry.useRegex);
+  const [localFolderId, setLocalFolderId] = useState<string | null>(entry.folderId ?? null);
+
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const [vectorTipOpen, setVectorTipOpen] = useState(false);
+
+  const editingNameRef = useRef(false);
+  const cancelNameBlurRef = useRef(false);
   const mobileControlsRef = useRef<HTMLDivElement>(null);
+  const vectorTipRef = useRef<HTMLDivElement>(null);
+  const vectorOpenedPassivelyRef = useRef(false);
 
-  // Re-sync local state when the upstream entry changes (e.g. after refetch)
-  // so we don't show stale values, but avoid clobbering an in-flight edit.
-  const lastSyncedRef = useRef(entry);
+  const derivedStatus = deriveStatus(entry);
+
   useEffect(() => {
-    if (lastSyncedRef.current === entry) return;
-    const previous = lastSyncedRef.current;
-    const entryChanged = previous.id !== entry.id;
-    const previousStatus = deriveStatus(previous);
-    lastSyncedRef.current = entry;
-    if (entryChanged || localEnabled === previous.enabled) setLocalEnabled(entry.enabled);
-    if (entryChanged || localStatus === previousStatus) setLocalStatus(deriveStatus(entry));
-    if (entryChanged || localPosition === previous.position) setLocalPosition(entry.position);
-    if (entryChanged || localDepth === previous.depth) setLocalDepth(entry.depth);
-    if (entryChanged || localOrder === previous.order) setLocalOrder(entry.order);
-    if (entryChanged || localProbability === (previous.probability ?? 100)) {
-      setLocalProbability(entry.probability ?? 100);
+    setLocalEnabled(entry.enabled);
+  }, [entry.id, entry.enabled]);
+
+  useEffect(() => {
+    setLocalStatus(derivedStatus);
+  }, [entry.id, derivedStatus]);
+
+  useEffect(() => {
+    setLocalPosition(entry.position);
+  }, [entry.id, entry.position]);
+
+  useEffect(() => {
+    setLocalDepth(entry.depth);
+  }, [entry.id, entry.depth]);
+
+  useEffect(() => {
+    setLocalOrder(entry.order);
+  }, [entry.id, entry.order]);
+
+  useEffect(() => {
+    setLocalProbability(entry.probability ?? 100);
+  }, [entry.id, entry.probability]);
+
+  useEffect(() => {
+    if (!editingNameRef.current) {
+      setLocalName(entry.name);
     }
-    if (entryChanged || localName === previous.name) setLocalName(entry.name);
-    if (entryChanged || localUseRegex === (previous.useRegex ?? false)) setLocalUseRegex(entry.useRegex ?? false);
-  }, [
-    entry,
-    localDepth,
-    localEnabled,
-    localName,
-    localOrder,
-    localPosition,
-    localProbability,
-    localStatus,
-    localUseRegex,
-  ]);
+  }, [entry.id, entry.name]);
 
   useEffect(() => {
-    if (!showMobileControls) return;
+    setLocalUseRegex(entry.useRegex);
+  }, [entry.id, entry.useRegex]);
 
+  useEffect(() => {
+    setLocalFolderId(entry.folderId ?? null);
+  }, [entry.id, entry.folderId]);
+
+  useEffect(() => {
+    if (!mobileControlsOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (!mobileControlsRef.current?.contains(event.target as Node)) {
-        setShowMobileControls(false);
+        setMobileControlsOpen(false);
       }
     };
-
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setShowMobileControls(false);
+        setMobileControlsOpen(false);
       }
     };
-
     document.addEventListener("pointerdown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [showMobileControls]);
+  }, [mobileControlsOpen]);
 
-  const patch = useCallback(
-    (changes: Partial<LorebookEntry>) => {
-      updateEntry.mutate({ lorebookId, entryId: entry.id, ...changes });
-    },
-    [lorebookId, entry.id, updateEntry],
-  );
-
-  const handleStatusChange = useCallback(
-    (next: EntryStatus) => {
-      setLocalStatus(next);
-      patch(statusToFlags(next));
-    },
-    [patch],
-  );
-
-  const handleStatusCycle = useCallback(
-    (e: ReactMouseEvent) => {
-      e.stopPropagation();
-      handleStatusChange(getNextStatus(localStatus));
-    },
-    [handleStatusChange, localStatus],
-  );
-
-  const handleEnableToggle = useCallback(
-    (e: ReactMouseEvent) => {
-      e.stopPropagation();
-      const next = !localEnabled;
-      setLocalEnabled(next);
-      patch({ enabled: next });
-    },
-    [localEnabled, patch],
-  );
-
-  const handleUseRegexToggle = useCallback(
-    (e: ReactMouseEvent) => {
-      e.stopPropagation();
-      const next = !localUseRegex;
-      setLocalUseRegex(next);
-      patch({ useRegex: next });
-    },
-    [localUseRegex, patch],
-  );
-
-  const handleNameCommit = useCallback(() => {
-    if (localName.trim() && localName !== entry.name) {
-      patch({ name: localName.trim() });
-    } else if (!localName.trim()) {
-      // Don't allow empty names — revert.
-      setLocalName(entry.name);
+  useEffect(() => {
+    if (!vectorTipOpen) {
+      vectorOpenedPassivelyRef.current = false;
+      return;
     }
-  }, [localName, entry.name, patch]);
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!vectorTipRef.current?.contains(event.target as Node)) {
+        setVectorTipOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setVectorTipOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [vectorTipOpen]);
 
-  const handleDelete = useCallback(
-    (e: ReactMouseEvent) => {
-      e.stopPropagation();
-      const snapshot = entry;
-      const entryLabel = snapshot.name?.trim() || "Untitled entry";
-      deleteEntry.mutate(
-        { lorebookId, entryId: snapshot.id },
-        {
-          onSuccess: () => {
-            toast(`Deleted "${entryLabel}"`, {
-              duration: 6000,
-              action: {
-                label: "Undo",
-                onClick: () => {
-                  const clone = { ...(snapshot as unknown as Record<string, unknown>) };
-                  delete clone.id;
-                  createEntry.mutate({ ...clone, lorebookId });
-                },
+  const folderOptions = useMemo(
+    () => [{ value: "", label: "No folder" }, ...folders.map((folder) => ({ value: folder.id, label: folder.name }))],
+    [folders],
+  );
+
+  const tokenEstimate = useMemo(() => estimateTokens(entry.content), [entry.content]);
+
+  const vectorStatus = useMemo(() => {
+    if (entry.excludeFromVectorization) {
+      return {
+        kind: "excluded" as const,
+        label: "Excluded from vectorization",
+        detail: "Semantic embeddings are skipped for this entry. Keyword matching still runs.",
+      };
+    }
+    if (Array.isArray(entry.embedding) && entry.embedding.length > 0) {
+      const modelNote = entry.embeddingModel ? `Model: ${entry.embeddingModel}.` : "Embedding stored.";
+      return {
+        kind: "vectorized" as const,
+        label: "Vectorized",
+        detail: `${modelNote} Ready for semantic matching.`,
+      };
+    }
+    return {
+      kind: "unvectorized" as const,
+      label: "Not vectorized",
+      detail: "No semantic embedding stored yet.",
+    };
+  }, [entry.excludeFromVectorization, entry.embedding, entry.embeddingModel]);
+
+  const handleToggleEnabled = () => {
+    const prev = localEnabled;
+    const next = !prev;
+    setLocalEnabled(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, enabled: next },
+      {
+        onError: (error) => {
+          setLocalEnabled(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update entry. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleToggleRegex = () => {
+    const prev = localUseRegex;
+    const next = !prev;
+    setLocalUseRegex(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, useRegex: next },
+      {
+        onError: (error) => {
+          setLocalUseRegex(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update regex setting. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleCycleStatus = () => {
+    const prev = localStatus;
+    const next = getNextStatus(prev);
+    setLocalStatus(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, ...statusToFlags(next) },
+      {
+        onError: (error) => {
+          setLocalStatus(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update entry status. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleCommitName = () => {
+    editingNameRef.current = false;
+    if (cancelNameBlurRef.current) {
+      cancelNameBlurRef.current = false;
+      setLocalName(entry.name);
+      return;
+    }
+    const trimmed = localName.trim();
+    if (!trimmed) {
+      setLocalName(entry.name);
+      return;
+    }
+    if (trimmed === entry.name) {
+      if (localName !== trimmed) setLocalName(trimmed);
+      return;
+    }
+    const prev = entry.name;
+    setLocalName(trimmed);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, name: trimmed },
+      {
+        onError: (error) => {
+          setLocalName(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't rename entry. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handlePositionChange = (rawValue: string) => {
+    const next = parseInt(rawValue, 10);
+    if (Number.isNaN(next) || next === localPosition) return;
+    const prev = localPosition;
+    setLocalPosition(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, position: next },
+      {
+        onError: (error) => {
+          setLocalPosition(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update position. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleDepthCommit = (next: number) => {
+    const prev = localDepth;
+    setLocalDepth(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, depth: next },
+      {
+        onError: (error) => {
+          setLocalDepth(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update depth. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleOrderCommit = (next: number) => {
+    const prev = localOrder;
+    setLocalOrder(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, order: next },
+      {
+        onError: (error) => {
+          setLocalOrder(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update order. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleProbabilityCommit = (next: number) => {
+    const prev = localProbability;
+    setLocalProbability(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, probability: next === 100 ? null : next },
+      {
+        onError: (error) => {
+          setLocalProbability(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't update probability. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleFolderChange = (rawValue: string) => {
+    const next = rawValue === "" ? null : rawValue;
+    if (next === localFolderId) return;
+    const prev = localFolderId;
+    setLocalFolderId(next);
+    updateEntry.mutate(
+      { lorebookId, entryId: entry.id, folderId: next },
+      {
+        onError: (error) => {
+          setLocalFolderId(prev);
+          toast.error(toUserMessage(error, { fallback: "Couldn't move entry to folder. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleDuplicate = () => {
+    duplicateEntry.mutate(
+      { entry },
+      {
+        onError: (error) => {
+          toast.error(toUserMessage(error, { fallback: "Couldn't duplicate entry. Try again." }));
+        },
+      },
+    );
+  };
+
+  const handleDelete = async () => {
+    const restorePayload = buildEntryRestorePayload(entry, lorebookId);
+    try {
+      await deleteEntry.mutateAsync({ lorebookId, entryId: entry.id });
+      toast(`Deleted "${entry.name}"`, {
+        duration: 6000,
+        action: {
+          label: "Undo",
+          onClick: () => {
+            createEntry.mutate(restorePayload, {
+              onError: (error) => {
+                toast.error(toUserMessage(error, { fallback: "Couldn't restore entry." }));
               },
             });
           },
         },
-      );
-    },
-    [createEntry, deleteEntry, entry, lorebookId],
-  );
-
-  const handleDuplicate = useCallback(
-    (e: ReactMouseEvent) => {
-      e.stopPropagation();
-      duplicateEntry.mutate({ entry });
-    },
-    [duplicateEntry, entry],
-  );
-
-  const showDepthInput = localPosition === 2;
-  const isVectorExcluded = entry.excludeFromVectorization === true;
-  const isVectorized = Array.isArray(entry.embedding) && entry.embedding.length > 0;
-  const vectorStatusLabel = isVectorExcluded ? "Vector excluded" : isVectorized ? "Vectorized" : "Not vectorized";
-  const vectorStatusTitle = isVectorExcluded
-    ? "This entry is excluded from vectorization"
-    : isVectorized
-      ? "This entry has been vectorized"
-      : "This entry has not been vectorized yet";
+      });
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't delete entry. Try again." }));
+    }
+  };
 
   return (
     <div
-      className={cn(
-        "relative rounded-xl bg-[var(--secondary)] ring-1 ring-[var(--border)] transition-all",
-        isExpanded ? "ring-amber-400/40" : "hover:ring-amber-400/30",
-        selectionMode && isSelected && "bg-amber-400/10 ring-amber-400/40",
-        isDragging && "opacity-40",
-      )}
       draggable={draggable}
       onDragStart={onDragStart}
       onDragOver={onDragOver}
       onDrop={onDrop}
       onDragEnd={onDragEnd}
+      className={cn(
+        "relative rounded-xl border transition-all",
+        isExpanded
+          ? "border-amber-400/40 bg-[var(--secondary)]/80 shadow-sm"
+          : localEnabled
+            ? "border-[var(--border)] bg-[var(--secondary)]/50 hover:bg-[var(--secondary)]/70"
+            : "border-[var(--border)] bg-[var(--secondary)]/25 opacity-65",
+        isDragging && "opacity-40",
+        selectionMode && isSelected && "ring-1 ring-amber-400/60",
+      )}
     >
-      {/* Keyword-test side accent. Absolute-positioned so it overlays the
-          left edge without competing with the row's ring or border-radius. */}
       {previewMatch && (
         <span
-          aria-hidden
+          aria-hidden="true"
           className={cn(
             "pointer-events-none absolute inset-y-0 left-0 w-[3px] rounded-l-xl",
-            previewMatch === "matched" ? "bg-emerald-400" : "bg-amber-400",
+            previewMatch === "constant" ? "bg-amber-400" : "bg-emerald-400",
           )}
         />
       )}
 
-      {/* ── Compact row ── */}
-      <div
-        className="group flex cursor-pointer items-center gap-1 px-2 py-1.5 sm:gap-2"
-        onClick={selectionMode ? onToggleSelected : onToggleExpand}
-      >
-        {/* Drag handle */}
-        <button
-          type="button"
+      <div className="group relative flex min-w-0 flex-wrap items-center gap-1 px-2 py-1.5 sm:gap-1.5 sm:px-2.5 md:flex-nowrap">
+        <span
+          onMouseDown={onDragHandleMouseDown}
           className={cn(
-            "shrink-0 rounded p-0.5 text-[var(--muted-foreground)] transition-colors",
+            "flex h-6 w-4 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)]",
             draggable
-              ? "cursor-grab hover:bg-[var(--accent)] hover:text-[var(--foreground)] active:cursor-grabbing"
-              : "cursor-not-allowed opacity-40",
+              ? "cursor-grab active:cursor-grabbing hover:text-[var(--foreground)]"
+              : "cursor-default opacity-30",
           )}
-          title={draggable ? "Drag to reorder" : "Use Order sort and clear search to reorder"}
-          onClick={(e) => e.stopPropagation()}
-          onMouseDown={(e) => {
-            e.stopPropagation();
-            if (draggable) onDragHandleMouseDown();
-          }}
+          title={draggable ? "Drag to reorder entry" : undefined}
+          aria-hidden="true"
         >
-          <GripVertical size="0.875rem" />
-        </button>
+          <GripVertical size="0.8125rem" />
+        </span>
 
         {selectionMode && (
           <button
             type="button"
-            aria-label={isSelected ? "Deselect entry" : "Select entry"}
-            title={isSelected ? "Deselect entry" : "Select entry"}
-            onClick={(e) => {
-              e.stopPropagation();
+            role="checkbox"
+            aria-checked={isSelected}
+            aria-label={isSelected ? `Deselect ${entry.name}` : `Select ${entry.name}`}
+            onClick={(event) => {
+              event.stopPropagation();
               onToggleSelected?.();
             }}
             className={cn(
-              "flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--ring)]",
+              "flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
               isSelected
-                ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30"
-                : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+                ? "border-amber-400 bg-amber-400 text-black"
+                : "border-[var(--border)] bg-[var(--background)] text-transparent hover:border-amber-400/60",
             )}
           >
-            {isSelected ? <CheckSquare2 size="0.875rem" /> : <Square size="0.875rem" />}
+            <Check size="0.6875rem" strokeWidth={3} />
           </button>
         )}
 
-        {/* Expand chevron */}
         <button
           type="button"
-          aria-label={isExpanded ? "Collapse entry" : "Expand entry"}
-          className="shrink-0 rounded p-0.5 text-[var(--muted-foreground)] transition-transform hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleExpand();
-          }}
+          onClick={onToggleExpand}
+          aria-label={isExpanded ? `Collapse ${entry.name}` : `Expand ${entry.name}`}
+          aria-expanded={isExpanded}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
         >
-          <ChevronDown size="0.875rem" className={cn("transition-transform", isExpanded ? "rotate-0" : "-rotate-90")} />
+          <ChevronRight size="0.875rem" className={cn("transition-transform", isExpanded && "rotate-90")} />
         </button>
 
-        {/* Enable toggle */}
         <button
           type="button"
-          aria-label={localEnabled ? "Disable entry" : "Enable entry"}
-          title={localEnabled ? "Entry enabled" : "Entry disabled"}
-          onClick={handleEnableToggle}
-          className="shrink-0"
+          onClick={handleToggleEnabled}
+          aria-label={localEnabled ? `Disable ${entry.name}` : `Enable ${entry.name}`}
+          aria-pressed={localEnabled}
+          title={localEnabled ? "Disable entry" : "Enable entry"}
+          className="flex h-6 shrink-0 items-center justify-center rounded-md px-0.5 transition-colors hover:bg-[var(--accent)]/60"
         >
           {localEnabled ? (
-            <ToggleRight size="1.125rem" className="text-amber-400" />
+            <ToggleRight size="1.25rem" className="text-amber-400" />
           ) : (
-            <ToggleLeft size="1.125rem" className="text-[var(--muted-foreground)]" />
+            <ToggleLeft size="1.25rem" className="text-[var(--muted-foreground)]" />
           )}
         </button>
 
-        {/* Regex key matching toggle */}
         <button
           type="button"
+          onClick={handleToggleRegex}
+          aria-pressed={localUseRegex}
           aria-label={localUseRegex ? "Disable regex key matching" : "Enable regex key matching"}
-          title={localUseRegex ? "Regex key matching enabled" : "Plain-text key matching"}
-          onClick={handleUseRegexToggle}
+          title="Interpret keywords as regular expressions"
           className={cn(
-            "shrink-0 rounded p-0.5 transition-colors",
+            "shrink-0 rounded-md px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors",
             localUseRegex
-              ? "bg-orange-400/15 text-orange-300 ring-1 ring-orange-400/25"
-              : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+              ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30"
+              : "bg-[var(--background)]/60 text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]",
           )}
         >
-          <Regex size="0.875rem" />
+          Regex
         </button>
 
-        {/* Status dot + name */}
         <button
           type="button"
-          onClick={handleStatusCycle}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-          title={`${STATUS_LABEL[localStatus]} entry. Tap to switch to ${STATUS_LABEL[getNextStatus(localStatus)]}.`}
-          aria-label={`${STATUS_LABEL[localStatus]} entry. Tap to switch to ${STATUS_LABEL[getNextStatus(localStatus)]}.`}
+          onClick={handleCycleStatus}
+          aria-label={`Activation status: ${STATUS_LABEL[localStatus]}. Click to cycle.`}
+          title={`${STATUS_LABEL[localStatus]} — ${STATUS_DESCRIPTION[localStatus]}`}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--accent)]"
         >
-          <span className={cn("h-2.5 w-2.5 rounded-full", STATUS_DOT_CLASS[localStatus])} />
+          <span className={cn("inline-block h-2.5 w-2.5 transition-all", STATUS_DOT_CLASS[localStatus])} />
         </button>
+
+        <input
+          type="text"
+          value={localName}
+          aria-label="Entry name"
+          onFocus={() => {
+            editingNameRef.current = true;
+          }}
+          onChange={(event) => setLocalName(event.target.value)}
+          onBlur={handleCommitName}
+          onMouseDown={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.currentTarget.blur();
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              cancelNameBlurRef.current = true;
+              setLocalName(entry.name);
+              event.currentTarget.blur();
+            }
+          }}
+          className="min-w-[6rem] flex-1 rounded-md bg-transparent px-1.5 py-0.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--background)]/50 focus:bg-[var(--background)] focus:outline-none focus:ring-1 focus:ring-amber-400/70 md:min-w-0"
+        />
+
         {previewMatch && (
           <span
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[0.625rem] font-medium ring-1",
-              previewMatch === "matched"
-                ? "bg-emerald-400/12 text-emerald-300 ring-emerald-400/30"
-                : "bg-amber-400/12 text-amber-300 ring-amber-400/30",
+              "inline-flex shrink-0 rounded-full px-1.5 py-0.5 text-[0.625rem] font-medium",
+              previewMatch === "constant"
+                ? "bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/30"
+                : "bg-emerald-400/15 text-emerald-300 ring-1 ring-emerald-400/30",
             )}
-            title={
-              previewMatch === "matched"
-                ? "This entry's keys match the keyword-test text."
-                : "This entry is constant and would activate regardless of text."
-            }
           >
-            <Sparkles size="0.625rem" />
-            {previewMatch === "matched" ? "Would activate" : "Always active"}
+            {previewMatch === "constant" ? "Always active" : "Would activate"}
           </span>
         )}
-        <input
-          value={localName}
-          onChange={(e) => setLocalName(e.target.value)}
-          onBlur={handleNameCommit}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              (e.currentTarget as HTMLInputElement).blur();
-            }
-          }}
-          onClick={(e) => e.stopPropagation()}
-          placeholder="Untitled entry"
-          className="min-w-[4rem] flex-1 truncate rounded bg-transparent px-1 text-sm font-medium outline-none transition-colors hover:bg-[var(--accent)]/40 focus:bg-[var(--accent)]/40 focus:ring-1 focus:ring-[var(--ring)] sm:min-w-[7rem]"
-        />
 
-        <button
-          type="button"
-          className={cn(
-            "relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[0.625rem] ring-1 transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--ring)]",
-            isVectorExcluded
-              ? "bg-rose-400/10 text-rose-400 ring-rose-400/20"
-              : isVectorized
-                ? "bg-emerald-400/10 text-emerald-400 ring-emerald-400/20"
-                : "bg-[var(--background)]/55 text-[var(--muted-foreground)] ring-[var(--border)] hover:text-[var(--foreground)]",
-          )}
-          title={vectorStatusTitle}
-          aria-label={vectorStatusTitle}
-          onMouseEnter={() => setShowVectorStatus(true)}
-          onMouseLeave={() => setShowVectorStatus(false)}
-          onFocus={() => setShowVectorStatus(true)}
-          onBlur={() => setShowVectorStatus(false)}
-          onClick={(e) => {
-            e.stopPropagation();
-            setShowVectorStatus(true);
-          }}
-        >
-          {isVectorExcluded ? (
-            <Ban size="0.75rem" />
-          ) : isVectorized ? (
-            <CheckCircle2 size="0.75rem" />
-          ) : (
-            <CircleDashed size="0.75rem" />
-          )}
-          {showVectorStatus && (
-            <span className="pointer-events-none absolute left-1/2 top-full z-20 mt-1 -translate-x-1/2 whitespace-nowrap rounded-md bg-[var(--popover)] px-2 py-1 text-[0.625rem] font-medium text-[var(--popover-foreground)] shadow-lg ring-1 ring-[var(--border)]">
-              {vectorStatusLabel}
-            </span>
-          )}
-        </button>
-
-        <div ref={mobileControlsRef} className="relative shrink-0 md:hidden" onClick={(e) => e.stopPropagation()}>
+        <div ref={vectorTipRef} className="relative shrink-0" onMouseLeave={() => setVectorTipOpen(false)}>
           <button
             type="button"
-            aria-label="Entry quick controls"
-            aria-expanded={showMobileControls}
-            title="Entry quick controls"
-            onClick={() => setShowMobileControls((current) => !current)}
-            className={cn(
-              "flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]",
-              showMobileControls && "bg-[var(--accent)] text-[var(--foreground)]",
-            )}
+            aria-label={vectorStatus.label}
+            aria-expanded={vectorTipOpen}
+            onMouseEnter={() => {
+              if (!vectorTipOpen) vectorOpenedPassivelyRef.current = true;
+              setVectorTipOpen(true);
+            }}
+            onFocus={() => {
+              if (!vectorTipOpen) vectorOpenedPassivelyRef.current = true;
+              setVectorTipOpen(true);
+            }}
+            onBlur={() => setVectorTipOpen(false)}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (vectorOpenedPassivelyRef.current) {
+                vectorOpenedPassivelyRef.current = false;
+                setVectorTipOpen(true);
+                return;
+              }
+              setVectorTipOpen((open) => !open);
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--accent)]"
           >
-            <MoreHorizontal size="0.875rem" />
+            {vectorStatus.kind === "excluded" ? (
+              <Ban size="0.75rem" className="text-[var(--muted-foreground)]" />
+            ) : vectorStatus.kind === "vectorized" ? (
+              <CheckCircle2 size="0.75rem" className="text-emerald-400" />
+            ) : (
+              <CircleDashed size="0.75rem" className="text-[var(--muted-foreground)]/70" />
+            )}
           </button>
-
-          {showMobileControls && (
-            <div className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] space-y-2 rounded-xl border border-[var(--border)] bg-[var(--popover)] p-3 text-[var(--popover-foreground)] shadow-xl">
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] pb-2">
-                <p className="text-[0.6875rem] font-semibold">Entry controls</p>
-                <button
-                  type="button"
-                  onClick={() => setShowMobileControls(false)}
-                  className="rounded px-1.5 py-0.5 text-[0.625rem] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-                >
-                  Done
-                </button>
-              </div>
-
-              <MobileSelect
-                label="Position"
-                value={String(localPosition)}
-                onChange={(v) => {
-                  const n = Number(v);
-                  setLocalPosition(n);
-                  patch({ position: n });
-                }}
-                options={[
-                  { value: "0", label: "Before chat" },
-                  { value: "1", label: "After chat" },
-                  { value: "2", label: "@ Depth" },
-                ]}
-              />
-              {showDepthInput && (
-                <MobileNumber
-                  label="Depth"
-                  value={localDepth}
-                  onCommit={(n) => {
-                    setLocalDepth(n);
-                    patch({ depth: n });
-                  }}
-                  min={0}
-                  max={9999}
-                />
-              )}
-              <MobileNumber
-                label="Order"
-                value={localOrder}
-                onCommit={(n) => {
-                  setLocalOrder(n);
-                  patch({ order: n });
-                }}
-              />
-              <MobileNumber
-                label="Probability"
-                value={localProbability}
-                onCommit={(n) => {
-                  const clamped = Math.max(0, Math.min(100, n));
-                  setLocalProbability(clamped);
-                  patch({ probability: clamped === 100 ? null : clamped });
-                }}
-                min={0}
-                max={100}
-                suffix="%"
-              />
-              {folders.length > 0 && (
-                <MobileSelect
-                  label="Folder"
-                  value={entry.folderId ?? ""}
-                  onChange={(v) => patch({ folderId: v === "" ? null : v })}
-                  options={[{ value: "", label: "(none)" }, ...folders.map((f) => ({ value: f.id, label: f.name }))]}
-                />
-              )}
+          {vectorTipOpen && (
+            <div
+              role="tooltip"
+              className="absolute right-0 top-full z-30 mt-1 w-52 max-w-[calc(100vw-2rem)] rounded-lg border border-[var(--border)] bg-[var(--popover)] px-2.5 py-2 text-[0.6875rem] text-[var(--popover-foreground)] shadow-xl"
+            >
+              <p className="font-medium">{vectorStatus.label}</p>
+              <p className="mt-0.5 text-[var(--muted-foreground)]">{vectorStatus.detail}</p>
             </div>
           )}
         </div>
 
-        {/* Lock badge (display-only on the row; toggled inside the drawer) */}
+        <div ref={mobileControlsRef} className="relative shrink-0 md:hidden">
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              setMobileControlsOpen((open) => !open);
+            }}
+            aria-label="Entry quick settings"
+            aria-expanded={mobileControlsOpen}
+            className={cn(
+              "flex h-7 w-7 items-center justify-center rounded-md transition-colors",
+              mobileControlsOpen
+                ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30"
+                : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+            )}
+          >
+            <SlidersHorizontal size="0.8125rem" />
+          </button>
+          {mobileControlsOpen && (
+            <div
+              onClick={(event) => event.stopPropagation()}
+              className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border)] bg-[var(--popover)] p-3 shadow-xl"
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="col-span-2">
+                  <MobileSelect
+                    label="Position"
+                    value={String(localPosition)}
+                    onChange={handlePositionChange}
+                    options={MOBILE_POSITION_OPTIONS}
+                  />
+                </div>
+                {localPosition === 2 && (
+                  <MobileNumber label="Depth" value={localDepth} onCommit={handleDepthCommit} min={0} />
+                )}
+                <MobileNumber label="Order" value={localOrder} onCommit={handleOrderCommit} />
+                <MobileNumber
+                  label="Probability"
+                  value={localProbability}
+                  onCommit={handleProbabilityCommit}
+                  min={0}
+                  max={100}
+                  suffix="%"
+                />
+                {folders.length > 0 && (
+                  <div className="col-span-2">
+                    <MobileSelect
+                      label="Folder"
+                      value={localFolderId ?? ""}
+                      onChange={handleFolderChange}
+                      options={folderOptions}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
         {entry.locked && (
           <span
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-400/15 text-sky-400 ring-1 ring-sky-400/20"
-            title="Locked entry"
-            aria-label="Locked entry"
+            className="flex h-6 w-5 shrink-0 items-center justify-center text-amber-400"
+            title="Locked against automatic edits"
           >
             <Lock size="0.75rem" />
           </span>
         )}
 
-        {/* ── Inline editable controls cluster ── */}
-        {/* Hidden on very narrow viewports to keep the row from overflowing.
-            Users on mobile can expand the drawer to access them. */}
-        <div className="hidden shrink-0 items-center gap-0.5 md:flex" onClick={(e) => e.stopPropagation()}>
+        <div className="hidden shrink-0 items-center gap-1 md:flex">
           <CompactSelect
             value={String(localPosition)}
-            onChange={(v) => {
-              const n = Number(v);
-              setLocalPosition(n);
-              patch({ position: n });
-            }}
-            title="Position in the prompt: Before Chat, After Chat, or @ Depth (injected into chat history)."
-            options={[
-              { value: "0", label: "↑Char" },
-              { value: "1", label: "↓Char" },
-              { value: "2", label: "@Depth" },
-            ]}
-            className="w-[4.35rem]"
+            onChange={handlePositionChange}
+            options={DESKTOP_POSITION_OPTIONS}
+            title="Injection position"
           />
-          {showDepthInput && (
+          {localPosition === 2 && (
             <CompactNumber
               value={localDepth}
-              onCommit={(n) => {
-                setLocalDepth(n);
-                patch({ depth: n });
-              }}
-              title="Depth (messages back from the latest) where this entry is injected."
-              ariaLabel="Depth"
-              prefix="d"
+              onCommit={handleDepthCommit}
+              title="Injection depth"
+              ariaLabel="Injection depth"
+              prefix="@"
               min={0}
-              max={9999}
             />
           )}
           <CompactNumber
             value={localOrder}
-            onCommit={(n) => {
-              setLocalOrder(n);
-              patch({ order: n });
-            }}
-            title="Insertion order when multiple entries activate (lower = earlier in prompt)."
-            ariaLabel="Order"
-            prefix="ord"
+            onCommit={handleOrderCommit}
+            title="Insertion order"
+            ariaLabel="Insertion order"
+            prefix="#"
           />
           <CompactNumber
             value={localProbability}
-            onCommit={(n) => {
-              const clamped = Math.max(0, Math.min(100, n));
-              setLocalProbability(clamped);
-              // null = always-fire is the schema default. Save 100 as null
-              // for parity with how new entries are created.
-              patch({ probability: clamped === 100 ? null : clamped });
-            }}
-            title="Trigger probability (0–100%). 100% always fires when keys match."
-            ariaLabel="Trigger probability"
-            prefix="p"
+            onCommit={handleProbabilityCommit}
+            title="Activation probability (0–100%)"
+            ariaLabel="Activation probability"
             suffix="%"
             min={0}
             max={100}
           />
           {folders.length > 0 && (
             <CompactSelect
-              value={entry.folderId ?? ""}
-              onChange={(v) => patch({ folderId: v === "" ? null : v })}
-              title="Move this entry to a different folder. (none) = root level."
-              options={[{ value: "", label: "(none)" }, ...folders.map((f) => ({ value: f.id, label: f.name }))]}
-              className="w-[5.5rem] sm:w-[6.25rem]"
+              value={localFolderId ?? ""}
+              onChange={handleFolderChange}
+              options={folderOptions}
+              title="Folder"
+              className="max-w-[7.5rem]"
             />
           )}
         </div>
 
-        {/* Token estimate (compact) */}
         <span
-          className="hidden shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] text-[var(--muted-foreground)] lg:inline-flex"
-          title={`~${estimateTokens(entry.content).toLocaleString()} tokens (estimated)`}
+          className="hidden shrink-0 items-center rounded-md bg-[var(--background)]/60 px-1.5 py-0.5 text-[0.625rem] tabular-nums text-[var(--muted-foreground)] lg:inline-flex"
+          title={`Estimated ${tokenEstimate.toLocaleString()} tokens`}
         >
-          <Hash size="0.5625rem" />
-          {estimateTokens(entry.content).toLocaleString()}
+          ~{tokenEstimate}t
         </span>
 
-        {/* Duplicate button (visible on hover, always on mobile) */}
         <button
           type="button"
-          aria-label="Duplicate entry"
-          title="Duplicate entry"
           onClick={handleDuplicate}
           disabled={duplicateEntry.isPending}
-          className="shrink-0 rounded p-1 text-[var(--muted-foreground)] opacity-0 transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] group-hover:opacity-100 disabled:opacity-40 max-md:opacity-100"
+          aria-label={`Duplicate ${entry.name}`}
+          title="Duplicate entry"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] opacity-0 transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 disabled:opacity-40 max-md:opacity-100"
         >
           <Copy size="0.75rem" />
         </button>
 
-        {/* Delete button (visible on hover, always on mobile) */}
         <button
           type="button"
-          aria-label="Delete entry"
-          onClick={handleDelete}
-          className="shrink-0 rounded p-1 opacity-0 transition-all hover:bg-[var(--destructive)]/15 group-hover:opacity-100 max-md:opacity-100"
+          onClick={() => void handleDelete()}
+          disabled={deleteEntry.isPending}
+          aria-label={`Delete ${entry.name}`}
+          title="Delete entry"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] opacity-0 transition-all hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)] focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 disabled:opacity-40 max-md:opacity-100"
         >
-          <Trash2 size="0.75rem" className="text-[var(--destructive)]" />
+          <Trash2 size="0.75rem" />
         </button>
       </div>
 
-      {/* ── Expanded drawer ── */}
       {isExpanded && (
         <LorebookEntryDrawer
           entry={entry}

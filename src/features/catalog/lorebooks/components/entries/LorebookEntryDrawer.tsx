@@ -1,158 +1,223 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { FileText, Hash, Key, Settings2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent } from "react";
+import {
+  AlignLeft,
+  ChevronRight,
+  Clock,
+  FileText,
+  Filter,
+  Key,
+  KeyRound,
+  Layers,
+  Loader2,
+  MessageSquare,
+  Sliders,
+} from "lucide-react";
 import type {
   LorebookEntry,
   LorebookFilterMode,
   LorebookMatchingSource,
+  LorebookRole,
   SelectiveLogic,
 } from "../../../../../engine/contracts/types/lorebook";
-import { cn } from "../../../../../shared/lib/utils";
 import { registerAppCloseGuard } from "../../../../../shared/lib/app-close-guard";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { cn } from "../../../../../shared/lib/utils";
 import { useUpdateLorebookEntry } from "../../hooks/use-lorebooks";
 import {
+  estimateTokens,
   ExpandableTextarea,
   FieldGroup,
   KeysEditor,
   NumberField,
   ToggleButton,
-  estimateTokens,
 } from "../shared/LorebookFormFields";
-import { deriveStatus, STATUS_DESCRIPTION, STATUS_DOT_CLASS } from "./lorebook-entry-row-status";
+import { deriveStatus, STATUS_DESCRIPTION, STATUS_DOT_CLASS, STATUS_LABEL } from "./lorebook-entry-row-status";
 
-const ENTRY_AUTOSAVE_DELAY_MS = 850;
+type NormalizedSelectiveLogic = Exclude<SelectiveLogic, "or">;
 
-const FILTER_MODE_LABEL: Record<LorebookFilterMode, string> = {
-  any: "Any",
-  include: "Only",
-  exclude: "Exclude",
+type DrawerDraft = {
+  description: string;
+  keys: string[];
+  secondaryKeys: string[];
+  selectiveLogic: NormalizedSelectiveLogic;
+  characterFilterMode: LorebookFilterMode;
+  characterFilterIds: string[];
+  characterTagFilterMode: LorebookFilterMode;
+  characterTagFilters: string[];
+  generationTriggerFilterMode: LorebookFilterMode;
+  generationTriggerFilters: string[];
+  additionalMatchingSources: LorebookMatchingSource[];
+  content: string;
+  matchWholeWords: boolean;
+  caseSensitive: boolean;
+  locked: boolean;
+  preventRecursion: boolean;
+  excludeRecursion: boolean;
+  delayUntilRecursion: boolean;
+  excludeFromVectorization: boolean;
+  role: LorebookRole;
+  sticky: number;
+  cooldown: number;
+  delay: number;
+  ephemeral: number;
+  group: string;
+  groupWeight: number;
+  groupOverride: boolean;
+  useGroupScoring: boolean;
+  tag: string;
 };
 
-const MATCHING_SOURCE_OPTIONS: Array<{ value: LorebookMatchingSource; label: string }> = [
-  { value: "character_name", label: "Character name" },
-  { value: "character_description", label: "Character description" },
-  { value: "character_personality", label: "Personality" },
-  { value: "character_scenario", label: "Scenario" },
-  { value: "character_tags", label: "Character tags" },
-  { value: "persona_description", label: "Persona description" },
-  { value: "persona_tags", label: "Persona tags" },
-];
+const AUTOSAVE_DEBOUNCE_MS = 850;
 
-const SELECTIVE_LOGIC_OPTIONS: Array<{ value: SelectiveLogic; label: string }> = [
+const SELECTIVE_LOGIC_OPTIONS: ReadonlyArray<{ value: NormalizedSelectiveLogic; label: string }> = [
   { value: "and", label: "AND ANY" },
   { value: "and_all", label: "AND ALL" },
   { value: "not", label: "NOT ANY" },
   { value: "not_all", label: "NOT ALL" },
 ];
 
-const GENERATION_TRIGGER_OPTIONS: Array<{ value: string; label: string }> = [
+const FILTER_MODE_OPTIONS: ReadonlyArray<{ value: LorebookFilterMode; label: string }> = [
+  { value: "any", label: "Any" },
+  { value: "include", label: "Include" },
+  { value: "exclude", label: "Exclude" },
+];
+
+const GENERATION_TRIGGER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "conversation", label: "Conversation" },
   { value: "roleplay", label: "Roleplay" },
-  { value: "chat", label: "Chat reply" },
+  { value: "chat", label: "Chat" },
   { value: "continue", label: "Continue" },
   { value: "autonomous", label: "Autonomous" },
   { value: "swipe", label: "Swipe" },
   { value: "impersonate", label: "Impersonate" },
-  { value: "prompt_preview", label: "Prompt preview" },
-  { value: "test_scan", label: "Test scan" },
+  { value: "prompt_preview", label: "Prompt Preview" },
+  { value: "test_scan", label: "Test Scan" },
   { value: "lorebook_assistant", label: "Lorebook Assistant" },
 ];
 
-function toggleStringValue(values: string[] | undefined, value: string) {
-  const current = values ?? [];
-  return current.includes(value) ? current.filter((item) => item !== value) : [...current, value];
+const ADDITIONAL_MATCHING_SOURCE_OPTIONS: ReadonlyArray<{ value: LorebookMatchingSource; label: string }> = [
+  { value: "character_name", label: "Character Name" },
+  { value: "character_description", label: "Character Description" },
+  { value: "character_personality", label: "Character Personality" },
+  { value: "character_scenario", label: "Character Scenario" },
+  { value: "character_tags", label: "Character Tags" },
+  { value: "persona_description", label: "Persona Description" },
+  { value: "persona_tags", label: "Persona Tags" },
+];
+
+const ROLE_OPTIONS: ReadonlyArray<{ value: LorebookRole; label: string }> = [
+  { value: "system", label: "System" },
+  { value: "user", label: "User" },
+  { value: "assistant", label: "Assistant" },
+];
+
+function normalizeSelectiveLogic(logic: SelectiveLogic | undefined): NormalizedSelectiveLogic {
+  if (!logic || logic === "or") return "and";
+  return logic;
 }
 
-function buildEntrySavePayload(form: Partial<LorebookEntry>) {
+function createDraftFromEntry(entry: LorebookEntry): DrawerDraft {
   return {
-    content: form.content,
-    description: form.description,
-    keys: form.keys,
-    secondaryKeys: form.secondaryKeys,
-    selectiveLogic: form.selectiveLogic,
-    matchWholeWords: form.matchWholeWords,
-    caseSensitive: form.caseSensitive,
-    characterFilterMode: form.characterFilterMode,
-    characterFilterIds: form.characterFilterIds,
-    characterTagFilterMode: form.characterTagFilterMode,
-    characterTagFilters: form.characterTagFilters,
-    generationTriggerFilterMode: form.generationTriggerFilterMode,
-    generationTriggerFilters: form.generationTriggerFilters,
-    additionalMatchingSources: form.additionalMatchingSources,
-    role: form.role,
-    sticky: form.sticky,
-    cooldown: form.cooldown,
-    delay: form.delay,
-    ephemeral: form.ephemeral,
-    group: form.group,
-    groupWeight: form.groupWeight,
-    groupOverride: form.groupOverride,
-    useGroupScoring: form.useGroupScoring,
-    tag: form.tag,
-    locked: form.locked,
-    preventRecursion: form.preventRecursion,
-    excludeRecursion: form.excludeRecursion,
-    delayUntilRecursion: form.delayUntilRecursion,
-    excludeFromVectorization: form.excludeFromVectorization,
+    description: entry.description ?? "",
+    keys: entry.keys ?? [],
+    secondaryKeys: entry.secondaryKeys ?? [],
+    selectiveLogic: normalizeSelectiveLogic(entry.selectiveLogic),
+    characterFilterMode: entry.characterFilterMode ?? "any",
+    characterFilterIds: entry.characterFilterIds ?? [],
+    characterTagFilterMode: entry.characterTagFilterMode ?? "any",
+    characterTagFilters: entry.characterTagFilters ?? [],
+    generationTriggerFilterMode: entry.generationTriggerFilterMode ?? "any",
+    generationTriggerFilters: entry.generationTriggerFilters ?? [],
+    additionalMatchingSources: entry.additionalMatchingSources ?? [],
+    content: entry.content ?? "",
+    matchWholeWords: Boolean(entry.matchWholeWords),
+    caseSensitive: Boolean(entry.caseSensitive),
+    locked: Boolean(entry.locked),
+    preventRecursion: Boolean(entry.preventRecursion),
+    excludeRecursion: Boolean(entry.excludeRecursion),
+    delayUntilRecursion: Boolean(entry.delayUntilRecursion),
+    excludeFromVectorization: Boolean(entry.excludeFromVectorization),
+    role: entry.role ?? "system",
+    sticky: entry.sticky ?? 0,
+    cooldown: entry.cooldown ?? 0,
+    delay: entry.delay ?? 0,
+    ephemeral: entry.ephemeral ?? 0,
+    group: entry.group ?? "",
+    groupWeight: entry.groupWeight ?? 100,
+    groupOverride: Boolean(entry.groupOverride),
+    useGroupScoring: Boolean(entry.useGroupScoring),
+    tag: entry.tag ?? "",
   };
 }
 
-function FilterModeSelect({
+function draftToUpdatePayload(draft: DrawerDraft) {
+  return {
+    description: draft.description,
+    keys: draft.keys,
+    secondaryKeys: draft.secondaryKeys,
+    selectiveLogic: draft.selectiveLogic,
+    characterFilterMode: draft.characterFilterMode,
+    characterFilterIds: draft.characterFilterIds,
+    characterTagFilterMode: draft.characterTagFilterMode,
+    characterTagFilters: draft.characterTagFilters,
+    generationTriggerFilterMode: draft.generationTriggerFilterMode,
+    generationTriggerFilters: draft.generationTriggerFilters,
+    additionalMatchingSources: draft.additionalMatchingSources,
+    content: draft.content,
+    matchWholeWords: draft.matchWholeWords,
+    caseSensitive: draft.caseSensitive,
+    locked: draft.locked,
+    preventRecursion: draft.preventRecursion,
+    excludeRecursion: draft.excludeRecursion,
+    delayUntilRecursion: draft.delayUntilRecursion,
+    excludeFromVectorization: draft.excludeFromVectorization,
+    role: draft.role,
+    sticky: draft.sticky > 0 ? draft.sticky : null,
+    cooldown: draft.cooldown > 0 ? draft.cooldown : null,
+    delay: draft.delay > 0 ? draft.delay : null,
+    ephemeral: draft.ephemeral > 0 ? draft.ephemeral : null,
+    group: draft.group,
+    groupWeight: draft.groupWeight,
+    groupOverride: draft.groupOverride,
+    useGroupScoring: draft.useGroupScoring,
+    tag: draft.tag,
+  };
+}
+
+function toggleStringItem<T extends string>(items: T[], item: T): T[] {
+  return items.includes(item) ? items.filter((existing) => existing !== item) : [...items, item];
+}
+
+function FilterModeRow({
+  label,
   value,
   onChange,
 }: {
+  label: string;
   value: LorebookFilterMode;
   onChange: (value: LorebookFilterMode) => void;
 }) {
   return (
-    <select
-      value={value}
-      onChange={(e) => onChange(e.target.value as LorebookFilterMode)}
-      className="h-7 rounded-lg bg-[var(--secondary)] px-2 text-[0.6875rem] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-    >
-      {(["any", "include", "exclude"] as LorebookFilterMode[]).map((mode) => (
-        <option key={mode} value={mode}>
-          {FILTER_MODE_LABEL[mode]}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-function FilterPills({
-  values,
-  selected,
-  onChange,
-  emptyLabel,
-}: {
-  values: Array<{ value: string; label: string }>;
-  selected: string[];
-  onChange: (next: string[]) => void;
-  emptyLabel: string;
-}) {
-  if (values.length === 0) {
-    return <p className="text-[0.625rem] text-[var(--muted-foreground)]">{emptyLabel}</p>;
-  }
-
-  return (
-    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto pr-1">
-      {values.map((item) => {
-        const active = selected.includes(item.value);
-        return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">{label}</span>
+      <div className="inline-flex rounded-lg bg-[var(--secondary)] p-0.5 ring-1 ring-[var(--border)]">
+        {FILTER_MODE_OPTIONS.map((option) => (
           <button
-            key={item.value}
+            key={option.value}
             type="button"
-            onClick={() => onChange(toggleStringValue(selected, item.value))}
+            onClick={() => onChange(option.value)}
+            aria-pressed={value === option.value}
             className={cn(
-              "rounded-full px-2 py-0.5 text-[0.625rem] ring-1 transition-colors",
-              active
-                ? "bg-amber-400/15 text-amber-300 ring-amber-400/30"
-                : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)] hover:text-[var(--foreground)]",
+              "rounded-md px-2 py-0.5 text-[0.625rem] font-medium transition-colors",
+              value === option.value
+                ? "bg-amber-400/20 text-amber-400"
+                : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
             )}
           >
-            {item.label}
+            {option.label}
           </button>
-        );
-      })}
+        ))}
+      </div>
     </div>
   );
 }
@@ -168,462 +233,645 @@ export function LorebookEntryDrawer({
   characters: Array<{ id: string; name: string; tags: string[] }>;
   characterTags: string[];
 }) {
-  const { mutate: mutateEntry, mutateAsync: mutateEntryAsync } = useUpdateLorebookEntry();
-  const [form, setForm] = useState<Partial<LorebookEntry>>(() => ({ ...entry }));
+  const updateEntry = useUpdateLorebookEntry();
+  const updateEntryRef = useRef(updateEntry);
+  updateEntryRef.current = updateEntry;
+
+  const [draft, setDraft] = useState<DrawerDraft>(() => createDraftFromEntry(entry));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState(false);
-  const loadedEntryIdRef = useRef(entry.id);
-  const formRef = useRef<Partial<LorebookEntry>>({ ...entry });
-  // "or" is the older spelling of AND ANY.
-  const selectedLogic: SelectiveLogic = form.selectiveLogic === "or" ? "and" : (form.selectiveLogic ?? "and");
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const draftRef = useRef<DrawerDraft>(draft);
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
-  const changeVersionRef = useRef(0);
-  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
-  const saveNowRef = useRef<() => Promise<void>>(async () => {});
-  const savePromiseRef = useRef<Promise<void> | null>(null);
-  const drawerStatus = deriveStatus(entry);
+  const debounceTimerRef = useRef<number | null>(null);
+  const saveVersionRef = useRef(0);
+  const inFlightSaveRef = useRef<Promise<void> | null>(null);
+  const activeTargetRef = useRef({ lorebookId, entryId: entry.id });
 
-  const clearAutosaveTimer = useCallback(() => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
+  const clearDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
     }
   }, []);
 
-  const queueAutosave = useCallback(
-    (delay = ENTRY_AUTOSAVE_DELAY_MS) => {
-      clearAutosaveTimer();
-      autosaveTimerRef.current = setTimeout(() => {
-        void saveNowRef.current();
-      }, delay);
-    },
-    [clearAutosaveTimer],
-  );
-
-  const saveNow = useCallback(async () => {
-    clearAutosaveTimer();
-    if (!dirtyRef.current) return;
-    if (savePromiseRef.current) {
-      await savePromiseRef.current;
+  const flushSave = useCallback(async () => {
+    clearDebounce();
+    if (!dirtyRef.current) {
+      if (inFlightSaveRef.current) await inFlightSaveRef.current;
       return;
     }
 
-    savePromiseRef.current = (async () => {
-      const versionAtStart = changeVersionRef.current;
-      const entryIdAtStart = loadedEntryIdRef.current;
-      const snapshot = formRef.current;
-      savingRef.current = true;
-      if (mountedRef.current) {
-        setSaving(true);
-        setSaveError(false);
-      }
+    const version = saveVersionRef.current;
+    const target = activeTargetRef.current;
+    const payload = draftToUpdatePayload(draftRef.current);
 
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+
+    const run = (async () => {
       try {
-        await mutateEntryAsync({
-          lorebookId,
-          entryId: entryIdAtStart,
-          ...buildEntrySavePayload(snapshot),
+        await updateEntryRef.current.mutateAsync({
+          lorebookId: target.lorebookId,
+          entryId: target.entryId,
+          ...payload,
         });
-
-        if (!mountedRef.current) return;
-        if (changeVersionRef.current === versionAtStart) {
+        if (activeTargetRef.current.entryId === target.entryId && saveVersionRef.current === version) {
           dirtyRef.current = false;
           setDirty(false);
-        } else {
-          queueAutosave();
         }
-      } catch {
-        if (!mountedRef.current) return;
-        dirtyRef.current = true;
-        setDirty(true);
-        setSaveError(true);
+      } catch (error) {
+        if (activeTargetRef.current.entryId === target.entryId) {
+          setSaveError(toUserMessage(error, { fallback: "Couldn't save entry changes. Try again." }));
+        }
       } finally {
-        savingRef.current = false;
-        savePromiseRef.current = null;
-        if (mountedRef.current) setSaving(false);
+        if (activeTargetRef.current.entryId === target.entryId) {
+          savingRef.current = false;
+          setSaving(false);
+        }
       }
     })();
-    await savePromiseRef.current;
-  }, [clearAutosaveTimer, lorebookId, mutateEntryAsync, queueAutosave]);
 
+    inFlightSaveRef.current = run;
+    await run;
+    if (inFlightSaveRef.current === run) {
+      inFlightSaveRef.current = null;
+    }
+  }, [clearDebounce]);
+
+  const updateDraft = useCallback(
+    (patch: Partial<DrawerDraft>) => {
+      const next = { ...draftRef.current, ...patch };
+      draftRef.current = next;
+      setDraft(next);
+      saveVersionRef.current += 1;
+      dirtyRef.current = true;
+      setDirty(true);
+      setSaveError(null);
+
+      clearDebounce();
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        void flushSave();
+      }, AUTOSAVE_DEBOUNCE_MS);
+    },
+    [clearDebounce, flushSave],
+  );
+
+  // Flush pending edits when switching to another entry, then reset local draft.
   useEffect(() => {
-    saveNowRef.current = saveNow;
-  }, [saveNow]);
+    const prev = activeTargetRef.current;
+    if (prev.entryId !== entry.id || prev.lorebookId !== lorebookId) {
+      clearDebounce();
+      if (dirtyRef.current) {
+        const snapshot = draftToUpdatePayload(draftRef.current);
+        updateEntryRef.current.mutate({
+          lorebookId: prev.lorebookId,
+          entryId: prev.entryId,
+          ...snapshot,
+        });
+      }
+      activeTargetRef.current = { lorebookId, entryId: entry.id };
+      const fresh = createDraftFromEntry(entry);
+      draftRef.current = fresh;
+      setDraft(fresh);
+      dirtyRef.current = false;
+      savingRef.current = false;
+      setDirty(false);
+      setSaving(false);
+      setSaveError(null);
+      return;
+    }
 
+    if (!dirtyRef.current && !savingRef.current) {
+      const synced = createDraftFromEntry(entry);
+      draftRef.current = synced;
+      setDraft(synced);
+    }
+  }, [entry, lorebookId, clearDebounce]);
+
+  // Flush any pending edits on unmount via fire-and-forget mutate.
+  useEffect(() => {
+    return () => {
+      clearDebounce();
+      if (dirtyRef.current) {
+        const target = activeTargetRef.current;
+        const snapshot = draftToUpdatePayload(draftRef.current);
+        dirtyRef.current = false;
+        updateEntryRef.current.mutate({
+          lorebookId: target.lorebookId,
+          entryId: target.entryId,
+          ...snapshot,
+        });
+      }
+    };
+  }, [clearDebounce]);
+
+  // Register app-close guard while the drawer is open.
   useEffect(() => {
     return registerAppCloseGuard({
       label: "Lorebook entry",
       hasPendingWork: () => dirtyRef.current || savingRef.current,
-      flush: () => saveNowRef.current(),
-      message: "A lorebook entry is still saving. Close anyway and discard unsaved entry edits?",
+      flush: flushSave,
     });
-  }, []);
+  }, [flushSave]);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      clearAutosaveTimer();
-      if (dirtyRef.current) {
-        mutateEntry({
-          lorebookId,
-          entryId: loadedEntryIdRef.current,
-          ...buildEntrySavePayload(formRef.current),
-        });
-      }
-    };
-  }, [clearAutosaveTimer, lorebookId, mutateEntry]);
+  const handleBlurCapture = (event: ReactFocusEvent<HTMLDivElement>) => {
+    const nextFocus = event.relatedTarget as Node | null;
+    if (nextFocus && drawerRef.current?.contains(nextFocus)) return;
+    if (dirtyRef.current) {
+      void flushSave();
+    }
+  };
 
-  useEffect(() => {
-    let cancelled = false;
+  const status = deriveStatus(entry);
+  const contentTokens = useMemo(() => estimateTokens(draft.content), [draft.content]);
 
-    const syncEntry = async () => {
-      const switched = loadedEntryIdRef.current !== entry.id;
-      if (switched && dirtyRef.current) {
-        await saveNowRef.current();
-        if (cancelled || dirtyRef.current) return;
-      }
+  const activeFilterCount = useMemo(() => {
+    let count = 0;
+    if (draft.characterFilterMode !== "any" && draft.characterFilterIds.length > 0) count += 1;
+    if (draft.characterTagFilterMode !== "any" && draft.characterTagFilters.length > 0) count += 1;
+    if (draft.generationTriggerFilterMode !== "any" && draft.generationTriggerFilters.length > 0) count += 1;
+    if (draft.additionalMatchingSources.length > 0) count += 1;
+    return count;
+  }, [
+    draft.characterFilterMode,
+    draft.characterFilterIds.length,
+    draft.characterTagFilterMode,
+    draft.characterTagFilters.length,
+    draft.generationTriggerFilterMode,
+    draft.generationTriggerFilters.length,
+    draft.additionalMatchingSources.length,
+  ]);
 
-      if (cancelled) return;
-      if (switched || (!dirtyRef.current && !savingRef.current)) {
-        const next = { ...entry };
-        formRef.current = next;
-        setForm(next);
-        dirtyRef.current = false;
-        setDirty(false);
-        setSaveError(false);
-        loadedEntryIdRef.current = entry.id;
-      }
-    };
-
-    void syncEntry();
-    return () => {
-      cancelled = true;
-    };
-  }, [entry]);
-
-  const update = useCallback(
-    (patch: Partial<LorebookEntry>) => {
-      changeVersionRef.current += 1;
-      dirtyRef.current = true;
-      setDirty(true);
-      setSaveError(false);
-      const next = { ...formRef.current, ...patch };
-      formRef.current = next;
-      setForm(next);
-      queueAutosave();
-    },
-    [queueAutosave],
+  const allCharacterTags = useMemo(
+    () => Array.from(new Set([...characterTags, ...draft.characterTagFilters])).sort((a, b) => a.localeCompare(b)),
+    [characterTags, draft.characterTagFilters],
   );
 
-  const flushAutosave = useCallback(() => {
-    void saveNowRef.current();
-  }, []);
+  const missingCharacterIds = useMemo(() => {
+    const known = new Set(characters.map((character) => character.id));
+    return draft.characterFilterIds.filter((id) => !known.has(id));
+  }, [characters, draft.characterFilterIds]);
 
   return (
     <div
-      className="space-y-4 border-t border-[var(--border)] px-3 py-3 sm:px-4"
-      onBlurCapture={(event) => {
-        const nextTarget = event.relatedTarget;
-        if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
-        flushAutosave();
-      }}
+      ref={drawerRef}
+      onBlurCapture={handleBlurCapture}
+      className="space-y-4 border-t border-[var(--border)] px-3 py-3.5 sm:px-4"
     >
-      <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/55 px-3 py-2 text-xs leading-relaxed text-[var(--muted-foreground)]">
-        <span className={cn("mt-1 h-2.5 w-2.5 shrink-0 rounded-full", STATUS_DOT_CLASS[drawerStatus])} />
-        <p>{STATUS_DESCRIPTION[drawerStatus]}</p>
+      {/* 1. Status banner */}
+      <div className="flex items-start gap-2 rounded-xl bg-[var(--background)]/70 px-3 py-2 text-[0.6875rem] ring-1 ring-[var(--border)]">
+        <span className={cn("mt-1 inline-block h-2.5 w-2.5 shrink-0", STATUS_DOT_CLASS[status])} />
+        <p className="min-w-0 leading-relaxed text-[var(--muted-foreground)]">
+          <span className="font-medium text-[var(--foreground)]">{STATUS_LABEL[status]}</span>
+          {" — "}
+          {STATUS_DESCRIPTION[status]}
+        </p>
       </div>
 
+      {/* 2. Description (Knowledge Router) */}
       <FieldGroup
         label="Description"
-        icon={FileText}
-        help="Brief summary of what this entry is about. Used by the Knowledge Router agent to decide whether to inject this entry — not sent to the main AI as content."
+        icon={AlignLeft}
+        help="Short summary used by the Knowledge Router to understand what this entry covers."
       >
         <textarea
-          value={form.description ?? ""}
-          onChange={(e) => update({ description: e.target.value })}
-          onBlur={flushAutosave}
           rows={2}
-          className="w-full resize-y rounded-lg bg-[var(--secondary)] px-2.5 py-2 text-sm ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-          placeholder="Brief summary of what this entry is about (used by Knowledge Router agent)."
+          value={draft.description}
+          onChange={(event) => updateDraft({ description: event.target.value })}
+          placeholder="Brief summary for the Knowledge Router…"
+          className="w-full min-w-0 resize-y rounded-xl bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
         />
       </FieldGroup>
 
+      {/* 3. Primary Keys */}
       <FieldGroup
         label="Primary Keys"
         icon={Key}
-        help="Keywords that trigger this entry. When any of these words appear in the chat, this entry's content is injected into the AI's context."
+        help="Keywords or phrases scanned in recent messages to activate this entry."
       >
-        <KeysEditor keys={form.keys ?? []} onChange={(keys) => update({ keys })} />
+        <KeysEditor keys={draft.keys} onChange={(keys) => updateDraft({ keys })} />
       </FieldGroup>
 
+      {/* 4. Secondary Keys & Selective Logic */}
       <FieldGroup
         label="Secondary Keys"
-        icon={Key}
-        help="Extra keywords checked after a primary key matches. AND ANY: at least one must appear. AND ALL: every one must appear. NOT ANY: none may appear. NOT ALL: at least one must be missing."
+        icon={KeyRound}
+        help="Optional second list of keywords combined with primary keys when Selective status is active."
       >
-        <KeysEditor keys={form.secondaryKeys ?? []} onChange={(keys) => update({ secondaryKeys: keys })} />
-        <div className="mt-2 flex items-center gap-3">
-          <label className="text-[0.6875rem] text-[var(--muted-foreground)]">Logic:</label>
-          {SELECTIVE_LOGIC_OPTIONS.map(({ value, label }) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={selectedLogic === value}
-              onClick={() => update({ selectiveLogic: value })}
-              className={cn(
-                "rounded-md px-2 py-0.5 text-[0.6875rem] font-medium transition-colors",
-                selectedLogic === value
-                  ? "bg-[var(--accent)] text-[var(--accent-foreground)]"
-                  : "text-[var(--muted-foreground)] hover:bg-[var(--secondary)]",
-              )}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="space-y-2">
+          <KeysEditor keys={draft.secondaryKeys} onChange={(secondaryKeys) => updateDraft({ secondaryKeys })} />
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            {SELECTIVE_LOGIC_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={draft.selectiveLogic === option.value}
+                onClick={() => updateDraft({ selectiveLogic: option.value })}
+                className={cn(
+                  "rounded-lg px-2 py-1.5 text-[0.625rem] font-medium transition-colors",
+                  draft.selectiveLogic === option.value
+                    ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/35"
+                    : "bg-[var(--background)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+                )}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
         </div>
       </FieldGroup>
 
-      <details className="rounded-lg border border-[var(--border)] bg-[var(--card)]/40 px-3 py-2">
-        <summary className="cursor-pointer text-xs font-medium text-[var(--foreground)]">
-          Context filters & matching sources
+      {/* 5. Collapsible Context filters & matching sources */}
+      <details className="group/details rounded-xl border border-[var(--border)] bg-[var(--background)]/50">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-xs font-medium select-none">
+          <span className="flex min-w-0 items-center gap-2">
+            <Filter size="0.8125rem" className="shrink-0 text-amber-400" />
+            <span className="truncate">Context filters & matching sources</span>
+            {activeFilterCount > 0 && (
+              <span className="shrink-0 rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-400 ring-1 ring-amber-400/30">
+                {activeFilterCount} active
+              </span>
+            )}
+          </span>
+          <ChevronRight
+            size="0.8125rem"
+            className="shrink-0 text-[var(--muted-foreground)] transition-transform group-open/details:rotate-90"
+          />
         </summary>
-        <div className="mt-3 space-y-3">
-          <div className="grid gap-3 lg:grid-cols-3">
-            <div className="space-y-2 rounded-lg bg-[var(--secondary)]/45 p-2 ring-1 ring-[var(--border)]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[0.6875rem] font-medium">Characters</span>
-                <FilterModeSelect
-                  value={form.characterFilterMode ?? "any"}
-                  onChange={(value) => update({ characterFilterMode: value })}
-                />
-              </div>
-              <FilterPills
-                values={characters.map((character) => ({ value: character.id, label: character.name }))}
-                selected={form.characterFilterIds ?? []}
-                onChange={(next) => update({ characterFilterIds: next })}
-                emptyLabel="No characters available."
-              />
-            </div>
 
-            <div className="space-y-2 rounded-lg bg-[var(--secondary)]/45 p-2 ring-1 ring-[var(--border)]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[0.6875rem] font-medium">Character tags</span>
-                <FilterModeSelect
-                  value={form.characterTagFilterMode ?? "any"}
-                  onChange={(value) => update({ characterTagFilterMode: value })}
-                />
+        <div className="space-y-4 border-t border-[var(--border)] px-3 py-3">
+          {/* Characters */}
+          <div className="space-y-2">
+            <FilterModeRow
+              label="Characters"
+              value={draft.characterFilterMode}
+              onChange={(characterFilterMode) => updateDraft({ characterFilterMode })}
+            />
+            {draft.characterFilterMode !== "any" && (
+              <div className="flex flex-wrap gap-1.5">
+                {characters.length === 0 && missingCharacterIds.length === 0 ? (
+                  <p className="text-[0.6875rem] italic text-[var(--muted-foreground)]">No characters available</p>
+                ) : (
+                  <>
+                    {characters.map((character) => {
+                      const active = draft.characterFilterIds.includes(character.id);
+                      return (
+                        <button
+                          key={character.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            updateDraft({
+                              characterFilterIds: toggleStringItem(draft.characterFilterIds, character.id),
+                            })
+                          }
+                          className={cn(
+                            "rounded-lg px-2 py-1 text-[0.6875rem] transition-colors",
+                            active
+                              ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/35"
+                              : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]",
+                          )}
+                        >
+                          {character.name}
+                        </button>
+                      );
+                    })}
+                    {missingCharacterIds.map((id) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={true}
+                        onClick={() =>
+                          updateDraft({
+                            characterFilterIds: draft.characterFilterIds.filter((existing) => existing !== id),
+                          })
+                        }
+                        className="rounded-lg bg-amber-400/15 px-2 py-1 text-[0.6875rem] text-amber-400 ring-1 ring-amber-400/35"
+                      >
+                        {id}
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
-              <FilterPills
-                values={characterTags.map((tag) => ({ value: tag, label: tag }))}
-                selected={form.characterTagFilters ?? []}
-                onChange={(next) => update({ characterTagFilters: next })}
-                emptyLabel="No character tags available."
-              />
-            </div>
-
-            <div className="space-y-2 rounded-lg bg-[var(--secondary)]/45 p-2 ring-1 ring-[var(--border)]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[0.6875rem] font-medium">Generation</span>
-                <FilterModeSelect
-                  value={form.generationTriggerFilterMode ?? "any"}
-                  onChange={(value) => update({ generationTriggerFilterMode: value })}
-                />
-              </div>
-              <FilterPills
-                values={GENERATION_TRIGGER_OPTIONS}
-                selected={form.generationTriggerFilters ?? []}
-                onChange={(next) => update({ generationTriggerFilters: next })}
-                emptyLabel="No trigger filters available."
-              />
-            </div>
+            )}
           </div>
 
-          <div className="space-y-2 rounded-lg bg-[var(--secondary)]/45 p-2 ring-1 ring-[var(--border)]">
-            <div>
-              <p className="text-[0.6875rem] font-medium">Additional matching sources</p>
-              <p className="text-[0.625rem] text-[var(--muted-foreground)]">
-                Optional card fields to scan for this entry&apos;s keywords in addition to recent chat.
-              </p>
-            </div>
-            <FilterPills
-              values={MATCHING_SOURCE_OPTIONS}
-              selected={form.additionalMatchingSources ?? []}
-              onChange={(next) => update({ additionalMatchingSources: next as LorebookMatchingSource[] })}
-              emptyLabel="No sources available."
+          {/* Character tags */}
+          <div className="space-y-2">
+            <FilterModeRow
+              label="Character tags"
+              value={draft.characterTagFilterMode}
+              onChange={(characterTagFilterMode) => updateDraft({ characterTagFilterMode })}
             />
+            {draft.characterTagFilterMode !== "any" && (
+              <div className="flex flex-wrap gap-1.5">
+                {allCharacterTags.length === 0 ? (
+                  <p className="text-[0.6875rem] italic text-[var(--muted-foreground)]">No character tags available</p>
+                ) : (
+                  allCharacterTags.map((tag) => {
+                    const active = draft.characterTagFilters.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          updateDraft({
+                            characterTagFilters: toggleStringItem(draft.characterTagFilters, tag),
+                          })
+                        }
+                        className={cn(
+                          "rounded-lg px-2 py-1 text-[0.6875rem] transition-colors",
+                          active
+                            ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/35"
+                            : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]",
+                        )}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Generation triggers */}
+          <div className="space-y-2">
+            <FilterModeRow
+              label="Generation"
+              value={draft.generationTriggerFilterMode}
+              onChange={(generationTriggerFilterMode) => updateDraft({ generationTriggerFilterMode })}
+            />
+            {draft.generationTriggerFilterMode !== "any" && (
+              <div className="flex flex-wrap gap-1.5">
+                {GENERATION_TRIGGER_OPTIONS.map((trigger) => {
+                  const active = draft.generationTriggerFilters.includes(trigger.value);
+                  return (
+                    <button
+                      key={trigger.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        updateDraft({
+                          generationTriggerFilters: toggleStringItem(draft.generationTriggerFilters, trigger.value),
+                        })
+                      }
+                      className={cn(
+                        "rounded-lg px-2 py-1 text-[0.6875rem] transition-colors",
+                        active
+                          ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/35"
+                          : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]",
+                      )}
+                    >
+                      {trigger.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Additional matching sources */}
+          <div className="space-y-2">
+            <span className="block text-[0.6875rem] font-medium text-[var(--foreground)]">
+              Additional matching sources
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {ADDITIONAL_MATCHING_SOURCE_OPTIONS.map((source) => {
+                const active = draft.additionalMatchingSources.includes(source.value);
+                return (
+                  <button
+                    key={source.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      updateDraft({
+                        additionalMatchingSources: toggleStringItem(draft.additionalMatchingSources, source.value),
+                      })
+                    }
+                    className={cn(
+                      "rounded-lg px-2 py-1 text-[0.6875rem] transition-colors",
+                      active
+                        ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/35"
+                        : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]",
+                    )}
+                  >
+                    {source.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </details>
 
-      <FieldGroup
-        label="Content"
-        icon={FileText}
-        help="The text that gets injected into the AI's context when this entry activates. Write it as you'd want the AI to know it."
-      >
-        <ExpandableTextarea
-          value={form.content ?? ""}
-          onChange={(v) => update({ content: v })}
-          onBlur={flushAutosave}
-          onCommit={flushAutosave}
-          rows={5}
-          placeholder="The content that will be injected into the prompt when this entry activates…"
-          title="Edit Content"
-        />
-        <p className="mt-1 flex items-center gap-1 text-[0.625rem] text-[var(--muted-foreground)]">
-          <Hash size="0.5625rem" />~{estimateTokens(form.content ?? "").toLocaleString()} tokens
-        </p>
+      {/* 6. Content + token estimate */}
+      <FieldGroup label="Content" icon={FileText} help="Text injected into the prompt whenever this entry activates.">
+        <div className="space-y-1">
+          <ExpandableTextarea
+            value={draft.content}
+            onChange={(content) => updateDraft({ content })}
+            onCommit={(content) => {
+              updateDraft({ content });
+              void flushSave();
+            }}
+            rows={5}
+            placeholder="Write the lore or instructions to inject…"
+            title={`Edit "${entry.name}"`}
+          />
+          <div className="flex justify-end text-[0.6875rem] tabular-nums text-[var(--muted-foreground)]">
+            ~{contentTokens.toLocaleString()} {contentTokens === 1 ? "token" : "tokens"}
+          </div>
+        </div>
       </FieldGroup>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <ToggleButton
-          label="Whole Words"
-          value={form.matchWholeWords ?? false}
-          onChange={(v) => update({ matchWholeWords: v })}
-        />
-        <ToggleButton
-          label="Case Sensitive"
-          value={form.caseSensitive ?? false}
-          onChange={(v) => update({ caseSensitive: v })}
-        />
-        <ToggleButton
-          label="Locked"
-          value={form.locked ?? false}
-          onChange={(v) => update({ locked: v })}
-          tooltip="Prevents the Lorebook Keeper agent from modifying this entry."
-        />
-        <ToggleButton
-          label="No Recursion"
-          value={form.preventRecursion ?? false}
-          onChange={(v) => update({ preventRecursion: v })}
-          tooltip="When enabled, this entry's content won't trigger additional entries during recursive scanning."
-        />
-        <ToggleButton
-          label="Non-recursable"
-          value={form.excludeRecursion ?? false}
-          onChange={(v) => update({ excludeRecursion: v })}
-          tooltip="When enabled, other entries' content can't trigger this entry during recursive scanning. Only the chat can."
-        />
-        <ToggleButton
-          label="Delay to Recursion"
-          value={form.delayUntilRecursion ?? false}
-          onChange={(v) => update({ delayUntilRecursion: v })}
-          tooltip="When enabled, this entry can only trigger during recursive scanning, after another entry has fired."
-        />
-        <ToggleButton
-          label="No Vector"
-          value={form.excludeFromVectorization ?? false}
-          onChange={(v) => update({ excludeFromVectorization: v })}
-          tooltip="When enabled, bulk vectorization skips this entry and removes any stored embedding."
-        />
-      </div>
+      {/* 7. 7 feature toggles */}
+      <FieldGroup label="Behavior" icon={Sliders}>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <ToggleButton
+            label="Whole Words"
+            value={draft.matchWholeWords}
+            onChange={(matchWholeWords) => updateDraft({ matchWholeWords })}
+            tooltip="Only trigger on complete words rather than substrings inside longer words."
+          />
+          <ToggleButton
+            label="Case Sensitive"
+            value={draft.caseSensitive}
+            onChange={(caseSensitive) => updateDraft({ caseSensitive })}
+            tooltip="Require keyword capitalization to match exactly."
+          />
+          <ToggleButton
+            label="Locked"
+            value={draft.locked}
+            onChange={(locked) => updateDraft({ locked })}
+            tooltip="Prevent automated assistants from modifying or overwriting this entry."
+          />
+          <ToggleButton
+            label="No Recursion"
+            value={draft.preventRecursion}
+            onChange={(preventRecursion) => updateDraft({ preventRecursion })}
+            tooltip="Prevent this entry's content from triggering other entries during recursive scans."
+          />
+          <ToggleButton
+            label="Non-recursable"
+            value={draft.excludeRecursion}
+            onChange={(excludeRecursion) => updateDraft({ excludeRecursion })}
+            tooltip="Prevent other entries' content from triggering this entry during recursive scans."
+          />
+          <ToggleButton
+            label="Delay to Recursion"
+            value={draft.delayUntilRecursion}
+            onChange={(delayUntilRecursion) => updateDraft({ delayUntilRecursion })}
+            tooltip="Skip the initial chat scan and evaluate this entry only during recursive passes."
+          />
+          <ToggleButton
+            label="No Vector"
+            value={draft.excludeFromVectorization}
+            onChange={(excludeFromVectorization) => updateDraft({ excludeFromVectorization })}
+            tooltip="Skip semantic embedding generation for this entry. Keyword matching still works."
+          />
+        </div>
+      </FieldGroup>
 
+      {/* 8. Role select */}
       <FieldGroup
         label="Role"
-        icon={Settings2}
-        help="Which role this entry's content is attributed to in the prompt (only meaningful when injected at depth)."
+        icon={MessageSquare}
+        help="Message role used when injecting this entry into the conversation prompt."
       >
         <select
-          value={form.role ?? "system"}
-          onChange={(e) => update({ role: e.target.value as "system" | "user" | "assistant" })}
-          className="w-full max-w-xs rounded-lg bg-[var(--secondary)] px-2 py-1.5 text-xs ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+          aria-label="Injection role"
+          value={draft.role}
+          onChange={(event) => updateDraft({ role: event.target.value as LorebookRole })}
+          className="w-full min-w-0 rounded-xl bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
         >
-          <option value="system">System</option>
-          <option value="user">User</option>
-          <option value="assistant">Assistant</option>
+          {ROLE_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
         </select>
       </FieldGroup>
 
+      {/* 9. Timing grid */}
       <FieldGroup
         label="Timing"
-        icon={Settings2}
-        help="Sticky = stays active for N messages after triggering. Cooldown = waits N messages before it can trigger again. Delay = waits N messages before first activation. Ephemeral = auto-disables after N activations (0 = unlimited)."
+        icon={Clock}
+        help="Control how long this entry remains active, rests between triggers, or waits before activating. Set to 0 to disable."
       >
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <NumberField
             label="Sticky"
-            value={form.sticky ?? 0}
-            onChange={(v) => update({ sticky: v || null })}
+            value={draft.sticky}
             min={0}
+            onChange={(sticky) => updateDraft({ sticky: Math.max(0, sticky) })}
           />
           <NumberField
             label="Cooldown"
-            value={form.cooldown ?? 0}
-            onChange={(v) => update({ cooldown: v || null })}
+            value={draft.cooldown}
             min={0}
+            onChange={(cooldown) => updateDraft({ cooldown: Math.max(0, cooldown) })}
           />
-          <NumberField label="Delay" value={form.delay ?? 0} onChange={(v) => update({ delay: v || null })} min={0} />
+          <NumberField
+            label="Delay"
+            value={draft.delay}
+            min={0}
+            onChange={(delay) => updateDraft({ delay: Math.max(0, delay) })}
+          />
           <NumberField
             label="Ephemeral"
-            value={form.ephemeral ?? 0}
-            onChange={(v) => update({ ephemeral: v || null })}
+            value={draft.ephemeral}
             min={0}
+            onChange={(ephemeral) => updateDraft({ ephemeral: Math.max(0, ephemeral) })}
           />
         </div>
       </FieldGroup>
 
+      {/* 10. Group & Tag */}
       <FieldGroup
         label="Group & Tag"
-        icon={Settings2}
-        help="When several entries in the same group fire, only one is used: a random pick weighted by Group Weight, or the highest Order when Prioritize is on. Separate several groups with commas. Tags are for your own organization."
+        icon={Layers}
+        help="Entries with the same inclusion group compete so only one activates per scan."
       >
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-[0.6875rem] text-[var(--muted-foreground)]">Group</label>
-            <input
-              value={form.group ?? ""}
-              onChange={(e) => update({ group: e.target.value })}
-              onBlur={flushAutosave}
-              className="w-full rounded-lg bg-[var(--secondary)] px-2 py-1.5 text-xs ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-              placeholder="Group name"
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="min-w-0">
+              <label className="mb-1 block text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Group</label>
+              <input
+                type="text"
+                value={draft.group}
+                onChange={(event) => updateDraft({ group: event.target.value })}
+                placeholder="Optional inclusion group…"
+                className="w-full min-w-0 rounded-xl bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              />
+            </div>
+            <NumberField
+              label="Group Weight"
+              value={draft.groupWeight}
+              min={0}
+              onChange={(groupWeight) => updateDraft({ groupWeight: Math.max(0, groupWeight) })}
             />
           </div>
-          <NumberField
-            label="Group Weight"
-            value={form.groupWeight ?? 100}
-            onChange={(v) => update({ groupWeight: v })}
-            min={0}
-          />
-          <ToggleButton
-            label="Prioritize"
-            value={form.groupOverride ?? false}
-            onChange={(v) => update({ groupOverride: v })}
-            tooltip="When this entry's group picks one entry, the one with the highest Order wins instead of a weighted random pick."
-          />
-          <ToggleButton
-            label="Group Scoring"
-            value={form.useGroupScoring ?? false}
-            onChange={(v) => update({ useGroupScoring: v })}
-            tooltip="Only the group's entries that matched the most keys take part in the pick."
-          />
-          <div>
-            <label className="mb-1 block text-[0.6875rem] text-[var(--muted-foreground)]">Tag</label>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <ToggleButton
+              label="Prioritize"
+              value={draft.groupOverride}
+              onChange={(groupOverride) => updateDraft({ groupOverride })}
+              tooltip="Always prefer this entry over non-prioritized entries in the same inclusion group."
+            />
+            <ToggleButton
+              label="Group Scoring"
+              value={draft.useGroupScoring}
+              onChange={(useGroupScoring) => updateDraft({ useGroupScoring })}
+              tooltip="Favor entries with more matching keywords when resolving an inclusion group."
+            />
+          </div>
+
+          <div className="min-w-0">
+            <label className="mb-1 block text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Tag</label>
             <input
-              value={form.tag ?? ""}
-              onChange={(e) => update({ tag: e.target.value })}
-              onBlur={flushAutosave}
-              className="w-full rounded-lg bg-[var(--secondary)] px-2 py-1.5 text-xs ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-              placeholder="e.g. location, item, lore"
+              type="text"
+              value={draft.tag}
+              onChange={(event) => updateDraft({ tag: event.target.value })}
+              placeholder="Optional entry tag…"
+              className="w-full min-w-0 rounded-xl bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
         </div>
       </FieldGroup>
 
-      <div className="flex items-center justify-end border-t border-[var(--border)] pt-3">
-        <span
-          className={cn("text-[0.6875rem]", saveError ? "text-[var(--destructive)]" : "text-[var(--muted-foreground)]")}
-        >
-          {saveError
-            ? "Autosave failed. Your edits are still here and will retry when you change the entry again."
-            : saving
-              ? "Saving…"
-              : dirty
-                ? "Autosaving…"
-                : "Saved automatically"}
-        </span>
+      {/* Autosave status footer */}
+      <div className="flex items-center justify-between gap-2 border-t border-[var(--border)]/70 pt-2.5 text-[0.6875rem]">
+        {saveError ? (
+          <div className="flex min-w-0 flex-1 items-center justify-between gap-2 text-[var(--destructive)]">
+            <span className="truncate">{saveError}</span>
+            <button
+              type="button"
+              onClick={() => void flushSave()}
+              className="shrink-0 rounded-md bg-[var(--destructive)]/15 px-2 py-0.5 text-[0.625rem] font-medium text-[var(--destructive)] transition-colors hover:bg-[var(--destructive)]/25"
+            >
+              Retry
+            </button>
+          </div>
+        ) : saving ? (
+          <span className="inline-flex items-center gap-1.5 text-[var(--muted-foreground)]">
+            <Loader2 size="0.75rem" className="animate-spin" />
+            Saving…
+          </span>
+        ) : dirty ? (
+          <span className="text-amber-400">Autosaving…</span>
+        ) : (
+          <span className="text-[var(--muted-foreground)]">Saved automatically</span>
+        )}
       </div>
     </div>
   );

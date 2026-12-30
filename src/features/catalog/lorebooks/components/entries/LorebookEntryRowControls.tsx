@@ -1,7 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { cn } from "../../../../../shared/lib/utils";
 
-type SelectOption = { value: string; label: string };
+type SelectOption = {
+  value: string;
+  label: string;
+};
+
+function clampInteger(raw: string, fallback: number, min?: number, max?: number): number {
+  const parsed = parseInt(raw.trim(), 10);
+  if (Number.isNaN(parsed)) return fallback;
+  let next = parsed;
+  if (min !== undefined && next < min) next = min;
+  if (max !== undefined && next > max) next = max;
+  return next;
+}
 
 export function CompactSelect({
   value,
@@ -11,8 +23,8 @@ export function CompactSelect({
   className,
 }: {
   value: string;
-  onChange: (v: string) => void;
-  options: SelectOption[];
+  onChange: (value: string) => void;
+  options: ReadonlyArray<SelectOption>;
   title?: string;
   className?: string;
 }) {
@@ -20,15 +32,18 @@ export function CompactSelect({
     <select
       value={value}
       title={title}
-      onChange={(e) => onChange(e.target.value)}
+      aria-label={title}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onChange={(event) => onChange(event.target.value)}
       className={cn(
-        "h-6 min-w-0 truncate rounded-md bg-[var(--secondary)] px-1 text-[0.625rem] ring-1 ring-[var(--border)] transition-colors hover:ring-amber-400/40 focus:outline-none focus:ring-2 focus:ring-[var(--ring)]",
+        "h-6 min-w-0 rounded-md bg-[var(--background)]/80 px-1.5 text-[0.6875rem] text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]/40 focus:outline-none focus:ring-1 focus:ring-amber-400/70",
         className,
       )}
     >
-      {options.map((opt) => (
-        <option key={opt.value} value={opt.value}>
-          {opt.label}
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
         </option>
       ))}
     </select>
@@ -46,7 +61,7 @@ export function CompactNumber({
   max,
 }: {
   value: number;
-  onCommit: (v: number) => void;
+  onCommit: (value: number) => void;
   title?: string;
   ariaLabel: string;
   prefix?: string;
@@ -54,52 +69,55 @@ export function CompactNumber({
   min?: number;
   max?: number;
 }) {
-  const [draft, setDraft] = useState(String(value));
+  const [draft, setDraft] = useState(() => String(value));
+  const cancelNextBlurRef = useRef(false);
 
   useEffect(() => {
     setDraft(String(value));
   }, [value]);
 
   const commit = () => {
-    const parsed = parseInt(draft, 10);
-    if (Number.isNaN(parsed)) {
+    if (cancelNextBlurRef.current) {
+      cancelNextBlurRef.current = false;
       setDraft(String(value));
       return;
     }
-    let clamped = parsed;
-    if (min !== undefined && clamped < min) clamped = min;
-    if (max !== undefined && clamped > max) clamped = max;
-    if (clamped !== value) {
-      setDraft(String(clamped));
-      onCommit(clamped);
-    } else if (clamped !== parsed) {
-      setDraft(String(clamped));
+    const next = clampInteger(draft, value, min, max);
+    setDraft(String(next));
+    if (next !== value) {
+      onCommit(next);
     }
   };
 
   return (
     <label
-      className="flex h-6 items-center gap-px rounded-md bg-[var(--secondary)] px-1 text-[0.625rem] ring-1 ring-[var(--border)] transition-colors hover:ring-amber-400/40 focus-within:ring-2 focus-within:ring-[var(--ring)]"
       title={title}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md bg-[var(--background)]/80 px-1.5 text-[0.6875rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] focus-within:ring-amber-400/70"
     >
-      {prefix && <span className="text-[var(--muted-foreground)]">{prefix}:</span>}
+      {prefix && <span className="select-none">{prefix}</span>}
       <input
-        type="number"
+        type="text"
+        inputMode="numeric"
         aria-label={ariaLabel}
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            (e.currentTarget as HTMLInputElement).blur();
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            cancelNextBlurRef.current = true;
+            setDraft(String(value));
+            event.currentTarget.blur();
           }
         }}
-        min={min}
-        max={max}
-        className="w-8 bg-transparent text-right tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+        className="w-8 bg-transparent text-right text-[0.6875rem] tabular-nums text-[var(--foreground)] focus:outline-none"
       />
-      {suffix && <span className="text-[var(--muted-foreground)]">{suffix}</span>}
+      {suffix && <span className="select-none">{suffix}</span>}
     </label>
   );
 }
@@ -112,24 +130,28 @@ export function MobileSelect({
 }: {
   label: string;
   value: string;
-  onChange: (v: string) => void;
-  options: SelectOption[];
+  onChange: (value: string) => void;
+  options: ReadonlyArray<SelectOption>;
 }) {
+  const id = useId();
   return (
-    <label className="grid grid-cols-[5.75rem_minmax(0,1fr)] items-center gap-2 text-[0.6875rem]">
-      <span className="text-[var(--muted-foreground)]">{label}</span>
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">
+        {label}
+      </label>
       <select
+        id={id}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="h-9 w-full min-w-0 rounded-lg bg-[var(--secondary)] px-2 text-xs ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+        onChange={(event) => onChange(event.target.value)}
+        className="h-9 w-full min-w-0 rounded-lg bg-[var(--background)] px-2.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
       >
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
           </option>
         ))}
       </select>
-    </label>
+    </div>
   );
 }
 
@@ -143,54 +165,60 @@ export function MobileNumber({
 }: {
   label: string;
   value: number;
-  onCommit: (v: number) => void;
+  onCommit: (value: number) => void;
   min?: number;
   max?: number;
   suffix?: string;
 }) {
-  const [draft, setDraft] = useState(String(value));
+  const id = useId();
+  const [draft, setDraft] = useState(() => String(value));
+  const cancelNextBlurRef = useRef(false);
 
   useEffect(() => {
     setDraft(String(value));
   }, [value]);
 
   const commit = () => {
-    const parsed = parseInt(draft, 10);
-    if (Number.isNaN(parsed)) {
+    if (cancelNextBlurRef.current) {
+      cancelNextBlurRef.current = false;
       setDraft(String(value));
       return;
     }
-
-    let clamped = parsed;
-    if (min !== undefined && clamped < min) clamped = min;
-    if (max !== undefined && clamped > max) clamped = max;
-    setDraft(String(clamped));
-    if (clamped !== value) {
-      onCommit(clamped);
+    const next = clampInteger(draft, value, min, max);
+    setDraft(String(next));
+    if (next !== value) {
+      onCommit(next);
     }
   };
 
   return (
-    <label className="grid grid-cols-[5.75rem_minmax(0,1fr)] items-center gap-2 text-[0.6875rem]">
-      <span className="text-[var(--muted-foreground)]">{label}</span>
-      <span className="flex h-9 min-w-0 items-center rounded-lg bg-[var(--secondary)] px-2 ring-1 ring-[var(--border)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">
+        {label}
+      </label>
+      <div className="flex h-9 min-w-0 items-center rounded-lg bg-[var(--background)] px-2.5 ring-1 ring-[var(--border)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
         <input
-          type="number"
+          id={id}
+          type="text"
+          inputMode="numeric"
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(event) => setDraft(event.target.value)}
           onBlur={commit}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              (e.currentTarget as HTMLInputElement).blur();
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.currentTarget.blur();
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              cancelNextBlurRef.current = true;
+              setDraft(String(value));
+              event.currentTarget.blur();
             }
           }}
-          min={min}
-          max={max}
-          className="w-full min-w-0 bg-transparent text-right text-xs tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+          className="w-full min-w-0 bg-transparent text-xs tabular-nums text-[var(--foreground)] focus:outline-none"
         />
-        {suffix && <span className="pl-1 text-xs text-[var(--muted-foreground)]">{suffix}</span>}
-      </span>
-    </label>
+        {suffix && <span className="ml-1 shrink-0 select-none text-xs text-[var(--muted-foreground)]">{suffix}</span>}
+      </div>
+    </div>
   );
 }

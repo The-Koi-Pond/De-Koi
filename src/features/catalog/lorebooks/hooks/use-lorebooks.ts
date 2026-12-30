@@ -1,11 +1,4 @@
-// ──────────────────────────────────────────────
-// React Query: Lorebook hooks
-// ──────────────────────────────────────────────
-import { useQuery, useQueries, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
-import { lorebookKeys } from "../query-keys";
-import { scanActiveLorebookEntries } from "../../../../engine/generation/active-lorebooks";
-import type { LorebookSemanticScanStatus } from "../../../../engine/generation/active-lorebook-scanner";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createLorebookEntrySchema,
   createLorebookFolderSchema,
@@ -14,126 +7,19 @@ import {
   updateLorebookFolderSchema,
   updateLorebookSchema,
 } from "../../../../engine/contracts/schemas/lorebook.schema";
+import type { Lorebook, LorebookEntry, LorebookFolder } from "../../../../engine/contracts/types/lorebook";
+import { scanActiveLorebookEntries } from "../../../../engine/generation/active-lorebooks";
+import { ApiError } from "../../../../shared/api/api-errors";
+import { lorebookCommandApi } from "../../../../shared/api/lorebook-command-api";
 import { lorebookEntryApi } from "../../../../shared/api/lorebook-entry-api";
 import { lorebookFolderApi } from "../../../../shared/api/lorebook-folder-api";
 import { storageApi } from "../../../../shared/api/storage-api";
 import { storageCommandsApi } from "../../../../shared/api/storage-commands-api";
-import { ApiError } from "../../../../shared/api/api-errors";
-import { lorebookCommandApi } from "../../../../shared/api/lorebook-command-api";
-import type {
-  Lorebook,
-  LorebookActivationTrace,
-  LorebookEntry,
-  LorebookFolder,
-} from "../../../../engine/contracts/types/lorebook";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { characterKeys } from "../../characters/query-keys";
+import { lorebookKeys } from "../query-keys";
 
 export { lorebookKeys } from "../query-keys";
-
-async function transferLorebookEntries(
-  sourceLorebookId: string,
-  targetLorebookId: string,
-  entryIds: string[],
-  operation: "copy" | "move",
-): Promise<{
-  operation: "copy" | "move";
-  sourceLorebookId: string;
-  targetLorebookId: string;
-  requested: number;
-  transferred: number;
-  created: LorebookEntry[];
-}> {
-  const created: LorebookEntry[] = [];
-  for (const entryId of entryIds) {
-    const entry = await storageApi.get<LorebookEntry>("lorebook-entries", entryId);
-    if (!entry || entry.lorebookId !== sourceLorebookId) continue;
-    if (operation === "move") {
-      created.push(
-        await storageApi.update<LorebookEntry>(
-          "lorebook-entries",
-          entryId,
-          updateLorebookEntrySchema.parse({ lorebookId: targetLorebookId, folderId: null }),
-        ),
-      );
-    } else {
-      const copy = { ...(entry as unknown as Record<string, unknown>) };
-      delete copy.id;
-      created.push(
-        await storageApi.create<LorebookEntry>(
-          "lorebook-entries",
-          createLorebookEntrySchema.parse({
-            ...copy,
-            lorebookId: targetLorebookId,
-            folderId: null,
-          }),
-        ),
-      );
-    }
-  }
-  return {
-    operation,
-    sourceLorebookId,
-    targetLorebookId,
-    requested: entryIds.length,
-    transferred: created.length,
-    created,
-  };
-}
-
-async function reorderLorebookEntries(
-  lorebookId: string,
-  entryIds: string[],
-  folderId: string | null,
-): Promise<LorebookEntry[]> {
-  return lorebookEntryApi.reorder({ lorebookId, entryIds, folderId });
-}
-
-async function reorderLorebookFolders(
-  lorebookId: string,
-  folderIds: string[],
-  parentFolderId: string | null,
-): Promise<LorebookFolder[]> {
-  return lorebookFolderApi.reorder({
-    lorebookId,
-    folderIds,
-    parentFolderId,
-  });
-}
-
-async function bulkUnvectorizeLorebookEntries(
-  lorebookId: string,
-  entryIds?: string[],
-): Promise<{ lorebookId: string; requested: number; cleared: number }> {
-  const requestedIds = Array.from(new Set((entryIds ?? []).map((id) => id.trim()).filter(Boolean)));
-  const entries =
-    requestedIds.length > 0
-      ? (
-          await Promise.all(
-            requestedIds.map((entryId) => storageApi.get<LorebookEntry>("lorebook-entries", entryId).catch(() => null)),
-          )
-        ).filter((entry): entry is LorebookEntry => !!entry && entry.lorebookId === lorebookId)
-      : await storageApi.list<LorebookEntry>("lorebook-entries", { filters: { lorebookId } });
-  const targets = entries.filter((entry) => Array.isArray(entry.embedding) && entry.embedding.length > 0);
-  await Promise.all(
-    targets.map((entry) =>
-      storageApi.update<LorebookEntry>(
-        "lorebook-entries",
-        entry.id,
-        updateLorebookEntrySchema.parse({
-          embedding: null,
-        }),
-      ),
-    ),
-  );
-  return { lorebookId, requested: requestedIds.length || entries.length, cleared: targets.length };
-}
-
-function invalidateLinkedCharacterBookQueries(qc: Pick<QueryClient, "invalidateQueries">): void {
-  // Linked lorebook writes mirror into character.data.character_book in native storage.
-  qc.invalidateQueries({ queryKey: characterKeys.all });
-}
-
-// ── Lorebooks ──
 
 export function useLorebooks(category?: string) {
   return useQuery({
@@ -141,7 +27,7 @@ export function useLorebooks(category?: string) {
     queryFn: async () => {
       const lorebooks = await storageApi.list<Lorebook>("lorebooks");
       if (!category) return lorebooks;
-      return lorebooks.filter((lorebook) => (lorebook.category ?? "uncategorized") === category);
+      return lorebooks.filter((lb) => (lb.category ?? "uncategorized") === category);
     },
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
@@ -151,15 +37,18 @@ export function useLorebooks(category?: string) {
 export function useLorebook(id: string | null) {
   return useQuery({
     queryKey: lorebookKeys.detail(id ?? ""),
-    queryFn: () =>
-      storageApi.get<Lorebook>("lorebooks", id!).then((item) => {
-        if (!item) throw new ApiError("Lorebook not found", 404);
-        return item;
-      }),
+    queryFn: async () => {
+      const lorebook = await storageApi.get<Lorebook | null>("lorebooks", id!);
+      if (!lorebook) throw new ApiError("Lorebook not found", 404);
+      return lorebook;
+    },
     enabled: !!id,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
-    retry: (failureCount, error) => !(error instanceof ApiError && error.status === 404) && failureCount < 3,
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && error.status === 404) return false;
+      return failureCount < 3;
+    },
   });
 }
 
@@ -184,7 +73,7 @@ export function useUpdateLorebook() {
       qc.invalidateQueries({ queryKey: lorebookKeys.list() });
       qc.invalidateQueries({ queryKey: lorebookKeys.detail(variables.id) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -207,32 +96,14 @@ export function useDeleteLorebook() {
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("lorebooks", id),
     onSuccess: (_data, id) => {
-      // Evict the deleted lorebook's detail + entries instead of just
-      // marking them stale. `useLorebook`/`useLorebookEntries` set
-      // staleTime to 5 minutes, and TanStack returns cached `data` even
-      // after a refetch errors — so without explicit removal the next
-      // "Edit Linked Lorebook" click would render a ghost editor with
-      // the deleted lorebook's name and metadata while the entries
-      // query reports 0 entries from native storage.
       qc.removeQueries({ queryKey: lorebookKeys.detail(id) });
       qc.removeQueries({ queryKey: lorebookKeys.entries(id) });
       qc.invalidateQueries({ queryKey: lorebookKeys.all });
-      // Native storage clears `character_book` and the
-      // `extensions.importMetadata.embeddedLorebook` pointer for any
-      // character this lorebook was linked to. We do not know that
-      // characterId client-side (the detail cache may already be gone
-      // by this point), so blanket-invalidate character queries —
-      // missing this lets the character editor keep rendering stale
-      // entries and a broken "Edit Linked Lorebook" button.
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
 
-/**
- * Copies a whole lorebook: the record (named "… Copy"), its picture, its entry folders and all its
- * entries, in one storage step on the server (`duplicate_lorebook` in the Rust storage layer).
- */
 export function useDuplicateLorebook() {
   const qc = useQueryClient();
   return useMutation({
@@ -243,8 +114,6 @@ export function useDuplicateLorebook() {
   });
 }
 
-// ── Entries ──
-
 export function useLorebookEntries(lorebookId: string | null) {
   return useQuery({
     queryKey: lorebookKeys.entries(lorebookId ?? ""),
@@ -253,41 +122,26 @@ export function useLorebookEntries(lorebookId: string | null) {
   });
 }
 
-/**
- * Fetch entries across multiple lorebooks in parallel. Each per-lorebook query
- * is cached independently, so repeated calls with overlapping IDs reuse cached
- * data. Returns the flattened entry array plus loading/error state — useful
- * for the Knowledge Router's description-coverage badge.
- *
- * Deduplicates IDs defensively before issuing queries — duplicates can't reach
- * this hook through the current UI, but a duplicate would otherwise register
- * the same query twice and inflate aggregate counts in the consumer.
- *
- * **`entries` is `undefined` until every query has succeeded.** That's a
- * deliberate API choice: returning a partial array on error would silently
- * mislead any consumer that forgot to check `isError`. The type system now
- * forces consumers to handle the unknown case.
- */
-export function useEntriesAcrossLorebooks(lorebookIds: string[]): {
-  entries: LorebookEntry[] | undefined;
-  isLoading: boolean;
-  isError: boolean;
-  error: unknown;
-} {
-  const uniqueIds = Array.from(new Set(lorebookIds));
+export function useEntriesAcrossLorebooks(lorebookIds: string[]) {
+  const uniqueIds = Array.from(new Set(lorebookIds.filter(Boolean)));
   const queries = useQueries({
-    queries: uniqueIds.map((id) => ({
-      queryKey: lorebookKeys.entries(id),
-      queryFn: () => storageApi.list<LorebookEntry>("lorebook-entries", { filters: { lorebookId: id } }),
+    queries: uniqueIds.map((lorebookId) => ({
+      queryKey: lorebookKeys.entries(lorebookId),
+      queryFn: () => storageApi.list<LorebookEntry>("lorebook-entries", { filters: { lorebookId } }),
+      enabled: !!lorebookId,
     })),
   });
-  const isLoading = queries.some((q) => q.isLoading);
-  const isError = queries.some((q) => q.isError);
-  const error = queries.find((q) => q.isError)?.error ?? null;
-  // Empty input is trivially "complete" — return [] so consumers can treat
-  // "no selection" as a valid known state instead of an unresolved one.
-  const allSucceeded = queries.length === 0 || queries.every((q) => q.isSuccess);
-  const entries = allSucceeded ? queries.flatMap((q) => q.data ?? []) : undefined;
+
+  const isLoading = queries.some((query) => query.isLoading);
+  const isError = queries.some((query) => query.isError);
+  const error = queries.find((query) => query.error)?.error ?? null;
+  const entries: LorebookEntry[] | undefined =
+    uniqueIds.length === 0
+      ? []
+      : queries.every((query) => query.isSuccess)
+        ? queries.flatMap((query) => query.data ?? [])
+        : undefined;
+
   return { entries, isLoading, isError, error };
 }
 
@@ -299,7 +153,7 @@ export function useCreateLorebookEntry() {
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -308,22 +162,21 @@ export function useDuplicateLorebookEntry() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ entry }: { entry: LorebookEntry }) => {
-      // Clone every field except the server-managed id/timestamps (the create
-      // schema strips unknown keys), appending " (Copy)" to the name. Spreading
-      // the source preserves its `order`, so the copy lands next to the original
-      // instead of at the schema's default order — and folderId, keys, filters,
-      // embedding, and all activation/injection settings carry over verbatim.
-      const clone = { ...(entry as unknown as Record<string, unknown>) };
-      delete clone.id;
+      const { id: _id, ...rest } = entry;
+      const suffix = " (Copy)";
+      const baseName = entry.name.length + suffix.length > 200 ? entry.name.slice(0, 200 - suffix.length) : entry.name;
       return storageApi.create<LorebookEntry>(
         "lorebook-entries",
-        createLorebookEntrySchema.parse({ ...clone, name: `${entry.name} (Copy)` }),
+        createLorebookEntrySchema.parse({
+          ...rest,
+          name: `${baseName}${suffix}`,
+        }),
       );
     },
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.entry.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -331,13 +184,17 @@ export function useDuplicateLorebookEntry() {
 export function useUpdateLorebookEntry() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ lorebookId, entryId, ...data }: { lorebookId: string; entryId: string } & Record<string, unknown>) =>
+    mutationFn: ({
+      lorebookId: _lorebookId,
+      entryId,
+      ...data
+    }: { lorebookId: string; entryId: string } & Record<string, unknown>) =>
       storageApi.update<LorebookEntry>("lorebook-entries", entryId, updateLorebookEntrySchema.parse(data)),
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.entry(variables.entryId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -350,7 +207,7 @@ export function useDeleteLorebookEntry() {
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -358,12 +215,34 @@ export function useDeleteLorebookEntry() {
 export function useBulkUnvectorizeLorebookEntries() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ lorebookId, entryIds }: { lorebookId: string; entryIds?: string[] }) =>
-      bulkUnvectorizeLorebookEntries(lorebookId, entryIds),
+    mutationFn: async ({ lorebookId, entryIds }: { lorebookId: string; entryIds?: string[] }) => {
+      const requestedIds = entryIds ? Array.from(new Set(entryIds.filter(Boolean))) : null;
+      const targets: LorebookEntry[] = requestedIds
+        ? (
+            await Promise.all(
+              requestedIds.map((entryId) => storageApi.get<LorebookEntry | null>("lorebook-entries", entryId)),
+            )
+          ).filter((entry): entry is LorebookEntry => Boolean(entry && entry.lorebookId === lorebookId))
+        : await storageApi.list<LorebookEntry>("lorebook-entries", { filters: { lorebookId } });
+
+      let cleared = 0;
+      const patch = updateLorebookEntrySchema.parse({ embedding: null });
+      for (const entry of targets) {
+        if (!Array.isArray(entry.embedding) || entry.embedding.length === 0) continue;
+        await storageApi.update<LorebookEntry>("lorebook-entries", entry.id, patch);
+        cleared += 1;
+      }
+
+      return {
+        lorebookId,
+        requested: requestedIds ? requestedIds.length : targets.length,
+        cleared,
+      };
+    },
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -371,7 +250,7 @@ export function useBulkUnvectorizeLorebookEntries() {
 export function useTransferLorebookEntries() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       sourceLorebookId,
       targetLorebookId,
       entryIds,
@@ -381,12 +260,51 @@ export function useTransferLorebookEntries() {
       targetLorebookId: string;
       entryIds: string[];
       operation: "copy" | "move";
-    }) => transferLorebookEntries(sourceLorebookId, targetLorebookId, entryIds, operation),
+    }) => {
+      const uniqueIds = Array.from(new Set(entryIds.filter(Boolean)));
+      let transferred = 0;
+      const created: LorebookEntry[] = [];
+
+      for (const entryId of uniqueIds) {
+        const entry = await storageApi.get<LorebookEntry | null>("lorebook-entries", entryId);
+        if (!entry || entry.lorebookId !== sourceLorebookId) continue;
+
+        if (operation === "move") {
+          await storageApi.update<LorebookEntry>(
+            "lorebook-entries",
+            entry.id,
+            updateLorebookEntrySchema.parse({ lorebookId: targetLorebookId, folderId: null }),
+          );
+          transferred += 1;
+        } else {
+          const { id: _id, ...rest } = entry;
+          const copy = await storageApi.create<LorebookEntry>(
+            "lorebook-entries",
+            createLorebookEntrySchema.parse({
+              ...rest,
+              lorebookId: targetLorebookId,
+              folderId: null,
+            }),
+          );
+          created.push(copy);
+          transferred += 1;
+        }
+      }
+
+      return {
+        operation,
+        sourceLorebookId,
+        targetLorebookId,
+        requested: uniqueIds.length,
+        transferred,
+        created,
+      };
+    },
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.sourceLorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.targetLorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -394,29 +312,16 @@ export function useTransferLorebookEntries() {
 export function useReorderLorebookEntries() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({
-      lorebookId,
-      entryIds,
-      folderId,
-    }: {
-      lorebookId: string;
-      entryIds: string[];
-      /**
-       * Container scope for the reorder. `null` reorders root-level entries only;
-       * a string ID reorders the entries inside that folder.
-       */
-      folderId: string | null;
-    }) => reorderLorebookEntries(lorebookId, entryIds, folderId),
+    mutationFn: (input: { lorebookId: string; entryIds: string[]; folderId: string | null }) =>
+      lorebookEntryApi.reorder(input),
     onSuccess: (entries, variables) => {
       qc.setQueryData(lorebookKeys.entries(variables.lorebookId), entries);
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
-
-// ── Folders ──
 
 export function useLorebookFolders(lorebookId: string | null) {
   return useQuery({
@@ -441,17 +346,13 @@ export function useUpdateLorebookFolder() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
-      lorebookId,
+      lorebookId: _lorebookId,
       folderId,
       ...data
-    }: {
-      lorebookId: string;
-      folderId: string;
-    } & Record<string, unknown>) =>
+    }: { lorebookId: string; folderId: string } & Record<string, unknown>) =>
       storageApi.update<LorebookFolder>("lorebook-folders", folderId, updateLorebookFolderSchema.parse(data)),
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.folders(variables.lorebookId) });
-      // Toggling folder.enabled changes which entries activate during scan
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
     },
   });
@@ -464,10 +365,9 @@ export function useDeleteLorebookFolder() {
       storageApi.delete("lorebook-folders", folderId),
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: lorebookKeys.folders(variables.lorebookId) });
-      // Removing a folder reparents its entries to root, so the entry list shape changes.
       qc.invalidateQueries({ queryKey: lorebookKeys.entries(variables.lorebookId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
-      invalidateLinkedCharacterBookQueries(qc);
+      qc.invalidateQueries({ queryKey: characterKeys.all });
     },
   });
 }
@@ -475,71 +375,25 @@ export function useDeleteLorebookFolder() {
 export function useReorderLorebookFolders() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({
-      lorebookId,
-      folderIds,
-      parentFolderId,
-    }: {
-      lorebookId: string;
-      folderIds: string[];
-      parentFolderId: string | null;
-    }) => reorderLorebookFolders(lorebookId, folderIds, parentFolderId),
+    mutationFn: (input: { lorebookId: string; folderIds: string[]; parentFolderId: string | null }) =>
+      lorebookFolderApi.reorder(input),
     onSuccess: (folders, variables) => {
       qc.setQueryData(lorebookKeys.folders(variables.lorebookId), folders);
       qc.invalidateQueries({ queryKey: lorebookKeys.folders(variables.lorebookId) });
-      // Re-parenting a folder changes the disabled-ancestor gate, so refresh activation.
       qc.invalidateQueries({ queryKey: lorebookKeys.active() });
     },
   });
 }
 
-interface ActiveLorebookEntry {
-  id: string;
-  name: string;
-  content: string;
-  keys: string[];
-  lorebookId: string;
-  order: number;
-  constant: boolean;
-}
-
-interface BudgetSkippedLorebookEntry {
-  id: string;
-  name: string;
-  lorebookId: string;
-  lorebookName: string;
-  matchedKeys: string[];
-  estimatedTokens: number;
-  lorebookBudget: number;
-  lorebookUsedTokens: number;
-  chatBudget: number;
-  chatUsedTokens: number;
-  blockedBy: "lorebook" | "chat" | "both";
-}
-
-interface ActiveLorebookScan {
-  entries: ActiveLorebookEntry[];
-  budgetSkippedEntries: BudgetSkippedLorebookEntry[];
-  totalTokens: number;
-  totalEntries: number;
-  semanticStatus: LorebookSemanticScanStatus;
-  activationTrace: LorebookActivationTrace;
-}
-
-interface ActiveLorebookEntriesOptions {
-  includeTestScanTrigger?: boolean;
-}
-
 export function useActiveLorebookEntries(
   chatId: string | null,
   enabled = false,
-  options: ActiveLorebookEntriesOptions = {},
+  options: { includeTestScanTrigger?: boolean } = {},
 ) {
-  const includeTestScanTrigger = options.includeTestScanTrigger === true;
+  const includeTestScanTrigger = Boolean(options.includeTestScanTrigger);
   return useQuery({
     queryKey: [...lorebookKeys.active(chatId), { includeTestScanTrigger }] as const,
-    queryFn: () =>
-      scanActiveLorebookEntries(storageApi, chatId!, { includeTestScanTrigger }) as Promise<ActiveLorebookScan>,
+    queryFn: () => scanActiveLorebookEntries(storageApi, chatId!, { includeTestScanTrigger }),
     enabled: !!chatId && enabled,
     staleTime: 30_000,
   });
