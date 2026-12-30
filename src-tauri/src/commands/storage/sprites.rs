@@ -284,7 +284,7 @@ pub(crate) fn sprite_cleanup_status(state: &AppState) -> AppResult<Value> {
     Ok(json!({
         "available": true,
         "engine": cleanup_engine.get("engine").cloned().unwrap_or_else(|| json!("builtin")),
-        "installed": cleanup_engine.get("installed").cloned().unwrap_or_else(|| json!(true)),
+        "installed": cleanup_engine.get("installed").cloned().unwrap_or(Value::Bool(true)),
         "source": cleanup_engine.get("source").cloned().unwrap_or_else(|| json!("builtin")),
         "reason": cleanup_engine.get("reason").cloned().unwrap_or(Value::Null),
         "cleanupEngine": cleanup_engine,
@@ -522,6 +522,12 @@ pub(crate) fn list_sprites(
     )?))
 }
 
+struct StagedRestorePoint {
+    id: String,
+    dir: PathBuf,
+    originals: Vec<(String, String)>,
+}
+
 pub(crate) fn upload_sprite(
     state: &AppState,
     character_id: &str,
@@ -550,7 +556,7 @@ pub(crate) fn upload_sprite(
         .unwrap_or(false);
 
     let replaced_files = find_matching_sprite_files(&dir, raw_expression, &normalized_expression)?;
-    let mut staged_restore_point: Option<(String, PathBuf, Vec<(String, String)>)> = None;
+    let mut staged_restore_point: Option<StagedRestorePoint> = None;
 
     if keep_restore_point && !replaced_files.is_empty() {
         let restore_point_id = format!("{}-{}", now_millis(), new_id());
@@ -574,12 +580,16 @@ pub(crate) fn upload_sprite(
             }
             staged_originals.push((stem, original_filename.to_string()));
         }
-        staged_restore_point = Some((restore_point_id, restore_dir, staged_originals));
+        staged_restore_point = Some(StagedRestorePoint {
+            id: restore_point_id,
+            dir: restore_dir,
+            originals: staged_originals,
+        });
     }
 
     if let Err(error) = write_managed_file_atomically(&target_path, &bytes) {
-        if let Some((_, restore_dir, _)) = staged_restore_point {
-            let _ = fs::remove_dir_all(&restore_dir);
+        if let Some(staged) = staged_restore_point {
+            let _ = fs::remove_dir_all(&staged.dir);
         }
         return Err(error);
     }
@@ -603,7 +613,10 @@ pub(crate) fn upload_sprite(
 
     let mut sprite_item = build_sprite_item(&target_path, character_id, owner_kind)?;
 
-    if let Some((restore_point_id, restore_dir, staged_originals)) = staged_restore_point {
+    if let Some(staged) = staged_restore_point {
+        let restore_point_id = staged.id;
+        let restore_dir = staged.dir;
+        let staged_originals = staged.originals;
         let cleaned_sha256 = sha256_hex(&bytes);
         let manifest = RestorePointManifest {
             id: restore_point_id.clone(),
@@ -2701,12 +2714,12 @@ fn nearest_foreground_color(
                 }
             }
         }
-        if count > 0 {
-            return Some((
-                (sum_r / count) as u8,
-                (sum_g / count) as u8,
-                (sum_b / count) as u8,
-            ));
+        if let (Some(avg_r), Some(avg_g), Some(avg_b)) = (
+            sum_r.checked_div(count),
+            sum_g.checked_div(count),
+            sum_b.checked_div(count),
+        ) {
+            return Some((avg_r as u8, avg_g as u8, avg_b as u8));
         }
     }
     None
