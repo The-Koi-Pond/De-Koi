@@ -1,0 +1,74 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies and build outputs
+node_modules
+dist
+dist-ssr
+dist-runner/
+*.local
+*.tsbuildinfo
+
+# Local uncommitted test harnesses and tool reports
+*.test.ts
+*.test.tsx
+.eslint-reports/
+.pnpm-store/
+/test-results/
+
+# Environment and local runtime state
+.env
+.env.bak-*
+.marinara-legacy-profile-import.json
+.docker-marinara-data/
+/scratch/
+packages/
+
+# Rust and Tauri
+target/
+src-tauri/target/
+src-tauri/.tauri/
+src-tauri/gen/schemas/
+
+# Android generated build artifacts and signing material (keep src-tauri/gen/android tracked)
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/app/src/main/assets/
+src-tauri/gen/android/**/build/
+src-tauri/gen/android/**/.cxx/
+src-tauri/gen/android/**/.externalNativeBuild/
+src-tauri/gen/android/**/captures/
+src-tauri/gen/android/**/local.properties
+src-tauri/gen/android/**/key.properties
+src-tauri/gen/android/**/keystore.properties
+src-tauri/gen/android/**/*.jks
+src-tauri/gen/android/**/*.keystore
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# Local session and scratch directories
+.claude/settings.local.json
+/.claude/
+/.pi/
+/mobile-rework/
+/.codex-cargo*/
+
+# Editor and OS files
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*~[0-9]*
