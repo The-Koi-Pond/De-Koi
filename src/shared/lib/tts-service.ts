@@ -1,83 +1,97 @@
-// ──────────────────────────────────────────────
-// TTS Service — Server-proxied audio playback
-// ──────────────────────────────────────────────
 import { ttsApi, type TtsAudioKind } from "../api/tts-api";
 import { getOrCreateCachedTTSAudioBlob } from "./tts-audio-cache";
 
 type TTSState = "idle" | "loading" | "playing" | "paused" | "error";
+type TTSStateListener = (state: TTSState, activeId: string | null) => void;
 
-type StateListener = (state: TTSState, activeId: string | null) => void;
-
-interface TTSSpeakOptions {
+interface TTSGenerateOptions {
   speaker?: string;
   tone?: string;
   voice?: string;
   kind?: TtsAudioKind;
+  durationSeconds?: number;
   signal?: AbortSignal;
-  throwOnError?: boolean;
-  playbackRate?: number;
+}
+
+interface TTSSpeakOptions extends TTSGenerateOptions {
   cacheKey?: string;
-  cacheAliases?: string[];
+  cacheAliases?: readonly string[];
+  playbackRate?: number;
+  throwOnError?: boolean;
 }
 
-interface TTSSequenceOptions extends Pick<TTSSpeakOptions, "signal" | "throwOnError" | "playbackRate"> {
-  /** How many upcoming parts to fetch while the current part plays. Defaults to 0 (fetch each part when reached). */
-  lookahead?: number;
-  /** Called with the index into `requests` each time a part starts playing. */
-  onPartStart?: (index: number) => void;
-  /** Called with the index into `requests` once a part's audio is actually playing (the browser has started it). */
-  onPartAudible?: (index: number) => void;
-  /**
-   * Called once when a sound effect part can't be made. The sequence goes on without it and skips the rest of its
-   * sound effects, so a missing provider permission doesn't stop the reading or retry on every effect.
-   */
-  onSoundEffectsFailed?: (error: Error) => void;
-}
-
-interface TTSSpeakRequest {
+interface TTSSpeakSequencePart {
   text: string;
   speaker?: string;
   tone?: string;
   voice?: string;
   kind?: TtsAudioKind;
-  /** Silence before this part, in milliseconds. Ignored for the first part played. */
-  pauseBeforeMs?: number;
+  durationSeconds?: number;
   cacheKey?: string;
-  cacheAliases?: string[];
+  cacheAliases?: readonly string[];
+  pauseBeforeMs?: number;
 }
 
-/** Waits `ms`, or less if `signal` aborts first. */
-function waitMs(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve();
-    const done = () => {
+interface TTSSpeakSequenceOptions {
+  playbackRate?: number;
+  lookahead?: number;
+  throwOnError?: boolean;
+  signal?: AbortSignal;
+  onPartStart?: (index: number) => void;
+  onPartAudible?: (index: number) => void;
+  onSoundEffectsFailed?: (error: Error) => void;
+}
+
+type FetchOutcome = { ok: true; blob: Blob } | { ok: false; error: unknown };
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error ?? "TTS playback failed"));
+}
+
+function waitWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
       clearTimeout(timer);
-      signal.removeEventListener("abort", done);
       resolve();
     };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
 class TTSService {
-  private audio: HTMLAudioElement | null = null;
-  private currentObjectUrl: string | null = null;
-  private abortController: AbortController | null = null;
   private state: TTSState = "idle";
-  private lastError: string | null = null;
-  private sequence = 0;
-  /** ID of the entity (e.g. message id) currently being spoken */
   private activeId: string | null = null;
-  private listeners = new Set<StateListener>();
-  /** Set by `pause()` between parts (nothing playing yet): the next part waits here until `resume()`. */
-  private holdWaiters: Array<() => void> | null = null;
+  private lastError: string | null = null;
+  private seq = 0;
+  private controller: AbortController | null = null;
+  private audio: HTMLAudioElement | null = null;
+  private objectUrl: string | null = null;
+  private isHeld = false;
+  private holdWaiters = new Set<() => void>();
+  private listeners = new Set<TTSStateListener>();
+  private lastSequence: {
+    parts: readonly TTSSpeakSequencePart[];
+    id: string;
+    options?: TTSSpeakSequenceOptions;
+  } | null = null;
 
-  // ── Listeners ─────────────────────────────────
-
-  subscribe(fn: StateListener): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+  subscribe(listener: TTSStateListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
   }
 
   getState(): TTSState {
@@ -92,399 +106,321 @@ class TTSService {
     return this.lastError;
   }
 
-  private setState(s: TTSState, id: string | null = this.activeId) {
-    this.state = s;
-    this.activeId = s === "idle" || s === "error" ? null : id;
-    this.listeners.forEach((fn) => fn(this.state, this.activeId));
-  }
-
-  private isCurrentSequence(sequence: number): boolean {
-    return this.sequence === sequence;
-  }
-
-  // ── Playback ──────────────────────────────────
-
-  async generateAudio(text: string, options: TTSSpeakOptions = {}): Promise<Blob> {
-    return ttsApi.speak(
-      {
-        text,
-        ...(options.speaker ? { speaker: options.speaker } : {}),
-        ...(options.tone ? { tone: options.tone } : {}),
-        ...(options.voice ? { voice: options.voice } : {}),
-        ...(options.kind === "sound_effect" ? { kind: options.kind } : {}),
-      },
-      options.signal,
-    );
-  }
-
-  private async getAudioBlob(text: string, options: TTSSpeakOptions = {}): Promise<Blob> {
-    if (!options.cacheKey) return this.generateAudio(text, options);
-    // The line may be shared with another caller: stopping this one cancels only its own wait.
-    return getOrCreateCachedTTSAudioBlob(
-      options.cacheKey,
-      (signal) => this.generateAudio(text, { ...options, signal }),
-      options.cacheAliases,
-      options.signal,
-    );
-  }
-
-  /** Speak the given text. `id` is an optional caller-supplied key (e.g. message id) so callers can track which item is active. */
-  async speak(text: string, id?: string, options: TTSSpeakOptions = {}): Promise<void> {
-    this.stop();
-    const sequence = ++this.sequence;
-    this.lastError = null;
-
-    this.setState("loading", id ?? null);
-    const abortController = new AbortController();
-    this.abortController = abortController;
-
-    let blob: Blob;
-    try {
-      blob = await this.getAudioBlob(text, { ...options, signal: abortController.signal });
-    } catch (err) {
-      if (!this.isCurrentSequence(sequence)) return;
-      if (err instanceof Error && err.name === "AbortError") {
-        this.setState("idle");
-        return;
-      }
-      const error = err instanceof Error ? err : new Error("TTS request failed");
-      this.lastError = error.message;
-      this.setState("error");
-      if (options.throwOnError) throw error;
-      return;
-    }
-
-    if (!this.isCurrentSequence(sequence)) return;
-    if (this.holdWaiters) {
-      await this.whileHeld(abortController.signal);
-      if (!this.isCurrentSequence(sequence)) return;
-    }
-    if (this.abortController === abortController) {
-      this.abortController = null;
-    }
-
-    const objectUrl = URL.createObjectURL(blob);
-    if (!this.isCurrentSequence(sequence)) {
-      URL.revokeObjectURL(objectUrl);
-      return;
-    }
-    this.currentObjectUrl = objectUrl;
-
-    const audio = new Audio(objectUrl);
-    if (options.playbackRate && options.playbackRate > 0 && options.playbackRate !== 1) {
-      audio.playbackRate = options.playbackRate;
-    }
-    this.audio = audio;
-
-    audio.onended = () => {
-      if (!this.isCurrentSequence(sequence) || this.audio !== audio) return;
-      this.cleanup();
-      this.setState("idle");
-    };
-    audio.onerror = () => {
-      if (!this.isCurrentSequence(sequence) || this.audio !== audio) return;
-      this.cleanup();
-      this.setState("error");
-    };
-
-    this.setState("playing", id ?? null);
-    try {
-      await audio.play();
-    } catch (err) {
-      if (!this.isCurrentSequence(sequence) || this.audio !== audio) return;
-      this.cleanup();
-      const error = err instanceof Error ? err : new Error("Browser blocked audio playback");
-      this.lastError = error.message;
-      this.setState("error");
-      if (options.throwOnError) throw error;
+  private setState(state: TTSState, activeId: string | null): void {
+    this.state = state;
+    this.activeId = activeId;
+    for (const listener of this.listeners) {
+      listener(state, activeId);
     }
   }
 
-  async speakSequence(requests: TTSSpeakRequest[], id?: string, options: TTSSequenceOptions = {}): Promise<void> {
-    const playableRequests = requests
-      .map((request, index) => ({ request, index }))
-      .filter(({ request }) => request.text.trim().length > 0);
-    if (playableRequests.length === 0) return;
-    const lookahead = Math.max(0, Math.floor(options.lookahead ?? 0));
-
-    this.stop();
-    const sequence = ++this.sequence;
-    this.lastError = null;
-    this.setState("loading", id ?? null);
-
-    const abortController = new AbortController();
-    this.abortController = abortController;
-    const externalAbort = () => abortController.abort();
-    if (options.signal) {
-      if (options.signal.aborted) {
-        abortController.abort();
-      } else {
-        options.signal.addEventListener("abort", externalAbort, { once: true });
-      }
-    }
-
-    // Audio for upcoming parts is requested while the current part plays, so long reads have no gap between parts.
-    const pendingBlobs = new Map<number, Promise<Blob>>();
-    const blobAt = (position: number): Promise<Blob> => {
-      const existing = pendingBlobs.get(position);
-      if (existing) return existing;
-      const { request } = playableRequests[position]!;
-      const pending = this.getAudioBlob(request.text, {
-        speaker: request.speaker,
-        tone: request.tone,
-        voice: request.voice,
-        kind: request.kind,
-        signal: abortController.signal,
-        cacheKey: request.cacheKey,
-        cacheAliases: request.cacheAliases,
-      });
-      // A prefetch that fails is reported when its part is reached, not as an unhandled rejection.
-      pending.catch(() => undefined);
-      pendingBlobs.set(position, pending);
-      return pending;
-    };
-
-    let soundEffectsFailed = false;
-    let playedAny = false;
-    try {
-      for (let position = 0; position < playableRequests.length; position += 1) {
-        if (!this.isCurrentSequence(sequence)) return;
-        if (abortController.signal.aborted) {
-          this.setState("idle");
-          return;
-        }
-        const isSoundEffect = playableRequests[position]!.request.kind === "sound_effect";
-        if (isSoundEffect && soundEffectsFailed) continue;
-        // The gap before a part is silence between lines; its audio downloads meanwhile. Still "playing" to listeners.
-        const pause = playedAny ? (playableRequests[position]!.request.pauseBeforeMs ?? 0) : 0;
-        if (pause > 0) {
-          void blobAt(position);
-          await waitMs(pause, abortController.signal);
-          if (!this.isCurrentSequence(sequence)) return;
-          if (abortController.signal.aborted) {
-            this.setState("idle");
-            return;
-          }
-        }
-        this.setState("loading", id ?? null);
-
-        let blob: Blob;
-        try {
-          blob = await blobAt(position);
-        } catch (err) {
-          if (!isSoundEffect || (err instanceof Error && err.name === "AbortError")) throw err;
-          pendingBlobs.delete(position);
-          if (!this.isCurrentSequence(sequence)) return;
-          soundEffectsFailed = true;
-          options.onSoundEffectsFailed?.(err instanceof Error ? err : new Error("Sound effect request failed"));
-          continue;
-        }
-        pendingBlobs.delete(position);
-        for (
-          let ahead = position + 1;
-          ahead <= Math.min(position + lookahead, playableRequests.length - 1);
-          ahead += 1
-        ) {
-          if (soundEffectsFailed && playableRequests[ahead]!.request.kind === "sound_effect") continue;
-          void blobAt(ahead);
-        }
-        if (!this.isCurrentSequence(sequence)) return;
-        if (this.holdWaiters) await this.whileHeld(abortController.signal);
-        if (!this.isCurrentSequence(sequence)) return;
-        if (abortController.signal.aborted) {
-          this.setState("idle");
-          return;
-        }
-
-        const objectUrl = URL.createObjectURL(blob);
-        if (!this.isCurrentSequence(sequence) || abortController.signal.aborted) {
-          URL.revokeObjectURL(objectUrl);
-          if (this.isCurrentSequence(sequence)) this.setState("idle");
-          return;
-        }
-
-        this.cleanup();
-        this.currentObjectUrl = objectUrl;
-        const audio = new Audio(objectUrl);
-        // The speed setting is for voices; a sound effect plays as made.
-        if (!isSoundEffect && options.playbackRate && options.playbackRate > 0 && options.playbackRate !== 1) {
-          audio.playbackRate = options.playbackRate;
-        }
-        this.audio = audio;
-        this.setState("playing", id ?? null);
-        playedAny = true;
-        const partIndex = playableRequests[position]!.index;
-        options.onPartStart?.(partIndex);
-
-        const playbackResult = await new Promise<"ended" | "aborted">((resolve, reject) => {
-          let onAbort: (() => void) | null = null;
-          const cleanupListeners = () => {
-            audio.onended = null;
-            audio.onerror = null;
-            if (onAbort) abortController.signal.removeEventListener("abort", onAbort);
-          };
-          audio.onended = () => {
-            cleanupListeners();
-            resolve("ended");
-          };
-          audio.onerror = () => {
-            cleanupListeners();
-            reject(new Error("TTS audio playback failed"));
-          };
-          onAbort = () => {
-            audio.pause();
-            cleanupListeners();
-            resolve("aborted");
-          };
-          if (abortController.signal.aborted) {
-            onAbort();
-            return;
-          }
-          abortController.signal.addEventListener("abort", onAbort, { once: true });
-          audio.play().then(
-            () => {
-              if (this.audio === audio && !abortController.signal.aborted) options.onPartAudible?.(partIndex);
-            },
-            (err: unknown) => {
-              cleanupListeners();
-              reject(err instanceof Error ? err : new Error("Browser blocked audio playback"));
-            },
-          );
-        });
-
-        if (!this.isCurrentSequence(sequence)) return;
-        if (playbackResult === "aborted") {
-          this.cleanup();
-          this.audio = null;
-          this.setState("idle");
-          return;
-        }
-        this.cleanup();
-        this.audio = null;
-      }
-
-      if (this.isCurrentSequence(sequence)) {
-        this.setState("idle");
-      }
-    } catch (err) {
-      if (!this.isCurrentSequence(sequence)) return;
-      if (err instanceof Error && err.name === "AbortError") {
-        this.setState("idle");
-        return;
-      }
-      const error = err instanceof Error ? err : new Error("TTS request failed");
-      this.lastError = error.message;
-      this.cleanup();
-      this.audio = null;
-      this.setState("error");
-      if (options.throwOnError) throw error;
-    } finally {
-      if (options.signal) {
-        options.signal.removeEventListener("abort", externalAbort);
-      }
-      if (this.abortController === abortController) {
-        this.abortController = null;
-      }
+  private releaseHoldWaiters(): void {
+    const waiters = Array.from(this.holdWaiters);
+    this.holdWaiters.clear();
+    for (const resolve of waiters) {
+      resolve();
     }
   }
 
-  /** True when `id` is what is being spoken now (fetching, playing or paused), not something started after it. */
-  private isActive(id: string | undefined): boolean {
-    return id === undefined || this.activeId === id;
+  private waitWhileHeld(seq: number): Promise<void> {
+    if (!this.isHeld || seq !== this.seq) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.holdWaiters.add(resolve);
+    });
   }
 
-  /** Stop any in-progress fetch or playback. With `id`, only if that caller's audio is the one active. */
-  stop(id?: string): void {
-    if (!this.isActive(id)) return;
-    this.sequence += 1;
-    this.abortController?.abort();
-    this.abortController = null;
-    this.releaseHold();
-
+  private cleanupAudio(): void {
     if (this.audio) {
-      this.audio.pause();
       this.audio.onended = null;
       this.audio.onerror = null;
+      try {
+        this.audio.pause();
+      } catch {
+        // Ignore pause errors on detached audio elements.
+      }
       this.audio = null;
     }
+    if (this.objectUrl) {
+      try {
+        URL.revokeObjectURL(this.objectUrl);
+      } catch {
+        // Ignore revoke errors in non-browser test environments.
+      }
+      this.objectUrl = null;
+    }
+  }
 
-    this.cleanup();
+  generateAudio(text: string, options?: TTSGenerateOptions): Promise<Blob> {
+    const input = {
+      text,
+      ...(options?.speaker ? { speaker: options.speaker } : {}),
+      ...(options?.tone ? { tone: options.tone } : {}),
+      ...(options?.voice ? { voice: options.voice } : {}),
+      ...(options?.kind ? { kind: options.kind } : {}),
+      ...(options?.durationSeconds !== undefined ? { durationSeconds: options.durationSeconds } : {}),
+    };
+    return ttsApi.speak(input, options?.signal);
+  }
+
+  speak(text: string, id: string, options?: TTSSpeakOptions): Promise<void> {
+    return this.speakSequence(
+      [
+        {
+          text,
+          speaker: options?.speaker,
+          tone: options?.tone,
+          voice: options?.voice,
+          kind: options?.kind,
+          durationSeconds: options?.durationSeconds,
+          cacheKey: options?.cacheKey,
+          cacheAliases: options?.cacheAliases,
+        },
+      ],
+      id,
+      {
+        playbackRate: options?.playbackRate,
+        throwOnError: options?.throwOnError,
+        signal: options?.signal,
+      },
+    );
+  }
+
+  async speakSequence(
+    parts: readonly TTSSpeakSequencePart[],
+    id: string,
+    options?: TTSSpeakSequenceOptions,
+  ): Promise<void> {
+    if (options?.signal?.aborted) return;
+
+    const playable = parts.map((part, index) => ({ index, part })).filter(({ part }) => part.text.trim().length > 0);
+    if (playable.length === 0) return;
+
+    this.seq += 1;
+    const seq = this.seq;
+    this.controller?.abort();
+    this.cleanupAudio();
+    this.isHeld = false;
+    this.releaseHoldWaiters();
+
+    const controller = new AbortController();
+    this.controller = controller;
     this.lastError = null;
-    this.setState("idle");
+    this.lastSequence = { parts: [...parts], id, options };
+
+    const onExternalAbort = () => {
+      if (this.seq === seq) {
+        this.stop(id);
+      }
+    };
+    options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    this.setState("loading", id);
+
+    const lookahead = Math.max(0, Math.floor(options?.lookahead ?? 0));
+    const prefetches = new Map<number, Promise<FetchOutcome>>();
+    let soundEffectsDisabled = false;
+
+    const fetchPartBlob = (part: TTSSpeakSequencePart): Promise<Blob> => {
+      const requestOptions: TTSGenerateOptions = {
+        speaker: part.speaker,
+        tone: part.tone,
+        voice: part.voice,
+        kind: part.kind,
+        durationSeconds: part.durationSeconds,
+      };
+      if (part.cacheKey) {
+        return getOrCreateCachedTTSAudioBlob(
+          part.cacheKey,
+          (sharedSignal) => this.generateAudio(part.text, { ...requestOptions, signal: sharedSignal }),
+          part.cacheAliases,
+          controller.signal,
+        );
+      }
+      return this.generateAudio(part.text, { ...requestOptions, signal: controller.signal });
+    };
+
+    const ensureFetch = (playableIndex: number): Promise<FetchOutcome> => {
+      const existing = prefetches.get(playableIndex);
+      if (existing) return existing;
+      const item = playable[playableIndex]!;
+      const outcomePromise = fetchPartBlob(item.part).then(
+        (blob): FetchOutcome => ({ ok: true, blob }),
+        (error: unknown): FetchOutcome => ({ ok: false, error }),
+      );
+      prefetches.set(playableIndex, outcomePromise);
+      return outcomePromise;
+    };
+
+    const prefetchAhead = (currentPlayableIndex: number): void => {
+      if (lookahead <= 0) return;
+      let queued = 0;
+      for (
+        let nextIndex = currentPlayableIndex + 1;
+        nextIndex < playable.length && queued < lookahead;
+        nextIndex += 1
+      ) {
+        const candidate = playable[nextIndex]!;
+        if (candidate.part.kind === "sound_effect" && soundEffectsDisabled) continue;
+        void ensureFetch(nextIndex);
+        queued += 1;
+      }
+    };
+
+    try {
+      for (let playableIndex = 0; playableIndex < playable.length; playableIndex += 1) {
+        if (seq !== this.seq || controller.signal.aborted) return;
+
+        const { index: originalIndex, part } = playable[playableIndex]!;
+        const isSoundEffect = part.kind === "sound_effect";
+        if (isSoundEffect && soundEffectsDisabled) {
+          continue;
+        }
+
+        const fetchPromise = ensureFetch(playableIndex);
+        const pauseBeforeMs = playableIndex > 0 ? Math.max(0, part.pauseBeforeMs ?? 0) : 0;
+
+        let outcome: FetchOutcome;
+        if (pauseBeforeMs > 0) {
+          const [resolvedOutcome] = await Promise.all([fetchPromise, waitWithSignal(pauseBeforeMs, controller.signal)]);
+          outcome = resolvedOutcome;
+        } else {
+          outcome = await fetchPromise;
+        }
+
+        if (seq !== this.seq || controller.signal.aborted) return;
+
+        if (!outcome.ok) {
+          if (isAbortError(outcome.error) || controller.signal.aborted) return;
+          if (isSoundEffect) {
+            if (!soundEffectsDisabled) {
+              soundEffectsDisabled = true;
+              options?.onSoundEffectsFailed?.(toError(outcome.error));
+            }
+            continue;
+          }
+          throw outcome.error;
+        }
+
+        while (this.isHeld) {
+          await this.waitWhileHeld(seq);
+          if (seq !== this.seq || controller.signal.aborted) return;
+        }
+
+        this.cleanupAudio();
+        const objectUrl = URL.createObjectURL(outcome.blob);
+        this.objectUrl = objectUrl;
+        const audio = new Audio(objectUrl);
+        this.audio = audio;
+
+        const rate = isSoundEffect ? 1 : options?.playbackRate;
+        if (typeof rate === "number" && Number.isFinite(rate) && rate > 0) {
+          audio.playbackRate = rate;
+        }
+
+        this.setState("playing", id);
+        options?.onPartStart?.(originalIndex);
+        prefetchAhead(playableIndex);
+
+        try {
+          await audio.play();
+        } catch (error) {
+          if (seq !== this.seq || controller.signal.aborted || isAbortError(error)) return;
+          throw error;
+        }
+
+        if (seq !== this.seq || controller.signal.aborted) return;
+        options?.onPartAudible?.(originalIndex);
+
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            audio.onended = null;
+            audio.onerror = null;
+            resolve();
+          };
+          audio.onended = () => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve();
+          };
+          audio.onerror = () => {
+            controller.signal.removeEventListener("abort", onAbort);
+            reject(new Error("Audio playback failed."));
+          };
+          if (controller.signal.aborted) {
+            onAbort();
+          } else {
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+
+        this.cleanupAudio();
+      }
+
+      if (seq === this.seq) {
+        this.controller = null;
+        this.setState("idle", null);
+      }
+    } catch (error) {
+      if (seq !== this.seq || controller.signal.aborted || isAbortError(error)) {
+        return;
+      }
+      const err = toError(error);
+      this.cleanupAudio();
+      this.controller = null;
+      this.lastError = err.message;
+      this.setState("error", null);
+      if (options?.throwOnError) {
+        throw err;
+      }
+    } finally {
+      options?.signal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
-  /**
-   * Pause the current generated audio without clearing it. Between parts (the next one still downloading, or the
-   * silence before it), the next part is held back instead until `resume()`. With `id`, only that caller's audio.
-   */
+  stop(id?: string): void {
+    if (id !== undefined && this.activeId !== id) return;
+    this.seq += 1;
+    this.controller?.abort();
+    this.controller = null;
+    this.isHeld = false;
+    this.releaseHoldWaiters();
+    this.cleanupAudio();
+    this.lastSequence = null;
+    if (this.state !== "idle" || this.activeId !== null) {
+      this.setState("idle", null);
+    }
+  }
+
   pause(id?: string): void {
-    if (!this.isActive(id)) return;
-    if (this.state === "playing" && this.audio) {
-      this.audio.pause();
-      this.setState("paused");
-      return;
+    if (id !== undefined && this.activeId !== id) return;
+    if (this.state !== "playing" && this.state !== "loading") return;
+    this.isHeld = true;
+    if (this.audio) {
+      try {
+        this.audio.pause();
+      } catch {
+        // Ignore pause errors on audio elements.
+      }
     }
-    if (this.abortController && !this.audio && !this.holdWaiters) {
-      this.holdWaiters = [];
-      this.setState("paused");
-    }
+    this.setState("paused", this.activeId);
   }
 
-  /** Resume paused generated audio. With `id`, only that caller's audio. */
   resume(id?: string): void {
-    if (!this.isActive(id)) return;
-    if (this.holdWaiters) {
-      this.releaseHold();
-      this.setState("loading");
-      return;
+    if (id !== undefined && this.activeId !== id) return;
+    if (this.state !== "paused") return;
+    this.isHeld = false;
+    if (this.audio) {
+      this.setState("playing", this.activeId);
+      void Promise.resolve(this.audio.play()).catch(() => undefined);
+    } else {
+      this.setState("loading", this.activeId);
     }
-    if (this.state !== "paused" || !this.audio) return;
-    const audio = this.audio;
-    this.setState("playing");
-    void audio.play().catch((err) => {
-      if (this.audio !== audio) return;
-      this.cleanup();
-      const error = err instanceof Error ? err : new Error("Browser blocked audio playback");
-      this.lastError = error.message;
-      this.setState("error");
-    });
+    this.releaseHoldWaiters();
   }
 
-  /** Restart the current generated audio from the beginning. */
   restart(): void {
-    if (!this.audio || (this.state !== "playing" && this.state !== "paused")) return;
-    const audio = this.audio;
-    audio.currentTime = 0;
-    this.setState("playing");
-    void audio.play().catch((err) => {
-      if (this.audio !== audio) return;
-      this.cleanup();
-      const error = err instanceof Error ? err : new Error("Browser blocked audio playback");
-      this.lastError = error.message;
-      this.setState("error");
-    });
-  }
-
-  private whileHeld(signal: AbortSignal): Promise<void> {
-    const waiters = this.holdWaiters;
-    if (!waiters || signal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      waiters.push(resolve);
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-  }
-
-  private releaseHold(): void {
-    const waiters = this.holdWaiters;
-    this.holdWaiters = null;
-    for (const resolve of waiters ?? []) resolve();
-  }
-
-  private cleanup(): void {
-    if (this.currentObjectUrl) {
-      URL.revokeObjectURL(this.currentObjectUrl);
-      this.currentObjectUrl = null;
-    }
+    const last = this.lastSequence;
+    if (!last) return;
+    void this.speakSequence(last.parts, last.id, last.options);
   }
 }
 
