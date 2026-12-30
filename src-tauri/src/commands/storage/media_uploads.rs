@@ -312,7 +312,8 @@ pub(crate) fn remove_managed_record_file_checked(
     path_key: &str,
     filename_key: &str,
 ) -> AppResult<()> {
-    let Some(path) = managed_record_file_path(state, folder, record, path_key, filename_key)?
+    let Some(path) =
+        managed_record_path_in_dir(state, folder, record, path_key, filename_key, false)?
     else {
         return Ok(());
     };
@@ -344,6 +345,17 @@ pub(crate) fn managed_record_file_path(
     path_key: &str,
     filename_key: &str,
 ) -> AppResult<Option<PathBuf>> {
+    managed_record_path_in_dir(state, folder, record, path_key, filename_key, true)
+}
+
+fn managed_record_path_in_dir(
+    state: &AppState,
+    folder: &str,
+    record: &Value,
+    path_key: &str,
+    filename_key: &str,
+    require_file: bool,
+) -> AppResult<Option<PathBuf>> {
     let dir = state.data_dir.join(folder);
     if !dir.exists() {
         return Ok(None);
@@ -363,7 +375,9 @@ pub(crate) fn managed_record_file_path(
         } else {
             dir.join(raw_path)
         };
-        if let Some(resolved) = resolve_managed_file_in_dir(&candidate, &canonical_dir) {
+        if let Some(resolved) =
+            resolve_managed_path_in_dir(&candidate, &canonical_dir, require_file)
+        {
             return Ok(Some(resolved));
         }
     }
@@ -377,7 +391,9 @@ pub(crate) fn managed_record_file_path(
         if !raw_filename.contains(['/', '\\', '\0']) && raw_filename != "." && raw_filename != ".."
         {
             let candidate = dir.join(raw_filename);
-            if let Some(resolved) = resolve_managed_file_in_dir(&candidate, &canonical_dir) {
+            if let Some(resolved) =
+                resolve_managed_path_in_dir(&candidate, &canonical_dir, require_file)
+            {
                 return Ok(Some(resolved));
             }
         }
@@ -386,13 +402,19 @@ pub(crate) fn managed_record_file_path(
     Ok(None)
 }
 
-fn resolve_managed_file_in_dir(candidate: &Path, canonical_dir: &Path) -> Option<PathBuf> {
+fn resolve_managed_path_in_dir(
+    candidate: &Path,
+    canonical_dir: &Path,
+    require_file: bool,
+) -> Option<PathBuf> {
     let canonical = fs::canonicalize(candidate).ok()?;
-    if canonical.starts_with(canonical_dir) && canonical.is_file() {
-        Some(canonical)
-    } else {
-        None
+    if !canonical.starts_with(canonical_dir) || canonical == canonical_dir {
+        return None;
     }
+    if require_file && !canonical.is_file() {
+        return None;
+    }
+    Some(canonical)
 }
 
 fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
@@ -1089,5 +1111,40 @@ mod tests {
         let (raw_mime, raw_decoded) = decode_image_payload(&b64, "avatar").expect("raw b64 ok");
         assert_eq!(raw_mime, "image/png");
         assert_eq!(raw_decoded, png);
+    }
+
+    #[test]
+    fn remove_managed_record_file_checked_reports_directory_delete_failure() {
+        let state = test_state("remove-checked-dir");
+        let managed_dir = state.data_dir.join("gallery");
+        let dir_target = managed_dir.join("rollback-file-failure.png");
+        fs::create_dir_all(&dir_target).expect("directory fixture should create");
+
+        let record = json!({
+            "filePath": dir_target.to_string_lossy(),
+            "filename": "rollback-file-failure.png"
+        });
+
+        // managed_record_file_path still only resolves regular files
+        assert!(
+            managed_record_file_path(&state, "gallery", &record, "filePath", "filename")
+                .expect("file lookup should succeed")
+                .is_none()
+        );
+
+        // remove_managed_record_file_checked attempts removal and reports failure
+        let err =
+            remove_managed_record_file_checked(&state, "gallery", &record, "filePath", "filename")
+                .expect_err("deleting a directory via remove_file must report cleanup failure");
+        assert_eq!(err.code, "storage_file_delete_failed");
+        assert!(dir_target.is_dir());
+
+        // Pointing at the managed folder itself must be ignored safely
+        let root_record = json!({ "filePath": managed_dir.to_string_lossy() });
+        remove_managed_record_file_checked(&state, "gallery", &root_record, "filePath", "filename")
+            .expect("managed root directory itself must not be removed");
+        assert!(managed_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&state.data_dir);
     }
 }
