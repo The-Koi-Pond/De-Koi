@@ -2,23 +2,23 @@ import { SpriteCleanupEditor, SpriteFrameEditor, type SpriteInfo } from "../../.
 
 interface PersonaSpriteEditorsProps {
   framingSprite: SpriteInfo | null;
-  savingFrame: boolean;
   wandCleanupSprite: SpriteInfo | null;
-  savingWandCleanup: boolean;
+  applyingFrame: boolean;
+  applyingWandCleanup: boolean;
   displayExpression: (expression: string) => string;
-  onApplySpriteFrame: (croppedDataUrl: string) => void | Promise<void>;
+  onApplyFrame: (dataUrl: string) => Promise<void>;
   onCloseFrame: () => void;
-  onApplyWandCleanup: (cleanedDataUrl: string) => void | Promise<void>;
+  onApplyWandCleanup: (dataUrl: string) => Promise<void>;
   onCloseWandCleanup: () => void;
 }
 
 export function PersonaSpriteEditors({
   framingSprite,
-  savingFrame,
   wandCleanupSprite,
-  savingWandCleanup,
+  applyingFrame,
+  applyingWandCleanup,
   displayExpression,
-  onApplySpriteFrame,
+  onApplyFrame,
   onCloseFrame,
   onApplyWandCleanup,
   onCloseWandCleanup,
@@ -30,8 +30,8 @@ export function PersonaSpriteEditors({
           imageUrl={framingSprite.url}
           label={displayExpression(framingSprite.expression)}
           filename={framingSprite.filename}
-          applying={savingFrame}
-          onApply={onApplySpriteFrame}
+          applying={applyingFrame}
+          onApply={onApplyFrame}
           onClose={onCloseFrame}
         />
       )}
@@ -41,7 +41,7 @@ export function PersonaSpriteEditors({
           imageUrl={wandCleanupSprite.url}
           label={displayExpression(wandCleanupSprite.expression)}
           filename={wandCleanupSprite.filename}
-          applying={savingWandCleanup}
+          applying={applyingWandCleanup}
           onApply={onApplyWandCleanup}
           onClose={onCloseWandCleanup}
         />

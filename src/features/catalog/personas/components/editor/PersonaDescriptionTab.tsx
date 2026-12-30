@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Maximize2, Plus, X } from "lucide-react";
+import { Maximize2, Plus, Trash2 } from "lucide-react";
+
 import { AvatarCropWidget } from "../../../../../shared/components/ui/avatar-crop";
 import { ExpandedTextarea } from "../../../../../shared/components/ui/ExpandedTextarea";
 import { HelpTooltip } from "../../../../../shared/components/ui/HelpTooltip";
@@ -7,43 +8,41 @@ import { TagInput } from "../../../../../shared/components/ui/TagInput";
 import { cn, generateClientId } from "../../../../../shared/lib/utils";
 import type { AltDescriptionEntry, PersonaFormData } from "../../lib/persona-editor-model";
 
-export function PersonaDescriptionTab({
-  formData,
-  updateField,
-  avatarPreview,
-}: {
+interface PersonaDescriptionTabProps {
   formData: PersonaFormData;
   updateField: <K extends keyof PersonaFormData>(key: K, value: PersonaFormData[K]) => void;
   avatarPreview: string | null;
-}) {
-  const altDescs = formData.altDescriptions;
-  const [expandedField, setExpandedField] = useState<"description" | string | null>(null);
+}
+
+export function PersonaDescriptionTab({ formData, updateField, avatarPreview }: PersonaDescriptionTabProps) {
   const [newTag, setNewTag] = useState("");
+  const [expandedField, setExpandedField] = useState<"description" | string | null>(null);
 
-  const updateAltDescs = (next: AltDescriptionEntry[]) => {
-    updateField("altDescriptions", next);
+  const handleAddExtension = () => {
+    const next: AltDescriptionEntry = {
+      id: generateClientId(),
+      label: "Extension",
+      content: "",
+      active: true,
+    };
+    updateField("altDescriptions", [...formData.altDescriptions, next]);
   };
 
-  const addAltDesc = () => {
-    updateAltDescs([...altDescs, { id: generateClientId(), label: "Extension", content: "", active: true }]);
-  };
-
-  const toggleAltDesc = (id: string) => {
-    updateAltDescs(
-      altDescs.map((description) =>
-        description.id === id ? { ...description, active: !description.active } : description,
-      ),
+  const handleUpdateExtension = (id: string, patch: Partial<AltDescriptionEntry>) => {
+    updateField(
+      "altDescriptions",
+      formData.altDescriptions.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)),
     );
   };
 
-  const updateAltDescField = (id: string, field: "label" | "content", value: string) => {
-    updateAltDescs(
-      altDescs.map((description) => (description.id === id ? { ...description, [field]: value } : description)),
+  const handleRemoveExtension = (id: string) => {
+    updateField(
+      "altDescriptions",
+      formData.altDescriptions.filter((entry) => entry.id !== id),
     );
-  };
-
-  const removeAltDesc = (id: string) => {
-    updateAltDescs(altDescs.filter((description) => description.id !== id));
+    if (expandedField === id) {
+      setExpandedField(null);
+    }
   };
 
   return (
@@ -58,11 +57,11 @@ export function PersonaDescriptionTab({
       )}
 
       <div>
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold">Description</h3>
             <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-              Your general description. This is sent in every prompt so the AI knows who you are.
+              Sent in every prompt so characters know who you are.
             </p>
           </div>
           <button
@@ -72,13 +71,13 @@ export function PersonaDescriptionTab({
             title="Expand editor"
             aria-label="Expand description editor"
           >
-            <Maximize2 size="0.875rem" />
+            <Maximize2 size="0.875rem" aria-hidden="true" />
           </button>
         </div>
         <textarea
           value={formData.description}
           onChange={(event) => updateField("description", event.target.value)}
-          placeholder="Describe who you are, your role in the story, and your key traits…"
+          placeholder="Describe your persona's identity, role, and key details…"
           rows={12}
           className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-4 text-sm leading-relaxed outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 focus:border-emerald-400/40 focus:ring-1 focus:ring-emerald-400/20"
         />
@@ -89,111 +88,102 @@ export function PersonaDescriptionTab({
 
       <TagInput
         label="Tags"
-        help={
-          <HelpTooltip text="Labels for organizing personas. Use tags like 'fantasy', 'modern', 'OC' etc. to categorize and filter." />
-        }
+        tone="emerald"
+        help={<HelpTooltip text="Tags help you organize and filter personas in the sidebar." />}
         tags={formData.tags}
         inputValue={newTag}
         onInputChange={setNewTag}
         onTagsChange={(tags) => updateField("tags", tags)}
-        tone="emerald"
+        inputAriaLabel="Add persona tag"
       />
 
-      <div>
-        <div className="mb-4 flex items-center justify-between">
+      <div className="space-y-3 border-t border-[var(--border)] pt-5">
+        <div className="flex items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold">Description Extensions</h3>
             <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-              Toggleable additions appended to your main description. Use these for situational details like combat
-              skills, relationships, or temporary states.
+              Optional extra notes you can toggle on or off without rewriting your main description.
             </p>
           </div>
           <button
             type="button"
-            onClick={addAltDesc}
-            className="flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[0.6875rem] font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
+            onClick={handleAddExtension}
+            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
           >
-            <Plus size="0.75rem" />
+            <Plus size="0.75rem" aria-hidden="true" />
             Add
           </button>
         </div>
 
-        {altDescs.length === 0 ? (
-          <p className="text-[0.6875rem] italic text-[var(--muted-foreground)]">
-            No description extensions yet. Add one to toggle extra context on and off.
+        {formData.altDescriptions.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-5 text-center text-xs italic text-[var(--muted-foreground)]">
+            No description extensions yet. Add one for alternate outfits, AUs, or situational notes.
           </p>
         ) : (
           <div className="space-y-3">
-            {altDescs.map((description) => (
-              <div
-                key={description.id}
-                className={cn(
-                  "rounded-xl border bg-[var(--card)] p-4 transition-all",
-                  description.active
-                    ? "border-emerald-400/30 ring-1 ring-emerald-400/10"
-                    : "border-[var(--border)] opacity-60",
-                )}
-              >
-                <div className="mb-3 flex items-center gap-2">
-                  <label className="relative flex h-5 w-9 shrink-0 cursor-pointer items-center">
-                    <input
-                      type="checkbox"
-                      checked={description.active}
-                      onChange={() => toggleAltDesc(description.id)}
-                      className="peer sr-only"
-                      aria-label={`${description.active ? "Disable" : "Enable"} ${description.label || "description extension"}`}
-                    />
-                    <span
-                      className={cn(
-                        "flex h-5 w-9 items-center rounded-full p-0.5 transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-emerald-400/60",
-                        description.active ? "bg-emerald-500" : "bg-[var(--muted-foreground)]/30",
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "h-4 w-4 rounded-full bg-white shadow-sm transition-transform",
-                          description.active && "translate-x-4",
-                        )}
+            {formData.altDescriptions.map((description) => {
+              const displayLabel = description.label || "description extension";
+              return (
+                <div
+                  key={description.id}
+                  className={cn(
+                    "rounded-xl border bg-[var(--card)]/70 p-3.5 transition-all",
+                    description.active
+                      ? "border-emerald-400/30 ring-1 ring-emerald-400/10"
+                      : "border-[var(--border)] opacity-60",
+                  )}
+                >
+                  <div className="mb-2.5 flex items-center gap-2">
+                    <label className="inline-flex shrink-0 cursor-pointer items-center">
+                      <input
+                        type="checkbox"
+                        checked={description.active}
+                        onChange={(event) => handleUpdateExtension(description.id, { active: event.target.checked })}
+                        aria-label={`${description.active ? "Disable" : "Enable"} ${displayLabel}`}
+                        className="h-4 w-4 accent-emerald-500"
                       />
-                    </span>
-                  </label>
-                  <input
-                    value={description.label}
-                    onChange={(event) => updateAltDescField(description.id, "label", event.target.value)}
-                    className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--input)] px-2.5 py-1 text-xs font-medium outline-none focus:border-emerald-400/40"
-                    placeholder="Label (e.g. Combat Skills)"
+                    </label>
+                    <input
+                      type="text"
+                      value={description.label}
+                      onChange={(event) => handleUpdateExtension(description.id, { label: event.target.value })}
+                      placeholder="Extension label"
+                      aria-label="Extension label"
+                      className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1 text-xs font-medium outline-none transition-colors hover:border-[var(--border)] focus:border-emerald-400/40 focus:bg-[var(--secondary)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setExpandedField(description.id)}
+                      className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                      title="Expand editor"
+                      aria-label={`Expand ${displayLabel} editor`}
+                    >
+                      <Maximize2 size="0.8125rem" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveExtension(description.id)}
+                      className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)]"
+                      title="Remove extension"
+                      aria-label={`Remove ${displayLabel}`}
+                    >
+                      <Trash2 size="0.8125rem" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <textarea
+                    value={description.content}
+                    onChange={(event) => handleUpdateExtension(description.id, { content: event.target.value })}
+                    placeholder="Write extra details included when this extension is enabled…"
+                    rows={4}
+                    className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-3 text-xs leading-relaxed outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 focus:border-emerald-400/40 focus:ring-1 focus:ring-emerald-400/20"
                   />
-                  <button
-                    type="button"
-                    onClick={() => removeAltDesc(description.id)}
-                    className="rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:bg-red-500/15 hover:text-red-400"
-                    title="Remove extension"
-                    aria-label={`Remove ${description.label || "description extension"}`}
-                  >
-                    <X size="0.75rem" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedField(description.id)}
-                    className="rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
-                    title="Expand editor"
-                    aria-label={`Expand ${description.label || "description extension"} editor`}
-                  >
-                    <Maximize2 size="0.75rem" />
-                  </button>
+                  <p className="mt-1 text-right text-[0.625rem] text-[var(--muted-foreground)]">
+                    {description.content.length} characters
+                  </p>
                 </div>
-                <textarea
-                  value={description.content}
-                  onChange={(event) => updateAltDescField(description.id, "content", event.target.value)}
-                  placeholder="Additional description content…"
-                  rows={4}
-                  className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm leading-relaxed outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 focus:border-emerald-400/40 focus:ring-1 focus:ring-emerald-400/20"
-                />
-                <p className="mt-1 text-right text-[0.625rem] text-[var(--muted-foreground)]">
-                  {description.content.length} characters
-                </p>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -204,17 +194,18 @@ export function PersonaDescriptionTab({
         title="Description"
         value={formData.description}
         onChange={(value) => updateField("description", value)}
-        placeholder="Describe who you are, your role in the story, and your key traits…"
+        placeholder="Describe your persona's identity, role, and key details…"
       />
-      {altDescs.map((description) => (
+
+      {formData.altDescriptions.map((description) => (
         <ExpandedTextarea
           key={description.id}
           open={expandedField === description.id}
           onClose={() => setExpandedField(null)}
           title={description.label || "Description Extension"}
           value={description.content}
-          onChange={(value) => updateAltDescField(description.id, "content", value)}
-          placeholder="Additional description content…"
+          onChange={(value) => handleUpdateExtension(description.id, { content: value })}
+          placeholder="Write extra details included when this extension is enabled…"
         />
       ))}
     </div>

@@ -1,10 +1,10 @@
 import { avatarFileUrlFromPath } from "../../../../shared/api/local-file-api";
 
-export type PersonaAvatarSource = {
+export interface PersonaAvatarSource {
   avatarPath?: string | null;
   avatarFilePath?: string | null;
   avatarFilename?: string | null;
-};
+}
 
 export function personaAvatarUrl(source: PersonaAvatarSource | null | undefined): string | null {
   if (!source) return null;

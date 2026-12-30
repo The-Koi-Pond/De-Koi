@@ -1,17 +1,17 @@
-import { useCallback, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { downloadPayloadFromApiValue, triggerDownload } from "../../../../../shared/api/download-payload";
 import { showAlertDialog, showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
-import { getErrorMessage } from "../../../../../shared/lib/error-message";
-import { cn } from "../../../../../shared/lib/utils";
+import { getErrorMessage, toUserMessage } from "../../../../../shared/lib/error-message";
 import { downloadBlob, loadUrlBlob } from "../../../../../shared/lib/url-blob";
+import { cn } from "../../../../../shared/lib/utils";
+import type { ImageGenerationConnectionOption } from "../../../../../shared/types/image-generation";
 import {
-  spriteKeys,
-  SpriteGenerationDialog,
-  type SpriteInfo,
   restoreSpritePointAskingFirst,
+  SpriteGenerationDialog,
+  spriteKeys,
   useCleanupSavedSprites,
   useDeleteSprite,
   useExportSpritesArchive,
@@ -20,6 +20,8 @@ import {
   useSpriteCapabilities,
   useUploadSprite,
   useUploadSprites,
+  type SpriteInfo,
+  type SpriteUploadItem,
 } from "../../../sprites/index";
 import {
   displaySpriteExpression,
@@ -35,192 +37,245 @@ import { PersonaSpriteEditors } from "./PersonaSpriteEditors";
 import { PersonaSpriteGrid } from "./PersonaSpriteGrid";
 import { PersonaSpriteUploadPanel } from "./PersonaSpriteUploadPanel";
 
-// ── Persona Sprites Tab ──
+const IMAGE_FILE_PATTERN = /\.(png|jpg|jpeg|gif|webp|avif)$/i;
+const FOLDER_UPLOAD_BATCH_SIZE = 8;
+
+interface PersonaSpritesTabProps {
+  personaId: string;
+  defaultAppearance?: string;
+  defaultAvatarUrl?: string | null;
+  imageConnections: ImageGenerationConnectionOption[];
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error(`Could not read ${file.name}.`));
+      }
+    };
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
 
 export function PersonaSpritesTab({
   personaId,
   defaultAppearance,
   defaultAvatarUrl,
   imageConnections,
-}: {
-  personaId: string;
-  defaultAppearance?: string;
-  defaultAvatarUrl?: string | null;
-  imageConnections: Array<{ id: string; name: string; model?: string | null; provider?: string | null }>;
-}) {
-  const { data: sprites, isLoading } = usePersonaSprites(personaId);
-  const { data: spriteCapabilities } = useSpriteCapabilities();
+}: PersonaSpritesTabProps) {
+  const qc = useQueryClient();
+
+  const { data: allSprites = [], isLoading } = usePersonaSprites(personaId);
+  const { data: capabilities } = useSpriteCapabilities();
   const uploadSprite = useUploadSprite();
   const uploadSprites = useUploadSprites();
   const deleteSprite = useDeleteSprite();
   const exportSpritesArchive = useExportSpritesArchive();
   const cleanupSavedSprites = useCleanupSavedSprites();
   const restoreSpriteCleanupPoint = useRestoreSpriteCleanupPoint();
-  const queryClient = useQueryClient();
+
   const [category, setCategory] = useState<PersonaSpriteCategory>("expressions");
   const [newExpression, setNewExpression] = useState("");
-  const [uploading, setUploading] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [cleaningSprites, setCleaningSprites] = useState(false);
   const [savedCleanupStrength, setSavedCleanupStrength] = useState(35);
-  const [restoringCleanup, setRestoringCleanup] = useState(false);
+  const [folderProgress, setFolderProgress] = useState<{ done: number; total: number } | null>(null);
   const [lastCleanupRestorePointId, setLastCleanupRestorePointId] = useState<string | null>(null);
-  // Set when the restore point is an editor save's: the sprite it undoes. Null for a cleanup's.
   const [lastEditedSprite, setLastEditedSprite] = useState<string | null>(null);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
-  const [framingSprite, setFramingSprite] = useState<SpriteInfo | null>(null);
-  const [savingFrame, setSavingFrame] = useState(false);
-  const [wandCleanupSprite, setWandCleanupSprite] = useState<SpriteInfo | null>(null);
-  const [savingWandCleanup, setSavingWandCleanup] = useState(false);
   const [deleteSpriteRequest, setDeleteSpriteRequest] = useState<SpriteInfo | null>(null);
   const [deletingSprites, setDeletingSprites] = useState<"single" | "all" | null>(null);
-  const [folderProgress, setFolderProgress] = useState<{ done: number; total: number } | null>(null);
-  const [spriteGenOpen, setSpriteGenOpen] = useState(false);
+  const [framingSprite, setFramingSprite] = useState<SpriteInfo | null>(null);
+  const [applyingFrame, setApplyingFrame] = useState(false);
+  const [wandCleanupSprite, setWandCleanupSprite] = useState<SpriteInfo | null>(null);
+  const [applyingWandCleanup, setApplyingWandCleanup] = useState(false);
+  const [generateOpen, setGenerateOpen] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
-  const pendingExpressionRef = useRef("");
+  const pendingExpressionRef = useRef<string | null>(null);
 
-  const allSprites = (sprites as SpriteInfo[] | undefined) ?? [];
-  const portraitExpressionNames = getPortraitExpressionNames(allSprites);
-  const visibleSprites = getVisibleSprites(allSprites, category);
-  const existingExpressions = getExistingSpriteExpressions(visibleSprites, category);
-  const suggestedExpressions = getSuggestedSpriteExpressions(existingExpressions);
-  const spriteGenerationUnavailable = spriteCapabilities?.spriteGenerationAvailable === false;
-  const spriteGenerationReason = spriteCapabilities?.reason ?? "Sprite generation is unavailable on this platform.";
-  const backgroundCleanupUnavailable = spriteCapabilities?.backgroundRemovalAvailable === false;
-  const backgroundCleanupReason = spriteCapabilities?.reason ?? "Background cleanup is unavailable on this platform.";
-  const cleanupEngineUnavailable = spriteCapabilities?.cleanupEngine?.installed === false;
-  const cleanupEngineReason = spriteCapabilities?.cleanupEngine?.reason ?? "Sprite cleanup is not available.";
-
-  const displayExpression = useCallback((stored: string) => displaySpriteExpression(stored, category), [category]);
-
-  const startUpload = useCallback((expression: string) => {
-    if (!expression) return;
-    pendingExpressionRef.current = expression;
-    fileInputRef.current?.click();
+  useEffect(() => {
+    folderInputRef.current?.setAttribute("webkitdirectory", "");
   }, []);
 
-  const startUploadForCategory = useCallback(
-    (expression: string) => {
-      startUpload(normalizeSpriteExpression(expression, category));
-    },
-    [category, startUpload],
+  useEffect(() => {
+    setFramingSprite(null);
+    setWandCleanupSprite(null);
+    setDeleteSpriteRequest(null);
+    setLastCleanupRestorePointId(null);
+    setLastEditedSprite(null);
+  }, [personaId]);
+
+  const displayExpression = useCallback(
+    (expression: string) => displaySpriteExpression(expression, category),
+    [category],
   );
 
-  const handleUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+  const portraitExpressionNames = useMemo(() => getPortraitExpressionNames(allSprites), [allSprites]);
+  const visibleSprites = useMemo(() => getVisibleSprites(allSprites, category), [allSprites, category]);
+  const existingExpressions = useMemo(
+    () => getExistingSpriteExpressions(visibleSprites, category),
+    [visibleSprites, category],
+  );
+  const suggestedExpressions = useMemo(() => getSuggestedSpriteExpressions(existingExpressions), [existingExpressions]);
+
+  const spriteGenerationUnavailable =
+    capabilities && !capabilities.spriteGenerationAvailable
+      ? capabilities.reason || "Sprite generation is unavailable on this setup."
+      : null;
+  const backgroundCleanupUnavailable =
+    capabilities && !capabilities.backgroundRemovalAvailable
+      ? capabilities.reason || "Background cleanup is unavailable on this setup."
+      : null;
+  const cleanupEngineUnavailable =
+    capabilities?.cleanupEngine && !capabilities.cleanupEngine.installed
+      ? capabilities.cleanupEngine.reason || null
+      : null;
+
+  const rememberEditRestorePoint = useCallback(
+    (restorePointId: string | undefined, expression: string) => {
+      if (!restorePointId) return;
+      setLastCleanupRestorePointId(restorePointId);
+      setLastEditedSprite(displayExpression(expression));
+    },
+    [displayExpression],
+  );
+
+  const triggerSingleUploadForExpression = useCallback(
+    (rawExpression: string, alreadyNormalized = false) => {
+      const normalized = alreadyNormalized ? rawExpression : normalizeSpriteExpression(rawExpression, category);
+      if (!normalized) {
+        toast.error("Enter a valid expression or pose name first.");
+        return;
+      }
+      pendingExpressionRef.current = normalized;
+      fileInputRef.current?.click();
+    },
+    [category],
+  );
+
+  const handleSingleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (!file) return;
-    const expression = pendingExpressionRef.current || normalizeSpriteExpression(newExpression, category);
-    if (!expression) return;
-
-    setUploading(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        await uploadSprite.mutateAsync({
-          spriteOwnerId: personaId,
-          ownerType: "persona",
-          expression,
-          image: reader.result as string,
-        });
-        setNewExpression("");
-        pendingExpressionRef.current = "";
-      } catch (error) {
-        toast.error(getErrorMessage(error, "Couldn't upload sprite. Try again."));
-      } finally {
-        setUploading(false);
-      }
-    };
-    reader.onerror = () => {
-      toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
-      setUploading(false);
-    };
-    reader.readAsDataURL(file);
     event.target.value = "";
-  };
+    const expression = pendingExpressionRef.current;
+    pendingExpressionRef.current = null;
+    if (!file || !expression) return;
 
-  const handleFolderUpload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const files = event.target.files;
-    if (!files || files.length === 0) return;
-    const imageFiles = Array.from(files).filter((file) => /\.(png|jpg|jpeg|gif|webp|avif)$/i.test(file.name));
-    if (imageFiles.length === 0) return;
-
-    setFolderProgress({ done: 0, total: imageFiles.length });
     try {
-      const uploads: Array<{ expression: string; image: string }> = [];
-      const folderCategory = category;
-      let skipped = 0;
-      for (let index = 0; index < imageFiles.length; index++) {
-        const file = imageFiles[index]!;
-        const expression = file.name.replace(/\.[^.]+$/, "").trim();
-        const normalized = normalizeSpriteExpression(expression, folderCategory);
-        if (!normalized) {
-          skipped += 1;
-          setFolderProgress({ done: index + 1, total: imageFiles.length });
-          continue;
-        }
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
-          reader.readAsDataURL(file);
-        }).catch(() => {
-          skipped += 1;
-          return null;
-        });
-        if (dataUrl) {
-          uploads.push({ expression: normalized, image: dataUrl });
-        }
-        setFolderProgress({ done: index + 1, total: imageFiles.length });
-      }
-      if (uploads.length > 0) {
-        const result = await uploadSprites.mutateAsync({
-          spriteOwnerId: personaId,
-          ownerType: "persona",
-          sprites: uploads,
-        });
-        if (result.failed.length > 0 || skipped > 0) {
-          toast.warning(
-            `${result.failed.length + skipped} sprite${result.failed.length + skipped === 1 ? "" : "s"} couldn't be imported. Check those files are images, then try again.`,
-          );
-        } else {
-          toast.success(`Imported ${result.imported} sprite${result.imported === 1 ? "" : "s"}.`);
-        }
-      } else if (skipped > 0) {
-        toast.error("No sprites could be imported. Check that the files are images, then try again.");
-      }
+      const image = await readFileAsDataUrl(file);
+      await uploadSprite.mutateAsync({
+        spriteOwnerId: personaId,
+        ownerType: "persona",
+        expression,
+        image,
+      });
+      setNewExpression("");
     } catch (error) {
-      toast.error(getErrorMessage(error, "Couldn't import sprites. Try again."));
-    } finally {
-      setFolderProgress(null);
-      event.target.value = "";
+      toast.error(toUserMessage(error, { fallback: "Couldn't upload sprite. Try again." }));
     }
   };
 
-  const handleDeleteSingleSprite = useCallback(async () => {
-    if (!deleteSpriteRequest) return;
+  const handleFolderFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const folderCategory = category;
+    const files = Array.from(event.target.files ?? []).filter((file) => IMAGE_FILE_PATTERN.test(file.name));
+    event.target.value = "";
+
+    if (files.length === 0) {
+      toast.error("No supported image files found in that folder.");
+      return;
+    }
+
+    const candidates = files
+      .map((file) => {
+        const baseName = file.name.replace(/\.[^.]+$/, "");
+        const expression = normalizeSpriteExpression(baseName, folderCategory);
+        return expression ? { file, expression } : null;
+      })
+      .filter((item): item is { file: File; expression: string } => item !== null);
+
+    if (candidates.length === 0) {
+      toast.error("No valid sprite names found in that folder.");
+      return;
+    }
+
+    setFolderProgress({ done: 0, total: candidates.length });
+    let importedCount = 0;
+    let failedCount = 0;
+
+    try {
+      for (let start = 0; start < candidates.length; start += FOLDER_UPLOAD_BATCH_SIZE) {
+        const slice = candidates.slice(start, start + FOLDER_UPLOAD_BATCH_SIZE);
+        const batchItems: SpriteUploadItem[] = [];
+
+        for (const item of slice) {
+          try {
+            const image = await readFileAsDataUrl(item.file);
+            batchItems.push({ expression: item.expression, image });
+          } catch {
+            failedCount += 1;
+          }
+        }
+
+        if (batchItems.length > 0) {
+          const result = await uploadSprites.mutateAsync({
+            spriteOwnerId: personaId,
+            ownerType: "persona",
+            sprites: batchItems,
+          });
+          importedCount += result.imported;
+          failedCount += result.failed.length;
+        }
+
+        setFolderProgress({
+          done: Math.min(start + slice.length, candidates.length),
+          total: candidates.length,
+        });
+      }
+
+      if (importedCount > 0 && failedCount === 0) {
+        toast.success(`Uploaded ${importedCount} sprite${importedCount === 1 ? "" : "s"}.`);
+      } else if (importedCount > 0) {
+        toast.warning(`Uploaded ${importedCount} sprites, ${failedCount} failed.`);
+      } else {
+        toast.error("Couldn't upload sprites from that folder. Try again.");
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't upload sprite folder. Try again." }));
+    } finally {
+      setFolderProgress(null);
+    }
+  };
+
+  const handleDeleteSingle = async (expression: string) => {
     setDeletingSprites("single");
     try {
       await deleteSprite.mutateAsync({
         spriteOwnerId: personaId,
         ownerType: "persona",
-        expression: deleteSpriteRequest.expression,
+        expression,
       });
+      setFramingSprite((current) => (current?.expression === expression ? null : current));
+      setWandCleanupSprite((current) => (current?.expression === expression ? null : current));
       setDeleteSpriteRequest(null);
     } catch (error) {
-      toast.error(getErrorMessage(error, "Couldn't delete sprite. Try again."));
+      toast.error(toUserMessage(error, { fallback: "Couldn't delete sprite. Try again." }));
     } finally {
       setDeletingSprites(null);
     }
-  }, [deleteSprite, deleteSpriteRequest, personaId]);
+  };
 
-  const handleDeleteVisibleSprites = useCallback(async () => {
+  const handleDeleteAllVisible = async () => {
     if (visibleSprites.length === 0) return;
     setDeletingSprites("all");
     let deletedCount = 0;
     let failedCount = 0;
+    const targets = [...visibleSprites];
+
     try {
-      for (const sprite of visibleSprites) {
+      for (const sprite of targets) {
         try {
           await deleteSprite.mutateAsync({
             spriteOwnerId: personaId,
@@ -232,81 +287,61 @@ export function PersonaSpritesTab({
           failedCount += 1;
         }
       }
-      if (failedCount > 0) {
-        toast.warning(
-          `Deleted ${deletedCount} sprite${deletedCount === 1 ? "" : "s"}; ${failedCount} couldn't be deleted. Try those again.`,
-        );
-      } else {
-        toast.success(`Deleted ${deletedCount} sprite${deletedCount === 1 ? "" : "s"}.`);
+
+      if (deletedCount > 0) {
+        setFramingSprite(null);
+        setWandCleanupSprite(null);
       }
-      if (deletedCount > 0 || failedCount === 0) setDeleteSpriteRequest(null);
+
+      if (failedCount === 0) {
+        toast.success(`Deleted ${deletedCount} sprite${deletedCount === 1 ? "" : "s"}.`);
+      } else if (deletedCount > 0) {
+        toast.warning(`Deleted ${deletedCount} of ${targets.length} sprites. ${failedCount} failed.`);
+      } else {
+        toast.error("Couldn't delete those sprites. Try again.");
+      }
+      setDeleteSpriteRequest(null);
     } finally {
       setDeletingSprites(null);
     }
-  }, [deleteSprite, personaId, visibleSprites]);
+  };
 
-  const downloadSpriteFile = useCallback(async (sprite: SpriteInfo) => {
-    const blob = await loadUrlBlob(sprite.url, { errorMessage: `Failed to download ${sprite.expression}` });
-    downloadBlob(blob, sprite.filename || `${sprite.expression}.png`);
-  }, []);
-
-  const handleDownloadSprite = useCallback(
-    async (sprite: SpriteInfo) => {
-      try {
-        await downloadSpriteFile(sprite);
-      } catch (error) {
-        toast.error(getErrorMessage(error, "Couldn't download sprite. Try again."));
-      }
-    },
-    [downloadSpriteFile],
-  );
-
-  const handleExportSprites = useCallback(
-    async (spritesToExport: SpriteInfo[], modeLabel: "visible" | "all") => {
-      if (spritesToExport.length === 0) return;
-
-      setExporting(true);
-
-      try {
-        const result = await exportSpritesArchive.mutateAsync({
-          spriteOwnerId: personaId,
-          ownerType: "persona",
-          expressions: spritesToExport.map((sprite) => sprite.expression),
-        });
-        triggerDownload(downloadPayloadFromApiValue(result, "sprites.zip", "application/zip"));
-        toast.success(
-          modeLabel === "all"
-            ? `Exported ${spritesToExport.length} sprites as an archive.`
-            : `Exported ${spritesToExport.length} ${category === "full-body" ? "full-body" : "expression"} sprite${spritesToExport.length === 1 ? "" : "s"} as an archive.`,
-        );
-      } catch (error) {
-        await showAlertDialog({
-          title: "Export Failed",
-          message: getErrorMessage(error, "No sprites were exported. Please try again."),
-          tone: "destructive",
-        });
-      } finally {
-        setExporting(false);
-      }
-    },
-    [category, exportSpritesArchive, personaId],
-  );
-
-  const handleCleanVisibleSprites = useCallback(async () => {
-    if (visibleSprites.length === 0) return;
-
-    const modeLabel = category === "full-body" ? "full-body" : "expression";
-    if (
-      !(await showConfirmDialog({
-        title: "Clean Sprite Backgrounds",
-        message: `Run background cleanup on ${visibleSprites.length} saved ${modeLabel} sprite${visibleSprites.length === 1 ? "" : "s"} at strength ${savedCleanupStrength}? De-Koi will keep a restore point in case the cleanup looks wrong.`,
-        confirmLabel: "Clean",
-      }))
-    ) {
-      return;
+  const handleDownloadSprite = async (sprite: SpriteInfo) => {
+    try {
+      const blob = await loadUrlBlob(sprite.url, { errorMessage: "Couldn't download sprite." });
+      downloadBlob(blob, sprite.filename || `${sprite.expression}.png`);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't download sprite. Try again." }));
     }
+  };
 
-    setCleaningSprites(true);
+  const handleExportArchive = async (scope: "category" | "all") => {
+    try {
+      const result = await exportSpritesArchive.mutateAsync({
+        spriteOwnerId: personaId,
+        ownerType: "persona",
+        ...(scope === "category" ? { expressions: visibleSprites.map((sprite) => sprite.expression) } : {}),
+      });
+      triggerDownload(downloadPayloadFromApiValue(result, "sprites.zip", "application/zip"));
+    } catch (error) {
+      await showAlertDialog({
+        title: "Export Failed",
+        message: toUserMessage(error, { fallback: "Couldn't export sprites. Try again." }),
+        tone: "destructive",
+      });
+    }
+  };
+
+  const handleCleanBackgrounds = async () => {
+    if (visibleSprites.length === 0 || cleanupSavedSprites.isPending) return;
+    const modeLabel = category === "full-body" ? "full-body" : "expression";
+    const confirmed = await showConfirmDialog({
+      title: "Clean Backgrounds",
+      message: `Clean backgrounds on ${visibleSprites.length} ${modeLabel} sprite${visibleSprites.length === 1 ? "" : "s"} at strength ${savedCleanupStrength}? A restore point will be saved so you can undo.`,
+      confirmLabel: "Clean Backgrounds",
+    });
+    if (!confirmed) return;
+
     try {
       const result = await cleanupSavedSprites.mutateAsync({
         spriteOwnerId: personaId,
@@ -319,23 +354,22 @@ export function PersonaSpritesTab({
       if (result.processed > 0) {
         setLastCleanupRestorePointId(result.restorePointId ?? null);
         setLastEditedSprite(null);
-        toast.success(`Cleaned ${result.processed} saved sprite${result.processed === 1 ? "" : "s"} .`);
       }
-      if (result.failed.length > 0) {
-        toast.warning(
-          `${result.failed.length} sprite${result.failed.length === 1 ? "" : "s"} couldn't be cleaned. Try those again.`,
-        );
-      }
-    } catch (err) {
-      toast.error(getErrorMessage(err, "Couldn't clean saved sprites. Try again."));
-    } finally {
-      setCleaningSprites(false);
-    }
-  }, [category, cleanupSavedSprites, personaId, savedCleanupStrength, visibleSprites]);
 
-  const handleRestoreLastCleanup = useCallback(async () => {
-    if (!lastCleanupRestorePointId) return;
-    setRestoringCleanup(true);
+      if (result.processed > 0 && result.failed.length === 0) {
+        toast.success(`Cleaned ${result.processed} sprite${result.processed === 1 ? "" : "s"}.`);
+      } else if (result.processed > 0) {
+        toast.warning(`Cleaned ${result.processed} sprites, ${result.failed.length} failed.`);
+      } else {
+        toast.error(result.error || "Background cleanup failed. Try again.");
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Background cleanup failed. Try again." }));
+    }
+  };
+
+  const handleRestoreLastCleanup = async () => {
+    if (!lastCleanupRestorePointId || restoreSpriteCleanupPoint.isPending) return;
     try {
       const result = await restoreSpritePointAskingFirst(
         (overwriteChanged) =>
@@ -348,100 +382,88 @@ export function PersonaSpritesTab({
         displayExpression,
       );
       if (!result) return;
-      if (result.restored > 0) {
-        toast.success(`Restored ${result.restored} sprite${result.restored === 1 ? "" : "s"} from the restore point.`);
-      }
-      if (result.failed.length > 0) {
-        toast.warning(
-          `${result.failed.length} sprite${result.failed.length === 1 ? "" : "s"} couldn't be restored. Try those again.`,
-        );
-      } else {
+
+      if (result.failed.length === 0) {
         setLastCleanupRestorePointId(null);
+        setLastEditedSprite(null);
+        toast.success(`Restored ${result.restored} sprite${result.restored === 1 ? "" : "s"}.`);
+      } else {
+        toast.warning(`Restored ${result.restored} sprites, ${result.failed.length} failed.`);
       }
-    } catch (err) {
-      toast.error(getErrorMessage(err, "Couldn't restore the sprites. Try again."));
-    } finally {
-      setRestoringCleanup(false);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't restore previous sprites. Try again." }));
     }
-  }, [displayExpression, lastCleanupRestorePointId, personaId, restoreSpriteCleanupPoint]);
+  };
 
-  // An editor save's restore point replaces the older offer: undoing a cleanup after it would overwrite the edit.
-  const rememberEditRestorePoint = useCallback(
-    (restorePointId: string | undefined, expression: string) => {
-      if (!restorePointId) return;
-      setLastCleanupRestorePointId(restorePointId);
-      setLastEditedSprite(displayExpression(expression));
-    },
-    [displayExpression],
-  );
+  const handleApplyFrame = async (dataUrl: string) => {
+    if (!framingSprite) return;
+    setApplyingFrame(true);
+    try {
+      const result = await uploadSprite.mutateAsync({
+        spriteOwnerId: personaId,
+        ownerType: "persona",
+        expression: framingSprite.expression,
+        image: dataUrl,
+        keepRestorePoint: true,
+      });
+      rememberEditRestorePoint(result.restorePointId, framingSprite.expression);
+      toast.success(`Framed ${displayExpression(framingSprite.expression)} sprite.`);
+      setFramingSprite(null);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't save framed sprite. Try again."));
+    } finally {
+      setApplyingFrame(false);
+    }
+  };
 
-  const handleApplySpriteFrame = useCallback(
-    async (croppedDataUrl: string) => {
-      if (!framingSprite) return;
-
-      setSavingFrame(true);
-      try {
-        const saved = await uploadSprite.mutateAsync({
-          spriteOwnerId: personaId,
-          ownerType: "persona",
-          expression: framingSprite.expression,
-          image: croppedDataUrl,
-          keepRestorePoint: true,
-        });
-        rememberEditRestorePoint(saved.restorePointId, framingSprite.expression);
-        toast.success(`Framed ${displayExpression(framingSprite.expression)} sprite.`);
-        setFramingSprite(null);
-      } catch (error) {
-        toast.error(getErrorMessage(error, "Couldn't save framed sprite. Try again."));
-      } finally {
-        setSavingFrame(false);
-      }
-    },
-    [displayExpression, framingSprite, personaId, rememberEditRestorePoint, uploadSprite],
-  );
-
-  const handleApplyWandCleanup = useCallback(
-    async (cleanedDataUrl: string) => {
-      if (!wandCleanupSprite) return;
-
-      setSavingWandCleanup(true);
-      try {
-        const saved = await uploadSprite.mutateAsync({
-          spriteOwnerId: personaId,
-          ownerType: "persona",
-          expression: wandCleanupSprite.expression,
-          image: cleanedDataUrl,
-          keepRestorePoint: true,
-        });
-        rememberEditRestorePoint(saved.restorePointId, wandCleanupSprite.expression);
-        toast.success(`Cleaned ${displayExpression(wandCleanupSprite.expression)} sprite.`);
-        setWandCleanupSprite(null);
-      } catch (error) {
-        toast.error(getErrorMessage(error, "Couldn't save cleaned sprite. Try again."));
-      } finally {
-        setSavingWandCleanup(false);
-      }
-    },
-    [displayExpression, personaId, rememberEditRestorePoint, uploadSprite, wandCleanupSprite],
-  );
+  const handleApplyWandCleanup = async (dataUrl: string) => {
+    if (!wandCleanupSprite) return;
+    setApplyingWandCleanup(true);
+    try {
+      const result = await uploadSprite.mutateAsync({
+        spriteOwnerId: personaId,
+        ownerType: "persona",
+        expression: wandCleanupSprite.expression,
+        image: dataUrl,
+        keepRestorePoint: true,
+      });
+      rememberEditRestorePoint(result.restorePointId, wandCleanupSprite.expression);
+      toast.success(`Cleaned ${displayExpression(wandCleanupSprite.expression)} sprite.`);
+      setWandCleanupSprite(null);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't save cleaned sprite. Try again."));
+    } finally {
+      setApplyingWandCleanup(false);
+    }
+  };
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h3 className="text-sm font-semibold">Persona Sprites</h3>
-        <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-          Upload VN-style sprites for your persona. These are used in roleplay with the Expression Engine.
-        </p>
-      </div>
+    <div className="space-y-4">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(event) => void handleSingleFileChange(event)}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={(event) => void handleFolderFileChange(event)}
+      />
 
-      <div className="inline-flex rounded-xl bg-[var(--secondary)] p-1 ring-1 ring-[var(--border)]">
+      <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-1">
         <button
           type="button"
           onClick={() => setCategory("expressions")}
+          aria-pressed={category === "expressions"}
           className={cn(
             "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
             category === "expressions"
-              ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+              ? "bg-emerald-500/15 text-emerald-400"
               : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
           )}
         >
@@ -450,10 +472,11 @@ export function PersonaSpritesTab({
         <button
           type="button"
           onClick={() => setCategory("full-body")}
+          aria-pressed={category === "full-body"}
           className={cn(
             "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
             category === "full-body"
-              ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+              ? "bg-emerald-500/15 text-emerald-400"
               : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
           )}
         >
@@ -461,95 +484,82 @@ export function PersonaSpritesTab({
         </button>
       </div>
 
-      <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleUpload} />
-      <input
-        ref={folderInputRef}
-        type="file"
-        accept="image/*"
-        multiple
-        // @ts-expect-error — webkitdirectory is non-standard but widely supported
-        webkitdirectory=""
-        className="hidden"
-        onChange={handleFolderUpload}
-      />
-
       <PersonaSpriteUploadPanel
         category={category}
         newExpression={newExpression}
-        suggestedExpressions={suggestedExpressions}
-        allSpritesCount={allSprites.length}
-        visibleSpritesCount={visibleSprites.length}
-        uploading={uploading}
-        exporting={exporting}
-        exportMenuOpen={exportMenuOpen}
-        cleaningSprites={cleaningSprites}
-        savedCleanupStrength={savedCleanupStrength}
+        onNewExpressionChange={setNewExpression}
+        uploading={uploadSprite.isPending}
         folderProgress={folderProgress}
+        cleaningSprites={cleanupSavedSprites.isPending}
+        exportingSprites={exportSpritesArchive.isPending}
+        restoringCleanup={restoreSpriteCleanupPoint.isPending}
+        visibleSpritesCount={visibleSprites.length}
+        totalSpritesCount={allSprites.length}
+        savedCleanupStrength={savedCleanupStrength}
+        onSavedCleanupStrengthChange={setSavedCleanupStrength}
         lastCleanupRestorePointId={lastCleanupRestorePointId}
         lastEditedSprite={lastEditedSprite}
-        restoringCleanup={restoringCleanup}
         spriteGenerationUnavailable={spriteGenerationUnavailable}
-        spriteGenerationReason={spriteGenerationReason}
         backgroundCleanupUnavailable={backgroundCleanupUnavailable}
-        backgroundCleanupReason={backgroundCleanupReason}
         cleanupEngineUnavailable={cleanupEngineUnavailable}
-        cleanupEngineReason={cleanupEngineReason}
-        onOpenGeneration={() => setSpriteGenOpen(true)}
-        onOpenFolderUpload={() => folderInputRef.current?.click()}
-        onCleanVisibleSprites={() => void handleCleanVisibleSprites()}
-        onToggleExportMenu={() => setExportMenuOpen((open) => !open)}
-        onExportVisible={() => {
-          setExportMenuOpen(false);
-          void handleExportSprites(visibleSprites, "visible");
-        }}
-        onExportAll={() => {
-          setExportMenuOpen(false);
-          void handleExportSprites(allSprites, "all");
-        }}
-        onCleanupStrengthChange={setSavedCleanupStrength}
+        suggestedExpressions={suggestedExpressions}
+        onOpenGenerate={() => setGenerateOpen(true)}
+        onTriggerFolderUpload={() => folderInputRef.current?.click()}
+        onCleanBackgrounds={() => void handleCleanBackgrounds()}
+        onExportCategory={() => void handleExportArchive("category")}
+        onExportAll={() => void handleExportArchive("all")}
         onRestoreLastCleanup={() => void handleRestoreLastCleanup()}
-        onNewExpressionChange={setNewExpression}
-        onStartUpload={startUploadForCategory}
+        onTriggerSingleUpload={() => triggerSingleUploadForExpression(newExpression)}
+        onQuickAdd={(expression) => {
+          setNewExpression(expression);
+          triggerSingleUploadForExpression(expression);
+        }}
       />
 
       <PersonaSpriteEditors
         framingSprite={framingSprite}
-        savingFrame={savingFrame}
         wandCleanupSprite={wandCleanupSprite}
-        savingWandCleanup={savingWandCleanup}
+        applyingFrame={applyingFrame}
+        applyingWandCleanup={applyingWandCleanup}
         displayExpression={displayExpression}
-        onApplySpriteFrame={handleApplySpriteFrame}
+        onApplyFrame={handleApplyFrame}
         onCloseFrame={() => setFramingSprite(null)}
         onApplyWandCleanup={handleApplyWandCleanup}
         onCloseWandCleanup={() => setWandCleanupSprite(null)}
       />
 
       <PersonaSpriteGrid
-        category={category}
+        sprites={visibleSprites}
         isLoading={isLoading}
-        visibleSprites={visibleSprites}
+        category={category}
         displayExpression={displayExpression}
-        onOpenWandCleanup={setWandCleanupSprite}
-        onOpenFrame={setFramingSprite}
+        onOpenWandCleanup={(sprite) => {
+          setFramingSprite(null);
+          setWandCleanupSprite(sprite);
+        }}
+        onOpenFrame={(sprite) => {
+          setWandCleanupSprite(null);
+          setFramingSprite(sprite);
+        }}
         onDownload={(sprite) => void handleDownloadSprite(sprite)}
-        onReplace={(sprite) => startUpload(sprite.expression)}
-        onDelete={setDeleteSpriteRequest}
+        onReplace={(sprite) => triggerSingleUploadForExpression(sprite.expression, true)}
+        onRequestDelete={(sprite) => setDeleteSpriteRequest(sprite)}
       />
 
       <PersonaSpriteDeleteDialog
-        category={category}
         deleteSpriteRequest={deleteSpriteRequest}
         deletingSprites={deletingSprites}
+        category={category}
         visibleSpriteCount={visibleSprites.length}
         displayExpression={displayExpression}
         onClose={() => setDeleteSpriteRequest(null)}
-        onDeleteVisibleSprites={() => void handleDeleteVisibleSprites()}
-        onDeleteSingleSprite={() => void handleDeleteSingleSprite()}
+        onDeleteSingle={(expression) => void handleDeleteSingle(expression)}
+        onDeleteAll={() => void handleDeleteAllVisible()}
       />
 
       <SpriteGenerationDialog
-        open={spriteGenOpen}
-        onClose={() => setSpriteGenOpen(false)}
+        open={generateOpen}
+        onClose={() => setGenerateOpen(false)}
         entityId={personaId}
         entityKind="persona"
         initialSpriteType={category === "full-body" ? "full-body" : "expressions"}
@@ -558,9 +568,9 @@ export function PersonaSpritesTab({
         defaultAppearance={defaultAppearance}
         defaultAvatarUrl={defaultAvatarUrl}
         imageConnections={imageConnections}
-        spriteCapabilities={spriteCapabilities}
+        spriteCapabilities={capabilities}
         onSpritesGenerated={() => {
-          queryClient.invalidateQueries({ queryKey: spriteKeys.list(personaId, "persona") });
+          void qc.invalidateQueries({ queryKey: spriteKeys.list(personaId, "persona") });
         }}
       />
     </div>

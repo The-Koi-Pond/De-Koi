@@ -1,4 +1,9 @@
-export function PersonaEditorSectionHeader({ title, subtitle }: { title: string; subtitle?: string }) {
+interface PersonaEditorSectionHeaderProps {
+  title: string;
+  subtitle?: string;
+}
+
+export function PersonaEditorSectionHeader({ title, subtitle }: PersonaEditorSectionHeaderProps) {
   return (
     <div className="mb-4">
       <h3 className="text-sm font-semibold">{title}</h3>

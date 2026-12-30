@@ -1,4 +1,5 @@
 import { Plus, X } from "lucide-react";
+
 import {
   DEFAULT_PERSONA_STATS,
   DEFAULT_RPG_STATS,
@@ -8,252 +9,272 @@ import {
 } from "../../lib/persona-editor-model";
 import { PersonaEditorSectionHeader } from "./PersonaEditorSectionHeader";
 
-export function PersonaStatsTab({
-  formData,
-  updateField,
-}: {
+interface PersonaStatsTabProps {
   formData: PersonaFormData;
   updateField: <K extends keyof PersonaFormData>(key: K, value: PersonaFormData[K]) => void;
-}) {
+}
+
+export function PersonaStatsTab({ formData, updateField }: PersonaStatsTabProps) {
   const parsed: PersonaStatsData = formData.personaStats ?? DEFAULT_PERSONA_STATS;
-
-  const save = (next: PersonaStatsData) => {
-    updateField("personaStats", next);
-  };
-
-  const updateBar = (index: number, field: string, value: string | number) => {
-    const next = [...parsed.bars];
-    next[index] = { ...next[index], [field]: value };
-    save({ ...parsed, bars: next });
-  };
-
-  const addBar = () => {
-    save({ ...parsed, bars: [...parsed.bars, { name: "New Stat", value: 100, max: 100, color: "#8b5cf6" }] });
-  };
-
-  const removeBar = (index: number) => {
-    save({ ...parsed, bars: parsed.bars.filter((_, i) => i !== index) });
-  };
-
   const rpgStats: PersonaRPGStats = parsed.rpgStats ?? DEFAULT_RPG_STATS;
 
-  const updateRpg = (patch: Partial<PersonaRPGStats>) => {
-    save({ ...parsed, rpgStats: { ...rpgStats, ...patch } });
+  const updateStats = (patch: Partial<PersonaStatsData>) => {
+    updateField("personaStats", {
+      ...parsed,
+      ...patch,
+    });
   };
 
-  const updateRpgAttribute = (index: number, field: string, value: string | number) => {
-    const next = [...rpgStats.attributes];
-    next[index] = { ...next[index], [field]: value };
-    updateRpg({ attributes: next });
+  const updateRpgStats = (patch: Partial<PersonaRPGStats>) => {
+    updateStats({
+      rpgStats: {
+        ...rpgStats,
+        ...patch,
+      },
+    });
   };
 
-  const addRpgAttribute = () => {
-    updateRpg({ attributes: [...rpgStats.attributes, { name: "NEW", value: 10 }] });
+  const handleAddBar = () => {
+    updateStats({
+      bars: [...parsed.bars, { name: "New Stat", value: 100, max: 100, color: "#8b5cf6" }],
+    });
   };
 
-  const removeRpgAttribute = (index: number) => {
-    updateRpg({ attributes: rpgStats.attributes.filter((_, i) => i !== index) });
+  const handleUpdateBar = (index: number, patch: Partial<PersonaStatsData["bars"][number]>) => {
+    updateStats({
+      bars: parsed.bars.map((bar, currentIndex) => (currentIndex === index ? { ...bar, ...patch } : bar)),
+    });
+  };
+
+  const handleRemoveBar = (index: number) => {
+    updateStats({
+      bars: parsed.bars.filter((_, currentIndex) => currentIndex !== index),
+    });
+  };
+
+  const handleAddAttribute = () => {
+    updateRpgStats({
+      attributes: [...rpgStats.attributes, { name: "NEW", value: 10 }],
+    });
+  };
+
+  const handleUpdateAttribute = (index: number, patch: Partial<PersonaRPGStats["attributes"][number]>) => {
+    updateRpgStats({
+      attributes: rpgStats.attributes.map((attribute, currentIndex) =>
+        currentIndex === index ? { ...attribute, ...patch } : attribute,
+      ),
+    });
+  };
+
+  const handleRemoveAttribute = (index: number) => {
+    updateRpgStats({
+      attributes: rpgStats.attributes.filter((_, currentIndex) => currentIndex !== index),
+    });
   };
 
   return (
     <div className="space-y-6">
-      <PersonaEditorSectionHeader
-        title="Persona Status Bars"
-        subtitle="Track your persona's physical and mental needs. These are updated by the Persona Stats agent after each message."
-      />
-
-      <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
-        <input
-          type="checkbox"
-          checked={parsed.enabled}
-          onChange={(e) => save({ ...parsed, enabled: e.target.checked })}
-          className="h-4 w-4 rounded accent-emerald-500"
+      <section className="space-y-4">
+        <PersonaEditorSectionHeader
+          title="Persona Status Bars"
+          subtitle="Track custom needs, resources, or meters for this persona during roleplay."
         />
-        <div>
-          <p className="text-sm font-medium">Enable Persona Stats</p>
-          <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
-            Tracked by the Persona Stats agent. Stats appear in the HUD and are adjusted based on narrative events.
-          </p>
-        </div>
-      </label>
 
-      {parsed.enabled && (
-        <>
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">Status Bars</h3>
+        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/70 p-3.5 transition-colors hover:bg-[var(--accent)]/40">
+          <div>
+            <div className="text-xs font-semibold text-[var(--foreground)]">Enable Persona Stats</div>
+            <p className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+              Show status bars for this persona when status tracking is active in a chat.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={parsed.enabled}
+            onChange={(event) => updateStats({ enabled: event.target.checked })}
+            className="h-4 w-4 shrink-0 accent-emerald-500"
+          />
+        </label>
+
+        {parsed.enabled && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                Status Bars
+              </h4>
               <button
                 type="button"
-                onClick={addBar}
-                className="flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[0.6875rem] font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
+                onClick={handleAddBar}
+                className="inline-flex items-center gap-1 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
               >
-                <Plus size="0.75rem" />
+                <Plus size="0.75rem" aria-hidden="true" />
                 Add
               </button>
             </div>
 
             <div className="space-y-2">
-              {parsed.bars.map((bar, i) => (
-                <div key={i} className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={bar.color}
-                      onChange={(e) => updateBar(i, "color", e.target.value)}
-                      className="h-6 w-6 cursor-pointer rounded border-0 bg-transparent"
-                    />
-                    <input
-                      value={bar.name}
-                      onChange={(e) => updateBar(i, "name", e.target.value)}
-                      className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs font-medium"
-                      placeholder="Stat name"
-                    />
-                    <span className="text-[0.625rem] text-[var(--muted-foreground)]">max:</span>
+              {parsed.bars.map((bar, index) => (
+                <div
+                  key={index}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 p-2.5 sm:flex-nowrap"
+                >
+                  <input
+                    type="color"
+                    value={bar.color}
+                    onChange={(event) => handleUpdateBar(index, { color: event.target.value })}
+                    aria-label={`${bar.name || "Status bar"} color`}
+                    className="h-8 w-8 shrink-0 cursor-pointer rounded-lg border border-[var(--border)] bg-transparent p-0.5"
+                  />
+                  <input
+                    type="text"
+                    value={bar.name}
+                    onChange={(event) => handleUpdateBar(index, { name: event.target.value })}
+                    placeholder="Stat name"
+                    aria-label="Stat name"
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs outline-none focus:border-emerald-400/40"
+                  />
+                  <label className="flex shrink-0 items-center gap-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+                    <span>Max</span>
                     <input
                       type="number"
-                      value={bar.max}
-                      onChange={(e) => updateBar(i, "max", parseInt(e.target.value) || 1)}
-                      className="w-14 rounded-lg border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-center text-xs"
                       min={1}
+                      value={bar.max}
+                      onChange={(event) =>
+                        handleUpdateBar(index, { max: Math.max(1, parseInt(event.target.value, 10) || 1) })
+                      }
+                      aria-label={`${bar.name || "Status bar"} max value`}
+                      className="w-20 rounded-lg border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 text-xs text-[var(--foreground)] outline-none focus:border-emerald-400/40"
                     />
-                    <button
-                      type="button"
-                      onClick={() => removeBar(i)}
-                      className="rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:bg-red-500/15 hover:text-red-400"
-                    >
-                      <X size="0.75rem" />
-                    </button>
-                  </div>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveBar(index)}
+                    className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)]"
+                    title="Remove status bar"
+                    aria-label={`Remove ${bar.name || "status bar"}`}
+                  >
+                    <X size="0.875rem" aria-hidden="true" />
+                  </button>
                 </div>
               ))}
             </div>
-          </div>
 
-          <div className="rounded-xl bg-[var(--card)] p-4 ring-1 ring-[var(--border)]">
-            <h4 className="mb-1.5 text-xs font-semibold">How persona stats work</h4>
-            <ul className="space-y-1 text-[0.6875rem] text-[var(--muted-foreground)]">
-              <li>
-                &bull; <strong className="text-[var(--foreground)]">Status bars</strong> — Represent your persona&apos;s
-                physical and mental state (hunger, energy, hygiene, etc.)
-              </li>
-              <li>
-                &bull; The <strong className="text-[var(--foreground)]">Persona Stats agent</strong> adjusts values
-                realistically based on what happens in the narrative.
-              </li>
-              <li>
-                &bull; Bars are displayed in the <strong className="text-[var(--foreground)]">HUD widget</strong> during
-                chat with color-coded gradients.
-              </li>
-              <li>&bull; Values set here serve as the initial defaults for new conversations.</li>
-            </ul>
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/50 p-4 text-xs text-[var(--muted-foreground)]">
+              <h5 className="mb-1 font-semibold text-[var(--foreground)]">How persona stats work</h5>
+              <p className="leading-relaxed">
+                Status bars define default meters for this persona. When a chat starts with this persona active, these
+                bars are seeded at their starting values and can change during play.
+              </p>
+            </div>
           </div>
-        </>
-      )}
+        )}
+      </section>
 
-      <div className="border-t border-[var(--border)] pt-6">
+      <section className="space-y-4 border-t border-[var(--border)] pt-6">
         <PersonaEditorSectionHeader
           title="RPG Attributes"
-          subtitle="Define your persona's RPG stats (STR, DEX, etc.) and HP — just like character cards. Tracked via Persona Stats in the game state."
+          subtitle="Define hit points and ability scores for dice rolls and RPG scenarios."
         />
 
-        <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
+        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/70 p-3.5 transition-colors hover:bg-[var(--accent)]/40">
+          <div>
+            <div className="text-xs font-semibold text-[var(--foreground)]">Enable RPG Attributes</div>
+            <p className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+              Attach hit points and numeric attributes to this persona for tabletop-style sessions.
+            </p>
+          </div>
           <input
             type="checkbox"
             checked={rpgStats.enabled}
-            onChange={(e) => updateRpg({ enabled: e.target.checked })}
-            className="h-4 w-4 rounded accent-purple-500"
+            onChange={(event) => updateRpgStats({ enabled: event.target.checked })}
+            className="h-4 w-4 shrink-0 accent-emerald-500"
           />
-          <div>
-            <p className="text-sm font-medium">Enable RPG Attributes</p>
-            <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
-              Attributes are injected into the prompt and tracked via Persona Stats in the game state.
-            </p>
-          </div>
         </label>
 
         {rpgStats.enabled && (
-          <>
-            <div className="mt-4 space-y-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
-              <div className="flex items-center gap-2">
-                <div className="h-2 w-2 rounded-full bg-red-500" />
-                <span className="text-xs font-semibold">Hit Points (HP)</span>
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 p-3.5">
+              <div>
+                <div className="text-xs font-semibold text-[var(--foreground)]">Hit Points</div>
+                <p className="text-[0.6875rem] text-[var(--muted-foreground)]">Maximum HP for this persona.</p>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-[var(--muted-foreground)]">Max:</span>
+              <label className="flex items-center gap-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+                <span>Max HP</span>
                 <input
                   type="number"
-                  value={rpgStats.hp.max}
-                  onChange={(e) => updateRpg({ hp: { ...rpgStats.hp, max: parseInt(e.target.value) || 1 } })}
-                  className="w-20 rounded-lg border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-center text-sm"
                   min={1}
+                  value={rpgStats.hp.max}
+                  onChange={(event) => {
+                    const max = Math.max(1, parseInt(event.target.value, 10) || 1);
+                    updateRpgStats({ hp: { ...rpgStats.hp, max } });
+                  }}
+                  aria-label="Maximum hit points"
+                  className="w-24 rounded-lg border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none focus:border-emerald-400/40"
                 />
-              </div>
+              </label>
             </div>
 
-            <div className="mt-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">Attributes</h3>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                  Attributes
+                </h4>
                 <button
                   type="button"
-                  onClick={addRpgAttribute}
-                  className="flex items-center gap-1 rounded-lg bg-purple-500/15 px-2.5 py-1 text-[0.6875rem] font-medium text-purple-400 transition-colors hover:bg-purple-500/25"
+                  onClick={handleAddAttribute}
+                  className="inline-flex items-center gap-1 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
                 >
-                  <Plus size="0.75rem" />
+                  <Plus size="0.75rem" aria-hidden="true" />
                   Add
                 </button>
               </div>
 
               <div className="space-y-2">
-                {rpgStats.attributes.map((attr, i) => (
+                {rpgStats.attributes.map((attribute, index) => (
                   <div
-                    key={i}
-                    className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2"
+                    key={index}
+                    className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 p-2.5"
                   >
                     <input
-                      value={attr.name}
-                      onChange={(e) => updateRpgAttribute(i, "name", e.target.value)}
-                      className="w-20 rounded-lg border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs font-medium"
-                      placeholder="Name"
+                      type="text"
+                      value={attribute.name}
+                      onChange={(event) => handleUpdateAttribute(index, { name: event.target.value })}
+                      placeholder="Attribute"
+                      aria-label="Attribute name"
+                      className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs font-medium outline-none focus:border-emerald-400/40"
                     />
                     <input
                       type="number"
-                      value={attr.value}
-                      onChange={(e) => updateRpgAttribute(i, "value", parseInt(e.target.value) || 0)}
-                      className="w-16 rounded-lg border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-center text-xs"
+                      value={attribute.value}
+                      onChange={(event) =>
+                        handleUpdateAttribute(index, { value: parseInt(event.target.value, 10) || 0 })
+                      }
+                      aria-label={`${attribute.name || "Attribute"} value`}
+                      className="w-20 shrink-0 rounded-lg border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 text-xs outline-none focus:border-emerald-400/40"
                     />
                     <button
                       type="button"
-                      onClick={() => removeRpgAttribute(i)}
-                      className="rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:bg-red-500/15 hover:text-red-400"
+                      onClick={() => handleRemoveAttribute(index)}
+                      className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)]"
+                      title="Remove attribute"
+                      aria-label={`Remove ${attribute.name || "attribute"}`}
                     >
-                      <X size="0.75rem" />
+                      <X size="0.875rem" aria-hidden="true" />
                     </button>
                   </div>
                 ))}
               </div>
             </div>
 
-            <div className="mt-4 rounded-xl bg-[var(--card)] p-4 ring-1 ring-[var(--border)]">
-              <h4 className="mb-1.5 text-xs font-semibold">How RPG attributes work</h4>
-              <ul className="space-y-1 text-[0.6875rem] text-[var(--muted-foreground)]">
-                <li>
-                  &bull; <strong className="text-[var(--foreground)]">HP</strong> — Injected into the prompt so the AI
-                  knows your persona&apos;s current health.
-                </li>
-                <li>
-                  &bull; <strong className="text-[var(--foreground)]">Attributes</strong> — Custom stats (STR, DEX,
-                  etc.) that define your persona&apos;s capabilities.
-                </li>
-                <li>
-                  &bull; The Character Tracker agent adjusts these values based on narrative events (combat, healing,
-                  etc.).
-                </li>
-                <li>&bull; Values set here serve as the initial/default state for new conversations.</li>
-              </ul>
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/50 p-4 text-xs text-[var(--muted-foreground)]">
+              <h5 className="mb-1 font-semibold text-[var(--foreground)]">How RPG attributes work</h5>
+              <p className="leading-relaxed">
+                Attributes and HP provide structured numbers that RPG trackers and dice systems can read for skill
+                checks and combat encounters.
+              </p>
             </div>
-          </>
+          </div>
         )}
-      </div>
+      </section>
     </div>
   );
 }
