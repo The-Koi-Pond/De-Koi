@@ -1,10 +1,8 @@
-import { isRecord } from "../../engine/shared/value-readers";
 import { ApiError } from "./api-errors";
 import {
   fetchRemoteRuntime,
   isRemoteRuntimeUnreachable,
   readRemoteError,
-  remoteFetchInit,
   remoteHeaders,
   remotePrivilegedHeaders,
   remoteRuntimeNotConfiguredError,
@@ -12,94 +10,54 @@ import {
   streamRemoteJsonEvents,
 } from "./remote-runtime";
 
-/** A reply running on the hosted runner, as listed by GET /runner/jobs. */
 export interface RunnerJobSummary {
   id: string;
   chatId: string;
   status: "running" | "done" | "error" | "cancelled";
   startedAt: number;
-  finishedAt: number | null;
-  /**
-   * Only the input fields readers need (fanficKind, continueMessageId, regenerateMessageId, replacesVersion,
-   * parentChapter, fanficBatch, notes, forCharacterId, impersonate); prompts and attachments stay on the server.
-   */
-  input: Record<string, unknown>;
+  finishedAt?: number | null;
+  input: Record<string, string | number | boolean>;
 }
 
-const HEALTH_CACHE_MS = 60_000;
-/** 1 + 2 + 4 + 8 + 15 x 7 seconds of retries, about two minutes. */
-const RESUME_ATTEMPTS = 11;
 export interface RunnerHealth {
   ok: boolean;
-  /** The runner can send phone notifications. */
   push: boolean;
-  /** The runner sends "characters text first" messages itself, so tabs should not. */
   textingFirst: boolean;
 }
 
-const NO_RUNNER: RunnerHealth = { ok: false, push: false, textingFirst: false };
-let health: { baseUrl: string; value: RunnerHealth; checkedAt: number } | null = null;
+const HEALTH_CACHE_TTL_MS = 60_000;
+const RESUME_ATTEMPTS = 11;
+const MAX_BACKOFF_MS = 15_000;
+const UNAVAILABLE_HEALTH: RunnerHealth = { ok: false, push: false, textingFirst: false };
 
-/**
- * True when this app talks to a hosted runtime that has the generation runner next to it (the Pi images ship it
- * from this version on). Cached for a minute; desktop installs never use it.
- */
-export async function generationRunnerAvailable(): Promise<boolean> {
-  return (await generationRunnerHealth()).ok;
+let cachedHealth: { baseUrl: string; value: RunnerHealth; expiresAt: number } | null = null;
+
+function clearHealthCache(): void {
+  cachedHealth = null;
 }
 
-export async function generationRunnerHealth(): Promise<RunnerHealth> {
-  const target = remoteRuntimeTarget();
-  if (!target) return NO_RUNNER;
-  const now = Date.now();
-  if (health && health.baseUrl === target.baseUrl && now - health.checkedAt < HEALTH_CACHE_MS) return health.value;
-  let value = NO_RUNNER;
-  try {
-    const response = await fetch(
-      `${target.baseUrl}/runner/health`,
-      remoteFetchInit({ headers: remoteHeaders(target) }),
-    );
-    if (response.ok) {
-      const body = (await response.json()) as { ok?: unknown; push?: unknown; textingFirst?: unknown };
-      const ok = body.ok === true;
-      value = { ok, push: ok && body.push === true, textingFirst: ok && body.textingFirst === true };
-    }
-  } catch {
-    // No runner (older install, or the runner container is down): replies run in the tab as before.
-    value = NO_RUNNER;
+function isAbortError(error: unknown): boolean {
+  return Boolean(error) && typeof error === "object" && (error as { name?: unknown }).name === "AbortError";
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  if (typeof DOMException === "function") {
+    return new DOMException("The operation was aborted.", "AbortError");
   }
-  health = { baseUrl: target.baseUrl, value, checkedAt: now };
-  return value;
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
 }
 
-async function runnerFetch(path: string, init: RequestInit): Promise<Response> {
-  const target = remoteRuntimeTarget();
-  if (!target) throw remoteRuntimeNotConfiguredError();
-  try {
-    const response = await fetchRemoteRuntime(
-      `${target.baseUrl}${path}`,
-      remoteFetchInit({
-        ...init,
-        headers: remotePrivilegedHeaders(target, { "content-type": "application/json", ...init.headers }),
-      }),
-    );
-    if (!response.ok) throw await readRemoteError(response);
-    return response;
-  } catch (error) {
-    // The runner may have gone away since the last health check: check again before the next reply goes to it.
-    health = null;
-    throw error;
-  }
-}
-
-function waitForBackoff(ms: number, signal?: AbortSignal): Promise<void> {
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
-    return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+    return Promise.reject(createAbortError(signal.reason));
   }
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new DOMException("The operation was aborted.", "AbortError"));
+      reject(createAbortError(signal?.reason));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
@@ -109,69 +67,169 @@ function waitForBackoff(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export async function generationRunnerHealth(): Promise<RunnerHealth> {
+  let target;
+  try {
+    target = remoteRuntimeTarget();
+  } catch {
+    return UNAVAILABLE_HEALTH;
+  }
+  if (!target) return UNAVAILABLE_HEALTH;
+
+  const now = Date.now();
+  if (cachedHealth && cachedHealth.baseUrl === target.baseUrl && now < cachedHealth.expiresAt) {
+    return cachedHealth.value;
+  }
+
+  try {
+    const response = await fetchRemoteRuntime(`${target.baseUrl}/runner/health`, {
+      method: "GET",
+      headers: remoteHeaders(target),
+    });
+    if (!response.ok) {
+      cachedHealth = { baseUrl: target.baseUrl, value: UNAVAILABLE_HEALTH, expiresAt: now + HEALTH_CACHE_TTL_MS };
+      return UNAVAILABLE_HEALTH;
+    }
+    const body = (await response.json()) as { ok?: unknown; push?: unknown; textingFirst?: unknown } | null;
+    const ok = body?.ok === true;
+    const value: RunnerHealth = {
+      ok,
+      push: ok && body?.push === true,
+      textingFirst: ok && body?.textingFirst === true,
+    };
+    cachedHealth = { baseUrl: target.baseUrl, value, expiresAt: now + HEALTH_CACHE_TTL_MS };
+    return value;
+  } catch {
+    cachedHealth = { baseUrl: target.baseUrl, value: UNAVAILABLE_HEALTH, expiresAt: now + HEALTH_CACHE_TTL_MS };
+    return UNAVAILABLE_HEALTH;
+  }
+}
+
+export async function generationRunnerAvailable(): Promise<boolean> {
+  return (await generationRunnerHealth()).ok;
+}
+
 export const generationRunnerApi = {
-  /**
-   * Starts a reply on the runner. When the chat already has one running (409), returns that job instead, marked
-   * `alreadyRunning`: this input was not started.
-   */
   async start(input: Record<string, unknown>): Promise<{ jobId: string; alreadyRunning: boolean }> {
+    const target = remoteRuntimeTarget();
+    if (!target) throw remoteRuntimeNotConfiguredError();
+
+    const headers = remotePrivilegedHeaders(target, { "Content-Type": "application/json" });
+
     let response: Response;
     try {
-      response = await runnerFetch("/runner/generate", { method: "POST", body: JSON.stringify({ input }) });
+      response = await fetchRemoteRuntime(`${target.baseUrl}/runner/generate`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ input }),
+      });
     } catch (error) {
-      const running =
-        error instanceof ApiError && error.status === 409 && isRecord(error.details) ? error.details.jobId : null;
-      if (typeof running === "string" && running) return { jobId: running, alreadyRunning: true };
+      clearHealthCache();
       throw error;
     }
-    const body = (await response.json()) as { jobId?: unknown };
-    if (typeof body.jobId !== "string" || !body.jobId) throw new ApiError("The runner did not return a job id", 500);
-    return { jobId: body.jobId, alreadyRunning: false };
+
+    if (response.status === 409) {
+      const error = await readRemoteError(response);
+      const jobId =
+        error.details && typeof error.details === "object" && !Array.isArray(error.details)
+          ? (error.details as { jobId?: unknown }).jobId
+          : undefined;
+      if (typeof jobId === "string" && jobId.trim()) {
+        return { jobId: jobId.trim(), alreadyRunning: true };
+      }
+      throw error;
+    }
+
+    if (!response.ok) {
+      clearHealthCache();
+      throw await readRemoteError(response);
+    }
+
+    const body = (await response.json()) as { jobId?: unknown } | null;
+    if (typeof body?.jobId !== "string" || !body.jobId.trim()) {
+      throw new ApiError("Runner did not return a jobId.", 500, body);
+    }
+    return { jobId: body.jobId.trim(), alreadyRunning: false };
   },
 
-  /**
-   * Every event of the job so far, then live ones, until it ends. Throws the job's error if it failed. A dropped
-   * connection (phone asleep, wifi blip) is resumed from the last event received, for up to about two minutes.
-   */
   async *follow(jobId: string, signal?: AbortSignal): AsyncGenerator<{ type: string; data?: unknown }> {
-    let received = 0;
-    let failures = 0;
-    for (;;) {
-      try {
-        for await (const event of streamRemoteJsonEvents(
-          `/runner/jobs/${encodeURIComponent(jobId)}/stream`,
-          { from: received },
-          { signal },
-        )) {
-          if (event.type === "runner_end") return;
-          received += 1;
-          failures = 0;
-          yield event;
-        }
-        // The stream closed without runner_end (a proxy or network cut): resume below.
-        if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-      } catch (error) {
-        // HTTP errors and the job's own error come back as ApiError: those are final. Network failures are not,
-        // including a server that can't be reached for a moment (phone asleep, wifi blip).
-        if (signal?.aborted || (error instanceof ApiError && !isRemoteRuntimeUnreachable(error))) throw error;
+    let from = 0;
+    let attempts = 0;
+    const path = `/runner/jobs/${encodeURIComponent(jobId)}/stream`;
+
+    while (true) {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
       }
-      failures += 1;
-      if (failures > RESUME_ATTEMPTS)
-        throw new ApiError(
-          "Lost the connection to the reply on the De-Koi server. It may still finish there: reopen this chat in a minute to see it.",
-          503,
-        );
-      await waitForBackoff(Math.min(15_000, 1_000 * 2 ** (failures - 1)), signal);
+      try {
+        for await (const event of streamRemoteJsonEvents(path, { from }, { signal })) {
+          attempts = 0;
+          if (event.type === "runner_end") {
+            return;
+          }
+          from += 1;
+          if (typeof event.type === "string") {
+            yield {
+              type: event.type,
+              ...("data" in event ? { data: event.data } : {}),
+            };
+          }
+        }
+        if (signal?.aborted) {
+          throw createAbortError(signal.reason);
+        }
+        if (attempts >= RESUME_ATTEMPTS) {
+          throw new ApiError("Lost connection to the De-Koi server before the reply finished.", 503, {
+            code: "remote_runtime_unreachable",
+          });
+        }
+        attempts += 1;
+        await sleepWithAbort(Math.min(1_000 * 2 ** (attempts - 1), MAX_BACKOFF_MS), signal);
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          throw createAbortError(signal?.reason ?? error);
+        }
+        if ((isRemoteRuntimeUnreachable(error) || error instanceof TypeError) && attempts < RESUME_ATTEMPTS) {
+          attempts += 1;
+          await sleepWithAbort(Math.min(1_000 * 2 ** (attempts - 1), MAX_BACKOFF_MS), signal);
+          continue;
+        }
+        throw error;
+      }
     }
   },
 
   async cancel(jobId: string): Promise<void> {
-    await runnerFetch(`/runner/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: "{}" });
+    const target = remoteRuntimeTarget();
+    if (!target) throw remoteRuntimeNotConfiguredError();
+    const response = await fetchRemoteRuntime(`${target.baseUrl}/runner/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      headers: remotePrivilegedHeaders(target, { "Content-Type": "application/json" }),
+      body: "{}",
+    });
+    if (!response.ok) {
+      throw await readRemoteError(response);
+    }
   },
 
-  async list(chatId: string): Promise<RunnerJobSummary[]> {
-    const response = await runnerFetch(`/runner/jobs?chatId=${encodeURIComponent(chatId)}`, { method: "GET" });
-    const body = (await response.json()) as { jobs?: unknown };
-    return Array.isArray(body.jobs) ? (body.jobs as RunnerJobSummary[]) : [];
+  async list(chatId?: string): Promise<RunnerJobSummary[]> {
+    const target = remoteRuntimeTarget();
+    if (!target) throw remoteRuntimeNotConfiguredError();
+    const query = chatId?.trim() ? `?chatId=${encodeURIComponent(chatId.trim())}` : "";
+    const response = await fetchRemoteRuntime(`${target.baseUrl}/runner/jobs${query}`, {
+      method: "GET",
+      headers: remotePrivilegedHeaders(target),
+    });
+    if (!response.ok) {
+      throw await readRemoteError(response);
+    }
+    const body = (await response.json()) as { jobs?: unknown } | null;
+    if (!Array.isArray(body?.jobs)) return [];
+    return (
+      body.jobs as Array<Partial<RunnerJobSummary> & Pick<RunnerJobSummary, "id" | "chatId" | "status" | "startedAt">>
+    ).map((job) => ({
+      ...job,
+      input: job.input && typeof job.input === "object" ? job.input : {},
+    }));
   },
 };

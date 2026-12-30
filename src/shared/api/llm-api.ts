@@ -1,341 +1,343 @@
+import { Channel } from "@tauri-apps/api/core";
 import type {
   LlmChunk,
   LlmCompleteOptions,
   LlmCompletion,
+  LlmEmbeddingRequest,
   LlmGateway,
   LlmRequest,
 } from "../../engine/capabilities/llm";
-import { Channel } from "@tauri-apps/api/core";
-import { ApiError } from "./api-errors";
-import { ignoreLlmStreamCancelFailure } from "./llm-cancel-logging";
-import { invokeTauri } from "./tauri-client";
-import { cancelRemoteLlmStream, remoteRuntimeTarget, streamRemoteLlm, type RuntimeTarget } from "./remote-runtime";
-import { isRecord } from "../../engine/shared/value-readers";
 import { LOCAL_SIDECAR_CONNECTION_ID } from "../../engine/contracts/types/sidecar";
+import { ignoreLlmStreamCancelFailure } from "./llm-cancel-logging";
+import { cancelRemoteLlmStream, remoteRuntimeTarget, streamRemoteLlm } from "./remote-runtime";
+import { invokeTauri } from "./tauri-client";
 
-function createStreamId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
-  return `llm-stream-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-const activeTauriStreamIds = new Set<string>();
-const activeRemoteStreams = new Map<string, RuntimeTarget>();
-let unloadCancellationInstalled = false;
-const TAURI_STREAM_TERMINAL_CLEANUP_GRACE_MS = 250;
 const LLM_COMPLETE_TIMEOUT_MS = 300_000;
+const TAURI_STREAM_TERMINAL_CLEANUP_GRACE_MS = 250;
 
-function wait(ms: number): Promise<false> {
-  return new Promise((resolve) => {
-    globalThis.setTimeout(() => resolve(false), ms);
-  });
+const activeStreamCancellers = new Map<string, () => void>();
+let unloadCancellationInstalled = false;
+
+function ensureUnloadCancellationInstalled(): void {
+  if (unloadCancellationInstalled || typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return;
+  }
+  unloadCancellationInstalled = true;
+  const cancelAll = () => {
+    for (const [streamId, cancel] of [...activeStreamCancellers.entries()]) {
+      activeStreamCancellers.delete(streamId);
+      cancel();
+    }
+  };
+  window.addEventListener("pagehide", cancelAll);
+  window.addEventListener("beforeunload", cancelAll);
 }
 
-function isAbortError(error: unknown): boolean {
-  return isRecord(error) && error.name === "AbortError";
+function generateStreamId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `stream-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function readString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  if (typeof DOMException === "function") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
 }
 
-function readContent(value: unknown): string {
-  return typeof value === "string" ? value : "";
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function readNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function normalizeLlmCompletion(value: unknown): LlmCompletion {
-  if (typeof value === "string") return { content: value };
-  if (!isRecord(value)) return { content: "" };
+function streamErrorChunk(raw: unknown): LlmChunk {
+  if (!isPlainRecord(raw)) {
+    return { type: "error", text: String(raw ?? "LLM stream error") };
+  }
+  const text =
+    typeof raw.text === "string"
+      ? raw.text
+      : typeof raw.message === "string"
+        ? raw.message
+        : isPlainRecord(raw.data) && typeof raw.data.message === "string"
+          ? raw.data.message
+          : "LLM stream error";
+  let data = raw.data;
+  if (typeof raw.code === "string" && raw.code) {
+    if (isPlainRecord(data)) {
+      data = data.code ? data : { ...data, code: raw.code };
+    } else if (data === undefined) {
+      data = { code: raw.code };
+    }
+  }
   return {
-    content: readContent(value.content),
-    toolCalls: Array.isArray(value.toolCalls)
-      ? value.toolCalls
-      : Array.isArray(value.tool_calls)
-        ? value.tool_calls
-        : [],
-    finishReason: readString(value.finishReason ?? value.finish_reason) || null,
-    usage: value.usage ?? null,
-    providerMetadata: value.providerMetadata ?? value.provider_metadata ?? null,
+    type: "error",
+    text,
+    ...(data !== undefined ? { data } : {}),
   };
 }
 
-/** Direct calls get the stored connection's sampling and reasoning settings (`withInheritedConnectionParameters`). */
-async function withConnectionParameters(request: LlmRequest): Promise<LlmRequest> {
-  const { parametersResolved, ...rest } = request;
-  const connectionId = readString(request.connectionId);
-  const unstored = !connectionId || connectionId === "random" || connectionId === LOCAL_SIDECAR_CONNECTION_ID;
-  if (parametersResolved || unstored) return rest;
-  // Loaded on first lookup: keeps the merge helper's zod schemas and the storage API out of the home load.
-  const [{ withInheritedConnectionParameters }, { storageApi }] = await Promise.all([
-    import("../../engine/generation/direct-call-parameters"),
-    import("./storage-api"),
-  ]);
-  let connection: unknown;
+function normalizeTauriStreamChunk(raw: unknown): LlmChunk | null {
+  if (!isPlainRecord(raw) || typeof raw.type !== "string" || !raw.type) return null;
+  if (raw.type === "error") return streamErrorChunk(raw);
+  return raw as unknown as LlmChunk;
+}
+
+async function resolveDirectCallRequest(request: LlmRequest): Promise<LlmRequest> {
+  const { parametersResolved, ...cleanRequest } = request;
+  const connectionId = cleanRequest.connectionId?.trim();
+  if (
+    parametersResolved === true ||
+    !connectionId ||
+    connectionId === "random" ||
+    connectionId === LOCAL_SIDECAR_CONNECTION_ID
+  ) {
+    return cleanRequest;
+  }
+
   try {
-    connection = await storageApi.get("connections", connectionId);
+    const [{ withInheritedConnectionParameters }, { storageApi }] = await Promise.all([
+      import("../../engine/generation/direct-call-parameters"),
+      import("./storage-api"),
+    ]);
+    const connection = await storageApi.get<Record<string, unknown>>("connections", connectionId);
+    if (!connection || typeof connection !== "object") return cleanRequest;
+    const parameters = withInheritedConnectionParameters(connection, cleanRequest.parameters);
+    if (parameters === cleanRequest.parameters) return cleanRequest;
+    return { ...cleanRequest, parameters };
   } catch (error) {
-    // Sent unchanged: the Rust side resolves the connection itself and reports a real lookup failure.
-    console.warn("[llm] Connection lookup failed; sending without inherited settings", { connectionId, error });
-    return rest;
+    console.warn("[llm] Failed to load stored connection settings for direct call; continuing unchanged", error);
+    return cleanRequest;
   }
-  if (!isRecord(connection)) return rest;
-  const parameters = withInheritedConnectionParameters(connection, rest.parameters);
-  return parameters ? { ...rest, parameters } : rest;
 }
 
-function abortError(): DOMException {
-  return new DOMException("The operation was aborted.", "AbortError");
-}
-
-/**
- * An abort only cancels a completion when the caller opts in with `cancelOnAbort`; otherwise the signal is
- * ignored and the call runs to its end (the Continuity Director's deadline and background memory's pause rely on that).
- * An opted-in call carries a cancel id, and an abort sends `llm_stream_cancel` with it on either runtime.
- */
 async function completeRich(
-  callerRequest: LlmRequest,
+  request: LlmRequest,
   signal?: AbortSignal,
-  options: LlmCompleteOptions = {},
+  options?: LlmCompleteOptions,
 ): Promise<LlmCompletion> {
-  const request = await withConnectionParameters(callerRequest);
-  if (!options.cancelOnAbort || !signal) {
-    return normalizeLlmCompletion(
-      await invokeTauri("llm_complete", { request }, { timeoutMs: LLM_COMPLETE_TIMEOUT_MS }),
-    );
+  const cancelOnAbort = options?.cancelOnAbort === true;
+  if (cancelOnAbort && signal?.aborted) {
+    throw createAbortError(signal.reason);
   }
-  if (signal.aborted) throw abortError();
-  const cancelId = createStreamId();
-  return new Promise<LlmCompletion>((resolve, reject) => {
-    const abort = () => {
-      void ignoreLlmStreamCancelFailure(
-        remoteRuntimeTarget() ? "remote" : "tauri",
-        cancelId,
-        invokeTauri("llm_stream_cancel", { streamId: cancelId }),
-      );
-      reject(abortError());
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    invokeTauri("llm_complete", { request, cancelId }, { timeoutMs: LLM_COMPLETE_TIMEOUT_MS, signal })
-      .then((value) => resolve(normalizeLlmCompletion(value)), reject)
-      .finally(() => signal.removeEventListener("abort", abort));
-  });
-}
 
-function chunkText(event: LlmChunk): string | undefined {
-  if (typeof event.text === "string") return event.text;
-  if (typeof event.data === "string") return event.data;
-  const record = event as LlmChunk & { error?: unknown; message?: unknown };
-  const data = isRecord(event.data) ? event.data : {};
-  return (
-    readString(record.message) ||
-    readString(record.error) ||
-    readString(data.message) ||
-    readString(data.error) ||
-    undefined
+  const resolvedRequest = await resolveDirectCallRequest(request);
+
+  if (cancelOnAbort && signal) {
+    if (signal.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    const cancelId = generateStreamId();
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        void ignoreLlmStreamCancelFailure("tauri", cancelId, invokeTauri("llm_stream_cancel", { streamId: cancelId }));
+        reject(createAbortError(signal.reason));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    const invokePromise = invokeTauri<LlmCompletion>(
+      "llm_complete",
+      { request: resolvedRequest, cancelId },
+      { timeoutMs: LLM_COMPLETE_TIMEOUT_MS, signal },
+    );
+    // Avoid unhandled rejection if abortPromise wins the race first.
+    invokePromise.catch(() => {});
+
+    try {
+      return await Promise.race([invokePromise, abortPromise]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  return invokeTauri<LlmCompletion>(
+    "llm_complete",
+    { request: resolvedRequest },
+    { timeoutMs: LLM_COMPLETE_TIMEOUT_MS },
   );
 }
 
-function streamErrorChunk(error: unknown): LlmChunk {
-  let message = "LLM stream failed";
-  let status: number | undefined;
-  let details: Record<string, unknown> = {};
+async function complete(request: LlmRequest, signal?: AbortSignal, options?: LlmCompleteOptions): Promise<string> {
+  const result = await completeRich(request, signal, options);
+  return typeof result?.content === "string" ? result.content : "";
+}
 
-  if (error instanceof ApiError) {
-    message = error.message || message;
-    status = error.status;
-    details = isRecord(error.details)
-      ? { ...error.details }
-      : error.details !== undefined
-        ? { details: error.details }
-        : {};
-  } else if (error instanceof Error) {
-    message = error.message || message;
-  } else if (isRecord(error)) {
-    message = readString(error.message) || readString(error.error) || message;
-    details = isRecord(error.data)
-      ? { ...error.data }
-      : isRecord(error.details)
-        ? { ...error.details }
-        : error.details !== undefined
-          ? { details: error.details }
-          : {};
-    const code = readString(error.code);
-    const nextStatus = readNumber(error.status) ?? readNumber(error.statusCode);
-    if (code && details.code === undefined) details.code = code;
-    if (nextStatus !== null) status = nextStatus;
-  } else {
-    message = String(error ?? message) || message;
-  }
-
-  return {
-    type: "error",
-    text: message,
-    data: {
-      ...details,
-      message,
-      ...(status !== undefined ? { status } : {}),
+async function embed(request: LlmEmbeddingRequest, signal?: AbortSignal): Promise<number[][] | null> {
+  const response = await invokeTauri<{ data?: Array<{ embedding?: unknown }> }>(
+    "llm_embed",
+    {
+      body: {
+        input: request.texts,
+        connectionId: request.connectionId ?? null,
+        model: request.model ?? null,
+      },
     },
+    signal ? { signal } : undefined,
+  );
+  if (!response || !Array.isArray(response.data) || response.data.length === 0) {
+    return null;
+  }
+  const vectors: number[][] = [];
+  for (const item of response.data) {
+    const embedding = item?.embedding;
+    if (!Array.isArray(embedding)) return null;
+    const vector = embedding.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    if (vector.length === 0) return null;
+    vectors.push(vector);
+  }
+  return vectors;
+}
+
+async function listModels(
+  connectionId?: string | null,
+): Promise<Array<{ id: string; name?: string; provider?: string }>> {
+  return invokeTauri<Array<{ id: string; name?: string; provider?: string }>>("llm_list_models", {
+    connectionId: connectionId ?? null,
+  });
+}
+
+async function* stream(request: LlmRequest, signal?: AbortSignal): AsyncGenerator<LlmChunk> {
+  ensureUnloadCancellationInstalled();
+  const resolvedRequest = await resolveDirectCallRequest(request);
+  const streamId = generateStreamId();
+  const target = remoteRuntimeTarget();
+
+  if (target) {
+    let finished = false;
+    let cancelSent = false;
+    const cancelRemote = (keepalive = false) => {
+      if (cancelSent) return;
+      cancelSent = true;
+      void cancelRemoteLlmStream(streamId, target, keepalive ? { keepalive: true } : undefined);
+    };
+
+    activeStreamCancellers.set(streamId, () => cancelRemote(true));
+    const onAbort = () => cancelRemote(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      for await (const chunk of streamRemoteLlm(streamId, resolvedRequest, target, signal)) {
+        if (chunk.type === "done") {
+          finished = true;
+          continue;
+        }
+        if (chunk.type === "error") {
+          finished = true;
+          yield chunk;
+          return;
+        }
+        yield chunk;
+      }
+      finished = true;
+    } finally {
+      activeStreamCancellers.delete(streamId);
+      signal?.removeEventListener("abort", onAbort);
+      if (!finished) {
+        cancelRemote(false);
+      }
+    }
+    return;
+  }
+
+  const queue: LlmChunk[] = [];
+  let notify: (() => void) | null = null;
+  let invokeSettled = false;
+  let invokeError: unknown = null;
+  let sawTerminal = false;
+  let cancelSent = false;
+
+  const wake = () => {
+    const fn = notify;
+    notify = null;
+    fn?.();
   };
-}
 
-function cancelActiveTauriStreams() {
-  for (const streamId of activeTauriStreamIds) {
+  const cancelTauri = () => {
+    if (cancelSent) return;
+    cancelSent = true;
     void ignoreLlmStreamCancelFailure("tauri", streamId, invokeTauri("llm_stream_cancel", { streamId }));
+  };
+
+  activeStreamCancellers.set(streamId, cancelTauri);
+  const onAbort = () => {
+    cancelTauri();
+    wake();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const channel = new Channel<unknown>((event) => {
+    const chunk = normalizeTauriStreamChunk(event);
+    if (!chunk) return;
+    if (chunk.type === "done" || chunk.type === "error") {
+      sawTerminal = true;
+    }
+    queue.push(chunk);
+    wake();
+  });
+
+  const invokePromise = invokeTauri<void>("llm_stream_channel", {
+    streamId,
+    request: resolvedRequest,
+    onEvent: channel,
+  }).then(
+    () => {
+      invokeSettled = true;
+      wake();
+    },
+    (error: unknown) => {
+      invokeSettled = true;
+      invokeError = error;
+      wake();
+    },
+  );
+
+  try {
+    while (true) {
+      while (queue.length > 0) {
+        const chunk = queue.shift()!;
+        yield chunk;
+        if (chunk.type === "done" || chunk.type === "error") {
+          return;
+        }
+      }
+      if (signal?.aborted) {
+        return;
+      }
+      if (invokeSettled) {
+        if (invokeError !== null) {
+          throw invokeError;
+        }
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+    }
+  } finally {
+    activeStreamCancellers.delete(streamId);
+    signal?.removeEventListener("abort", onAbort);
+    if (sawTerminal && !invokeSettled) {
+      await Promise.race([
+        invokePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, TAURI_STREAM_TERMINAL_CLEANUP_GRACE_MS)),
+      ]);
+    }
+    if (!invokeSettled) {
+      cancelTauri();
+    }
   }
-}
-
-function cancelActiveRemoteStreams() {
-  for (const [streamId, target] of activeRemoteStreams) {
-    void cancelRemoteLlmStream(streamId, target, { keepalive: true });
-  }
-}
-
-function cancelActiveLlmStreams() {
-  cancelActiveTauriStreams();
-  cancelActiveRemoteStreams();
-}
-
-function installUnloadCancellation() {
-  if (unloadCancellationInstalled || typeof window === "undefined") return;
-  unloadCancellationInstalled = true;
-  window.addEventListener("pagehide", cancelActiveLlmStreams);
-  window.addEventListener("beforeunload", cancelActiveLlmStreams);
 }
 
 export const llmApi: LlmGateway = {
-  complete: async (request, signal, options) => (await completeRich(request, signal, options)).content,
+  complete,
   completeRich,
-  embed: async (request) => {
-    const body = {
-      input: request.texts,
-      connectionId: request.connectionId ?? null,
-      model: request.model ?? null,
-    };
-    const response = await invokeTauri<{ data?: Array<{ embedding?: unknown }> }>("llm_embed", {
-      body,
-    });
-    const vectors = response.data?.map((item) =>
-      Array.isArray(item.embedding)
-        ? item.embedding.filter((value): value is number => typeof value === "number" && Number.isFinite(value))
-        : [],
-    );
-    return vectors?.every((vector) => vector.length > 0) ? vectors : null;
-  },
-  stream: async function* (callerRequest: LlmRequest, signal?: AbortSignal): AsyncGenerator<LlmChunk> {
-    const request = await withConnectionParameters(callerRequest);
-    const streamId = createStreamId();
-    const remoteTarget = remoteRuntimeTarget();
-    if (remoteTarget) {
-      installUnloadCancellation();
-      activeRemoteStreams.set(streamId, remoteTarget);
-      const abort = () => void cancelRemoteLlmStream(streamId, remoteTarget);
-      if (signal?.aborted) abort();
-      signal?.addEventListener("abort", abort, { once: true });
-      try {
-        for await (const event of streamRemoteLlm(streamId, request, remoteTarget, signal)) {
-          if (event.type === "done") continue;
-          yield event;
-          if (event.type === "error") return;
-        }
-      } finally {
-        signal?.removeEventListener("abort", abort);
-        activeRemoteStreams.delete(streamId);
-      }
-      return;
-    }
-    installUnloadCancellation();
-    activeTauriStreamIds.add(streamId);
-    const queue: LlmChunk[] = [];
-    let completed = false;
-    let failure: unknown = null;
-    let wake: (() => void) | null = null;
-    let commandSettled = false;
-    let cancelRequested = false;
-    let terminalEventReceived = false;
-
-    const notify = () => {
-      wake?.();
-      wake = null;
-    };
-    const cancelNativeStream = () => {
-      if (cancelRequested || commandSettled) return;
-      cancelRequested = true;
-      void ignoreLlmStreamCancelFailure("tauri", streamId, invokeTauri("llm_stream_cancel", { streamId }));
-    };
-    const abort = () => {
-      failure = new DOMException("The operation was aborted.", "AbortError");
-      cancelNativeStream();
-      notify();
-    };
-
-    if (signal?.aborted) abort();
-    signal?.addEventListener("abort", abort, { once: true });
-
-    const onEvent = new Channel<LlmChunk>((event) => {
-      const text = chunkText(event);
-      const normalized = text === undefined ? event : { ...event, text };
-      if (normalized.type === "done" || normalized.type === "error") {
-        terminalEventReceived = true;
-        completed = true;
-      }
-      queue.push(normalized);
-      notify();
-    });
-
-    const command = invokeTauri<void>("llm_stream_channel", {
-      streamId,
-      request,
-      onEvent,
-    }).then(
-      () => {
-        commandSettled = true;
-      },
-      (error) => {
-        commandSettled = true;
-        if (cancelRequested || isAbortError(error)) {
-          failure ??= error;
-        } else {
-          queue.push(streamErrorChunk(error));
-        }
-        completed = true;
-        notify();
-      },
-    );
-
-    try {
-      while (!completed || queue.length > 0) {
-        if (failure) throw failure;
-        if (queue.length === 0) {
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-          continue;
-        }
-        const event = queue.shift()!;
-        if (event.type === "done") continue;
-        yield event;
-      }
-      if (commandSettled) {
-        await command;
-      } else if (terminalEventReceived) {
-        // command handles native success and rejection, so this race only distinguishes settled cleanup from timeout.
-        const cleanedUp = await Promise.race([command.then(() => true), wait(TAURI_STREAM_TERMINAL_CLEANUP_GRACE_MS)]);
-        if (!cleanedUp) cancelNativeStream();
-      } else {
-        cancelNativeStream();
-      }
-      if (failure) throw failure;
-    } finally {
-      signal?.removeEventListener("abort", abort);
-      cancelNativeStream();
-      activeTauriStreamIds.delete(streamId);
-    }
-  },
-  listModels: (connectionId?: string | null) =>
-    invokeTauri("llm_list_models", {
-      connectionId: connectionId ?? null,
-    }),
+  embed,
+  stream,
+  listModels,
 };

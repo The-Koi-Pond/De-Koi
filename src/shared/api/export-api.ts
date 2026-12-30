@@ -1,69 +1,75 @@
 import { downloadPayloadFromApiValue, triggerDownload, type DownloadPayload } from "./download-payload";
 import { invokeTauri } from "./tauri-client";
 
-type ExportFormat = string | null | undefined;
-
-function characterFallbackFilename(format: ExportFormat): string {
-  if (format === "charx") return "character.charx";
-  if (format === "compatible" || format === "v3") return "character.json";
-  return "character.dekoi.json";
-}
-export type CharacterExportOptions = {
+export interface CharacterExportOptions {
   includeMemories?: boolean;
-};
-
-async function exportDownload(command: string, args: Record<string, unknown>, fallbackFilename: string) {
-  const value = await invokeTauri(command, args);
-  return downloadPayloadFromApiValue(value, fallbackFilename);
 }
 
-async function download(command: string, args: Record<string, unknown>, fallbackFilename: string) {
-  triggerDownload(await exportDownload(command, args, fallbackFilename));
+function characterFallbackFilename(format: string): string {
+  if (format === "charx") return "character.charx";
+  if (format === "native") return "character.dekoi.json";
+  return "character.json";
+}
+
+function singleEntityFallbackFilename(entity: "persona" | "lorebook", format: string): string {
+  return format === "native" ? `${entity}.dekoi.json` : `${entity}.json`;
 }
 
 export const exportApi = {
-  prompt: (presetId: string): Promise<DownloadPayload> =>
-    exportDownload("prompt_export", { presetId }, "preset.dekoi.json"),
-  promptsBulk: (ids: string[]): Promise<DownloadPayload> =>
-    exportDownload("prompts_export_bulk", { ids }, "de-koi-presets.zip"),
-  character: (id: string, format?: ExportFormat, options?: CharacterExportOptions): Promise<DownloadPayload> =>
-    exportDownload(
-      "character_export",
-      {
+  prompt: async (presetId: string): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(await invokeTauri("prompt_export", { presetId }), "preset.dekoi.json"),
+
+  promptsBulk: async (ids: string[]): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(await invokeTauri("prompts_export_bulk", { ids }), "de-koi-presets.zip"),
+
+  character: async (id: string, format = "native", options?: CharacterExportOptions): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(
+      await invokeTauri("character_export", {
         id,
-        format: format ?? null,
-        ...(options?.includeMemories === undefined ? {} : { includeMemories: options.includeMemories }),
-      },
+        format,
+        ...(options?.includeMemories ? { includeMemories: true } : {}),
+      }),
       characterFallbackFilename(format),
     ),
-  characterPng: (id: string): Promise<DownloadPayload> =>
-    exportDownload("character_export_png", { id }, "character.png"),
-  charactersBulk: (ids: string[], format?: ExportFormat, options?: CharacterExportOptions): Promise<DownloadPayload> =>
-    exportDownload(
-      "characters_export_bulk",
-      {
+
+  characterPng: async (id: string): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(await invokeTauri("character_export_png", { id }), "character.png"),
+
+  charactersBulk: async (
+    ids: string[],
+    format = "native",
+    options?: CharacterExportOptions,
+  ): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(
+      await invokeTauri("characters_export_bulk", {
         ids,
-        format: format ?? null,
-        ...(options?.includeMemories === undefined ? {} : { includeMemories: options.includeMemories }),
-      },
+        format,
+        ...(options?.includeMemories ? { includeMemories: true } : {}),
+      }),
       "de-koi-characters.zip",
     ),
-  persona: (id: string, format?: ExportFormat): Promise<DownloadPayload> =>
-    exportDownload(
-      "persona_export",
-      { id, format: format ?? null },
-      format === "compatible" ? "persona.json" : "persona.dekoi.json",
+
+  persona: async (id: string, format = "native"): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(
+      await invokeTauri("persona_export", { id, format }),
+      singleEntityFallbackFilename("persona", format),
     ),
-  personasBulk: (ids: string[], format?: ExportFormat): Promise<DownloadPayload> =>
-    exportDownload("personas_export_bulk", { ids, format: format ?? null }, "de-koi-personas.zip"),
-  lorebook: (id: string, format?: ExportFormat): Promise<DownloadPayload> =>
-    exportDownload(
-      "lorebook_export",
-      { id, format: format ?? null },
-      format === "compatible" ? "lorebook.json" : "lorebook.dekoi.json",
+
+  personasBulk: async (ids: string[], format = "native"): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(await invokeTauri("personas_export_bulk", { ids, format }), "de-koi-personas.zip"),
+
+  lorebook: async (id: string, format = "native"): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(
+      await invokeTauri("lorebook_export", { id, format }),
+      singleEntityFallbackFilename("lorebook", format),
     ),
-  lorebooksBulk: (ids: string[], format?: ExportFormat): Promise<DownloadPayload> =>
-    exportDownload("lorebooks_export_bulk", { ids, format: format ?? null }, "de-koi-lorebooks.zip"),
-  download,
+
+  lorebooksBulk: async (ids: string[], format = "native"): Promise<DownloadPayload> =>
+    downloadPayloadFromApiValue(await invokeTauri("lorebooks_export_bulk", { ids, format }), "de-koi-lorebooks.zip"),
+
+  download: (payload: DownloadPayload): void => {
+    triggerDownload(payload);
+  },
+
   triggerDownload,
 };

@@ -1,73 +1,41 @@
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import type { Window as CurrentWindow } from "@tauri-apps/api/window";
-
-type TauriRuntimeWindow = Window & {
-  __TAURI__?: unknown;
-  __TAURI_INTERNALS__?: unknown;
-};
-
-type DesktopCloseRequestedEvent = {
-  preventDefault: () => void;
-};
-
-export type DesktopWindowVisualState = {
+export interface DesktopWindowVisualState {
   fullscreen: boolean;
   maximized: boolean;
-};
+}
 
-const WINDOWED_STATE: DesktopWindowVisualState = {
+const DEFAULT_WINDOW_VISUAL_STATE: DesktopWindowVisualState = {
   fullscreen: false,
   maximized: false,
 };
-function hasEmbeddedTauriWindowShell() {
+
+export function hasDesktopWindowControls(): boolean {
   if (typeof window === "undefined") return false;
-  const runtimeWindow = window as TauriRuntimeWindow;
-  return Boolean(runtimeWindow.__TAURI__ || runtimeWindow.__TAURI_INTERNALS__);
+  const tauriWindow = window as unknown as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown };
+  return Boolean(tauriWindow.__TAURI__ || tauriWindow.__TAURI_INTERNALS__);
 }
 
-// The Tauri window module loads on first use, so the browser and hosted (Pi) app never download it and the
-// desktop app keeps it out of the home screen's first load.
-async function currentWindow(): Promise<CurrentWindow | null> {
-  if (!hasEmbeddedTauriWindowShell()) return null;
+async function getDesktopWindow() {
+  if (!hasDesktopWindowControls()) return null;
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow();
 }
 
-async function requireCurrentWindow(): Promise<CurrentWindow> {
-  const appWindow = await currentWindow();
-  if (!appWindow) {
-    throw new Error("This action requires the Tauri app shell");
-  }
-  return appWindow;
-}
-
-async function readVisualState(appWindow: CurrentWindow): Promise<DesktopWindowVisualState> {
-  const [fullscreen, maximized] = await Promise.all([
-    appWindow.isFullscreen().catch(() => false),
-    appWindow.isMaximized().catch(() => false),
-  ]);
+export async function getDesktopWindowVisualState(): Promise<DesktopWindowVisualState> {
+  const appWindow = await getDesktopWindow();
+  if (!appWindow) return { ...DEFAULT_WINDOW_VISUAL_STATE };
+  const [fullscreen, maximized] = await Promise.all([appWindow.isFullscreen(), appWindow.isMaximized()]);
   return { fullscreen, maximized };
 }
 
-export function hasDesktopWindowControls() {
-  return hasEmbeddedTauriWindowShell();
-}
-
-export async function getDesktopWindowVisualState(): Promise<DesktopWindowVisualState> {
-  const appWindow = await currentWindow();
-  if (!appWindow) return WINDOWED_STATE;
-  return readVisualState(appWindow);
-}
-
-export async function minimizeDesktopWindow() {
-  const appWindow = await requireCurrentWindow();
+export async function minimizeDesktopWindow(): Promise<void> {
+  const appWindow = await getDesktopWindow();
+  if (!appWindow) return;
   await appWindow.minimize();
 }
 
-// `force` is used after the close guard already confirmed with the user, so it
-// destroys the window directly instead of emitting another close request.
-export async function closeDesktopWindow(options: { force?: boolean } = {}) {
-  const appWindow = await requireCurrentWindow();
+export async function closeDesktopWindow(options: { force?: boolean } = {}): Promise<void> {
+  const appWindow = await getDesktopWindow();
+  if (!appWindow) return;
   if (options.force) {
     await appWindow.destroy();
     return;
@@ -75,47 +43,48 @@ export async function closeDesktopWindow(options: { force?: boolean } = {}) {
   await appWindow.close();
 }
 
-export async function startDesktopWindowDrag() {
-  const appWindow = await requireCurrentWindow();
+export async function startDesktopWindowDrag(): Promise<void> {
+  const appWindow = await getDesktopWindow();
+  if (!appWindow) return;
   await appWindow.startDragging();
 }
 
 export async function toggleDesktopWindowMaximize(): Promise<DesktopWindowVisualState> {
-  const appWindow = await requireCurrentWindow();
+  const appWindow = await getDesktopWindow();
+  if (!appWindow) return { ...DEFAULT_WINDOW_VISUAL_STATE };
   await appWindow.toggleMaximize();
-  return readVisualState(appWindow);
+  return getDesktopWindowVisualState();
 }
 
 export async function toggleDesktopWindowFullscreen(): Promise<DesktopWindowVisualState> {
-  const appWindow = await requireCurrentWindow();
-  const wasFullscreen = await appWindow.isFullscreen().catch(() => false);
-  const fullscreen = !wasFullscreen;
-  await appWindow.setFullscreen(fullscreen);
-  const state = await readVisualState(appWindow);
-  return { ...state, fullscreen };
+  const appWindow = await getDesktopWindow();
+  if (!appWindow) return { ...DEFAULT_WINDOW_VISUAL_STATE };
+  const fullscreen = await appWindow.isFullscreen();
+  await appWindow.setFullscreen(!fullscreen);
+  return getDesktopWindowVisualState();
 }
 
-export async function onDesktopWindowVisualStateChanged(handler: () => void): Promise<UnlistenFn> {
-  const appWindow = await currentWindow();
+export async function onDesktopWindowVisualStateChanged(listener: () => void): Promise<() => void> {
+  const appWindow = await getDesktopWindow();
   if (!appWindow) return () => {};
-
-  const unlisteners = await Promise.all([appWindow.onResized(() => handler()), appWindow.onMoved(() => handler())]);
-
+  const [unlistenResized, unlistenMoved] = await Promise.all([
+    appWindow.onResized(() => listener()),
+    appWindow.onMoved(() => listener()),
+  ]);
   return () => {
-    for (const unlisten of unlisteners) unlisten();
+    unlistenResized();
+    unlistenMoved();
   };
 }
 
 export async function onDesktopWindowCloseRequested(
   handler: () => void | Promise<void>,
-  shouldPreventClose: () => boolean = () => true,
-): Promise<UnlistenFn> {
-  const appWindow = await currentWindow();
+  shouldIntercept?: () => boolean,
+): Promise<() => void> {
+  const appWindow = await getDesktopWindow();
   if (!appWindow) return () => {};
-
-  // Tauri destroys the window after this handler unless it calls preventDefault.
-  return appWindow.onCloseRequested((event: DesktopCloseRequestedEvent) => {
-    if (!shouldPreventClose()) return;
+  return appWindow.onCloseRequested((event) => {
+    if (shouldIntercept && !shouldIntercept()) return;
     event.preventDefault();
     void handler();
   });

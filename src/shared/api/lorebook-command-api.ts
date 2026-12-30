@@ -1,41 +1,49 @@
-import { invokeTauri } from "./tauri-client";
 import { invalidateRemoteManagedAssetObjectUrlsAfter } from "./local-file-api";
+import { invokeTauri } from "./tauri-client";
 
 export interface LorebookVectorizeInput {
-  connectionId?: string;
-  model?: string;
-  onlyMissing: boolean;
+  connectionId?: string | null;
+  model?: string | null;
   entryIds?: string[];
+  onlyMissing?: boolean;
+  [key: string]: unknown;
 }
 
 export type LorebookKeeperReviewTransitionStatus = "pending" | "applying" | "applied" | "rejected";
 
 export interface LorebookKeeperReviewTransition {
-  /** False when the proposal had already moved past `expectedStatuses`; `status` is what it is now. */
   updated: boolean;
-  status: string;
+  status?: LorebookKeeperReviewTransitionStatus | string | null;
+  [key: string]: unknown;
 }
 
 export const lorebookCommandApi = {
-  /**
-   * Move one stored Keeper proposal to `status`, only if it is still one of `expectedStatuses`
-   * (checked and written atomically by the runtime).
-   */
+  vectorize: <T = unknown>(id: string, body: LorebookVectorizeInput = {}) =>
+    invokeTauri<T>("lorebook_vectorize", { id, body }, { timeoutMs: null }),
+
+  uploadImage: <T = Record<string, unknown>>(id: string, image: string, filename?: string) =>
+    invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("lorebook_image_upload", {
+        id,
+        body: filename ? { image, filename } : { image },
+      }),
+      "lorebook",
+    ),
+
   keeperReviewUpdate: (input: {
     runId: string;
     updateIndex: number;
-    expectedStatuses: LorebookKeeperReviewTransitionStatus[];
+    expectedStatuses: Array<"pending" | "applying">;
     status: LorebookKeeperReviewTransitionStatus;
-    /** Required to claim (`applying`); the owner passes it again to settle or release the claim. */
     claimId?: string;
-    /** Take over an `applying` claim at least this old (the tab that held it is gone). */
     staleAfterMs?: number;
-  }) => invokeTauri<LorebookKeeperReviewTransition>("agent_run_keeper_review_update", input, { timeoutMs: null }),
-  uploadImage: <T = unknown>(id: string, image: string, filename?: string) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("lorebook_image_upload", { id, body: { image, filename } }),
-      "lorebook",
-    ),
-  vectorize: <T = unknown>(id: string, body: LorebookVectorizeInput) =>
-    invokeTauri<T>("lorebook_vectorize", { id, body }, { timeoutMs: null }),
+  }) =>
+    invokeTauri<LorebookKeeperReviewTransition>("agent_run_keeper_review_update", {
+      runId: input.runId,
+      updateIndex: input.updateIndex,
+      expectedStatuses: input.expectedStatuses,
+      status: input.status,
+      ...(input.claimId !== undefined ? { claimId: input.claimId } : {}),
+      ...(input.staleAfterMs !== undefined ? { staleAfterMs: input.staleAfterMs } : {}),
+    }),
 };
