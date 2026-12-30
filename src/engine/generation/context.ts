@@ -2,6 +2,7 @@ import type { ChatMessageListOptions, ChatTranscriptPort, StorageGateway } from 
 import { generationParameterSources, mergeStoredGenerationParameters } from "./generate-route-utils";
 import { loadConnectionRow } from "./helper-connection";
 import { boolish, isRecord, readString, type JsonRecord } from "./runtime-records";
+import { withFanficCommentReplyBudget } from "../modes/fanfic/comment-thread";
 
 const GENERATION_MESSAGE_FIELDS = [
   "id",
@@ -119,6 +120,6 @@ export function llmParameters(
   promptPresetParameters?: unknown,
 ): Record<string, unknown> {
   const sources = generationParameterSources(connection, input, chat, promptPresetParameters);
-  const merged = mergeStoredGenerationParameters(...sources);
-  return merged ?? {};
+  const merged = mergeStoredGenerationParameters(...sources) ?? {};
+  return input.generationProfileMode ? merged : withFanficCommentReplyBudget(merged, chat);
 }

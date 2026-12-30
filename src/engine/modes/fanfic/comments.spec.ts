@@ -9,8 +9,8 @@ import {
   draftFanficCommentNotes,
   fanficReplanScope,
   loadFanficCommentContext,
-  readFanficCommentThread,
 } from "./comments";
+import { readFanficCommentThread } from "./comment-thread";
 import { fanficChapterTextKey } from "./ledger";
 import { createFanficState, defaultFanficRequest } from "./request";
 

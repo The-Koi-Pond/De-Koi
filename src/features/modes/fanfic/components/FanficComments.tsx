@@ -17,9 +17,9 @@ import type { Chat, Message } from "../../../../engine/contracts/types/chat";
 import {
   FANFIC_COMMENT_MAX_CHARS,
   FANFIC_COMMENT_NOTES_MAX_CHARS,
-  readFanficCommentThread,
   type FanficCommentUse,
 } from "../../../../engine/modes/fanfic/comments";
+import { readFanficCommentThread } from "../../../../engine/modes/fanfic/comment-thread";
 import { readString } from "../../../../engine/generation/runtime-records";
 import { fanficChapterTextKey } from "../../../../engine/modes/fanfic/ledger";
 import { stripFanficChapterHeading } from "../../../../engine/modes/fanfic/prompts";

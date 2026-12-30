@@ -8,9 +8,9 @@ import {
   createFanficCommentThread,
   draftFanficCommentNotes,
   listFanficCommentThreads,
-  readFanficCommentThread,
   type FanficCommentUse,
 } from "../../../../engine/modes/fanfic/comments";
+import { readFanficCommentThread } from "../../../../engine/modes/fanfic/comment-thread";
 import { readString } from "../../../../engine/generation/runtime-records";
 import { llmApi } from "../../../../shared/api/llm-api";
 import { storageApi } from "../../../../shared/api/storage-api";

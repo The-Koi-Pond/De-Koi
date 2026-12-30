@@ -7018,7 +7018,7 @@ async function* streamMainGenerationLoop(args: {
       if (truncatedFinishReason) {
         throw Object.assign(
           new Error(
-            `The reply hit the output limit and stopped early (${truncatedFinishReason}). Raise Max Output Tokens in this connection's generation controls, then retry.`,
+            `The reply hit the output limit and stopped early (${truncatedFinishReason}). Raise Max Output Tokens in this chat's generation settings (or on the connection, with Use my own sampling settings on), then retry.`,
           ),
           {
             code: "llm_stream_length",
