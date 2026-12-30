@@ -467,8 +467,8 @@ export function MemoryRecallMemoriesModal({
     });
     if (!confirmed) return;
     try {
-      const result = await repairMemories.mutateAsync();
-      toast.success(`Repaired memories (${result.rebuilt} rebuilt, ${result.reused} reused).`);
+      await repairMemories.mutateAsync();
+      toast.success("Repaired chat memories from history.");
     } catch (error) {
       toast.error(toUserMessage(error, { fallback: "Couldn't repair memories." }));
     }

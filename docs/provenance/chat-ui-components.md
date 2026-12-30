@@ -213,3 +213,7 @@ This specification defines the behavioral, UI, portal/z-index, accessibility, an
 - Header toolbar: count / estimated tokens / embedding summary (`N semantic / M lexical / K inactive`), Export local memories, Import memories (`.json,.marinara`), Maintenance dropdown (`"Repair from chat history"` with confirmation dialog), Clear local memories (with confirmation), and `"New memory"` composer toggle.
 - Includes `MemoryCaptureLogPanel`.
 - Master-detail layout (`role="listbox"` / `role="option"`): search input + Scope/Type/Status selects on left; selected memory detail panel on right with status/type/embedding badges, Pin/Delete/Restore (or `"Open character memories"` for read-only inherited memories), provenance `<dl>` rows, `KnowledgeEdgeEditor` (for canonical memories) or local-row notice, editable `Memory Text` textarea + Save (active local only), and Correction box (`"Mark wrong"` / `"Correct"`).
+
+## Integration Alignment (Merge with `main`)
+
+- `src/features/modes/shared/chat-ui/components/settings/MemoryRecallMemoriesModal.tsx`: `useRepairChatMemories()` returns `RepairChatMemoriesResult` (`{ refresh: unknown; migrate: unknown; rebuild: unknown }`, not `{ rebuilt, reused }`). After `await repairMemories.mutateAsync()`, display a clean success toast (e.g. `"Repaired chat memories from history."`) without accessing `.rebuilt` or `.reused`.
