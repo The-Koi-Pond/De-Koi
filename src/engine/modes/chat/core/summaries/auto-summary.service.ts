@@ -423,10 +423,8 @@ export async function backfillConversationSummaries(
     }
   }
   const scopedMessages = allMessages.slice(startIndex);
-  const characterNames = await loadCharacterNames(storage, chat);
-  throwIfAborted(signal);
 
-  const dayBuckets = new Map<string, string[]>();
+  const dayBuckets = new Map<string, Array<{ message: JsonRecord; sanitized: string }>>();
   for (const message of scopedMessages) {
     const createdAtRaw = readString(message.createdAt).trim();
     if (!createdAtRaw) continue;
@@ -435,10 +433,9 @@ export async function backfillConversationSummaries(
     const sanitized = stripConversationPromptTimestamps(readString(message.content));
     if (!sanitized) continue;
     const dateKey = toLogicalDateKey(new Date(timestamp), rolloverHour, timeZone);
-    const line = `${messageAuthor(message, characterNames)}: ${sanitized}`;
     const existing = dayBuckets.get(dateKey);
-    if (existing) existing.push(line);
-    else dayBuckets.set(dateKey, [line]);
+    if (existing) existing.push({ message, sanitized });
+    else dayBuckets.set(dateKey, [{ message, sanitized }]);
   }
 
   const todayDateKey = toLogicalDateKey(new Date(), rolloverHour, timeZone);
@@ -487,16 +484,26 @@ export async function backfillConversationSummaries(
     return connectionId;
   };
 
+  let characterNames: Map<string, string> | null = null;
+  const ensureCharacterNames = async (): Promise<Map<string, string>> => {
+    if (characterNames) return characterNames;
+    characterNames = await loadCharacterNames(storage, chat);
+    throwIfAborted(signal);
+    return characterNames;
+  };
+
   const generatedDays: string[] = [];
   const generatedDaySummaries: Record<string, DaySummaryEntry> = {};
   const failedDays: Array<{ date: string; error: string }> = [];
 
   for (const date of daysToProcess) {
     throwIfAborted(signal);
-    const lines = dayBuckets.get(date) ?? [];
-    if (lines.length === 0) continue;
+    const entries = dayBuckets.get(date) ?? [];
+    if (entries.length === 0) continue;
 
     const connectionId = await ensureConnectionId();
+    const names = await ensureCharacterNames();
+    const lines = entries.map(({ message, sanitized }) => `${messageAuthor(message, names)}: ${sanitized}`);
     try {
       const entry = await summarizeDayTranscript(llm, connectionId, date, lines, signal);
       throwIfAborted(signal);

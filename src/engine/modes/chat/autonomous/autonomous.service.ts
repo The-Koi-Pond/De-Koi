@@ -34,7 +34,7 @@ export interface ConversationStatusResult {
   statuses: Record<
     string,
     {
-      name?: string;
+      name?: string | null;
       status: "online" | "idle" | "dnd" | "offline";
       activity: string;
       schedule?: WeekSchedule;
@@ -291,10 +291,10 @@ async function runGetConversationStatus(storage: StorageGateway, chatId: string)
 
     const charRow = characterById.get(charId);
     const charData = parseJsonObject(charRow?.data);
-    const charName = readString(charData.name).trim() || undefined;
+    const charName = readString(charData.name).trim() || readString(charRow?.name).trim() || null;
 
     statuses[charId] = {
-      ...(charName ? { name: charName } : {}),
+      name: charName,
       status: availability.status,
       activity: availability.activity,
       ...(schedule ? { schedule } : {}),
@@ -427,12 +427,14 @@ export async function checkConversationAutonomous(
   const schedulelessIds = eligibleIds.filter((id) => !routines[id] && !schedules[id]);
   const characterById = new Map<string, JsonRecord>();
   if (schedulelessIds.length > 0) {
-    const rows = await storage.list<JsonRecord>("characters", {
-      whereIn: { field: "id", values: schedulelessIds },
-    });
-    for (const row of rows) {
-      const id = readString(row.id).trim();
-      if (id) characterById.set(id, row);
+    const rows = await Promise.all(
+      schedulelessIds.map((id) => storage.get<JsonRecord>("characters", id).catch(() => null)),
+    );
+    for (let i = 0; i < schedulelessIds.length; i += 1) {
+      const row = rows[i];
+      if (isRecord(row)) {
+        characterById.set(schedulelessIds[i]!, row);
+      }
     }
   }
 
@@ -592,12 +594,14 @@ export async function checkConversationCharacterExchange(
   const schedulelessIds = eligibleIds.filter((id) => !routines[id] && !schedules[id]);
   const characterById = new Map<string, JsonRecord>();
   if (schedulelessIds.length > 0) {
-    const rows = await storage.list<JsonRecord>("characters", {
-      whereIn: { field: "id", values: schedulelessIds },
-    });
-    for (const row of rows) {
-      const id = readString(row.id).trim();
-      if (id) characterById.set(id, row);
+    const rows = await Promise.all(
+      schedulelessIds.map((id) => storage.get<JsonRecord>("characters", id).catch(() => null)),
+    );
+    for (let i = 0; i < schedulelessIds.length; i += 1) {
+      const row = rows[i];
+      if (isRecord(row)) {
+        characterById.set(schedulelessIds[i]!, row);
+      }
     }
   }
 
