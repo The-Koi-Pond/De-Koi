@@ -62,7 +62,6 @@ fn persist_image_upload_inner(
         let (mime, bytes) = decode_image_payload(raw, field_name)?;
         let name = body
             .get("filename")
-            .or_else(|| body.get("name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -85,7 +84,10 @@ fn persist_image_upload_inner(
     let ext = extension_for_image_mime(&mime)
         .or_else(|| uploaded_name.as_deref().and_then(extension_from_filename))
         .unwrap_or("png");
-    let filename_hint = format!("{}-{}.{ext}", safe_filename(id), now_millis());
+    let filename_hint = match uploaded_name {
+        Some(name) => name,
+        None => format!("{}-{}.{ext}", safe_filename(id), now_millis()),
+    };
     persist_image_bytes(state, folder, &filename_hint, &bytes, &mime)
 }
 
@@ -1144,6 +1146,39 @@ mod tests {
         remove_managed_record_file_checked(&state, "gallery", &root_record, "filePath", "filename")
             .expect("managed root directory itself must not be removed");
         assert!(managed_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn persist_avatar_image_upload_uses_explicit_filename_but_not_npc_name() {
+        let state = test_state("avatar-filename-hint");
+        let b64 = general_purpose::STANDARD.encode(png_bytes(8, 8));
+        let data_url = format!("data:image/png;base64,{b64}");
+
+        let with_filename = persist_avatar_image_upload(
+            &state,
+            "avatars/characters",
+            "char-1",
+            &json!({ "avatar": data_url, "filename": "first.png" }),
+            "avatar",
+        )
+        .expect("upload with filename should succeed");
+        assert_eq!(with_filename.filename, "first.png");
+
+        let with_npc_name_only = persist_avatar_image_upload(
+            &state,
+            "avatars/npc",
+            "chat-1-Innkeeper",
+            &json!({ "avatar": data_url, "name": "Innkeeper" }),
+            "avatar",
+        )
+        .expect("npc upload without filename should succeed");
+        assert!(
+            with_npc_name_only.filename.starts_with("chat-1-Innkeeper-"),
+            "NPC avatar without explicit filename must keep chat-id+name prefix, got {}",
+            with_npc_name_only.filename
+        );
 
         let _ = fs::remove_dir_all(&state.data_dir);
     }

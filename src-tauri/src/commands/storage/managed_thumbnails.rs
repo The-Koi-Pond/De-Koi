@@ -195,16 +195,26 @@ pub(crate) fn remove_managed_thumbnail_files(
     let Some(relative) = kind.relative_cache_path(path) else {
         return;
     };
+    let Some(filename) = relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
     for &size in MANAGED_THUMBNAIL_SIZES {
         let Ok(target) = thumbnail_cache_path(&state.data_dir, kind, size, &relative) else {
             continue;
         };
-        if let Err(error) = fs::remove_file(&target) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log::warn!(
-                    "failed to remove managed thumbnail {}: {error}",
-                    target.display()
-                );
+        let legacy_target = target.with_file_name(filename);
+        for candidate in [target, legacy_target] {
+            if let Err(error) = fs::remove_file(&candidate) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "failed to remove managed thumbnail {}: {error}",
+                        candidate.display()
+                    );
+                }
             }
         }
     }
@@ -311,14 +321,18 @@ mod tests {
             (64, 128)
         );
 
-        // Generate another size and verify cleanup removes all sizes
+        // Generate another size plus a legacy cache entry and verify cleanup removes all
         let thumb_256 =
             managed_thumbnail_path(&state, ManagedThumbnailKind::Gallery, "scene.png", 256)
                 .expect("256 thumbnail should generate");
         assert!(thumb_256.is_file());
+        let legacy_128 = first.parent().expect("thumb parent").join("scene.png");
+        fs::write(&legacy_128, b"legacy-thumb").expect("legacy thumb should write");
+        assert!(legacy_128.is_file());
 
         remove_managed_thumbnail_files(&state, ManagedThumbnailKind::Gallery, "scene.png");
         assert!(!first.exists());
+        assert!(!legacy_128.exists());
         assert!(!thumb_256.exists());
 
         let _ = fs::remove_dir_all(root);
