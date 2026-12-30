@@ -1,131 +1,124 @@
-// ──────────────────────────────────────────────
-// Hook: Idle Detection
-// ──────────────────────────────────────────────
-// Detects app presence and auto-sets status to "idle" after
-// 10 minutes away/inactive, reverting to "active" on real input.
-
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { useUIStore } from "../stores/ui.store";
 
-const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
-const ACTIVITY_EVENTS = ["pointerdown", "keydown", "touchstart", "wheel"] as const;
+const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
-export function useIdleDetection() {
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastActivityAtRef = useRef(Date.now());
-
+export function useIdleDetection(): void {
   useEffect(() => {
-    const clearTimer = () => {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastActivityAt = Date.now();
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
     };
 
-    const enforceDnd = () => {
-      const state = useUIStore.getState();
-      clearTimer();
-      if (state.userStatus !== "dnd") {
-        state.setUserStatus("dnd");
-      }
-    };
-
-    const markIdleIfDue = () => {
-      const state = useUIStore.getState();
-      if (state.userStatusManual === "dnd") {
-        enforceDnd();
-        return;
-      }
-
-      const elapsed = Date.now() - lastActivityAtRef.current;
-      if (elapsed < IDLE_TIMEOUT_MS) return;
-      if (state.userStatus !== "idle") {
-        state.setUserStatus("idle");
-      }
-    };
-
-    const scheduleIdleCheck = () => {
-      clearTimer();
+    const scheduleIdleTimer = () => {
+      clearIdleTimer();
       if (useUIStore.getState().userStatusManual === "dnd") return;
-
-      const remaining = IDLE_TIMEOUT_MS - (Date.now() - lastActivityAtRef.current);
-      if (remaining <= 0) {
-        markIdleIfDue();
-        return;
-      }
-
-      timerRef.current = setTimeout(markIdleIfDue, remaining);
+      const elapsed = Date.now() - lastActivityAt;
+      const remaining = Math.max(0, IDLE_TIMEOUT_MS - elapsed);
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        const state = useUIStore.getState();
+        if (state.userStatusManual === "dnd") {
+          state.setUserStatus("dnd");
+          return;
+        }
+        state.setUserStatus("idle");
+      }, remaining);
     };
 
     const markActive = () => {
       const state = useUIStore.getState();
       if (state.userStatusManual === "dnd") {
-        enforceDnd();
+        clearIdleTimer();
+        state.setUserStatus("dnd");
         return;
       }
-
-      lastActivityAtRef.current = Date.now();
-      if (state.userStatus !== "active") {
-        state.setUserStatus("active");
-      }
-      scheduleIdleCheck();
+      lastActivityAt = Date.now();
+      state.setUserStatus("active");
+      scheduleIdleTimer();
     };
 
-    const markAway = () => {
+    const handleActivity = () => {
+      markActive();
+    };
+
+    const handleFocus = () => {
+      if (document.visibilityState === "visible") {
+        markActive();
+      }
+    };
+
+    const handleBlur = () => {
+      if (useUIStore.getState().userStatusManual === "dnd") {
+        clearIdleTimer();
+        return;
+      }
+      scheduleIdleTimer();
+    };
+
+    const handleVisibilityChange = () => {
       const state = useUIStore.getState();
       if (state.userStatusManual === "dnd") {
-        enforceDnd();
+        clearIdleTimer();
+        state.setUserStatus("dnd");
         return;
       }
-      if (state.userStatus !== "idle") {
-        lastActivityAtRef.current = Date.now();
-      }
-      scheduleIdleCheck();
-    };
-
-    const syncElapsedStatus = () => {
-      markIdleIfDue();
-      scheduleIdleCheck();
-    };
-
-    for (const eventName of ACTIVITY_EVENTS) {
-      window.addEventListener(eventName, markActive, { passive: true });
-    }
-    document.addEventListener("scroll", markActive, { capture: true, passive: true });
-    window.addEventListener("blur", markAway);
-    window.addEventListener("focus", syncElapsedStatus);
-
-    const onVisibility = () => {
-      if (document.hidden) {
-        markAway();
+      if (document.visibilityState === "visible") {
+        markActive();
       } else {
-        syncElapsedStatus();
+        scheduleIdleTimer();
       }
     };
-    document.addEventListener("visibilitychange", onVisibility);
 
-    const unsubscribe = useUIStore.subscribe((state, previousState) => {
-      if (state.userStatusManual === previousState.userStatusManual) return;
+    const initial = useUIStore.getState();
+    if (initial.userStatusManual === "dnd") {
+      initial.setUserStatus("dnd");
+    } else if (document.visibilityState === "visible") {
+      markActive();
+    } else {
+      scheduleIdleTimer();
+    }
+
+    const unsubscribe = useUIStore.subscribe((state, prev) => {
+      if (state.userStatusManual === prev.userStatusManual) return;
       if (state.userStatusManual === "dnd") {
-        enforceDnd();
-        return;
+        clearIdleTimer();
+        state.setUserStatus("dnd");
+      } else {
+        markActive();
       }
-      lastActivityAtRef.current = Date.now();
-      scheduleIdleCheck();
     });
 
-    markActive();
+    const passiveOptions: AddEventListenerOptions = { passive: true };
+    const scrollOptions: AddEventListenerOptions = { capture: true, passive: true };
+
+    window.addEventListener("pointerdown", handleActivity, passiveOptions);
+    window.addEventListener("keydown", handleActivity, passiveOptions);
+    window.addEventListener("touchstart", handleActivity, passiveOptions);
+    window.addEventListener("wheel", handleActivity, passiveOptions);
+    window.addEventListener("focus", handleFocus);
+    window.addEventListener("blur", handleBlur);
+    document.addEventListener("scroll", handleActivity, scrollOptions);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
-      clearTimer();
+      clearIdleTimer();
       unsubscribe();
-      for (const eventName of ACTIVITY_EVENTS) {
-        window.removeEventListener(eventName, markActive);
-      }
-      document.removeEventListener("scroll", markActive, true);
-      window.removeEventListener("blur", markAway);
-      window.removeEventListener("focus", syncElapsedStatus);
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pointerdown", handleActivity, passiveOptions);
+      window.removeEventListener("keydown", handleActivity, passiveOptions);
+      window.removeEventListener("touchstart", handleActivity, passiveOptions);
+      window.removeEventListener("wheel", handleActivity, passiveOptions);
+      window.removeEventListener("focus", handleFocus);
+      window.removeEventListener("blur", handleBlur);
+      document.removeEventListener("scroll", handleActivity, scrollOptions);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 }

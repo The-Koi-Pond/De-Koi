@@ -2,16 +2,16 @@ import { useCallback, useEffect, useState } from "react";
 import { useChatStore } from "../../../../shared/stores/chat.store";
 import { useGenerate } from "../../../runtime/generation/index";
 
-type AgentInjectionReviewItem = {
-  agentType: string;
-  agentName: string;
-  text: string;
-};
-
 export type AgentInjectionReviewRequest = {
   chatId: string;
-  injections: AgentInjectionReviewItem[];
+  injections: Array<{
+    agentType: string;
+    agentName: string;
+    text: string;
+  }>;
 };
+
+const AGENT_INJECTION_REVIEW_EVENT = "marinara:agent-injection-review";
 
 export function useAgentInjectionReview() {
   const { generate } = useGenerate();
@@ -19,27 +19,34 @@ export function useAgentInjectionReview() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    const handleReviewRequest = (event: Event) => {
-      const detail = (event as CustomEvent<AgentInjectionReviewRequest>).detail;
-      if (!detail?.chatId || !Array.isArray(detail.injections)) return;
-      if (detail.chatId !== useChatStore.getState().activeChatId) return;
+    const handleReviewEvent = (event: Event) => {
+      const detail = (event as CustomEvent<AgentInjectionReviewRequest | undefined>).detail;
+      if (!detail || typeof detail.chatId !== "string" || !detail.chatId || !Array.isArray(detail.injections)) {
+        return;
+      }
+      if (detail.chatId !== useChatStore.getState().activeChatId) {
+        return;
+      }
       setRequest(detail);
       setDrafts(Object.fromEntries(detail.injections.map((injection) => [injection.agentType, injection.text])));
     };
-    window.addEventListener("marinara:agent-injection-review", handleReviewRequest);
-    return () => window.removeEventListener("marinara:agent-injection-review", handleReviewRequest);
+
+    window.addEventListener(AGENT_INJECTION_REVIEW_EVENT, handleReviewEvent);
+    return () => {
+      window.removeEventListener(AGENT_INJECTION_REVIEW_EVENT, handleReviewEvent);
+    };
   }, []);
 
-  const handleDraftChange = useCallback((agentType: string, text: string) => {
-    setDrafts((current) => ({ ...current, [agentType]: text }));
+  const onDraftChange = useCallback((agentType: string, text: string) => {
+    setDrafts((prev) => ({ ...prev, [agentType]: text }));
   }, []);
 
-  const close = useCallback(() => {
+  const onClose = useCallback(() => {
     setRequest(null);
     setDrafts({});
   }, []);
 
-  const continueGeneration = useCallback(() => {
+  const onContinue = useCallback(() => {
     if (!request) return;
     const overrides = request.injections.map((injection) => ({
       agentType: injection.agentType,
@@ -49,14 +56,18 @@ export function useAgentInjectionReview() {
     const chatId = request.chatId;
     setRequest(null);
     setDrafts({});
-    void generate({ chatId, connectionId: null, agentInjectionOverrides: overrides });
+    void generate({
+      chatId,
+      connectionId: null,
+      agentInjectionOverrides: overrides,
+    });
   }, [drafts, generate, request]);
 
   return {
     request,
     drafts,
-    onDraftChange: handleDraftChange,
-    onContinue: continueGeneration,
-    onClose: close,
+    onDraftChange,
+    onContinue,
+    onClose,
   };
 }

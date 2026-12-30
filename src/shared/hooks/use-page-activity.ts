@@ -1,25 +1,29 @@
 import { useEffect, useState } from "react";
 
-function getIsPageActive() {
+function readPageVisible(): boolean {
   if (typeof document === "undefined") return true;
   return document.visibilityState === "visible";
 }
 
-export function usePageActivity() {
-  const [isPageActive, setIsPageActive] = useState(getIsPageActive);
+export function usePageActivity(): boolean {
+  const [active, setActive] = useState<boolean>(readPageVisible);
 
   useEffect(() => {
-    const updatePageActivity = () => setIsPageActive(getIsPageActive());
+    if (typeof document === "undefined") return;
 
-    updatePageActivity();
-    document.addEventListener("visibilitychange", updatePageActivity);
-    window.addEventListener("pageshow", updatePageActivity);
+    const update = () => {
+      setActive(document.visibilityState === "visible");
+    };
+
+    update();
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("pageshow", update);
 
     return () => {
-      document.removeEventListener("visibilitychange", updatePageActivity);
-      window.removeEventListener("pageshow", updatePageActivity);
+      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("pageshow", update);
     };
   }, []);
 
-  return isPageActive;
+  return active;
 }

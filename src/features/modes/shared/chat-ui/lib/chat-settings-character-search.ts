@@ -1,5 +1,4 @@
 import { characterAvatarUrl } from "../../../../catalog/characters/index";
-import { parseCharacterDisplayData } from "../../../../../shared/lib/character-display";
 
 export type DrawerCharacter = {
   id: string;
@@ -8,44 +7,78 @@ export type DrawerCharacter = {
   avatarPath?: string | null;
   avatarFilePath?: string | null;
   avatarFilename?: string | null;
+  avatarCrop?: unknown;
 };
 
-export function mergeDrawerCharacters(
-  ...sources: Array<Array<DrawerCharacter | undefined> | null | undefined>
-): DrawerCharacter[] {
-  const byId = new Map<string, DrawerCharacter>();
-  for (const source of sources) {
-    for (const character of source ?? []) {
-      if (!character?.id) continue;
-      byId.set(character.id, {
-        ...character,
-        avatarPath: characterAvatarUrl(character),
-      });
+function parseCharacterDataRecord(raw: unknown): Record<string, unknown> {
+  if (!raw) return {};
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
     }
   }
+  return typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
+export function mergeDrawerCharacters(
+  ...sources: Array<readonly (DrawerCharacter | null | undefined)[] | null | undefined>
+): DrawerCharacter[] {
+  const byId = new Map<string, DrawerCharacter>();
+
+  for (const source of sources) {
+    if (!source) continue;
+    for (const character of source) {
+      if (!character || typeof character.id !== "string" || !character.id.trim()) continue;
+      const existing = byId.get(character.id);
+      const merged: DrawerCharacter = existing ? { ...existing, ...character } : { ...character };
+      merged.avatarPath = characterAvatarUrl(merged);
+      byId.set(character.id, merged);
+    }
+  }
+
   return Array.from(byId.values());
 }
 
-export function characterSearchValues(character: { id?: string; data?: unknown; comment?: string | null }): string[] {
-  const info = parseCharacterDisplayData({ data: character.data, comment: character.comment });
-  const data = character.data && typeof character.data === "object" ? (character.data as Record<string, unknown>) : {};
-  const tags = Array.isArray(data.tags) ? data.tags.map(String) : [];
-  return [
-    character.id,
-    info.name,
-    info.comment,
-    data.creator,
-    data.creator_notes,
-    data.character_version,
-    ...tags,
-  ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+function pushNonEmpty(target: string[], value: unknown): void {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed) target.push(trimmed);
+  } else if (typeof value === "number" && Number.isFinite(value)) {
+    target.push(String(value));
+  }
+}
+
+export function characterSearchValues(character: Pick<DrawerCharacter, "id" | "data" | "comment">): string[] {
+  const data = parseCharacterDataRecord(character.data);
+  const values: string[] = [];
+
+  pushNonEmpty(values, character.id);
+  pushNonEmpty(values, data.name);
+  pushNonEmpty(values, character.comment);
+  pushNonEmpty(values, data.creator);
+  pushNonEmpty(values, data.creator_notes);
+  pushNonEmpty(values, data.character_version);
+
+  if (Array.isArray(data.tags)) {
+    for (const tag of data.tags) {
+      pushNonEmpty(values, tag);
+    }
+  }
+
+  return values;
 }
 
 export function splitSearchTerms(value: string): string[] {
   return value.trim().toLowerCase().split(/\s+/).filter(Boolean);
 }
 
-export function searchValuesMatchTerms(values: string[], terms: string[]): boolean {
+export function searchValuesMatchTerms(values: readonly string[], terms: readonly string[]): boolean {
   if (terms.length === 0) return true;
-  return terms.every((term) => values.some((value) => value.includes(term)));
+  return terms.every((term) => {
+    const normalizedTerm = term.toLowerCase();
+    return values.some((value) => value.toLowerCase().includes(normalizedTerm));
+  });
 }

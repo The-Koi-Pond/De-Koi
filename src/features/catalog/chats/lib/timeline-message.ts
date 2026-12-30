@@ -1,7 +1,7 @@
 import type { ChatMessageListOptions } from "../../../../engine/capabilities/storage";
-import type { Message } from "../../../../engine/contracts/types/chat";
+import { isRecord } from "../../../../engine/shared/value-readers";
 
-const CHAT_MESSAGE_TIMELINE_FIELDS = [
+const TIMELINE_MESSAGE_FIELDS = [
   "id",
   "chatId",
   "role",
@@ -16,9 +16,9 @@ const CHAT_MESSAGE_TIMELINE_FIELDS = [
   "rowid",
   "extra",
   "createdAt",
-];
+] as const;
 
-const CHAT_MESSAGE_TIMELINE_EXTRA_FIELDS = [
+const TIMELINE_MESSAGE_EXTRA_FIELDS = [
   "generationInterrupted",
   "reactions",
   "roleplayQualityCorrection",
@@ -49,51 +49,66 @@ const CHAT_MESSAGE_TIMELINE_EXTRA_FIELDS = [
   "fanficVersion",
   "fanficExtra",
   "fanficPolish",
-];
+] as const;
 
-type TimelineMessageOptions = ChatMessageListOptions;
+const STRIPPED_EXTRA_FIELDS = [
+  "generationPromptSnapshotsBySwipe",
+  "dialogueAttributions",
+  "dialogueAttribution",
+  "speakerAttributions",
+  "speakerAttribution",
+] as const;
 
-function parseRecord(value: unknown): Record<string, unknown> {
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
-    }
+function parseExtraObject(value: unknown): Record<string, unknown> | null {
+  if (isRecord(value)) return value;
+  if (typeof value !== "string") return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-export function timelineMessageProjection(options: TimelineMessageOptions = {}): TimelineMessageOptions {
+export function timelineMessageProjection(options: ChatMessageListOptions = {}): ChatMessageListOptions {
+  const fields = options.fields
+    ? Array.from(new Set([...TIMELINE_MESSAGE_FIELDS, ...options.fields]))
+    : [...TIMELINE_MESSAGE_FIELDS];
+  const extraSelection = options.fieldSelections?.extra
+    ? Array.from(new Set([...TIMELINE_MESSAGE_EXTRA_FIELDS, ...options.fieldSelections.extra]))
+    : [...TIMELINE_MESSAGE_EXTRA_FIELDS];
+
   return {
     ...options,
-    fields: CHAT_MESSAGE_TIMELINE_FIELDS,
+    fields,
     fieldSelections: {
       ...options.fieldSelections,
-      extra: CHAT_MESSAGE_TIMELINE_EXTRA_FIELDS,
+      extra: extraSelection,
     },
   };
 }
 
 export function sanitizeTimelineMessageRecord<T extends Record<string, unknown>>(record: T): T {
-  const { swipes: _swipes, ...withoutSwipes } = record;
-  const extra = parseRecord(withoutSwipes.extra);
-  const {
-    generationPromptSnapshotsBySwipe: _generationPromptSnapshotsBySwipe,
-    dialogueAttributions: _dialogueAttributions,
-    dialogueAttribution: _dialogueAttribution,
-    speakerAttributions: _speakerAttributions,
-    speakerAttribution: _speakerAttribution,
-    ...timelineExtra
-  } = extra;
-  return {
-    ...withoutSwipes,
-    extra: timelineExtra,
-  } as unknown as T;
+  const next: Record<string, unknown> = { ...record };
+  if ("swipes" in next) {
+    delete next.swipes;
+  }
+  if ("extra" in next) {
+    const parsedExtra = parseExtraObject(next.extra);
+    if (parsedExtra) {
+      const cleanedExtra: Record<string, unknown> = { ...parsedExtra };
+      for (const field of STRIPPED_EXTRA_FIELDS) {
+        if (field in cleanedExtra) {
+          delete cleanedExtra[field];
+        }
+      }
+      next.extra = cleanedExtra;
+    }
+  }
+  return next as T;
 }
 
-export function sanitizeTimelineMessage<T extends Message | null | undefined>(message: T): T {
-  if (!message || typeof message !== "object" || Array.isArray(message)) return message;
-  return sanitizeTimelineMessageRecord(message as unknown as Record<string, unknown>) as unknown as T;
+export function sanitizeTimelineMessage<T>(message: T): T {
+  if (!isRecord(message)) return message;
+  return sanitizeTimelineMessageRecord(message) as T;
 }

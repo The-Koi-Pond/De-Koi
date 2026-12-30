@@ -1,15 +1,20 @@
-// ──────────────────────────────────────────────
-// Hooks: Custom Tools (React Query)
-// ──────────────────────────────────────────────
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
 import {
   createCustomToolSchema,
   updateCustomToolSchema,
+  type CreateCustomToolInput,
+  type UpdateCustomToolInput,
 } from "../../../../engine/contracts/schemas/custom-tool.schema";
+import { boolish } from "../../../../engine/generation/runtime-records";
 import { customToolApi } from "../../../../shared/api/custom-tool-api";
 import { storageApi } from "../../../../shared/api/storage-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { useEnabledToggleMutation } from "../../lib/use-enabled-toggle-mutation";
+
+const CUSTOM_TOOL_KEYS = {
+  all: ["custom-tools"] as const,
+  capabilities: ["custom-tools", "capabilities"] as const,
+};
 
 export interface CustomToolRow {
   id: string;
@@ -19,82 +24,72 @@ export interface CustomToolRow {
   executionType: string;
   webhookUrl: string | null;
   staticResult: string | null;
-  enabled: unknown;
-  createdAt: string;
-  updatedAt: string;
+  enabled: boolean | string | number;
+  createdAt?: string;
+  updatedAt?: string;
+  [key: string]: unknown;
 }
 
 export interface CustomToolCapabilities {
-  staticResults?: boolean;
-  webhooks?: boolean;
-  scriptExecutionEnabled?: boolean;
+  scriptExecutionSupported?: boolean;
+  webhookEnabled?: boolean;
+  [key: string]: unknown;
 }
 
-function isEnabledFlag(value: unknown): boolean {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value === 1;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    if (normalized === "true" || normalized === "1") return true;
-    if (normalized === "false" || normalized === "0") return false;
+export function isCustomToolSelectable(
+  tool: Pick<CustomToolRow, "enabled" | "executionType" | "staticResult" | "webhookUrl">,
+  capabilities?: CustomToolCapabilities | null,
+): boolean {
+  if (!boolish(tool.enabled, false)) return false;
+  if (tool.executionType === "static") {
+    return typeof tool.staticResult === "string" && tool.staticResult.trim().length > 0;
+  }
+  if (tool.executionType === "webhook") {
+    if (capabilities && capabilities.webhookEnabled === false) return false;
+    return typeof tool.webhookUrl === "string" && tool.webhookUrl.trim().length > 0;
   }
   return false;
 }
 
-export function isCustomToolSelectable(tool: CustomToolRow, _capabilities?: CustomToolCapabilities | null): boolean {
-  if (!isEnabledFlag(tool.enabled)) return false;
-  if (tool.executionType === "static") return !!tool.staticResult?.trim();
-  if (tool.executionType === "webhook") return !!tool.webhookUrl?.trim();
-  return false;
-}
-
-const toolKeys = {
-  all: ["custom-tools"] as const,
-  capabilities: ["custom-tools", "capabilities"] as const,
-};
-
 export function useCustomTools() {
   return useQuery({
-    queryKey: toolKeys.all,
+    queryKey: CUSTOM_TOOL_KEYS.all,
     queryFn: () => storageApi.list<CustomToolRow>("custom-tools"),
   });
 }
 
 export function useCustomToolCapabilities() {
   return useQuery({
-    queryKey: toolKeys.capabilities,
+    queryKey: CUSTOM_TOOL_KEYS.capabilities,
     queryFn: () => customToolApi.capabilities<CustomToolCapabilities>(),
+    staleTime: 5 * 60_000,
   });
 }
 
 export function useCreateCustomTool() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: Record<string, unknown>) =>
-      storageApi.create("custom-tools", createCustomToolSchema.parse(data)),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: toolKeys.all });
-    },
+    mutationFn: (data: CreateCustomToolInput | Record<string, unknown>) =>
+      storageApi.create<CustomToolRow>("custom-tools", createCustomToolSchema.parse(data)),
+    onSuccess: () => qc.invalidateQueries({ queryKey: CUSTOM_TOOL_KEYS.all }),
   });
 }
 
 export function useUpdateCustomTool() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, ...data }: { id: string } & Record<string, unknown>) =>
-      storageApi.update("custom-tools", id, updateCustomToolSchema.parse(data)),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: toolKeys.all });
-    },
+    mutationFn: ({ id, ...data }: { id: string } & (UpdateCustomToolInput | Record<string, unknown>)) =>
+      storageApi.update<CustomToolRow>("custom-tools", id, updateCustomToolSchema.parse(data)),
+    onSuccess: () => qc.invalidateQueries({ queryKey: CUSTOM_TOOL_KEYS.all }),
   });
 }
 
 export function useSetCustomToolEnabled() {
   return useEnabledToggleMutation({
-    mutationKey: [...toolKeys.all, "enabled"],
-    queryKey: toolKeys.all,
+    mutationKey: ["custom-tools", "enabled"],
+    queryKey: CUSTOM_TOOL_KEYS.all,
     update: (id, enabled) => storageApi.update("custom-tools", id, updateCustomToolSchema.parse({ enabled })),
-    errorMessage: "Couldn't update that custom tool. Its previous state was restored.",
+    errorMessage: "Couldn't update custom tool state. Try again.",
   });
 }
 
@@ -102,8 +97,6 @@ export function useDeleteCustomTool() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("custom-tools", id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: toolKeys.all });
-    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: CUSTOM_TOOL_KEYS.all }),
   });
 }

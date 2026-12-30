@@ -1,15 +1,27 @@
 import type { CharacterStat } from "../../../../engine/contracts/types/tracker-state";
-import { removeTrackerListItem, replaceTrackerListItem } from "../../../runtime/world-state/index";
-import { TRACKER_SECTION_AGENT_TYPES } from "../../../runtime/world-state/index";
-import { EMPTY_STATE, PersonaStatusField, TrackerSectionRefresh } from "./RoleplayHUDPanelPrimitives";
+import {
+  TRACKER_SECTION_AGENT_TYPES,
+  removeTrackerListItem,
+  replaceTrackerListItem,
+} from "../../../runtime/world-state/index";
+import { PersonaStatusField, TrackerSectionRefresh } from "./RoleplayHUDPanelPrimitives";
 import { StatBarEditable } from "./RoleplayHUDStatControls";
 import {
   bodyClass,
+  emptyClass,
   headerClass,
   sectionPadding,
   type TrackerRetryControls,
   type TrackerSectionLayout,
 } from "./RoleplayHUDTrackerSectionLayout";
+
+interface PersonaTrackerSectionProps extends TrackerRetryControls {
+  stats: CharacterStat[];
+  onUpdate: (stats: CharacterStat[]) => void;
+  status?: string;
+  onUpdateStatus?: (status: string) => void;
+  layout?: TrackerSectionLayout;
+}
 
 export function PersonaTrackerSection({
   stats,
@@ -19,32 +31,16 @@ export function PersonaTrackerSection({
   layout = "panel",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  stats: CharacterStat[];
-  onUpdate: (bars: CharacterStat[]) => void;
-  status?: string;
-  onUpdateStatus?: (status: string) => void;
-  layout?: TrackerSectionLayout;
-} & TrackerRetryControls) {
-  const updateStat = (idx: number, field: "value" | "max" | "name", val: number | string) => {
-    const stat = stats[idx];
-    if (!stat) return;
-    onUpdate(replaceTrackerListItem(stats, idx, { ...stat, [field]: val }));
-  };
-  const removeStat = (idx: number) => {
-    onUpdate(removeTrackerListItem(stats, idx));
-  };
-
+}: PersonaTrackerSectionProps) {
   if (layout === "panel") {
     return (
-      <>
+      <div>
         <div className="border-b border-[var(--border)] p-2">
           <PersonaStatusField value={status} onSave={onUpdateStatus} />
         </div>
-        <div className={headerClass(layout)}>
-          <span className="text-[0.625rem] font-semibold text-[var(--muted-foreground)] uppercase tracking-wider">
-            Persona Stats
-          </span>
+
+        <div className={headerClass("panel")}>
+          <span className="text-[0.6875rem] font-semibold text-[var(--foreground)]">Persona Stats</span>
           <TrackerSectionRefresh
             agentType={TRACKER_SECTION_AGENT_TYPES.persona}
             onRerunSingleTracker={onRerunSingleTracker}
@@ -52,27 +48,35 @@ export function PersonaTrackerSection({
             title="Re-run persona tracker (stats + inventory)"
           />
         </div>
-        <div className={bodyClass(layout, "space-y-2")}>
-          {stats.map((stat, idx) => (
-            <StatBarEditable
-              key={idx}
-              stat={stat}
-              onUpdateName={(name) => updateStat(idx, "name", name)}
-              onUpdateValue={(value) => updateStat(idx, "value", value)}
-              onUpdateMax={(value) => updateStat(idx, "max", value)}
-              onRemove={() => removeStat(idx)}
-            />
-          ))}
+
+        <div className={bodyClass("panel", "space-y-1.5")}>
+          {stats.length === 0 ? (
+            <p className={emptyClass("panel")}>No stats tracked</p>
+          ) : (
+            stats.map((stat, idx) => (
+              <StatBarEditable
+                key={stat.statId || idx}
+                stat={stat}
+                onUpdateName={(name) => onUpdate(replaceTrackerListItem(stats, idx, { ...stat, name }))}
+                onUpdateValue={(value) => onUpdate(replaceTrackerListItem(stats, idx, { ...stat, value }))}
+                onUpdateMax={(max) => onUpdate(replaceTrackerListItem(stats, idx, { ...stat, max }))}
+                onRemove={() => onUpdate(removeTrackerListItem(stats, idx))}
+              />
+            ))
+          )}
         </div>
-      </>
+      </div>
     );
   }
 
   return (
-    <div className={sectionPadding(layout)}>
-      <PersonaStatusField value={status} onSave={onUpdateStatus} />
-      <div className={headerClass(layout)}>
-        <span className="text-[0.625rem] font-semibold text-violet-300/70 uppercase tracking-wider">Persona Stats</span>
+    <div className={sectionPadding("combined")}>
+      <div className="mb-2">
+        <PersonaStatusField value={status} onSave={onUpdateStatus} />
+      </div>
+
+      <div className={headerClass("combined")}>
+        <span className="text-[0.6875rem] font-semibold text-[var(--foreground)]">Persona Stats</span>
         <TrackerSectionRefresh
           agentType={TRACKER_SECTION_AGENT_TYPES.persona}
           onRerunSingleTracker={onRerunSingleTracker}
@@ -80,17 +84,21 @@ export function PersonaTrackerSection({
           title="Re-run persona tracker (stats + inventory)"
         />
       </div>
-      <div className="space-y-2">
-        {stats.length === 0 && <div className={EMPTY_STATE}>No stats tracked</div>}
-        {stats.map((stat, idx) => (
-          <StatBarEditable
-            key={idx}
-            stat={stat}
-            onUpdateName={(name) => updateStat(idx, "name", name)}
-            onUpdateValue={(value) => updateStat(idx, "value", value)}
-            onUpdateMax={(value) => updateStat(idx, "max", value)}
-          />
-        ))}
+
+      <div className={bodyClass("combined", "space-y-1.5")}>
+        {stats.length === 0 ? (
+          <p className={emptyClass("combined")}>No stats tracked</p>
+        ) : (
+          stats.map((stat, idx) => (
+            <StatBarEditable
+              key={stat.statId || idx}
+              stat={stat}
+              onUpdateName={(name) => onUpdate(replaceTrackerListItem(stats, idx, { ...stat, name }))}
+              onUpdateValue={(value) => onUpdate(replaceTrackerListItem(stats, idx, { ...stat, value }))}
+              onUpdateMax={(max) => onUpdate(replaceTrackerListItem(stats, idx, { ...stat, max }))}
+            />
+          ))
+        )}
       </div>
     </div>
   );

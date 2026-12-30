@@ -1,44 +1,63 @@
-import { useState } from "react";
-import { Loader2, Palette, User } from "lucide-react";
+import { useState, type CSSProperties } from "react";
+import { Loader2, Pipette, User } from "lucide-react";
+import { toast } from "sonner";
+
 import type { CharacterData } from "../../../../engine/contracts/types/character";
-import { readString } from "../../../../engine/shared/value-readers";
+import type { TrackerCardColorConfig } from "../../../../engine/contracts/types/persona";
 import { ColorPicker } from "../../../../shared/components/ui/color-picker";
 import { TrackerCardColorControls } from "../../../../shared/components/ui/tracker-card-color-controls";
 import { extractColorsFromImage } from "../../../../shared/lib/avatar-color-extraction";
-import {
-  parseTrackerCardColorConfig,
-  serializeTrackerCardColorConfig,
-} from "../../../../shared/lib/tracker-card-colors";
-import { cn } from "../../../../shared/lib/utils";
+import { toUserMessage } from "../../../../shared/lib/error-message";
+import { serializeTrackerCardColorConfig } from "../../../../shared/lib/tracker-card-colors";
 import { CharacterEditorSectionHeader } from "./CharacterEditorSectionHeader";
 import { ConversationAvatarControl, parseConversationAvatarOverride } from "./ConversationAvatarControl";
 
-export function CharacterColorsTab({
-  formData,
-  updateExtension,
-  avatarUrl,
-  characterId,
-}: {
+interface CharacterColorsTabProps {
   formData: CharacterData;
   updateExtension: (key: string, value: unknown) => void;
   avatarUrl: string | null;
   characterId: string | null;
-}) {
-  // An imported card can hold a number or object here; anything that isn't text counts as no color.
-  const nameColor = readString(formData.extensions.nameColor);
-  const boxColor = readString(formData.extensions.boxColor);
-  const trackerCardColors = parseTrackerCardColorConfig(formData.extensions.trackerCardColors);
-  const [extracting, setExtracting] = useState(false);
+}
 
-  const handleExtract = async () => {
-    if (!avatarUrl) return;
+function asColorString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function getPreviewNameStyle(nameColor: string): CSSProperties {
+  if (nameColor.includes("gradient(")) {
+    return {
+      backgroundImage: nameColor,
+      WebkitBackgroundClip: "text",
+      backgroundClip: "text",
+      color: "transparent",
+    };
+  }
+  return { color: nameColor || "rgb(192, 132, 252)" };
+}
+
+export function CharacterColorsTab({ formData, updateExtension, avatarUrl, characterId }: CharacterColorsTabProps) {
+  const [extracting, setExtracting] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+
+  const nameColor = asColorString(formData.extensions.nameColor);
+  const dialogueColor = asColorString(formData.extensions.dialogueColor);
+  const boxColor = asColorString(formData.extensions.boxColor);
+  const trackerCardColors = formData.extensions.trackerCardColors as TrackerCardColorConfig | string | null | undefined;
+  const conversationAvatar = parseConversationAvatarOverride(formData.extensions.conversationAvatar);
+
+  const handleExtractColors = async () => {
+    if (!avatarUrl || extracting) return;
     setExtracting(true);
+    setExtractError(null);
     try {
-      const [nc, , bc] = await extractColorsFromImage(avatarUrl);
-      updateExtension("nameColor", nc);
-      updateExtension("boxColor", bc);
-    } catch {
-      // User can still pick colors manually if extraction fails.
+      const [extractedNameColor, extractedDialogueColor, extractedBoxColor] = await extractColorsFromImage(avatarUrl);
+      updateExtension("nameColor", extractedNameColor);
+      updateExtension("dialogueColor", extractedDialogueColor);
+      updateExtension("boxColor", extractedBoxColor);
+    } catch (error) {
+      const message = toUserMessage(error, { fallback: "Avatar color extraction failed. Try again." });
+      setExtractError(message);
+      toast.error(message);
     } finally {
       setExtracting(false);
     }
@@ -48,106 +67,91 @@ export function CharacterColorsTab({
     <div className="space-y-6">
       <CharacterEditorSectionHeader
         title="Character Colors"
-        subtitle="Customize the character name, message bubble, and tracker card colors."
+        subtitle="Customize how this character's name, message bubbles, tracker card, and conversation avatar appear."
       />
 
-      <button
-        type="button"
-        disabled={!avatarUrl || extracting}
-        onClick={handleExtract}
-        className={cn(
-          "flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-medium transition-all",
-          avatarUrl
-            ? "bg-purple-500/15 text-purple-400 hover:bg-purple-500/25 active:scale-[0.98]"
-            : "cursor-not-allowed bg-white/5 text-[var(--muted-foreground)]/50",
-        )}
-      >
-        {extracting ? <Loader2 size="0.875rem" className="animate-spin" /> : <Palette size="0.875rem" />}
-        {extracting ? "Extracting..." : avatarUrl ? "Extract Colors from Avatar" : "Upload an avatar first"}
-      </button>
+      <div className="space-y-2">
+        <button
+          type="button"
+          onClick={() => void handleExtractColors()}
+          disabled={!avatarUrl || extracting}
+          className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {extracting ? (
+            <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+          ) : (
+            <Pipette size="0.875rem" aria-hidden="true" />
+          )}
+          <span>
+            {extracting ? "Extracting..." : avatarUrl ? "Extract Colors from Avatar" : "Upload an avatar first"}
+          </span>
+        </button>
 
-      <div className="space-y-3 rounded-xl border border-[var(--border)] bg-black/30 p-4">
-        <p className="text-[0.625rem] font-medium uppercase tracking-widest text-[var(--muted-foreground)]">Preview</p>
-        <div className="flex gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-purple-500 to-pink-600 ring-2 ring-purple-400/20">
-            <User size="1rem" className="text-white" />
+        {extractError && (
+          <p role="alert" className="text-xs text-[var(--destructive)]">
+            {extractError}
+          </p>
+        )}
+      </div>
+
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)]/70 p-4">
+        <p className="mb-3 text-[0.6875rem] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
+          Preview
+        </p>
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-purple-400 to-fuchsia-500 text-white shadow-sm">
+            <User size="1rem" aria-hidden="true" />
           </div>
-          <div className="flex-1 space-y-1">
-            <span
-              className="text-[0.75rem] font-bold tracking-tight"
-              style={
-                nameColor
-                  ? nameColor.includes("gradient(")
-                    ? {
-                        backgroundImage: nameColor,
-                        backgroundRepeat: "no-repeat",
-                        backgroundSize: "100% 100%",
-                        WebkitBackgroundClip: "text",
-                        WebkitTextFillColor: "transparent",
-                        backgroundClip: "text",
-                        color: "transparent",
-                        display: "inline-block",
-                      }
-                    : { color: nameColor }
-                  : { color: "rgb(192, 132, 252)" }
-              }
-            >
+          <div className="flex min-w-0 max-w-[82%] flex-col items-start gap-1">
+            <span className="text-xs font-semibold" style={getPreviewNameStyle(nameColor)}>
               {formData.name || "Character"}
             </span>
             <div
-              className="rounded-2xl rounded-tl-sm px-4 py-3 text-[0.8125rem] leading-[1.8] backdrop-blur-md ring-1 ring-white/8"
-              style={boxColor ? { backgroundColor: boxColor } : { backgroundColor: "rgba(255,255,255,0.08)" }}
+              className="rounded-2xl rounded-tl-sm border border-[var(--border)]/50 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--foreground)]"
+              style={{ backgroundColor: boxColor || "rgba(255, 255, 255, 0.08)" }}
             >
-              <span className="text-white/90">*She looks at you with a warm smile.* </span>
-              <span className="text-white/90">&ldquo;Hello there! How are you?&rdquo;</span>
+              Hey there. Just checking how my name and message bubble look in chat.
             </div>
           </div>
         </div>
       </div>
 
-      <ColorPicker
-        value={nameColor}
-        onChange={(value) => updateExtension("nameColor", value)}
-        gradient
-        label="Name Display Color"
-        helpText="The color (or gradient) used for the character's name in chat messages and sidebar tabs. Supports gradients!"
-      />
+      <div className="space-y-4">
+        <ColorPicker
+          label="Name Display Color"
+          gradient
+          value={nameColor}
+          onChange={(value) => updateExtension("nameColor", value)}
+          helpText="Solid color or gradient used for this character's display name."
+        />
 
-      <ColorPicker
-        value={boxColor}
-        onChange={(value) => updateExtension("boxColor", value)}
-        label="Message Box Color"
-        helpText="Background color for this character's chat message bubbles. Use a semi-transparent color for best results (e.g. rgba)."
-      />
+        <ColorPicker
+          label="Message Box Color"
+          value={boxColor}
+          onChange={(value) => updateExtension("boxColor", value)}
+          helpText="Background tint applied to this character's message bubbles."
+        />
+      </div>
 
-      <div className="rounded-xl bg-[var(--card)] p-4 ring-1 ring-[var(--border)]">
-        <h4 className="mb-1.5 text-xs font-semibold">How colors work</h4>
-        <ul className="space-y-1 text-[0.6875rem] text-[var(--muted-foreground)]">
-          <li>
-            &bull; <strong className="text-[var(--foreground)]">Name color</strong> — Applied to the character&apos;s
-            display name in chat. Gradients use CSS linear-gradient.
-          </li>
-          <li>
-            &bull; <strong className="text-[var(--foreground)]">Box color</strong> — Sets the background color of the
-            character&apos;s message bubble in roleplay mode.
-          </li>
-          <li>&bull; Leave any field empty to use the default theme colors.</li>
-        </ul>
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/50 p-4 text-xs text-[var(--muted-foreground)]">
+        <h4 className="mb-1 font-semibold text-[var(--foreground)]">How colors work</h4>
+        <p className="leading-relaxed">
+          Colors are saved on this character card and applied in conversation and roleplay views. Leave a color blank to
+          inherit the active theme&apos;s defaults.
+        </p>
       </div>
 
       <TrackerCardColorControls
         value={trackerCardColors}
-        // Saved as text like every other writer: character saves deep-merge objects, so an object would
-        // keep a color the user just cleared.
-        onChange={(value) => updateExtension("trackerCardColors", serializeTrackerCardColorConfig(value))}
-        chatColors={{ nameColor, boxColor }}
+        onChange={(next) => updateExtension("trackerCardColors", serializeTrackerCardColorConfig(next))}
+        chatColors={{ nameColor, dialogueColor, boxColor }}
         entityLabel="Character"
       />
 
       <ConversationAvatarControl
         characterId={characterId}
-        value={parseConversationAvatarOverride(formData.extensions.conversationAvatar)}
-        onChange={(next) => updateExtension("conversationAvatar", next ?? null)}
+        value={conversationAvatar ?? null}
+        onChange={(next) => updateExtension("conversationAvatar", next)}
       />
     </div>
   );

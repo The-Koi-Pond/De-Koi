@@ -1,19 +1,18 @@
-// ──────────────────────────────────────────────
-// Hooks: Regex Scripts (React Query)
-// ──────────────────────────────────────────────
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
 import {
   createRegexScriptSchema,
   reorderRegexScriptsSchema,
   updateRegexScriptSchema,
+  type CreateRegexScriptInput,
+  type UpdateRegexScriptInput,
 } from "../../../../engine/contracts/schemas/regex.schema";
 import { regexScriptApi } from "../../../../shared/api/regex-script-api";
 import { storageApi } from "../../../../shared/api/storage-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { useEnabledToggleMutation } from "../../lib/use-enabled-toggle-mutation";
 import { filterRegexScriptsByCharacterIds } from "../lib/regex-script-filter";
 
-const regexKeys = {
+const REGEX_SCRIPT_KEYS = {
   all: ["regex-scripts"] as const,
 };
 
@@ -22,8 +21,6 @@ export interface RegexScriptRow {
   characterId: string | null;
   targetCharacterIds?: string[];
   name: string;
-  // Stored verbatim as a JSON boolean (matches the engine contract and seed_defaults);
-  // legacy rows may still carry the string form, so reads must tolerate both.
   enabled: boolean | string;
   findRegex: string;
   replaceString: string;
@@ -33,6 +30,7 @@ export interface RegexScriptRow {
   promptOnly: boolean | string;
   applyMode?: string;
   order: number;
+  sortOrder?: number;
   minDepth: number | null;
   maxDepth: number | null;
   createdAt: string;
@@ -41,10 +39,10 @@ export interface RegexScriptRow {
 
 export function useRegexScripts(characterIds?: string[]) {
   return useQuery({
-    queryKey: characterIds ? [...regexKeys.all, ...characterIds] : regexKeys.all,
+    queryKey: characterIds ? [...REGEX_SCRIPT_KEYS.all, ...characterIds] : REGEX_SCRIPT_KEYS.all,
     queryFn: async () => {
-      const all = await storageApi.list<RegexScriptRow>("regex-scripts");
-      return filterRegexScriptsByCharacterIds(all, characterIds);
+      const scripts = await storageApi.list<RegexScriptRow>("regex-scripts");
+      return filterRegexScriptsByCharacterIds(scripts, characterIds);
     },
     staleTime: 30 * 60_000,
     gcTime: 60 * 60_000,
@@ -55,10 +53,10 @@ export function useRegexScripts(characterIds?: string[]) {
 export function useCreateRegexScript() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: Record<string, unknown>) =>
+    mutationFn: (data: CreateRegexScriptInput | Record<string, unknown>) =>
       storageApi.create<RegexScriptRow>("regex-scripts", createRegexScriptSchema.parse(data)),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: regexKeys.all });
+      void qc.invalidateQueries({ queryKey: REGEX_SCRIPT_KEYS.all });
     },
   });
 }
@@ -66,34 +64,35 @@ export function useCreateRegexScript() {
 export function useUpdateRegexScript() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, ...data }: { id: string } & Record<string, unknown>) =>
+    mutationFn: ({ id, ...data }: { id: string } & (UpdateRegexScriptInput | Record<string, unknown>)) =>
       storageApi.update<RegexScriptRow>("regex-scripts", id, updateRegexScriptSchema.parse(data)),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: regexKeys.all });
+      void qc.invalidateQueries({ queryKey: REGEX_SCRIPT_KEYS.all });
     },
   });
 }
 
 export function useSetRegexScriptEnabled() {
   return useEnabledToggleMutation({
-    mutationKey: [...regexKeys.all, "enabled"],
-    queryKey: regexKeys.all,
-    update: (id, enabled) =>
-      storageApi.update<RegexScriptRow>("regex-scripts", id, updateRegexScriptSchema.parse({ enabled })),
-    errorMessage: "Couldn't update that regex script. Its previous state was restored.",
+    mutationKey: ["regex-scripts", "enabled"],
+    queryKey: REGEX_SCRIPT_KEYS.all,
+    update: (id, enabled) => storageApi.update("regex-scripts", id, updateRegexScriptSchema.parse({ enabled })),
+    errorMessage: "Couldn't update regex script state. Try again.",
   });
 }
 
 export function useReorderRegexScripts() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (scriptIds: string[]) => {
-      const payload = reorderRegexScriptsSchema.parse({ scriptIds });
-      return regexScriptApi.reorder<RegexScriptRow>(payload.scriptIds);
+    mutationFn: (scriptIds: string[]) => {
+      const { scriptIds: validatedIds } = reorderRegexScriptsSchema.parse({ scriptIds });
+      return regexScriptApi.reorder<RegexScriptRow>(validatedIds);
     },
-    onSuccess: (scripts) => {
-      qc.setQueryData(regexKeys.all, scripts);
-      qc.invalidateQueries({ queryKey: regexKeys.all });
+    onSuccess: (reordered) => {
+      if (Array.isArray(reordered)) {
+        qc.setQueryData<RegexScriptRow[]>(REGEX_SCRIPT_KEYS.all, reordered);
+      }
+      void qc.invalidateQueries({ queryKey: REGEX_SCRIPT_KEYS.all });
     },
   });
 }
@@ -103,7 +102,7 @@ export function useDeleteRegexScript() {
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("regex-scripts", id),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: regexKeys.all });
+      void qc.invalidateQueries({ queryKey: REGEX_SCRIPT_KEYS.all });
     },
   });
 }

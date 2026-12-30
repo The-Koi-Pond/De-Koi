@@ -1,7 +1,8 @@
 import { User } from "lucide-react";
+
 import { cn } from "../../../../shared/lib/utils";
 
-type CharacterLibraryEmptyStateProps = {
+interface CharacterLibraryEmptyStateProps {
   title: string;
   description?: string;
   tone?: "default" | "error";
@@ -9,7 +10,7 @@ type CharacterLibraryEmptyStateProps = {
     label: string;
     onClick: () => void;
   };
-};
+}
 
 export function CharacterLibraryEmptyState({
   title,
@@ -17,31 +18,38 @@ export function CharacterLibraryEmptyState({
   tone = "default",
   action,
 }: CharacterLibraryEmptyStateProps) {
-  const error = tone === "error";
+  const isError = tone === "error";
 
   return (
     <div
       className={cn(
-        "flex min-h-[18rem] flex-col items-center justify-center gap-3 rounded-[2rem] border p-6 text-center",
-        error
-          ? "border-[var(--destructive)]/30 bg-[var(--destructive)]/10"
-          : "border-dashed border-[var(--border)]/60 bg-[var(--card)]/50",
+        "flex flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center",
+        isError
+          ? "border-[var(--destructive)]/30 bg-[var(--destructive)]/8"
+          : "border-[var(--border)] bg-[var(--card)]/70",
       )}
     >
-      {!error && (
-        <div className="flex h-14 w-14 items-center justify-center rounded-3xl bg-gradient-to-br from-pink-400/20 to-rose-500/20 text-[var(--primary)]">
-          <User size="1.5rem" />
+      {!isError && (
+        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--primary)]/12 text-[var(--primary)]">
+          <User size="1.25rem" aria-hidden="true" />
         </div>
       )}
-      <div>
-        <h2 className="text-lg font-semibold text-[var(--foreground)]">{title}</h2>
-        {description && <p className="mt-1 max-w-md text-sm text-[var(--muted-foreground)]">{description}</p>}
-      </div>
+      <h3 className={cn("text-sm font-semibold", isError ? "text-[var(--destructive)]" : "text-[var(--foreground)]")}>
+        {title}
+      </h3>
+      {description && (
+        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[var(--muted-foreground)]">{description}</p>
+      )}
       {action && (
         <button
           type="button"
           onClick={action.onClick}
-          className="rounded-2xl bg-[var(--secondary)] px-4 py-2 text-sm font-medium text-[var(--secondary-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
+          className={cn(
+            "mt-4 rounded-xl px-3.5 py-2 text-xs font-medium transition-all",
+            isError
+              ? "bg-[var(--secondary)] text-[var(--secondary-foreground)] ring-1 ring-[var(--border)] hover:bg-[var(--accent)]"
+              : "bg-[var(--primary)] text-[var(--primary-foreground)] hover:brightness-110",
+          )}
         >
           {action.label}
         </button>

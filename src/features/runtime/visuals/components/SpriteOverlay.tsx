@@ -1,53 +1,242 @@
-// ──────────────────────────────────────────────
-// Sprite Overlay — VN-style character sprites in chat
-// Supports persisted free placement to avoid group-chat overlap.
-// ──────────────────────────────────────────────
-import { useState, useEffect, useMemo, useRef, type CSSProperties } from "react";
-import { motionStyle } from "../../../../shared/lib/motion";
-import { usePresence } from "../../../../shared/hooks/use-presence";
-import type { SpritePlacement, SpriteSide } from "../../../../engine/contracts/types/chat";
-import { useSprites, type SpriteInfo } from "../../../catalog/sprites/index";
-import { useAgentStore } from "../../../../shared/stores/agent.store";
 import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import type { AgentResult } from "../../../../engine/contracts/types/agent";
+import type { SpritePlacement, SpriteSide } from "../../../../engine/contracts/types/chat";
+import { detectExpression } from "../../../../engine/shared/expressions/detect-expression";
+import { usePresence } from "../../../../shared/hooks/use-presence";
+import { motionStyle } from "../../../../shared/lib/motion";
+import { cn } from "../../../../shared/lib/utils";
+import { useAgentStore } from "../../../../shared/stores/agent.store";
+import { useSprites } from "../../../catalog/sprites/index";
+import {
+  hasSpriteDisplayMode,
   isFullBodySpriteExpression,
   normalizeSpriteDisplayModes,
   type SpriteDisplayMode,
 } from "../sprite-display-modes";
+import { getSpriteExpressionForOwnerKey, spriteUrlForExpression } from "../sprite-expression-lookup";
 import { getCharacterIdFromSpriteOwnerKey, getSpriteOwnerId, getSpriteOwnerKind } from "../sprite-owner-keys";
 import { clampSpritePlacement, getDefaultSpritePlacement, type SpritePlacementMap } from "../sprite-placement";
-import { detectExpression } from "../../../../engine/shared/expressions/detect-expression";
-import { getSpriteExpressionForOwnerKey, spriteUrlForExpression } from "../sprite-expression-lookup";
+
+type SpriteTransition = "crossfade" | "bounce" | "shake" | "hop" | "none";
+
+interface SpriteExpressionState {
+  expression: string;
+  transition: SpriteTransition;
+}
 
 interface SpriteOverlayProps {
-  /** Character IDs or sprite owner keys enabled in this chat */
   characterIds: string[];
-  /** The last N messages to detect expressions from */
   messages: Array<{ role: string; characterId?: string | null; content: string }>;
-  /** Which side the sidebar / default sprite layout prefers */
   side: SpriteSide | "center";
-  /** Which sprite file families roleplay mode should resolve against. */
   spriteDisplayModes?: SpriteDisplayMode[];
-  /** Saved expressions per sprite owner (from chat metadata) */
   spriteExpressions?: Record<string, string>;
-  /** Saved freeform placements per sprite owner (from chat metadata) */
   spritePlacements?: SpritePlacementMap;
-  /** Whether the overlay is currently in drag-to-arrange mode */
   editing?: boolean;
-  /** Called when a sprite is moved (to persist it) */
   onPlacementChange?: (characterId: string, placement: SpritePlacement) => void;
-  /** When true, only show full-body sprites (full_ prefix) and hide characters without any */
   fullBodyOnly?: boolean;
-  /** Multiplier for sprite size. Game mode passes this for full-body sprites. */
   spriteScale?: number;
-  /** Opacity multiplier for visible sprites. */
   spriteOpacity?: number;
 }
 
-type Transition = "crossfade" | "bounce" | "shake" | "hop" | "none";
+interface ActiveDragState {
+  ownerKey: string;
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  startPlacement: SpritePlacement;
+  currentPlacement: SpritePlacement;
+}
 
-interface CharacterExpressionState {
+const VALID_TRANSITIONS = new Set<SpriteTransition>(["crossfade", "bounce", "shake", "hop", "none"]);
+
+const EXIT_DURATIONS: Record<SpriteTransition, number> = {
+  crossfade: 300,
+  bounce: 250,
+  shake: 200,
+  hop: 200,
+  none: 0,
+};
+
+const ENTER_CLASSES: Record<SpriteTransition, string> = {
+  crossfade: "sprite-enter-crossfade",
+  bounce: "sprite-enter-bounce",
+  shake: "sprite-enter-shake",
+  hop: "sprite-enter-hop",
+  none: "",
+};
+
+function normalizeTransition(value: unknown): SpriteTransition {
+  if (typeof value === "string" && VALID_TRANSITIONS.has(value as SpriteTransition)) {
+    return value as SpriteTransition;
+  }
+  return "crossfade";
+}
+
+function findMatchingOwnerKey(rawCharacterId: string, visibleIds: readonly string[]): string | null {
+  const trimmed = rawCharacterId.trim();
+  if (!trimmed) return null;
+
+  if (visibleIds.includes(trimmed)) {
+    return trimmed;
+  }
+
+  const incomingCharId = getCharacterIdFromSpriteOwnerKey(trimmed);
+  for (const ownerKey of visibleIds) {
+    const ownerCharId = getCharacterIdFromSpriteOwnerKey(ownerKey);
+    if (
+      ownerCharId !== null &&
+      (ownerCharId === trimmed || (incomingCharId !== null && ownerCharId === incomingCharId))
+    ) {
+      return ownerKey;
+    }
+    if (
+      getSpriteOwnerKind(ownerKey) === getSpriteOwnerKind(trimmed) &&
+      getSpriteOwnerId(ownerKey) === getSpriteOwnerId(trimmed)
+    ) {
+      return ownerKey;
+    }
+  }
+
+  return null;
+}
+
+function CharacterSprite({
+  ownerKey,
+  expression,
+  transition,
+  placement,
+  index,
+  editing,
+  isDragging,
+  fullBodyOnly,
+  resolvedSpriteDisplayModes,
+  usesFullBodyLayout,
+  clampedOpacity,
+  onStartDrag,
+}: {
+  ownerKey: string;
   expression: string;
-  transition: Transition;
+  transition: SpriteTransition;
+  placement: SpritePlacement;
+  index: number;
+  editing: boolean;
+  isDragging: boolean;
+  fullBodyOnly: boolean;
+  resolvedSpriteDisplayModes: readonly SpriteDisplayMode[];
+  usesFullBodyLayout: boolean;
+  clampedOpacity: number;
+  onStartDrag: (ownerKey: string, placement: SpritePlacement, event: ReactPointerEvent<HTMLDivElement>) => void;
+}) {
+  const ownerId = getSpriteOwnerId(ownerKey);
+  const ownerKind = getSpriteOwnerKind(ownerKey);
+  const { data: sprites } = useSprites(ownerId, ownerKind);
+
+  const spriteUrl = useMemo(() => {
+    if (!sprites || sprites.length === 0) return null;
+
+    const includeExpressions = !fullBodyOnly && hasSpriteDisplayMode(resolvedSpriteDisplayModes, "expressions");
+    const includeFullBody = fullBodyOnly || hasSpriteDisplayMode(resolvedSpriteDisplayModes, "full-body");
+
+    const expressionSprites = includeExpressions
+      ? sprites.filter((sprite) => !isFullBodySpriteExpression(sprite.expression))
+      : [];
+    const fullBodySprites = includeFullBody
+      ? sprites.filter((sprite) => isFullBodySpriteExpression(sprite.expression))
+      : [];
+
+    return spriteUrlForExpression(fullBodyOnly ? [fullBodySprites] : [expressionSprites, fullBodySprites], expression);
+  }, [expression, fullBodyOnly, resolvedSpriteDisplayModes, sprites]);
+
+  const activeItems = useMemo(
+    () => (spriteUrl ? [{ url: spriteUrl, expression, transition }] : []),
+    [expression, spriteUrl, transition],
+  );
+
+  const frames = usePresence(
+    activeItems,
+    (item) => item.url,
+    (item) => EXIT_DURATIONS[item.transition],
+    "wait",
+  );
+
+  if (frames.length === 0) {
+    return null;
+  }
+
+  return (
+    <div
+      className={cn(
+        "absolute -translate-x-1/2 -translate-y-full transition-[filter] duration-200",
+        editing
+          ? cn("pointer-events-auto touch-none select-none", isDragging ? "cursor-grabbing" : "cursor-grab")
+          : "pointer-events-none",
+      )}
+      style={{
+        left: `${placement.x}%`,
+        top: `${placement.y}%`,
+        zIndex: isDragging ? 40 : 10 + index,
+        opacity: clampedOpacity,
+      }}
+      onPointerDown={editing ? (event) => onStartDrag(ownerKey, placement, event) : undefined}
+    >
+      {editing && (
+        <div className="mb-1.5 flex justify-center">
+          <span
+            className={cn(
+              "rounded-full border px-2.5 py-0.5 text-[0.6875rem] font-medium whitespace-nowrap shadow-md backdrop-blur-sm",
+              isDragging
+                ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
+                : "border-[var(--border)] bg-[var(--popover)]/90 text-[var(--foreground)]",
+            )}
+          >
+            {isDragging ? "Release to Save" : "Drag to Move"}
+          </span>
+        </div>
+      )}
+
+      <div className="relative flex items-end justify-center">
+        {frames.map(({ key, item, exiting }) => {
+          const exitStyle = exiting
+            ? motionStyle({
+                exitDurationMs: EXIT_DURATIONS[item.transition],
+                exitTo: item.transition === "bounce" ? { opacity: 0, scale: 0.9 } : { opacity: 0 },
+              })
+            : undefined;
+
+          return (
+            <img
+              key={key}
+              src={item.url}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              className={cn(
+                "block w-auto select-none object-contain drop-shadow-[0_4px_12px_rgba(0,0,0,0.5)]",
+                exiting ? "motion-exit" : ENTER_CLASSES[item.transition],
+                editing && "ring-2 ring-[var(--primary)]/50 ring-offset-2 ring-offset-transparent rounded-lg",
+              )}
+              style={{
+                ...exitStyle,
+                maxHeight: usesFullBodyLayout
+                  ? "calc(min(74vh, 38rem) * var(--game-sprite-scale, 1))"
+                  : "calc(min(48vh, 26rem) * var(--game-sprite-scale, 1))",
+                maxWidth: usesFullBodyLayout
+                  ? "calc(min(44vw, 24rem) * var(--game-sprite-scale, 1))"
+                  : "calc(min(46vw, 22rem) * var(--game-sprite-scale, 1))",
+              }}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function SpriteOverlay({
@@ -60,362 +249,191 @@ export function SpriteOverlay({
   editing = false,
   onPlacementChange,
   fullBodyOnly = false,
-  spriteScale = 1,
-  spriteOpacity = 1,
+  spriteScale,
+  spriteOpacity,
 }: SpriteOverlayProps) {
-  const stageRef = useRef<HTMLDivElement>(null);
+  const visibleIds = useMemo(() => characterIds.slice(0, 3), [characterIds]);
   const resolvedSpriteDisplayModes = useMemo(
     () => normalizeSpriteDisplayModes(spriteDisplayModes),
     [spriteDisplayModes],
   );
-  // Subscribe to agent expression results
-  const expressionResult = useAgentStore((s) => s.lastResults.get("expression"));
-  // Track which agent result we already applied so we don't re-fire for stale results
-  const appliedResultRef = useRef<unknown>(null);
-  const spriteOwnerKeyByCharacterId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const ownerKey of characterIds) {
-      const characterId = getCharacterIdFromSpriteOwnerKey(ownerKey);
-      if (characterId) map.set(characterId, ownerKey);
-    }
-    return map;
-  }, [characterIds]);
-  const savedSpriteExpressionStates = useMemo(() => {
-    const next: Record<string, string> = {};
-    if (!spriteExpressions) return next;
-    for (const ownerKey of characterIds) {
-      const expression = getSpriteExpressionForOwnerKey(spriteExpressions, ownerKey);
-      if (expression) next[ownerKey] = expression;
-    }
-    return next;
-  }, [characterIds, spriteExpressions]);
+  const usesFullBodyLayout =
+    fullBodyOnly ||
+    (!hasSpriteDisplayMode(resolvedSpriteDisplayModes, "expressions") &&
+      hasSpriteDisplayMode(resolvedSpriteDisplayModes, "full-body"));
 
-  // Track current expression + transition per character
-  const [states, setStates] = useState<Record<string, CharacterExpressionState>>(() => {
-    const initial: Record<string, CharacterExpressionState> = {};
-    for (const [id, expr] of Object.entries(savedSpriteExpressionStates)) {
-      initial[id] = { expression: expr, transition: "none" };
-    }
-    return initial;
-  });
+  const minScale = usesFullBodyLayout ? 0.75 : 0.5;
+  const maxScale = usesFullBodyLayout ? 2.75 : 1.75;
+  const clampedScale =
+    typeof spriteScale === "number" && Number.isFinite(spriteScale)
+      ? Math.min(maxScale, Math.max(minScale, spriteScale))
+      : 1;
+  const clampedOpacity =
+    typeof spriteOpacity === "number" && Number.isFinite(spriteOpacity)
+      ? Math.min(1, Math.max(0.15, spriteOpacity))
+      : 1;
 
-  // When agent result arrives, prefer it over keyword detection.
-  // Validated expression persistence belongs to the generation engine; this layer only reflects live results.
+  const expressionResult = useAgentStore((state) => state.lastResults.get("expression"));
+  const appliedResultRef = useRef<AgentResult | undefined>(undefined);
+  const stageRef = useRef<HTMLDivElement>(null);
+
+  const [expressionState, setExpressionState] = useState<Record<string, SpriteExpressionState>>({});
+  const [dragVisual, setDragVisual] = useState<{ ownerKey: string; placement: SpritePlacement } | null>(null);
+  const activeDragRef = useRef<ActiveDragState | null>(null);
+
+  // Priority 1: live expression agent result
   useEffect(() => {
-    // Full-body sprites use poses from spriteExpressions (game mode); the facial-expression agent would overwrite them with values like "happy" that don't match any full_* sprite.
-    if (fullBodyOnly) return;
-    if (expressionResult?.success && expressionResult.data && expressionResult !== appliedResultRef.current) {
-      const data = expressionResult.data as {
-        expressions?: Array<{ characterId: string; expression: string; transition?: string }>;
+    if (fullBodyOnly || !expressionResult || !expressionResult.success) return;
+    if (appliedResultRef.current === expressionResult) return;
+    if (visibleIds.length === 0) return;
+
+    const rawData = expressionResult.data;
+    const rawExpressions =
+      rawData && typeof rawData === "object" && Array.isArray((rawData as { expressions?: unknown }).expressions)
+        ? ((rawData as { expressions: unknown[] }).expressions as Array<{
+            characterId?: unknown;
+            expression?: unknown;
+            transition?: unknown;
+          }>)
+        : null;
+
+    appliedResultRef.current = expressionResult;
+    if (!rawExpressions || rawExpressions.length === 0) return;
+
+    const updates: Record<string, SpriteExpressionState> = {};
+    for (const entry of rawExpressions) {
+      if (!entry || typeof entry !== "object") continue;
+      if (typeof entry.characterId !== "string" || typeof entry.expression !== "string") continue;
+      const trimmedExpression = entry.expression.trim();
+      if (!trimmedExpression) continue;
+      const ownerKey = findMatchingOwnerKey(entry.characterId, visibleIds);
+      if (!ownerKey) continue;
+      updates[ownerKey] = {
+        expression: trimmedExpression,
+        transition: normalizeTransition(entry.transition),
       };
-      if (data.expressions?.length) {
-        appliedResultRef.current = expressionResult;
-        const updates: Array<{ characterId: string; expression: string; transition: Transition }> = [];
-        for (const e of data.expressions) {
-          const ownerKey = spriteOwnerKeyByCharacterId.get(e.characterId);
-          if (!ownerKey) continue;
-          const t = (["crossfade", "bounce", "shake", "hop", "none"] as Transition[]).includes(
-            e.transition as Transition,
-          )
-            ? (e.transition as Transition)
-            : "crossfade";
-          updates.push({ characterId: ownerKey, expression: e.expression, transition: t });
-        }
-        if (updates.length === 0) return;
-        setStates((prev) => {
-          const next = { ...prev };
-          for (const u of updates) {
-            next[u.characterId] = { expression: u.expression, transition: u.transition };
-          }
-          return next;
-        });
-        return;
-      }
     }
-  }, [expressionResult, fullBodyOnly, spriteOwnerKeyByCharacterId]);
 
-  // Apply saved per-swipe expressions whenever the prop changes (e.g. user swipes).
-  // This runs independently of the agent store so swiping always updates the sprite.
-  const prevSpriteExpressionsRef = useRef(savedSpriteExpressionStates);
+    if (Object.keys(updates).length > 0) {
+      setExpressionState((prev) => ({ ...prev, ...updates }));
+    }
+  }, [expressionResult, fullBodyOnly, visibleIds]);
+
+  // Priority 2: saved spriteExpressions prop (updates with crossfade so swiping updates sprites)
   useEffect(() => {
-    if (savedSpriteExpressionStates === prevSpriteExpressionsRef.current) return;
-    prevSpriteExpressionsRef.current = savedSpriteExpressionStates;
-    if (Object.keys(savedSpriteExpressionStates).length === 0) return;
-    setStates((prev) => {
+    if (!spriteExpressions || visibleIds.length === 0) return;
+
+    setExpressionState((prev) => {
+      let changed = false;
       const next = { ...prev };
-      for (const [id, expr] of Object.entries(savedSpriteExpressionStates)) {
-        // Only update if the expression actually changed to avoid unnecessary re-renders
-        if (next[id]?.expression !== expr) {
-          next[id] = { expression: expr, transition: "crossfade" };
+      for (const ownerKey of visibleIds) {
+        const saved = getSpriteExpressionForOwnerKey(spriteExpressions, ownerKey);
+        if (!saved) continue;
+        if (next[ownerKey]?.expression !== saved) {
+          next[ownerKey] = { expression: saved, transition: "crossfade" };
+          changed = true;
         }
       }
-      return next;
+      return changed ? next : prev;
     });
-  }, [savedSpriteExpressionStates]);
+  }, [spriteExpressions, visibleIds]);
 
-  // Fallback: keyword-based detection when no agent result.
+  // Priority 3: keyword fallback via detectExpression
   useEffect(() => {
-    // Same reason as the agent effect: keyword detection produces facial expressions, not full-body poses.
-    if (fullBodyOnly) return;
-    if (!messages?.length) return;
-    // Only skip fallback when the current agent result has already been applied
-    if (expressionResult?.success && expressionResult === appliedResultRef.current) return;
+    if (fullBodyOnly || visibleIds.length === 0) return;
+    if (expressionResult && appliedResultRef.current === expressionResult) return;
 
-    const newStates: Record<string, CharacterExpressionState> = {};
+    const assistantMessages = messages.filter((message) => message.role === "assistant");
+    const recentAssistantMessages = assistantMessages.slice(-5);
 
-    for (const id of characterIds) {
-      const saved = savedSpriteExpressionStates[id];
-      if (saved) {
-        newStates[id] = { expression: saved, transition: "none" };
-      }
-    }
+    setExpressionState((prev) => {
+      let changed = false;
+      const next = { ...prev };
 
-    const recentAssistant = messages.filter((m) => m.role === "assistant").slice(-5);
-    for (const msg of recentAssistant) {
-      const ownerKey = msg.characterId ? spriteOwnerKeyByCharacterId.get(msg.characterId) : null;
-      if (ownerKey && !newStates[ownerKey]) {
-        const expr = detectExpression(msg.content);
-        newStates[ownerKey] = { expression: expr, transition: "crossfade" };
-      }
-    }
+      for (const ownerKey of visibleIds) {
+        const saved = spriteExpressions ? getSpriteExpressionForOwnerKey(spriteExpressions, ownerKey) : undefined;
+        let resolved: string;
 
-    for (const id of characterIds) {
-      if (!newStates[id]) {
-        const characterId = getCharacterIdFromSpriteOwnerKey(id);
-        let lastMsg: (typeof messages)[number] | undefined;
-        if (characterId) {
-          for (let index = messages.length - 1; index >= 0; index -= 1) {
-            const message = messages[index];
-            if (message?.characterId === characterId && message.role === "assistant") {
-              lastMsg = message;
-              break;
+        if (saved) {
+          resolved = saved;
+        } else {
+          const charId = getCharacterIdFromSpriteOwnerKey(ownerKey);
+          let matchedMessage: { role: string; characterId?: string | null; content: string } | undefined;
+
+          if (charId !== null) {
+            for (let index = recentAssistantMessages.length - 1; index >= 0; index -= 1) {
+              const candidate = recentAssistantMessages[index];
+              if (candidate?.characterId === charId) {
+                matchedMessage = candidate;
+                break;
+              }
+            }
+            if (!matchedMessage) {
+              for (let index = assistantMessages.length - 1; index >= 0; index -= 1) {
+                const candidate = assistantMessages[index];
+                if (candidate?.characterId === charId) {
+                  matchedMessage = candidate;
+                  break;
+                }
+              }
+            }
+            if (!matchedMessage && visibleIds.length === 1) {
+              const lastAssistant = assistantMessages[assistantMessages.length - 1];
+              if (lastAssistant && !lastAssistant.characterId) {
+                matchedMessage = lastAssistant;
+              }
             }
           }
-        }
-        const expr = lastMsg ? detectExpression(lastMsg.content) : "neutral";
-        newStates[id] = { expression: expr, transition: "crossfade" };
-      }
-    }
 
-    setStates((prev) => {
-      const prevKeys = Object.keys(prev);
-      const nextKeys = Object.keys(newStates);
-      if (prevKeys.length !== nextKeys.length) return newStates;
-      for (const key of nextKeys) {
-        if (
-          prev[key]?.expression !== newStates[key]?.expression ||
-          prev[key]?.transition !== newStates[key]?.transition
-        ) {
-          return newStates;
+          resolved = matchedMessage ? detectExpression(matchedMessage.content) : "neutral";
+        }
+
+        if (next[ownerKey]?.expression !== resolved) {
+          next[ownerKey] = { expression: resolved, transition: "crossfade" };
+          changed = true;
         }
       }
-      return prev;
+
+      return changed ? next : prev;
     });
-  }, [
-    messages,
-    characterIds,
-    expressionResult,
-    savedSpriteExpressionStates,
-    fullBodyOnly,
-    spriteOwnerKeyByCharacterId,
-  ]);
+  }, [expressionResult, fullBodyOnly, messages, spriteExpressions, visibleIds]);
 
-  const visibleChars = useMemo(() => characterIds.slice(0, 3), [characterIds]);
-  const resolvedPlacements = useMemo(() => {
-    const placements: Record<string, SpritePlacement> = {};
-    for (const [index, charId] of visibleChars.entries()) {
-      placements[charId] = clampSpritePlacement(
-        spritePlacements?.[charId] ?? getDefaultSpritePlacement(index, visibleChars.length, side),
-      );
-    }
-    return placements;
-  }, [side, spritePlacements, visibleChars]);
-
-  if (visibleChars.length === 0) return null;
-
-  return (
-    <div
-      ref={stageRef}
-      className={`pointer-events-none absolute inset-0 overflow-hidden ${fullBodyOnly ? "z-[5]" : "z-[15]"}`}
-    >
-      {visibleChars.map((charId, index) => (
-        <CharacterSprite
-          key={charId}
-          characterId={charId}
-          expression={states[charId]?.expression ?? "neutral"}
-          transition={states[charId]?.transition ?? "crossfade"}
-          placement={resolvedPlacements[charId]!}
-          spriteCount={visibleChars.length}
-          editing={editing}
-          zIndex={10 + index}
-          stageRef={stageRef}
-          onPlacementChange={onPlacementChange}
-          fullBodyOnly={fullBodyOnly}
-          spriteDisplayModes={resolvedSpriteDisplayModes}
-          spriteScale={spriteScale}
-          spriteOpacity={spriteOpacity}
-        />
-      ))}
-
-      {editing && (
-        <div className="pointer-events-none absolute bottom-4 left-1/2 z-[30] -translate-x-1/2 rounded-full border border-white/10 bg-black/60 px-3 py-1 text-[0.625rem] font-medium text-white/80 shadow-lg backdrop-blur-md">
-          Drag sprites to reposition them. Changes save automatically.
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ── Transition animation variants ──────────────────────────
-
-// The old sprite fades out before the new one plays its entrance.
-const SPRITE_ENTER_CLASS: Record<Transition, string> = {
-  crossfade: "sprite-enter-crossfade",
-  bounce: "sprite-enter-bounce",
-  shake: "sprite-enter-shake",
-  hop: "sprite-enter-hop",
-  none: "",
-};
-
-const SPRITE_EXIT_MS: Record<Transition, number> = { crossfade: 300, bounce: 250, shake: 200, hop: 200, none: 0 };
-
-const SPRITE_EXIT_STYLE: Record<Transition, CSSProperties> = {
-  crossfade: motionStyle({ exitDurationMs: SPRITE_EXIT_MS.crossfade }),
-  bounce: motionStyle({ exitTo: { scale: 0.9 }, exitDurationMs: SPRITE_EXIT_MS.bounce }),
-  shake: motionStyle({ exitDurationMs: SPRITE_EXIT_MS.shake }),
-  hop: motionStyle({ exitDurationMs: SPRITE_EXIT_MS.hop }),
-  none: motionStyle({ exitDurationMs: SPRITE_EXIT_MS.none }),
-};
-
-// ── Character Sprite ───────────────────────────────────────
-
-function CharacterSprite({
-  characterId,
-  expression,
-  transition,
-  placement,
-  spriteCount,
-  editing,
-  zIndex,
-  stageRef,
-  onPlacementChange,
-  fullBodyOnly = false,
-  spriteDisplayModes,
-  spriteScale = 1,
-  spriteOpacity = 1,
-}: {
-  characterId: string;
-  expression: string;
-  transition: Transition;
-  placement: SpritePlacement;
-  spriteCount: number;
-  editing: boolean;
-  zIndex: number;
-  stageRef: React.RefObject<HTMLDivElement | null>;
-  onPlacementChange?: (characterId: string, placement: SpritePlacement) => void;
-  fullBodyOnly?: boolean;
-  spriteDisplayModes: SpriteDisplayMode[];
-  spriteScale?: number;
-  spriteOpacity?: number;
-}) {
-  const ownerKind = getSpriteOwnerKind(characterId);
-  const ownerId = getSpriteOwnerId(characterId);
-  const { data: sprites } = useSprites(ownerId, ownerKind);
-  const prevExpressionRef = useRef(expression);
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    origin: SpritePlacement;
-  } | null>(null);
-  const [activeTransition, setActiveTransition] = useState<Transition>(transition);
-  const [currentPlacement, setCurrentPlacement] = useState<SpritePlacement>(() => clampSpritePlacement(placement));
-  const currentPlacementRef = useRef(currentPlacement);
-  const [isDragging, setIsDragging] = useState(false);
-
-  const spriteUrl = useMemo(() => {
-    if (!sprites || !(sprites as SpriteInfo[]).length) return null;
-    const allSprites = sprites as SpriteInfo[];
-    const allowExpressions = !fullBodyOnly && spriteDisplayModes.includes("expressions");
-    const allowFullBody = fullBodyOnly || spriteDisplayModes.includes("full-body");
-    const expressionSprites = allowExpressions
-      ? allSprites.filter((sprite) => !isFullBodySpriteExpression(sprite.expression))
-      : [];
-    const fullBodySprites = allowFullBody
-      ? allSprites.filter((sprite) => isFullBodySpriteExpression(sprite.expression))
-      : [];
-    return spriteUrlForExpression(fullBodyOnly ? [fullBodySprites] : [expressionSprites, fullBodySprites], expression);
-  }, [sprites, expression, fullBodyOnly, spriteDisplayModes]);
-
-  const standardSizeClass =
-    spriteCount >= 3
-      ? "max-h-[min(68vh,calc(50vh*var(--game-sprite-scale)))] max-w-[min(82vw,calc(55vw*var(--game-sprite-scale)))] md:max-h-[min(70vh,calc(44vh*var(--game-sprite-scale)))] md:max-w-[min(38vw,calc(26vw*var(--game-sprite-scale)))]"
-      : spriteCount === 2
-        ? "max-h-[min(74vh,calc(55vh*var(--game-sprite-scale)))] max-w-[min(86vw,calc(60vw*var(--game-sprite-scale)))] md:max-h-[min(76vh,calc(52vh*var(--game-sprite-scale)))] md:max-w-[min(46vw,calc(32vw*var(--game-sprite-scale)))]"
-        : "max-h-[min(82vh,calc(65vh*var(--game-sprite-scale)))] max-w-[min(92vw,calc(80vw*var(--game-sprite-scale)))] md:max-h-[min(78vh,calc(60vh*var(--game-sprite-scale)))] md:max-w-[min(58vw,calc(38vw*var(--game-sprite-scale)))]";
-  const fullBodySizeClass =
-    spriteCount >= 3
-      ? "h-[min(78vh,calc(54vh*var(--game-sprite-scale)))] max-w-[min(86vw,calc(58vw*var(--game-sprite-scale)))] md:h-[min(82vh,calc(50vh*var(--game-sprite-scale)))] md:max-w-[min(42vw,calc(28vw*var(--game-sprite-scale)))]"
-      : spriteCount === 2
-        ? "h-[min(82vh,calc(60vh*var(--game-sprite-scale)))] max-w-[min(90vw,calc(64vw*var(--game-sprite-scale)))] md:h-[min(86vh,calc(56vh*var(--game-sprite-scale)))] md:max-w-[min(52vw,calc(34vw*var(--game-sprite-scale)))]"
-        : "h-[min(86vh,calc(64vh*var(--game-sprite-scale)))] max-w-[min(96vw,calc(86vw*var(--game-sprite-scale)))] md:h-[min(90vh,calc(62vh*var(--game-sprite-scale)))] md:max-w-[min(70vw,calc(44vw*var(--game-sprite-scale)))]";
-  const fullBodyLayout =
-    fullBodyOnly || (spriteDisplayModes.includes("full-body") && !spriteDisplayModes.includes("expressions"));
-  const sizeClass = fullBodyLayout ? fullBodySizeClass : standardSizeClass;
-  const spriteScaleStyle = useMemo<CSSProperties>(
-    () =>
-      ({
-        "--game-sprite-scale": fullBodyLayout
-          ? Math.max(0.75, Math.min(2.75, spriteScale))
-          : Math.max(0.5, Math.min(1.75, spriteScale)),
-      }) as CSSProperties,
-    [fullBodyLayout, spriteScale],
-  );
-  const resolvedSpriteOpacity = Math.max(0.15, Math.min(1, spriteOpacity));
-
+  // Clear drag state if editing turns off
   useEffect(() => {
-    currentPlacementRef.current = currentPlacement;
-  }, [currentPlacement]);
-
-  useEffect(() => {
-    if (!isDragging) {
-      setCurrentPlacement(clampSpritePlacement(placement));
-    }
-  }, [isDragging, placement]);
-
-  useEffect(() => {
-    if (prevExpressionRef.current !== expression) {
-      setActiveTransition(transition);
-      prevExpressionRef.current = expression;
-    }
-  }, [expression, transition]);
-
-  useEffect(() => {
-    if (!editing && dragRef.current) {
-      dragRef.current = null;
-      setIsDragging(false);
+    if (!editing && activeDragRef.current) {
+      activeDragRef.current = null;
+      setDragVisual(null);
     }
   }, [editing]);
 
+  // Window drag listeners while dragging a sprite
   useEffect(() => {
-    if (!isDragging) return;
+    if (!dragVisual) return;
 
     const handlePointerMove = (event: PointerEvent) => {
-      const dragState = dragRef.current;
-      const stage = stageRef.current;
-      if (!dragState || !stage || event.pointerId !== dragState.pointerId) return;
+      const drag = activeDragRef.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
 
-      const dx = ((event.clientX - dragState.startX) / Math.max(stage.clientWidth, 1)) * 100;
-      const dy = ((event.clientY - dragState.startY) / Math.max(stage.clientHeight, 1)) * 100;
-      setCurrentPlacement(clampSpritePlacement({ x: dragState.origin.x + dx, y: dragState.origin.y + dy }));
+      const dxPercent = ((event.clientX - drag.startClientX) / rect.width) * 100;
+      const dyPercent = ((event.clientY - drag.startClientY) / rect.height) * 100;
+      const nextPlacement = clampSpritePlacement({
+        x: drag.startPlacement.x + dxPercent,
+        y: drag.startPlacement.y + dyPercent,
+      });
+
+      drag.currentPlacement = nextPlacement;
+      setDragVisual({ ownerKey: drag.ownerKey, placement: nextPlacement });
     };
 
     const finishDrag = (event: PointerEvent) => {
-      const dragState = dragRef.current;
-      if (!dragState || event.pointerId !== dragState.pointerId) return;
-      dragRef.current = null;
-      setIsDragging(false);
-      onPlacementChange?.(characterId, currentPlacementRef.current);
+      const drag = activeDragRef.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const { ownerKey, currentPlacement } = drag;
+      activeDragRef.current = null;
+      setDragVisual(null);
+      onPlacementChange?.(ownerKey, currentPlacement);
     };
 
     window.addEventListener("pointermove", handlePointerMove);
@@ -427,62 +445,72 @@ function CharacterSprite({
       window.removeEventListener("pointerup", finishDrag);
       window.removeEventListener("pointercancel", finishDrag);
     };
-  }, [characterId, isDragging, onPlacementChange, stageRef]);
+  }, [dragVisual, onPlacementChange]);
 
-  // Each frame keeps the transition it appeared with, so it also leaves with it.
-  const spriteFrames = usePresence(
-    spriteUrl
-      ? [{ key: `${characterId}-${expression}`, url: spriteUrl, expression, transition: activeTransition }]
-      : [],
-    (frame) => frame.key,
-    (frame) => SPRITE_EXIT_MS[frame.transition],
-    "wait",
-  );
+  const handleStartDrag = (ownerKey: string, placement: SpritePlacement, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!editing) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
 
-  // A sprite whose image went away still plays its exit before unmounting.
-  if (spriteFrames.length === 0) return null;
+    activeDragRef.current = {
+      ownerKey,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startPlacement: placement,
+      currentPlacement: placement,
+    };
+    setDragVisual({ ownerKey, placement });
+  };
+
+  if (visibleIds.length === 0) {
+    return null;
+  }
 
   return (
     <div
-      className={`absolute -translate-x-1/2 -translate-y-full select-none ${editing ? "pointer-events-auto" : "pointer-events-none"}`}
-      style={{
-        left: `${currentPlacement.x}%`,
-        top: `${currentPlacement.y}%`,
-        zIndex: isDragging ? 40 : zIndex,
-        touchAction: editing ? "none" : "auto",
-      }}
-      onPointerDown={(event) => {
-        if (!editing) return;
-        if (event.button !== 0 && event.pointerType !== "touch") return;
-        event.preventDefault();
-        event.stopPropagation();
-        dragRef.current = {
-          pointerId: event.pointerId,
-          startX: event.clientX,
-          startY: event.clientY,
-          origin: currentPlacementRef.current,
-        };
-        setIsDragging(true);
-      }}
+      ref={stageRef}
+      className={cn("pointer-events-none absolute inset-0 overflow-hidden", fullBodyOnly ? "z-[5]" : "z-[15]")}
+      style={{ "--game-sprite-scale": String(clampedScale) } as CSSProperties}
     >
+      {visibleIds.map((ownerKey, index) => {
+        const basePlacement = spritePlacements?.[ownerKey] ?? getDefaultSpritePlacement(index, visibleIds.length, side);
+        const isDragging = dragVisual?.ownerKey === ownerKey;
+        const placement = isDragging && dragVisual ? dragVisual.placement : basePlacement;
+        const current = expressionState[ownerKey];
+        const savedFallback = spriteExpressions
+          ? getSpriteExpressionForOwnerKey(spriteExpressions, ownerKey)
+          : undefined;
+        const expression = current?.expression ?? savedFallback ?? "neutral";
+        const transition = current?.transition ?? "crossfade";
+
+        return (
+          <CharacterSprite
+            key={ownerKey}
+            ownerKey={ownerKey}
+            expression={expression}
+            transition={transition}
+            placement={placement}
+            index={index}
+            editing={editing}
+            isDragging={isDragging}
+            fullBodyOnly={fullBodyOnly}
+            resolvedSpriteDisplayModes={resolvedSpriteDisplayModes}
+            usesFullBodyLayout={usesFullBodyLayout}
+            clampedOpacity={clampedOpacity}
+            onStartDrag={handleStartDrag}
+          />
+        );
+      })}
+
       {editing && (
-        <div className="pointer-events-none absolute left-1/2 top-0 z-[2] -translate-x-1/2 -translate-y-full rounded-full border border-white/10 bg-black/65 px-2 py-1 text-[0.5625rem] font-semibold uppercase tracking-wide text-white/75 shadow-md">
-          {isDragging ? "Release to Save" : "Drag to Move"}
+        <div className="pointer-events-none absolute bottom-3 left-1/2 z-[30] -translate-x-1/2">
+          <div className="rounded-full border border-[var(--border)] bg-[var(--popover)]/95 px-3.5 py-1.5 text-xs font-medium text-[var(--foreground)] shadow-lg backdrop-blur-md">
+            Drag sprites to reposition them. Changes save automatically.
+          </div>
         </div>
       )}
-
-      <div style={{ opacity: resolvedSpriteOpacity }}>
-        {spriteFrames.map(({ key, item, exiting }) => (
-          <img
-            key={key}
-            src={item.url}
-            alt={`${item.expression} sprite`}
-            className={`${sizeClass} w-auto object-contain drop-shadow-[0_0_20px_rgba(0,0,0,0.5)] ${editing ? "cursor-grab active:cursor-grabbing" : ""} ${exiting ? "motion-exit" : SPRITE_ENTER_CLASS[item.transition]}`}
-            style={{ ...spriteScaleStyle, ...SPRITE_EXIT_STYLE[item.transition] }}
-            draggable={false}
-          />
-        ))}
-      </div>
     </div>
   );
 }

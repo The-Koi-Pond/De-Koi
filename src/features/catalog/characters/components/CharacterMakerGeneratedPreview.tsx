@@ -1,13 +1,22 @@
-import { CheckCircle, Loader2, Save, User } from "lucide-react";
+import { CheckCircle2, Loader2, Save, Tag } from "lucide-react";
 import type { GeneratedCharacterData } from "../lib/character-maker-model";
 
-type CharacterMakerGeneratedPreviewProps = {
+interface CharacterMakerGeneratedPreviewProps {
   generated: GeneratedCharacterData;
   confirmedName: string;
   onConfirmedNameChange: (name: string) => void;
   saving: boolean;
   onSave: () => void;
-};
+}
+
+const MAX_DESCRIPTION_CHARS = 200;
+const MAX_TAGS = 5;
+
+function truncatePreview(value: string, maxLength: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= maxLength) return trimmed;
+  return `${trimmed.slice(0, maxLength).trimEnd()}…`;
+}
 
 export function CharacterMakerGeneratedPreview({
   generated,
@@ -16,80 +25,90 @@ export function CharacterMakerGeneratedPreview({
   saving,
   onSave,
 }: CharacterMakerGeneratedPreviewProps) {
+  const description =
+    typeof generated.description === "string" ? truncatePreview(generated.description, MAX_DESCRIPTION_CHARS) : "";
+  const tags = Array.isArray(generated.tags)
+    ? generated.tags.filter((tag): tag is string => typeof tag === "string" && tag.trim().length > 0).slice(0, MAX_TAGS)
+    : [];
+
+  const sections: Array<{ label: string; value: string }> = [
+    { label: "Personality", value: generated.personality?.trim() ?? "" },
+    { label: "Backstory", value: generated.backstory?.trim() ?? "" },
+    { label: "Appearance", value: generated.appearance?.trim() ?? "" },
+    { label: "First Message", value: generated.first_mes?.trim() ?? "" },
+  ].filter((section) => section.value.length > 0);
+
   return (
-    <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
-      <div className="flex items-center gap-2">
-        <CheckCircle size="0.875rem" className="text-emerald-500" />
-        <span className="text-xs font-medium text-emerald-500">Character Generated!</span>
+    <div className="flex flex-col gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5">
+      <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
+        <CheckCircle2 size="0.9375rem" aria-hidden="true" />
+        <span>Character Generated!</span>
       </div>
 
-      <div className="flex items-start gap-3 rounded-xl bg-[var(--card)] p-3">
-        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-pink-400 to-purple-500 shadow-md">
-          <User size="1.25rem" className="text-white" />
+      <div>
+        <label htmlFor="character-maker-confirmed-name" className="sr-only">
+          Confirm character name
+        </label>
+        <input
+          id="character-maker-confirmed-name"
+          type="text"
+          value={confirmedName}
+          onChange={(event) => onConfirmedNameChange(event.target.value)}
+          disabled={saving}
+          placeholder="Character name..."
+          className="w-full rounded-lg border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-sm font-semibold text-[var(--foreground)] outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)] disabled:opacity-50"
+        />
+      </div>
+
+      {description && <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">{description}</p>}
+
+      {tags.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {tags.map((tag, index) => (
+            <span
+              key={`${tag}-${index}`}
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--secondary)] px-2 py-0.5 text-[0.625rem] font-medium text-[var(--muted-foreground)]"
+            >
+              <Tag size="0.625rem" aria-hidden="true" />
+              <span>{tag}</span>
+            </span>
+          ))}
         </div>
-        <div className="min-w-0 flex-1">
-          <label className="sr-only" htmlFor="character-maker-confirmed-name">
-            Confirm character name
-          </label>
-          <input
-            id="character-maker-confirmed-name"
-            value={confirmedName}
-            onChange={(e) => onConfirmedNameChange(e.target.value)}
-            className="w-full rounded-lg border border-transparent bg-transparent px-0 py-0 text-sm font-bold outline-none transition-colors focus:border-[var(--primary)]/30 focus:bg-[var(--secondary)] focus:px-2 focus:py-1"
-          />
-          <p className="mt-0.5 line-clamp-2 text-xs text-[var(--muted-foreground)]">
-            {generated.description?.slice(0, 200)}
-          </p>
-          {generated.tags && generated.tags.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-1">
-              {generated.tags.slice(0, 5).map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full bg-[var(--primary)]/10 px-2 py-0.5 text-[0.625rem] font-medium text-[var(--primary)]"
-                >
-                  {tag}
-                </span>
-              ))}
+      )}
+
+      {sections.length > 0 && (
+        <div className="flex max-h-56 flex-col gap-2 overflow-y-auto pr-0.5">
+          {sections.map((section) => (
+            <div key={section.label} className="rounded-lg border border-[var(--border)]/70 bg-[var(--card)]/80 p-2.5">
+              <div className="text-[0.625rem] font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+                {section.label}
+              </div>
+              <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--foreground)]">
+                {section.value}
+              </p>
             </div>
-          )}
+          ))}
         </div>
-      </div>
-
-      <div className="grid gap-2 text-xs">
-        {generated.personality && <PreviewSection label="Personality" text={generated.personality} />}
-        {generated.backstory && <PreviewSection label="Backstory" text={generated.backstory} />}
-        {generated.appearance && <PreviewSection label="Appearance" text={generated.appearance} />}
-        {generated.first_mes && <PreviewSection label="First Message" text={generated.first_mes} />}
-      </div>
+      )}
 
       <button
+        type="button"
         onClick={onSave}
         disabled={saving || !confirmedName.trim()}
-        className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-pink-400 to-purple-500 px-4 py-2.5 text-sm font-medium text-white shadow-md shadow-pink-500/20 transition-all hover:shadow-lg active:scale-[0.98] disabled:opacity-50"
+        className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
       >
         {saving ? (
           <>
-            <Loader2 size="0.9375rem" className="animate-spin" />
-            Saving…
+            <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+            <span>Saving…</span>
           </>
         ) : (
           <>
-            <Save size="0.9375rem" />
-            Save & Edit Character
+            <Save size="0.875rem" aria-hidden="true" />
+            <span>Save &amp; Edit Character</span>
           </>
         )}
       </button>
-    </div>
-  );
-}
-
-function PreviewSection({ label, text }: { label: string; text: string }) {
-  return (
-    <div className="rounded-lg bg-[var(--secondary)] p-2.5">
-      <span className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-        {label}
-      </span>
-      <p className="mt-1 line-clamp-3 text-[var(--foreground)]">{text}</p>
     </div>
   );
 }

@@ -1,51 +1,13 @@
 import type { ScheduleBlock } from "./chat-settings-metadata";
 
-const SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
-
 export type AvailabilityKey = "available" | "delayed" | "busy" | "unavailable";
 
-interface AvailabilitySchedule {
-  weekStart: string;
-  days: Record<string, ScheduleBlock[]>;
-  inactivityThresholdMinutes: number;
-  idleResponseDelayMinutes?: number;
-  dndResponseDelayMinutes?: number;
-  talkativeness: number;
-}
+const WEEKDAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+const JS_DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
 
-interface AvailabilitySummaryBlock {
-  time: string;
-  activity: string;
-  key: AvailabilityKey;
-  label: string;
-}
+const TIME_RANGE_PATTERN = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
 
-interface DayAvailabilitySummary {
-  day: string;
-  blocks: AvailabilitySummaryBlock[];
-}
-
-interface CharacterAvailabilitySummary {
-  current: {
-    key: AvailabilityKey;
-    label: string;
-    activity: string;
-    message: string;
-  };
-  counts: Record<AvailabilityKey, number>;
-  activeDays: number;
-  totalBlocks: number;
-  days: DayAvailabilitySummary[];
-}
-
-const AVAILABILITY_LABELS: Record<AvailabilityKey, string> = {
-  available: "Available",
-  delayed: "Delayed",
-  busy: "Busy",
-  unavailable: "Unavailable",
-};
-
-export function availabilityKeyForStatus(status: ScheduleBlock["status"]): AvailabilityKey {
+export function availabilityKeyForStatus(status: ScheduleBlock["status"] | string): AvailabilityKey {
   switch (status) {
     case "online":
       return "available";
@@ -55,106 +17,132 @@ export function availabilityKeyForStatus(status: ScheduleBlock["status"]): Avail
       return "busy";
     case "offline":
       return "unavailable";
+    default:
+      return "available";
   }
 }
 
 export function availabilityLabelForKey(key: AvailabilityKey): string {
-  return AVAILABILITY_LABELS[key];
+  switch (key) {
+    case "available":
+      return "Available";
+    case "delayed":
+      return "Delayed";
+    case "busy":
+      return "Busy";
+    case "unavailable":
+      return "Unavailable";
+  }
 }
 
-function scheduleDayIndex(now: Date): number {
-  return (now.getDay() + 6) % 7;
-}
-
-function scheduleDayName(now: Date): string {
-  return SCHEDULE_DAYS[scheduleDayIndex(now)]!;
-}
-
-function previousScheduleDayName(now: Date): string {
-  return SCHEDULE_DAYS[(scheduleDayIndex(now) + SCHEDULE_DAYS.length - 1) % SCHEDULE_DAYS.length]!;
-}
-
-function parseScheduleTimeMinutes(value: string): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+function parseTimeRangeMinutes(time: string): { start: number; end: number } | null {
+  const match = time.trim().match(TIME_RANGE_PATTERN);
   if (!match) return null;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null;
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  return hour * 60 + minute;
-}
+  const startHour = Number(match[1]);
+  const startMinute = Number(match[2]);
+  const endHour = Number(match[3]);
+  const endMinute = Number(match[4]);
 
-function scheduleTimeRange(block: ScheduleBlock): { start: number; end: number } | null {
-  const [startRaw, endRaw] = block.time.split("-");
-  const start = parseScheduleTimeMinutes(startRaw ?? "");
-  const end = parseScheduleTimeMinutes(endRaw ?? "");
-  if (start === null || end === null) return null;
-  return { start, end };
-}
+  const validStart = startHour >= 0 && startHour <= 23 && startMinute >= 0 && startMinute <= 59;
+  const validEnd =
+    (endHour >= 0 && endHour <= 23 && endMinute >= 0 && endMinute <= 59) || (endHour === 24 && endMinute === 0);
+  if (!validStart || !validEnd) return null;
 
-function blockContainsMinute(block: ScheduleBlock, minute: number): boolean {
-  const range = scheduleTimeRange(block);
-  if (!range) return false;
-  if (range.start <= range.end) return range.start <= minute && minute < range.end;
-  return minute >= range.start || minute < range.end;
-}
-
-function blockCarriesIntoMinute(block: ScheduleBlock, minute: number): boolean {
-  const range = scheduleTimeRange(block);
-  if (!range || range.start <= range.end) return false;
-  return minute < range.end;
-}
-
-function currentBlock(schedule: AvailabilitySchedule, now: Date): ScheduleBlock | null {
-  const minute = now.getHours() * 60 + now.getMinutes();
-  const todayBlock = (schedule.days[scheduleDayName(now)] ?? []).find((block) => blockContainsMinute(block, minute));
-  if (todayBlock) return todayBlock;
-  return (
-    (schedule.days[previousScheduleDayName(now)] ?? []).find((block) => blockCarriesIntoMinute(block, minute)) ?? null
-  );
-}
-
-function availabilityBlock(block: ScheduleBlock): AvailabilitySummaryBlock {
-  const key = availabilityKeyForStatus(block.status);
   return {
-    time: block.time,
-    activity: block.activity,
-    key,
-    label: availabilityLabelForKey(key),
+    start: startHour * 60 + startMinute,
+    end: endHour * 60 + endMinute,
   };
 }
 
+function findActiveBlock(daysMap: Record<string, ScheduleBlock[] | undefined>, now: Date): ScheduleBlock | null {
+  const dayIndex = now.getDay();
+  const todayName = JS_DAY_NAMES[dayIndex]!;
+  const prevDayName = JS_DAY_NAMES[(dayIndex + 6) % 7]!;
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
+  const todayBlocks = Array.isArray(daysMap[todayName]) ? daysMap[todayName]! : [];
+  for (const block of todayBlocks) {
+    const range = parseTimeRangeMinutes(block.time);
+    if (!range || range.start === range.end) continue;
+    if (range.start < range.end) {
+      if (nowMinutes >= range.start && nowMinutes < range.end) {
+        return block;
+      }
+    } else if (nowMinutes >= range.start) {
+      return block;
+    }
+  }
+
+  const prevDayBlocks = Array.isArray(daysMap[prevDayName]) ? daysMap[prevDayName]! : [];
+  for (const block of prevDayBlocks) {
+    const range = parseTimeRangeMinutes(block.time);
+    if (!range || range.start <= range.end) continue;
+    if (nowMinutes < range.end) {
+      return block;
+    }
+  }
+
+  return null;
+}
+
 export function summarizeCharacterAvailability(
-  schedule: AvailabilitySchedule,
+  schedule: {
+    days: Record<string, ScheduleBlock[] | undefined>;
+    weekStart?: string;
+    inactivityThresholdMinutes?: number;
+    idleResponseDelayMinutes?: number;
+    dndResponseDelayMinutes?: number;
+    talkativeness?: number;
+  },
   now: Date = new Date(),
-): CharacterAvailabilitySummary {
+) {
   const counts: Record<AvailabilityKey, number> = {
     available: 0,
     delayed: 0,
     busy: 0,
     unavailable: 0,
   };
-  const days = SCHEDULE_DAYS.map((day): DayAvailabilitySummary => {
-    const blocks = (schedule.days[day] ?? []).map(availabilityBlock);
-    for (const block of blocks) counts[block.key] += 1;
+
+  let activeDays = 0;
+  let totalBlocks = 0;
+
+  const days = WEEKDAY_ORDER.map((day) => {
+    const rawBlocks = Array.isArray(schedule.days[day]) ? schedule.days[day]! : [];
+    if (rawBlocks.length > 0) {
+      activeDays += 1;
+    }
+    totalBlocks += rawBlocks.length;
+
+    const blocks = rawBlocks.map((block) => {
+      const key = availabilityKeyForStatus(block.status);
+      counts[key] += 1;
+      return {
+        key,
+        label: availabilityLabelForKey(key),
+        activity: block.activity,
+        time: block.time,
+      };
+    });
+
     return { day, blocks };
   });
-  const blockCount = days.reduce((sum, day) => sum + day.blocks.length, 0);
-  const activeDays = days.filter((day) => day.blocks.length > 0).length;
-  const current = currentBlock(schedule, now);
-  const currentKey = current ? availabilityKeyForStatus(current.status) : "available";
-  const currentActivity = current?.activity || "free time";
+
+  const activeBlock = findActiveBlock(schedule.days, now);
+  const currentKey: AvailabilityKey = activeBlock ? availabilityKeyForStatus(activeBlock.status) : "available";
   const currentLabel = `${availabilityLabelForKey(currentKey)} now`;
+  const currentActivity = activeBlock?.activity.trim() || "free time";
+  const currentMessage = `${currentLabel}: ${currentActivity}.`;
+
   return {
     current: {
       key: currentKey,
       label: currentLabel,
       activity: currentActivity,
-      message: `${currentLabel}: ${currentActivity}.`,
+      message: currentMessage,
     },
     counts,
     activeDays,
-    totalBlocks: blockCount,
+    totalBlocks,
     days,
   };
 }

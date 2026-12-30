@@ -1,42 +1,40 @@
-import { useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle, Loader2, Wand2 } from "lucide-react";
-
+import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, CheckCircle2, Loader2, Wrench } from "lucide-react";
 import {
   cardLintFieldLabel,
   fixCardLintFinding,
   lintCharacterCard,
   type CardLintFinding,
 } from "../../../../engine/entities/character-card-lint";
+import { toUserMessage } from "../../../../shared/lib/error-message";
 import { useUpdateCharacter } from "../hooks/use-characters";
 import type { CardLintTarget } from "../lib/card-lint-target";
-import { toUserMessage } from "../../../../shared/lib/error-message";
 
-const SHOWN_EDITS = 3;
+const MAX_PREVIEW_EDITS = 3;
 
-/** Lists what the card linter found in one saved character, with a previewed "Fix it" per finding. */
-export function CardLintReview({ characterId, name, data: savedData }: CardLintTarget) {
+export function CardLintReview({ characterId, name, data: initialData }: CardLintTarget) {
   const updateCharacter = useUpdateCharacter();
-  const [data, setData] = useState(savedData);
+  const [data, setData] = useState<Record<string, unknown>>(initialData);
   const [fixedCount, setFixedCount] = useState(0);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [fixError, setFixError] = useState<unknown>(null);
+
+  useEffect(() => {
+    setData(initialData);
+    setFixedCount(0);
+    setBusyId(null);
+    setFixError(null);
+  }, [characterId, initialData]);
+
   const findings = useMemo(() => lintCharacterCard(data), [data]);
 
-  if (findings.length === 0) {
-    if (fixedCount === 0) return null;
-    return (
-      <p role="status" className="flex items-center gap-2 rounded-lg bg-emerald-500/10 p-3 text-xs">
-        <CheckCircle size="0.875rem" className="shrink-0 text-emerald-500" aria-hidden="true" />
-        {name}: all fixed. The card from before each fix is in the character's Versions.
-      </p>
-    );
-  }
-
-  const fix = async (finding: CardLintFinding) => {
-    const patch = fixCardLintFinding(data, finding);
+  const handleFix = async (finding: CardLintFinding) => {
+    if (busyId !== null) return;
     setBusyId(finding.id);
-    setError(null);
+    setFixError(null);
+
     try {
+      const patch = fixCardLintFinding(data, finding);
       await updateCharacter.mutateAsync({
         id: characterId,
         data: patch,
@@ -45,80 +43,122 @@ export function CardLintReview({ characterId, name, data: savedData }: CardLintT
       });
       setData((current) => ({ ...current, ...patch }));
       setFixedCount((count) => count + 1);
-    } catch (fixError) {
-      setError(
-        `${toUserMessage(fixError, { fallback: "Couldn't save the fix." })} The card is unchanged, so try the fix again.`,
-      );
+    } catch (error) {
+      setFixError(error);
     } finally {
       setBusyId(null);
     }
   };
 
-  return (
-    <section
-      aria-label={`Card check for ${name}`}
-      className="flex flex-col gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs"
-    >
-      <div className="flex items-center gap-2 font-medium">
-        <AlertTriangle size="0.875rem" className="shrink-0 text-amber-500" aria-hidden="true" />
-        {name}: {findings.length} thing{findings.length === 1 ? "" : "s"} in this card may trip up the model
+  if (findings.length === 0) {
+    if (fixedCount === 0) return null;
+    return (
+      <div
+        role="status"
+        className="flex items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-400"
+      >
+        <CheckCircle2 size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+        <span>{name}: all fixed. The card from before each fix is in the character&apos;s Versions.</span>
       </div>
-      <p className="text-[var(--muted-foreground)]">
-        Nothing changes until you press Fix it. Each fix keeps the old card in the character's Versions.
-      </p>
-      <ul className="flex flex-col gap-2">
-        {findings.map((finding) => (
-          <li key={finding.id} className="rounded-md border border-[var(--border)] bg-[var(--background)]/40 p-2">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="font-medium">
-                  {finding.title}
-                  <span className="font-normal text-[var(--muted-foreground)]">
-                    {" "}
-                    · {cardLintFieldLabel(finding.field)}
-                  </span>
-                </div>
-                <div className="text-[var(--muted-foreground)]">{finding.why}</div>
-              </div>
-              <button
-                type="button"
-                disabled={busyId !== null}
-                onClick={() => void fix(finding)}
-                aria-label={`Fix it: ${finding.title} in ${cardLintFieldLabel(finding.field)}`}
-                className="flex shrink-0 items-center gap-1 rounded-md bg-[var(--primary)] px-2 py-1 font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                {busyId === finding.id ? (
-                  <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <Wand2 size="0.75rem" aria-hidden="true" />
-                )}
-                Fix it
-              </button>
-            </div>
-            <div className="mt-2 flex flex-col gap-1">
-              {finding.edits.slice(0, SHOWN_EDITS).map((edit, index) => (
-                <div key={index} className="grid grid-cols-[auto_1fr] gap-x-2 rounded bg-[var(--secondary)] p-1.5">
-                  <span className="text-[0.625rem] font-semibold uppercase text-[var(--muted-foreground)]">Now</span>
-                  <span className="break-words">{edit.before}</span>
-                  <span className="text-[0.625rem] font-semibold uppercase text-[var(--muted-foreground)]">After</span>
-                  <span className="break-words">{edit.after || <em>(line removed)</em>}</span>
-                </div>
-              ))}
-              {finding.edits.length > SHOWN_EDITS && (
-                <div className="text-[var(--muted-foreground)]">
-                  …and {finding.edits.length - SHOWN_EDITS} more line
-                  {finding.edits.length - SHOWN_EDITS === 1 ? "" : "s"} like these
-                </div>
-              )}
-            </div>
-          </li>
-        ))}
-      </ul>
-      {error && (
-        <p role="alert" className="text-[var(--destructive)]">
-          {error}
-        </p>
+    );
+  }
+
+  return (
+    <section className="flex flex-col gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/35 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="truncate text-xs font-semibold text-[var(--foreground)]">{name}</h3>
+        <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[0.625rem] font-medium text-amber-400">
+          {findings.length} {findings.length === 1 ? "issue" : "issues"}
+        </span>
+      </div>
+
+      {fixError !== null && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400"
+        >
+          <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span>
+            {toUserMessage(fixError, { fallback: "Couldn't save the fix." })} The card is unchanged, so try the fix
+            again.
+          </span>
+        </div>
       )}
+
+      <div className="flex flex-col gap-2">
+        {findings.map((finding) => {
+          const fieldLabel = cardLintFieldLabel(finding.field);
+          const previewEdits = finding.edits.slice(0, MAX_PREVIEW_EDITS);
+          const overflowCount = finding.edits.length - previewEdits.length;
+          const isFixingThis = busyId === finding.id;
+
+          return (
+            <div
+              key={finding.id}
+              className="flex flex-col gap-2 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium text-[var(--foreground)]">{finding.title}</span>
+                    <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--muted-foreground)]">
+                      {fieldLabel}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">{finding.why}</p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  aria-label={`Fix it: ${finding.title} in ${fieldLabel}`}
+                  onClick={() => void handleFix(finding)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isFixingThis ? (
+                    <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Wrench size="0.75rem" aria-hidden="true" />
+                  )}
+                  <span>Fix it</span>
+                </button>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                {previewEdits.map((edit, index) => (
+                  <div
+                    key={`${finding.id}-edit-${index}`}
+                    className="grid grid-cols-1 gap-1 rounded-md border border-[var(--border)]/70 bg-[var(--secondary)]/50 p-2 text-[0.6875rem]"
+                  >
+                    <div className="flex gap-2">
+                      <span className="w-10 shrink-0 font-medium text-red-400">Now</span>
+                      <span className="min-w-0 break-words font-mono text-[var(--muted-foreground)]">
+                        {edit.before}
+                      </span>
+                    </div>
+                    <div className="flex gap-2">
+                      <span className="w-10 shrink-0 font-medium text-emerald-400">After</span>
+                      <span className="min-w-0 break-words font-mono text-[var(--foreground)]">
+                        {edit.after ? (
+                          edit.after
+                        ) : (
+                          <em className="font-sans text-[var(--muted-foreground)]">(line removed)</em>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+
+                {overflowCount > 0 && (
+                  <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
+                    …and {overflowCount} more {overflowCount === 1 ? "line" : "lines"} like these
+                  </p>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </section>
   );
 }

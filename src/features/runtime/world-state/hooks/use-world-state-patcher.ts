@@ -1,37 +1,41 @@
 import { useCallback, useEffect } from "react";
-import type { TrackerState, PlayerStats } from "../../../../engine/contracts/types/tracker-state";
-import type { TrackerStatePatchField, TrackerStatePatchValue } from "../types";
-import { worldStateApi } from "../api/world-state-api";
+import type { PlayerStats, TrackerState } from "../../../../engine/contracts/types/tracker-state";
+import { worldStateApi, type WorldStatePatch } from "../api/world-state-api";
 import { useTrackerStateStore } from "../stores/world-state.store";
-import { isRecord } from "../../../../engine/shared/value-readers";
+import type { TrackerStatePatchField, TrackerStatePatchValue } from "../types";
 
-type TrackerStatePatch = Partial<TrackerStatePatchValue>;
-type TrackerStatePatchTarget = {
-  messageId?: string;
-  swipeIndex?: number;
-};
-type QueuedTrackerStatePatch = {
+const DEBOUNCE_MS = 500;
+const DURABLE_STORAGE_KEY = "marinara:pending-game-state-patches:v1";
+
+interface PendingPatchEntry {
+  key: string;
   chatId: string;
-  target: TrackerStatePatchTarget;
-  fields: TrackerStatePatch;
+  messageId: string;
+  swipeIndex: number;
+  patch: Partial<TrackerState>;
   revision: number;
-};
-type InFlightTrackerStatePatch = {
+}
+
+interface InFlightFlush {
+  key: string;
   chatId: string;
   controller: AbortController;
   promise: Promise<void>;
   canceled: boolean;
-};
+}
 
-const PATCH_DEBOUNCE_MS = 500;
-const PATCH_QUEUE_STORAGE_KEY = "marinara:pending-game-state-patches:v1";
-const pendingPatches = new Map<string, QueuedTrackerStatePatch>();
-const durablePatches = new Map<string, QueuedTrackerStatePatch>();
-const patchTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const inFlightPatches = new Map<string, InFlightTrackerStatePatch>();
-let beforeUnloadListeners = 0;
-let restoredStoredPatches = false;
-let nextPatchRevision = 1;
+const pendingEntries = new Map<string, PendingPatchEntry>();
+const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlightFlushes = new Map<string, InFlightFlush>();
+
+let revisionCounter = 0;
+let hydratedFromStorage = false;
+let beforeUnloadRefCount = 0;
+let beforeUnloadListener: (() => void) | null = null;
+
+function makePatchKey(chatId: string, messageId: string, swipeIndex: number): string {
+  return `${chatId}\u0000${messageId}\u0000${swipeIndex}`;
+}
 
 function createEmptyPlayerStats(): PlayerStats {
   return {
@@ -63,394 +67,356 @@ function createEmptyTrackerState(chatId: string): TrackerState {
   };
 }
 
-function getCurrentTrackerStateForChat(chatId: string) {
-  const current = useTrackerStateStore.getState().current;
-  return current?.chatId === chatId ? current : null;
-}
-
-function getPatchTarget(state: TrackerState | null): TrackerStatePatchTarget {
-  if (!state) return {};
-  return {
-    messageId: state.messageId || undefined,
-    swipeIndex:
-      typeof state.swipeIndex === "number" && Number.isInteger(state.swipeIndex) && state.swipeIndex >= 0
-        ? state.swipeIndex
-        : undefined,
+function mergePendingPatch(existing: Partial<TrackerState>, incoming: Partial<TrackerState>): Partial<TrackerState> {
+  const merged: Partial<TrackerState> = {
+    ...existing,
+    ...incoming,
   };
-}
-
-function getPatchKey(chatId: string, target: TrackerStatePatchTarget) {
-  return `${chatId}\u0000${target.messageId ?? ""}\u0000${target.swipeIndex ?? ""}`;
-}
-
-function getNextPatchRevision() {
-  const revision = nextPatchRevision;
-  nextPatchRevision += 1;
-  return revision;
-}
-
-function cloneQueuedPatch(queued: QueuedTrackerStatePatch): QueuedTrackerStatePatch {
-  return {
-    chatId: queued.chatId,
-    target: { ...queued.target },
-    fields: { ...queued.fields },
-    revision: queued.revision,
-  };
-}
-
-function validateStoredPatchEntry(value: unknown): [string, QueuedTrackerStatePatch] | null {
-  if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || !isRecord(value[1])) {
-    return null;
-  }
-
-  const queued = value[1];
-  if (typeof queued.chatId !== "string" || !isRecord(queued.fields)) return null;
-  const target = isRecord(queued.target) ? queued.target : {};
-  const messageId = typeof target.messageId === "string" ? target.messageId : undefined;
-  const swipeIndex =
-    typeof target.swipeIndex === "number" && Number.isInteger(target.swipeIndex) && target.swipeIndex >= 0
-      ? target.swipeIndex
-      : undefined;
-
-  return [
-    value[0],
-    {
-      chatId: queued.chatId,
-      target: { messageId, swipeIndex },
-      fields: queued.fields,
-      revision: typeof queued.revision === "number" ? queued.revision : getNextPatchRevision(),
-    },
-  ];
-}
-
-function persistPendingPatches() {
-  if (typeof window === "undefined") return;
-  try {
-    const entries = Array.from(durablePatches.entries()).filter(([, queued]) => Object.keys(queued.fields).length > 0);
-    if (entries.length === 0) {
-      window.localStorage.removeItem(PATCH_QUEUE_STORAGE_KEY);
-      return;
-    }
-    window.localStorage.setItem(PATCH_QUEUE_STORAGE_KEY, JSON.stringify(entries));
-  } catch {
-    // Best-effort retry persistence. The in-memory queue still owns the active write path.
-  }
-}
-
-function restorePendingPatchesFromStorage() {
-  if (restoredStoredPatches || typeof window === "undefined") return;
-  restoredStoredPatches = true;
-
-  let parsed: unknown;
-  try {
-    const raw = window.localStorage.getItem(PATCH_QUEUE_STORAGE_KEY);
-    if (!raw) return;
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-
-  if (!Array.isArray(parsed)) return;
-  for (const rawEntry of parsed) {
-    const entry = validateStoredPatchEntry(rawEntry);
-    if (!entry) continue;
-    const [key, queued] = entry;
-    const existing = pendingPatches.get(key);
-    const restored = {
-      chatId: queued.chatId,
-      target: queued.target,
-      fields: {
-        ...(existing?.fields ?? {}),
-        ...queued.fields,
-      },
-      revision: getNextPatchRevision(),
+  if (existing.playerStats && incoming.playerStats) {
+    merged.playerStats = {
+      ...existing.playerStats,
+      ...incoming.playerStats,
     };
-    pendingPatches.set(key, restored);
-    durablePatches.set(key, cloneQueuedPatch(restored));
   }
-  persistPendingPatches();
+  return merged;
 }
 
-function requeuePatch(key: string, queued: QueuedTrackerStatePatch) {
-  const existing = pendingPatches.get(key);
-  const next = {
-    chatId: queued.chatId,
-    target: queued.target,
-    fields: {
-      ...queued.fields,
-      ...(existing?.fields ?? {}),
-    },
-    revision: getNextPatchRevision(),
-  };
-  pendingPatches.set(key, next);
-  durablePatches.set(key, cloneQueuedPatch(next));
-  persistPendingPatches();
-}
-
-function buildPayload(queued: QueuedTrackerStatePatch) {
-  const payload: TrackerStatePatch & TrackerStatePatchTarget = { ...queued.fields };
-  if (queued.target.messageId) {
-    payload.messageId = queued.target.messageId;
+function readDurableStorage(): PendingPatchEntry[] {
+  if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
+    return [];
   }
-  if (queued.target.swipeIndex !== undefined) {
-    payload.swipeIndex = queued.target.swipeIndex;
-  }
-
-  return payload;
-}
-
-function reconcileVisibleTrackerState(chatId: string, payload: TrackerStatePatch & TrackerStatePatchTarget) {
-  const store = useTrackerStateStore.getState();
-  const current = store.current;
-  if (current?.chatId !== chatId) return;
-  if (
-    payload.messageId &&
-    (current.messageId !== payload.messageId ||
-      (payload.swipeIndex !== undefined && current.swipeIndex !== payload.swipeIndex))
-  ) {
-    return;
-  }
-
-  store.setTrackerState({
-    ...current,
-    ...payload,
-    chatId,
-  } as TrackerState);
-}
-
-function queuePatch<K extends TrackerStatePatchField>(
-  chatId: string,
-  field: K,
-  value: TrackerStatePatchValue[K],
-  target = getPatchTarget(getCurrentTrackerStateForChat(chatId)),
-) {
-  const key = getPatchKey(chatId, target);
-  const existingDurable = durablePatches.get(key);
-  const queued = pendingPatches.get(key) ?? {
-    chatId,
-    target,
-    fields: { ...(existingDurable?.fields ?? {}) },
-    revision: getNextPatchRevision(),
-  };
-  queued.fields[field] = value;
-  queued.revision = getNextPatchRevision();
-  pendingPatches.set(key, queued);
-  durablePatches.set(key, cloneQueuedPatch(queued));
-  persistPendingPatches();
-
-  const existingTimer = patchTimers.get(key);
-  if (existingTimer) clearTimeout(existingTimer);
-
-  patchTimers.set(
-    key,
-    setTimeout(() => {
-      void flushTrackerStatePatch(chatId).catch((error) => {
-        console.warn("Failed to flush game-state patch", error);
+  try {
+    const raw = window.localStorage.getItem(DURABLE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid: PendingPatchEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (typeof record.chatId !== "string" || !record.chatId) continue;
+      const messageId = typeof record.messageId === "string" ? record.messageId : "";
+      const swipeIndex =
+        typeof record.swipeIndex === "number" && Number.isFinite(record.swipeIndex)
+          ? Math.max(0, Math.floor(record.swipeIndex))
+          : 0;
+      if (!record.patch || typeof record.patch !== "object" || Array.isArray(record.patch)) continue;
+      const key = makePatchKey(record.chatId, messageId, swipeIndex);
+      valid.push({
+        key,
+        chatId: record.chatId,
+        messageId,
+        swipeIndex,
+        patch: record.patch as Partial<TrackerState>,
+        revision: ++revisionCounter,
       });
-    }, PATCH_DEBOUNCE_MS),
-  );
+    }
+    return valid;
+  } catch {
+    return [];
+  }
 }
 
-async function flushTrackerStatePatch(chatId?: string) {
-  const errors: unknown[] = [];
-  const entries = Array.from(pendingPatches.entries()).filter(([, queued]) => !chatId || queued.chatId === chatId);
-
-  for (const [key, queued] of entries) {
-    const timer = patchTimers.get(key);
-    if (timer) clearTimeout(timer);
-    patchTimers.delete(key);
-
-    if (Object.keys(queued.fields).length === 0) continue;
-    const queuedSnapshot: QueuedTrackerStatePatch = {
-      chatId: queued.chatId,
-      target: { ...queued.target },
-      fields: { ...queued.fields },
-      revision: queued.revision,
-    };
-    pendingPatches.delete(key);
-    durablePatches.set(key, cloneQueuedPatch(queuedSnapshot));
-    persistPendingPatches();
-
-    const payload = buildPayload(queuedSnapshot);
-    const previousInFlight = inFlightPatches.get(key);
-    if (previousInFlight) {
-      try {
-        await previousInFlight.promise;
-      } catch (error) {
-        if (!previousInFlight.canceled) {
-          requeuePatch(key, queuedSnapshot);
-          errors.push(error);
-          continue;
-        }
-        // Superseded/discarded writes should not block the queued replacement.
-      }
+function writeDurableStorage(): void {
+  if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
+    return;
+  }
+  try {
+    const entries = Array.from(pendingEntries.values()).map(({ chatId, messageId, swipeIndex, patch }) => ({
+      chatId,
+      messageId,
+      swipeIndex,
+      patch,
+    }));
+    if (entries.length === 0) {
+      window.localStorage.removeItem(DURABLE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(DURABLE_STORAGE_KEY, JSON.stringify(entries));
     }
+  } catch {
+    /* Storage quota or unavailable storage; keep in-memory queue intact. */
+  }
+}
+
+function clearTimerForKey(key: string): void {
+  const timer = pendingTimers.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingTimers.delete(key);
+  }
+}
+
+function scheduleKeyFlush(key: string): void {
+  clearTimerForKey(key);
+  const timer = setTimeout(() => {
+    pendingTimers.delete(key);
+    void flushKey(key).catch(() => undefined);
+  }, DEBOUNCE_MS);
+  pendingTimers.set(key, timer);
+}
+
+function hydrateDurablePatchesOnce(): void {
+  if (hydratedFromStorage) return;
+  hydratedFromStorage = true;
+  const restored = readDurableStorage();
+  for (const entry of restored) {
+    const existing = pendingEntries.get(entry.key);
+    if (existing) {
+      pendingEntries.set(entry.key, {
+        ...existing,
+        patch: mergePendingPatch(entry.patch, existing.patch),
+      });
+    } else {
+      pendingEntries.set(entry.key, entry);
+      scheduleKeyFlush(entry.key);
+    }
+  }
+}
+
+async function flushKey(key: string): Promise<void> {
+  clearTimerForKey(key);
+
+  while (true) {
+    const active = inFlightFlushes.get(key);
+    if (active) {
+      try {
+        await active.promise;
+      } catch {
+        // If there is no newer pending entry, propagate the failure from the in-flight write.
+        if (!pendingEntries.has(key)) {
+          throw new Error("Failed to flush pending tracker state patch.");
+        }
+      }
+      if (!pendingEntries.has(key)) return;
+      continue;
+    }
+
+    const entry = pendingEntries.get(key);
+    if (!entry) return;
+
+    pendingEntries.delete(key);
+    writeDurableStorage();
 
     const controller = new AbortController();
-    const inFlightEntry: InFlightTrackerStatePatch = {
-      chatId: queuedSnapshot.chatId,
-      controller,
-      promise: Promise.resolve(),
-      canceled: false,
+    const payload: WorldStatePatch = {
+      ...entry.patch,
+      messageId: entry.messageId,
+      swipeIndex: entry.swipeIndex,
+      manual: true,
     };
-    const request: Promise<void> = worldStateApi
-      .patch(queuedSnapshot.chatId, { ...payload, manual: true }, { signal: controller.signal })
-      .then(() => undefined)
-      .catch((error) => {
-        if (!inFlightEntry.canceled) {
-          requeuePatch(key, queuedSnapshot);
-        }
-        throw error;
-      })
-      .finally(() => {
-        if (inFlightPatches.get(key)?.promise === request) {
-          inFlightPatches.delete(key);
-        }
-      });
-    inFlightEntry.promise = request;
-    inFlightPatches.set(key, inFlightEntry);
 
-    try {
-      await request;
-      const durable = durablePatches.get(key);
-      if (durable?.revision === queuedSnapshot.revision) {
-        durablePatches.delete(key);
-        persistPendingPatches();
-        reconcileVisibleTrackerState(queuedSnapshot.chatId, payload);
+    const inFlight: InFlightFlush = {
+      key,
+      chatId: entry.chatId,
+      controller,
+      canceled: false,
+      promise: Promise.resolve(),
+    };
+
+    const runPromise = (async () => {
+      try {
+        const saved = await worldStateApi.patch(entry.chatId, payload, { signal: controller.signal });
+        if (inFlight.canceled) return;
+        const newerPending = pendingEntries.get(key);
+        if (newerPending && newerPending.revision > entry.revision) return;
+
+        const store = useTrackerStateStore.getState();
+        if (store.refreshingChatId === entry.chatId) return;
+        if (store.current?.chatId !== entry.chatId) return;
+
+        const currentMessageId = store.current.messageId ?? "";
+        const currentSwipeIndex = store.current.swipeIndex ?? 0;
+        const sameTarget =
+          currentMessageId === "" || (currentMessageId === entry.messageId && currentSwipeIndex === entry.swipeIndex);
+        if (sameTarget) {
+          store.setTrackerState(saved);
+        }
+      } catch (error) {
+        if (!inFlight.canceled) {
+          const newerPending = pendingEntries.get(key);
+          if (newerPending) {
+            pendingEntries.set(key, {
+              ...newerPending,
+              patch: mergePendingPatch(entry.patch, newerPending.patch),
+            });
+          } else {
+            pendingEntries.set(key, entry);
+          }
+          writeDurableStorage();
+          throw error;
+        }
+      } finally {
+        if (inFlightFlushes.get(key) === inFlight) {
+          inFlightFlushes.delete(key);
+        }
       }
-    } catch (error) {
-      if (!inFlightEntry.canceled) errors.push(error);
+    })();
+
+    inFlight.promise = runPromise;
+    inFlightFlushes.set(key, inFlight);
+
+    await runPromise;
+    if (!pendingEntries.has(key)) return;
+  }
+}
+
+async function flushKeys(keys: readonly string[]): Promise<void> {
+  if (keys.length === 0) return;
+  const results = await Promise.allSettled(keys.map((key) => flushKey(key)));
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (rejected) {
+    throw rejected.reason instanceof Error
+      ? rejected.reason
+      : new Error(String(rejected.reason ?? "Failed to flush tracker state patches."));
+  }
+}
+
+function collectKeysForChat(chatId: string | null): string[] {
+  const keys = new Set<string>();
+  for (const [key, entry] of pendingEntries) {
+    if (chatId === null || entry.chatId === chatId) {
+      keys.add(key);
     }
   }
-
-  const inFlightEntries = Array.from(inFlightPatches.values()).filter((entry) => !chatId || entry.chatId === chatId);
-  const inFlightResults = await Promise.allSettled(inFlightEntries.map((entry) => entry.promise));
-  for (let idx = 0; idx < inFlightResults.length; idx += 1) {
-    const result = inFlightResults[idx];
-    if (result.status === "rejected" && !inFlightEntries[idx]?.canceled) errors.push(result.reason);
+  for (const [key, entry] of inFlightFlushes) {
+    if (chatId === null || entry.chatId === chatId) {
+      keys.add(key);
+    }
   }
+  return Array.from(keys);
+}
 
-  if (errors.length > 0) {
-    throw new Error(`Failed to flush ${errors.length} game-state patch${errors.length === 1 ? "" : "es"}.`);
+function flushAllPendingOnBeforeUnload(): void {
+  writeDurableStorage();
+  const keys = collectKeysForChat(null);
+  if (keys.length > 0) {
+    void flushKeys(keys).catch(() => undefined);
   }
 }
 
-export async function discardPendingTrackerStatePatch(chatId?: string) {
-  const keys = new Set([
-    ...Array.from(pendingPatches.entries())
-      .filter(([, queued]) => !chatId || queued.chatId === chatId)
-      .map(([key]) => key),
-    ...Array.from(durablePatches.entries())
-      .filter(([, queued]) => !chatId || queued.chatId === chatId)
-      .map(([key]) => key),
-  ]);
-
-  for (const key of keys) {
-    const timer = patchTimers.get(key);
-    if (timer) clearTimeout(timer);
-    patchTimers.delete(key);
-    pendingPatches.delete(key);
-    durablePatches.delete(key);
+function retainBeforeUnloadListener(): () => void {
+  beforeUnloadRefCount += 1;
+  if (beforeUnloadRefCount === 1 && typeof window !== "undefined") {
+    beforeUnloadListener = flushAllPendingOnBeforeUnload;
+    window.addEventListener("beforeunload", beforeUnloadListener);
   }
-  persistPendingPatches();
-
-  const inFlightKeys = Array.from(inFlightPatches.entries())
-    .filter(([, entry]) => !chatId || entry.chatId === chatId)
-    .map(([key]) => key);
-  for (const key of inFlightKeys) {
-    const entry = inFlightPatches.get(key);
-    if (!entry) continue;
-    entry.canceled = true;
-    entry.controller.abort();
-  }
-  const inFlightSettles = inFlightKeys
-    .map((key) => inFlightPatches.get(key)?.promise)
-    .filter((promise): promise is Promise<void> => Boolean(promise));
-  await Promise.allSettled(inFlightSettles);
-
-  if (!chatId) {
-    restoredStoredPatches = false;
-    nextPatchRevision = 1;
-  }
-}
-
-function flushTrackerStatePatchOnUnload() {
-  for (const [key, queued] of pendingPatches.entries()) {
-    const timer = patchTimers.get(key);
-    if (timer) clearTimeout(timer);
-    patchTimers.delete(key);
-
-    if (Object.keys(queued.fields).length === 0) continue;
-    const queuedSnapshot = cloneQueuedPatch(queued);
-    durablePatches.set(key, queuedSnapshot);
-    const payload = buildPayload(queued);
-    void worldStateApi
-      .patch(queued.chatId, { ...payload, manual: true })
-      .then(() => {
-        if (pendingPatches.get(key)?.revision === queuedSnapshot.revision) {
-          pendingPatches.delete(key);
-        }
-        if (durablePatches.get(key)?.revision === queuedSnapshot.revision) {
-          durablePatches.delete(key);
-          persistPendingPatches();
-        }
-      })
-      .catch(() => {});
-  }
-  persistPendingPatches();
-}
-
-function retainBeforeUnloadFlush() {
-  restorePendingPatchesFromStorage();
-  if (pendingPatches.size > 0) {
-    void flushTrackerStatePatch().catch((error) => {
-      console.warn("Failed to flush restored game-state patches", error);
-    });
-  }
-
-  if (beforeUnloadListeners === 0) {
-    window.addEventListener("beforeunload", flushTrackerStatePatchOnUnload);
-  }
-  beforeUnloadListeners += 1;
 
   return () => {
-    beforeUnloadListeners = Math.max(0, beforeUnloadListeners - 1);
-    if (beforeUnloadListeners === 0) {
-      window.removeEventListener("beforeunload", flushTrackerStatePatchOnUnload);
+    beforeUnloadRefCount = Math.max(0, beforeUnloadRefCount - 1);
+    if (beforeUnloadRefCount === 0 && beforeUnloadListener && typeof window !== "undefined") {
+      window.removeEventListener("beforeunload", beforeUnloadListener);
+      beforeUnloadListener = null;
     }
   };
 }
 
-function patchTrackerStateField<K extends TrackerStatePatchField>(
-  chatId: string,
-  field: K,
-  value: TrackerStatePatchValue[K],
-) {
-  const store = useTrackerStateStore.getState();
-  if (store.refreshingChatId === chatId) return;
-  const prev = getCurrentTrackerStateForChat(chatId);
-  const target = getPatchTarget(prev);
-  const nextState = {
-    ...(prev ?? createEmptyTrackerState(chatId)),
-    [field]: value,
-  } as TrackerState;
-  store.setTrackerState(nextState);
-  queuePatch(chatId, field, value, target);
+export async function discardPendingTrackerStatePatch(chatId?: string): Promise<void> {
+  const matchingInFlight: Promise<void>[] = [];
+
+  for (const [key, entry] of pendingEntries) {
+    if (!chatId || entry.chatId === chatId) {
+      clearTimerForKey(key);
+      pendingEntries.delete(key);
+    }
+  }
+
+  for (const [key] of pendingTimers) {
+    if (!chatId || key.startsWith(`${chatId}\u0000`)) {
+      clearTimerForKey(key);
+    }
+  }
+
+  for (const [, inFlight] of inFlightFlushes) {
+    if (!chatId || inFlight.chatId === chatId) {
+      inFlight.canceled = true;
+      inFlight.controller.abort();
+      matchingInFlight.push(inFlight.promise);
+    }
+  }
+
+  if (!chatId) {
+    hydratedFromStorage = false;
+    revisionCounter = 0;
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      try {
+        window.localStorage.removeItem(DURABLE_STORAGE_KEY);
+      } catch {
+        /* Ignore storage errors during reset. */
+      }
+    }
+  } else {
+    writeDurableStorage();
+  }
+
+  if (matchingInFlight.length > 0) {
+    await Promise.allSettled(matchingInFlight);
+  }
 }
 
-function patchPlayerStatsField<K extends keyof PlayerStats>(chatId: string, field: K, value: PlayerStats[K]) {
-  const current = getCurrentTrackerStateForChat(chatId)?.playerStats ?? createEmptyPlayerStats();
-  const nextPlayerStats: PlayerStats = { ...current, [field]: value };
-  patchTrackerStateField(chatId, "playerStats", nextPlayerStats);
+function queueOptimisticPatch(chatId: string, patchDelta: Partial<TrackerState>, nextState: TrackerState): void {
+  const messageId = nextState.messageId ?? "";
+  const swipeIndex =
+    typeof nextState.swipeIndex === "number" && Number.isFinite(nextState.swipeIndex)
+      ? Math.max(0, Math.floor(nextState.swipeIndex))
+      : 0;
+  const key = makePatchKey(chatId, messageId, swipeIndex);
+  const existing = pendingEntries.get(key);
+  const revision = ++revisionCounter;
+
+  pendingEntries.set(key, {
+    key,
+    chatId,
+    messageId,
+    swipeIndex,
+    patch: existing ? mergePendingPatch(existing.patch, patchDelta) : patchDelta,
+    revision,
+  });
+
+  writeDurableStorage();
+  scheduleKeyFlush(key);
 }
 
 export function useTrackerStatePatcher(chatId: string | null, registrationId?: string) {
-  const registerFlushPatch = useTrackerStateStore((s) => s.registerFlushPatch);
+  useEffect(() => {
+    hydrateDurablePatchesOnce();
+    return retainBeforeUnloadListener();
+  }, []);
+
+  const flushPatch = useCallback(async () => {
+    if (!chatId) return;
+    const keys = collectKeysForChat(chatId);
+    await flushKeys(keys);
+  }, [chatId]);
+
+  useEffect(() => {
+    const unregister =
+      registrationId && chatId
+        ? useTrackerStateStore.getState().registerFlushPatch(registrationId, flushPatch)
+        : undefined;
+
+    return () => {
+      unregister?.();
+      if (chatId) {
+        void flushPatch().catch(() => undefined);
+      }
+    };
+  }, [chatId, flushPatch, registrationId]);
 
   const patchField = useCallback(
     <K extends TrackerStatePatchField>(field: K, value: TrackerStatePatchValue[K]) => {
       if (!chatId) return;
-      patchTrackerStateField(chatId, field, value);
+      const store = useTrackerStateStore.getState();
+      if (store.refreshingChatId === chatId) return;
+
+      const base = store.current?.chatId === chatId ? store.current : createEmptyTrackerState(chatId);
+      const patchDelta = { [field]: value } as Partial<TrackerState>;
+      const nextState: TrackerState = {
+        ...base,
+        ...patchDelta,
+      };
+
+      store.setTrackerState(nextState);
+      queueOptimisticPatch(chatId, patchDelta, nextState);
     },
     [chatId],
   );
@@ -458,28 +424,31 @@ export function useTrackerStatePatcher(chatId: string | null, registrationId?: s
   const patchPlayerStats = useCallback(
     <K extends keyof PlayerStats>(field: K, value: PlayerStats[K]) => {
       if (!chatId) return;
-      patchPlayerStatsField(chatId, field, value);
+      const store = useTrackerStateStore.getState();
+      if (store.refreshingChatId === chatId) return;
+
+      const base = store.current?.chatId === chatId ? store.current : createEmptyTrackerState(chatId);
+      const nextPlayerStats: PlayerStats = {
+        ...(base.playerStats ?? createEmptyPlayerStats()),
+        [field]: value,
+      };
+      const patchDelta: Partial<TrackerState> = {
+        playerStats: nextPlayerStats,
+      };
+      const nextState: TrackerState = {
+        ...base,
+        playerStats: nextPlayerStats,
+      };
+
+      store.setTrackerState(nextState);
+      queueOptimisticPatch(chatId, patchDelta, nextState);
     },
     [chatId],
   );
 
-  const flushPatch = useCallback(async () => {
-    if (!chatId) return;
-    await flushTrackerStatePatch(chatId);
-  }, [chatId]);
-
-  useEffect(() => retainBeforeUnloadFlush(), []);
-
-  useEffect(() => {
-    if (!registrationId) return;
-    const unregister = registerFlushPatch(registrationId, flushPatch);
-    return () => {
-      unregister();
-      void flushPatch().catch((error) => {
-        console.warn("Failed to flush game-state patch on cleanup", error);
-      });
-    };
-  }, [flushPatch, registerFlushPatch, registrationId]);
-
-  return { patchField, patchPlayerStats, flushPatch };
+  return {
+    patchField,
+    patchPlayerStats,
+    flushPatch,
+  };
 }

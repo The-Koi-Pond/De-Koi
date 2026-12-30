@@ -12,10 +12,16 @@ export type CharacterQuickStartContextMenuState = {
   altGreetings?: string[];
 };
 
-/**
- * Pick which kind of chat to start with a character: opened by right-clicking a row or its start-chat button.
- * The Pond theme shows its own mode icons (drawn for 18px and up); other themes keep these small ones.
- */
+interface CharacterQuickStartContextMenuProps {
+  menu: CharacterQuickStartContextMenuState;
+  pendingStartCharacterId: string | null;
+  onClose: () => void;
+  onStartRoleplay: (menu: CharacterQuickStartContextMenuState) => void;
+  onStartConversation: (menu: CharacterQuickStartContextMenuState) => void;
+  onStartFanfic: (menu: CharacterQuickStartContextMenuState) => void;
+  onStartTrance: (menu: CharacterQuickStartContextMenuState) => void;
+}
+
 export function CharacterQuickStartContextMenu({
   menu,
   pendingStartCharacterId,
@@ -24,35 +30,55 @@ export function CharacterQuickStartContextMenu({
   onStartConversation,
   onStartFanfic,
   onStartTrance,
-}: {
-  menu: CharacterQuickStartContextMenuState;
-  pendingStartCharacterId: string | null;
-  onClose: () => void;
-  onStartRoleplay: (menu: CharacterQuickStartContextMenuState) => void;
-  onStartConversation: (menu: CharacterQuickStartContextMenuState) => void;
-  onStartFanfic: (menu: CharacterQuickStartContextMenuState) => void;
-  onStartTrance: (menu: CharacterQuickStartContextMenuState) => void;
-}) {
+}: CharacterQuickStartContextMenuProps) {
   const items: ContextMenuItem[] = [
     {
       label: "Quick Start Conversation",
-      icon: <ModeIcon mode="conversation" className="block" fallback={<MessageCircle size="0.75rem" />} />,
+      icon: (
+        <ModeIcon
+          mode="conversation"
+          size="0.75rem"
+          className="block"
+          fallback={<MessageCircle size="0.75rem" aria-hidden="true" />}
+        />
+      ),
       onSelect: () => onStartConversation(menu),
     },
     {
       label: "Quick Start Roleplay",
-      icon: <ModeIcon mode="roleplay" className="block" fallback={<Wand2 size="0.75rem" />} />,
+      icon: (
+        <ModeIcon
+          mode="roleplay"
+          size="0.75rem"
+          className="block"
+          fallback={<Wand2 size="0.75rem" aria-hidden="true" />}
+        />
+      ),
       disabled: pendingStartCharacterId === menu.charId,
       onSelect: () => onStartRoleplay(menu),
     },
     {
       label: "Quick Start Fanfic",
-      icon: <ModeIcon mode="fanfic" className="block" fallback={<Feather size="0.75rem" />} />,
+      icon: (
+        <ModeIcon
+          mode="fanfic"
+          size="0.75rem"
+          className="block"
+          fallback={<Feather size="0.75rem" aria-hidden="true" />}
+        />
+      ),
       onSelect: () => onStartFanfic(menu),
     },
     {
       label: "Quick Start Script",
-      icon: <ModeIcon mode="trance" className="block" fallback={<Orbit size="0.75rem" />} />,
+      icon: (
+        <ModeIcon
+          mode="trance"
+          size="0.75rem"
+          className="block"
+          fallback={<Orbit size="0.75rem" aria-hidden="true" />}
+        />
+      ),
       onSelect: () => onStartTrance(menu),
     },
   ];

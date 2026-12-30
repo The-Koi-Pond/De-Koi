@@ -1,26 +1,28 @@
 import { SpriteCleanupEditor, SpriteFrameEditor, type SpriteInfo } from "../../sprites/index";
 
+interface CharacterSpriteEditorsProps {
+  framingSprite: SpriteInfo | null;
+  wandCleanupSprite: SpriteInfo | null;
+  applyingFrame: boolean;
+  applyingWandCleanup: boolean;
+  displayExpression: (expression: string) => string;
+  onApplyFrame: (dataUrl: string) => Promise<void>;
+  onCloseFrame: () => void;
+  onApplyWandCleanup: (dataUrl: string) => Promise<void>;
+  onCloseWandCleanup: () => void;
+}
+
 export function CharacterSpriteEditors({
   framingSprite,
-  savingFrame,
   wandCleanupSprite,
-  savingWandCleanup,
+  applyingFrame,
+  applyingWandCleanup,
   displayExpression,
   onApplyFrame,
   onCloseFrame,
   onApplyWandCleanup,
   onCloseWandCleanup,
-}: {
-  framingSprite: SpriteInfo | null;
-  savingFrame: boolean;
-  wandCleanupSprite: SpriteInfo | null;
-  savingWandCleanup: boolean;
-  displayExpression: (stored: string) => string;
-  onApplyFrame: (croppedDataUrl: string) => void | Promise<void>;
-  onCloseFrame: () => void;
-  onApplyWandCleanup: (cleanedDataUrl: string) => void | Promise<void>;
-  onCloseWandCleanup: () => void;
-}) {
+}: CharacterSpriteEditorsProps) {
   return (
     <>
       {framingSprite && (
@@ -28,7 +30,7 @@ export function CharacterSpriteEditors({
           imageUrl={framingSprite.url}
           label={displayExpression(framingSprite.expression)}
           filename={framingSprite.filename}
-          applying={savingFrame}
+          applying={applyingFrame}
           onApply={onApplyFrame}
           onClose={onCloseFrame}
         />
@@ -39,7 +41,7 @@ export function CharacterSpriteEditors({
           imageUrl={wandCleanupSprite.url}
           label={displayExpression(wandCleanupSprite.expression)}
           filename={wandCleanupSprite.filename}
-          applying={savingWandCleanup}
+          applying={applyingWandCleanup}
           onApply={onApplyWandCleanup}
           onClose={onCloseWandCleanup}
         />
