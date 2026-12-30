@@ -1,8 +1,14 @@
-import { Archive, FileJson, FileJson2, ImageDown, Layers, Package, X } from "lucide-react";
-import { Modal } from "./Modal";
 import { cn } from "../../lib/utils";
+import { Modal } from "./Modal";
 
 export type ExportFormatChoice = "native" | "compatible" | "zip" | "compatible-png" | "v3" | "charx";
+
+interface ExportFormatOption {
+  checked: boolean;
+  label: string;
+  description?: string;
+  onCheckedChange: (checked: boolean) => void;
+}
 
 interface ExportFormatDialogProps {
   open: boolean;
@@ -14,26 +20,26 @@ interface ExportFormatDialogProps {
   pngDescription?: string;
   showZipOption?: boolean;
   showPngOption?: boolean;
-  /** Character Card V3 JSON and CHARX package options. */
   showCardV3Options?: boolean;
   onClose: () => void;
   onSelect: (format: ExportFormatChoice) => void;
-  option?: {
-    checked: boolean;
-    label: string;
-    description?: string;
-    onCheckedChange: (checked: boolean) => void;
-  };
+  option?: ExportFormatOption;
+}
+
+interface FormatCardItem {
+  format: ExportFormatChoice;
+  label: string;
+  description: string;
 }
 
 export function ExportFormatDialog({
   open,
   title,
-  description = "Choose how De-Koi should package this export.",
-  nativeDescription = "Keeps De-Koi/Marinara-specific fields, folders, metadata, and import fidelity.",
-  compatibleDescription = "Uses folderless, platform-friendly JSON where possible for tools like SillyTavern and Chub.",
-  pngDescription = "Chara Card V2 PNG with the avatar baked in — works in SillyTavern, Chub, and Risu.",
-  zipDescription = "Packages the native export with external asset files for large profiles and recovery.",
+  description,
+  nativeDescription,
+  compatibleDescription,
+  zipDescription,
+  pngDescription,
   showZipOption = false,
   showPngOption = false,
   showCardV3Options = false,
@@ -41,94 +47,96 @@ export function ExportFormatDialog({
   onSelect,
   option,
 }: ExportFormatDialogProps) {
-  const options: Array<{
-    id: ExportFormatChoice;
-    label: string;
-    icon: typeof Layers;
-    description: string;
-  }> = [
-    { id: "native", label: "De-Koi Native", icon: Layers, description: nativeDescription },
-    { id: "compatible", label: "Compatible JSON", icon: FileJson, description: compatibleDescription },
-    ...(showZipOption
-      ? [{ id: "zip" as const, label: "Profile ZIP", icon: Archive, description: zipDescription }]
-      : []),
-    ...(showPngOption
-      ? [{ id: "compatible-png" as const, label: "Compatible PNG Card", icon: ImageDown, description: pngDescription }]
-      : []),
-    ...(showCardV3Options
-      ? [
-          {
-            id: "v3" as const,
-            label: "Character Card V3",
-            icon: FileJson2,
-            description: "V3 JSON with the current lorebook. Images need CHARX or PNG.",
-          },
-          {
-            id: "charx" as const,
-            label: "CHARX Package",
-            icon: Package,
-            description: "V3 card plus avatar, banner, and expression sprites in one file.",
-          },
-        ]
-      : []),
+  const choices: FormatCardItem[] = [
+    {
+      format: "native",
+      label: "De-Koi Native",
+      description: nativeDescription ?? "Preserves all De-Koi metadata and extensions.",
+    },
+    {
+      format: "compatible",
+      label: "Compatible JSON",
+      description: compatibleDescription ?? "Exports standard JSON compatible with other roleplay apps.",
+    },
   ];
-  const gridColumns = options.length >= 3 ? "sm:grid-cols-3" : "sm:grid-cols-2";
+
+  if (showZipOption) {
+    choices.push({
+      format: "zip",
+      label: "Profile ZIP",
+      description: zipDescription ?? "Creates a portable ZIP package with records and managed assets.",
+    });
+  }
+
+  if (showPngOption) {
+    choices.push({
+      format: "compatible-png",
+      label: "Compatible PNG Card",
+      description: pngDescription ?? "Exports a PNG character card with embedded metadata.",
+    });
+  }
+
+  if (showCardV3Options) {
+    choices.push(
+      {
+        format: "v3",
+        label: "Character Card V3",
+        description: "Exports standard Character Card V3 JSON.",
+      },
+      {
+        format: "charx",
+        label: "CHARX Package",
+        description: "Exports a Character Card V3 CHARX archive with bundled assets.",
+      },
+    );
+  }
 
   return (
     <Modal open={open} onClose={onClose} title={title} width="max-w-lg">
       <div className="space-y-4">
-        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">{description}</p>
+        {description && <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">{description}</p>}
+
         {option && (
-          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/55 p-3">
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/50 p-3">
             <input
               type="checkbox"
               checked={option.checked}
               onChange={(event) => option.onCheckedChange(event.target.checked)}
-              className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--primary)]"
             />
-            <span>
-              <span className="block text-sm font-medium text-[var(--foreground)]">{option.label}</span>
+            <span className="min-w-0 space-y-0.5">
+              <span className="block text-xs font-medium text-[var(--foreground)]">{option.label}</span>
               {option.description && (
-                <span className="mt-1 block text-xs leading-relaxed text-[var(--muted-foreground)]">
+                <span className="block text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">
                   {option.description}
                 </span>
               )}
             </span>
           </label>
         )}
-        <div className={cn("grid gap-2", gridColumns)}>
-          {options.map((option) => {
-            const Icon = option.icon;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                onClick={() => onSelect(option.id)}
-                className={cn(
-                  "group flex min-h-[8.5rem] flex-col items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/55 p-4 text-left transition-all",
-                  "hover:border-[var(--primary)]/45 hover:bg-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--primary)]/35",
-                )}
-              >
-                <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--card)] text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors group-hover:text-[var(--primary)]">
-                  <Icon size="1.05rem" />
-                </span>
-                <span>
-                  <span className="block text-sm font-semibold text-[var(--foreground)]">{option.label}</span>
-                  <span className="mt-1 block text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">
-                    {option.description}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
+
+        <div className={cn("grid grid-cols-1 gap-2.5", choices.length >= 3 ? "sm:grid-cols-3" : "sm:grid-cols-2")}>
+          {choices.map((choice) => (
+            <button
+              key={choice.format}
+              type="button"
+              onClick={() => onSelect(choice.format)}
+              className="flex flex-col items-start gap-1 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/45 p-3 text-left transition-colors hover:border-[var(--primary)] hover:bg-[var(--accent)]"
+            >
+              <span className="text-xs font-semibold text-[var(--foreground)]">{choice.label}</span>
+              <span className="text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">
+                {choice.description}
+              </span>
+            </button>
+          ))}
         </div>
+
         <div className="flex justify-end">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
           >
-            <X size="0.875rem" />
             Cancel
           </button>
         </div>

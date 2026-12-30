@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
 import { X } from "lucide-react";
-import { cn } from "../../lib/utils";
+import { useEffect, useState } from "react";
 
-const DEKI_URL = "/deki.svg";
+import { cn } from "../../lib/utils";
 
 interface DekiWorkingWindowProps {
   visible: boolean;
@@ -24,32 +23,31 @@ export function DekiWorkingWindow({ visible, className }: DekiWorkingWindowProps
 
   return (
     <div
-      className={cn(
-        "fixed bottom-4 left-1/2 z-[10000] w-[calc(100vw-2rem)] max-w-64 -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--popover)] text-[var(--popover-foreground)] shadow-2xl animate-in fade-in slide-in-from-bottom-2 sm:bottom-5 sm:left-auto sm:right-5 sm:w-64 sm:translate-x-0",
-        className,
-      )}
       role="status"
       aria-live="polite"
+      className={cn(
+        "fixed bottom-4 left-1/2 z-[10000] flex w-[calc(100vw-2rem)] max-w-64 -translate-x-1/2 items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 px-3 py-2.5 text-xs text-[var(--card-foreground)] shadow-xl backdrop-blur-md sm:bottom-5 sm:left-auto sm:right-5 sm:w-64 sm:translate-x-0",
+        className,
+      )}
     >
+      {!imageFailed && (
+        <img
+          src="/deki.svg"
+          alt="Deki-senpai"
+          onError={() => setImageFailed(true)}
+          className="h-9 w-9 shrink-0 rounded-lg object-contain"
+        />
+      )}
+      <span className="min-w-0 flex-1 font-medium">Deki-senpai is working...</span>
       <button
         type="button"
         onClick={() => setDismissed(true)}
-        className="absolute right-2 top-2 rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
         title="Close"
+        aria-label="Close"
+        className="de-koi-icon-target shrink-0 rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--secondary)] hover:text-[var(--foreground)]"
       >
-        <X size="0.8125rem" />
+        <X size="0.875rem" aria-hidden="true" />
       </button>
-      <div className="flex flex-col items-center gap-3 px-4 pb-4 pt-5 text-center">
-        {!imageFailed && (
-          <img
-            src={DEKI_URL}
-            alt="Deki-senpai"
-            className="h-24 w-24 object-contain"
-            onError={() => setImageFailed(true)}
-          />
-        )}
-        <p className="text-xs font-medium leading-relaxed">Deki-senpai is working...</p>
-      </div>
     </div>
   );
 }

@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, Mic, MicOff } from "lucide-react";
+import { toast } from "sonner";
 import { ttsApi } from "../../api/tts-api";
+import { toUserMessage } from "../../lib/error-message";
+import { cn } from "../../lib/utils";
 import {
-  VOICE_NEEDS_HTTPS_MESSAGE,
   canRecordAudio,
   loadSpeechConfig,
   openMicrophone,
@@ -10,54 +12,6 @@ import {
   startRecording,
   stopStream,
 } from "../../lib/voice-recorder";
-import { toast } from "sonner";
-import { toUserMessage } from "../../lib/error-message";
-import { cn } from "../../lib/utils";
-
-type SpeechRecognitionAlternativeLike = {
-  transcript?: string;
-};
-
-type SpeechRecognitionResultLike = {
-  readonly isFinal: boolean;
-  readonly length: number;
-  item(index: number): SpeechRecognitionAlternativeLike;
-  [index: number]: SpeechRecognitionAlternativeLike | undefined;
-};
-
-type SpeechRecognitionResultListLike = {
-  readonly length: number;
-  item(index: number): SpeechRecognitionResultLike;
-  [index: number]: SpeechRecognitionResultLike | undefined;
-};
-
-type SpeechRecognitionEventLike = Event & {
-  readonly resultIndex: number;
-  readonly results: SpeechRecognitionResultListLike;
-};
-
-type SpeechRecognitionErrorEventLike = Event & {
-  readonly error?: string;
-};
-
-type SpeechRecognitionLike = EventTarget & {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-};
-
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
-
-type SpeechRecognitionWindow = Window & {
-  SpeechRecognition?: SpeechRecognitionConstructor;
-  webkitSpeechRecognition?: SpeechRecognitionConstructor;
-};
 
 interface SpeechToTextButtonProps {
   disabled?: boolean;
@@ -66,171 +20,280 @@ interface SpeechToTextButtonProps {
   iconSize?: number;
 }
 
-function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
+}
+
+interface BrowserSpeechRecognitionResult {
+  readonly length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  readonly results: {
+    readonly length: number;
+    [index: number]: BrowserSpeechRecognitionResult;
+  };
+}
+
+interface BrowserSpeechRecognitionErrorEvent {
+  readonly error: string;
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
+
+type SpeechWindow = Window & {
+  SpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
+};
+
+function getBrowserSpeechRecognitionCtor(): BrowserSpeechRecognitionConstructor | null {
   if (typeof window === "undefined") return null;
-  const speechWindow = window as SpeechRecognitionWindow;
+  const speechWindow = window as SpeechWindow;
   return speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition ?? null;
 }
 
-function readTranscript(result: SpeechRecognitionResultLike | undefined): string {
-  return result?.[0]?.transcript ?? result?.item(0)?.transcript ?? "";
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }
 
-export function SpeechToTextButton({ disabled, onTranscript, className, iconSize = 16 }: SpeechToTextButtonProps) {
-  const [supported, setSupported] = useState(false);
+export function SpeechToTextButton({
+  disabled = false,
+  onTranscript,
+  className,
+  iconSize = 16,
+}: SpeechToTextButtonProps) {
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
-  /** Voice input goes to the Text to Speech provider (Whisper / Scribe) instead of the browser. */
-  const [providerMode, setProviderMode] = useState(false);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const recordingRef = useRef<{ stop: () => Promise<Blob>; stream: MediaStream } | null>(null);
+  const [providerEnabled, setProviderEnabled] = useState(false);
+
+  const mountedRef = useRef(true);
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
+
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<{ stop: () => Promise<Blob> } | null>(null);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
+  const activeModeRef = useRef<"provider" | "browser" | null>(null);
+
+  const browserSupported = getBrowserSpeechRecognitionCtor() !== null;
+  const supported = providerEnabled ? canRecordAudio() : browserSupported;
 
   useEffect(() => {
-    let cancelled = false;
-    setSupported(Boolean(getSpeechRecognitionCtor()));
+    mountedRef.current = true;
     void loadSpeechConfig().then((config) => {
-      if (cancelled || !providerSpeechInputEnabled(config)) return;
-      setProviderMode(true);
-      setSupported(canRecordAudio());
+      if (!mountedRef.current) return;
+      setProviderEnabled(providerSpeechInputEnabled(config));
     });
+
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
       recognitionRef.current?.abort();
       recognitionRef.current = null;
-      if (recordingRef.current) stopStream(recordingRef.current.stream);
-      recordingRef.current = null;
+      transcribeAbortRef.current?.abort();
+      transcribeAbortRef.current = null;
+      stopStream(streamRef.current);
+      streamRef.current = null;
+      recorderRef.current = null;
+      activeModeRef.current = null;
     };
   }, []);
 
-  const stopListening = useCallback(() => {
-    recognitionRef.current?.stop();
-    const recording = recordingRef.current;
-    if (!recording) return;
-    recordingRef.current = null;
+  const stopProviderRecording = async () => {
+    const recorder = recorderRef.current;
+    const stream = streamRef.current;
+    recorderRef.current = null;
+    streamRef.current = null;
+    activeModeRef.current = null;
     setListening(false);
+
+    if (!recorder) {
+      stopStream(stream);
+      return;
+    }
+
     setTranscribing(true);
-    void (async () => {
-      try {
-        const audio = await recording.stop();
-        stopStream(recording.stream);
-        const text = await ttsApi.transcribe(audio);
-        if (text) onTranscript(text);
-        else toast.error("Didn't catch any words. Try again a little closer to the mic.");
-      } catch (error) {
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
+
+    try {
+      const audio = await recorder.stop();
+      stopStream(stream);
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      const text = await ttsApi.transcribe(audio, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (text.trim()) {
+        onTranscriptRef.current(text.trim());
+      }
+    } catch (error) {
+      if (mountedRef.current && !isAbortError(error)) {
         toast.error(toUserMessage(error, "speechRecognition"));
-      } finally {
+      }
+    } finally {
+      if (transcribeAbortRef.current === controller) {
+        transcribeAbortRef.current = null;
+      }
+      if (mountedRef.current) {
         setTranscribing(false);
       }
-    })();
-  }, [onTranscript]);
-
-  const startProviderRecording = useCallback(async () => {
-    if (!canRecordAudio()) {
-      toast.error(VOICE_NEEDS_HTTPS_MESSAGE);
-      return;
     }
+  };
+
+  const startProviderRecording = async () => {
     try {
       const stream = await openMicrophone();
-      recordingRef.current = { stop: startRecording(stream).stop, stream };
+      if (!mountedRef.current) {
+        stopStream(stream);
+        return;
+      }
+      const recorder = startRecording(stream);
+      streamRef.current = stream;
+      recorderRef.current = recorder;
+      activeModeRef.current = "provider";
       setListening(true);
     } catch (error) {
+      stopStream(streamRef.current);
+      streamRef.current = null;
+      recorderRef.current = null;
+      activeModeRef.current = null;
+      if (mountedRef.current) {
+        setListening(false);
+        toast.error(toUserMessage(error, "speechRecognition"));
+      }
+    }
+  };
+
+  const startBrowserRecognition = () => {
+    const Ctor = getBrowserSpeechRecognitionCtor();
+    if (!Ctor) {
+      toast.error("Speech-to-text is not supported in this browser.");
+      return;
+    }
+
+    try {
+      const recognition = new Ctor();
+      recognition.lang = typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
+      recognition.continuous = false;
+      recognition.interimResults = false;
+
+      recognition.onresult = (event) => {
+        const parts: string[] = [];
+        for (let index = 0; index < event.results.length; index += 1) {
+          const item = event.results[index];
+          const text = item?.[0]?.transcript?.trim();
+          if (text) parts.push(text);
+        }
+        const transcript = parts.join(" ").trim();
+        if (transcript) {
+          onTranscriptRef.current(transcript);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        if (event.error !== "aborted" && event.error !== "no-speech" && mountedRef.current) {
+          toast.error(toUserMessage(new Error(event.error), "speechRecognition"));
+        }
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+          activeModeRef.current = null;
+        }
+        if (mountedRef.current) {
+          setListening(false);
+        }
+      };
+
+      recognition.onend = () => {
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+          activeModeRef.current = null;
+        }
+        if (mountedRef.current) {
+          setListening(false);
+        }
+      };
+
+      recognitionRef.current = recognition;
+      activeModeRef.current = "browser";
+      setListening(true);
+      recognition.start();
+    } catch (error) {
+      recognitionRef.current = null;
+      activeModeRef.current = null;
+      setListening(false);
       toast.error(toUserMessage(error, "speechRecognition"));
     }
-  }, []);
+  };
 
-  const startListening = useCallback(() => {
+  const handleClick = async () => {
     if (disabled || transcribing) return;
+
     if (listening) {
-      stopListening();
-      return;
-    }
-    if (providerMode) {
-      void startProviderRecording();
-      return;
-    }
-
-    const Recognition = getSpeechRecognitionCtor();
-    if (!Recognition) {
-      toast.error("This browser can't turn speech into text. Use Chrome or Edge, or type instead.");
+      if (activeModeRef.current === "provider") {
+        await stopProviderRecording();
+      } else {
+        recognitionRef.current?.stop();
+        setListening(false);
+      }
       return;
     }
 
-    const recognition = new Recognition();
-    let finalTranscript = "";
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.lang = navigator.language || "en-US";
-    recognition.onresult = (event) => {
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index] ?? event.results.item(index);
-        const transcript = readTranscript(result);
-        if (result?.isFinal && transcript.trim()) {
-          finalTranscript = `${finalTranscript} ${transcript}`.trim();
-        }
-      }
-    };
-    recognition.onerror = (event) => {
-      const error = event.error ?? "unknown";
-      setListening(false);
-      if (!["aborted", "no-speech"].includes(error)) {
-        toast.error(toUserMessage(event, "speechRecognition"));
-      }
-    };
-    recognition.onend = () => {
-      recognitionRef.current = null;
-      setListening(false);
-      if (finalTranscript.trim()) {
-        onTranscript(finalTranscript.trim());
-      }
-    };
+    const config = await loadSpeechConfig();
+    if (!mountedRef.current) return;
+    const useProvider = providerSpeechInputEnabled(config);
+    setProviderEnabled(useProvider);
 
-    recognitionRef.current = recognition;
-    setListening(true);
-    try {
-      recognition.start();
-    } catch {
-      recognitionRef.current = null;
-      setListening(false);
-      toast.error(toUserMessage(null, "speechRecognition"));
+    if (useProvider) {
+      await startProviderRecording();
+    } else {
+      startBrowserRecognition();
     }
-  }, [disabled, listening, onTranscript, providerMode, startProviderRecording, stopListening, transcribing]);
+  };
+
+  const label = !supported
+    ? "Speech-to-text is not supported in this browser"
+    : transcribing
+      ? "Transcribing speech..."
+      : listening
+        ? "Stop voice input"
+        : "Start voice input";
 
   return (
     <button
       type="button"
-      onClick={startListening}
-      disabled={disabled || transcribing}
-      className={cn(
-        "flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-all duration-200 active:scale-90 sm:h-8 sm:w-8",
-        listening
-          ? "bg-foreground/10 text-foreground/75 ring-1 ring-foreground/20"
-          : supported
-            ? "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70"
-            : "text-foreground/25",
-        disabled && "cursor-not-allowed opacity-50",
-        className,
-      )}
-      title={
-        transcribing
-          ? "Transcribing…"
-          : listening
-            ? "Stop dictation"
-            : supported
-              ? "Dictate message"
-              : providerMode
-                ? VOICE_NEEDS_HTTPS_MESSAGE
-                : "Speech recognition is not supported in this browser"
-      }
+      disabled={disabled || transcribing || !supported}
+      onClick={() => void handleClick()}
+      title={label}
+      aria-label={label}
       aria-pressed={listening}
       aria-busy={transcribing}
-      aria-label={transcribing ? "Transcribing" : listening ? "Stop dictation" : "Dictate message"}
+      className={cn(
+        "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:w-8",
+        listening
+          ? "bg-[var(--destructive)]/15 text-[var(--destructive)] ring-1 ring-[var(--destructive)]/40 hover:bg-[var(--destructive)]/25"
+          : "text-[var(--muted-foreground)] hover:bg-[var(--secondary)] hover:text-[var(--foreground)]",
+        className,
+      )}
     >
       {transcribing ? (
-        <Loader2 size={iconSize} className="animate-spin" />
+        <Loader2 size={iconSize} className="animate-spin" aria-hidden="true" />
       ) : supported ? (
-        <Mic size={iconSize} />
+        <Mic size={iconSize} aria-hidden="true" />
       ) : (
-        <MicOff size={iconSize} />
+        <MicOff size={iconSize} aria-hidden="true" />
       )}
     </button>
   );
