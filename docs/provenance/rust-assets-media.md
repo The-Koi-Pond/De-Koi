@@ -38,6 +38,7 @@ This specification defines the exact public and `pub(crate)` behavioral, securit
 #### 1. `src-tauri/crates/core/src/lib.rs`
 
 Public exports:
+
 - `pub type AppResult<T> = Result<T, AppError>;`
 - `#[derive(Debug, Clone, Serialize)] pub struct AppError { pub code: String, pub message: String, #[serde(skip_serializing_if = "Option::is_none")] pub details: Option<Value> }`
   - `AppError::new(code: impl Into<String>, message: impl Into<String>) -> Self` (`details: None`)
@@ -60,6 +61,7 @@ Public exports:
 #### 2. `src-tauri/crates/assets/src/lib.rs`
 
 Constants:
+
 - `MANAGED_GAME_ASSET_CATEGORIES = &["music", "sfx", "ambient", "sprites", "backgrounds"]`
 - `MAX_TEXT_ASSET_BYTES = 10 * 1024 * 1024` (10 MiB)
 - `MAX_MEDIA_ASSET_BYTES = 75 * 1024 * 1024` (75 MiB)
@@ -72,6 +74,7 @@ Constants:
 
 `#[derive(Clone)] pub struct AssetService { root: PathBuf }`
 Public methods:
+
 - `pub fn new(root: impl Into<PathBuf>) -> AppResult<Self>`: creates dir if needed and canonicalizes `root`.
 - `pub fn root(&self) -> &Path`
 - `pub fn seed_missing_from(&self, seed_root: &Path) -> AppResult<()>`: recursively copies missing files/dirs from `seed_root` into `self.root`, skipping symlinks (`fs::symlink_metadata`) and not overwriting existing files.
@@ -107,6 +110,7 @@ Public methods:
 #### 3. `src-tauri/src/commands/storage/backgrounds.rs`
 
 `pub(crate)` exports:
+
 - `pub(crate) fn backgrounds_call(state: &AppState, method: &str, rest: &[&str], body: Value) -> AppResult<Value>`
   - Routes:
     - `("GET", [])` -> list user backgrounds (`state.backgrounds.list(None)`, skipping folders) joined with `"background-metadata"` rows by `filename`, followed by built-in backgrounds from `state.default_data_roots` (`<root>/backgrounds`, read-only, sorted, supported background extensions only, user filename hides built-in of same name, tags loaded from optional `<dir>/meta.json`, includes `editable: false, deletable: false, renameable: false`, `source: "built_in"`).
@@ -124,11 +128,13 @@ Public methods:
 #### 4. `src-tauri/src/commands/storage/images.rs`
 
 Submodule wiring & re-exports (MUST match exact paths & names):
+
 - `#[path = "images/codex_subscription.rs"] mod codex_subscription;`
 - `#[path = "images/providers/mod.rs"] mod providers;`
 - `pub(crate) use providers::{ automatic1111_sdapi_url as image_sdapi_url, connection_base_url as image_connection_base_url, generate_image_with_connection, generate_image_with_options, image_extension_from_mime_type, image_model as image_generation_model, image_source as image_generation_source, is_openai_gpt_image_model, ImageGenerationOptions };`
 
 `pub(crate)` exports:
+
 - `pub(crate) struct ImagePromptOverride { pub(crate) prompt: String, pub(crate) negative_prompt: Option<String>, pub(crate) has_negative_prompt: bool }`
 - `pub(crate) fn avatar_generation_prompt_id(name: &str) -> String`: lowercase alphanumeric or `-`, trimmed of `-`, prefixed with `"avatar-"`.
 - `pub(crate) fn avatar_generation_prompt(body: &Value) -> String`: `"Portrait avatar of {name}. {appearance}. Centered bust portrait, expressive face, clean background, high detail, polished character art."` (fallbacks `"Character"`, `"distinctive character portrait"`).
@@ -147,6 +153,7 @@ Submodule wiring & re-exports (MUST match exact paths & names):
 #### 5. `src-tauri/src/commands/storage/lorebook_images.rs`
 
 `pub(crate)` exports:
+
 - Constant: `LOREBOOK_IMAGE_PREFIX = "marinara-lorebook-image:"`
 - `pub(crate) fn update_lorebook_image(state: &AppState, lorebook_id: &str, body: Value) -> AppResult<Value>`: loads existing lorebook (`not_found("lorebooks/{lorebook_id} was not found")`), calls `persist_image_upload(state, "lorebooks/images", lorebook_id, &body, "image")`, patches `"lorebooks"` record with `{ imagePath: "marinara-lorebook-image:{percent_encode_component(filename)}", imageFilePath, imageFilename, imageUpdatedAt: now_iso() }`, removes previous image file & thumbnails, returns updated record.
 - `pub(crate) fn remove_lorebook_image_file(state: &AppState, record: &Value)`: removes managed thumbnails (`ManagedThumbnailKind::Lorebook`) if `imageFilename` present, then calls `remove_managed_record_file(state, "lorebooks/images", record, "imageFilePath", "imageFilename")`.
@@ -157,6 +164,7 @@ Submodule wiring & re-exports (MUST match exact paths & names):
 #### 6. `src-tauri/src/commands/storage/managed_thumbnails.rs`
 
 Constants & `pub(crate)` exports:
+
 - `MANAGED_THUMBNAIL_SIZES = &[64, 128, 256, 512]`
 - `#[derive(Clone, Copy)] pub(crate) enum ManagedThumbnailKind { Background, Gallery, Lorebook }`
   - `pub(crate) fn parse(value: &str) -> AppResult<Self>`: `"background" | "gallery" | "lorebook"`, else `AppError::not_found("Managed thumbnail type was not found")`.
@@ -176,6 +184,7 @@ Constants & `pub(crate)` exports:
 #### 7. `src-tauri/src/commands/storage/media_uploads.rs`
 
 Constants & `pub(crate)` exports:
+
 - `MAX_STORED_AVATAR_EDGE = 1024`, `INVALID_IMAGE_CODE = "invalid_image"`, `INVALID_IMAGE_MESSAGE = "That file isn't an image De-Koi can use. Pick a PNG, JPG, WEBP or GIF file."`.
 - `pub(crate) struct StoredManagedImage { pub(crate) asset_url: String, pub(crate) absolute_path: String, pub(crate) filename: String }`
 - `pub(crate) fn persist_image_upload(state, folder, id, body, field_name) -> AppResult<StoredManagedImage>`
