@@ -36,6 +36,9 @@ pub struct AssetService {
     root: PathBuf,
 }
 
+type ManifestEntries = (Vec<Value>, Map<String, Value>, HashSet<String>);
+type TransferPlan = (PathBuf, fs::Metadata, PathBuf, String);
+
 impl AssetService {
     pub fn new(root: impl Into<PathBuf>) -> AppResult<Self> {
         let root = root.into();
@@ -699,7 +702,7 @@ impl AssetService {
         path: &str,
         target_folder: &str,
         is_move: bool,
-    ) -> AppResult<(PathBuf, fs::Metadata, PathBuf, String)> {
+    ) -> AppResult<TransferPlan> {
         let source = self.absolute_path(path)?;
         let old_rel = relative_slash_path(&self.root, &source);
         if old_rel.is_empty() || source == self.root {
@@ -820,9 +823,7 @@ impl AssetService {
         Ok(items.into_iter().map(|(_, _, value)| value).collect())
     }
 
-    fn collect_manifest_entries(
-        &self,
-    ) -> AppResult<(Vec<Value>, Map<String, Value>, HashSet<String>)> {
+    fn collect_manifest_entries(&self) -> AppResult<ManifestEntries> {
         let mut by_category = Map::new();
         for category in MANAGED_GAME_ASSET_CATEGORIES {
             by_category.insert((*category).to_string(), Value::Array(Vec::new()));
@@ -1294,7 +1295,10 @@ fn unique_target_path(candidate: &Path, is_dir: bool) -> AppResult<PathBuf> {
 }
 
 fn strip_data_url_prefix(value: &str) -> &str {
-    if value.len() >= 5 && value[..5].eq_ignore_ascii_case("data:") {
+    if value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
         if let Some((_, payload)) = value.split_once(',') {
             return payload;
         }
@@ -1303,9 +1307,7 @@ fn strip_data_url_prefix(value: &str) -> &str {
 }
 
 fn is_generated_background_subcategory(subcategory: Option<&str>) -> bool {
-    subcategory
-        .map(|sub| sub.split(['/', '\\']).any(|segment| segment == "generated"))
-        .unwrap_or(false)
+    subcategory.is_some_and(|sub| sub.split(['/', '\\']).any(|segment| segment == "generated"))
 }
 
 fn resize_generated_background(bytes: &[u8], ext: &str) -> AppResult<Vec<u8>> {
