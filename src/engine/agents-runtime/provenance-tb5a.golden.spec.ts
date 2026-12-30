@@ -16,8 +16,14 @@ import { stripAvatarPathsReplacer } from "./strip-avatar-paths";
 function makeContext(overrides: Partial<AgentContext> = {}): AgentContext {
   return {
     chatId: "chat-1",
+    chatMode: "roleplay",
+    mainResponse: null,
+    gameState: null,
+    activatedLorebookEntries: null,
+    writableLorebookIds: null,
+    chatSummary: null,
     characters: [{ id: "char-1", name: "Aria", description: "Mage" }],
-    persona: { name: "Chai" },
+    persona: { name: "Chai", description: "" },
     recentMessages: [
       { role: "user", content: "<b>Hello</b>" },
       {

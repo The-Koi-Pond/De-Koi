@@ -99,3 +99,7 @@ This specification defines the exact behavioral, prompt-construction, batching, 
   - `executeGroup`: runs batchable agents via `executeAgentBatch` and individual agents via `executeKnowledgeRetrieval` / `executeKnowledgeRouter` / `executeAgent`; safely wraps `onResult` callbacks in try/catch; converts rejected groups into error `AgentResult`s per agent.
   - `preGenerate`: collects successful `"context_injection"` and `"director_event"` results with non-empty text into `AgentInjection[]` (preserving `agentName` from matching `ResolvedAgent`).
   - `postGenerate`: merges `mainResponse`, `options.signal ?? baseContext.signal`, `options.preGenInjections ?? preGenerationInjections`, `options.parallelResults ?? parallelPhaseResults`, and optional `agentTypeFilter`.
+
+## Export Hygiene Clarification
+
+- `src/engine/agents-runtime/debug.ts`: keep `AgentRuntimeDebugEntry` internal (not exported) to satisfy `knip`.
