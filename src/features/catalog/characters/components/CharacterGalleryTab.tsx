@@ -1,262 +1,290 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
+import { Download, Image as ImageIcon, Info, Trash2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
-import { Camera, Download, Trash2, Upload, X } from "lucide-react";
 
-import { ImageUploadDropzone } from "../../../../shared/components/ui/ImageUploadDropzone";
-import { CustomEmojiTagButton } from "../../../../shared/components/ui/CustomEmojiTagButton";
-import { HelpTooltip } from "../../../../shared/components/ui/HelpTooltip";
 import { galleryThumbnailPath, resolveManagedAssetThumbnailFileUrl } from "../../../../shared/api/local-file-api";
+import { CustomEmojiTagButton } from "../../../../shared/components/ui/CustomEmojiTagButton";
+import { ImageUploadDropzone } from "../../../../shared/components/ui/ImageUploadDropzone";
+import { useEscapeOverlay } from "../../../../shared/hooks/use-escape-overlay";
 import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
+import { toUserMessage } from "../../../../shared/lib/error-message";
+import { keepTabInside } from "../../../../shared/lib/focus-trap";
 import { describeGalleryUploadFailures } from "../../../../shared/lib/gallery-upload";
 import {
-  type CharacterGalleryImage,
   useCharacterGalleryImages,
   useDeleteCharacterGalleryImage,
   useTagCharacterGalleryImage,
   useUploadCharacterGalleryImage,
+  type CharacterGalleryImage,
 } from "../hooks/use-characters";
-import { toUserMessage } from "../../../../shared/lib/error-message";
+import { CharacterEditorSectionHeader } from "./CharacterEditorSectionHeader";
 
-export function CharacterGalleryTab({ characterId, characterName }: { characterId: string; characterName?: string }) {
-  const { data: images, isLoading } = useCharacterGalleryImages(characterId);
-  const upload = useUploadCharacterGalleryImage(characterId);
-  const remove = useDeleteCharacterGalleryImage(characterId);
-  const tag = useTagCharacterGalleryImage(characterId);
-  const [lightbox, setLightbox] = useState<CharacterGalleryImage | null>(null);
-  const lightboxDialogRef = useRef<HTMLDivElement>(null);
-  const lightboxCloseButtonRef = useRef<HTMLButtonElement>(null);
-  const lightboxPreviousFocusRef = useRef<HTMLElement | null>(null);
-  const closeLightbox = useCallback(() => setLightbox(null), []);
-
-  useEffect(() => {
-    if (!lightbox) return;
-    lightboxPreviousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    lightboxCloseButtonRef.current?.focus();
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        closeLightbox();
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const dialog = lightboxDialogRef.current;
-      if (!dialog) return;
-      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>("a[href], button:not([disabled])"));
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      const previousFocus = lightboxPreviousFocusRef.current;
-      lightboxPreviousFocusRef.current = null;
-      if (previousFocus?.isConnected) previousFocus.focus();
-    };
-  }, [closeLightbox, lightbox]);
-
-  const handleUpload = useCallback(
-    (files: File[]) => {
-      if (files.length === 0) return;
-      upload.mutate(files, {
-        onSuccess: ({ failures }) => {
-          if (failures.length > 0) {
-            toast.warning(`Some images didn't upload — ${describeGalleryUploadFailures(failures)} Try those again.`);
-          }
-        },
-        onError: (error) => {
-          toast.error(toUserMessage(error, { fallback: "Couldn't upload character gallery images. Try again." }));
-        },
-      });
-    },
-    [upload],
-  );
-
-  const handleDelete = useCallback(
-    async (image: CharacterGalleryImage) => {
-      if (
-        !(await showConfirmDialog({
-          title: "Delete Character Image",
-          message: "Delete this character gallery image?",
-          confirmLabel: "Delete",
-          tone: "destructive",
-        }))
-      ) {
-        return;
-      }
-      remove.mutate(image.id);
-      if (lightbox?.id === image.id) setLightbox(null);
-    },
-    [lightbox?.id, remove],
-  );
-
-  return (
-    <div className="space-y-6">
-      <div className="mb-4">
-        <h2 className="flex items-center gap-1.5 text-lg font-bold">
-          Character Gallery
-          <HelpTooltip text="Tag an image as a custom emoji or sticker with the tag button on its corner. Emojis must be ≤256×256px, stickers ≤512×512px — larger images flash red." />
-        </h2>
-        <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-          Keep reference art, alternate outfits, and other character images attached to this character even if chats get
-          deleted.
-        </p>
-      </div>
-
-      <ImageUploadDropzone
-        label="Upload Character Images"
-        pending={upload.isPending}
-        pendingLabel="Uploading…"
-        dragLabel="Drop character images to upload"
-        onFilesSelected={handleUpload}
-        icon={<Upload size="1rem" />}
-        className="w-full"
-      />
-
-      {isLoading ? (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="shimmer aspect-square rounded-xl" />
-          ))}
-        </div>
-      ) : images && images.length > 0 ? (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
-          {images.map((image) => (
-            <div
-              key={image.id}
-              className="group relative overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] transition-all hover:border-[var(--primary)]/30 hover:shadow-md"
-            >
-              <button
-                type="button"
-                className="block aspect-square w-full bg-[var(--secondary)]"
-                onClick={() => setLightbox(image)}
-              >
-                <CharacterGalleryThumbnail image={image} alt={image.prompt || characterName || "Character image"} />
-              </button>
-              <CustomEmojiTagButton image={image} onApply={(patch) => tag.mutate({ imageId: image.id, patch })} />
-              <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/75 via-black/25 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100 max-md:opacity-100">
-                <span className="max-w-[8rem] truncate text-[0.6875rem] font-medium text-white/85">
-                  {new Date(image.createdAt).toLocaleDateString()}
-                </span>
-                <div className="flex gap-1">
-                  <a
-                    href={image.url}
-                    download
-                    className="rounded-lg bg-white/15 p-1.5 text-white transition-colors hover:bg-white/25"
-                    title="Download"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <Download size="0.75rem" />
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(image)}
-                    className="rounded-lg bg-red-500/35 p-1.5 text-white transition-colors hover:bg-red-500/55"
-                    title="Delete"
-                  >
-                    <Trash2 size="0.75rem" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="flex flex-col items-center gap-3 rounded-xl border-2 border-dashed border-[var(--border)] py-12 text-center">
-          <Camera size="1.75rem" className="text-[var(--muted-foreground)]/40" />
-          <div>
-            <p className="text-sm font-medium text-[var(--muted-foreground)]">No character images yet</p>
-            <p className="mt-0.5 text-xs text-[var(--muted-foreground)]/60">
-              Upload images here to keep them tied to {characterName || "this character"} instead of a specific chat.
-            </p>
-          </div>
-        </div>
-      )}
-
-      <div className="rounded-xl bg-[var(--card)] p-4 ring-1 ring-[var(--border)]">
-        <h4 className="mb-1.5 text-xs font-semibold">How this differs from chat gallery</h4>
-        <ul className="space-y-1 text-[0.6875rem] text-[var(--muted-foreground)]">
-          <li>• These images belong to the character, so deleting a chat does not remove them.</li>
-          <li>• Use this for reference sheets, outfit variants, or imported ST-style character image packs.</li>
-          <li>• Chat gallery is still best for scene-specific illustrations and generated message attachments.</li>
-        </ul>
-      </div>
-
-      {lightbox && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightbox.prompt || characterName || "Character image preview"}
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 max-md:pt-[env(safe-area-inset-top)]"
-          onClick={closeLightbox}
-        >
-          <div
-            ref={lightboxDialogRef}
-            tabIndex={-1}
-            className="relative max-h-[90vh] max-w-[90vw] w-[min(90vw,90vh)]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <img
-              src={lightbox.url}
-              alt={lightbox.prompt || characterName || "Character image"}
-              className="max-h-[85vh] w-full rounded-lg object-contain shadow-2xl"
-            />
-            <div className="absolute right-2 top-2 flex gap-2">
-              <a
-                href={lightbox.url}
-                download
-                className="rounded-lg bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
-              >
-                <Download size="0.875rem" />
-              </a>
-              <button
-                ref={lightboxCloseButtonRef}
-                type="button"
-                onClick={closeLightbox}
-                className="rounded-lg bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
-              >
-                <X size="0.875rem" />
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+interface CharacterGalleryTabProps {
+  characterId: string | null | undefined;
+  characterName?: string;
 }
 
-function CharacterGalleryThumbnail({ image, alt }: { image: CharacterGalleryImage; alt: string }) {
-  const [src, setSrc] = useState<string | null>(null);
+function CharacterGalleryThumbnail({ image }: { image: CharacterGalleryImage }) {
+  const [src, setSrc] = useState<string>(image.url);
 
   useEffect(() => {
     let cancelled = false;
-    const path = galleryThumbnailPath(image.filename, image.filePath);
-    setSrc(null);
-    resolveManagedAssetThumbnailFileUrl("gallery", path, 256)
-      .then((url) => {
-        if (!cancelled) setSrc(url || image.url);
+    setSrc(image.url);
+
+    const thumbPath = galleryThumbnailPath(image.filename, image.filePath);
+    if (!thumbPath) return;
+
+    void resolveManagedAssetThumbnailFileUrl("gallery", thumbPath, 256)
+      .then((resolved) => {
+        if (!cancelled && resolved) {
+          setSrc(resolved);
+        }
       })
       .catch(() => {
-        if (!cancelled) setSrc(image.url);
+        // Keep image.url fallback.
       });
+
     return () => {
       cancelled = true;
     };
   }, [image.filePath, image.filename, image.url]);
 
-  if (!src) return <div className="h-full w-full bg-[var(--secondary)]" aria-hidden="true" />;
-  return <img src={src} alt={alt} className="h-full w-full object-cover" loading="lazy" />;
+  return (
+    <img
+      src={src}
+      alt={image.prompt || image.filename || "Character gallery image"}
+      loading="lazy"
+      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+    />
+  );
+}
+
+function CharacterGalleryLightbox({ image, onClose }: { image: CharacterGalleryImage; onClose: () => void }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEscapeOverlay(() => {
+    onClose();
+    return true;
+  }, true);
+
+  useEffect(() => {
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
+
+    return () => {
+      const previous = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (previous?.isConnected) {
+        previous.focus();
+      }
+    };
+  }, []);
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    keepTabInside(event, dialogRef.current);
+  };
+
+  return createPortal(
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Character image preview"
+      onKeyDown={handleKeyDown}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]"
+    >
+      <div
+        onClick={(event) => event.stopPropagation()}
+        className="relative flex max-h-[90dvh] max-w-[92vw] flex-col items-center gap-3"
+      >
+        <div className="flex w-full items-center justify-end gap-2">
+          <a
+            href={image.url}
+            download={image.filename || `character-image-${image.id}.png`}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            title="Download image"
+          >
+            <Download size="0.875rem" aria-hidden="true" />
+            <span>Download</span>
+          </a>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            onClick={onClose}
+            aria-label="Close image preview"
+            title="Close"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-white transition-colors hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          >
+            <X size="1rem" aria-hidden="true" />
+          </button>
+        </div>
+
+        <img
+          src={image.url}
+          alt={image.prompt || image.filename || "Character gallery image"}
+          className="max-h-[calc(90dvh-4rem)] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+        />
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export function CharacterGalleryTab({ characterId, characterName }: CharacterGalleryTabProps) {
+  const normalizedId = characterId?.trim() || "";
+  const { data: images = [], isLoading } = useCharacterGalleryImages(normalizedId || null);
+  const upload = useUploadCharacterGalleryImage(normalizedId);
+  const remove = useDeleteCharacterGalleryImage(normalizedId);
+  const tag = useTagCharacterGalleryImage(normalizedId);
+
+  const [lightboxImage, setLightboxImage] = useState<CharacterGalleryImage | null>(null);
+
+  const handleFilesSelected = (files: File[]) => {
+    if (!normalizedId) return;
+    upload.mutate(files, {
+      onSuccess: ({ failures }) => {
+        if (failures.length > 0) {
+          toast.warning(describeGalleryUploadFailures(failures));
+        }
+      },
+      onError: (error) => {
+        toast.error(toUserMessage(error, { fallback: "Couldn't upload character images. Try again." }));
+      },
+    });
+  };
+
+  const handleDeleteImage = async (image: CharacterGalleryImage) => {
+    const confirmed = await showConfirmDialog({
+      title: "Delete Character Image",
+      message: "Are you sure you want to delete this character image? This cannot be undone.",
+      confirmLabel: "Delete",
+      tone: "destructive",
+    });
+    if (!confirmed) return;
+
+    remove.mutate(image.id, {
+      onSuccess: () => {
+        setLightboxImage((current) => (current?.id === image.id ? null : current));
+      },
+      onError: (error) => {
+        toast.error(toUserMessage(error, { fallback: "Couldn't delete character image. Try again." }));
+      },
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <CharacterEditorSectionHeader
+        title="Gallery"
+        subtitle="Store reference art, outfits, selfies, or custom emoji and stickers attached to this character."
+      />
+
+      {!normalizedId ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-xs text-[var(--muted-foreground)]">
+          Save this character before uploading gallery images.
+        </p>
+      ) : (
+        <>
+          <ImageUploadDropzone
+            label="Upload Character Images"
+            pending={upload.isPending}
+            pendingLabel="Uploading…"
+            dragLabel="Drop character images to upload"
+            icon={<Upload size="1rem" aria-hidden="true" />}
+            onFilesSelected={handleFilesSelected}
+            className="w-full"
+          />
+
+          {isLoading ? (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+              {Array.from({ length: 4 }).map((_, index) => (
+                <div key={index} className="shimmer aspect-square rounded-xl" />
+              ))}
+            </div>
+          ) : images.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 rounded-xl border-2 border-dashed border-[var(--border)] px-4 py-10 text-center">
+              <ImageIcon size="1.5rem" className="text-[var(--muted-foreground)]/60" aria-hidden="true" />
+              <p className="text-xs font-medium text-[var(--foreground)]">No character images yet</p>
+              <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
+                Upload reference art, outfits, or custom emoji for {characterName || "this character"}.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+              {images.map((image) => {
+                const createdDate = image.createdAt ? new Date(image.createdAt).toLocaleDateString() : "";
+                return (
+                  <div
+                    key={image.id}
+                    className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--secondary)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setLightboxImage(image)}
+                      aria-label={`View ${image.filename || "character image"}`}
+                      className="block h-full w-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
+                    >
+                      <CharacterGalleryThumbnail image={image} />
+                    </button>
+
+                    <CustomEmojiTagButton image={image} onApply={(patch) => tag.mutate({ imageId: image.id, patch })} />
+
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pb-1.5 pt-5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100">
+                      <span className="truncate text-[0.625rem] text-white/85">{createdDate}</span>
+                      <div className="pointer-events-auto flex shrink-0 items-center gap-1">
+                        <a
+                          href={image.url}
+                          download={image.filename || `character-image-${image.id}.png`}
+                          onClick={(event) => event.stopPropagation()}
+                          title="Download image"
+                          aria-label="Download image"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white transition-colors hover:bg-black/80"
+                        >
+                          <Download size="0.75rem" aria-hidden="true" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleDeleteImage(image);
+                          }}
+                          title="Delete image"
+                          aria-label="Delete image"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white transition-colors hover:bg-[var(--destructive)]"
+                        >
+                          <Trash2 size="0.75rem" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-start gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/40 p-3.5 text-xs text-[var(--muted-foreground)]">
+            <Info size="0.9375rem" className="mt-0.5 shrink-0 text-[var(--primary)]" aria-hidden="true" />
+            <div className="space-y-1">
+              <h3 className="font-semibold text-[var(--foreground)]">How this differs from chat gallery</h3>
+              <p className="leading-relaxed">
+                Images saved here belong to {characterName || "this character"} across every chat—great for reference
+                sheets, alternate avatars, and custom emoji or stickers. Images generated or uploaded inside a chat stay
+                in that chat&apos;s own gallery.
+              </p>
+            </div>
+          </div>
+        </>
+      )}
+
+      {lightboxImage && <CharacterGalleryLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />}
+    </div>
+  );
 }

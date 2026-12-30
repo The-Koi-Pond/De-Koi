@@ -1,25 +1,52 @@
-import { useRef, type ChangeEvent } from "react";
+import { useMemo, useRef, type ChangeEvent, type KeyboardEvent } from "react";
 import {
   ArrowLeft,
   Camera,
   Copy,
+  Download,
   Hash,
-  ImageOff,
   Loader2,
   MessageCircle,
   Save,
   Star,
-  StarOff,
   Trash2,
   User,
   UserPlus,
   Wand2,
+  X,
 } from "lucide-react";
 
 import type { CharacterData } from "../../../../engine/contracts/types/character";
-import { cn } from "../../../../shared/lib/utils";
 import { AvatarImage } from "../../../../shared/components/ui/AvatarImage";
+import { cn } from "../../../../shared/lib/utils";
 import { estimateCharacterCardTokens, formatEstimatedTokens } from "../lib/character-token-count";
+
+interface CharacterEditorHeaderProps {
+  characterId: string | null;
+  formData: CharacterData;
+  characterComment: string;
+  avatarPreview: string | null;
+  avatarUploading: boolean;
+  dirty: boolean;
+  imageGenerationAvailable: boolean;
+  isImportingPersona: boolean;
+  isStartingChat: boolean;
+  refreshingDerivedArtifact?: boolean;
+  saving: boolean;
+  onAvatarUpload: (event: ChangeEvent<HTMLInputElement>) => void;
+  onBack: () => void;
+  onCommentChange: (value: string) => void;
+  onDelete: () => void;
+  onDuplicate: () => void;
+  onExport: () => void;
+  onGenerateAvatar: () => void;
+  onImportAsPersona: () => void;
+  onNameChange: (value: string) => void;
+  onRemoveAvatar: () => void;
+  onSave: () => void;
+  onStartChat: () => void;
+  onToggleFavorite: () => void;
+}
 
 export function CharacterEditorHeader({
   characterId,
@@ -31,7 +58,7 @@ export function CharacterEditorHeader({
   imageGenerationAvailable,
   isImportingPersona,
   isStartingChat,
-  refreshingDerivedArtifact,
+  refreshingDerivedArtifact = false,
   saving,
   onAvatarUpload,
   onBack,
@@ -46,220 +73,252 @@ export function CharacterEditorHeader({
   onSave,
   onStartChat,
   onToggleFavorite,
-}: {
-  characterId: string | null;
-  formData: CharacterData;
-  characterComment: string;
-  avatarPreview: string | null;
-  avatarUploading: boolean;
-  dirty: boolean;
-  imageGenerationAvailable: boolean;
-  isImportingPersona: boolean;
-  isStartingChat: boolean;
-  refreshingDerivedArtifact: boolean;
-  saving: boolean;
-  onAvatarUpload: (event: ChangeEvent<HTMLInputElement>) => void;
-  onBack: () => void;
-  onCommentChange: (comment: string) => void;
-  onDelete: () => void;
-  onDuplicate: () => void;
-  onExport: () => void;
-  onGenerateAvatar: () => void;
-  onImportAsPersona: () => void;
-  onNameChange: (name: string) => void;
-  onRemoveAvatar: () => void;
-  onSave: () => void | Promise<unknown>;
-  onStartChat: () => void;
-  onToggleFavorite: () => void;
-}) {
+}: CharacterEditorHeaderProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const saveDisabled = !dirty || saving || avatarUploading;
-  const tokenEstimate = estimateCharacterCardTokens(formData);
-  const headerActionButtonClass =
-    "rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] max-md:rounded-lg max-md:p-1.5";
+  const isFavorite = formData.extensions.fav === true;
+  const creatorLabel = formData.creator.trim() ? `by ${formData.creator.trim()}` : "No creator";
+  const versionLabel = formData.character_version.trim()
+    ? `v${formData.character_version.trim().replace(/^v/i, "")}`
+    : "v1.0";
+  const estimatedTokens = useMemo(() => estimateCharacterCardTokens(formData), [formData]);
 
-  const headerActions = (
-    <>
-      <button
-        type="button"
-        onClick={onStartChat}
-        disabled={!characterId || isStartingChat}
-        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-all hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60 max-md:rounded-lg max-md:px-2.5 max-md:py-1.5"
-        title="Start new chat"
-      >
-        <MessageCircle size="1rem" />
-        <span className="max-sm:hidden">Start Chat</span>
-      </button>
+  const handleAvatarBoxKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (!avatarUploading) fileInputRef.current?.click();
+    }
+  };
 
-      <button
-        type="button"
-        onClick={onToggleFavorite}
-        className={cn(
-          "rounded-xl p-2 transition-all max-md:rounded-lg max-md:p-1.5",
-          formData.extensions.fav ? "text-yellow-400" : "text-[var(--muted-foreground)] hover:text-yellow-400",
-        )}
-        title={formData.extensions.fav ? "Remove from favorites" : "Add to favorites"}
-      >
-        {formData.extensions.fav ? <Star size="1rem" fill="currentColor" /> : <StarOff size="1rem" />}
-      </button>
-
-      <button type="button" onClick={onExport} className={headerActionButtonClass} title="Export character">
-        <svg width="1rem" height="1rem" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path
-            d="M10 13V3m0 0l-4 4m4-4l4 4"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-          <rect x="3" y="15" width="14" height="2" rx="1" fill="currentColor" />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        onClick={onImportAsPersona}
-        disabled={isImportingPersona}
-        className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-emerald-500/10 hover:text-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 max-md:rounded-lg max-md:p-1.5"
-        title="Import character as persona"
-      >
-        {isImportingPersona ? <Loader2 size="1rem" className="animate-spin" /> : <UserPlus size="1rem" />}
-      </button>
-
-      <button
-        type="button"
-        onClick={onDuplicate}
-        className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-sky-400/10 hover:text-sky-400 max-md:rounded-lg max-md:p-1.5"
-        title="Duplicate character"
-      >
-        <Copy size="1rem" />
-      </button>
-
-      <button
-        type="button"
-        onClick={onDelete}
-        className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)] max-md:rounded-lg max-md:p-1.5"
-        title="Delete character"
-      >
-        <Trash2 size="1rem" />
-      </button>
-    </>
-  );
-
-  const saveButton = (
-    <button
-      type="button"
-      onClick={() => void onSave()}
-      disabled={saveDisabled}
-      className={cn(
-        "flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium transition-all max-md:rounded-lg max-md:px-3 max-md:py-1.5",
-        !saveDisabled
-          ? "bg-gradient-to-r from-pink-400 to-purple-500 text-white shadow-md shadow-pink-500/20 hover:shadow-lg active:scale-[0.98]"
-          : "bg-[var(--secondary)] text-[var(--muted-foreground)] cursor-not-allowed",
-      )}
-    >
-      <Save size="0.8125rem" />
-      <span>{avatarUploading ? "Updating…" : saving ? "Saving…" : "Save"}</span>
-    </button>
-  );
+  const saveLabel = avatarUploading ? "Updating…" : saving ? "Saving…" : "Save";
 
   return (
-    <div className="flex min-h-12 flex-shrink-0 flex-wrap items-center gap-3 border-b border-[var(--border)] bg-[var(--card)] px-4 py-0 max-md:gap-2 max-md:px-3">
-      {/* Keep room for the avatar and name so narrow panes wrap the actions instead of overlapping them. */}
-      <div className="flex min-w-[min(100%,14rem)] flex-1 items-center gap-3 max-md:min-w-full">
-        <button
-          type="button"
-          onClick={onBack}
-          className="rounded-xl p-2 transition-all hover:bg-[var(--accent)] active:scale-95 max-md:rounded-lg max-md:p-1.5"
-          title="Back"
-        >
-          <ArrowLeft size="1.125rem" />
-        </button>
+    <div className="shrink-0 border-b border-[var(--border)] bg-[var(--card)]/70 backdrop-blur-md">
+      <div className="flex flex-col gap-2.5 px-4 py-3 md:flex-row md:items-center md:justify-between md:px-6">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            title="Back"
+            aria-label="Back"
+          >
+            <ArrowLeft size="1.125rem" aria-hidden="true" />
+          </button>
 
-        <div
-          className="group relative flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br from-pink-400 to-rose-500 shadow-md shadow-pink-500/20 outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/45 max-md:h-10 max-md:w-10"
-          role="button"
-          tabIndex={0}
-          aria-label="Upload avatar"
-          onClick={() => fileInputRef.current?.click()}
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            fileInputRef.current?.click();
-          }}
-        >
-          {avatarPreview ? (
-            <AvatarImage src={avatarPreview} alt={formData.name} crop={formData.extensions.avatarCrop} />
-          ) : (
-            <User size="1.375rem" className="text-white" />
-          )}
-          <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
-            <Camera size="1rem" className="text-white" />
-          </div>
-          {imageGenerationAvailable && (
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                onGenerateAvatar();
+          <div className="relative shrink-0">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={onAvatarUpload}
+              disabled={avatarUploading}
+            />
+            <div
+              role="button"
+              tabIndex={0}
+              aria-label="Upload avatar"
+              aria-disabled={avatarUploading}
+              title="Upload avatar"
+              onClick={() => {
+                if (!avatarUploading) fileInputRef.current?.click();
               }}
-              className="absolute right-0.5 top-0.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--card)]/95 text-[var(--primary)] opacity-0 shadow-md ring-1 ring-[var(--border)] transition-opacity hover:bg-[var(--card)] group-hover:opacity-100 max-md:opacity-100"
-              title="Generate avatar"
+              onKeyDown={handleAvatarBoxKeyDown}
+              className={cn(
+                "group relative flex h-12 w-12 cursor-pointer items-center justify-center overflow-hidden rounded-2xl bg-[var(--secondary)] ring-2 ring-[var(--primary)]/25 transition-all hover:ring-[var(--primary)]/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]",
+                avatarUploading && "cursor-wait opacity-70",
+              )}
             >
-              <Wand2 size="0.75rem" />
-            </button>
-          )}
-          {avatarPreview && (
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                onRemoveAvatar();
-              }}
-              disabled={avatarUploading || saving}
-              className="absolute bottom-0.5 right-0.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--card)]/95 text-[var(--destructive)] opacity-0 shadow-md ring-1 ring-[var(--border)] transition-opacity hover:bg-[var(--card)] disabled:cursor-not-allowed disabled:opacity-50 group-hover:opacity-100 max-md:opacity-100"
-              title="Remove avatar"
-            >
-              <ImageOff size="0.75rem" />
-            </button>
-          )}
-          <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={onAvatarUpload} />
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <input
-            value={formData.name}
-            onChange={(event) => onNameChange(event.target.value)}
-            className="w-full bg-transparent text-lg font-bold outline-none"
-            placeholder="Character name"
-          />
-          <input
-            value={characterComment}
-            onChange={(event) => onCommentChange(event.target.value)}
-            className="w-full bg-transparent text-xs text-[var(--muted-foreground)] outline-none"
-            placeholder="Title / comment (e.g. 'Modern AU version')"
-          />
-          <p className="truncate text-[0.625rem] text-[var(--muted-foreground)]">
-            {formData.creator ? `by ${formData.creator}` : "No creator"} · v{formData.character_version || "1.0"} ·{" "}
-            <Hash size="0.625rem" className="inline align-[-0.1em]" /> {formatEstimatedTokens(tokenEstimate)}
-            {refreshingDerivedArtifact && (
-              <span role="status" className="ml-2 inline-flex items-center gap-1" aria-live="polite">
-                <Loader2 size="0.625rem" className="animate-spin" />
-                Refreshing behavior profile
+              {avatarPreview ? (
+                <AvatarImage
+                  src={avatarPreview}
+                  alt={formData.name || "Character avatar"}
+                  crop={formData.extensions.avatarCrop}
+                  className="h-full w-full"
+                />
+              ) : (
+                <User size="1.25rem" className="text-[var(--muted-foreground)]" aria-hidden="true" />
+              )}
+              <span className="absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover:opacity-100">
+                {avatarUploading ? (
+                  <Loader2 size="1rem" className="animate-spin text-white" aria-hidden="true" />
+                ) : (
+                  <Camera size="1rem" className="text-white" aria-hidden="true" />
+                )}
               </span>
+            </div>
+
+            {imageGenerationAvailable && (
+              <button
+                type="button"
+                onClick={onGenerateAvatar}
+                disabled={avatarUploading}
+                className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--primary)] shadow-sm transition-colors hover:bg-[var(--primary)]/15 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Generate avatar"
+                aria-label="Generate avatar"
+              >
+                <Wand2 size="0.75rem" aria-hidden="true" />
+              </button>
             )}
-          </p>
+
+            {avatarPreview && (
+              <button
+                type="button"
+                onClick={onRemoveAvatar}
+                disabled={avatarUploading}
+                className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] shadow-sm transition-colors hover:border-red-500/40 hover:bg-red-500/15 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Remove avatar"
+                aria-label="Remove avatar"
+              >
+                <X size="0.6875rem" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <input
+              type="text"
+              value={formData.name}
+              onChange={(event) => onNameChange(event.target.value)}
+              placeholder="Character name"
+              aria-label="Character name"
+              className="w-full truncate rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-base font-bold text-[var(--foreground)] outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 hover:border-[var(--border)] focus:border-[var(--primary)]/40 focus:bg-[var(--secondary)]/60"
+            />
+            <input
+              type="text"
+              value={characterComment}
+              onChange={(event) => onCommentChange(event.target.value)}
+              placeholder="Title or short note (e.g. 'Modern AU')"
+              aria-label="Character title or comment"
+              className="w-full truncate rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-xs text-[var(--muted-foreground)] outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 hover:border-[var(--border)] focus:border-[var(--primary)]/40 focus:bg-[var(--secondary)]/60 focus:text-[var(--foreground)]"
+            />
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+              <span className="truncate">{creatorLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span>{versionLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span
+                className="inline-flex items-center gap-0.5"
+                title="Estimated from character card text fields; actual tokenizer counts vary by model."
+              >
+                <Hash size="0.6875rem" aria-hidden="true" />
+                {formatEstimatedTokens(estimatedTokens)}
+              </span>
+              {refreshingDerivedArtifact && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex items-center gap-1 text-[0.6875rem] text-purple-300"
+                  >
+                    Refreshing behavior profile
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
         </div>
-      </div>
 
-      <div className="hidden items-center gap-1 md:flex">{headerActions}</div>
-      <div className="hidden md:block">{saveButton}</div>
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+          <button
+            type="button"
+            onClick={onStartChat}
+            disabled={!characterId || isStartingChat || avatarUploading}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)]/15 px-3 py-2 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/25 disabled:cursor-not-allowed disabled:opacity-50"
+            title="Start Chat"
+          >
+            {isStartingChat ? (
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <MessageCircle size="0.875rem" aria-hidden="true" />
+            )}
+            <span>Start Chat</span>
+          </button>
 
-      {/* Phones: the actions and Save share one row under the name. */}
-      <div className="flex w-full items-center justify-end gap-1 md:hidden">
-        {headerActions}
-        <div className="ml-1">{saveButton}</div>
+          <button
+            type="button"
+            onClick={onToggleFavorite}
+            aria-pressed={isFavorite}
+            aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"}
+            title={isFavorite ? "Remove from favorites" : "Add to favorites"}
+            className={cn(
+              "inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-colors",
+              isFavorite
+                ? "border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                : "border-[var(--border)] bg-[var(--secondary)]/60 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+            )}
+          >
+            <Star size="0.875rem" className={isFavorite ? "fill-current" : undefined} aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onExport}
+            disabled={!characterId}
+            title="Export character"
+            aria-label="Export character"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Download size="0.875rem" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onImportAsPersona}
+            disabled={!characterId || isImportingPersona || avatarUploading}
+            title="Import character as persona"
+            aria-label="Import character as persona"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isImportingPersona ? (
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <UserPlus size="0.875rem" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onDuplicate}
+            disabled={!characterId}
+            title="Duplicate character"
+            aria-label="Duplicate character"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Copy size="0.875rem" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onDelete}
+            disabled={!characterId}
+            title="Delete character"
+            aria-label="Delete character"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 text-[var(--muted-foreground)] transition-colors hover:border-red-500/30 hover:bg-red-500/15 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Trash2 size="0.875rem" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onSave}
+            disabled={!dirty || saving || avatarUploading}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition-all",
+              dirty && !saving && !avatarUploading
+                ? "bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm hover:opacity-90 active:scale-[0.98]"
+                : "cursor-not-allowed bg-[var(--secondary)] text-[var(--muted-foreground)]/60",
+            )}
+          >
+            {saving || avatarUploading ? (
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Save size="0.875rem" aria-hidden="true" />
+            )}
+            <span>{saveLabel}</span>
+          </button>
+        </div>
       </div>
     </div>
   );

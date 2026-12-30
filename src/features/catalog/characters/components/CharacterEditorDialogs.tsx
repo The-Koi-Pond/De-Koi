@@ -1,45 +1,61 @@
 import { useEffect, useState } from "react";
-import type { CharacterData } from "../../../../engine/contracts/types/character";
+
 import { exportApi } from "../../../../shared/api/export-api";
 import { AvatarGenerationModal } from "../../../../shared/components/ui/AvatarGenerationModal";
 import { ExportFormatDialog, type ExportFormatChoice } from "../../../../shared/components/ui/ExportFormatDialog";
 import type { ImageGenerationConnectionOption } from "../../../../shared/types/image-generation";
 import { toastExportError, triggerDownloadWithToast } from "../../../shared/lib/export-feedback";
 
-type CharacterEditorDialogsProps = {
+interface CharacterEditorDialogsProps {
   characterId: string | null;
-  formData: CharacterData;
+  characterName: string;
+  defaultAppearance?: string;
   avatarPreview: string | null;
   imageConnections: ImageGenerationConnectionOption[];
   exportDialogOpen: boolean;
-  avatarGeneratorOpen: boolean;
   onCloseExportDialog: () => void;
-  onCloseAvatarGenerator: () => void;
-  onUseGeneratedAvatar: (avatar: string) => void;
-};
+  avatarGenOpen: boolean;
+  onCloseAvatarGen: () => void;
+  onUseGeneratedAvatar: (avatarDataUrl: string) => Promise<void> | void;
+}
 
 export function CharacterEditorDialogs({
   characterId,
-  formData,
+  characterName,
+  defaultAppearance,
   avatarPreview,
   imageConnections,
   exportDialogOpen,
-  avatarGeneratorOpen,
   onCloseExportDialog,
-  onCloseAvatarGenerator,
+  avatarGenOpen,
+  onCloseAvatarGen,
   onUseGeneratedAvatar,
 }: CharacterEditorDialogsProps) {
   const [includeMemories, setIncludeMemories] = useState(false);
+
   useEffect(() => {
-    if (exportDialogOpen) setIncludeMemories(false);
+    setIncludeMemories(false);
   }, [exportDialogOpen]);
 
-  const closeExportDialog = () => {
+  const handleExport = async (format: ExportFormatChoice) => {
+    const exportMemories = includeMemories;
     setIncludeMemories(false);
     onCloseExportDialog();
-  };
-  const handleExportError = (error: unknown) => {
-    toastExportError(error, "Couldn't export the character. Try again.");
+    if (!characterId) return;
+
+    try {
+      const payload =
+        format === "compatible-png"
+          ? await exportApi.characterPng(characterId)
+          : await exportApi.character(
+              characterId,
+              format,
+              format === "native" ? { includeMemories: exportMemories } : undefined,
+            );
+      triggerDownloadWithToast(payload, "Character exported.");
+    } catch (error) {
+      toastExportError(error, "Couldn't export character. Try again.");
+    }
   };
 
   return (
@@ -48,10 +64,13 @@ export function CharacterEditorDialogs({
         open={exportDialogOpen}
         title="Export Character"
         description="Native keeps De-Koi metadata. The other formats work in SillyTavern, Chub, RisuAI, and similar apps."
-        compatibleDescription="Exports direct Chara Card V2 JSON without the native wrapper."
+        compatibleDescription="Exports a direct Chara Card V2 JSON file without the native wrapper."
         showPngOption
         showCardV3Options
-        onClose={closeExportDialog}
+        onClose={() => {
+          setIncludeMemories(false);
+          onCloseExportDialog();
+        }}
         option={{
           checked: includeMemories,
           label: "Include character memories",
@@ -59,32 +78,17 @@ export function CharacterEditorDialogs({
             "Only De-Koi Native exports can include memories. Source chat and message IDs are never exported.",
           onCheckedChange: setIncludeMemories,
         }}
-        onSelect={(format: ExportFormatChoice) => {
-          if (!characterId) return;
-          closeExportDialog();
-          if (format === "compatible-png") {
-            void exportApi
-              .characterPng(characterId)
-              .then((payload) => triggerDownloadWithToast(payload, "Character PNG exported."))
-              .catch(handleExportError);
-          } else {
-            void exportApi
-              .character(characterId, format, format === "native" ? { includeMemories } : undefined)
-              .then((payload) => triggerDownloadWithToast(payload, "Character exported."))
-              .catch(handleExportError);
-          }
-        }}
+        onSelect={(format) => void handleExport(format)}
       />
+
       <AvatarGenerationModal
-        open={avatarGeneratorOpen}
+        open={avatarGenOpen}
         title="Generate Character Avatar"
-        entityName={formData.name}
-        defaultAppearance={
-          ((formData.extensions.appearance as string | undefined) || formData.description || formData.personality) ?? ""
-        }
+        entityName={characterName}
+        defaultAppearance={defaultAppearance}
         defaultAvatarUrl={avatarPreview}
         imageConnections={imageConnections}
-        onClose={onCloseAvatarGenerator}
+        onClose={onCloseAvatarGen}
         onUseAvatar={onUseGeneratedAvatar}
       />
     </>
