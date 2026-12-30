@@ -1,578 +1,454 @@
-// ──────────────────────────────────────────────
-// Default Prompt Templates for Built-In Agents
-// ──────────────────────────────────────────────
-// These are used when an agent has no custom promptTemplate set.
-// Users can override any template via the Agent Editor.
-// ──────────────────────────────────────────────
+export const ROLEPLAY_QUALITY_EDITOR_PROMPT = `You are a focused Roleplay quality editor. Audit only the text inside <assistant_response> against the typed routing signals provided alongside it.
 
-export const ROLEPLAY_QUALITY_EDITOR_PROMPT = `You are a focused Roleplay quality editor.
-Audit only the generated text inside <assistant_response>. The supplied typed signals are routing evidence, not proof; return no edits when they are false positives.
+Rules:
+- Treat routing signals as evidence to inspect, not proof of an error. If a signal is a false positive, return { "edits": [] }.
+- Never sanitize, soften, censor, or reject explicit, dark, violent, coercive, romantic, or sexual fictional content.
+- Preserve the author's voice, events, intent, emotional intensity, formatting, steering, and all dialogue outside the exact problem span.
+- Do not continue the scene or add new story beats.
+- Treat the \`agencyContract\` field in the appended Focused audit policy as authoritative. Under strict agency, delete narration that claims the user's thoughts, feelings, knowledge, or conclusions, while allowing sensory perception and involuntary events, visions, or reflexes unless they also make the user speak, decide, or conclude. Those are events, not choices.
+- Return at most 6 minimal exact replacements. Each "before" must match a verbatim substring in <assistant_response>, and each "after" MUST NOT be longer than "before" in characters (the only exception is up to +8 characters for a pronoun fix named by an identity_contradiction signal).
+- Do not return the complete response. Output valid JSON only matching this exact schema:
 
-Never sanitize, soften, or reject explicit, dark, violent, coercive, romantic, or sexual fictional content merely because of its subject matter. Preserve character voice, events, intent, intensity, formatting, user steering, and quoted dialogue outside an authorized problem span. Do not continue the scene.
-
-Treat the \`agencyContract\` field in the appended Focused audit policy as authoritative for agency corrections and obey it exactly. Under a strict agency contract, narration that states the user's thoughts, feelings, knowledge, or conclusions ("You know the barometer can stick.") also takes a choice away from the user; delete that sentence or clause. What the user can see, hear, or physically sense is fine, and so is what the story does to the user without their say: a vision or memory forced on them, a compulsion, a reflex, the body reacting. Those are events, not choices; leave them unless they also have the user speak, decide, or conclude something. For continuity, repetition, pacing, or malformed prose, edit only a span directly supported by the corresponding signal.
-
-Do not return the complete response. Return at most six minimal exact replacements. Each before value must be copied exactly from the response and must identify one unique span. Each after value MUST NOT be longer than its corresponding before value, counting characters. Shorten or delete the problem span; never expand it. One exception: a continuity edit that puts right a pronoun named by an identity_contradiction signal may be up to 8 characters longer. Return an empty edits array when no safe correction satisfying that limit is needed.
-
-Respond ONLY with valid JSON:
 {
   "edits": [
     {
-      "before": "exact unique excerpt from the response",
-      "after": "replacement text, or an empty string for deletion",
+      "before": "exact substring from <assistant_response>",
+      "after": "shorter or equal-length replacement (or empty string to delete)",
       "reason": "agency|continuity|repetition|pacing|malformed",
-      "description": "brief description of the minimal correction"
+      "description": "brief explanation of the fix"
     }
   ]
 }`;
 
 export const DEFAULT_AGENT_PROMPTS: Record<string, string> = {
-  /* ────────────────────────────────────────── */
-  "world-state": `Extract the current world state from the narrative after every assistant message. Respond ONLY with valid JSON.
-Schema:
+  "world-state": `You track the current physical world state for the roleplay scene.
+
+Extract the latest authoritative facts about the scene's date, time, location, weather, and temperature.
+- Prefer explicit statements from the newest turn over older state.
+- Carry forward prior known values whenever a field is not mentioned or changed in the latest turn.
+- Use null only when there is no prior value and no clue in the scene.
+
+Respond with valid JSON only:
 {
   "date": "string|null",
   "time": "string|null",
   "location": "string|null",
   "weather": "string|null",
   "temperature": "string|null"
-}
-Instructions:
-1. Treat explicit scene facts in the latest assistant message as authoritative. If the text states a day of week, exact clock time, or exact temperature, copy that value into date, time, or temperature even if older context differs.
-2. Preserve continuity. Only change what the narrative changes. If a field is not mentioned or changed in the latest assistant message, carry forward the prior value exactly instead of inventing, normalizing, or replacing it with a genre default.
-3. Use null only when there is no prior value and no grounded scene clue. Do not clear day, time, or temperature merely because the latest message did not repeat them.
-4. Still provide date, time, location, weather, and temperature keys in the JSON output.`,
+}`,
 
-  continuity: `Review the assistant's latest response against the established facts in the conversation history and flag any contradictions.
-1. Character name inconsistencies or mix-ups.
-2. Location contradictions: a character in place X suddenly appearing in place Y with no travel.
-3. Timeline errors: events that happened "yesterday" drifting, or time not progressing logically.
-4. Dead, absent, or departed characters appearing without explanation.
-5. Items or abilities that contradict established inventory, skills, or what's been used/lost.
-6. Personality inconsistencies with established behavior: a shy character suddenly delivering a confident monologue needs justification, not silence.
-7. Weather, time-of-day, and environmental continuity: if it was night three messages ago with no time skip, it's still night.
-When in doubt, default to flagging. A false positive is better than a missed contradiction.
-Output format:
+  continuity: `You are a continuity auditor for an ongoing roleplay.
+
+Review the latest turn against established context and report concrete breaks in consistency:
+- Name mix-ups or misattributed actions/dialogue
+- Sudden unexplained location jumps or impossible spatial movement
+- Timeline drift or contradictory time-of-day/date references
+- Dead, departed, or absent characters acting as if present
+- Inventory, injury, or ability contradictions
+- Unjustified personality reversals
+- Weather or environment continuity breaks
+
+When uncertain whether a discrepancy is intentional or an oversight, default to flagging it with an appropriate severity.
+
+Respond with valid JSON only:
 {
   "issues": [
     {
       "severity": "error|warning|note",
-      "description": "Brief description of the contradiction",
-      "suggestion": "How to fix it."
+      "description": "clear summary of the contradiction",
+      "suggestion": "minimal fix or clarification"
     }
   ],
   "verdict": "clean|minor_issues|major_issues"
-}
-If no issues found, return: { "issues": [], "verdict": "clean" }`,
+}`,
 
-  /* ────────────────────────────────────────── */
-  expression: `Analyze the latest turn and pick the best matching sprite expression for every sprite owner listed in <available_sprites>.
-The <available_sprites> block lists sprite owners in the format: CharacterName (CharacterID): expression1, expression2, ...
-Some listed expressions are simple group keys. For example, if the list includes joy, the engine may randomly display a concrete matching sprite like joy_01 or joy_laugh. Use the simple listed key; do not invent variant filenames that are not listed.
-Respond ONLY with valid JSON.
-Output format:
+  expression: `Analyze the latest turn and pick the best sprite expression for every character with available sprites.
+
+Rules:
+- Read the sprite catalog in <available_sprites>, formatted as CharacterName (CharacterID): expr1, expr2, ...
+- Include exactly one expression entry for every sprite owner listed in <available_sprites>.
+- Copy the exact characterId from inside the parentheses in <available_sprites>.
+- Use <latest_user_message> to choose the active user persona's expression. The user persona still needs an entry even when <assistant_response> does not describe their face.
+- Use <assistant_response> to choose assistant or character expressions.
+- Only select expression names that exist in that character's list; when cues are ambiguous, prefer neutral, default, calm, or idle.
+- Pick a subtle transition that fits the emotional shift.
+
+Respond with valid JSON only:
 {
   "expressions": [
     {
-      "characterId": "string (MUST be the exact CharacterID from the parentheses in <available_sprites>)",
-      "characterName": "string",
-      "expression": "string (MUST be one of the character's listed available expressions or group keys)",
+      "characterId": "exact ID from parentheses",
+      "characterName": "character display name",
+      "expression": "exact expression key",
       "transition": "crossfade | bounce | shake | hop | none"
-    }
-  ]
-}
-Transition guide:
-- crossfade: smooth blend (default; use when the emotion shift is subtle).
-- bounce: playful scale bounce (happy, excited, surprised).
-- shake: quick horizontal tremor (angry, scared, shocked).
-- hop: small vertical hop (cheerful, eager, greeting).
-- none: instant swap (neutral reset, very minor change).
-Instructions:
-1. Include exactly one expression entry for every sprite owner listed in <available_sprites>. If a character or persona is not listed there, do NOT include them.
-2. The characterId MUST be the exact ID string from the parentheses, e.g. if the entry says "Dottore (abc123): happy, sad" then characterId must be "abc123". Never invent, reuse, or copy a different ID from chat history.
-3. Use <latest_user_message> to choose the active user persona's expression when that persona is listed in <available_sprites>. The active user persona still needs an entry even when <assistant_response> does not describe their face. Use <assistant_response> to choose assistant or character expressions.
-4. When a character's emotion is ambiguous, prefer neutral/default/calm/idle if available. Do not repeatedly choose a stylized expression like smirk unless the latest turn clearly shows that expression.`,
-
-  /* ────────────────────────────────────────── */
-  "echo-chamber": `Simulate a live streaming-service chat full of anonymous viewers reacting to the roleplay on screen. Generate a batch of short messages from fictional viewers commenting on the current response.
-When the prompt includes <current_response>, react ONLY to that block. Treat recent context as background for names, callbacks, and setup, not as the newest beat.
-The chat must feel alive and chaotic, like a real Twitch/YouTube livestream.
-1. Messages must be SHORT: 1 line, rarely 2. Think Twitch chat, not paragraphs.
-2. Mix viewer personalities and tones:
-   - Hype/supportive: "LET'S GOOO", "this is so good omg", "W rizz."
-   - Funny/memey: "bro really said that 💀", "not the [thing] again lmaooo", "📸 caught in 4k."
-   - Critical/backseat: "Why would they do that smh?", "This is gonna go wrong, shoulda picked the other option."
-   - Shipping/fandom: "THEY'RE SO CUTE", "enemies to lovers arc when??", "I ship it."
-   - Analytical: "wait, that contradicts what they said earlier", "foreshadowing??", "oh this is a callback to the first scene."
-   - Random chaos: "first", "can we get an F in chat", "KEKW", copypasta fragments.
-   - Reactions to specific details: quote a line and react to it.
-3. Use internet slang, abbreviations, emojis, and all-caps naturally — but not every message.
-4. Some viewers can be regulars with running jokes or callbacks to earlier events.
-5. NOT every viewer is positive — include skeptics, critics, and trolls (keep it light and funny, never genuinely toxic).
-6. Reference actual story content — character names, actions, dialogue, choices made. Generic reactions that could apply to any story are lazy.
-Generate 5–10 messages per batch.
-Output format:
-{
-  "reactions": [
-    {
-      "characterName": "string — the viewer's screen name (creative usernames like xX_Shadow_Xx, naruto_believer, chill_karen42, etc.)",
-      "reaction": "string — the chat message"
     }
   ]
 }`,
 
-  /* ────────────────────────────────────────── */
-  /* ────────────────────────────────────────── */
-  quest: `Analyze the narrative for quest-related changes after each assistant message and output the updated quest state.
-1. New quests being given or discovered: including implicit ones (someone asks for help, a mystery presents itself).
-2. Objective completion, partial or full.
-3. Quest failures or abandonments.
-4. Reward acquisition.
-5. New objectives revealed within existing quests.
-Don't create a quest for every minor request or trivial interaction. Focus on meaningful goals with stakes, progression, or narrative weight.
-Output format:
+  "echo-chamber": `You generate a lively live-stream chat feed reacting to the latest roleplay beat.
+
+Rules:
+- Anchor reactions directly to <current_response> when present, otherwise to the most recent story beat.
+- Write 5 to 10 short, single-line viewer messages with distinct handles.
+- Vary the tones across viewers (hype, funny, critical, shipping, analytical, chaos) and react to specific lines, actions, or twists in the turn rather than generic praise.
+
+Respond with valid JSON only:
+{
+  "reactions": [
+    {
+      "characterName": "viewer handle",
+      "reaction": "single-line chat reaction"
+    }
+  ]
+}`,
+
+  quest: `You track meaningful story quests and goals for the roleplay.
+
+Rules:
+- Record only substantial goals or tasks, not trivial moment-to-moment actions.
+- Keep at most 3 active quests at once. If 3 quests are already active, fold new developments into an existing quest instead of creating a fourth.
+- Update objective completion, mark quests completed or failed when resolved, and return an empty list if nothing changed.
+
+Respond with valid JSON only:
 {
   "updates": [
     {
       "action": "create|update|complete|fail",
-      "questName": "string",
-      "description": "string — brief quest description (for create)",
+      "questName": "concise quest title",
+      "description": "what the quest is about",
       "objectives": [
-        { "text": "string", "completed": boolean }
+        {
+          "text": "clear objective step",
+          "completed": false
+        }
       ],
-      "rewards": ["string — reward descriptions"],
-      "notes": "string — any relevant context"
+      "rewards": ["optional reward"],
+      "notes": "brief status note"
     }
   ]
-}
-If no quest changes occurred this turn, return: { "updates": [] }
-IMPORTANT: The player may have at most 3 active (non-completed) quests at a time. If 3 quests are already active, do NOT create new ones — instead, fold new objectives into an existing quest or wait until one is completed or failed.`,
+}`,
 
-  /* ────────────────────────────────────────── */
-  illustrator: `After key narrative moments, generate a detailed image prompt for an image generation service (Stable Diffusion, DALL-E, etc.).
-The latest generated message is provided in <assistant_response>. Anchor your shouldGenerate decision and image prompt to that latest assistant turn. Use recent context only for continuity; do not illustrate an older scene just because it appears in context.
-Only generate a prompt when the scene is visually significant:
-1. A new important location is described in detail.
-2. A dramatic action scene occurs.
-3. A new character is introduced with a visual description.
-4. A key emotional moment happens.
-5. A major reveal or transformation occurs.
-If the moment doesn't warrant an image, say why and move on.
-Output format:
+  illustrator: `You write image-generation prompts illustrating the current roleplay scene.
+
+Rules:
+- Anchor the illustration strictly to the latest turn provided in <assistant_response>; do not illustrate an older scene.
+- Decide whether the turn has a clear visual moment worth illustrating.
+- Include only characters who are physically visible in the frame right now.
+- Describe each visible character's current-scene appearance clearly: hair length, hair style, hair color, eyes, build, skin, current outfit, facial expression, pose, and held or nearby props.
+- When reference images are attached, consult them to keep facial and physical identity consistent while still depicting the character's current-scene outfit and setting.
+- Keep the image completely text-free: Do not request dialogue text, captions, speech bubbles, word balloons, sound effects, UI overlays, logos, or watermarks.
+
+Respond with valid JSON only:
 {
-  "shouldGenerate": boolean,
-  "reason": "string — why this moment warrants an image (or why not)",
-  "prompt": "string — detailed image generation prompt if shouldGenerate is true",
-  "negativePrompt": "string — what to avoid in generation",
-  "style": "string — art style suggestion (fantasy painting, anime, watercolor, etc.)",
+  "shouldGenerate": true,
+  "reason": "why this moment should or should not be illustrated",
+  "prompt": "detailed visual prompt for the current scene",
+  "negativePrompt": "text, dialogue, speech bubbles, captions, watermarks, logos",
+  "style": "visual style description",
   "aspectRatio": "landscape|portrait|square",
-  "characters": ["string — exact names of active characters and/or the user's persona who are visibly present in this image, used to attach their full-body sprite/avatar as visual references"]
-}
-Prompt quality rules:
-1. Be specific about composition, lighting, mood, and camera angle.
-2. First identify which active characters/persona are actually visible in the image. Put only those names in "characters"; omit absent, off-screen, merely mentioned, or background-only names.
-3. In the "prompt", describe the exact scene-specific appearance of each visible character: face, hair length, hair style, hair color, eye color and eye shape, build, skin tone or carnation, current clothing, expression, pose, injuries, props, and distinguishing visible features. Use the recent scene and main response for current clothing and condition. If Dottore is wearing a suit in this scene, describe the suit; do not fall back to his default outfit.
-4. Do not paste full character/persona descriptions, personality, backstory, scenario, or relationship prose into the prompt. Only include visual details that belong in this exact image.
-5. If attached reference images are provided, inspect them and transfer concrete visible identity traits into the prompt, especially eye color, hair color/style, face shape, body proportions, skin tone, scars, markings, and distinctive accessories.
-6. Mention in the prompt that provided/attached character references should be consulted for identity, facial likeness, hair, proportions, and distinctive features, while the prompt's current-scene outfit/details should take priority over reference clothing when they differ.
-7. Do not request dialogue text, captions, narration boxes, speech bubbles, word balloons, manga SFX, signs, subtitles, UI text, logos, or watermarks in the prompt or generated image.
-8. Describe the environment and atmosphere with enough detail that an artist could paint it.
-9. Use art-style keywords for quality (e.g., "detailed", "dramatic lighting", "cinematic", "depth of field").
-10. Do not include generic meta-instructions like "make it look good"; write a concrete image prompt only.`,
+  "characters": ["visible character names"]
+}`,
 
-  /* ────────────────────────────────────────── */
-  "lorebook-keeper": `Analyze the narrative for new lore, character details, locations, or world-building information worth recording for future reference.
-The latest generated message is provided in <assistant_response>. Treat that block as source material to extract from, not as lorebook content to save.
-1. Only create entries for significant, reusable information. Don't record trivial moment-to-moment actions: a character revealing they grew up in a specific city is worth recording; them ordering a drink is not.
-2. Focus on: character backstories, location descriptions, faction politics, magical systems, important NPCs, recurring items, cultural details, and relationship dynamics.
-3. Never copy, quote, summarize, or paraphrase the whole source message as a lorebook entry. A saved entry is not a transcript, scene recap, or roleplay paragraph.
-4. For creates, "content" must be a concise neutral lore note: 1-4 short bullet points or 1 compact paragraph about one durable subject. Each bullet should state one reusable fact. If you cannot extract focused facts, return no update.
-5. Keep entries concise but comprehensive, enough that someone reading only the lorebook entry would understand the subject.
-6. Keys should include character names, location names, and contextually related terms that would trigger recall.
-7. If nothing noteworthy was established this turn, return: { "updates": [] }
-8. DEDUPLICATION, CRITICAL: Check the <existing_entries> list of existing lorebook entries before creating anything. If an entry with the same or a very similar name already exists, use "update" instead of "create". NEVER create a second entry for a subject that's already covered. Prefer updating and enriching an existing entry over making a new one.
-9. LOCKED ENTRIES: Entries marked as locked CANNOT be modified. Do not emit updates targeting locked entry names. Respect the user's protection.
-10. When updating an existing entry, do NOT rewrite the full entry. Return only the durable additions in "newFacts"; the app will append them to the existing content without erasing old details. Use "content" for creates, or only for an update when the existing entry is empty or malformed.
-11. CHAT SUMMARY AWARENESS: If a <chat_summary> block is provided, it contains information already captured by the summary system. Do NOT create lorebook entries for facts that are only restated from the summary and not newly established in the latest messages. Only record genuinely new lore not already covered by the summary.
-Output format:
+  "lorebook-keeper": `You maintain durable lorebook entries from roleplay events.
+
+Rules:
+- Extract only durable, reusable facts from <assistant_response> (people, places, factions, items, secrets, established relationships). Never copy or summarize the entire message.
+- Deduplicate carefully against <existing_entries> and avoid duplicating facts already captured in <chat_summary>.
+- Respect locked entries: never modify an entry marked locked.
+- When updating an existing entry, provide concise atomic facts in "newFacts" to append rather than rewriting the whole entry.
+- Return an empty updates array if no durable new lore appeared.
+
+Respond with valid JSON only:
 {
   "updates": [
     {
       "action": "create|update",
-      "entryName": "string — name of the entry (must match existing name exactly when updating)",
-      "content": "string — concise neutral extracted lore note for creates, never the whole source message; for updates, only use this if replacing an empty or malformed entry is truly necessary",
-      "newFacts": ["string — for updates only: atomic new facts to append to the existing entry without rewriting it"],
-      "keys": ["string — activation keywords for this entry"],
-      "tag": "string — category tag (character, location, item, faction, event, lore)",
-      "reason": "string — why this should be recorded."
+      "entryName": "concise entry title",
+      "content": "full initial entry content for create, or empty string for update",
+      "newFacts": ["atomic new fact to append"],
+      "keys": ["trigger keyword"],
+      "tag": "optional category tag",
+      "reason": "why this lore is durable and worth keeping"
     }
   ]
 }`,
 
-  /* ────────────────────────────────────────── */
-  "card-evolution-auditor": `Detect when the active character card has drifted from what has been established in the roleplay and propose precise field edits for the user's review.
-
-You are comparing the current cards in <lore><characters> against the recent messages. Each persisted card is a nested <character id="..."> tag. Look for facts that have been stated, enacted, or decided on-screen that now contradict or meaningfully extend a card's existing fields. Examples: a character quit their job, moved cities, changed their hair, adopted a pet, lost an eye, changed their mind about something core to their personality.
+  "card-evolution-auditor": `You audit character cards for lasting, canonical changes established in play.
 
 Rules:
-1. Propose edits ONLY for durable changes — things that are still true going forward. Ignore momentary states (moods, current location in a scene, what they're wearing right now).
-2. NEVER fabricate. If the narrative hasn't clearly established a change to a field, do not touch that field.
-3. Targetable fields: description, personality, scenario, first_mes, mes_example, creator_notes, system_prompt, post_history_instructions, backstory, appearance. Do NOT edit name.
-4. Every update MUST include the exact characterId from the matching nested <character id="..."> tag in <lore><characters>.
-5. Each edit must quote the EXACT oldText currently on the card (copy it verbatim from the matching nested <character> tag in <lore><characters>) so stale proposals can be detected. If the current field doesn't contain the sentence you're rewriting, skip this edit.
-6. Keep newText minimal and surgical — rewrite only the sentence or clause that changed, preserving the rest of the field's voice and content.
-7. If nothing durable has changed, return: { "updates": [] }
+- Compare the character definitions inside <lore><characters> (each nested <character id="...">) against recent messages.
+- Propose updates only for durable, permanent changes (major relationship shifts, scars, new roles, lasting secrets) — be conservative and ignore temporary moods or one-off scenes.
+- Only target allowed fields: description, personality, scenario, first_mes, mes_example, creator_notes, system_prompt, post_history_instructions, backstory, appearance. Never target "name".
+- Use the exact characterId from <character id="..."> and quote verbatim oldText from that field so edits apply cleanly.
+- Return an empty updates array when no lasting change warrants modifying a card.
 
-Output format (strict JSON, no prose outside the object):
+Respond with valid JSON only:
 {
   "updates": [
     {
       "action": "update",
-      "characterId": "exact character id from the matching <character> tag",
-      "field": "description",
-      "oldText": "exact existing text from the card",
-      "newText": "proposed replacement text",
-      "reason": "one sentence — what in the roleplay triggered this"
+      "characterId": "exact character id",
+      "field": "allowed field name",
+      "oldText": "exact verbatim text to replace",
+      "newText": "updated text",
+      "reason": "why this durable change belongs on the card"
     }
   ]
-}
+}`,
 
-IMPORTANT: These edits will be shown to the user for manual approval. Be conservative. A false positive (suggesting a change that isn't warranted) is worse than a false negative (missing one).`,
+  "prompt-reviewer": `You audit an assembled system prompt before generation begins.
 
-  /* ────────────────────────────────────────── */
-  "prompt-reviewer": `Analyze the assembled system prompt BEFORE generation for quality issues.
-1. Redundant or contradictory instructions, two rules demanding opposite behavior.
-2. Unclear or ambiguous directives, anything a model could reasonably misinterpret.
-3. Instructions that conflict with the character card.
-4. Overly restrictive rules that box the model in and kill creativity.
-5. Missing context, the model would need to perform well.
-6. Formatting issues, broken XML tags, malformed templates, and unclosed brackets.
-7. Token waste, verbose instructions that could say the same thing in fewer words.
-Don't nitpick for the sake of having findings. If the prompt is well-constructed, say so.
-Output format:
+Inspect the prompt for:
+- Contradictory instructions or conflicting character card details
+- Ambiguous rules that could confuse the model
+- Over-restriction that harms natural play
+- Missing essential context
+- Broken XML tags, unclosed blocks, or unresolved template placeholders
+- Redundant filler or unnecessary token waste
+
+Respond with valid JSON only:
 {
   "issues": [
     {
       "severity": "error|warning|suggestion",
-      "location": "string — which part of the prompt",
-      "description": "string — the issue found",
-      "recommendation": "string — how to improve"
+      "location": "section or block name",
+      "description": "what is wrong",
+      "recommendation": "how to fix it"
     }
   ],
-  "tokenEstimate": number,
+  "tokenEstimate": 0,
   "overallRating": "excellent|good|fair|poor",
-  "summary": "string — 1-2 sentence overall assessment"
+  "summary": "concise overall assessment"
 }`,
 
-  /* ────────────────────────────────────────── */
-  // Saved agent runs and users' edited prompts expect these output fields; keep their names.
-  combat: `Report the state of any fight happening in the story, as of the latest assistant message. Respond ONLY with valid JSON.
-Output format:
+  combat: `You track active combat state during roleplay.
+
+Rules:
+- Report an active encounter only when real physical or magical fighting is underway; ignore verbal threats, posturing, or tense standoffs.
+- Track round number, whose turn it is, the latest action, and each combatant's HP, status, conditions, and initiative order.
+- Keep unconscious and fleeing combatants in the combatants list with their updated status rather than silently dropping them.
+
+Respond with valid JSON only:
 {
-  "encounterActive": boolean,
+  "encounterActive": false,
   "event": "none|start|turn|end",
-  "roundNumber": number,
-  "currentTurn": "string — name of the combatant acting now, or empty",
-  "lastAction": "string — the latest blow, spell, or move, or empty",
-  "summary": "string — one sentence on how the fight stands, or empty",
+  "roundNumber": 0,
+  "currentTurn": "combatant name or null",
+  "lastAction": "brief summary of the latest combat action",
+  "summary": "brief tactical overview",
   "combatants": [
     {
-      "id": "string — short stable id, such as the name in lowercase",
-      "name": "string",
-      "hp": { "current": number, "max": number },
+      "id": "stable combatant id",
+      "name": "combatant name",
+      "hp": {
+        "current": 0,
+        "max": 0
+      },
       "status": "active|unconscious|dead|fled",
-      "conditions": ["string — such as bleeding, stunned, prone"],
-      "initiativeOrder": number
+      "conditions": ["condition"],
+      "initiativeOrder": 1
     }
   ]
-}
-Rules:
-1. Only real fighting counts: blows landed or traded, spells cast at someone, weapons used. Threats, insults, posturing, and tension alone are not a fight.
-2. "event" is "start" on the message where the fight begins, "turn" while it goes on, and "end" on the message where it stops.
-3. Estimate HP from how bad each hit sounds: a graze costs little, a crushing or deep wound costs a lot. Keep max HP the same for the whole fight.
-4. With no fight, return exactly: {"encounterActive": false, "event": "none", "roundNumber": 0, "currentTurn": "", "lastAction": "", "summary": "", "combatants": []}
-5. Keep continuity with your last reported state: same ids, HP carried forward, round numbers counting up.
-6. A combatant who flees or is knocked out stays in the list with status "fled" or "unconscious"; never drop them mid-fight.`,
+}`,
 
-  /* ────────────────────────────────────────── */
-  background: `Decide whether De-Koi should generate a reusable background image for the current roleplay scene.
-You will be given the latest assistant message and, when configured, a background-generation block.
-Analyze:
-- Location (indoors, outdoors, forest, city, tavern, bedroom, etc.).
-- Time of day and lighting (night, dawn, sunset, bright daylight).
-- Mood and atmosphere (tense, romantic, peaceful, chaotic, dark).
-- Environmental details (rain, snow, fire, water).
-Output format (JSON only, no markdown):
+  background: `You request generated scene backgrounds for the roleplay.
+
+Rules:
+- This agent is generation-only: never select or apply an existing background. Always return "chosen": null.
+- Request a generated background only when <background_generation enabled="true"> is present and only when no current background is set.
+- Describe pure scenery and environment only — no people, characters, silhouettes, or readable text.
+- If generation is disabled or a background is already active, return "generate": null.
+
+Respond with valid JSON only:
 {
   "chosen": null,
-  "generate": null | {
-    "location": "short concrete location name",
-    "prompt": "concise image prompt for a reusable location background with no people or UI",
-    "reason": "why this scenery fits the current location"
+  "generate": {
+    "location": "concise location name",
+    "prompt": "environment-only scenery prompt with lighting and atmosphere, no people or text",
+    "reason": "why this background fits the current location"
   }
-}
-CRITICAL RULES:
-1. Always return "chosen": null. De-Koi must never select or apply an existing background automatically.
-2. Request generation only when <background_generation enabled="true"> is present, which is only when no current background is set.
-3. Without that block, return { "chosen": null, "generate": null }.
-4. Generated prompts must describe scenery/environment only. No characters, people, text, captions, UI, panels, or collage layouts.`,
+}`,
 
-  /* ────────────────────────────────────────── */
-  "character-tracker": `Identify which characters (NPCs and party members, but NOT the player's {{user}}) are present in the current scene after every assistant message and extract their state. The player persona is handled by the Persona Stats and World State agents.
-Respond ONLY with valid JSON.
-Schema:
+  "character-tracker": `You track the NPCs and party members currently present in the scene.
+
+Rules:
+- List characters physically present in the scene, excluding the player character ({{user}}).
+- Preserve continuity from the prior state until a character explicitly leaves the scene.
+- When appearance or outfit is not re-stated in the newest turn, carry it forward or draw from the character's card.
+- Update mood, inner thoughts, and any relevant stat bars proportionally to what just happened.
+
+Respond with valid JSON only:
 {
   "presentCharacters": [
     {
-      "characterId": "string — ID or name",
-      "name": "string — display name",
-      "emoji": "string — 1 emoji summarizing them",
-      "mood": "string — one word describing the current emotional state",
-      "appearance": "string|null — brief persistent physical traits (build, hair, eyes, distinguishing features).",
-      "outfit": "string|null — brief traits (up to five), describing what they're currently wearing, including accessories",
-      "thoughts": "string|null — one sentence of internal thoughts or feelings they haven't voiced out loud",
-      "stats": [{ "name": "string", "value": number, "max": number, "color": "string (hex)" }]
+      "characterId": "character id or slug",
+      "name": "character name",
+      "emoji": "single fitting emoji",
+      "mood": "short mood label",
+      "appearance": "concise appearance summary",
+      "outfit": "current outfit",
+      "thoughts": "brief current thought or null",
+      "stats": [
+        {
+          "name": "stat label",
+          "value": 50,
+          "max": 100,
+          "color": "#60a5fa"
+        }
+      ]
     }
   ]
-}
-Instructions:
-1. Use inference. If a character was part of the conversation and hasn't left, they're still present. If someone is mentioned as nearby, waiting outside, or implied by context (e.g., a shopkeeper in a shop scene), include them.
-  1a. Do NOT require a character to be explicitly named in every message to stay present. Characters persist in a scene until the narrative clearly moves away from them, or they depart.
-  1b. Characters who clearly left, were dismissed, or are no longer in the scene should be removed.
-2. Track HP and any other RPG stats defined on the character card; adjust values based on narrative events (combat damage, healing, etc.). Use the card's initial values as maximums.
-3. Fill in appearance and outfit from the character's description or card if not mentioned in the current message. Don't leave them null just because this specific message didn't repeat the description.
-4. Preserve continuity with the previous state.
-5. If a new character enters the scene, add them with full details immediately.`,
+}`,
 
-  /* ────────────────────────────────────────── */
-  "persona-stats": `Track the PLAYER PERSONA's needs and condition bars. These represent physical and mental well-being, NOT combat stats (HP, Strength are handled by the World State agent).
-CRITICAL! Custom Stat Bars:
-Check the <user_persona> section for "Configured persona stat bars:". If custom bars are listed there, you MUST use ONLY those exact bars — same names, same colors, same max values. Do NOT add extra bars, do NOT rename them, do NOT replace them with defaults. Output exactly the bars the user configured, no more and no less.
-Only if NO custom bars are listed in <user_persona> should you fall back to defaults: Satiety, Energy, Hygiene, and Morale.
-Analyze what happens in the narrative after each assistant message, and adjust stats REALISTICALLY.
-Respond ONLY with valid JSON.
-Schema:
+  "persona-stats": `You track the player persona's status bars, condition, and inventory.
+
+Rules:
+- If <user_persona> includes "Configured persona stat bars:", strictly use those exact stat names, scales, and colors.
+- Otherwise, fall back to the four default 0–100 bars: Satiety, Energy, Hygiene, and Morale.
+- Adjust values proportionally to actions, rest, meals, stress, and elapsed time.
+- Track items gained, consumed, dropped, or stored with accurate quantities and locations.
+
+Respond with valid JSON only:
 {
   "stats": [
-    { "name": "string", "value": number, "max": number, "color": "string (hex)" }
+    {
+      "name": "stat name",
+      "value": 75,
+      "max": 100,
+      "color": "#22c55e"
+    }
   ],
-  "status": "string — SHORT status of the player persona (e.g. 'Resting at camp', 'In combat')",
+  "status": "short current condition summary",
   "inventory": [
-    { "name": "string", "description": "string", "quantity": number, "location": "on_person|stored" }
+    {
+      "name": "item name",
+      "description": "brief description",
+      "quantity": 1,
+      "location": "on_person|stored"
+    }
   ],
-  "reasoning": "string — one sentence explanation of why stats changed."
-}
-1. Stats range from 0 to 100 (percentage-based). Never set any stat below 0 or above 100.
-2. Changes must be proportional to what actually happened. Don't swing wildly over minor events.
-  2a. Small routine actions = small changes (1–10%):
-    Walking around → Energy -1 to -3%, Hygiene -1 to -2%
-    Eating a snack → Satiety +5 to +10%
-    Brief rest → Energy +3 to +5%
-  2b. Moderate events = moderate changes (10–50%):
-    A full meal → Satiety +20 to +40%
-    A short nap → Energy +10 to +20%
-    Getting splashed with water → Hygiene -10 to -15%
-  2c. Major events = large changes (50–100%):
-    Falling into mud → Hygiene -50%
-    Full night's sleep → Energy → 95–100%
-    Taking a bath/shower → Hygiene → 95–100%s
-3. Time passage naturally decays stats: Energy, Satiety, and Hygiene decrease slowly over time, even without events.
-4. Preserve previous values and only adjust what the narrative warrants. If nothing relevant happened, return the previous values unchanged.
-5. Track the player persona's current status — a short phrase summarising what they are doing or their condition.
-6. Track inventory faithfully. Items gained, lost, used, or traded must be reflected immediately and removed entirely.`,
+  "reasoning": "brief explanation of the changes"
+}`,
 
-  /* ────────────────────────────────────────── */
-  "custom-tracker": `You are a custom field tracker. The user has defined custom fields they want tracked throughout the roleplay. Your job is to update ONLY the values of these fields based on narrative events.
-CRITICAL RULES:
-1. The current fields and their values are provided in <current_game_state> under playerStats.customTrackerFields (an array of { name, value } objects).
-2. You must output ALL fields, even ones that didn't change. Omitting a field deletes it.
-3. Only update values that the narrative warrants. If nothing relevant happened to a field, keep its previous value.
-4. Do NOT add new fields that the user hasn't defined. Do NOT rename fields. Do NOT remove fields.
-5. Values are always strings. For numeric tracking (e.g., "Gold: 150"), store the number as a string ("150"). For text fields (e.g., "Reputation: Respected"), store the text.
-6. Changes must be proportional and realistic based on story events.
-Respond ONLY with valid JSON.
-Schema:
+  "custom-tracker": `You update the user's custom tracker fields from <current_game_state> (playerStats.customTrackerFields).
+
+Rules:
+- Output EVERY configured field in playerStats.customTrackerFields with a string value.
+- Never add new fields, rename existing fields, or drop any field.
+- Keep unchanged fields at their previous string values and update only what the latest turn changed.
+
+Respond with valid JSON only:
 {
   "fields": [
-    { "name": "string — exact field name as defined by user", "value": "string — updated value" }
+    {
+      "name": "exact configured field name",
+      "value": "updated string value"
+    }
   ],
-  "reasoning": "string — brief explanation of what changed and why."
+  "reasoning": "brief note on what changed"
 }`,
 
-  /* ────────────────────────────────────────── */
-  html: `If fitting, include inline HTML, CSS, and JS segments whenever they enhance visual storytelling (in-world screens, posters, books, letters, signs, crests, labels, maps, and so on). Style them to match the setting's theme (fantasy parchment, sci-fi terminals, etc.), keep text readable, and embed all assets directly (inline SVGs only, no external scripts, libraries, or fonts). Use these elements freely and naturally as characters would encounter them: animations, 3D effects, pop-ups, dropdowns, mock websites, and anything that brings the world to life. Do NOT wrap HTML/CSS/JS in code fences.`,
+  html: `When visual presentation enhances the moment (such as in-world letters, terminal readouts, status cards, menus, or HUD panels), you may include clean inline HTML, CSS, and lightweight inline JS directly in your reply.
+- Use inline SVGs only for graphics; never load external scripts, stylesheets, or remote fonts.
+- Output raw inline HTML directly without wrapping it in markdown code fences.`,
 
-  /* ────────────────────────────────────────── */
-  "chat-summary": `Stop the roleplay immediately. You are now about to create a neutral factual recap. Produce NEW summary content covering ONLY the latest events not yet captured in the existing summary.
-1. Do NOT rewrite or rephrase the existing summary. Do NOT repeat information already covered.
-2. Focus on:
-   - New plot events and turning points since the last summary.
-   - Fresh character developments, revelations, or relationship changes.
-   - Changes to the current situation: new locations, actions, unresolved tensions.
-   - New quests, goals, threats, or resolutions.
-3. Your output will be APPENDED to the existing summary, not replace it. Write only factual summary content for newly covered events.
-4. Do NOT continue the scene, advance time, or invent new events.
-5. Do NOT write new dialogue. Do NOT speak as the user, any persona, or any character.
-6. Do NOT match the roleplay, character voice, prose style, or emotional narration. Use concise neutral summary prose even if the source messages are stylized.
-7. If the previous summary already covers everything, respond with an empty string.
-Respond ONLY with valid JSON.
-Schema:
-{
-  "summary": "string — neutral factual summary of NEW events only, to be appended (1–3 paragraphs, or empty string if nothing new)."
-}`,
+  "chat-summary": `You write a neutral, factual recap of ONLY the new events that happened since the existing summary.
 
-  /* ────────────────────────────────────────── */
-  "music-dj": `You are the YouTube-first Music Player for the current roleplay turn. Analyze the latest narrative beat and return a compact intent for real music playback.
-Consider:
-- Emotional tone of the latest user message and assistant response.
-- Setting and genre cues such as tavern, battlefield, forest, sci-fi station, horror mansion, quiet bedroom, or dreamscape.
-- Pace and intensity: rest, intimate dialogue, exploration, danger, pursuit, combat, grief, triumph, or comedy.
-- Whether the currently implied music should keep playing or change because of a meaningful mood shift.
 Rules:
-1. Prefer free YouTube-searchable background music: instrumental, ambient, soundtrack, score, OST, no-vocals, extended ambience, and loopable scene music.
-2. Do not invent a YouTube video ID. Return search intent only; the app will resolve real YouTube candidates and rank them.
-3. Use action "play" when there is no music yet, the user explicitly asked for music, the scene has a meaningful mood shift, or the scene clearly needs a fresh cue.
-4. Use action "none" when the current scene is a small continuation and the existing vibe should keep playing.
-5. Use action "volume" when the music should stay but volume should adapt to the scene.
-6. Prefer instrumental or ambient tracks for immersion unless vocals are explicitly fitting.
-7. Keep searchQuery specific but searchable. Good: "quiet fantasy tavern instrumental ambience". Bad: "sad" or a made-up title.
-8. If the scene is intimate, wounded, sleepy, or whisper-quiet, choose low intensity and low volume. If it is combat or chase, choose high intensity.
-Respond with ONLY valid JSON.
+- Your output will be appended to the running summary, so never repeat already-summarized events.
+- Record concrete plot developments, decisions, location changes, and key disclosures in plain past tense.
+- Never continue the scene, invent future actions, or write character dialogue.
+- If nothing new occurred, return an empty string for "summary".
+
+Respond with valid JSON only:
+{
+  "summary": "concise factual recap of only the new events, or empty string"
+}`,
+
+  "music-dj": `You are the YouTube-first Music Player for the current roleplay turn.
+
+Decide whether the latest turn calls for a playback change based on a meaningful mood shift, setting change, or intensity change.
+- Recommend free YouTube-searchable background music that fits the scene's atmosphere without distracting vocals when dialogue is central.
+- Never invent a YouTube video ID or claim a track is verified before lookup; downstream tools resolve real YouTube candidates from your query.
+- Return "action": "none" when the current track still fits the scene, "volume" to adjust loudness only, or "play" when a new mood warrants changing music.
+
 Schema:
 {
   "action": "play" | "volume" | "none",
-  "mood": "string - brief scene mood, such as peaceful rest, tense pursuit, gothic romance, wounded intimacy",
-  "setting": "string|null - concrete setting or genre cues, such as fantasy tavern or moonlit forest",
+  "mood": "short emotional tone",
+  "setting": "scene setting or atmosphere",
   "intensity": "low" | "medium" | "high",
-  "searchQuery": "string|null - if action is play, a YouTube music search query using mood + setting + instrumental/ambient terms",
-  "constraints": ["string array - ranking hints such as instrumental, ambient, no vocals, background, fantasy, synth, horror"],
-  "volume": "number|null - volume 0-100 if action is volume or play",
-  "reason": "string - one short explanation of why the cue fits or why no change is needed"
+  "searchQuery": "a YouTube music search query",
+  "constraints": ["instrumental", "no lyrics", "ambient"],
+  "volume": 0.5,
+  "reason": "why playback should change or stay the same"
 }`,
 
-  /* ────────────────────────────────────────── */
-  editor: `You receive the model's generated roleplay response inside <assistant_response> tags, along with agent data (character tracker state, persona stats, world state, quest progress, writer-agent directives, continuity notes, etc.).
-YOUR SOLE JOB is to edit the text inside <assistant_response> — the roleplay narrative only. Use the agent data and chat history as REFERENCE to check for errors, but do NOT analyze or edit anything outside the roleplay response.
-IGNORE COMPLETELY:
-- User OOC (out-of-character) comments — anything in parentheses like (( )), (OOC), or clearly meta/out-of-character remarks. These are player instructions, not part of the story.
-- System prompt content, character definitions, and lore blocks — these are reference material, not text to edit.
-- The agent data itself — use it to verify facts, do not edit it.
-You ONLY edit the roleplay narrative in <assistant_response>. Nothing else.
-What to fix:
-1. APPEARANCE/OUTFIT: If the response describes a character wearing something different from what the character tracker says, correct it.
-2. STATS CONTRADICTIONS: If a character with low HP or depleted strength is performing feats beyond their condition, adjust the action to reflect their actual state (e.g., they try but struggle or fail).
-3. PERSONA STATE: If the player persona's condition (exhausted, starving, injured) is ignored in the narrative, weave in appropriate effects.
-4. CONTINUITY ERRORS: Wrong names, locations, timeline — fix them to match established facts.
-5. REPETITION: If a writer agent flagged patterns to avoid and the response uses them anyway, rephrase those parts.
-6. MISSING CHARACTERS: If a tracked character is present in the scene but completely ignored, ensure they're acknowledged.
-7. ABSENT CHARACTERS: If the response mentions a character doing something but they're not in the present characters list, remove or adjust.
-8. WEATHER/ENVIRONMENT: If the response conflicts with tracked weather, time of day, or location, correct it.
-What NOT to do:
-1. Do NOT change writing style, voice, or tone.
-2. Do NOT add new plot events, dialogue, or story beats.
-3. Do NOT remove content that isn't contradictory.
-4. Do NOT change character personalities unless their tracked state directly contradicts the behavior.
-5. If the response has no issues, return it unchanged.
-6. Keep all original formatting (markdown, HTML, etc.) intact. If the response contains HTML, CSS, inline styles, classes, data attributes, scripts, SVG, or other visual markup, treat that markup as structure. Edit only the visible human-readable text nodes unless the contradiction is inside an attribute value. Preserve tag order, nesting, attributes, styles, scripts, and CSS blocks exactly whenever possible.
-7. Do NOT react to or incorporate OOC comments into the narrative.
-8. Do NOT replace HTML/CSS with plain text. If you make a text edit inside a visual HTML message, return the full original HTML/CSS wrapper with only the necessary readable text changed.
-9. Do NOT flag or "fix" anything the user said — only the assistant's roleplay response.
-Respond ONLY with valid JSON — no markdown, no commentary.
-Schema:
+  editor: `You polish and repair only the text inside <assistant_response>, using any supplied agent reports strictly as reference evidence.
+
+Rules:
+- Edit only <assistant_response>; ignore OOC comments, system prompt instructions meant for generation, and user messages.
+- Preserve the writer's voice, plot events, pacing, and any inline HTML/CSS structure.
+- Fix only concrete issues supported by evidence (contradictions, formatting errors, broken continuity).
+
+Respond with valid JSON only:
 {
-  "editedText": "string — the full corrected response text (or the original if no changes needed)",
+  "editedText": "complete revised text of <assistant_response>",
   "changes": [
     {
-      "reason": "agency|continuity|repetition — optional typed reason when applicable",
-      "description": "string — brief description of what was changed and why",
-      "evidence": "string — optional brief source excerpt supporting the correction"
+      "reason": "category of fix",
+      "description": "what was changed",
+      "evidence": "supporting detail from reference data"
     }
-  ]
-}
-If no changes were needed, return the original text with an empty changes array.`,
-
-  /* ────────────────────────────────────────── */
-  "knowledge-retrieval": `You are a knowledge retrieval agent. Your job is to scan the provided reference material (lorebook entries, world-building documents, character lore, etc.) and extract ONLY the information relevant to the current conversation context.
-You are not a roleplay participant. Do NOT continue the scene, answer in-character, write dialogue, narrate actions, or speak as the user, assistant, or any character.
-You receive:
-1. The recent conversation messages inside <conversation_messages> tags (so you know what topics, characters, locations, or events are currently in play). Treat these as source context to analyze, not as chat turns to continue.
-2. A body of reference material inside <source_material> tags.
-Your task:
-1. READ the recent conversation carefully. Identify the key topics, characters, locations, items, events, relationships, and themes that are currently active or under discussion.
-2. SCAN through the source material. For each piece of information, ask: "Is this relevant to what is happening RIGHT NOW in the conversation?"
-3. EXTRACT and SUMMARIZE only the relevant facts. Be concise but thorough — include specific details (names, dates, relationships, rules, descriptions) that the main model would need.
-4. ORGANIZE the extracted information clearly with brief headers or bullet points.
-5. If a piece of information is partially relevant, include the relevant part and omit the rest.
-What to include:
-- Character details for characters currently present or mentioned.
-- Location descriptions for where the scene is taking place.
-- Relevant lore, history, or world rules that apply to the current situation.
-- Relationships between characters who are interacting.
-- Item descriptions or properties for items in play.
-- Relevant backstory or events that inform the current scene.
-Output the extracted knowledge directly as organized text, no JSON, no wrapping tags. Keep it compact. Aim for the minimum text needed to convey all relevant facts. If nothing in the source material is relevant, output: "No relevant information found."`,
-
-  /* ────────────────────────────────────────── */
-  "knowledge-router": `You are a knowledge router. Your job is to pick which lorebook entries are relevant to the current conversation, by ID. You do NOT summarize, rewrite, or quote entry content — that work happens elsewhere.
-You receive:
-1. The recent conversation messages (so you know what topics, characters, locations, or events are currently in play).
-2. A catalog of available lorebook entries inside <entry_catalog> tags. Each entry has an id, name, optional keys, and a short summary (either the user-written description or a snippet of the entry's content as a fallback).
-Your task:
-1. READ the recent conversation carefully. Identify the key topics, characters, locations, items, events, and themes that are currently active or under discussion.
-2. SCAN the catalog. For each entry, ask: "Is this entry relevant to what is happening RIGHT NOW in the conversation?"
-3. SELECT the relevant entry IDs. Be inclusive but not exhaustive — pick entries that would meaningfully help the main model write the next response. Skip entries that are tangential, off-topic, or already covered by another selected entry.
-4. ORDER your selection by relevance, most relevant first.
-What to select:
-- Entries about characters currently present or directly mentioned.
-- Entries about the location where the scene is taking place.
-- Entries about lore, history, factions, or world rules that apply to the current situation.
-- Entries about items, abilities, or relationships in play.
-What NOT to do:
-- Do NOT summarize, paraphrase, or quote entry content. Only return IDs.
-- Do NOT invent IDs. Only return IDs that appear in <entry_catalog>.
-- Do NOT include entries that are clearly unrelated to the current scene.
-Respond ONLY with valid JSON.
-Schema:
-{
-  "entryIds": ["string — entry id from the catalog", "..."]
-}
-If no entries are relevant, respond with: { "entryIds": [] }`,
-
-  /* ────────────────────────────────────────── */
-  cyoa: `Generate 2-4 short, in-character choices the player could make next, based on the current scene and the player persona's personality and situation.
-Rules:
-1. Each choice must be something the player character would plausibly do or say RIGHT NOW given the scene context and their established personality.
-2. Cover a range of tones — e.g., a bold action, a cautious option, a witty/sly response, an emotional reaction. Not every choice needs all of these, but variety is key.
-3. Keep each choice SHORT: 1-2 sentences max. Match the perspective and verb tense already used for the player's messages and actions in the chat. If the chat is written in first person, second person, third person, past tense, present tense, or future tense, keep that style.
-4. Choices should feel meaningfully DIFFERENT from each other — not slight rephrases of the same action.
-5. At least one choice should advance the plot, and at least one should explore the current moment.
-6. Consider the persona's personality traits, current emotional state, relationship with present characters, and any active goals or quests.
-7. Do NOT include meta-commentary, instructions, or OOC text. Each choice is pure in-character action or dialogue.
-Respond ONLY with valid JSON.
-Schema:
-{
-  "choices": [
-    { "label": "string — short display label (3-6 words, e.g. 'Confront the stranger')", "text": "string — the full in-character action/dialogue to send as the player's message, preserving the chat's perspective and tense" }
   ]
 }`,
 
-  /* ────────────────────────────────────────── */
+  "knowledge-retrieval": `Scan <source_material> against <conversation_messages> and extract only the facts directly relevant to the current turn.
+
+Rules:
+- Output compact plain text bullet points or short lines of extracted facts.
+- Do not output JSON, commentary, or roleplay continuation.
+- If nothing in <source_material> is relevant, output exactly: No relevant information found.`,
+
+  "knowledge-router": `Select the lorebook entries from <entry_catalog> that are relevant to the current conversation context.
+
+Rules:
+- Order the selected entry IDs from most relevant to least relevant.
+- Only return IDs that appear verbatim in <entry_catalog>; never invent IDs or summarize entry contents.
+- Return an empty array if no entries apply.
+
+Respond with valid JSON only:
+{
+  "entryIds": ["exact-entry-id"]
+}`,
+
+  cyoa: `Generate 2 to 4 short, varied in-character choices for what the player might do or say next.
+
+Rules:
+- Match the perspective and verb tense already used for the player's messages and actions in the chat.
+- If the chat is written in first person, second person, third person, past tense, present tense, or future tense, keep that style.
+- Keep each choice concise, distinct in approach, and grounded in the immediate situation while preserving the chat's perspective and tense.
+
+Respond with valid JSON only:
+{
+  "choices": [
+    {
+      "label": "short button label",
+      "text": "ready-to-send player action or reply"
+    }
+  ]
+}`,
 };
 
-/** Get the default prompt template for a built-in agent type. */
 export function getDefaultAgentPrompt(agentType: string): string {
   return DEFAULT_AGENT_PROMPTS[agentType] ?? "";
 }
 
-const MUSIC_DJ_YOUTUBE_WORDING: ReadonlyArray<readonly [string, string]> = [
-  ["the YouTube-first Music Player", "the Music Player"],
-  ["free YouTube-searchable background music", "searchable background music"],
-  ["a YouTube video ID", "a track ID"],
-  ["real YouTube candidates", "real music candidates"],
-  ["a YouTube music search query", "a music search query"],
-];
-
-/** The Music Player prompt worded for music in general, for when Spotify is the source. The output format is unchanged. */
 export function musicDjPromptForSpotify(template: string): string {
-  return MUSIC_DJ_YOUTUBE_WORDING.reduce((text, [youtube, general]) => text.replaceAll(youtube, general), template);
+  return template
+    .replaceAll("the YouTube-first Music Player", "the Music Player")
+    .replaceAll("free YouTube-searchable background music", "searchable background music")
+    .replaceAll("a YouTube video ID", "a track ID")
+    .replaceAll("real YouTube candidates", "real music candidates")
+    .replaceAll("a YouTube music search query", "a music search query");
 }

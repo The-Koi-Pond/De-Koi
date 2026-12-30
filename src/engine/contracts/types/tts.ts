@@ -1,29 +1,18 @@
-// ──────────────────────────────────────────────
-// TTS Types
-// ──────────────────────────────────────────────
 import { z } from "zod";
 
-const ttsSourceSchema = z.enum(["openai", "elevenlabs", "pockettts"]);
-export type TTSSource = z.infer<typeof ttsSourceSchema>;
+export type TTSSource = "openai" | "elevenlabs" | "pockettts";
 
-const ttsDialogueScopeSchema = z.enum(["all", "character"]);
+export type TTSVoiceMode = "single" | "per-character";
 
-const ttsVoiceModeSchema = z.enum(["single", "per-character"]);
-export type TTSVoiceMode = z.infer<typeof ttsVoiceModeSchema>;
-
-const ttsAudioFormatSchema = z.enum(["mp3", "wav"]);
-export type TTSAudioFormat = z.infer<typeof ttsAudioFormatSchema>;
+export type TTSAudioFormat = "mp3" | "wav";
 
 const ttsVoiceAssignmentSchema = z.object({
   characterId: z.string().default(""),
   characterName: z.string().default(""),
   voice: z.string().default(""),
-  /**
-   * ElevenLabs only: an audio tag ("strong Russian accent") spoken before every sentence in this voice.
-   * Empty uses an accent named on the character's card; "none" sends no tag.
-   */
   deliveryTag: z.string().max(80).default(""),
 });
+
 export type TTSVoiceAssignment = z.infer<typeof ttsVoiceAssignmentSchema>;
 
 export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
@@ -106,37 +95,23 @@ export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
 
 export const ttsConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  source: ttsSourceSchema.default("openai"),
+  source: z.enum(["openai", "elevenlabs", "pockettts"]).default("openai"),
   baseUrl: z.string().default("https://api.openai.com/v1"),
-  /** OpenAI-compatible voice catalog path. Empty preserves the legacy /audio/voices route. */
   voicesPath: z.string().default(""),
-  /** Transcribe voice input (mic button, voice calls) with this provider instead of the browser's speech recognition. */
   speechInputProvider: z.boolean().default(false),
-  /** Voice calls: the character makes a short thinking sound ("Hmm…") while a reply is being written. */
   voiceCallThinkingSounds: z.boolean().default(true),
-  /** Speech-to-text model; empty uses the provider default (whisper-1 / scribe_v1). */
   sttModel: z.string().default(""),
-  /** Plain text on write; masked "••••••" on read when a key is saved */
   apiKey: z.string().default(""),
   voice: z.string().default("alloy"),
   narratorVoiceEnabled: z.boolean().default(false),
   narratorVoice: z.string().default(""),
   model: z.string().default("tts-1"),
-  audioFormat: ttsAudioFormatSchema.default("mp3"),
-  /** Provider request timeout per generated TTS chunk, in milliseconds. */
-  requestTimeoutMs: z
-    .number()
-    .int()
-    .min(1000)
-    .max(30 * 60_000)
-    .default(60_000),
-  /** 0.25 – 4.0 */
+  audioFormat: z.enum(["mp3", "wav"]).default("mp3"),
+  requestTimeoutMs: z.number().int().min(1000).max(1_800_000).default(60_000),
   speed: z.number().min(0.25).max(4.0).default(1.0),
-  /** ElevenLabs only: 0.0 = more expressive/creative, 1.0 = more stable/robust */
   elevenLabsStability: z.number().min(0).max(1).default(0.5),
-  /** ElevenLabs only: optional language_code. Empty means automatic language detection. */
   elevenLabsLanguageCode: z.string().max(8).default(""),
-  voiceMode: ttsVoiceModeSchema.default("single"),
+  voiceMode: z.enum(["single", "per-character"]).default("single"),
   voiceAssignments: z.array(ttsVoiceAssignmentSchema).prefault([]),
   npcDefaultVoicesEnabled: z.boolean().default(false),
   npcDefaultMaleVoices: z.array(z.string()).prefault([]),
@@ -146,17 +121,15 @@ export const ttsConfigSchema = z.object({
   autoplayGame: z.boolean().default(false),
   autoplayStreaming: z.boolean().default(false),
   dialogueOnly: z.boolean().default(false),
-  dialogueScope: ttsDialogueScopeSchema.default("all"),
-  dialogueCharacterName: z.string().default(""),
-  /** ElevenLabs only: Fanfic read-aloud plays "[SFX: …]" paragraphs as generated sound effects. */
   fanficSoundEffects: z.boolean().default(false),
+  dialogueScope: z.enum(["all", "character"]).default("all"),
+  dialogueCharacterName: z.string().default(""),
 });
 
 export type TTSConfig = z.infer<typeof ttsConfigSchema>;
 
 export const TTS_API_KEY_MASK = "••••••";
 
-/** Returned when listing native TTS voices. */
 export interface TTSVoicesResponse {
   voices: string[];
   voiceOptions?: Array<{
@@ -167,13 +140,9 @@ export interface TTSVoicesResponse {
     category?: string | null;
     labels?: Record<string, string | number | boolean | null> | null;
   }>;
-  /** True when the list came from the provider; false = local fallback or no provider voices */
   fromProvider: boolean;
-  /** True when Marinara is showing a local fallback voice catalog. */
   fallback?: boolean;
-  /** Present when a live provider lookup failed and Marinara returned fallback voices. */
   providerError?: string;
-  /** Machine-readable error classification when providerError is present. */
   providerErrorCode?: string;
   source: TTSSource;
 }
