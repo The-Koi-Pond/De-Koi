@@ -1,127 +1,126 @@
-// ──────────────────────────────────────────────
-// Utility: Parse SillyTavern PNG character cards
-// Extracts JSON from tEXt/iTXt chunks with key "chara" or "ccv3"
-// Supports V2 and V3 character card specs
-// ──────────────────────────────────────────────
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10] as const;
 
-const CHARA_KEYWORDS = new Set(["ccv3", "chara"]);
+const utf8Decoder = new TextDecoder("utf-8");
+const latin1Decoder = new TextDecoder("latin1");
 
-/** Find the first null byte in a Uint8Array starting from `from`. */
-function findNull(data: Uint8Array, from: number): number {
-  for (let i = from; i < data.length; i++) {
-    if (data[i] === 0) return i;
+function hasValidPngSignature(bytes: Uint8Array): boolean {
+  if (bytes.length < PNG_SIGNATURE.length) return false;
+  for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return false;
   }
-  return -1;
+  return true;
 }
 
-/**
- * Reads a PNG file's text chunks and extracts character card JSON.
- * Checks for V3 "ccv3" keyword first, then falls back to V2 "chara".
- * Supports both tEXt and iTXt chunk types.
- * Returns the parsed JSON object and the raw PNG as a base64 data URL.
- */
+function decodeCardTextPayload(rawText: string): Record<string, unknown> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      // Fall through to base64 decoding.
+    }
+  }
+
+  try {
+    const binary = atob(trimmed.replace(/\s+/g, ""));
+    const decodedBytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      decodedBytes[i] = binary.charCodeAt(i);
+    }
+    const decodedText = utf8Decoder.decode(decodedBytes);
+    return JSON.parse(decodedText) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function extractTextChunk(chunkData: Uint8Array): { keyword: string; text: string } | null {
+  const nullIndex = chunkData.indexOf(0);
+  if (nullIndex === -1) return null;
+  const keyword = latin1Decoder.decode(chunkData.subarray(0, nullIndex)).toLowerCase();
+  const text = utf8Decoder.decode(chunkData.subarray(nullIndex + 1));
+  return { keyword, text };
+}
+
+function extractInternationalTextChunk(chunkData: Uint8Array): { keyword: string; text: string } | null {
+  const firstNull = chunkData.indexOf(0);
+  if (firstNull === -1 || firstNull + 2 >= chunkData.length) return null;
+
+  const compressionFlag = chunkData[firstNull + 1];
+  if (compressionFlag !== 0) return null;
+
+  const languageNull = chunkData.indexOf(0, firstNull + 3);
+  if (languageNull === -1) return null;
+
+  const translatedNull = chunkData.indexOf(0, languageNull + 1);
+  if (translatedNull === -1) return null;
+
+  const keyword = latin1Decoder.decode(chunkData.subarray(0, firstNull)).toLowerCase();
+  const text = utf8Decoder.decode(chunkData.subarray(translatedNull + 1));
+  return { keyword, text };
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Failed to read PNG as data URL"));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read PNG as data URL"));
+    reader.readAsDataURL(file);
+  });
+}
+
 export async function parsePngCharacterCard(
   file: File,
 ): Promise<{ json: Record<string, unknown>; imageDataUrl: string }> {
   const buffer = await file.arrayBuffer();
   const bytes = new Uint8Array(buffer);
-
-  // Verify PNG signature
-  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-  for (let i = 0; i < 8; i++) {
-    if (bytes[i] !== signature[i]) {
-      throw new Error("Not a valid PNG file");
-    }
+  if (!hasValidPngSignature(bytes)) {
+    throw new Error("Not a valid PNG file");
   }
 
-  // Collect character data from all matching chunks; prefer "ccv3" over "chara"
-  const found = new Map<string, Record<string, unknown>>();
+  const view = new DataView(buffer);
+  let ccv3Json: Record<string, unknown> | null = null;
+  let charaJson: Record<string, unknown> | null = null;
+  let offset = PNG_SIGNATURE.length;
 
-  let offset = 8; // skip signature
-  while (offset + 8 <= bytes.length) {
-    // Read chunk length (4 bytes, unsigned big-endian)
-    const length =
-      ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0;
-    offset += 4;
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset, false);
+    if (offset + 12 + length > bytes.length) break;
 
-    // Read chunk type (4 bytes)
-    const type = String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
-    offset += 4;
+    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
+    if (type === "IEND") break;
 
-    if (length > bytes.length - offset - 4) break;
-    const chunkData = bytes.slice(offset, offset + length);
-
-    if (type === "tEXt") {
-      // tEXt chunk: keyword\0text
-      const nullIdx = findNull(chunkData, 0);
-      if (nullIdx > 0) {
-        const keyword = new TextDecoder().decode(chunkData.slice(0, nullIdx));
-        if (CHARA_KEYWORDS.has(keyword) && !found.has(keyword)) {
-          const textData = new TextDecoder().decode(chunkData.slice(nullIdx + 1));
-          // Decode base64 → bytes → UTF-8 (atob alone produces Latin-1, breaking multi-byte chars)
-          const raw = atob(textData);
-          const utf8Bytes = new Uint8Array(raw.length);
-          for (let i = 0; i < raw.length; i++) utf8Bytes[i] = raw.charCodeAt(i);
-          const jsonStr = new TextDecoder().decode(utf8Bytes);
-          found.set(keyword, JSON.parse(jsonStr) as Record<string, unknown>);
-        }
-      }
-    } else if (type === "iTXt") {
-      // iTXt chunk: keyword\0 compressionFlag compressionMethod languageTag\0 translatedKeyword\0 text
-      const nullIdx = findNull(chunkData, 0);
-      if (nullIdx > 0) {
-        const keyword = new TextDecoder().decode(chunkData.slice(0, nullIdx));
-        if (CHARA_KEYWORDS.has(keyword) && !found.has(keyword)) {
-          const compressionFlag = chunkData[nullIdx + 1];
-          // Skip compressionMethod (1 byte), then find two more null-separated fields
-          const langEnd = findNull(chunkData, nullIdx + 3);
-          if (langEnd >= 0) {
-            const transEnd = findNull(chunkData, langEnd + 1);
-            if (transEnd >= 0) {
-              const textBytes = chunkData.slice(transEnd + 1);
-              if (compressionFlag === 0) {
-                // Uncompressed UTF-8
-                const text = new TextDecoder().decode(textBytes);
-                // iTXt may be raw JSON or base64-encoded
-                try {
-                  found.set(keyword, JSON.parse(text) as Record<string, unknown>);
-                } catch {
-                  const raw = atob(text);
-                  const utf8Bytes = new Uint8Array(raw.length);
-                  for (let i = 0; i < raw.length; i++) utf8Bytes[i] = raw.charCodeAt(i);
-                  const decoded = new TextDecoder().decode(utf8Bytes);
-                  found.set(keyword, JSON.parse(decoded) as Record<string, unknown>);
-                }
-              }
-              // Compressed iTXt is rare; skip for now
-            }
+    if (type === "tEXt" || type === "iTXt") {
+      const chunkData = bytes.subarray(offset + 8, offset + 8 + length);
+      const extracted = type === "tEXt" ? extractTextChunk(chunkData) : extractInternationalTextChunk(chunkData);
+      if (extracted && (extracted.keyword === "ccv3" || extracted.keyword === "chara")) {
+        const parsed = decodeCardTextPayload(extracted.text);
+        if (parsed !== null) {
+          if (extracted.keyword === "ccv3") {
+            ccv3Json = parsed;
+          } else if (charaJson === null) {
+            charaJson = parsed;
           }
         }
       }
     }
 
-    // Skip chunk data + 4-byte CRC
-    offset += length + 4;
-
-    // Safety: stop at IEND
-    if (type === "IEND") break;
+    offset += 12 + length;
   }
 
-  // Prefer ccv3 (V3 full data) over chara (V2 / backward-compat)
-  const json = found.get("ccv3") ?? found.get("chara");
-  if (!json) {
+  const json = ccv3Json ?? charaJson;
+  if (json === null) {
     throw new Error("No character data found in PNG — this doesn't appear to be a SillyTavern character card");
   }
 
-  const imageDataUrl = await fileToDataUrl(file);
+  const imageDataUrl = await readFileAsDataUrl(file);
   return { json, imageDataUrl };
-}
-
-function fileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
 }

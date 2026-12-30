@@ -1,51 +1,71 @@
-import type { Chat } from "../../engine/contracts/types/chat";
-
-export type ChatDisplaySource = {
-  name: string;
-  metadata?: Chat["metadata"] | string | Record<string, unknown> | null;
-};
-
-/** Safely parse characterIds that may be a JSON string, an array, or missing. */
-export function normalizeChatCharacterIds(value: unknown): string[] {
-  const parsed = (() => {
-    if (typeof value !== "string") return value;
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value.trim() ? [value] : [];
-    }
-  })();
-
-  return Array.isArray(parsed)
-    ? parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
-    : [];
+export interface ChatDisplaySource {
+  name?: string | null;
+  metadata?: unknown;
 }
 
-const PLACEHOLDER_BRANCH_NAME = "New Branch";
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
-export function parseChatMetadata(raw: unknown): Record<string, unknown> {
-  if (!raw) return {};
-  if (typeof raw === "string") {
+export function normalizeChatCharacterIds(characterIds: unknown): string[] {
+  let rawList: unknown[] = [];
+
+  if (Array.isArray(characterIds)) {
+    rawList = characterIds;
+  } else if (typeof characterIds === "string") {
+    const trimmed = characterIds.trim();
+    if (!trimmed) return [];
     try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        rawList = parsed;
+      }
+    } catch {
+      return [];
+    }
+  } else {
+    return [];
+  }
+
+  const normalized: string[] = [];
+  for (const entry of rawList) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed) normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+export function parseChatMetadata(metadata: unknown): Record<string, unknown> {
+  if (typeof metadata === "string") {
+    const trimmed = metadata.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return isPlainRecord(parsed) ? parsed : {};
     } catch {
       return {};
     }
   }
-  return typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  return isPlainRecord(metadata) ? metadata : {};
 }
 
-export function getChatDisplayName(chat: ChatDisplaySource | null | undefined): string {
-  if (!chat) return "";
+export function getChatDisplayName(chat: ChatDisplaySource | null | undefined, fallback = "Untitled Chat"): string {
+  if (!chat) return fallback;
   const metadata = parseChatMetadata(chat.metadata);
-  if (typeof metadata.branchName !== "string") return chat.name;
-
-  const branchName = metadata.branchName.trim();
-  return branchName || chat.name;
+  const branchName = typeof metadata.branchName === "string" ? metadata.branchName.trim() : "";
+  if (branchName) return branchName;
+  const name = typeof chat.name === "string" ? chat.name.trim() : "";
+  return name || fallback;
 }
 
-export function getConnectedChatDisplayName(chat: ChatDisplaySource | null | undefined): string {
-  const displayName = getChatDisplayName(chat);
-  return displayName === PLACEHOLDER_BRANCH_NAME ? (chat?.name ?? "") : displayName;
+export function getConnectedChatDisplayName(
+  chat: ChatDisplaySource | null | undefined,
+  fallback = "Connected Chat",
+): string {
+  if (!chat) return fallback;
+  const displayName = getChatDisplayName(chat, "");
+  if (displayName && displayName !== "New Branch") return displayName;
+  const name = typeof chat.name === "string" ? chat.name.trim() : "";
+  return name || displayName || fallback;
 }
