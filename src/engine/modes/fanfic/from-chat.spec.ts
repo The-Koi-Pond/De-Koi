@@ -223,15 +223,31 @@ describe("making a fic from a chat", () => {
 
     const [system, user] = requests[0]!.messages;
     expect(system!.content).toContain("A hypnosis session (a character guiding the user's character into trance");
+    expect(system!.content).toContain('prefer "second" for scripts and hypnosis sessions');
     expect(user!.content).toContain("Vex (pretalk): Sit, little moth. The lamp does the work tonight.");
     expect(user!.content).toContain("Rook: (After the session) I finished the session; felt 8/10");
     expect(readFanficSource(fic.metadata)).toMatchObject({ chatId: "rp", mode: "trance" });
+    expect(readFanficDraftRequest(fic.metadata)).toMatchObject({ pov: "second", povCharacter: "" });
     expect(readFanficLinkedChatIds(chats.get(String(fic.id))!.metadata)).toEqual([]);
 
     const unwritten = setup({ mode: "trance", messages: [], metadata: { trance: { script: null } } });
     await expect(startFanficFromChat({ storage: unwritten.storage, llm }, { chatId: "rp" })).rejects.toThrow(
       "This session hasn't been written yet",
     );
+  });
+
+  it("inherits the active persona id when a source trance session had personaId unset", async () => {
+    const { storage, chats } = setup({ mode: "trance", messages: [], metadata: tranceMetadata });
+    chats.get("rp")!.personaId = null;
+    storage.list = async <T = unknown>(entity: StorageEntity): Promise<T[]> =>
+      (entity === "personas"
+        ? [{ id: "active-me", name: "Chai", isActive: true, description: "They/them." }]
+        : []) as T[];
+    const { llm } = llmReplying(JSON.stringify(draft));
+
+    const fic = await startFanficFromChat({ storage, llm }, { chatId: "rp" });
+
+    expect(fic.personaId).toBe("active-me");
   });
 
   it("is no draft for an ordinary fic", () => {

@@ -18,10 +18,13 @@ import {
 } from "./outline";
 import {
   buildFanficChapterGuide,
+  buildFanficExtraGuide,
   buildFanficOutlineMessages,
   buildFanficRevisionGuide,
   FANFIC_OUTLINE_PLOT_RULES,
   buildFanficSystemSegments,
+  fanficInvolvesPersona,
+  fanficUserReplacement,
   labelFanficChapterHistory,
   renderFanficCastCards,
   stripFanficChapterHeading,
@@ -134,11 +137,36 @@ describe("fanfic prompts", () => {
     expect(ch1).toContain("Keep Chapter 2 (Thaw) for next time");
     expect(ch1).toContain("Respect what each character knows");
     expect(ch1).not.toContain("final planned chapter");
+    expect(ch1).toContain("Keep third person limited and past tense");
+    expect(ch1).not.toContain("fresh moment");
     const ch2 = buildFanficChapterGuide(state, 2, "More banter.");
     expect(ch2).toContain("final planned chapter");
+    expect(ch2).toContain("Open on a fresh moment and image");
     expect(ch2).not.toContain("for next time");
     expect(ch2).toContain("Requester's notes for this chapter:\nMore banter.");
     expect(buildFanficChapterGuide(state, 3)).toContain("goes past the outline");
+  });
+
+  it("anchors POV, tense, and style notes next to chapter, extra, and revision guides", () => {
+    const styled = writingState({
+      pov: "second",
+      tense: "present",
+      styleNotes: "Never open a scene by describing smells. Keep dialogue clipped.",
+    });
+    const ch1 = buildFanficChapterGuide(styled, 1);
+    const extra = buildFanficExtraGuide(styled, { label: "1.5", follows: "1" });
+    const revise = buildFanficRevisionGuide(
+      styled,
+      { label: "1", mainNumber: 1, extra: null },
+      "Tighten the ending.",
+      "Old draft.",
+    );
+    for (const guide of [ch1, extra, revise]) {
+      expect(guide).toContain("second person");
+      expect(guide).toContain("present tense");
+      expect(guide).toContain("Never open a scene by describing smells.");
+    }
+    expect(ch1).toContain("Stay under roughly 2700 words");
   });
 
   it("asks outlines for irreversible chapter turns and explicit knowledge boundaries", () => {
@@ -203,6 +231,24 @@ describe("fanfic prompts", () => {
       { name: "Crowley", description: "{{char}} teases {{user}}.", personality: "", mesExample: "" },
     ]);
     expect(cards).toBe("### Crowley\nDescription: Crowley teases another character.");
+    expect(
+      renderFanficCastCards(
+        [{ name: "Crowley", description: "{{char}} teases {{user}}." }],
+        undefined,
+        fanficUserReplacement(writingState({ pov: "second" }).request, { name: "Chai" }),
+      ),
+    ).toBe("### Crowley\nDescription: Crowley teases Chai.");
+    expect(
+      renderFanficCastCards(
+        [{ name: "Crowley", description: "{{char}} teases {{user}}." }],
+        undefined,
+        fanficUserReplacement(writingState({ pov: "second" }).request, null),
+      ),
+    ).toBe("### Crowley\nDescription: Crowley teases you.");
+    expect(fanficInvolvesPersona(writingState().request, { personaName: "Chai" })).toBe(false);
+    expect(fanficInvolvesPersona(writingState({ pov: "second" }).request)).toBe(true);
+    expect(fanficInvolvesPersona(writingState({ relationships: ["Crowley/Reader"] }).request)).toBe(true);
+    expect(fanficInvolvesPersona(writingState().request, { explicitPersonaId: "persona-1" })).toBe(true);
   });
 
   it("numbers chapters from assistant messages only", () => {

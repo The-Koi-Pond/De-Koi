@@ -108,7 +108,7 @@ The rest of the Cat arrived a piece at a time: an ear, a whisker, a long striped
 "Then you had better follow me," said the Cat, "though I shan't promise to stay where you can see me."
 
 === [4/4] user | kind=prompt | name=Fanfic Chapter Guide ===
-Write chapter 2 now, about 1500 words.
+Write chapter 2 now, about 1500 words. Stay under roughly 2000 words so the chapter lands cleanly.
 
 Chapter 2: Tea Without Time
 What happens: The trail leads to the Mad Hatter's table, where the map was used as a tablecloth and then traded for a riddle.
@@ -116,6 +116,10 @@ What happens: The trail leads to the Mad Hatter's table, where the map was used 
 Keep Chapter 3 (North Is Wherever You Point) for next time: do not jump ahead into its events or reveal what it holds back; end where this chapter's turn lands.
 
 Respect what each character knows at this point in the story: nobody acts on later reveals, and earlier costs, injuries, or discoveries stay in force.
+
+Open on a fresh moment and image rather than recycling an earlier chapter's opening.
+
+Keep third person limited (Alice), past tense, and the requester's style rules: Playful, Carroll-flavoured wordplay; short scenes; let the Cat be genuinely unhelpful sometimes.
 
 Keep the narration plain and specific: say what people do and let them talk. No stacks of "he did not" beats, no "Then... Then..." chains, no ", which was worse" asides, no ending on a symbolic object.
 

@@ -5,7 +5,7 @@ import type { LlmGateway, LlmMessage } from "../../capabilities/llm";
 import type { StorageGateway } from "../../capabilities/storage";
 import type { FanficModelRecord, FanficState } from "../../contracts/types/fanfic";
 import { effectiveMaxContext } from "../../generation/context-window";
-import { loadCharacters } from "../../generation/prompt-assembly";
+import { loadCharacters, loadPersona } from "../../generation/prompt-assembly";
 import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
 import {
   assertNoFanficUnfinishedChapter,
@@ -32,6 +32,8 @@ import {
   buildFanficSystemSegments,
   FANFIC_PROSE_RULES,
   fanficContentRules,
+  fanficInvolvesPersona,
+  fanficUserReplacement,
   renderFanficCastCards,
   renderFanficRequestForPrompt,
   renderFanficVoiceSheets,
@@ -449,11 +451,26 @@ async function removeFanficBannedPhrases(
     );
   }
   const chat = await deps.storage.get("chats", input.chatId);
+  const [characters, persona] = isRecord(chat)
+    ? await Promise.all([loadCharacters(deps.storage, chat), loadPersona(deps.storage, chat)])
+    : [[], null];
+  const fanficPersona = fanficInvolvesPersona(target.state.request, {
+    explicitPersonaId: isRecord(chat) ? readString(chat.personaId).trim() || null : null,
+    personaName: persona?.name ?? null,
+  })
+    ? persona
+    : null;
   const castCards = renderFanficCastCards(
-    isRecord(chat) ? await loadCharacters(deps.storage, chat) : [],
+    characters,
     target.state.voices,
+    fanficUserReplacement(target.state.request, fanficPersona),
   );
-  const system = buildFanficSystemSegments({ state: target.state, castCards, worldInfo: "" })
+  const system = buildFanficSystemSegments({
+    state: target.state,
+    castCards,
+    worldInfo: "",
+    persona: fanficPersona,
+  })
     .map((segment) => segment.content)
     .join("\n\n");
   const messages: LlmMessage[] = [
