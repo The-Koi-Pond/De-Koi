@@ -1,6 +1,7 @@
 # Lorebooks Core — Hooks, Folder Tree, Form Fields & Entry Rows (`TA-4a`) Behavior Contract
 
 Clean-room specification for replacing 10 legacy files in `src/features/catalog/lorebooks/`:
+
 1. `src/features/catalog/lorebooks/query-keys.ts`
 2. `src/features/catalog/lorebooks/index.ts`
 3. `src/features/catalog/lorebooks/lib/lorebook-folder-tree.ts`
@@ -13,6 +14,7 @@ Clean-room specification for replacing 10 legacy files in `src/features/catalog/
 10. `src/features/catalog/lorebooks/components/entries/LorebookEntryDrawer.tsx`
 
 ### Cross-Cutting Rules
+
 - Import `useMutation` ONLY from `shared/hooks/use-mutation` (NEVER directly from `@tanstack/react-query`).
 - Keep every font-size utility `>= 0.5625rem` (`pnpm check:text-size`), proper UTF-8 characters (`…`, `×`, `—`, `↑`, `↓`), LF line endings, and 0 unused exports (`knip`).
 - **Portals / Z-Index / Mobile (`390x844`) Contract:**
@@ -41,6 +43,7 @@ Clean-room specification for replacing 10 legacy files in `src/features/catalog/
 ## 3. `lib/lorebook-folder-tree.ts`
 
 Exports:
+
 - `type FolderForest<T extends { id: string; parentFolderId: string | null; order: number }> = { roots: T[]; childrenByParent: Map<string, T[]> }`
 - `canReparentFolder(folders, folderId, newParentId): { ok: true } | { ok: false; reason: string }`:
   - Rejects missing `folderId` (`"Folder not found."`), self-parent (`"A folder cannot be its own parent."`), missing `newParentId` (`"Target parent folder not found."`), different `lorebookId` (`"A folder can only nest under a folder in the same lorebook."`), or nesting inside any descendant (walking ancestors with a `seen` cycle guard; `"A folder cannot be nested inside one of its own subfolders."`). Allows `newParentId === null`.
@@ -58,6 +61,7 @@ Exports:
 Re-exports `lorebookKeys` from `../query-keys`. All linked-character-book mutations invalidate `characterKeys.all` (`../../characters/query-keys`).
 
 Exports:
+
 - `useLorebooks(category?: string)`: `useQuery` (`list()` or `byCategory(category)`), lists `"lorebooks"`, filters `(lb.category ?? "uncategorized") === category` when `category` is passed, `staleTime: 5 * 60_000`, `refetchOnWindowFocus: false`.
 - `useLorebook(id: string | null)`: `useQuery` (`detail(id ?? "")`), `enabled: !!id`, throws `new ApiError("Lorebook not found", 404)` if missing, `staleTime: 5 * 60_000`, `refetchOnWindowFocus: false`, does not retry on `ApiError` 404 (otherwise up to 3).
 - `useCreateLorebook()`: `createLorebookSchema.parse(data)` → `storageApi.create<Lorebook>("lorebooks", ...)`, invalidates `lorebookKeys.all`.
@@ -86,6 +90,7 @@ Exports:
 ## 5. `components/shared/LorebookFormFields.tsx`
 
 Exports:
+
 - `FieldGroup({ label, icon: Icon, help?, children })`: header row with amber icon, label, optional `<HelpTooltip>`, and `children`.
 - `KeysEditor({ keys, onChange })`: amber keyword chips with remove (`×`) buttons + text input (Enter or Add button appends trimmed non-duplicate keyword).
 - `ToggleButton({ label, value, onChange, tooltip? })`: full-width button with amber highlight when true and `ToggleRight`/`ToggleLeft` icon.
@@ -98,6 +103,7 @@ Exports:
 ## 6. `components/entries/lorebook-entry-row-status.ts`
 
 Exports:
+
 - `type EntryStatus = "constant" | "selective" | "normal"`
 - `deriveStatus(entry: LorebookEntry): EntryStatus` (`constant` → `"constant"`, else `selective` → `"selective"`, else `"normal"`)
 - `statusToFlags(status: EntryStatus): { constant: boolean; selective: boolean }`
@@ -111,6 +117,7 @@ Exports:
 ## 7. `components/entries/LorebookEntryRowControls.tsx`
 
 Exports 4 controlled inputs:
+
 - `CompactSelect({ value, onChange, options, title?, className? })`
 - `CompactNumber({ value, onCommit, title?, ariaLabel, prefix?, suffix?, min?, max? })`: draft string state synced to `value`, commits clamped integer on blur or Enter (reverts invalid `NaN`).
 - `MobileSelect({ label, value, onChange, options })`: labeled `h-9` touch-friendly select.
@@ -124,6 +131,7 @@ Exports `LorebookFolderRow` accepting props:
 `{ folder, folders, lorebookId, entryCount, isCollapsed, onToggleCollapse, draggable, isDragging, isNestTarget?, inheritedDisabled?, onDragHandleMouseDown, onDragStart, onDragOver, onDrop, onDragEnd }`.
 
 Behavior:
+
 - Uses `useUpdateLorebookFolder` and `useDeleteLorebookFolder` with optimistic mirrors (`localEnabled`, `localName`, `localParentId`) rolling back on `onError`.
 - Drag handle (`GripVertical`), expand/collapse chevron (`aria-label`), enable/disable toggle (`aria-label`, muted icon & tooltip when `inheritedDisabled`), folder icon, inline editable folder name input (commits trimmed non-empty name on blur/Enter, reverts empty), parent folder `CompactSelect` (shown when `folders.length > 1 || localParentId !== null`, populated with `"(no parent)"` plus candidates passing `canReparentFolder`), `"parent off"` badge when `inheritedDisabled`, entry count pill, and Delete button (`showConfirmDialog` with destructive tone explaining entries move back to root when `entryCount > 0`).
 
@@ -135,6 +143,7 @@ Exports `LorebookEntryRow` accepting props:
 `{ entry, lorebookId, isExpanded, onToggleExpand, characters, characterTags, folders, draggable, isDragging, onDragHandleMouseDown, onDragStart, onDragOver, onDrop, onDragEnd, selectionMode?, isSelected?, onToggleSelected?, previewMatch?: "matched" | "constant" }`.
 
 Behavior:
+
 - Optimistic mirrors for `enabled`, `status`, `position`, `depth`, `order`, `probability` (default `100`, saved as `null` when `100`), `name`, `useRegex` — re-syncing cleanly when upstream `entry` changes without clobbering active edits.
 - Optional left-edge `3px` keyword-test accent bar & chip (`"Would activate"` / `"Always active"`) when `previewMatch` is set.
 - Compact header row: drag handle, optional `selectionMode` checkbox button, expand chevron, enable toggle, regex key-matching toggle (`Regex`), status cycle dot button (`getNextStatus`), inline editable name input (reverts empty), vectorization status icon (`Ban` excluded / `CheckCircle2` vectorized / `CircleDashed` not vectorized) with hover/focus/click popover tooltip, mobile quick-controls popover (`md:hidden`, Escape & outside-pointer close) with `MobileSelect`/`MobileNumber` for Position, Depth (when `position === 2`), Order, Probability, and Folder (when `folders.length > 0`), Lock badge when `entry.locked`, desktop inline cluster (`hidden md:flex`) with `CompactSelect`/`CompactNumber` for Position (`↑Char`/`↓Char`/`@Depth`), Depth, Order, Probability, and Folder, token estimate badge (`lg:inline-flex`), Duplicate button (`useDuplicateLorebookEntry`), and Delete button (`useDeleteLorebookEntry` with 6s `sonner` Undo toast recreating the deleted entry snapshot via `useCreateLorebookEntry`).
@@ -145,6 +154,7 @@ Behavior:
 ## 10. `components/entries/LorebookEntryDrawer.tsx`
 
 Exports `LorebookEntryDrawer({ entry, lorebookId, characters, characterTags })`:
+
 - Autosaves edits after `850ms` debounce via `useUpdateLorebookEntry`, flushes on drawer blur-out (`onBlurCapture` when `relatedTarget` leaves drawer), on switching `entry.id`, on unmount (via `mutate`), and registers an app-close guard via `registerAppCloseGuard` (`label: "Lorebook entry"`). Tracks `dirty`/`saving`/`saveError` status footer (`Saved automatically`, `Autosaving…`, `Saving…`, or retry error text).
 - Sections:
   1. Status banner (`STATUS_DOT_CLASS` + `STATUS_DESCRIPTION`).
