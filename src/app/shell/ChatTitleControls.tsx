@@ -1,26 +1,12 @@
-import { Home, MessageCircleHeart, MessageSquare } from "lucide-react";
+import { Home, MessageCircleHeart, PanelLeft } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent } from "react";
+
 import { cn } from "../../shared/lib/utils";
 import { useChatStore } from "../../shared/stores/chat.store";
 import { useUIStore } from "../../shared/stores/ui.store";
 import { getToggledAppShellLeftSidebarPanel, type AppShellLeftSidebarPanel } from "./app-shell-left-sidebar";
 
-function stopChromeDrag(event: ReactMouseEvent<HTMLElement>) {
-  event.stopPropagation();
-}
-
-export function ChatTitleControls({
-  dekiOpen: _dekiOpen = false,
-  leftSidebarPanel = "chats",
-  onLeftSidebarPanelChange,
-  onOpenDeki: _onOpenDeki,
-  onGoHome,
-  className,
-  hideDekiOnNarrow = false,
-  hideHome = false,
-  hideDeki = false,
-  showDivider = true,
-}: {
+interface ChatTitleControlsProps {
   dekiOpen?: boolean;
   leftSidebarPanel?: AppShellLeftSidebarPanel;
   onLeftSidebarPanelChange?: (panel: AppShellLeftSidebarPanel) => void;
@@ -31,86 +17,120 @@ export function ChatTitleControls({
   hideHome?: boolean;
   hideDeki?: boolean;
   showDivider?: boolean;
-}) {
+}
+
+function stopChromePropagation(event: ReactMouseEvent<HTMLElement>) {
+  event.stopPropagation();
+}
+
+export function ChatTitleControls({
+  dekiOpen: _dekiOpen = false,
+  leftSidebarPanel = "chats",
+  onLeftSidebarPanelChange,
+  onOpenDeki,
+  onGoHome,
+  className,
+  hideDekiOnNarrow = false,
+  hideHome = false,
+  hideDeki = false,
+  showDivider = true,
+}: ChatTitleControlsProps) {
   const setActiveChatId = useChatStore((s) => s.setActiveChatId);
   const closeAllDetails = useUIStore((s) => s.closeAllDetails);
-  const chatSidebarOpen = leftSidebarPanel === "chats";
-  const dekiSidebarOpen = leftSidebarPanel === "deki";
-  const dekiButtonActive = dekiSidebarOpen;
+  const toggleSidebar = useUIStore((s) => s.toggleSidebar);
 
-  const toggleChatSidebar = () => {
-    onLeftSidebarPanelChange?.(getToggledAppShellLeftSidebarPanel(leftSidebarPanel, "chats"));
+  const chatsOpen = leftSidebarPanel === "chats";
+  const dekiSidebarOpen = leftSidebarPanel === "deki";
+  const chatsLabel = chatsOpen ? "Close chats" : "Open chats";
+
+  const handleToggleChats = () => {
+    if (onLeftSidebarPanelChange) {
+      onLeftSidebarPanelChange(getToggledAppShellLeftSidebarPanel(leftSidebarPanel, "chats"));
+      return;
+    }
+    toggleSidebar();
   };
 
-  const goHome = () => {
+  const handleGoHome = () => {
     setActiveChatId(null);
     closeAllDetails();
     onGoHome?.();
   };
 
-  const toggleDekiSidebar = () => {
-    onLeftSidebarPanelChange?.(getToggledAppShellLeftSidebarPanel(leftSidebarPanel, "deki"));
+  const handleToggleDeki = () => {
+    if (onLeftSidebarPanelChange) {
+      onLeftSidebarPanelChange(getToggledAppShellLeftSidebarPanel(leftSidebarPanel, "deki"));
+      return;
+    }
+    onOpenDeki?.();
   };
 
   return (
-    <div className={cn("mari-chat-title-controls flex h-full shrink-0 items-center gap-1.5", className)}>
+    <div
+      className={cn("mari-chat-title-controls flex h-full shrink-0 items-center gap-0.5", className)}
+      onMouseDown={stopChromePropagation}
+      onDoubleClick={stopChromePropagation}
+    >
       <button
         type="button"
-        onClick={toggleChatSidebar}
-        onMouseDown={stopChromeDrag}
-        onDoubleClick={stopChromeDrag}
         data-tour="sidebar-toggle"
+        onClick={handleToggleChats}
+        aria-label={chatsLabel}
+        title={chatsLabel}
+        aria-pressed={chatsOpen}
         className={cn(
-          "mari-titlebar-action hit-slop relative rounded-md p-1.5 transition-colors duration-100 active:scale-[0.96]",
-          chatSidebarOpen
-            ? "mari-titlebar-action-active text-[color-mix(in_srgb,var(--primary)_54%,var(--muted-foreground))] [&>svg]:stroke-[2.3]"
+          "mari-titlebar-action de-koi-icon-target relative rounded-md transition-colors duration-100 active:scale-[0.96]",
+          chatsOpen
+            ? "mari-titlebar-action-active text-[var(--primary)]"
             : "text-[var(--muted-foreground)] hover:text-[var(--primary)]",
         )}
-        title={chatSidebarOpen ? "Close chats" : "Open chats"}
-        aria-label={chatSidebarOpen ? "Close chats" : "Open chats"}
-        aria-pressed={chatSidebarOpen}
       >
-        <MessageSquare size="0.875rem" />
-        {chatSidebarOpen && (
-          <span className="absolute -bottom-0.5 left-1/2 h-0.5 w-3 -translate-x-1/2 rounded-full bg-gradient-to-r from-teal-500 to-cyan-500" />
+        <PanelLeft size="0.95rem" aria-hidden />
+        {chatsOpen && (
+          <span
+            className="absolute -bottom-0.5 left-1/2 h-0.5 w-3 -translate-x-1/2 rounded-full bg-[var(--primary)]"
+            aria-hidden
+          />
         )}
       </button>
+
       {!hideHome && (
         <button
           type="button"
-          onClick={goHome}
-          onMouseDown={stopChromeDrag}
-          onDoubleClick={stopChromeDrag}
-          className="mari-titlebar-action hit-slop rounded-md p-1.5 text-[var(--muted-foreground)] transition-colors duration-100 hover:text-[var(--primary)] active:scale-[0.96]"
-          title="Home"
+          onClick={handleGoHome}
           aria-label="Home"
+          title="Home"
+          className="mari-titlebar-action de-koi-icon-target relative rounded-md text-[var(--muted-foreground)] transition-colors duration-100 hover:text-[var(--primary)] active:scale-[0.96]"
         >
           <Home size="0.95rem" aria-hidden />
         </button>
       )}
+
       {!hideDeki && (
         <button
           type="button"
-          onClick={toggleDekiSidebar}
-          onMouseDown={stopChromeDrag}
-          onDoubleClick={stopChromeDrag}
+          onClick={handleToggleDeki}
+          aria-label="Deki-senpai"
+          title="Deki-senpai"
+          aria-pressed={dekiSidebarOpen}
           className={cn(
-            "mari-titlebar-action hit-slop relative rounded-md p-1 transition-colors duration-100 active:scale-[0.96]",
-            hideDekiOnNarrow && "mari-titlebar-action-mobile-optional",
-            dekiButtonActive
-              ? "mari-titlebar-action-active text-[color-mix(in_srgb,var(--primary)_54%,var(--muted-foreground))]"
+            "mari-titlebar-action de-koi-icon-target relative rounded-md transition-colors duration-100 active:scale-[0.96]",
+            hideDekiOnNarrow && "hidden sm:inline-flex",
+            dekiSidebarOpen
+              ? "mari-titlebar-action-active text-[var(--primary)]"
               : "text-[var(--muted-foreground)] hover:text-[var(--primary)]",
           )}
-          title="Deki-senpai"
-          aria-label="Deki-senpai"
-          aria-pressed={dekiButtonActive}
         >
           <MessageCircleHeart size="0.95rem" aria-hidden />
-          {dekiButtonActive && (
-            <span className="absolute -bottom-0.5 left-1/2 h-0.5 w-3 -translate-x-1/2 rounded-full bg-gradient-to-r from-teal-500 to-cyan-500" />
+          {dekiSidebarOpen && (
+            <span
+              className="absolute -bottom-0.5 left-1/2 h-0.5 w-3 -translate-x-1/2 rounded-full bg-[var(--primary)]"
+              aria-hidden
+            />
           )}
         </button>
       )}
+
       {showDivider && <span className="mari-chat-title-divider" aria-hidden />}
     </div>
   );

@@ -1,5 +1,6 @@
-import { CheckSquare, MessageSquare, Plus, Square as SquareIcon, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { CheckSquare, ListChecks, Loader2, MessageCircleHeart, Plus, Square, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+
 import { dekiSessionMessageCount, type DekiSession } from "../../engine/deki/deki-history";
 import { showConfirmDialog } from "../../shared/lib/app-dialogs";
 import { cn } from "../../shared/lib/utils";
@@ -10,292 +11,330 @@ import {
   toggleDekiSessionSelection,
 } from "./deki-sidebar-selection";
 
-function messageCountLabel(count: number | null): string | null {
-  return count === null ? null : `${count} message${count === 1 ? "" : "s"}`;
-}
+const NARROW_VIEWPORT_WIDTH_PX = 768;
 
-type DekiSidebarProps = {
-  sessions: DekiSession[];
+export interface DekiSidebarProps {
+  sessions: readonly DekiSession[];
   activeSessionId: string | null;
   unreadSessionIds: ReadonlySet<string>;
-  dekiOpen: boolean;
-  onOpenSession: (sessionId: string) => void;
-  onCreateSession: () => void;
-  onDeleteSession: (sessionId: string) => void;
-  onDeleteSessions: (sessionIds: string[]) => void;
-  onClose: () => void;
-  /** In the Pond rail layout: the header's fold-away "‹" replaces the close ✕ (see ColumnCollapseButton). */
+  loading: boolean;
+  error: string | null;
+  creatingSession?: boolean;
+  deletingSessionId?: string | null;
+  onSelectSession: (sessionId: string) => void | Promise<void>;
+  onCreateSession: () => void | Promise<void>;
+  onDeleteSession: (sessionId: string) => void | Promise<void>;
+  onDeleteSessions: (sessionIds: readonly string[]) => void | Promise<void>;
+  onRetry?: () => void;
+  onRequestClose: () => void;
   onCollapse?: () => void;
-};
+}
+
+function formatSessionMeta(session: DekiSession): string {
+  const count = dekiSessionMessageCount(session);
+  if (count === null) return "Deki chat";
+  if (count === 0) return "New chat";
+  return `${count} ${count === 1 ? "message" : "messages"}`;
+}
 
 export function DekiSidebar({
   sessions,
   activeSessionId,
   unreadSessionIds,
-  dekiOpen,
-  onOpenSession,
+  loading,
+  error,
+  creatingSession = false,
+  deletingSessionId = null,
+  onSelectSession,
   onCreateSession,
   onDeleteSession,
   onDeleteSessions,
-  onClose,
+  onRetry,
+  onRequestClose,
   onCollapse,
 }: DekiSidebarProps) {
-  const [multiSelectMode, setMultiSelectMode] = useState(false);
-  const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchDeleting, setBatchDeleting] = useState(false);
+
   const orderedSessionIds = useMemo(() => sessions.map((session) => session.id), [sessions]);
-  const selectedVisibleSessionIds = useMemo(
-    () => getSelectedDekiSessionIds(selectedSessionIds, orderedSessionIds),
-    [orderedSessionIds, selectedSessionIds],
+  const selectedSessionIds = useMemo(
+    () => getSelectedDekiSessionIds(selectedIds, orderedSessionIds),
+    [orderedSessionIds, selectedIds],
   );
-
-  const exitMultiSelect = useCallback(() => {
-    setMultiSelectMode(false);
-    setSelectedSessionIds(new Set());
-  }, []);
-
-  const toggleSelectSession = useCallback((sessionId: string) => {
-    setSelectedSessionIds((current) => toggleDekiSessionSelection(current, sessionId));
-  }, []);
 
   useEffect(() => {
-    setSelectedSessionIds((current) => new Set(getSelectedDekiSessionIds(current, orderedSessionIds)));
-  }, [orderedSessionIds]);
-
-  const closeOnNarrowViewport = useCallback(() => {
-    if (typeof window !== "undefined" && window.innerWidth < 768) onClose();
-  }, [onClose]);
-
-  const handleOpenSession = useCallback(
-    (sessionId: string) => {
-      onOpenSession(sessionId);
-      closeOnNarrowViewport();
-    },
-    [closeOnNarrowViewport, onOpenSession],
-  );
-
-  const handleCreateSession = useCallback(() => {
-    onCreateSession();
-    closeOnNarrowViewport();
-  }, [closeOnNarrowViewport, onCreateSession]);
-
-  const handleDeleteSession = useCallback(
-    async (session: DekiSession) => {
-      if (
-        await showConfirmDialog({
-          title: "Delete Deki Chat",
-          message: `Delete "${session.title}"?`,
-          confirmLabel: "Delete",
-          tone: "destructive",
-        })
-      ) {
-        onDeleteSession(session.id);
-      }
-    },
-    [onDeleteSession],
-  );
-
-  const handleDeleteSelectedSessions = useCallback(async () => {
-    const sessionIds = getSelectedDekiSessionIds(selectedSessionIds, orderedSessionIds);
-    if (sessionIds.length === 0) return;
-    const copy = getDekiBatchDeleteCopy(sessionIds.length);
-    if (
-      await showConfirmDialog({
-        title: copy.title,
-        message: copy.message,
-        confirmLabel: "Delete",
-        tone: "destructive",
-      })
-    ) {
-      onDeleteSessions(sessionIds);
-      exitMultiSelect();
+    if (sessions.length <= 1 && selectionMode) {
+      setSelectionMode(false);
+      setSelectedIds(new Set());
     }
-  }, [exitMultiSelect, onDeleteSessions, orderedSessionIds, selectedSessionIds]);
+  }, [selectionMode, sessions.length]);
+
+  const closeIfNarrow = () => {
+    if (typeof window !== "undefined" && window.innerWidth < NARROW_VIEWPORT_WIDTH_PX) {
+      onRequestClose();
+    }
+  };
+
+  const handleOpenSession = (sessionId: string) => {
+    if (selectionMode) {
+      setSelectedIds((current) => toggleDekiSessionSelection(current, sessionId));
+      return;
+    }
+    void onSelectSession(sessionId);
+    closeIfNarrow();
+  };
+
+  const handleCreateSession = () => {
+    void onCreateSession();
+    closeIfNarrow();
+  };
+
+  const handleDeleteSingle = async (session: DekiSession) => {
+    const copy = getDekiBatchDeleteCopy(1);
+    const confirmed = await showConfirmDialog({
+      title: copy.title,
+      message: `Delete "${session.title || "New Deki Chat"}"?`,
+      confirmLabel: "Delete",
+      tone: "destructive",
+    });
+    if (!confirmed) return;
+    await onDeleteSession(session.id);
+  };
+
+  const handleDeleteSelected = async () => {
+    if (selectedSessionIds.length === 0 || batchDeleting) return;
+    const copy = getDekiBatchDeleteCopy(selectedSessionIds.length);
+    const confirmed = await showConfirmDialog({
+      title: copy.title,
+      message: copy.message,
+      confirmLabel: "Delete",
+      tone: "destructive",
+    });
+    if (!confirmed) return;
+
+    setBatchDeleting(true);
+    try {
+      await onDeleteSessions(selectedSessionIds);
+      setSelectedIds(new Set());
+      setSelectionMode(false);
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
+  const handleRowKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>, sessionId: string) => {
+    if (event.repeat) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    handleOpenSession(sessionId);
+  };
 
   return (
-    <nav data-component="DekiSidebar" aria-label="Deki-senpai chats" className="mari-chat-sidebar flex h-full flex-col">
+    <nav data-component="DekiSidebar" aria-label="Deki-senpai chats" className="flex h-full flex-col">
       <div
         className={cn(
-          "mari-sidebar-header relative flex h-12 items-center justify-between bg-[var(--card)]/80 px-4 backdrop-blur-sm",
+          "mari-sidebar-header flex h-12 shrink-0 items-center justify-between gap-2 px-3",
           onCollapse && "pl-0",
         )}
       >
-        <div className="absolute inset-x-0 bottom-0 h-px bg-[var(--border)]/30" />
-        <div className="flex min-w-0 items-center gap-2 self-stretch">
+        <div className="flex min-w-0 flex-1 items-center gap-2 self-stretch">
           {onCollapse && <ColumnCollapseButton onCollapse={onCollapse} />}
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-500">
-            <MessageSquare size="0.875rem" />
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--primary)]/15 text-[var(--primary)]">
+              <MessageCircleHeart size="0.9rem" aria-hidden />
+            </div>
+            <h2 className="de-koi-display-title truncate text-sm font-semibold text-[var(--foreground)]">
+              Deki-senpai
+            </h2>
           </div>
-          <h2 className="retro-glow-text de-koi-display-title truncate text-sm font-bold">Deki-senpai</h2>
         </div>
         {!onCollapse && (
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-all hover:bg-[var(--sidebar-accent)] hover:text-[var(--primary)] active:scale-90"
-            title="Close Deki chats"
+            onClick={onRequestClose}
             aria-label="Close Deki chats"
+            title="Close Deki chats"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-accent)] hover:text-[var(--foreground)] active:scale-90"
           >
-            <X size="1rem" />
+            <X size="1rem" aria-hidden />
           </button>
         )}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col px-3 py-2">
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="min-w-0 text-[0.625rem] font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
-            Chat History
-          </div>
-          <div className="flex items-center gap-1">
-            {sessions.length > 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (multiSelectMode) exitMultiSelect();
-                  else setMultiSelectMode(true);
-                }}
-                className={cn(
-                  "rounded-md p-1 text-[var(--muted-foreground)] transition-all hover:bg-[var(--sidebar-accent)] hover:text-[var(--primary)] active:scale-90",
-                  multiSelectMode && "bg-[var(--sidebar-accent)] text-[var(--primary)]",
-                )}
-                title={multiSelectMode ? "Cancel Deki selection" : "Select Deki chats"}
-                aria-label={multiSelectMode ? "Cancel Deki selection" : "Select Deki chats"}
-              >
-                {multiSelectMode ? <X size="0.8125rem" /> : <CheckSquare size="0.8125rem" />}
-              </button>
-            )}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--sidebar-border)] px-3 py-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+          Chat History
+        </span>
+        <div className="flex items-center gap-1">
+          {sessions.length > 1 && (
             <button
               type="button"
-              onClick={handleCreateSession}
-              className="rounded-md p-1 text-[var(--muted-foreground)] transition-all hover:bg-[var(--sidebar-accent)] hover:text-[var(--primary)] active:scale-90"
-              title="New Deki chat"
-              aria-label="New Deki chat"
+              onClick={() => {
+                setSelectionMode((prev) => {
+                  if (prev) setSelectedIds(new Set());
+                  return !prev;
+                });
+              }}
+              aria-label={selectionMode ? "Exit selection mode" : "Select Deki chats"}
+              aria-pressed={selectionMode}
+              title={selectionMode ? "Cancel selection" : "Select chats"}
+              className={cn(
+                "flex h-7 w-7 items-center justify-center rounded-lg transition-colors",
+                selectionMode
+                  ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+                  : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+              )}
             >
-              <Plus size="0.8125rem" />
+              <ListChecks size="0.875rem" aria-hidden />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCreateSession}
+            disabled={creatingSession}
+            aria-label="New Deki chat"
+            title="New Deki chat"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {creatingSession ? (
+              <Loader2 size="0.75rem" className="animate-spin" aria-hidden />
+            ) : (
+              <Plus size="0.8rem" aria-hidden />
+            )}
+            <span>New</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        {loading && sessions.length === 0 ? (
+          <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--muted-foreground)]">
+            <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" aria-hidden />
+            <span>Loading Deki chats...</span>
+          </div>
+        ) : error && sessions.length === 0 ? (
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)]/70 p-3 text-center text-xs">
+            <p className="text-[var(--muted-foreground)]">{error}</p>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-1 font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
+              >
+                Try again
+              </button>
+            )}
+          </div>
+        ) : sessions.length === 0 ? (
+          <div className="px-3 py-8 text-center text-xs text-[var(--muted-foreground)]">
+            No Deki-senpai chats yet. Start one to ask questions or get help.
+          </div>
+        ) : (
+          <ul className="space-y-1">
+            {sessions.map((session) => {
+              const isActive = session.id === activeSessionId;
+              const isUnread = unreadSessionIds.has(session.id);
+              const isSelected = selectedIds.has(session.id);
+              const isDeleting = deletingSessionId === session.id;
+              const title = session.title?.trim() || "New Deki Chat";
+
+              return (
+                <li key={session.id}>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    data-deki-session-id={session.id}
+                    data-deki-session-unread={isUnread ? "true" : "false"}
+                    aria-current={!selectionMode && isActive ? "true" : undefined}
+                    onClick={() => handleOpenSession(session.id)}
+                    onKeyDown={(event) => handleRowKeyDown(event, session.id)}
+                    className={cn(
+                      "group relative flex items-center gap-2 rounded-xl px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]",
+                      isActive && !selectionMode
+                        ? "bg-[var(--accent)] text-[var(--foreground)]"
+                        : "text-[var(--foreground)]/85 hover:bg-[var(--accent)]/55",
+                      isSelected && selectionMode && "bg-[var(--primary)]/12 ring-1 ring-[var(--primary)]/35",
+                    )}
+                  >
+                    {selectionMode && (
+                      <span className="shrink-0 text-[var(--primary)]" aria-hidden>
+                        {isSelected ? (
+                          <CheckSquare size="0.95rem" />
+                        ) : (
+                          <Square size="0.95rem" className="text-[var(--muted-foreground)]" />
+                        )}
+                      </span>
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        {isUnread && (
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full bg-[var(--primary)]"
+                            aria-label="Unread reply"
+                          />
+                        )}
+                        <span className="truncate text-xs font-medium">{title}</span>
+                      </div>
+                      <div className="mt-0.5 truncate text-xs text-[var(--muted-foreground)]">
+                        {formatSessionMeta(session)}
+                      </div>
+                    </div>
+
+                    {!selectionMode && (
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        aria-label={`Delete ${title}`}
+                        title="Delete"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleDeleteSingle(session);
+                        }}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--muted-foreground)] opacity-0 transition-opacity hover:bg-rose-500/15 hover:text-rose-400 focus-visible:opacity-100 group-hover:opacity-100 max-md:opacity-100 disabled:opacity-40"
+                      >
+                        {isDeleting ? (
+                          <Loader2 size="0.8rem" className="animate-spin" aria-hidden />
+                        ) : (
+                          <Trash2 size="0.8rem" aria-hidden />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {selectionMode && (
+        <div className="mari-sidebar-footer flex shrink-0 items-center justify-between gap-2 border-t border-[var(--sidebar-border)] px-3 py-2 text-xs">
+          <span className="font-medium text-[var(--muted-foreground)]">{selectedSessionIds.length} selected</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectionMode(false);
+                setSelectedIds(new Set());
+              }}
+              className="rounded-lg border border-[var(--border)] px-2.5 py-1 font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={selectedSessionIds.length === 0 || batchDeleting}
+              aria-label="Delete selected Deki chats"
+              onClick={() => void handleDeleteSelected()}
+              className="rounded-lg bg-rose-600 px-2.5 py-1 font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+            >
+              Delete
             </button>
           </div>
         </div>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
-          {sessions.map((session) => {
-            const isActive = dekiOpen && activeSessionId === session.id;
-            const hasUnread = unreadSessionIds.has(session.id);
-            const countLabel = messageCountLabel(dekiSessionMessageCount(session));
-            const isSelected = selectedSessionIds.has(session.id);
-            return (
-              <div
-                key={session.id}
-                data-deki-session-id={session.id}
-                data-deki-session-unread={hasUnread ? "true" : undefined}
-                onClick={() => {
-                  if (multiSelectMode) {
-                    toggleSelectSession(session.id);
-                    return;
-                  }
-                  handleOpenSession(session.id);
-                }}
-                className={cn(
-                  "group relative flex items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-all has-[[data-row-action]:focus-visible]:ring-2 has-[[data-row-action]:focus-visible]:ring-sky-400/45",
-                  multiSelectMode && isSelected
-                    ? "bg-sky-500/10 text-[var(--sidebar-foreground)] ring-1 ring-sky-400/25"
-                    : isActive
-                      ? "bg-[var(--sidebar-accent)] text-[var(--sidebar-accent-foreground)] shadow-sm"
-                      : "text-[var(--sidebar-foreground)] hover:bg-[var(--sidebar-accent)]/60",
-                )}
-              >
-                {multiSelectMode && (
-                  <div className="shrink-0 text-sky-500">
-                    {isSelected ? (
-                      <CheckSquare size="0.875rem" />
-                    ) : (
-                      <SquareIcon size="0.875rem" className="text-[var(--muted-foreground)]" />
-                    )}
-                  </div>
-                )}
-                {isActive && !multiSelectMode && (
-                  <span className="absolute -left-0.5 top-1/2 h-5 w-1 -translate-y-1/2 rounded-full bg-sky-400" />
-                )}
-                <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-500">
-                  <MessageSquare size="0.8125rem" />
-                  {hasUnread && (
-                    <span
-                      className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-sky-400 ring-2 ring-[var(--background)]"
-                      title="New Deki message"
-                      aria-label="New Deki message"
-                    />
-                  )}
-                </div>
-                {/* The Delete button sits outside this block, so it can be the row's button. */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  data-row-action
-                  aria-label={hasUnread ? session.title + ", new Deki message" : session.title}
-                  onKeyDown={(event) => {
-                    if (event.target !== event.currentTarget) return;
-                    if (event.key !== "Enter" && event.key !== " ") return;
-                    event.preventDefault();
-                    // Holding the key auto-repeats keydown; activate once.
-                    if (event.repeat) return;
-                    if (multiSelectMode) {
-                      toggleSelectSession(session.id);
-                      return;
-                    }
-                    handleOpenSession(session.id);
-                  }}
-                  className="min-w-0 flex-1 outline-none"
-                >
-                  <span className="block truncate text-xs font-medium">{session.title}</span>
-                  {countLabel && (
-                    <span className="block truncate text-[0.625rem] text-[var(--muted-foreground)]">{countLabel}</span>
-                  )}
-                </div>
-                {!multiSelectMode && (
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void handleDeleteSession(session);
-                    }}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] opacity-0 transition-all hover:bg-[var(--sidebar-accent)] hover:text-[var(--destructive)] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--destructive)]/35 active:scale-90 group-hover:opacity-100 max-md:opacity-100"
-                    title="Delete Deki chat"
-                    aria-label={`Delete ${session.title}`}
-                  >
-                    <Trash2 size="0.8125rem" strokeWidth={1.9} aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {multiSelectMode && (
-          <div className="mt-2 rounded-lg border border-[var(--border)]/35 bg-[var(--card)]/70 p-2">
-            <div className="mb-2 text-center text-[0.6875rem] font-medium text-[var(--muted-foreground)]">
-              {selectedVisibleSessionIds.length} selected
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={exitMultiSelect}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs font-medium transition-all hover:bg-[var(--accent)]"
-              >
-                <X size="0.75rem" />
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDeleteSelectedSessions()}
-                disabled={selectedVisibleSessionIds.length === 0}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--destructive)]/10 px-3 py-2 text-xs font-medium text-[var(--destructive)] transition-all hover:bg-[var(--destructive)]/20 disabled:opacity-40"
-                aria-label="Delete selected Deki chats"
-              >
-                <Trash2 size="0.75rem" />
-                Delete
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      )}
     </nav>
   );
 }

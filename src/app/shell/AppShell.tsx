@@ -1,16 +1,55 @@
-// --------------------------------------------------------------
-// Layout: Main App Shell (Discord-like three-column)
-// --------------------------------------------------------------
-import { ChatSidebar, type ChatSidebarTab } from "./chat-sidebar";
-import { AppFindOverlay } from "./AppFindOverlay";
-import { TopBar } from "./TopBar";
+import { HelpCircle, Loader2 } from "lucide-react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+
+import { MUSIC_DJ_MINI_PLAYER_MODULE_ID } from "../../engine/contracts/constants/core-modules";
+import type { DekiMessage } from "../../engine/deki/deki-entry";
+import type { DekiSession } from "../../engine/deki/deki-history";
+import {
+  subscribeAutomaticMemoryCaptureCompletions,
+  subscribeAutomaticMemoryCaptureStatuses,
+} from "../../engine/generation/automatic-memory-capture-events";
+import { useClearAutonomousUnread } from "../../features/catalog/chats/autonomous-unread";
+import { chatKeys, useChatSummaries } from "../../features/catalog/chats/sidebar";
+import { useLocalNotificationNavigation } from "../../features/shell/actions/chat-navigation";
+import { useIsCoreModuleEnabled } from "../../features/shell/plugins/shell";
+import { onDesktopWindowCloseRequested } from "../../shared/api/window-controls-api";
 import { TopBarActionsProvider } from "../../shared/components/mobile-shell-actions";
-import { WindowTitleBar } from "./WindowTitleBar";
-import { MobileTabBar } from "./MobileTabBar";
-import { NavRail } from "./NavRail";
-import { ColumnCollapseButton } from "./ColumnCollapseButton";
-import { UserStatusBar } from "./UserStatusBar";
+import { ImagePromptReviewHost } from "../../shared/components/ui/ImagePromptReviewHost";
+import { useEscapeOverlay } from "../../shared/hooks/use-escape-overlay";
+import { useIdleDetection } from "../../shared/hooks/use-idle-detection";
+import { usePageActivity } from "../../shared/hooks/use-page-activity";
+import {
+  hasPendingAppCloseWork,
+  registerBrowserBeforeUnloadGuard,
+  registerEditorDirtyAppCloseGuard,
+  registerEphemeralAttachmentDraftAppCloseGuard,
+  requestGuardedAppClose,
+} from "../../shared/lib/app-close-guard";
+import { parseChatMetadata } from "../../shared/lib/chat-display";
 import { DISCOVERY_APP_EVENT, type DiscoveryAppEventDetail } from "../../shared/lib/discovery-navigation";
+import { listenDraftPersistenceFailures } from "../../shared/lib/draft-persistence-events";
+import { toUserMessage } from "../../shared/lib/error-message";
+import { HELP_REQUEST_EVENT } from "../../shared/lib/help-events";
+import { markPerformanceMilestoneOnce } from "../../shared/lib/performance-diagnostics";
+import { cn } from "../../shared/lib/utils";
+import { watchVisualViewportHeightVar } from "../../shared/lib/visual-viewport";
+import { useChatStore } from "../../shared/stores/chat.store";
+import { useSetupJourneyStore } from "../../shared/stores/setup-journey.store";
 import {
   getTrackerPanelWidthForProfile,
   RIGHT_PANEL_WIDTH_MAX,
@@ -19,76 +58,31 @@ import {
   SIDEBAR_WIDTH_MIN,
   useUIStore,
 } from "../../shared/stores/ui.store";
-import type { TrackerPanelSizeProfile } from "../../shared/stores/ui.store";
-import { useChatStore } from "../../shared/stores/chat.store";
-import { useSetupJourneyStore } from "../../shared/stores/setup-journey.store";
-import { useAgentStore } from "../../shared/stores/agent.store";
-import { useClearAutonomousUnread } from "../../features/catalog/chats/autonomous-unread";
-import { chatKeys, useChatSummaries } from "../../features/catalog/chats/index";
-import { dekiSessionsApi } from "./app-shell-deki-sessions";
-import type { DekiSession, DekiSessionsState } from "../../engine/deki/deki-history";
-import { useIsCoreModuleEnabled } from "../../features/shell/plugins/shell";
-import { MUSIC_DJ_MINI_PLAYER_MODULE_ID } from "../../engine/contracts/constants/core-modules";
-import { useIdleDetection } from "../../shared/hooks/use-idle-detection";
-import { useEscapeOverlay } from "../../shared/hooks/use-escape-overlay";
-import { ImagePromptReviewHost } from "../../shared/components/ui/ImagePromptReviewHost";
-import { cn } from "../../shared/lib/utils";
-import { parseChatMetadata } from "../../shared/lib/chat-display";
-import { watchVisualViewportHeightVar } from "../../shared/lib/visual-viewport";
-import { HELP_REQUEST_EVENT } from "../../shared/lib/help-events";
-// Not the package index: that also loads the client session reset and its tracker helpers.
-import { useLocalNotificationNavigation } from "../../features/shell/actions/chat-navigation";
-import { markPerformanceMilestoneOnce } from "../../shared/lib/performance-diagnostics";
-import { onDesktopWindowCloseRequested } from "../../shared/api/window-controls-api";
-import {
-  hasPendingAppCloseWork,
-  registerBrowserBeforeUnloadGuard,
-  registerEditorDirtyAppCloseGuard,
-  registerEphemeralAttachmentDraftAppCloseGuard,
-  requestGuardedAppClose,
-} from "../../shared/lib/app-close-guard";
-import { listenDraftPersistenceFailures } from "../../shared/lib/draft-persistence-events";
+import { AutomaticMemoryMaintenanceStartup } from "../startup/AutomaticMemoryMaintenanceStartup";
+import { LiveStorageSync } from "../startup/LiveStorageSync";
+import { PhoneNotificationsStartup } from "../startup/PhoneNotificationsStartup";
+import { autonomousUnreadClearKey } from "./app-shell-autonomous-unread";
 import {
   discoveryActionReplacesCenterSurface,
-  getAutomaticMemoryCaptureToast,
   getAppShellCenterSurfaceState,
+  getAutomaticMemoryCaptureToast,
   getSetupJourneyHost,
   shouldBeginSetupJourney,
 } from "./app-shell-center-surfaces";
+import { subscribeContinuityDirectorRefreshCacheInvalidation } from "./app-shell-continuity-director";
+import { getDekiSessionSelectAction } from "./app-shell-deki-session";
+import { dekiSessionsApi } from "./app-shell-deki-sessions";
 import {
   closeDiscoverHistory,
   useCloseDiscoverWhenChatOpens,
   useDiscoverHistoryLifecycle,
 } from "./app-shell-discover-history";
 import {
+  getAppShellLeftSidebarState,
   setAppShellLeftSidebarPanel,
   shouldCloseFirstRunPhoneDrawer,
   type AppShellLeftSidebarPanel,
 } from "./app-shell-left-sidebar";
-import {
-  getAppShellSideLayout,
-  getColumnContent,
-  shouldAutoCloseSidePanel,
-  type AppShellColumnContent,
-} from "./app-shell-side-layout";
-import { getDekiSessionSelectAction } from "./app-shell-deki-session";
-import { getDetailRouteView } from "./detail-route-registry";
-import { isTrackerPanelAvailableForChatMode } from "./app-shell-tracker-panel";
-import { autonomousUnreadClearKey } from "./app-shell-autonomous-unread";
-import { shouldUseLowPowerShellMode, syncShellRootAttributes } from "./shell-performance";
-import { loadModeSurface } from "./mode-surface-loader";
-import { requestIdleWork } from "./idle-work";
-import { usePageActivity } from "../../shared/hooks/use-page-activity";
-import { AutomaticMemoryMaintenanceStartup } from "../startup/AutomaticMemoryMaintenanceStartup";
-import { LiveStorageSync } from "../startup/LiveStorageSync";
-import { PhoneNotificationsStartup } from "../startup/PhoneNotificationsStartup";
-import { useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
-import {
-  subscribeAutomaticMemoryCaptureCompletions,
-  subscribeAutomaticMemoryCaptureStatuses,
-} from "../../engine/generation/automatic-memory-capture-events";
-import { subscribeContinuityDirectorRefreshCacheInvalidation } from "./app-shell-continuity-director";
 import {
   showLorebookKeeperReviewsForOpenedChat,
   subscribeLorebookKeeperSettlementEffects,
@@ -97,479 +91,192 @@ import {
   showCardEvolutionReviewsForOpenedChat,
   subscribePostReplyRecoveryEffects,
 } from "./app-shell-post-reply-recoveries";
-import { HelpCircle, Loader2 } from "lucide-react";
 import {
-  lazy,
-  Suspense,
-  useState,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useCallback,
-  type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-} from "react";
-import { toUserMessage } from "../../shared/lib/error-message";
+  getAppShellSideLayout,
+  getColumnContent,
+  shouldAutoCloseSidePanel,
+  type AppShellColumnContent,
+} from "./app-shell-side-layout";
+import { isTrackerPanelAvailableForChatMode } from "./app-shell-tracker-panel";
+import { AppFindOverlay } from "./AppFindOverlay";
+import { ChatSidebar, type ChatSidebarTab } from "./chat-sidebar";
+import { ColumnCollapseButton } from "./ColumnCollapseButton";
+import { getDetailRouteView } from "./detail-route-registry";
+import { requestIdleWork } from "./idle-work";
+import { MobileTabBar } from "./MobileTabBar";
+import { loadModeSurface } from "./mode-surface-loader";
+import { NavRail } from "./NavRail";
+import { preloadRightPanelPanel } from "./right-panel-loaders";
+import { shouldUseLowPowerShellMode, syncShellRootAttributes } from "./shell-performance";
+import { TopBar } from "./TopBar";
+import { UserStatusBar } from "./UserStatusBar";
+import { useStartNewChat } from "./useStartNewChat";
+import { WindowTitleBar } from "./WindowTitleBar";
 
 const ModeSurface = lazy(loadModeSurface);
 const BackgroundAutonomousPollingHost = lazy(() =>
-  import("../../features/modes/conversation/background-autonomous").then((module) => ({
-    default: module.BackgroundAutonomousPollingHost,
+  import("../../features/modes/conversation/background-autonomous").then((m) => ({
+    default: m.BackgroundAutonomousPollingHost,
   })),
 );
 const DiscoverPanel = lazy(() =>
-  import("../../features/shell/discovery/shell").then((module) => ({ default: module.DiscoverPanel })),
+  import("../../features/shell/discovery/shell").then((m) => ({ default: m.DiscoverPanel })),
 );
 const BotBrowserView = lazy(() =>
-  import("../../features/shell/bot-browser/shell").then((module) => ({ default: module.BotBrowserView })),
+  import("../../features/shell/bot-browser/shell").then((m) => ({ default: m.BotBrowserView })),
 );
-const RightPanel = lazy(() => import("./RightPanel").then((module) => ({ default: module.RightPanel })));
+const RightPanel = lazy(() => import("./RightPanel").then((m) => ({ default: m.RightPanel })));
 const TrackerDataSidebar = lazy(() =>
-  import("../../features/runtime/tracker/shell").then((module) => ({ default: module.TrackerDataSidebar })),
+  import("../../features/runtime/tracker/shell").then((m) => ({ default: m.TrackerDataSidebar })),
 );
 const OnboardingTutorial = lazy(() =>
-  import("../../features/shell/onboarding/shell").then((module) => ({ default: module.OnboardingTutorial })),
+  import("../../features/shell/onboarding/shell").then((m) => ({ default: m.OnboardingTutorial })),
 );
 const SetupReadinessJourney = lazy(() =>
-  import("../../features/shell/onboarding/shell").then((module) => ({ default: module.SetupReadinessJourney })),
+  import("../../features/shell/onboarding/shell").then((m) => ({ default: m.SetupReadinessJourney })),
 );
-const DekiSidebar = lazy(() => import("./DekiSidebar").then((module) => ({ default: module.DekiSidebar })));
-const DekiSurface = lazy(() =>
-  import("../../features/shell/deki/shell").then((module) => ({ default: module.DekiSurface })),
-);
+const DekiSidebar = lazy(() => import("./DekiSidebar").then((m) => ({ default: m.DekiSidebar })));
+const DekiSurface = lazy(() => import("../../features/shell/deki/shell").then((m) => ({ default: m.DekiSurface })));
 const ChatNotificationBubbles = lazy(() =>
-  import("../../features/shell/notifications/shell").then((module) => ({
-    default: module.ChatNotificationBubbles,
-  })),
+  import("../../features/shell/notifications/shell").then((m) => ({ default: m.ChatNotificationBubbles })),
 );
 const AgentDebugPanel = lazy(() =>
-  import("../../features/catalog/agents/debug-shell").then((module) => ({
-    default: module.AgentDebugPanel,
-  })),
+  import("../../features/catalog/agents/debug-shell").then((m) => ({ default: m.AgentDebugPanel })),
 );
 const MusicFloatingWidget = lazy(() =>
-  import("../../features/shell/music/shell").then((module) => ({ default: module.MusicFloatingWidget })),
+  import("../../features/shell/music/shell").then((m) => ({ default: m.MusicFloatingWidget })),
 );
 const MusicToolbarPlayer = lazy(() =>
-  import("../../features/shell/music/shell").then((module) => ({ default: module.MusicToolbarPlayer })),
+  import("../../features/shell/music/shell").then((m) => ({ default: m.MusicToolbarPlayer })),
 );
 
-function clampWidth(width: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, width));
-}
-
-function getMobileTrackerPanelWidthForProfile(profile: TrackerPanelSizeProfile) {
-  switch (profile) {
-    case "compact":
-      return "min(4.5rem, 24vw)";
-    case "expanded":
-      return "min(24rem, 82vw)";
-    case "standard":
-    default:
-      return "min(18rem, 62vw)";
-  }
-}
-
-const PANEL_RESIZE_STEP = 16;
-const NOTIFICATION_BUBBLES_EXIT_MS = 500;
-const PANEL_RESIZE_LARGE_STEP = 48;
-const SHARED_PANEL_WIDTH_MIN = Math.max(SIDEBAR_WIDTH_MIN, RIGHT_PANEL_WIDTH_MIN);
-const SHARED_PANEL_WIDTH_MAX = Math.min(SIDEBAR_WIDTH_MAX, RIGHT_PANEL_WIDTH_MAX);
-const RESIZER_HITBOX = 10;
-const TRACKER_PANEL_EDGE_OFFSET = 8;
-const TRACKER_PANEL_HUD_GAP = 6;
-const TRACKER_PANEL_TOGGLE_SELECTOR = '[data-tracker-panel-toggle="roleplay-hud"]';
-const TRACKER_PANEL_ANCHOR_SELECTOR = '[data-tracker-panel-anchor="roleplay-hud"]';
-const TOP_BAR_SELECTOR = '[data-component="TopBar"]';
-const MOBILE_PANEL_HISTORY_KEY = "__marinaraMobilePanel";
+const MOBILE_BREAKPOINT_PX = 768;
+const MOBILE_PANEL_HISTORY_TOKEN = "__marinaraMobilePanel";
+const CENTER_COMPACT_ENTER_PX = 560;
+const CENTER_COMPACT_HYSTERESIS_PX = 80;
+const RESIZE_STEP_PX = 16;
+const RESIZE_STEP_SHIFT_PX = 48;
+const TRACKER_EDGE_GAP_PX = 12;
 const FOCUSABLE_SELECTOR = [
   "a[href]",
   "button:not([disabled])",
-  "textarea:not([disabled])",
-  "input:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
   "select:not([disabled])",
+  "textarea:not([disabled])",
   "[tabindex]:not([tabindex='-1'])",
-].join(",");
+].join(", ");
 
-const loadRightPanelShell = () => import("./RightPanel");
-
-function getFocusableElements(root: HTMLElement) {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((element) => {
-    if (element.closest("[inert]")) return false;
-    const style = window.getComputedStyle(element);
-    return style.display !== "none" && style.visibility !== "hidden";
-  });
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
-function setInert(element: HTMLElement | null, inert: boolean) {
-  if (!element) return;
-  element.toggleAttribute("inert", inert);
-  (element as HTMLElement & { inert?: boolean }).inert = inert;
-}
-
-function getSharedPanelWidth(sidebarWidth: number, rightPanelWidth: number) {
-  return clampWidth(rightPanelWidth || sidebarWidth, SHARED_PANEL_WIDTH_MIN, SHARED_PANEL_WIDTH_MAX);
-}
-
-function isMobilePanelHistoryState(state: unknown, token: string) {
-  return (
-    typeof state === "object" &&
-    state !== null &&
-    (state as Record<string, unknown>)[MOBILE_PANEL_HISTORY_KEY] === token
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (element) => !element.hasAttribute("inert") && element.offsetParent !== null,
   );
 }
 
-function getHistoryStateRecord() {
-  return typeof window.history.state === "object" && window.history.state !== null
-    ? (window.history.state as Record<string, unknown>)
-    : {};
+function setElementInert(element: HTMLElement | null, inert: boolean) {
+  if (!element) return;
+  if (inert) {
+    element.setAttribute("inert", "");
+    element.setAttribute("aria-hidden", "true");
+  } else {
+    element.removeAttribute("inert");
+    element.removeAttribute("aria-hidden");
+  }
 }
 
-function ShellLoadingFallback({ compact = false }: { compact?: boolean }) {
+function readPondRailWidthPx(): number {
+  if (typeof window === "undefined") return 46;
+  const rootFontSize = Number.parseFloat(window.getComputedStyle(document.documentElement).fontSize) || 16;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--pond-rail-width").trim();
+  if (!raw) return Math.round(2.875 * rootFontSize);
+  if (raw.endsWith("rem")) return Math.round((Number.parseFloat(raw) || 2.875) * rootFontSize);
+  if (raw.endsWith("px")) return Math.round(Number.parseFloat(raw) || 46);
+  return Math.round(2.875 * rootFontSize);
+}
+
+function ShellSurfaceFallback() {
   return (
-    <div className={cn("flex items-center justify-center", compact ? "h-full" : "flex-1")}>
+    <div className="flex h-full w-full items-center justify-center p-6">
       <div className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs font-medium text-[var(--muted-foreground)] shadow-sm">
-        <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" />
+        <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" aria-hidden />
         <span>Loading...</span>
       </div>
     </div>
   );
 }
 
-function MainPaneFallback() {
-  return <ShellLoadingFallback />;
-}
-/** Mounts children once `open` becomes true, then keeps them mounted so state persists.
- *  `overlay` mode uses CSS slide-in and never unmounts. */
-function MountOnceWhenOpened({
-  open,
-  children,
-  overlay,
-  hideOverlayWhenClosed,
-  slideFromBottom,
-}: {
-  open: boolean;
-  children: React.ReactNode;
-  overlay?: boolean;
-  hideOverlayWhenClosed?: boolean;
-  slideFromBottom?: boolean;
-}) {
-  const [everOpened, setEverOpened] = useState(false);
+function MountOnceWhenOpened({ open, children, label }: { open: boolean; children: ReactNode; label: string }) {
+  const [everOpened, setEverOpened] = useState(open);
+  const hostRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    if (open && !everOpened) setEverOpened(true);
-  }, [open, everOpened]);
+    if (open) setEverOpened(true);
+  }, [open]);
+
+  useEffect(() => {
+    setElementInert(hostRef.current, !open);
+  }, [everOpened, open]);
+
   if (!everOpened) return null;
-  if (overlay) {
-    return (
-      <div
-        className={cn(
-          "absolute inset-0 flex flex-col overflow-hidden bg-[var(--background)] transition-[opacity,transform] duration-200 ease-out",
-          open ? "z-20 translate-x-0 translate-y-0 opacity-100" : "z-10 pointer-events-none opacity-0",
-          !open && (slideFromBottom ? "translate-y-8" : "translate-x-8"),
-        )}
-        style={hideOverlayWhenClosed && !open ? { display: "none" } : undefined}
-      >
-        <Suspense fallback={<MainPaneFallback />}>{children}</Suspense>
-      </div>
-    );
-  }
+
   return (
-    <div className={open ? "flex flex-1 flex-col overflow-hidden" : "hidden"}>
-      <Suspense fallback={<MainPaneFallback />}>{children}</Suspense>
+    <div
+      ref={hostRef}
+      data-overlay-surface={label}
+      className={cn(
+        "absolute inset-0 flex min-h-0 flex-col bg-[var(--background)] transition-opacity duration-150",
+        open ? "z-20 opacity-100" : "pointer-events-none z-10 opacity-0",
+      )}
+    >
+      <Suspense fallback={<ShellSurfaceFallback />}>{children}</Suspense>
     </div>
   );
 }
 
-function SidePanelFallback() {
-  return <ShellLoadingFallback compact />;
+type MobileOverlayKind = "tools-sheet" | "right-panel" | "tracker" | "chats" | "deki" | null;
+
+interface DesktopTrackerLayout {
+  top: number;
+  maxHeight: number;
+  sideOffset: number;
+  width: number;
+  hudClearPx: number;
+  chatAvoidPx: number;
 }
 
 export function AppShell() {
-  useLocalNotificationNavigation();
-  // Auto idle detection (10 min inactivity -> idle, activity -> active)
-  useIdleDetection();
-  const isPageActive = usePageActivity();
-
-  useEffect(() => {
-    markPerformanceMilestoneOnce("shell.ready");
-  }, []);
-  useEffect(() => {
-    return listenDraftPersistenceFailures((detail) => {
-      toast.error(detail.message, { id: "draft-persistence-warning" });
-    });
-  }, []);
-
-  useEffect(() => {
-    let cleanup: (() => void) | undefined;
-    let cancelled = false;
-    const unregisterEditorGuard = registerEditorDirtyAppCloseGuard(() => useUIStore.getState().editorDirty);
-    const unregisterConversationAttachmentGuard = registerEphemeralAttachmentDraftAppCloseGuard("conversation");
-    const unregisterRoleplayAttachmentGuard = registerEphemeralAttachmentDraftAppCloseGuard("roleplay");
-    const unregisterBeforeUnloadGuard = registerBrowserBeforeUnloadGuard();
-    void onDesktopWindowCloseRequested(() => {
-      void requestGuardedAppClose();
-    }, hasPendingAppCloseWork).then((unlisten) => {
-      if (cancelled) {
-        unlisten();
-        return;
-      }
-      cleanup = unlisten;
-    });
-    return () => {
-      cancelled = true;
-      cleanup?.();
-      unregisterBeforeUnloadGuard();
-      unregisterRoleplayAttachmentGuard();
-      unregisterConversationAttachmentGuard();
-      unregisterEditorGuard();
-    };
-  }, []);
-
   const queryClient = useQueryClient();
-  const [backgroundAutonomousPollingReady, setBackgroundAutonomousPollingReady] = useState(false);
+  const startNewChat = useStartNewChat();
+
+  // ── Stores ──
+  const sidebarOpen = useUIStore((s) => s.sidebarOpen);
+  const setSidebarOpen = useUIStore((s) => s.setSidebarOpen);
   const sidebarWidth = useUIStore((s) => s.sidebarWidth);
   const setSidebarWidth = useUIStore((s) => s.setSidebarWidth);
   const rightPanelOpen = useUIStore((s) => s.rightPanelOpen);
+  const rightPanel = useUIStore((s) => s.rightPanel);
   const rightPanelWidth = useUIStore((s) => s.rightPanelWidth);
   const setRightPanelWidth = useUIStore((s) => s.setRightPanelWidth);
+  const openRightPanel = useUIStore((s) => s.openRightPanel);
   const closeRightPanel = useUIStore((s) => s.closeRightPanel);
+  const closeAllDetails = useUIStore((s) => s.closeAllDetails);
+  const visualTheme = useUIStore((s) => s.visualTheme);
+  const debugMode = useUIStore((s) => s.debugMode);
+  const { data: musicPlayerModuleEnabled } = useIsCoreModuleEnabled(MUSIC_DJ_MINI_PLAYER_MODULE_ID);
+  const onboardingTourOpen = useUIStore((s) => s.onboardingTourOpen);
   const trackerPanelEnabled = useUIStore((s) => s.trackerPanelEnabled);
   const trackerPanelOpen = useUIStore((s) => s.trackerPanelOpen);
-  const trackerPanelSide = useUIStore((s) => s.trackerPanelSide);
-  const trackerPanelHideHudWidgets = useUIStore((s) => s.trackerPanelHideHudWidgets);
-  const trackerPanelSizeProfile = useUIStore((s) => s.trackerPanelSizeProfile);
   const setTrackerPanelOpen = useUIStore((s) => s.setTrackerPanelOpen);
-  const [sidebarDragWidth, setSidebarDragWidth] = useState<number | null>(null);
-  const [rightPanelDragWidth, setRightPanelDragWidth] = useState<number | null>(null);
-  const [activeChatSidebarTab, setActiveChatSidebarTab] = useState<ChatSidebarTab>("conversation");
-  const [dekiOpen, setDekiOpen] = useState(false);
-  const [leftSidebarPanel, setLeftSidebarPanelState] = useState<AppShellLeftSidebarPanel>("chats");
-  const [discoverOpen, setDiscoverOpen] = useState(false);
-  const [dekiSessions, setDekiSessions] = useState<DekiSession[]>([]);
-  const [activeDekiSessionId, setActiveDekiSessionId] = useState<string | null>(null);
-  const [unreadDekiSessionIds, setUnreadDekiSessionIds] = useState<ReadonlySet<string>>(() => new Set());
-  const chatNotificationCount = useChatStore((s) => s.chatNotifications.size);
-  const [notificationBubblesMounted, setNotificationBubblesMounted] = useState(false);
-  const debugMode = useUIStore((s) => s.debugMode);
-  const automaticMemoryCaptureNotifications = useUIStore((s) => s.automaticMemoryCaptureNotifications);
-  const hasAgentDebugActivity = useAgentStore((s) => debugMode && (s.debugLog.length > 0 || s.lastResults.size > 0));
-  const { data: musicDjMiniPlayerEnabled } = useIsCoreModuleEnabled(MUSIC_DJ_MINI_PLAYER_MODULE_ID);
-  const sidebarDragWidthRef = useRef<number | null>(null);
-  const rightPanelDragWidthRef = useRef<number | null>(null);
-  const pendingDekiSessionIdRef = useRef<string | null>(null);
-  const headerRef = useRef<HTMLElement>(null);
-  const sharedPanelWidth = getSharedPanelWidth(sidebarWidth, rightPanelWidth);
-  const liveSidebarWidth = sidebarDragWidth ?? rightPanelDragWidth ?? sharedPanelWidth;
-  const liveRightPanelWidth = rightPanelDragWidth ?? sidebarDragWidth ?? sharedPanelWidth;
-  const chatSidebarVisible = leftSidebarPanel === "chats";
-  const dekiSidebarVisible = leftSidebarPanel === "deki";
-  // Deki-senpai's sidebar and session list load the first time Deki is opened,
-  // not with the home screen. Nothing reads them before then.
-  const [dekiUsed, setDekiUsed] = useState(false);
-  useEffect(() => {
-    if (dekiSidebarVisible || dekiOpen) setDekiUsed(true);
-  }, [dekiOpen, dekiSidebarVisible]);
-  const trackerPanelWidth = getTrackerPanelWidthForProfile(trackerPanelSizeProfile);
-  const mobileTrackerPanelWidth = getMobileTrackerPanelWidthForProfile(trackerPanelSizeProfile);
-  const lowPowerShellMode = shouldUseLowPowerShellMode({
-    hostname: typeof window === "undefined" ? "" : window.location.hostname,
-    updateSlow:
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(update: slow)").matches,
-  });
-
-  useEffect(() => {
-    return requestIdleWork(() => {
-      void loadRightPanelShell();
-    });
-  }, []);
-
-  useEffect(() => requestIdleWork(() => setBackgroundAutonomousPollingReady(true)), []);
-
-  useEffect(
-    () =>
-      subscribeAutomaticMemoryCaptureCompletions((completion) => {
-        const feedback = getAutomaticMemoryCaptureToast(automaticMemoryCaptureNotifications, completion);
-        if (!feedback) return;
-        toast.success(feedback.title, {
-          description: feedback.description,
-          duration: feedback.duration,
-        });
-      }),
-    [automaticMemoryCaptureNotifications],
-  );
-
-  useEffect(
-    () =>
-      subscribeAutomaticMemoryCaptureStatuses(({ chatId }) => {
-        void queryClient.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
-        void queryClient.invalidateQueries({ queryKey: chatKeys.memoryCaptureLog(chatId) });
-      }),
-    [queryClient],
-  );
-
-  useEffect(() => subscribeContinuityDirectorRefreshCacheInvalidation(queryClient), [queryClient]);
-  useEffect(() => subscribeLorebookKeeperSettlementEffects(queryClient), [queryClient]);
-  useEffect(() => subscribePostReplyRecoveryEffects(queryClient), [queryClient]);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    syncShellRootAttributes(root, { isPageActive, lowPowerShellMode });
-    return () => {
-      delete root.dataset.deKoiPageActivity;
-      if (root.dataset.deKoiShellPerformance === "low") delete root.dataset.deKoiShellPerformance;
-    };
-  }, [isPageActive, lowPowerShellMode]);
-
-  useEffect(() => {
-    if (chatNotificationCount > 0) {
-      setNotificationBubblesMounted(true);
-      return;
-    }
-    if (!notificationBubblesMounted) return;
-    const timeoutId = window.setTimeout(() => setNotificationBubblesMounted(false), NOTIFICATION_BUBBLES_EXIT_MS);
-    return () => window.clearTimeout(timeoutId);
-  }, [chatNotificationCount, notificationBubblesMounted]);
-
-  // The Pond theme moves the desktop navigation into a rail on the left.
-  const visualTheme = useUIStore((s) => s.visualTheme);
-
-  // Track mobile breakpoint for right-panel animation strategy
-  const [isMobile, setIsMobile] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
-  const showNavRail = visualTheme === "pond" && !isMobile;
-  // In the same layout, Settings opens as a wide drawer over the page instead
-  // of a side panel, so its tabs fit in a column with a hint under each.
-  // The other panels (Characters, Lorebooks...) open in the column beside the
-  // rail, in place of the chat list, like DeKoi's Shoal. Closing one brings
-  // the chat list (or Deki-senpai's list) back.
-  const rightPanel = useUIStore((s) => s.rightPanel);
-  const sideLayout = getAppShellSideLayout({ showNavRail, rightPanelOpen, rightPanel, leftSidebarPanel });
-  const { settingsDrawerOpen, columnPanelOpen, leftColumnOpen, rightColumnOpen } = sideLayout;
-  const chatColumnVisible = chatSidebarVisible && !columnPanelOpen;
-  const dekiColumnVisible = dekiSidebarVisible && !columnPanelOpen;
-  // Where the left column ends: after the rail when it shows.
-  const leftColumnEdge = showNavRail ? `calc(var(--pond-rail-width) + ${liveSidebarWidth}px)` : liveSidebarWidth;
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-
-  // First run on a phone: decide once, after the chat list loads, whether the drawer should start closed.
-  const { data: chatSummariesForDrawer } = useChatSummaries();
-  const firstRunDrawerDecidedRef = useRef(false);
-  useEffect(() => {
-    if (firstRunDrawerDecidedRef.current || !chatSummariesForDrawer) return;
-    firstRunDrawerDecidedRef.current = true;
-    if (
-      shouldCloseFirstRunPhoneDrawer({ isMobile, chatCount: chatSummariesForDrawer.length, panel: leftSidebarPanel })
-    ) {
-      setLeftSidebarPanelState(null);
-      useUIStore.getState().setSidebarOpen(false);
-    }
-  }, [chatSummariesForDrawer, isMobile, leftSidebarPanel]);
-
-  // Auto-close right panel when viewport is too narrow for comfort
-  useEffect(() => {
-    if (isMobile) return; // Mobile uses overlays, no squishing concern
-    let rafId = 0;
-    const handleResize = () => {
-      cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        const {
-          rightPanelOpen: rp,
-          rightPanel: panel,
-          sidebarWidth: sw,
-          rightPanelWidth: rpw,
-          closeRightPanel: close,
-        } = useUIStore.getState();
-        const layout = getAppShellSideLayout({ showNavRail, rightPanelOpen: rp, rightPanel: panel, leftSidebarPanel });
-        const railWidth = showNavRail
-          ? (document.querySelector<HTMLElement>('[data-component="NavRail"]')?.offsetWidth ?? 0)
-          : 0;
-        const tooNarrow = shouldAutoCloseSidePanel(layout, {
-          rightPanelOpen: rp,
-          windowWidth: window.innerWidth,
-          panelWidth: getSharedPanelWidth(sw, rpw),
-          railWidth,
-        });
-        if (tooNarrow) close();
-      });
-    };
-    window.addEventListener("resize", handleResize);
-    return () => {
-      window.removeEventListener("resize", handleResize);
-      cancelAnimationFrame(rafId);
-    };
-  }, [isMobile, leftSidebarPanel, showNavRail]);
-
-  // Center-area overflow detection
-  // When the center <main> content overflows horizontally, switch to compact
-  // layout. Uses hysteresis to prevent toggling back-and-forth.
-  const mainRef = useRef<HTMLElement>(null);
-  const sidebarPanelRef = useRef<HTMLElement>(null);
-  const dekiSidebarPanelRef = useRef<HTMLElement>(null);
-  const mobileTrackerPanelRef = useRef<HTMLElement>(null);
-  const mobileRightPanelRef = useRef<HTMLElement>(null);
-  const mobileToolsPanelRef = useRef<HTMLDivElement>(null);
-  const lastFocusedBeforeMobilePanelRef = useRef<HTMLElement | null>(null);
-  const mobilePanelHistoryTokenRef = useRef<string | null>(null);
-  const closingMobilePanelFromPopRef = useRef(false);
-  const compactWidthRef = useRef(0); // width when we last switched to compact
-  const centerCompact = useUIStore((s) => s.centerCompact);
+  const trackerPanelSide = useUIStore((s) => s.trackerPanelSide);
+  const trackerPanelSizeProfile = useUIStore((s) => s.trackerPanelSizeProfile);
   const setCenterCompact = useUIStore((s) => s.setCenterCompact);
-
-  const checkOverflow = useCallback(() => {
-    const el = mainRef.current;
-    if (!el) return;
-    const compact = useUIStore.getState().centerCompact;
-    const width = el.clientWidth;
-
-    if (compact) {
-      if (width > compactWidthRef.current + 80) {
-        setCenterCompact(false);
-      }
-    } else {
-      let overflows = false;
-      const scan = (node: Element, depth: number) => {
-        if (overflows || depth > 3) return;
-        if (node.scrollWidth > node.clientWidth + 2) {
-          overflows = true;
-          return;
-        }
-        for (let i = 0; i < node.children.length; i++) {
-          scan(node.children[i]!, depth + 1);
-        }
-      };
-      scan(el, 0);
-      if (overflows) {
-        compactWidthRef.current = width;
-        setCenterCompact(true);
-      }
-    }
-  }, [setCenterCompact]);
-
-  // Debounce the overflow check so ResizeObserver doesn't cause layout thrashing
-  const overflowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const debouncedCheckOverflow = useCallback(() => {
-    if (overflowTimerRef.current) clearTimeout(overflowTimerRef.current);
-    overflowTimerRef.current = setTimeout(checkOverflow, 100);
-  }, [checkOverflow]);
-
-  useEffect(() => {
-    const el = mainRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(debouncedCheckOverflow);
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      if (overflowTimerRef.current) clearTimeout(overflowTimerRef.current);
-    };
-  }, [debouncedCheckOverflow]);
-
+  const botBrowserOpen = useUIStore((s) => s.botBrowserOpen);
   const characterDetailId = useUIStore((s) => s.characterDetailId);
   const characterLibraryOpen = useUIStore((s) => s.characterLibraryOpen);
   const lorebookDetailId = useUIStore((s) => s.lorebookDetailId);
@@ -579,1360 +286,1453 @@ export function AppShell() {
   const toolDetailId = useUIStore((s) => s.toolDetailId);
   const personaDetailId = useUIStore((s) => s.personaDetailId);
   const regexDetailId = useUIStore((s) => s.regexDetailId);
-  const botBrowserOpen = useUIStore((s) => s.botBrowserOpen);
-  const onboardingTourOpen = useUIStore((s) => s.onboardingTourOpen);
-  // Shell interactivity follows the transient optional tour, not the legacy persisted completion flag.
-  const hasCompletedOnboarding = !onboardingTourOpen;
+
   const activeChatId = useChatStore((s) => s.activeChatId);
-  useEffect(() => showLorebookKeeperReviewsForOpenedChat(activeChatId), [activeChatId]);
-  useEffect(() => showCardEvolutionReviewsForOpenedChat(activeChatId), [activeChatId]);
-  const pendingNewChatMode = useChatStore((s) => s.pendingNewChatMode);
-  const setupJourneyIntent = useSetupJourneyStore((s) => s.intent);
-  useEffect(() => {
-    if (!pendingNewChatMode) return;
-    // Show the list the new chat will land in, so the sidebar matches the mode being set up.
-    setActiveChatSidebarTab(pendingNewChatMode);
-    const intent = useSetupJourneyStore.getState().intent;
-    if (shouldBeginSetupJourney(pendingNewChatMode, intent)) {
-      useSetupJourneyStore.getState().begin(pendingNewChatMode);
-    }
-  }, [pendingNewChatMode]);
   const activeChat = useChatStore((s) => s.activeChat);
-  const clearUnread = useChatStore((s) => s.clearUnread);
-  const { mutate: clearAutonomousUnread, isPending: isClearingAutonomousUnread } = useClearAutonomousUnread();
-  const [trackerPanelTop, setTrackerPanelTop] = useState(TRACKER_PANEL_EDGE_OFFSET);
-  const [trackerPanelToggleAnchorY, setTrackerPanelToggleAnchorY] = useState<number | null>(null);
-  const lastAutonomousUnreadClearRef = useRef<string | null>(null);
+  const setActiveChatId = useChatStore((s) => s.setActiveChatId);
+  const pendingNewChatMode = useChatStore((s) => s.pendingNewChatMode);
+  const setPendingNewChatMode = useChatStore((s) => s.setPendingNewChatMode);
+  const unreadCounts = useChatStore((s) => s.unreadCounts);
+  const chatNotifications = useChatStore((s) => s.chatNotifications);
+  const clearLocalUnread = useChatStore((s) => s.clearUnread);
+  const setupJourneyIntent = useSetupJourneyStore((s) => s.intent);
 
-  const dekiSessionSyncCountRef = useRef(0);
-  const syncDekiSessionState = useCallback((state: DekiSessionsState) => {
-    dekiSessionSyncCountRef.current += 1;
-    setDekiSessions(state.sessions);
-    setActiveDekiSessionId(state.activeSessionId);
-  }, []);
+  const { data: chatSummaries } = useChatSummaries();
+  const clearAutonomousUnread = useClearAutonomousUnread();
 
-  const refreshDekiSessions = useCallback(async () => {
-    const state = await dekiSessionsApi.list();
-    syncDekiSessionState(state);
-  }, [syncDekiSessionState]);
+  // ── Startup & presence hooks ──
+  useLocalNotificationNavigation();
+  useIdleDetection();
+  const isPageActive = usePageActivity();
 
-  const markDekiSessionsRead = useCallback((sessionIds: readonly string[]) => {
-    const ids = new Set(sessionIds.filter(Boolean));
-    if (ids.size === 0) return;
-    setUnreadDekiSessionIds((current) => {
-      if (![...ids].some((sessionId) => current.has(sessionId))) return current;
-      const next = new Set(current);
-      for (const sessionId of ids) next.delete(sessionId);
-      return next;
-    });
-  }, []);
-
-  const markDekiSessionRead = useCallback(
-    (sessionId: string | null) => {
-      if (!sessionId) return;
-      markDekiSessionsRead([sessionId]);
-    },
-    [markDekiSessionsRead],
+  // ── Viewport & layout state ──
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth < MOBILE_BREAKPOINT_PX : false,
+  );
+  const [leftSidebarPanel, setLeftSidebarPanelState] = useState<AppShellLeftSidebarPanel>(() =>
+    sidebarOpen ? "chats" : null,
+  );
+  const [chatSidebarTab, setChatSidebarTab] = useState<ChatSidebarTab>("conversation");
+  const [toolsSheetOpen, setToolsSheetOpen] = useState(false);
+  const [discoverOpen, setDiscoverOpen] = useState(false);
+  const [backgroundAutonomousPollingReady, setBackgroundAutonomousPollingReady] = useState(false);
+  const [lowPowerShellMode, setLowPowerShellMode] = useState(() =>
+    typeof window !== "undefined"
+      ? shouldUseLowPowerShellMode({ hostname: window.location.hostname, updateSlow: false })
+      : false,
   );
 
+  // ── Deki-senpai state (loaded lazily once used) ──
+  const [dekiOpen, setDekiOpen] = useState(false);
+  const [dekiUsed, setDekiUsed] = useState(false);
+  const [dekiSessions, setDekiSessions] = useState<DekiSession[]>([]);
+  const [activeDekiSessionId, setActiveDekiSessionId] = useState<string | null>(null);
+  const [dekiLoading, setDekiLoading] = useState(false);
+  const [dekiError, setDekiError] = useState<string | null>(null);
+  const [creatingDekiSession, setCreatingDekiSession] = useState(false);
+  const [deletingDekiSessionId, setDeletingDekiSessionId] = useState<string | null>(null);
+  const [unreadDekiSessionIds, setUnreadDekiSessionIds] = useState<Set<string>>(() => new Set());
+  const pendingDekiSessionIdRef = useRef<string | null>(null);
   const dekiOpenRef = useRef(dekiOpen);
   dekiOpenRef.current = dekiOpen;
   const activeDekiSessionIdRef = useRef(activeDekiSessionId);
   activeDekiSessionIdRef.current = activeDekiSessionId;
 
-  const handleDekiAssistantMessage = useCallback((sessionId: string | null) => {
-    if (!sessionId || (dekiOpenRef.current && activeDekiSessionIdRef.current === sessionId)) return;
+  // ── Refs for DOM, focus, resizing, and folded Pond column ──
+  const chromeHeaderRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const mainSurfaceWrapperRef = useRef<HTMLDivElement>(null);
+  const toolsSheetRef = useRef<HTMLDivElement>(null);
+  const chatSidebarMobileRef = useRef<HTMLDivElement>(null);
+  const dekiSidebarMobileRef = useRef<HTMLDivElement>(null);
+  const trackerSidebarMobileRef = useRef<HTMLDivElement>(null);
+  const rightPanelMobileRef = useRef<HTMLDivElement>(null);
+  const foldedColumnRef = useRef<AppShellColumnContent | null>(null);
+  const firstRunDrawerEvaluatedRef = useRef(false);
+  const lastAutonomousClearKeyRef = useRef<string | null>(null);
+  const previousMobileFocusRef = useRef<HTMLElement | null>(null);
+  const mobileHistoryPushedRef = useRef(false);
+  const mobileOverlayRef = useRef<MobileOverlayKind>(null);
+  const [hasFoldedColumn, setHasFoldedColumn] = useState(false);
+
+  // ── Left sidebar panel setter synced with UI store ──
+  const applyLeftSidebarPanel = useCallback(
+    (requestedPanel: AppShellLeftSidebarPanel) => {
+      if (requestedPanel === "deki") {
+        setDekiUsed(true);
+      }
+      setAppShellLeftSidebarPanel(requestedPanel, {
+        setChatSidebarOpen: setSidebarOpen,
+        setPanel: setLeftSidebarPanelState,
+      });
+    },
+    [setSidebarOpen],
+  );
+
+  // Keep local panel synced when external code toggles `sidebarOpen` (e.g., onboarding tour)
+  useEffect(() => {
+    setLeftSidebarPanelState((current) => {
+      if (sidebarOpen && current !== "chats") return "chats";
+      if (!sidebarOpen && current === "chats") return null;
+      return current;
+    });
+  }, [sidebarOpen]);
+
+  // ── Derived layout & surfaces ──
+  const showNavRail = !isMobile && visualTheme === "pond";
+  const sideLayout = useMemo(
+    () =>
+      getAppShellSideLayout({
+        showNavRail,
+        rightPanelOpen,
+        rightPanel,
+        leftSidebarPanel,
+      }),
+    [leftSidebarPanel, rightPanel, rightPanelOpen, showNavRail],
+  );
+
+  const leftSidebarState = useMemo(
+    () => getAppShellLeftSidebarState({ requestedPanel: leftSidebarPanel }),
+    [leftSidebarPanel],
+  );
+
+  const detailView = useMemo(
+    () =>
+      getDetailRouteView({
+        characterDetailId,
+        characterLibraryOpen,
+        lorebookDetailId,
+        presetDetailId,
+        connectionDetailId,
+        agentDetailId,
+        toolDetailId,
+        personaDetailId,
+        regexDetailId,
+      }),
+    [
+      agentDetailId,
+      characterDetailId,
+      characterLibraryOpen,
+      connectionDetailId,
+      lorebookDetailId,
+      personaDetailId,
+      presetDetailId,
+      regexDetailId,
+      toolDetailId,
+    ],
+  );
+  const detailViewOpen = detailView !== null;
+
+  const centerSurfaces = useMemo(
+    () =>
+      getAppShellCenterSurfaceState({
+        botBrowserOpen,
+        rightPanelOpen: sideLayout.pageReplacedBySidePanel,
+        detailViewOpen,
+        dekiOpen,
+        activeDekiSessionId,
+        discoverOpen,
+      }),
+    [activeDekiSessionId, botBrowserOpen, dekiOpen, detailViewOpen, discoverOpen, sideLayout.pageReplacedBySidePanel],
+  );
+
+  const resolvedChatSummary = useMemo(
+    () => (activeChatId ? (chatSummaries?.find((chat) => chat.id === activeChatId) ?? null) : null),
+    [activeChatId, chatSummaries],
+  );
+  const resolvedChat = activeChat?.id === activeChatId ? activeChat : resolvedChatSummary;
+  const trackerAvailable =
+    Boolean(activeChatId) &&
+    trackerPanelEnabled &&
+    centerSurfaces.mainSurfaceVisible &&
+    !detailViewOpen &&
+    isTrackerPanelAvailableForChatMode(resolvedChat?.mode);
+  const trackerPanelVisible = trackerAvailable && trackerPanelOpen;
+
+  const setupJourneyHost = useMemo(
+    () =>
+      getSetupJourneyHost({
+        activeChatId,
+        detailViewOpen,
+        connectionEditorOpen: Boolean(connectionDetailId),
+        mainSurfaceVisible: centerSurfaces.mainSurfaceVisible,
+      }),
+    [activeChatId, centerSurfaces.mainSurfaceVisible, connectionDetailId, detailViewOpen],
+  );
+  const hasActiveSetupJourney = Boolean(setupJourneyIntent && !setupJourneyIntent.completed);
+
+  // Track last shown Pond column content so unfolding restores it
+  useEffect(() => {
+    if (!showNavRail) {
+      foldedColumnRef.current = null;
+      setHasFoldedColumn(false);
+      return;
+    }
+    const content = getColumnContent(sideLayout, rightPanel, leftSidebarPanel);
+    if (content) {
+      foldedColumnRef.current = content;
+      setHasFoldedColumn(false);
+    }
+  }, [leftSidebarPanel, rightPanel, showNavRail, sideLayout]);
+
+  const foldLeftColumn = useCallback(() => {
+    const content = getColumnContent(sideLayout, rightPanel, leftSidebarPanel);
+    if (content) {
+      foldedColumnRef.current = content;
+      setHasFoldedColumn(true);
+    }
+    if (sideLayout.columnPanelOpen) {
+      closeRightPanel();
+    }
+    if (leftSidebarPanel !== null) {
+      applyLeftSidebarPanel(null);
+    }
+  }, [applyLeftSidebarPanel, closeRightPanel, leftSidebarPanel, rightPanel, sideLayout]);
+
+  const unfoldLeftColumn = useCallback(() => {
+    const target = foldedColumnRef.current ?? { list: "chats" as const };
+    setHasFoldedColumn(false);
+    if ("panel" in target) {
+      preloadRightPanelPanel(target.panel);
+      openRightPanel(target.panel);
+      return;
+    }
+    applyLeftSidebarPanel(target.list);
+  }, [applyLeftSidebarPanel, openRightPanel]);
+
+  // ── Discover open / close & history lifecycle ──
+  const openDiscover = useCallback(() => {
+    setToolsSheetOpen(false);
+    setDekiOpen(false);
+    closeAllDetails();
+    setDiscoverOpen(true);
+  }, [closeAllDetails]);
+
+  const closeDiscover = useCallback(() => {
+    setDiscoverOpen(false);
+    if (typeof window !== "undefined") {
+      closeDiscoverHistory(window.history, window.location.href);
+    }
+  }, []);
+
+  const toggleDiscover = useCallback(() => {
+    if (discoverOpen) {
+      closeDiscover();
+    } else {
+      openDiscover();
+    }
+  }, [closeDiscover, discoverOpen, openDiscover]);
+
+  const handleDiscoverPopState = useCallback(() => {
+    setDiscoverOpen(false);
+  }, []);
+
+  useDiscoverHistoryLifecycle(discoverOpen, handleDiscoverPopState);
+  useCloseDiscoverWhenChatOpens(activeChatId, closeDiscover);
+
+  // ── Deki sessions lazy loading & actions ──
+  const loadDekiSessions = useCallback(async () => {
+    setDekiLoading(true);
+    setDekiError(null);
+    try {
+      const state = await dekiSessionsApi.list();
+      setDekiSessions(state.sessions);
+      setActiveDekiSessionId(state.activeSessionId || state.sessions[0]?.id || null);
+    } catch (error) {
+      setDekiError(toUserMessage(error, "dekiHistoryLoad"));
+    } finally {
+      setDekiLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!dekiUsed) return;
+    void loadDekiSessions();
+  }, [dekiUsed, loadDekiSessions]);
+
+  const clearDekiUnread = useCallback((sessionId: string | null) => {
+    if (!sessionId) return;
     setUnreadDekiSessionIds((current) => {
-      if (current.has(sessionId)) return current;
+      if (!current.has(sessionId)) return current;
       const next = new Set(current);
-      next.add(sessionId);
+      next.delete(sessionId);
       return next;
     });
   }, []);
 
-  useEffect(() => {
-    if (dekiOpen) markDekiSessionRead(activeDekiSessionId);
-  }, [activeDekiSessionId, dekiOpen, markDekiSessionRead]);
-
-  useEffect(() => {
-    if (!dekiUsed) return;
-    let active = true;
-    // The first list can still be loading when someone creates or picks a chat;
-    // a newer session state wins over this older read.
-    const syncCountAtStart = dekiSessionSyncCountRef.current;
-    void dekiSessionsApi
-      .list()
-      .then((state) => {
-        if (active && dekiSessionSyncCountRef.current === syncCountAtStart) syncDekiSessionState(state);
-      })
-      .catch((error) => {
-        const message = toUserMessage(error, { fallback: "Deki-senpai chats could not be loaded. Try again." });
-        toast.error(message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dekiUsed, syncDekiSessionState]);
-
-  const setLeftSidebarPanel = useCallback((requestedPanel: AppShellLeftSidebarPanel) => {
-    setAppShellLeftSidebarPanel(requestedPanel, {
-      setChatSidebarOpen: useUIStore.getState().setSidebarOpen,
-      setPanel: setLeftSidebarPanelState,
-    });
-  }, []);
-
-  // The Pond rail column's fold-away "‹": hides whatever the column shows (a panel,
-  // the chat list or Deki-senpai's list), so the page gets the full width. The rail brings it back.
-  // What the column showed last, so the "›" tab left at the rail's edge brings back what was there, whether the
-  // column was folded or emptied from the rail (closing Chats, say). Whatever the column showed since a fold wins.
-  const foldedColumnRef = useRef<AppShellColumnContent>({ list: "chats" });
-  useEffect(() => {
-    const content = getColumnContent({ columnPanelOpen }, rightPanel, leftSidebarPanel);
-    if (content) foldedColumnRef.current = content;
-  }, [columnPanelOpen, rightPanel, leftSidebarPanel]);
-  const collapseColumn = useCallback(() => {
-    // Only a panel shown in the column is closed: Help, open on the right beside the list, stays.
-    if (columnPanelOpen) closeRightPanel();
-    setLeftSidebarPanel(null);
-  }, [closeRightPanel, columnPanelOpen, setLeftSidebarPanel]);
-  const unfoldColumn = useCallback(() => {
-    const folded = foldedColumnRef.current;
-    if ("panel" in folded) useUIStore.getState().openRightPanel(folded.panel);
-    else setLeftSidebarPanel(folded.list);
-  }, [setLeftSidebarPanel]);
-
-  const closeDekiShell = useCallback(() => {
-    setDekiOpen(false);
-    setLeftSidebarPanelState((current) => (current === "deki" ? null : current));
-  }, []);
-
-  const openDekiShell = useCallback(() => {
-    useChatStore.getState().setActiveChatId(null);
-    useUIStore.getState().closeAllDetails();
-    closeRightPanel();
-    setLeftSidebarPanel("deki");
-    setTrackerPanelOpen(false);
-    setDekiOpen(true);
-  }, [closeRightPanel, setLeftSidebarPanel, setTrackerPanelOpen]);
-
-  const openDekiSession = useCallback(
+  const handleSelectDekiSession = useCallback(
     async (sessionId: string) => {
-      const selectAction = getDekiSessionSelectAction({
+      const action = getDekiSessionSelectAction({
         sessionId,
-        activeSessionId: activeDekiSessionId,
-        dekiOpen,
+        activeSessionId: activeDekiSessionIdRef.current,
+        dekiOpen: dekiOpenRef.current,
         pendingSessionId: pendingDekiSessionIdRef.current,
       });
+      if (action === "ignore-pending") return;
 
-      if (selectAction === "ignore-pending") return;
-
-      if (selectAction === "open-active") {
-        markDekiSessionRead(sessionId);
-        openDekiShell();
-        return;
-      }
-
-      pendingDekiSessionIdRef.current = sessionId;
-      try {
-        const state = await dekiSessionsApi.select(sessionId);
-        syncDekiSessionState(state);
-        markDekiSessionRead(sessionId);
-        openDekiShell();
-      } catch (error) {
-        const message = toUserMessage(error, { fallback: "Deki-senpai chat could not be opened. Try again." });
-        toast.error(message);
-      } finally {
-        if (pendingDekiSessionIdRef.current === sessionId) pendingDekiSessionIdRef.current = null;
-      }
-    },
-    [activeDekiSessionId, dekiOpen, markDekiSessionRead, openDekiShell, syncDekiSessionState],
-  );
-
-  const createDekiSession = useCallback(async () => {
-    try {
-      const state = await dekiSessionsApi.create();
-      syncDekiSessionState(state);
-      openDekiShell();
-    } catch (error) {
-      const message = toUserMessage(error, { fallback: "Deki-senpai chat could not be created. Try again." });
-      toast.error(message);
-    }
-  }, [openDekiShell, syncDekiSessionState]);
-
-  const deleteDekiSession = useCallback(
-    async (sessionId: string) => {
-      try {
-        const state = await dekiSessionsApi.delete(sessionId);
-        syncDekiSessionState(state);
-        markDekiSessionRead(sessionId);
-        if (dekiOpen) setDekiOpen(true);
-      } catch (error) {
-        const message = toUserMessage(error, { fallback: "Deki-senpai chat could not be deleted. Try again." });
-        toast.error(message);
-      }
-    },
-    [dekiOpen, markDekiSessionRead, syncDekiSessionState],
-  );
-
-  const deleteDekiSessions = useCallback(
-    async (sessionIds: string[]) => {
-      try {
-        const state = await dekiSessionsApi.deleteMany(sessionIds);
-        syncDekiSessionState(state);
-        markDekiSessionsRead(sessionIds);
-        if (dekiOpen) setDekiOpen(true);
-      } catch (error) {
-        const message = toUserMessage(error, { fallback: "Deki-senpai chats could not be deleted. Try again." });
-        toast.error(message);
-      }
-    },
-    [dekiOpen, markDekiSessionsRead, syncDekiSessionState],
-  );
-
-  const openActiveDeki = useCallback(() => {
-    openDekiShell();
-    markDekiSessionRead(activeDekiSessionId);
-    if (!activeDekiSessionId) void refreshDekiSessions();
-  }, [activeDekiSessionId, markDekiSessionRead, openDekiShell, refreshDekiSessions]);
-
-  const closeDiscover = useCallback(() => {
-    closeDiscoverHistory(window.history, window.location.href);
-    setDiscoverOpen(false);
-  }, []);
-  const openDiscover = useCallback(() => {
-    useUIStore.getState().closeAllDetails();
-    closeRightPanel();
-    closeDekiShell();
-    setTrackerPanelOpen(false);
-    setDiscoverOpen(true);
-  }, [closeDekiShell, closeRightPanel, setTrackerPanelOpen]);
-
-  useEffect(() => {
-    if (!activeChatId) return;
-    closeDekiShell();
-  }, [activeChatId, closeDekiShell]);
-  useCloseDiscoverWhenChatOpens(activeChatId, closeDiscover);
-
-  const openHelpHub = useCallback(() => {
-    useUIStore.getState().openRightPanel("help");
-  }, []);
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.key !== "?") return;
-      const target = event.target as HTMLElement | null;
-      const tagName = target?.tagName.toLowerCase();
-      if (tagName === "input" || tagName === "textarea" || target?.isContentEditable) return;
-      event.preventDefault();
-      useUIStore.getState().openRightPanel("help");
-    };
-    const handleHelpRequest = () => useUIStore.getState().openRightPanel("help");
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener(HELP_REQUEST_EVENT, handleHelpRequest);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener(HELP_REQUEST_EVENT, handleHelpRequest);
-    };
-  }, []);
-
-  useEffect(() => {
-    const handleDiscoveryAction = (event: Event) => {
-      const detail = (event as CustomEvent<DiscoveryAppEventDetail>).detail;
-      if (detail && discoveryActionReplacesCenterSurface(detail.type)) closeDiscover();
-      if (detail?.type === "open-deki") {
-        useChatStore.getState().setActiveChatId(null);
-        useUIStore.getState().closeAllDetails();
+      setDekiUsed(true);
+      closeDiscover();
+      closeAllDetails();
+      if (!showNavRail) {
         closeRightPanel();
-        setLeftSidebarPanel("deki");
-        setTrackerPanelOpen(false);
+      }
+      clearDekiUnread(sessionId);
+
+      if (action === "open-active") {
         setDekiOpen(true);
         return;
       }
 
-      if (detail?.type === "open-help") {
-        useUIStore.getState().openRightPanel("help");
-        return;
-      }
-
-      if (detail?.type === "open-discover") {
-        openDiscover();
-        return;
-      }
-
-      if (detail?.type === "go-home") {
-        closeDekiShell();
-        setLeftSidebarPanel(null);
-        setTrackerPanelOpen(false);
-        return;
-      }
-
-      if (detail?.type === "open-mode-setup") {
-        useSetupJourneyStore.getState().begin(detail.mode);
-        useChatStore.getState().setPendingNewChatMode(detail.mode);
-        return;
-      }
-
-      if (detail?.type === "open-chat-list") {
-        closeDekiShell();
-        closeRightPanel();
-        setActiveChatSidebarTab("conversation");
-        setLeftSidebarPanel("chats");
-        return;
-      }
-
-      if (detail?.type === "show-active-chat") {
-        closeDekiShell();
-        closeRightPanel();
-        return;
-      }
-
-      if (detail?.type === "open-chat-destination") {
-        closeDekiShell();
-        closeRightPanel();
-        if (detail.destination === "prompt-inspector") {
-          toast.info("Choose Peek Prompt on an assistant message to inspect its prompt.");
-        } else if (detail.destination === "message-actions") {
-          toast.info("Hover or tap a message to reveal its message actions.");
+      pendingDekiSessionIdRef.current = sessionId;
+      setActiveDekiSessionId(sessionId);
+      setDekiOpen(true);
+      try {
+        const state = await dekiSessionsApi.select(sessionId);
+        setDekiSessions(state.sessions);
+        setActiveDekiSessionId(state.activeSessionId || sessionId);
+      } catch (error) {
+        toast.error(toUserMessage(error, "dekiHistoryLoad"));
+      } finally {
+        if (pendingDekiSessionIdRef.current === sessionId) {
+          pendingDekiSessionIdRef.current = null;
         }
-        return;
+      }
+    },
+    [clearDekiUnread, closeAllDetails, closeDiscover, closeRightPanel, showNavRail],
+  );
+
+  const handleCreateDekiSession = useCallback(async () => {
+    setDekiUsed(true);
+    setCreatingDekiSession(true);
+    try {
+      const state = await dekiSessionsApi.create();
+      setDekiSessions(state.sessions);
+      setActiveDekiSessionId(state.activeSessionId || state.sessions[0]?.id || null);
+      closeDiscover();
+      closeAllDetails();
+      if (!showNavRail) {
+        closeRightPanel();
+      }
+      setDekiOpen(true);
+    } catch (error) {
+      toast.error(toUserMessage(error, "createDekiChat"));
+    } finally {
+      setCreatingDekiSession(false);
+    }
+  }, [closeAllDetails, closeDiscover, closeRightPanel, showNavRail]);
+
+  const handleDeleteDekiSession = useCallback(async (sessionId: string) => {
+    setDeletingDekiSessionId(sessionId);
+    try {
+      const state = await dekiSessionsApi.delete(sessionId);
+      setDekiSessions(state.sessions);
+      setActiveDekiSessionId(state.activeSessionId || state.sessions[0]?.id || null);
+      setUnreadDekiSessionIds((current) => {
+        if (!current.has(sessionId)) return current;
+        const next = new Set(current);
+        next.delete(sessionId);
+        return next;
+      });
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Could not delete that Deki chat. Try again." }));
+    } finally {
+      setDeletingDekiSessionId(null);
+    }
+  }, []);
+
+  const handleDeleteDekiSessions = useCallback(async (sessionIds: readonly string[]) => {
+    if (sessionIds.length === 0) return;
+    try {
+      const state = await dekiSessionsApi.deleteMany(sessionIds);
+      setDekiSessions(state.sessions);
+      setActiveDekiSessionId(state.activeSessionId || state.sessions[0]?.id || null);
+      setUnreadDekiSessionIds((current) => {
+        const next = new Set(current);
+        for (const id of sessionIds) next.delete(id);
+        return next;
+      });
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Could not delete those Deki chats. Try again." }));
+    }
+  }, []);
+
+  const handleDekiAssistantMessagePersisted = useCallback((_assistant: DekiMessage, sessionId: string | null) => {
+    if (!sessionId) return;
+    const viewingSession = dekiOpenRef.current && activeDekiSessionIdRef.current === sessionId;
+    if (!viewingSession) {
+      setUnreadDekiSessionIds((current) => {
+        if (current.has(sessionId)) return current;
+        const next = new Set(current);
+        next.add(sessionId);
+        return next;
+      });
+    }
+  }, []);
+
+  const handleOpenDeki = useCallback(() => {
+    setDekiUsed(true);
+    closeDiscover();
+    closeAllDetails();
+    if (!showNavRail) {
+      closeRightPanel();
+    }
+    setDekiOpen(true);
+    applyLeftSidebarPanel("deki");
+    if (activeDekiSessionIdRef.current) {
+      clearDekiUnread(activeDekiSessionIdRef.current);
+    }
+  }, [applyLeftSidebarPanel, clearDekiUnread, closeAllDetails, closeDiscover, closeRightPanel, showNavRail]);
+
+  const handleGoHome = useCallback(() => {
+    setDekiOpen(false);
+    closeDiscover();
+    setToolsSheetOpen(false);
+    setTrackerPanelOpen(false);
+  }, [closeDiscover, setTrackerPanelOpen]);
+
+  const handleOpenHelp = useCallback(() => {
+    preloadRightPanelPanel("help");
+    setToolsSheetOpen(false);
+    if (isMobile) {
+      applyLeftSidebarPanel(null);
+    }
+    openRightPanel("help");
+  }, [applyLeftSidebarPanel, isMobile, openRightPanel]);
+
+  // ── Boot milestone, visual viewport, idle preloads, root attributes ──
+  useEffect(() => {
+    markPerformanceMilestoneOnce("shell.ready");
+  }, []);
+
+  useEffect(() => watchVisualViewportHeightVar(document.documentElement, window), []);
+
+  useEffect(() => {
+    return requestIdleWork(() => {
+      void import("./RightPanel");
+      setBackgroundAutonomousPollingReady(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    syncShellRootAttributes(document.documentElement, { isPageActive, lowPowerShellMode });
+  }, [isPageActive, lowPowerShellMode]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const checkViewport = () => {
+      const mobile = window.innerWidth < MOBILE_BREAKPOINT_PX;
+      setIsMobile(mobile);
+      setLowPowerShellMode(shouldUseLowPowerShellMode({ hostname: window.location.hostname, updateSlow: false }));
+      if (!mobile) {
+        setToolsSheetOpen(false);
+      }
+    };
+    checkViewport();
+    window.addEventListener("resize", checkViewport);
+    return () => window.removeEventListener("resize", checkViewport);
+  }, []);
+
+  // First-run phone drawer auto-close when user has zero chats
+  useEffect(() => {
+    if (firstRunDrawerEvaluatedRef.current) return;
+    if (chatSummaries === undefined) return;
+    firstRunDrawerEvaluatedRef.current = true;
+    if (
+      shouldCloseFirstRunPhoneDrawer({
+        isMobile,
+        chatCount: chatSummaries.length,
+        panel: leftSidebarPanel,
+      })
+    ) {
+      applyLeftSidebarPanel(null);
+    }
+  }, [applyLeftSidebarPanel, chatSummaries, isMobile, leftSidebarPanel]);
+
+  // Auto-close side panel on narrow desktop resize
+  useEffect(() => {
+    if (isMobile) return;
+    const handleResize = () => {
+      if (window.innerWidth < MOBILE_BREAKPOINT_PX) return;
+      const ui = useUIStore.getState();
+      const layout = getAppShellSideLayout({
+        showNavRail: ui.visualTheme === "pond",
+        rightPanelOpen: ui.rightPanelOpen,
+        rightPanel: ui.rightPanel,
+        leftSidebarPanel,
+      });
+      const panelWidth = layout.columnPanelOpen ? ui.sidebarWidth : ui.rightPanelWidth;
+      const railWidth = ui.visualTheme === "pond" ? readPondRailWidthPx() : 0;
+      if (
+        shouldAutoCloseSidePanel(layout, {
+          rightPanelOpen: ui.rightPanelOpen,
+          windowWidth: window.innerWidth,
+          panelWidth,
+          railWidth,
+        })
+      ) {
+        ui.closeRightPanel();
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [isMobile, leftSidebarPanel]);
+
+  // Center compact overflow detection with ResizeObserver + 80px hysteresis
+  useEffect(() => {
+    const element = mainRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+
+    let currentCompact = useUIStore.getState().centerCompact;
+    const evaluate = (width: number) => {
+      if (width <= 0) return;
+      const nextCompact = currentCompact
+        ? width < CENTER_COMPACT_ENTER_PX + CENTER_COMPACT_HYSTERESIS_PX
+        : width < CENTER_COMPACT_ENTER_PX;
+      if (nextCompact !== currentCompact) {
+        currentCompact = nextCompact;
+        setCenterCompact(nextCompact);
       }
     };
 
-    window.addEventListener(DISCOVERY_APP_EVENT, handleDiscoveryAction);
-    return () => window.removeEventListener(DISCOVERY_APP_EVENT, handleDiscoveryAction);
-  }, [closeDekiShell, closeDiscover, closeRightPanel, openDiscover, setLeftSidebarPanel, setTrackerPanelOpen]);
+    evaluate(element.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        evaluate(entry.contentRect.width);
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [setCenterCompact]);
 
-  const closeDiscoverFromHistory = useCallback(() => setDiscoverOpen(false), []);
-  useDiscoverHistoryLifecycle(discoverOpen, closeDiscoverFromHistory);
+  // ── Close guards & draft persistence failure toasts ──
+  useEffect(() => {
+    return listenDraftPersistenceFailures((detail) => {
+      toast.warning(detail.message);
+    });
+  }, []);
 
+  useEffect(() => {
+    const cleanups = [
+      registerEditorDirtyAppCloseGuard(() => useUIStore.getState().editorDirty),
+      registerEphemeralAttachmentDraftAppCloseGuard("conversation"),
+      registerEphemeralAttachmentDraftAppCloseGuard("roleplay"),
+      registerBrowserBeforeUnloadGuard(window),
+    ];
+
+    let cancelled = false;
+    let unlistenClose: (() => void) | undefined;
+    void onDesktopWindowCloseRequested(
+      async () => {
+        await requestGuardedAppClose();
+      },
+      () => hasPendingAppCloseWork(),
+    )
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+          return;
+        }
+        unlistenClose = unlisten;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenClose?.();
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, []);
+
+  // ── Engine event subscriptions (memory capture, continuity director, lorebook keeper, post-reply recovery) ──
+  useEffect(() => {
+    const unsubCaptureCompletions = subscribeAutomaticMemoryCaptureCompletions((completion) => {
+      void queryClient.invalidateQueries({ queryKey: chatKeys.memories(completion.chatId) });
+      void queryClient.invalidateQueries({ queryKey: chatKeys.messages(completion.chatId) });
+      void queryClient.invalidateQueries({ queryKey: chatKeys.memoryCaptureLog(completion.chatId) });
+      const notice = getAutomaticMemoryCaptureToast(
+        useUIStore.getState().automaticMemoryCaptureNotifications,
+        completion,
+      );
+      if (notice) {
+        toast.info(notice.title, {
+          description: notice.description,
+          duration: notice.duration,
+        });
+      }
+    });
+
+    const unsubCaptureStatuses = subscribeAutomaticMemoryCaptureStatuses((status) => {
+      void queryClient.invalidateQueries({ queryKey: chatKeys.messages(status.chatId) });
+      void queryClient.invalidateQueries({ queryKey: chatKeys.memoryCaptureLog(status.chatId) });
+    });
+
+    const unsubContinuity = subscribeContinuityDirectorRefreshCacheInvalidation(queryClient);
+    const unsubKeeper = subscribeLorebookKeeperSettlementEffects(queryClient);
+    const unsubRecoveries = subscribePostReplyRecoveryEffects(queryClient);
+
+    return () => {
+      unsubCaptureCompletions();
+      unsubCaptureStatuses();
+      unsubContinuity();
+      unsubKeeper();
+      unsubRecoveries();
+    };
+  }, [queryClient]);
+
+  useEffect(() => {
+    if (!activeChatId) return;
+    showLorebookKeeperReviewsForOpenedChat(activeChatId);
+    showCardEvolutionReviewsForOpenedChat(activeChatId);
+  }, [activeChatId]);
+
+  // ── Bridge pendingNewChatMode to SetupReadinessJourney ──
+  useEffect(() => {
+    if (!shouldBeginSetupJourney(pendingNewChatMode, setupJourneyIntent)) return;
+    if (!pendingNewChatMode) return;
+    useSetupJourneyStore.getState().begin(pendingNewChatMode);
+    setPendingNewChatMode(null);
+  }, [pendingNewChatMode, setPendingNewChatMode, setupJourneyIntent]);
+
+  // ── Autonomous unread clearing ──
+  const activeChatMetadata = useMemo(() => parseChatMetadata(resolvedChat?.metadata), [resolvedChat?.metadata]);
+  const hasLocalUnread = activeChatId ? (unreadCounts.get(activeChatId) ?? 0) > 0 : false;
   useEffect(() => {
     const clearKey = autonomousUnreadClearKey({
       activeChatId,
       isPageActive,
-      isClearing: isClearingAutonomousUnread,
-      metadata: parseChatMetadata(activeChat?.metadata),
-      hasLocalUnread: activeChatId ? useChatStore.getState().unreadCounts.has(activeChatId) : false,
-      lastClearKey: lastAutonomousUnreadClearRef.current,
+      isClearing: clearAutonomousUnread.isPending,
+      metadata: activeChatMetadata,
+      hasLocalUnread,
+      lastClearKey: lastAutonomousClearKeyRef.current,
     });
-    if (!activeChatId || !clearKey) return;
-    clearUnread(activeChatId);
-    clearAutonomousUnread(activeChatId, {
-      onSuccess: () => {
-        lastAutonomousUnreadClearRef.current = clearKey;
+    if (!clearKey || !activeChatId) return;
+
+    lastAutonomousClearKeyRef.current = clearKey;
+    clearLocalUnread(activeChatId);
+    clearAutonomousUnread.mutate(activeChatId, {
+      onError: () => {
+        if (lastAutonomousClearKeyRef.current === clearKey) {
+          lastAutonomousClearKeyRef.current = null;
+        }
       },
     });
+  }, [activeChatId, activeChatMetadata, clearAutonomousUnread, clearLocalUnread, hasLocalUnread, isPageActive]);
+
+  // ── Global `?` help shortcut & HELP_REQUEST_EVENT ──
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "?" || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+      event.preventDefault();
+      handleOpenHelp();
+    };
+    const handleHelpEvent = () => {
+      handleOpenHelp();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener(HELP_REQUEST_EVENT, handleHelpEvent);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener(HELP_REQUEST_EVENT, handleHelpEvent);
+    };
+  }, [handleOpenHelp]);
+
+  // ── DISCOVERY_APP_EVENT handler ──
+  useEffect(() => {
+    const handleDiscoveryEvent = (event: Event) => {
+      const detail = (event as CustomEvent<DiscoveryAppEventDetail>).detail;
+      if (!detail || typeof detail.type !== "string") return;
+
+      if (discoveryActionReplacesCenterSurface(detail.type)) {
+        closeDiscover();
+      }
+
+      switch (detail.type) {
+        case "open-deki":
+          handleOpenDeki();
+          break;
+        case "open-help":
+          handleOpenHelp();
+          break;
+        case "open-discover":
+          openDiscover();
+          break;
+        case "go-home":
+          handleGoHome();
+          break;
+        case "open-mode-setup":
+          closeAllDetails();
+          setDekiOpen(false);
+          closeDiscover();
+          setActiveChatId(null);
+          startNewChat(detail.mode);
+          break;
+        case "open-chat-list":
+          setDekiOpen(false);
+          applyLeftSidebarPanel("chats");
+          break;
+        case "show-active-chat":
+          closeAllDetails();
+          closeRightPanel();
+          setDekiOpen(false);
+          closeDiscover();
+          break;
+        case "open-chat-destination":
+          closeAllDetails();
+          setDekiOpen(false);
+          closeDiscover();
+          break;
+      }
+    };
+
+    window.addEventListener(DISCOVERY_APP_EVENT, handleDiscoveryEvent);
+    return () => window.removeEventListener(DISCOVERY_APP_EVENT, handleDiscoveryEvent);
   }, [
-    activeChat?.metadata,
-    activeChatId,
-    clearAutonomousUnread,
-    clearUnread,
-    isClearingAutonomousUnread,
-    isPageActive,
+    applyLeftSidebarPanel,
+    closeAllDetails,
+    closeDiscover,
+    closeRightPanel,
+    handleGoHome,
+    handleOpenDeki,
+    handleOpenHelp,
+    openDiscover,
+    setActiveChatId,
+    startNewChat,
   ]);
 
+  // ── Mobile overlay orchestration (inert, Tab trap, focus restore, history token, Escape) ──
+  const activeMobileOverlay: MobileOverlayKind = !isMobile
+    ? null
+    : toolsSheetOpen
+      ? "tools-sheet"
+      : rightPanelOpen
+        ? "right-panel"
+        : trackerPanelVisible
+          ? "tracker"
+          : leftSidebarState.dekiSidebarOpen
+            ? "deki"
+            : leftSidebarState.chatSidebarOpen
+              ? "chats"
+              : null;
+
+  const getMobileOverlayContainer = useCallback((kind: MobileOverlayKind): HTMLElement | null => {
+    switch (kind) {
+      case "tools-sheet":
+        return toolsSheetRef.current;
+      case "right-panel":
+        return rightPanelMobileRef.current;
+      case "tracker":
+        return trackerSidebarMobileRef.current;
+      case "deki":
+        return dekiSidebarMobileRef.current;
+      case "chats":
+        return chatSidebarMobileRef.current;
+      default:
+        return null;
+    }
+  }, []);
+
+  const syncMobileOverlayInert = useCallback(() => {
+    const active = mobileOverlayRef.current;
+    const hasOverlay = active !== null;
+    setElementInert(chromeHeaderRef.current, hasOverlay);
+    setElementInert(mainRef.current, hasOverlay);
+    setElementInert(toolsSheetRef.current, hasOverlay && active !== "tools-sheet");
+    setElementInert(rightPanelMobileRef.current, hasOverlay && active !== "right-panel");
+    setElementInert(trackerSidebarMobileRef.current, hasOverlay && active !== "tracker");
+    setElementInert(dekiSidebarMobileRef.current, hasOverlay && active !== "deki");
+    setElementInert(chatSidebarMobileRef.current, hasOverlay && active !== "chats");
+  }, []);
+
+  const closeActiveMobileOverlay = useCallback(
+    (kind: MobileOverlayKind) => {
+      switch (kind) {
+        case "tools-sheet":
+          setToolsSheetOpen(false);
+          break;
+        case "right-panel":
+          closeRightPanel();
+          break;
+        case "tracker":
+          setTrackerPanelOpen(false);
+          break;
+        case "chats":
+        case "deki":
+          applyLeftSidebarPanel(null);
+          break;
+      }
+    },
+    [applyLeftSidebarPanel, closeRightPanel, setTrackerPanelOpen],
+  );
+
+  // Register Escape only for non-right-panel mobile overlays (RightPanel owns its own Escape handler)
+  const nonRightMobileOverlay =
+    activeMobileOverlay !== null && activeMobileOverlay !== "right-panel" ? activeMobileOverlay : null;
+
+  useEscapeOverlay(
+    useCallback(() => {
+      if (!nonRightMobileOverlay) return false;
+      closeActiveMobileOverlay(nonRightMobileOverlay);
+      return true;
+    }, [closeActiveMobileOverlay, nonRightMobileOverlay]),
+    nonRightMobileOverlay !== null,
+  );
+
+  useEffect(() => {
+    const previous = mobileOverlayRef.current;
+    mobileOverlayRef.current = activeMobileOverlay;
+    syncMobileOverlayInert();
+
+    if (activeMobileOverlay && !previous) {
+      if (document.activeElement instanceof HTMLElement) {
+        previousMobileFocusRef.current = document.activeElement;
+      }
+      if (!mobileHistoryPushedRef.current && typeof window !== "undefined") {
+        const currentState =
+          window.history.state && typeof window.history.state === "object"
+            ? (window.history.state as Record<string, unknown>)
+            : {};
+        if (!currentState[MOBILE_PANEL_HISTORY_TOKEN]) {
+          window.history.pushState({ ...currentState, [MOBILE_PANEL_HISTORY_TOKEN]: true }, "", window.location.href);
+          mobileHistoryPushedRef.current = true;
+        }
+      }
+    }
+
+    if (activeMobileOverlay) {
+      const frame = window.requestAnimationFrame(() => {
+        const container = getMobileOverlayContainer(activeMobileOverlay);
+        if (!container) return;
+        if (container.contains(document.activeElement)) return;
+        const focusables = getFocusableElements(container);
+        (focusables[0] ?? container).focus();
+      });
+
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== "Tab") return;
+        const container = getMobileOverlayContainer(activeMobileOverlay);
+        if (!container) return;
+        const focusables = getFocusableElements(container);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          container.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const activeEl = document.activeElement;
+        if (event.shiftKey) {
+          if (activeEl === first || !container.contains(activeEl)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (activeEl === last || !container.contains(activeEl)) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+
+      const handlePopState = () => {
+        mobileHistoryPushedRef.current = false;
+        closeActiveMobileOverlay(activeMobileOverlay);
+      };
+
+      document.addEventListener("keydown", handleKeyDown);
+      window.addEventListener("popstate", handlePopState);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        document.removeEventListener("keydown", handleKeyDown);
+        window.removeEventListener("popstate", handlePopState);
+      };
+    }
+
+    if (!activeMobileOverlay && previous) {
+      if (mobileHistoryPushedRef.current && typeof window !== "undefined") {
+        mobileHistoryPushedRef.current = false;
+        const currentState =
+          window.history.state && typeof window.history.state === "object"
+            ? { ...(window.history.state as Record<string, unknown>) }
+            : null;
+        if (currentState && currentState[MOBILE_PANEL_HISTORY_TOKEN]) {
+          delete currentState[MOBILE_PANEL_HISTORY_TOKEN];
+          window.history.replaceState(currentState, "", window.location.href);
+        }
+      }
+      const restoreTarget = previousMobileFocusRef.current;
+      previousMobileFocusRef.current = null;
+      if (restoreTarget && restoreTarget.isConnected) {
+        window.requestAnimationFrame(() => restoreTarget.focus());
+      }
+    }
+    return undefined;
+  }, [activeMobileOverlay, closeActiveMobileOverlay, getMobileOverlayContainer, syncMobileOverlayInert]);
+
+  // ── Desktop panel resizers (mouse + keyboard) ──
   const startSidebarResize = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
-      if (isMobile) return;
       event.preventDefault();
-      const originalCursor = document.body.style.cursor;
-      const originalUserSelect = document.body.style.userSelect;
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      sidebarDragWidthRef.current = sharedPanelWidth;
-      setSidebarDragWidth(sharedPanelWidth);
-      // The handle sits at the column's right edge; the column starts after the Pond rail when it shows.
-      const columnLeft = event.currentTarget.getBoundingClientRect().left - sharedPanelWidth;
-
-      const onMove = (moveEvent: MouseEvent) => {
-        const nextWidth = clampWidth(moveEvent.clientX - columnLeft, SHARED_PANEL_WIDTH_MIN, SHARED_PANEL_WIDTH_MAX);
-        sidebarDragWidthRef.current = nextWidth;
-        setSidebarDragWidth(nextWidth);
+      const startX = event.clientX;
+      const startWidth = useUIStore.getState().sidebarWidth;
+      const handleMove = (moveEvent: MouseEvent) => {
+        setSidebarWidth(startWidth + (moveEvent.clientX - startX));
       };
-      let finished = false;
-      const finishResize = () => {
-        if (finished) return;
-        finished = true;
-        const nextWidth = sidebarDragWidthRef.current ?? sharedPanelWidth;
-        setSidebarWidth(nextWidth);
-        setRightPanelWidth(nextWidth);
-        sidebarDragWidthRef.current = null;
-        setSidebarDragWidth(null);
-        document.body.style.cursor = originalCursor;
-        document.body.style.userSelect = originalUserSelect;
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", finishResize);
-        window.removeEventListener("blur", finishResize);
+      const handleUp = () => {
+        window.removeEventListener("mousemove", handleMove);
+        window.removeEventListener("mouseup", handleUp);
       };
-
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", finishResize);
-      window.addEventListener("blur", finishResize);
+      window.addEventListener("mousemove", handleMove);
+      window.addEventListener("mouseup", handleUp);
     },
-    [isMobile, setRightPanelWidth, setSidebarWidth, sharedPanelWidth],
+    [setSidebarWidth],
+  );
+
+  const handleSidebarResizeKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const step = event.shiftKey ? RESIZE_STEP_SHIFT_PX : RESIZE_STEP_PX;
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setSidebarWidth(sidebarWidth + step);
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setSidebarWidth(sidebarWidth - step);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        setSidebarWidth(SIDEBAR_WIDTH_MIN);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        setSidebarWidth(SIDEBAR_WIDTH_MAX);
+      }
+    },
+    [setSidebarWidth, sidebarWidth],
   );
 
   const startRightPanelResize = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
-      if (isMobile) return;
       event.preventDefault();
-      const originalCursor = document.body.style.cursor;
-      const originalUserSelect = document.body.style.userSelect;
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      rightPanelDragWidthRef.current = sharedPanelWidth;
-      setRightPanelDragWidth(sharedPanelWidth);
-
-      const onMove = (moveEvent: MouseEvent) => {
-        const nextWidth = clampWidth(
-          window.innerWidth - moveEvent.clientX,
-          SHARED_PANEL_WIDTH_MIN,
-          SHARED_PANEL_WIDTH_MAX,
-        );
-        rightPanelDragWidthRef.current = nextWidth;
-        setRightPanelDragWidth(nextWidth);
+      const startX = event.clientX;
+      const startWidth = useUIStore.getState().rightPanelWidth;
+      const handleMove = (moveEvent: MouseEvent) => {
+        setRightPanelWidth(startWidth + (startX - moveEvent.clientX));
       };
-      let finished = false;
-      const finishResize = () => {
-        if (finished) return;
-        finished = true;
-        const nextWidth = rightPanelDragWidthRef.current ?? sharedPanelWidth;
-        setSidebarWidth(nextWidth);
-        setRightPanelWidth(nextWidth);
-        rightPanelDragWidthRef.current = null;
-        setRightPanelDragWidth(null);
-        document.body.style.cursor = originalCursor;
-        document.body.style.userSelect = originalUserSelect;
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", finishResize);
-        window.removeEventListener("blur", finishResize);
+      const handleUp = () => {
+        window.removeEventListener("mousemove", handleMove);
+        window.removeEventListener("mouseup", handleUp);
       };
-
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", finishResize);
-      window.addEventListener("blur", finishResize);
+      window.addEventListener("mousemove", handleMove);
+      window.addEventListener("mouseup", handleUp);
     },
-    [isMobile, setRightPanelWidth, setSidebarWidth, sharedPanelWidth],
+    [setRightPanelWidth],
   );
 
-  const adjustSidebarWidth = useCallback(
+  const handleRightPanelResizeKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      const step = event.shiftKey ? PANEL_RESIZE_LARGE_STEP : PANEL_RESIZE_STEP;
-      let nextWidth = sharedPanelWidth;
-
-      if (event.key === "ArrowLeft") nextWidth = sharedPanelWidth - step;
-      else if (event.key === "ArrowRight") nextWidth = sharedPanelWidth + step;
-      else if (event.key === "Home") nextWidth = SHARED_PANEL_WIDTH_MIN;
-      else if (event.key === "End") nextWidth = SHARED_PANEL_WIDTH_MAX;
-      else return;
-
-      event.preventDefault();
-      const clampedWidth = clampWidth(nextWidth, SHARED_PANEL_WIDTH_MIN, SHARED_PANEL_WIDTH_MAX);
-      setSidebarWidth(clampedWidth);
-      setRightPanelWidth(clampedWidth);
-    },
-    [setRightPanelWidth, setSidebarWidth, sharedPanelWidth],
-  );
-
-  const adjustRightPanelWidth = useCallback(
-    (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      const step = event.shiftKey ? PANEL_RESIZE_LARGE_STEP : PANEL_RESIZE_STEP;
-      let nextWidth = sharedPanelWidth;
-
-      if (event.key === "ArrowLeft") nextWidth = sharedPanelWidth + step;
-      else if (event.key === "ArrowRight") nextWidth = sharedPanelWidth - step;
-      else if (event.key === "Home") nextWidth = SHARED_PANEL_WIDTH_MIN;
-      else if (event.key === "End") nextWidth = SHARED_PANEL_WIDTH_MAX;
-      else return;
-
-      event.preventDefault();
-      const clampedWidth = clampWidth(nextWidth, SHARED_PANEL_WIDTH_MIN, SHARED_PANEL_WIDTH_MAX);
-      setSidebarWidth(clampedWidth);
-      setRightPanelWidth(clampedWidth);
-    },
-    [setRightPanelWidth, setSidebarWidth, sharedPanelWidth],
-  );
-
-  const detailView = getDetailRouteView({
-    characterDetailId,
-    characterLibraryOpen,
-    lorebookDetailId,
-    presetDetailId,
-    connectionDetailId,
-    agentDetailId,
-    toolDetailId,
-    personaDetailId,
-    regexDetailId,
-  });
-
-  const showAmbientDecor = !activeChatId && !detailView && !botBrowserOpen && !dekiOpen;
-  const hasDetailView = detailView != null;
-  const { discoverSurfaceVisible, dekiSurfaceVisible, mainSurfaceVisible } = getAppShellCenterSurfaceState({
-    botBrowserOpen,
-    rightPanelOpen: sideLayout.pageReplacedBySidePanel,
-    detailViewOpen: hasDetailView,
-    dekiOpen,
-    activeDekiSessionId,
-    discoverOpen,
-  });
-  const setupJourneyHost = getSetupJourneyHost({
-    activeChatId,
-    detailViewOpen: hasDetailView,
-    connectionEditorOpen: connectionDetailId != null,
-    mainSurfaceVisible,
-  });
-  useEffect(() => {
-    if (hasDetailView) setDekiOpen(false);
-  }, [hasDetailView]);
-  const trackerPanelModeAvailable = isTrackerPanelAvailableForChatMode(activeChat?.mode);
-  const trackerPanelActive = trackerPanelModeAvailable && trackerPanelEnabled && trackerPanelOpen;
-  const trackerPanelSurfaceAvailable = trackerPanelModeAvailable && mainSurfaceVisible && !hasDetailView;
-  const trackerPanelVisible = trackerPanelActive && trackerPanelSurfaceAvailable;
-
-  const trackerPanelAnchoredForMotion = trackerPanelVisible;
-  const trackerPanelDockToEdge = trackerPanelVisible && trackerPanelHideHudWidgets;
-  const updateTrackerPanelToggleAnchor = useCallback(() => {
-    const root = mainRef.current;
-    const toggle =
-      root?.querySelector<HTMLElement>(TRACKER_PANEL_TOGGLE_SELECTOR) ??
-      document.querySelector<HTMLElement>(TRACKER_PANEL_TOGGLE_SELECTOR);
-    if (!toggle) return;
-    const rect = toggle.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0 || window.getComputedStyle(toggle).display === "none") return;
-
-    const nextCenterY = rect.top + rect.height / 2;
-    setTrackerPanelToggleAnchorY((current) =>
-      current !== null && Math.abs(current - nextCenterY) < 0.5 ? current : nextCenterY,
-    );
-  }, []);
-  const updateTrackerPanelTop = useCallback(() => {
-    const root = mainRef.current;
-    if (trackerPanelDockToEdge) {
-      const topBar =
-        root?.querySelector<HTMLElement>(TOP_BAR_SELECTOR) ?? document.querySelector<HTMLElement>(TOP_BAR_SELECTOR);
-      const rect = topBar?.getBoundingClientRect();
-      const nextTop =
-        rect && rect.height > 0
-          ? Math.max(TRACKER_PANEL_EDGE_OFFSET, Math.ceil(rect.bottom))
-          : TRACKER_PANEL_EDGE_OFFSET;
-      setTrackerPanelTop((current) => (current === nextTop ? current : nextTop));
-      return;
-    }
-    const anchors = Array.from((root ?? document).querySelectorAll<HTMLElement>(TRACKER_PANEL_ANCHOR_SELECTOR));
-    const visibleAnchor = anchors.find((anchor) => {
-      const rect = anchor.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && window.getComputedStyle(anchor).display !== "none";
-    });
-    const nextTop = visibleAnchor
-      ? Math.max(
-          TRACKER_PANEL_EDGE_OFFSET,
-          Math.ceil(visibleAnchor.getBoundingClientRect().bottom + TRACKER_PANEL_HUD_GAP),
-        )
-      : TRACKER_PANEL_EDGE_OFFSET;
-    setTrackerPanelTop((current) => (current === nextTop ? current : nextTop));
-  }, [trackerPanelDockToEdge]);
-
-  useLayoutEffect(() => {
-    if (isMobile || trackerPanelVisible || !trackerPanelSurfaceAvailable) return;
-
-    let frame = 0;
-    let discoveryObserver: MutationObserver | null = null;
-    let observedToggle: HTMLElement | null = null;
-    const observer = new ResizeObserver(() => scheduleUpdate());
-    const observeToggle = () => {
-      const root = mainRef.current;
-      const toggle =
-        root?.querySelector<HTMLElement>(TRACKER_PANEL_TOGGLE_SELECTOR) ??
-        document.querySelector<HTMLElement>(TRACKER_PANEL_TOGGLE_SELECTOR);
-      if (!toggle) return false;
-      if (observedToggle !== toggle) {
-        if (observedToggle) observer.unobserve(observedToggle);
-        observer.observe(toggle);
-        observedToggle = toggle;
+      const step = event.shiftKey ? RESIZE_STEP_SHIFT_PX : RESIZE_STEP_PX;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setRightPanelWidth(rightPanelWidth + step);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setRightPanelWidth(rightPanelWidth - step);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        setRightPanelWidth(RIGHT_PANEL_WIDTH_MIN);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        setRightPanelWidth(RIGHT_PANEL_WIDTH_MAX);
       }
-      return true;
-    };
-    function scheduleUpdate() {
-      if (frame) window.cancelAnimationFrame(frame);
-      frame = window.requestAnimationFrame(() => {
-        frame = 0;
-        const foundToggle = observeToggle();
-        updateTrackerPanelToggleAnchor();
-        if (foundToggle) {
-          discoveryObserver?.disconnect();
-          discoveryObserver = null;
-        }
-      });
-    }
+    },
+    [rightPanelWidth, setRightPanelWidth],
+  );
 
-    scheduleUpdate();
-    if (mainRef.current) {
-      discoveryObserver = new MutationObserver(() => scheduleUpdate());
-      discoveryObserver.observe(mainRef.current, { childList: true, subtree: true });
-    }
-    window.addEventListener("resize", scheduleUpdate);
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      observer.disconnect();
-      discoveryObserver?.disconnect();
-      window.removeEventListener("resize", scheduleUpdate);
-    };
-  }, [
-    activeChat?.mode,
-    activeChatId,
-    botBrowserOpen,
-    centerCompact,
-    isMobile,
-    trackerPanelSurfaceAvailable,
-    trackerPanelVisible,
-    updateTrackerPanelToggleAnchor,
-  ]);
+  // ── Desktop tracker panel positioning & main surface CSS variables ──
+  const [desktopTrackerLayout, setDesktopTrackerLayout] = useState<DesktopTrackerLayout | null>(null);
 
   useLayoutEffect(() => {
-    if (isMobile || !trackerPanelAnchoredForMotion || !trackerPanelSurfaceAvailable) {
-      setTrackerPanelTop(TRACKER_PANEL_EDGE_OFFSET);
+    if (isMobile || !trackerPanelVisible) {
+      setDesktopTrackerLayout(null);
       return;
     }
 
-    let frame = 0;
-    let discoveryObserver: MutationObserver | null = null;
-    const observedTargets = new Set<HTMLElement>();
-    const observer = new ResizeObserver(() => {
-      scheduleUpdate();
-    });
-    const observeTargets = () => {
-      const selector = trackerPanelDockToEdge ? TOP_BAR_SELECTOR : TRACKER_PANEL_ANCHOR_SELECTOR;
-      const targets = Array.from((mainRef.current ?? document).querySelectorAll<HTMLElement>(selector));
-      targets.forEach((target) => {
-        if (observedTargets.has(target)) return;
-        observer.observe(target);
-        observedTargets.add(target);
-      });
-      return targets.length > 0;
-    };
-    function scheduleUpdate() {
-      if (frame) window.cancelAnimationFrame(frame);
-      frame = window.requestAnimationFrame(() => {
-        frame = 0;
-        const foundTargets = observeTargets();
-        updateTrackerPanelTop();
-        if (foundTargets) {
-          discoveryObserver?.disconnect();
-          discoveryObserver = null;
-        }
-      });
-    }
-
-    scheduleUpdate();
-    if (mainRef.current) {
-      discoveryObserver = new MutationObserver(() => scheduleUpdate());
-      discoveryObserver.observe(mainRef.current, { childList: true, subtree: true });
-    }
-    window.addEventListener("resize", scheduleUpdate);
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      observer.disconnect();
-      discoveryObserver?.disconnect();
-      window.removeEventListener("resize", scheduleUpdate);
-    };
-  }, [
-    activeChat?.mode,
-    activeChatId,
-    botBrowserOpen,
-    centerCompact,
-    isMobile,
-    trackerPanelAnchoredForMotion,
-    trackerPanelDockToEdge,
-    trackerPanelSurfaceAvailable,
-    updateTrackerPanelTop,
-  ]);
-
-  const trackerPanelChatAvoidance =
-    trackerPanelAnchoredForMotion && trackerPanelSurfaceAvailable
-      ? isMobile
-        ? "var(--tracker-panel-mobile-width)"
-        : `${Math.round(trackerPanelWidth * 0.62)}px`
-      : "0px";
-  const trackerPanelScrollAvoidance =
-    trackerPanelAnchoredForMotion && trackerPanelSurfaceAvailable
-      ? isMobile
-        ? "var(--tracker-panel-mobile-width)"
-        : `${trackerPanelWidth + TRACKER_PANEL_HUD_GAP}px`
-      : "0px";
-  const trackerPanelHudClearance =
-    trackerPanelAnchoredForMotion && trackerPanelHideHudWidgets && trackerPanelSurfaceAvailable
-      ? isMobile
-        ? "var(--tracker-panel-mobile-width)"
-        : `${trackerPanelWidth + TRACKER_PANEL_HUD_GAP}px`
-      : "0px";
-  const [mobileToolsSheetOpen, setMobileToolsSheetOpen] = useState(false);
-
-  useEffect(() => {
-    if (activeChatId !== null) setMobileToolsSheetOpen(false);
-  }, [activeChatId]);
-
-  const activeMobilePanel = isMobile
-    ? rightPanelOpen
-      ? "right"
-      : trackerPanelVisible
-        ? "tracker"
-        : mobileToolsSheetOpen
-          ? "tools"
-          : dekiSidebarVisible
-            ? "deki"
-            : chatSidebarVisible
-              ? "sidebar"
-              : null
-    : null;
-  const activeMobileOverlayPanel = activeMobilePanel;
-
-  useLayoutEffect(() => {
-    return watchVisualViewportHeightVar(document.documentElement, window);
-  }, []);
-
-  const closeActiveMobilePanel = useCallback(() => {
-    if (activeMobilePanel === "right") closeRightPanel();
-    else if (activeMobilePanel === "tracker") setTrackerPanelOpen(false);
-    else if (activeMobilePanel === "sidebar" || activeMobilePanel === "deki") setLeftSidebarPanel(null);
-    else if (activeMobilePanel === "tools") setMobileToolsSheetOpen(false);
-  }, [activeMobilePanel, closeRightPanel, setLeftSidebarPanel, setTrackerPanelOpen]);
-
-  useEffect(() => {
-    if (!hasCompletedOnboarding || !isMobile) return;
-
-    const handlePopState = () => {
-      if (!mobilePanelHistoryTokenRef.current || !activeMobilePanel) return;
-      closingMobilePanelFromPopRef.current = true;
-      mobilePanelHistoryTokenRef.current = null;
-      closeActiveMobilePanel();
-      window.setTimeout(() => {
-        closingMobilePanelFromPopRef.current = false;
-      }, 0);
-    };
-
-    window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
-  }, [activeMobilePanel, closeActiveMobilePanel, hasCompletedOnboarding, isMobile]);
-
-  useEffect(() => {
-    if (!hasCompletedOnboarding || !isMobile) {
-      mobilePanelHistoryTokenRef.current = null;
-      return;
-    }
-
-    if (activeMobilePanel && !mobilePanelHistoryTokenRef.current) {
-      const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      mobilePanelHistoryTokenRef.current = token;
-      window.history.pushState(
-        { ...getHistoryStateRecord(), [MOBILE_PANEL_HISTORY_KEY]: token },
-        "",
-        window.location.href,
+    const computeLayout = () => {
+      const mainEl = mainRef.current;
+      if (!mainEl) return;
+      const mainRect = mainEl.getBoundingClientRect();
+      const anchor = mainEl.querySelector<HTMLElement>('[data-tracker-panel-anchor="roleplay-hud"]');
+      const chromeBottom = chromeHeaderRef.current?.getBoundingClientRect().bottom ?? mainRect.top;
+      const top = Math.max(
+        chromeBottom + TRACKER_EDGE_GAP_PX,
+        anchor ? anchor.getBoundingClientRect().bottom + 8 : mainRect.top + TRACKER_EDGE_GAP_PX,
       );
-      return;
-    }
+      const bottomLimit = Math.min(window.innerHeight - TRACKER_EDGE_GAP_PX, mainRect.bottom - TRACKER_EDGE_GAP_PX);
+      const maxHeight = Math.max(220, Math.round(bottomLimit - top));
+      const desiredWidth = getTrackerPanelWidthForProfile(trackerPanelSizeProfile);
+      const width = Math.min(desiredWidth, Math.max(240, Math.round(mainRect.width - TRACKER_EDGE_GAP_PX * 2)));
+      const sideOffset =
+        trackerPanelSide === "left"
+          ? Math.round(mainRect.left + TRACKER_EDGE_GAP_PX)
+          : Math.round(window.innerWidth - mainRect.right + TRACKER_EDGE_GAP_PX);
+      const avoidPx = Math.round(width + TRACKER_EDGE_GAP_PX * 2);
+      const hudClearPx = anchor ? 0 : avoidPx;
 
-    if (!activeMobilePanel && mobilePanelHistoryTokenRef.current && !closingMobilePanelFromPopRef.current) {
-      const token = mobilePanelHistoryTokenRef.current;
-      mobilePanelHistoryTokenRef.current = null;
-      if (isMobilePanelHistoryState(window.history.state, token)) {
-        window.history.back();
-      }
-    }
-  }, [activeMobilePanel, hasCompletedOnboarding, isMobile]);
+      setDesktopTrackerLayout({
+        top: Math.round(top),
+        maxHeight,
+        sideOffset,
+        width,
+        hudClearPx,
+        chatAvoidPx: avoidPx,
+      });
+    };
 
-  const syncMobilePanelInert = useCallback(() => {
-    if (!isMobile) {
-      // A list that's folded to zero width (or swapped out for a panel in the Pond rail's column)
-      // stays out of the Tab order and away from screen readers until it shows again.
-      setInert(sidebarPanelRef.current, !chatColumnVisible);
-      setInert(dekiSidebarPanelRef.current, !dekiColumnVisible);
-      setInert(mobileTrackerPanelRef.current, false);
-      setInert(mobileRightPanelRef.current, false);
-      setInert(mobileToolsPanelRef.current, false);
-      setInert(headerRef.current, false);
-      setInert(mainRef.current, false);
-      return;
-    }
-
-    setInert(sidebarPanelRef.current, activeMobilePanel !== "sidebar");
-    setInert(dekiSidebarPanelRef.current, activeMobilePanel !== "deki");
-    setInert(mobileTrackerPanelRef.current, activeMobilePanel !== "tracker");
-    setInert(mobileRightPanelRef.current, activeMobilePanel !== "right");
-    setInert(mobileToolsPanelRef.current, activeMobilePanel !== "tools");
-    setInert(headerRef.current, activeMobileOverlayPanel !== null);
-    setInert(mainRef.current, activeMobileOverlayPanel !== null);
-  }, [activeMobileOverlayPanel, activeMobilePanel, chatColumnVisible, dekiColumnVisible, isMobile]);
-
-  useEffect(() => {
-    if (!hasCompletedOnboarding) return;
-    const sidebarPanel = sidebarPanelRef.current;
-    const dekiSidebarPanel = dekiSidebarPanelRef.current;
-    const mobileTrackerPanel = mobileTrackerPanelRef.current;
-    const mobileRightPanel = mobileRightPanelRef.current;
-    const mobileToolsPanel = mobileToolsPanelRef.current;
-    const header = headerRef.current;
-    const main = mainRef.current;
-
-    syncMobilePanelInert();
+    computeLayout();
+    const observer = new ResizeObserver(computeLayout);
+    if (mainRef.current) observer.observe(mainRef.current);
+    window.addEventListener("resize", computeLayout);
     return () => {
-      setInert(sidebarPanel, false);
-      setInert(dekiSidebarPanel, false);
-      setInert(mobileTrackerPanel, false);
-      setInert(mobileRightPanel, false);
-      setInert(mobileToolsPanel, false);
-      setInert(header, false);
-      setInert(main, false);
+      observer.disconnect();
+      window.removeEventListener("resize", computeLayout);
     };
-  }, [hasCompletedOnboarding, syncMobilePanelInert]);
+  }, [
+    isMobile,
+    leftSidebarPanel,
+    rightPanelOpen,
+    rightPanelWidth,
+    showNavRail,
+    sidebarWidth,
+    trackerPanelSide,
+    trackerPanelSizeProfile,
+    trackerPanelVisible,
+  ]);
 
-  // Escape closes the open phone panel through the overlay stack, so a lightbox, confirm dialog or menu opened inside
-  // the panel later gets the key first, as on desktop. The right panel registers its own Escape (RightPanel).
-  const escapeMobilePanel = useCallback(() => {
-    closeActiveMobilePanel();
-    return true;
-  }, [closeActiveMobilePanel]);
-  useEscapeOverlay(
-    escapeMobilePanel,
-    hasCompletedOnboarding && isMobile && activeMobileOverlayPanel !== null && activeMobileOverlayPanel !== "right",
-  );
+  const mainSurfaceStyle = useMemo<CSSProperties>(() => {
+    if (!desktopTrackerLayout) return {};
+    const isLeft = trackerPanelSide === "left";
+    const avoidValue = `${desktopTrackerLayout.chatAvoidPx}px`;
+    const hudClearValue = `${desktopTrackerLayout.hudClearPx}px`;
+    return {
+      "--tracker-chat-avoid-left": isLeft ? avoidValue : "0px",
+      "--tracker-chat-avoid-right": isLeft ? "0px" : avoidValue,
+      "--tracker-chat-scroll-avoid-left": isLeft ? avoidValue : "0px",
+      "--tracker-chat-scroll-avoid-right": isLeft ? "0px" : avoidValue,
+      "--tracker-panel-hud-clear-left": isLeft ? hudClearValue : "0px",
+      "--tracker-panel-hud-clear-right": isLeft ? "0px" : hudClearValue,
+    } as CSSProperties;
+  }, [desktopTrackerLayout, trackerPanelSide]);
 
-  useEffect(() => {
-    if (!hasCompletedOnboarding || !isMobile || !activeMobileOverlayPanel) return;
+  const setupJourneyNode = hasActiveSetupJourney ? (
+    <Suspense fallback={null}>
+      <SetupReadinessJourney />
+    </Suspense>
+  ) : null;
 
-    const getPanel = () => {
-      if (activeMobileOverlayPanel === "right") return mobileRightPanelRef.current;
-      if (activeMobileOverlayPanel === "tracker") return mobileTrackerPanelRef.current;
-      if (activeMobileOverlayPanel === "tools") return mobileToolsPanelRef.current;
-      if (activeMobileOverlayPanel === "deki") return dekiSidebarPanelRef.current;
-      return sidebarPanelRef.current;
-    };
+  const showSetupShellOverlay = hasActiveSetupJourney && setupJourneyHost === "shell" && !setupJourneyIntent?.dismissed;
 
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    lastFocusedBeforeMobilePanelRef.current = previousFocus;
-
-    const focusPanel = () => {
-      const panel = getPanel();
-      if (!panel) return;
-      if (panel.contains(document.activeElement)) return;
-      const [firstFocusable] = getFocusableElements(panel);
-      (firstFocusable ?? panel).focus();
-    };
-
-    const frame = window.requestAnimationFrame(focusPanel);
-
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      const panel = getPanel();
-      if (!panel) return;
-
-      if (event.key !== "Tab") return;
-
-      const focusable = getFocusableElements(panel);
-      if (focusable.length === 0) {
-        event.preventDefault();
-        panel.focus();
-        return;
-      }
-
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      const active = document.activeElement;
-
-      if (!panel.contains(active)) {
-        event.preventDefault();
-        first.focus();
-        return;
-      }
-
-      if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener("keydown", handleKeyDown, true);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      document.removeEventListener("keydown", handleKeyDown, true);
-      const previous = lastFocusedBeforeMobilePanelRef.current;
-      if (previous?.isConnected && document.activeElement === document.body) {
-        previous.focus();
-      }
-    };
-  }, [activeMobileOverlayPanel, hasCompletedOnboarding, isMobile]);
-
-  const trackerPanelLeftOffset = leftColumnOpen ? liveSidebarWidth + RESIZER_HITBOX : 0;
-  const trackerPanelLeftEdge = showNavRail
-    ? `calc(var(--pond-rail-width) + ${trackerPanelLeftOffset}px)`
-    : trackerPanelLeftOffset;
-  const trackerPanelDesktop = (side: "left" | "right") =>
-    trackerPanelVisible && trackerPanelSide === side ? (
-      <aside
-        key={`tracker-${side}`}
-        data-component={`TrackerDataSidebarDesktop.${side}`}
-        data-tracker-size-profile={trackerPanelSizeProfile}
-        aria-label="Tracker data panel"
-        className={cn(
-          "mari-tracker-panel fixed z-30 hidden overflow-hidden bg-[var(--background)]/20 shadow-2xl ring-1 ring-[var(--border)]/35 backdrop-blur-2xl transition-[width,transform,opacity] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity] md:block",
-          side === "left" ? "rounded-r-xl" : "rounded-l-xl",
-        )}
-        style={{
-          top: trackerPanelTop,
-          maxHeight: `calc(100vh - ${trackerPanelTop + TRACKER_PANEL_EDGE_OFFSET}px)`,
-          width: trackerPanelWidth,
-          transformOrigin: `${side === "left" ? "left" : "right"} ${Math.max(
-            -56,
-            Math.min(56, (trackerPanelToggleAnchorY ?? trackerPanelTop) - trackerPanelTop),
-          )}px`,
-          // Beside whatever takes width on that side: in the rail layout, the rail and its column on the left and
-          // only Help on the right (the Settings drawer lies over the page).
-          ...(side === "left"
-            ? { left: trackerPanelLeftEdge }
-            : { right: rightColumnOpen ? liveRightPanelWidth + RESIZER_HITBOX : 0 }),
-        }}
-      >
-        <div className="mari-tracker-panel-scroll max-h-[inherit] overflow-x-hidden overflow-y-auto">
-          <Suspense fallback={<SidePanelFallback />}>
-            <TrackerDataSidebar />
-          </Suspense>
-        </div>
-      </aside>
-    ) : null;
+  const dekiSidebarElement = dekiUsed ? (
+    <Suspense fallback={<ShellSurfaceFallback />}>
+      <DekiSidebar
+        sessions={dekiSessions}
+        activeSessionId={activeDekiSessionId}
+        unreadSessionIds={unreadDekiSessionIds}
+        loading={dekiLoading}
+        error={dekiError}
+        creatingSession={creatingDekiSession}
+        deletingSessionId={deletingDekiSessionId}
+        onSelectSession={handleSelectDekiSession}
+        onCreateSession={handleCreateDekiSession}
+        onDeleteSession={handleDeleteDekiSession}
+        onDeleteSessions={handleDeleteDekiSessions}
+        onRetry={() => void loadDekiSessions()}
+        onRequestClose={() => applyLeftSidebarPanel(null)}
+        onCollapse={showNavRail ? foldLeftColumn : undefined}
+      />
+    </Suspense>
+  ) : null;
 
   return (
     <TopBarActionsProvider>
-      <AutomaticMemoryMaintenanceStartup />
-      <LiveStorageSync />
-      <PhoneNotificationsStartup />
       <div
         data-component="AppShell"
-        className={cn(
-          "mari-app fixed left-0 right-0 top-0 flex h-[var(--mari-visual-viewport-height,100dvh)] flex-col overflow-hidden bg-[var(--background)]",
-          lowPowerShellMode && "mari-low-power-shell",
-          showAmbientDecor && !lowPowerShellMode && "retro-scanlines noise-bg geometric-grid",
-        )}
+        className="mari-app fixed left-0 right-0 top-0 flex h-[var(--mari-visual-viewport-height,100dvh)] flex-col overflow-hidden"
       >
-        {/* Y2K decorative stars */}
+        <LiveStorageSync />
+        <AutomaticMemoryMaintenanceStartup />
+        <PhoneNotificationsStartup />
+        <AppFindOverlay />
+        <ImagePromptReviewHost />
         {backgroundAutonomousPollingReady && (
           <Suspense fallback={null}>
             <BackgroundAutonomousPollingHost />
           </Suspense>
         )}
-        {showAmbientDecor && !lowPowerShellMode && (
-          <>
-            <div className="y2k-star hidden md:block" style={{ top: "10%", left: "5%", animationDelay: "0s" }} />
-            <div className="y2k-star-md hidden md:block" style={{ top: "25%", right: "8%", animationDelay: "1.5s" }} />
-            <div className="y2k-star-lg hidden md:block" style={{ top: "60%", left: "3%", animationDelay: "3s" }} />
-            <div className="y2k-star hidden md:block" style={{ top: "80%", right: "12%", animationDelay: "0.8s" }} />
-            <div className="y2k-star-md hidden md:block" style={{ top: "45%", left: "50%", animationDelay: "2.2s" }} />
-          </>
-        )}
-        <ImagePromptReviewHost />
-        <AppFindOverlay />
 
-        <header
-          ref={headerRef}
-          data-component="AppChrome"
-          aria-hidden={activeMobileOverlayPanel ? true : undefined}
-          className="mari-app-chrome relative z-40 flex shrink-0 flex-col overflow-visible"
-        >
+        {/* ── Chrome header ── */}
+        <div ref={chromeHeaderRef} className="mari-app-chrome relative z-40 shrink-0">
           <WindowTitleBar
             dekiOpen={dekiOpen}
             leftSidebarPanel={leftSidebarPanel}
-            onLeftSidebarPanelChange={setLeftSidebarPanel}
-            onOpenDeki={() => openActiveDeki()}
-            onGoHome={closeDekiShell}
+            onLeftSidebarPanelChange={applyLeftSidebarPanel}
+            onOpenDeki={handleOpenDeki}
+            onGoHome={handleGoHome}
             navInRail={showNavRail}
             titlebarAccessory={
-              musicDjMiniPlayerEnabled ? (
+              musicPlayerModuleEnabled ? (
                 <Suspense fallback={null}>
                   <MusicToolbarPlayer />
                 </Suspense>
               ) : null
             }
           />
-          <TopBar
-            dekiOpen={dekiOpen}
-            onOpenDeki={() => openActiveDeki()}
-            onOpenHelp={openHelpHub}
-            onGoHome={closeDekiShell}
-            onShowChatList={() => setLeftSidebarPanel("chats")}
-          />
-          {!activeChatId && (
-            <div className="mari-mobile-homebar relative z-30 flex h-[3.25rem] shrink-0 items-center justify-end px-2 md:hidden">
+
+          {activeChatId ? (
+            <TopBar
+              dekiOpen={dekiOpen}
+              onOpenDeki={handleOpenDeki}
+              onGoHome={handleGoHome}
+              onShowChatList={() => applyLeftSidebarPanel("chats")}
+              onOpenHelp={handleOpenHelp}
+            />
+          ) : (
+            <header
+              data-component="MobileHomeBar"
+              className="mari-topbar flex h-11 items-center justify-end px-2 md:hidden"
+            >
               <button
                 type="button"
-                onClick={openHelpHub}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-all active:scale-90 hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
-                title="Help"
+                onClick={handleOpenHelp}
                 aria-label="Help"
+                title="Help"
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)] active:scale-90"
               >
                 <HelpCircle size="1.05rem" aria-hidden />
               </button>
-            </div>
+            </header>
           )}
-        </header>
+        </div>
 
-        <div data-component="AppShellBody" className="relative flex min-h-0 flex-1 overflow-hidden">
-          {/* Once the rail's column is folded away, its "›" tab stays at the rail's edge to bring it back. */}
-          {showNavRail && !leftColumnOpen && !settingsDrawerOpen && (
-            <div className="absolute top-2.5 z-30" style={{ left: "var(--pond-rail-width)" }}>
-              <ColumnCollapseButton direction="unfold" onCollapse={unfoldColumn} />
-            </div>
-          )}
+        {/* ── Main 3-column body ── */}
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+          {/* Pond desktop navigation rail */}
           {showNavRail && (
             <NavRail
               dekiOpen={dekiOpen}
-              columnPanelOpen={columnPanelOpen}
+              columnPanelOpen={sideLayout.columnPanelOpen}
               leftSidebarPanel={leftSidebarPanel}
-              onLeftSidebarPanelChange={setLeftSidebarPanel}
-              onGoHome={closeDekiShell}
+              onLeftSidebarPanelChange={applyLeftSidebarPanel}
+              onGoHome={handleGoHome}
             />
           )}
-          {/* Mobile sidebar backdrop */}
-          {isMobile && leftSidebarPanel !== null && (
-            <div
-              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
-              onClick={() => setLeftSidebarPanel(null)}
-            />
-          )}
-          {/* Left sidebar - Chat list */}
-          <aside
-            ref={sidebarPanelRef}
-            data-tour="sidebar"
-            data-component="ChatSidebarPanel"
-            aria-label="Chat list"
-            aria-hidden={isMobile && !chatSidebarVisible ? true : undefined}
-            aria-modal={activeMobilePanel === "sidebar" ? true : undefined}
-            role={activeMobilePanel === "sidebar" ? "dialog" : undefined}
-            tabIndex={activeMobilePanel === "sidebar" ? -1 : undefined}
-            className={cn(
-              "mari-sidebar flex-shrink-0 overflow-hidden bg-[var(--background)]/80 backdrop-blur-xl",
-              sidebarDragWidth == null && "transition-none",
-              // Mobile: fixed overlay
-              "max-md:fixed max-md:top-0 max-md:left-0 max-md:z-[70] max-md:shadow-2xl",
-              !chatSidebarVisible && "max-md:w-0!",
-            )}
-            style={{
-              width: chatColumnVisible ? (isMobile ? "min(18.75rem, 85vw)" : liveSidebarWidth) : 0,
-              bottom: isMobile && chatSidebarVisible ? "calc(4.5rem + env(safe-area-inset-bottom))" : 0,
-            }}
-          >
-            <div className="h-full" style={{ width: isMobile ? "min(18.75rem, 85vw)" : liveSidebarWidth }}>
-              <ChatSidebar
-                activeTab={activeChatSidebarTab}
-                onActiveTabChange={setActiveChatSidebarTab}
-                onRequestClose={() => setLeftSidebarPanel(null)}
-                onCollapse={showNavRail ? collapseColumn : undefined}
-                statusInStrip={showNavRail}
-              />
+
+          {/* Unfold tab when Pond's left column is folded away */}
+          {showNavRail && !sideLayout.leftColumnOpen && hasFoldedColumn && (
+            <div className="relative z-30 flex h-12 shrink-0 items-center self-start">
+              <ColumnCollapseButton direction="unfold" onCollapse={unfoldLeftColumn} />
             </div>
-          </aside>
-          <aside
-            ref={dekiSidebarPanelRef}
-            data-tour="deki-sidebar"
-            data-component="DekiSidebarPanel"
-            aria-label="Deki-senpai chats"
-            aria-hidden={isMobile && !dekiSidebarVisible ? true : undefined}
-            aria-modal={activeMobilePanel === "deki" ? true : undefined}
-            role={activeMobilePanel === "deki" ? "dialog" : undefined}
-            tabIndex={activeMobilePanel === "deki" ? -1 : undefined}
-            className={cn(
-              "mari-sidebar flex-shrink-0 overflow-hidden bg-[var(--background)]/80 backdrop-blur-xl",
-              sidebarDragWidth == null && "transition-none",
-              "max-md:fixed max-md:top-0 max-md:left-0 max-md:z-[70] max-md:shadow-2xl",
-              !dekiSidebarVisible && "max-md:w-0!",
-            )}
-            style={{
-              width: dekiColumnVisible ? (isMobile ? "min(18.75rem, 85vw)" : liveSidebarWidth) : 0,
-              bottom: isMobile && dekiSidebarVisible ? "calc(4.5rem + env(safe-area-inset-bottom))" : 0,
-            }}
-          >
-            <div className="h-full" style={{ width: isMobile ? "min(18.75rem, 85vw)" : liveSidebarWidth }}>
-              {dekiUsed && (
-                <Suspense fallback={<SidePanelFallback />}>
-                  <DekiSidebar
-                    sessions={dekiSessions}
-                    activeSessionId={activeDekiSessionId}
-                    unreadSessionIds={unreadDekiSessionIds}
-                    dekiOpen={dekiOpen}
-                    onOpenSession={(sessionId) => void openDekiSession(sessionId)}
-                    onCreateSession={() => void createDekiSession()}
-                    onDeleteSession={(sessionId) => void deleteDekiSession(sessionId)}
-                    onDeleteSessions={(sessionIds) => void deleteDekiSessions(sessionIds)}
-                    onClose={() => setLeftSidebarPanel(null)}
-                    onCollapse={showNavRail ? collapseColumn : undefined}
-                  />
-                </Suspense>
-              )}
-            </div>
-          </aside>{" "}
-          {columnPanelOpen && (
-            <aside
-              data-component="ColumnPanel"
-              aria-label="Library and tools panel"
-              className="mari-sidebar pond-column-panel flex-shrink-0 overflow-hidden"
-              style={{ width: liveSidebarWidth }}
-            >
-              <Suspense fallback={<SidePanelFallback />}>
-                <RightPanel onCollapse={collapseColumn} />
-              </Suspense>
-            </aside>
           )}
-          {!isMobile && leftColumnOpen && (
+
+          {/* Desktop left column (Chats / Deki / Pond library panel) */}
+          {!isMobile && sideLayout.leftColumnOpen && (
             <>
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 z-30 hidden w-px bg-[var(--sidebar-border)]/30 md:block"
-                style={{ left: leftColumnEdge }}
-              />
+              <aside
+                data-component="DesktopLeftColumn"
+                style={{ width: `${sidebarWidth}px` }}
+                className={cn(
+                  "mari-sidebar relative z-20 hidden h-full shrink-0 flex-col overflow-hidden md:flex",
+                  sideLayout.columnPanelOpen && "pond-column-panel",
+                )}
+              >
+                {sideLayout.columnPanelOpen ? (
+                  <Suspense fallback={<ShellSurfaceFallback />}>
+                    <RightPanel onCollapse={foldLeftColumn} />
+                  </Suspense>
+                ) : leftSidebarState.dekiSidebarOpen ? (
+                  dekiSidebarElement
+                ) : (
+                  <ChatSidebar
+                    activeTab={chatSidebarTab}
+                    onActiveTabChange={setChatSidebarTab}
+                    onRequestClose={() => applyLeftSidebarPanel(null)}
+                    onCollapse={showNavRail ? foldLeftColumn : undefined}
+                    statusInStrip={showNavRail}
+                  />
+                )}
+              </aside>
               <div
                 role="separator"
                 aria-orientation="vertical"
                 aria-label="Resize left sidebar"
-                aria-valuemin={SHARED_PANEL_WIDTH_MIN}
-                aria-valuemax={SHARED_PANEL_WIDTH_MAX}
-                aria-valuenow={Math.round(liveSidebarWidth)}
+                aria-valuemin={SIDEBAR_WIDTH_MIN}
+                aria-valuemax={SIDEBAR_WIDTH_MAX}
+                aria-valuenow={sidebarWidth}
                 tabIndex={0}
                 onMouseDown={startSidebarResize}
-                onKeyDown={adjustSidebarWidth}
-                className="absolute inset-y-0 z-20 hidden w-1 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--primary)]/30 focus-visible:bg-[var(--primary)]/40 focus-visible:outline-none md:block"
-                style={{ left: leftColumnEdge }}
+                onKeyDown={handleSidebarResizeKeyDown}
+                className="mari-resizer hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--primary)]/40 focus-visible:bg-[var(--primary)] md:block"
               />
             </>
           )}
-          {!isMobile && trackerPanelSurfaceAvailable && trackerPanelDesktop("left")}
-          {/* Center content */}
+
+          {/* Center main workspace */}
           <main
             ref={mainRef}
-            data-tour="chat-area"
-            data-component="CenterContent"
             aria-label="Main content"
-            aria-hidden={activeMobileOverlayPanel ? true : undefined}
-            className={cn(
-              "@container mari-main relative flex min-w-0 flex-1 flex-col overflow-hidden",
-              isMobile && !activeChatId && "pb-14 pt-3",
-            )}
+            data-tour="chat-area"
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           >
-            <div className="relative flex flex-1 flex-col overflow-hidden">
-              {/* Bot Browser - kept mounted once opened so state persists across close/reopen */}
-              <MountOnceWhenOpened open={botBrowserOpen} overlay>
-                <BotBrowserView />
-              </MountOnceWhenOpened>
-              <MountOnceWhenOpened open={dekiSurfaceVisible} overlay hideOverlayWhenClosed slideFromBottom={isMobile}>
-                <DekiSurface
-                  sessionId={activeDekiSessionId}
-                  onCreateSession={createDekiSession}
-                  onSessionsChanged={refreshDekiSessions}
-                  onAssistantMessagePersisted={(_assistant, sessionId) => handleDekiAssistantMessage(sessionId)}
-                />
-              </MountOnceWhenOpened>
-              <MountOnceWhenOpened
-                open={discoverSurfaceVisible}
-                overlay
-                hideOverlayWhenClosed
-                slideFromBottom={isMobile}
-              >
-                <Suspense fallback={<ShellLoadingFallback compact />}>
-                  <DiscoverPanel onClose={closeDiscover} />
+            <div
+              ref={mainSurfaceWrapperRef}
+              style={mainSurfaceStyle}
+              className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            >
+              {detailView ? (
+                <Suspense fallback={<ShellSurfaceFallback />}>{detailView}</Suspense>
+              ) : (
+                <Suspense fallback={<ShellSurfaceFallback />}>
+                  <ModeSurface
+                    onOpenDiscover={openDiscover}
+                    readinessSurface={setupJourneyHost === "home" ? setupJourneyNode : null}
+                  />
                 </Suspense>
-              </MountOnceWhenOpened>
-              <div
-                className={mainSurfaceVisible ? "flex flex-1 flex-col overflow-hidden" : "hidden"}
-                style={
-                  {
-                    "--tracker-panel-mobile-width": mobileTrackerPanelWidth,
-                    "--tracker-chat-avoid-left": trackerPanelSide === "left" ? trackerPanelChatAvoidance : "0px",
-                    "--tracker-chat-avoid-right": trackerPanelSide === "right" ? trackerPanelChatAvoidance : "0px",
-                    "--tracker-chat-scroll-avoid-left":
-                      trackerPanelSide === "left" ? trackerPanelScrollAvoidance : "0px",
-                    "--tracker-chat-scroll-avoid-right":
-                      trackerPanelSide === "right" ? trackerPanelScrollAvoidance : "0px",
-                    "--tracker-panel-hud-clear-left": trackerPanelSide === "left" ? trackerPanelHudClearance : "0px",
-                    "--tracker-panel-hud-clear-right": trackerPanelSide === "right" ? trackerPanelHudClearance : "0px",
-                  } as CSSProperties
-                }
-              >
-                <Suspense fallback={<MainPaneFallback />}>
-                  {detailView ?? (
-                    <ModeSurface
-                      readinessSurface={
-                        setupJourneyHost === "home" ? (
-                          <Suspense fallback={null}>
-                            <SetupReadinessJourney />
-                          </Suspense>
-                        ) : null
-                      }
-                      onOpenDiscover={openDiscover}
-                    />
-                  )}
-                </Suspense>
-              </div>
-              {setupJourneyHost === "shell" && setupJourneyIntent && !setupJourneyIntent.completed && (
-                <div className="absolute inset-0 z-[90] overflow-y-auto bg-[var(--background)]/90 p-4 backdrop-blur-sm sm:p-8">
-                  <div className="mx-auto w-full max-w-3xl rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3 shadow-2xl sm:p-5">
-                    <Suspense fallback={<ShellLoadingFallback compact />}>
-                      <SetupReadinessJourney />
-                    </Suspense>
-                  </div>
-                </div>
               )}
             </div>
-            {/* Floating avatar notification bubbles (right edge) */}
-            {notificationBubblesMounted && (
+
+            <MountOnceWhenOpened open={botBrowserOpen} label="bot-browser">
+              <BotBrowserView />
+            </MountOnceWhenOpened>
+
+            <MountOnceWhenOpened open={centerSurfaces.dekiSurfaceVisible} label="deki">
+              {dekiUsed ? (
+                <DekiSurface
+                  sessionId={activeDekiSessionId}
+                  onCreateSession={handleCreateDekiSession}
+                  onSessionsChanged={loadDekiSessions}
+                  onAssistantMessagePersisted={handleDekiAssistantMessagePersisted}
+                />
+              ) : null}
+            </MountOnceWhenOpened>
+
+            <MountOnceWhenOpened open={centerSurfaces.discoverSurfaceVisible} label="discover">
+              <DiscoverPanel onClose={closeDiscover} />
+            </MountOnceWhenOpened>
+
+            {showSetupShellOverlay && (
+              <div className="absolute inset-0 z-[90] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+                <div className="max-h-full w-full max-w-xl overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-2xl">
+                  {setupJourneyNode}
+                </div>
+              </div>
+            )}
+
+            {chatNotifications.size > 0 && (
               <Suspense fallback={null}>
                 <ChatNotificationBubbles />
               </Suspense>
             )}
           </main>
-          {!isMobile && trackerPanelSurfaceAvailable && trackerPanelDesktop("right")}
-          {/* Mobile tracker panel */}
-          {isMobile && trackerPanelVisible && (
-            <aside
-              ref={mobileTrackerPanelRef}
-              data-component="TrackerDataSidebarMobile"
-              aria-label="Tracker data panel"
-              role="dialog"
-              aria-modal="true"
-              className={cn(
-                "mari-tracker-panel fixed! top-0 z-[70] overflow-y-auto bg-[var(--background)]/65 shadow-2xl backdrop-blur-xl transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
-                trackerPanelSide === "left" ? "left-0" : "right-0",
-              )}
-              style={{
-                width: mobileTrackerPanelWidth,
-                paddingTop: "calc(3.25rem + env(safe-area-inset-top))",
-                bottom: "calc(3.5rem + env(safe-area-inset-bottom))",
-              }}
-            >
-              <Suspense fallback={<SidePanelFallback />}>
-                <TrackerDataSidebar fillHeight />
-              </Suspense>
-            </aside>
-          )}
-          {/* Mobile tracker panel backdrop */}
-          {isMobile && trackerPanelVisible && (
-            <div
-              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
-              onClick={() => setTrackerPanelOpen(false)}
-            />
-          )}
-          {/* Mobile right panel backdrop */}
-          {isMobile && rightPanelOpen && (
-            <div
-              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
-              onClick={() => closeRightPanel()}
-            />
-          )}
-          {/* Right panel - Context / Settings */}
-          {isMobile ? (
-            rightPanelOpen && (
-              <aside
-                ref={mobileRightPanelRef}
-                data-component="RightPanelMobile"
-                aria-label="Settings and tools panel"
-                aria-modal="true"
-                role="dialog"
-                tabIndex={-1}
-                className="mari-right-panel fixed! top-0 right-0 z-[70] w-full! shadow-2xl overflow-hidden bg-[var(--background)]/80 backdrop-blur-xl transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
-                style={{ bottom: "calc(3.5rem + env(safe-area-inset-bottom))" }}
-              >
-                <Suspense fallback={<SidePanelFallback />}>
-                  <RightPanel />
-                </Suspense>
-              </aside>
-            )
-          ) : settingsDrawerOpen ? (
+
+          {/* Desktop right column */}
+          {!isMobile && sideLayout.rightColumnOpen && (
             <>
-              <div className="pond-settings-scrim" onClick={() => closeRightPanel()} aria-hidden />
-              <aside
-                data-component="RightPanelDesktop"
-                aria-label="Settings"
-                className="mari-right-panel pond-settings-drawer overflow-hidden"
-              >
-                <Suspense fallback={<SidePanelFallback />}>
-                  <RightPanel />
-                </Suspense>
-              </aside>
-            </>
-          ) : (
-            <aside
-              data-component="RightPanelDesktop"
-              aria-label="Settings and tools panel"
-              className={cn(
-                "mari-right-panel flex-shrink-0 overflow-hidden bg-[var(--background)]/80 backdrop-blur-xl",
-                rightPanelDragWidth == null && "transition-[width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
-              )}
-              style={{ width: rightColumnOpen ? liveRightPanelWidth : 0 }}
-            >
-              {rightColumnOpen && (
-                <div className="h-full" style={{ width: liveRightPanelWidth }}>
-                  <Suspense fallback={<SidePanelFallback />}>
-                    <RightPanel />
-                  </Suspense>
-                </div>
-              )}
-            </aside>
-          )}
-          {!isMobile && rightColumnOpen && !settingsDrawerOpen && (
-            <>
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 z-30 hidden w-px bg-[var(--sidebar-border)]/30 md:block"
-                style={{ right: liveRightPanelWidth }}
-              />
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="Resize right sidebar"
-                aria-valuemin={SHARED_PANEL_WIDTH_MIN}
-                aria-valuemax={SHARED_PANEL_WIDTH_MAX}
-                aria-valuenow={Math.round(liveRightPanelWidth)}
+                aria-label="Resize right panel"
+                aria-valuemin={RIGHT_PANEL_WIDTH_MIN}
+                aria-valuemax={RIGHT_PANEL_WIDTH_MAX}
+                aria-valuenow={rightPanelWidth}
                 tabIndex={0}
                 onMouseDown={startRightPanelResize}
-                onKeyDown={adjustRightPanelWidth}
-                className="absolute inset-y-0 z-20 hidden w-1 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--primary)]/30 focus-visible:bg-[var(--primary)]/40 focus-visible:outline-none md:block"
-                style={{ right: liveRightPanelWidth }}
+                onKeyDown={handleRightPanelResizeKeyDown}
+                className="mari-resizer hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--primary)]/40 focus-visible:bg-[var(--primary)] md:block"
               />
+              <aside
+                data-component="DesktopRightPanel"
+                style={{ width: `${rightPanelWidth}px` }}
+                className="mari-right-panel relative z-20 hidden h-full shrink-0 flex-col overflow-hidden md:flex"
+              >
+                <Suspense fallback={<ShellSurfaceFallback />}>
+                  <RightPanel />
+                </Suspense>
+              </aside>
             </>
           )}
-          {/* First-time onboarding tutorial */}
-          {onboardingTourOpen && (
-            <Suspense fallback={null}>
-              <OnboardingTutorial onShellInertResync={syncMobilePanelInert} />
-            </Suspense>
-          )}
-          {debugMode && hasAgentDebugActivity && (
-            <Suspense fallback={null}>
-              <AgentDebugPanel />
-            </Suspense>
-          )}
-          {musicDjMiniPlayerEnabled && (
-            <Suspense fallback={null}>
-              <MusicFloatingWidget />
-            </Suspense>
+
+          {/* Pond Settings drawer overlay */}
+          {sideLayout.settingsDrawerOpen && (
+            <>
+              <div className="pond-settings-scrim" onClick={closeRightPanel} aria-hidden="true" />
+              <aside
+                data-component="PondSettingsDrawer"
+                aria-label="Settings"
+                className="pond-settings-drawer flex flex-col overflow-hidden"
+              >
+                <Suspense fallback={<ShellSurfaceFallback />}>
+                  <RightPanel />
+                </Suspense>
+              </aside>
+            </>
           )}
         </div>
-        {/* Pond on desktop: your persona, presence and activity as a permanent strip along the window's bottom. */}
-        {showNavRail && (
-          <UserStatusBar
-            variant="strip"
-            discover={{ open: discoverOpen, onToggle: discoverOpen ? closeDiscover : openDiscover }}
-          />
+
+        {/* Pond desktop bottom status strip */}
+        {showNavRail && <UserStatusBar variant="strip" discover={{ open: discoverOpen, onToggle: toggleDiscover }} />}
+
+        {/* Desktop floating tracker sidebar */}
+        {!isMobile && trackerPanelVisible && desktopTrackerLayout && (
+          <aside
+            data-component="TrackerDataSidebarDesktop"
+            aria-label="Tracker data"
+            className="mari-tracker-panel fixed z-30 hidden overflow-hidden rounded-2xl border border-[var(--border)] md:block"
+            style={{
+              top: `${desktopTrackerLayout.top}px`,
+              maxHeight: `${desktopTrackerLayout.maxHeight}px`,
+              width: `${desktopTrackerLayout.width}px`,
+              ...(trackerPanelSide === "left"
+                ? { left: `${desktopTrackerLayout.sideOffset}px` }
+                : { right: `${desktopTrackerLayout.sideOffset}px` }),
+            }}
+          >
+            <div
+              className="mari-tracker-panel-scroll overflow-y-auto"
+              style={{ maxHeight: `${desktopTrackerLayout.maxHeight}px` }}
+            >
+              <Suspense fallback={<ShellSurfaceFallback />}>
+                <TrackerDataSidebar />
+              </Suspense>
+            </div>
+          </aside>
+        )}
+
+        {/* ── Mobile overlay drawers (< 768px) ── */}
+        {isMobile && leftSidebarState.chatSidebarOpen && (
+          <>
+            <div
+              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
+              onClick={() => applyLeftSidebarPanel(null)}
+              aria-hidden="true"
+            />
+            <div
+              ref={chatSidebarMobileRef}
+              data-component="ChatSidebarPanel"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Chats"
+              tabIndex={-1}
+              className="mari-sidebar fixed left-0 top-0 z-[70] flex w-[min(22rem,calc(100vw-2rem))] flex-col overflow-hidden border-r border-[var(--sidebar-border)] shadow-2xl md:hidden"
+              style={{ bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }}
+            >
+              <ChatSidebar
+                activeTab={chatSidebarTab}
+                onActiveTabChange={setChatSidebarTab}
+                onRequestClose={() => applyLeftSidebarPanel(null)}
+                statusInStrip={false}
+              />
+            </div>
+          </>
+        )}
+
+        {isMobile && leftSidebarState.dekiSidebarOpen && (
+          <>
+            <div
+              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
+              onClick={() => applyLeftSidebarPanel(null)}
+              aria-hidden="true"
+            />
+            <div
+              ref={dekiSidebarMobileRef}
+              data-component="DekiSidebarPanel"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Deki-senpai chats"
+              tabIndex={-1}
+              className="mari-sidebar fixed left-0 top-0 z-[70] flex w-[min(22rem,calc(100vw-2rem))] flex-col overflow-hidden border-r border-[var(--sidebar-border)] shadow-2xl md:hidden"
+              style={{ bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }}
+            >
+              {dekiSidebarElement}
+            </div>
+          </>
+        )}
+
+        {isMobile && trackerPanelVisible && (
+          <>
+            <div
+              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
+              onClick={() => setTrackerPanelOpen(false)}
+              aria-hidden="true"
+            />
+            <div
+              ref={trackerSidebarMobileRef}
+              data-component="TrackerDataSidebarMobile"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Tracker data"
+              tabIndex={-1}
+              className="mari-tracker-panel fixed right-0 top-0 z-[70] flex w-[min(24rem,100vw)] flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--card)] shadow-2xl md:hidden"
+              style={{ bottom: "calc(3.5rem + env(safe-area-inset-bottom))" }}
+            >
+              <Suspense fallback={<ShellSurfaceFallback />}>
+                <TrackerDataSidebar fillHeight />
+              </Suspense>
+            </div>
+          </>
+        )}
+
+        {isMobile && rightPanelOpen && (
+          <>
+            <div
+              className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm md:hidden"
+              onClick={closeRightPanel}
+              aria-hidden="true"
+            />
+            <div
+              ref={rightPanelMobileRef}
+              data-component="RightPanelMobile"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Settings and tools panel"
+              tabIndex={-1}
+              className="mari-right-panel fixed right-0 top-0 z-[70] flex w-[min(28rem,100vw)] flex-col overflow-hidden border-l border-[var(--sidebar-border)] bg-[var(--sidebar)] shadow-2xl md:hidden"
+              style={{ bottom: "calc(3.5rem + env(safe-area-inset-bottom))" }}
+            >
+              <Suspense fallback={<ShellSurfaceFallback />}>
+                <RightPanel />
+              </Suspense>
+            </div>
+          </>
+        )}
+
+        {/* Mobile bottom tab bar */}
+        <MobileTabBar
+          dekiOpen={dekiOpen}
+          leftSidebarPanel={leftSidebarPanel}
+          toolsSheetOpen={toolsSheetOpen}
+          toolsSheetRef={toolsSheetRef}
+          trackerPanelVisible={trackerPanelVisible}
+          onToolsSheetOpenChange={setToolsSheetOpen}
+          onLeftSidebarPanelChange={applyLeftSidebarPanel}
+          onToggleDeki={handleOpenDeki}
+          onGoHome={handleGoHome}
+          onOpenDiscover={openDiscover}
+        />
+
+        {/* Optional floating surfaces */}
+        {musicPlayerModuleEnabled && (
+          <Suspense fallback={null}>
+            <MusicFloatingWidget />
+          </Suspense>
+        )}
+
+        {debugMode && (
+          <Suspense fallback={null}>
+            <AgentDebugPanel />
+          </Suspense>
+        )}
+
+        {onboardingTourOpen && (
+          <Suspense fallback={null}>
+            <OnboardingTutorial onShellInertResync={syncMobileOverlayInert} />
+          </Suspense>
         )}
       </div>
-      <MobileTabBar
-        dekiOpen={dekiOpen}
-        leftSidebarPanel={leftSidebarPanel}
-        toolsSheetOpen={mobileToolsSheetOpen}
-        toolsSheetRef={mobileToolsPanelRef}
-        trackerPanelVisible={trackerPanelVisible}
-        onToolsSheetOpenChange={setMobileToolsSheetOpen}
-        onLeftSidebarPanelChange={setLeftSidebarPanel}
-        onToggleDeki={() => setDekiOpen((v) => !v)}
-        onGoHome={() => setDekiOpen(false)}
-        onOpenDiscover={openDiscover}
-      />
     </TopBarActionsProvider>
   );
 }
