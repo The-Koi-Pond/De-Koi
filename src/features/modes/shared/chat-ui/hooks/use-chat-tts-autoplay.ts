@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import type { Message } from "../../../../../engine/contracts/types/chat";
 import { useTTSConfig } from "../../../../../shared/hooks/use-tts";
 import { chatAutoplayHeld, subscribeChatAutoplayHolds } from "../../../../../shared/lib/chat-autoplay-hold";
 import {
@@ -9,92 +10,81 @@ import {
 } from "../../../../../shared/lib/tts-dialogue";
 import { ttsService } from "../../../../../shared/lib/tts-service";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
-import type { CharacterMap, MessageWithSwipes } from "../types";
+import type { CharacterMap } from "../../../../runtime/visuals/types";
 import { useStreamingTTS } from "./use-streaming-tts";
 
-type ChatTtsAutoplayMode = "conversation" | "roleplay";
+type AutoplayMode = "conversation" | "roleplay" | "game";
 
-type UseChatTtsAutoplayOptions = {
+interface UseChatTtsAutoplayOptions {
   chatId: string | null;
-  mode: ChatTtsAutoplayMode;
-  messages: MessageWithSwipes[] | undefined;
+  mode: AutoplayMode;
+  messages: readonly Message[] | undefined;
   characterMap: CharacterMap;
   isStreaming: boolean;
-};
-
-function findLastAssistantMessage(messages: MessageWithSwipes[] | undefined): MessageWithSwipes | undefined {
-  const messageList = messages ?? [];
-  for (let index = messageList.length - 1; index >= 0; index -= 1) {
-    const candidate = messageList[index];
-    if (candidate.role === "assistant" || candidate.role === "narrator") {
-      return candidate;
-    }
-  }
-  return undefined;
 }
 
-function lastAssistantSnapshot(
-  messages: MessageWithSwipes[] | undefined,
-): { id: string; content: string; activeSwipeIndex: number } | null {
-  const last = findLastAssistantMessage(messages);
-  return last ? { id: last.id, content: last.content, activeSwipeIndex: last.activeSwipeIndex ?? 0 } : null;
+function messageSnapshotKey(message: Message | undefined): string | null {
+  if (!message || message.role !== "assistant") return null;
+  return `${message.id}:${message.activeSwipeIndex ?? 0}:${message.content}`;
 }
 
-export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStreaming }: UseChatTtsAutoplayOptions) {
+export function useChatTtsAutoplay({
+  chatId,
+  mode,
+  messages,
+  characterMap,
+  isStreaming,
+}: UseChatTtsAutoplayOptions): void {
   const { data: ttsConfig } = useTTSConfig();
   const streamingCharacterId = useChatStore((state) => state.streamingCharacterId);
   const typingCharacterName = useChatStore((state) => state.typingCharacterName);
-  const ttsConfigRef = useRef(ttsConfig);
-  ttsConfigRef.current = ttsConfig;
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
-  const hasMountedRef = useRef(false);
-  const prevIsStreamingRef = useRef(false);
-  const prevChatIdRef = useRef<string | null>(chatId);
-  const preStreamMessageRef = useRef<{ id: string; content: string; activeSwipeIndex: number } | null>(null);
-  // A voice call in this chat speaks the replies itself.
-  const heldByCall = useSyncExternalStore(subscribeChatAutoplayHolds, () => chatAutoplayHeld(chatId));
-  const heldByCallRef = useRef(heldByCall);
-  heldByCallRef.current = heldByCall;
-  const streamingTTSEnabled = Boolean(
-    !heldByCall &&
-    ttsConfig?.enabled &&
-    ttsConfig.autoplayStreaming &&
-    (mode === "roleplay" ? ttsConfig.autoplayRP : ttsConfig.autoplayConvo),
-  );
-  const fallbackTTSMessage = findLastAssistantMessage(messages);
-  const streamingFallbackCharacterId =
-    streamingCharacterId && characterMap.has(streamingCharacterId)
-      ? streamingCharacterId
-      : fallbackTTSMessage?.characterId;
-  const streamingFallbackSpeaker =
-    (streamingFallbackCharacterId ? characterMap.get(streamingFallbackCharacterId)?.name : undefined) ??
-    typingCharacterName ??
-    (fallbackTTSMessage?.role === "narrator"
-      ? "Narrator"
-      : fallbackTTSMessage?.characterId
-        ? characterMap.get(fallbackTTSMessage.characterId)?.name
-        : undefined);
-  const characterNameLookup = useMemo(() => {
-    const lookup = new Map<string, string>();
-    for (const [characterId, character] of characterMap) {
-      lookup.set(normalizeTTSCharacterName(character.name), characterId);
-    }
-    return lookup;
-  }, [characterMap]);
-  const resolveCharacterIdForSpeaker = useCallback(
-    (speaker?: string | null) => {
-      const normalizedSpeaker = normalizeTTSCharacterName(speaker);
-      if (!normalizedSpeaker) return null;
-      return characterNameLookup.get(normalizedSpeaker) ?? null;
-    },
-    [characterNameLookup],
+
+  const heldByCall = useSyncExternalStore(
+    subscribeChatAutoplayHolds,
+    () => chatAutoplayHeld(chatId),
+    () => false,
   );
 
+  const modeAutoplay =
+    mode === "conversation"
+      ? Boolean(ttsConfig?.autoplayConvo)
+      : mode === "roleplay"
+        ? Boolean(ttsConfig?.autoplayRP)
+        : Boolean(ttsConfig?.autoplayGame);
+
+  const singleCharacterId = useMemo(() => {
+    if (characterMap.size !== 1) return null;
+    for (const id of characterMap.keys()) {
+      return id;
+    }
+    return null;
+  }, [characterMap]);
+
+  const resolveCharacterIdForSpeaker = useCallback(
+    (speaker?: string | null): string | null | undefined => {
+      const target = normalizeTTSCharacterName(speaker);
+      if (!target) return undefined;
+      for (const [id, entry] of characterMap.entries()) {
+        if (normalizeTTSCharacterName(entry.name) === target) {
+          return id;
+        }
+        if (entry.speakerAliases?.some((alias) => normalizeTTSCharacterName(alias) === target)) {
+          return id;
+        }
+      }
+      return undefined;
+    },
+    [characterMap],
+  );
+
+  const streamingFallbackCharacterId = streamingCharacterId ?? singleCharacterId;
+  const streamingFallbackSpeaker =
+    (streamingFallbackCharacterId ? characterMap.get(streamingFallbackCharacterId)?.name : null) ??
+    typingCharacterName ??
+    null;
+
   useStreamingTTS({
-    enabled: streamingTTSEnabled,
+    enabled: Boolean(!heldByCall && ttsConfig?.enabled && ttsConfig.autoplayStreaming && modeAutoplay),
     chatId,
     ttsConfig,
     fallbackSpeaker: streamingFallbackSpeaker,
@@ -102,64 +92,74 @@ export function useChatTtsAutoplay({ chatId, mode, messages, characterMap, isStr
     resolveCharacterIdForSpeaker,
   });
 
+  const wasStreamingRef = useRef(false);
+  const streamingChatIdRef = useRef<string | null>(null);
+  const baselineRef = useRef<{ chatId: string | null; snapshot: string | null }>({
+    chatId: null,
+    snapshot: null,
+  });
+
   useEffect(() => {
-    const isInitialMount = !hasMountedRef.current;
-    hasMountedRef.current = true;
+    const lastMessage = messages && messages.length > 0 ? messages[messages.length - 1] : undefined;
+    const currentSnapshot = messageSnapshotKey(lastMessage);
 
-    if (prevChatIdRef.current !== chatId) {
-      prevChatIdRef.current = chatId;
-      prevIsStreamingRef.current = isStreaming;
-      preStreamMessageRef.current = lastAssistantSnapshot(messagesRef.current);
+    if (isStreaming) {
+      wasStreamingRef.current = true;
+      streamingChatIdRef.current = chatId;
       return;
     }
 
-    const wasStreaming = prevIsStreamingRef.current;
-    prevIsStreamingRef.current = isStreaming;
+    const finishedSameChat = wasStreamingRef.current && streamingChatIdRef.current === chatId && chatId !== null;
+    wasStreamingRef.current = false;
+    streamingChatIdRef.current = null;
 
-    if (!wasStreaming && isStreaming) {
-      preStreamMessageRef.current = isInitialMount ? null : lastAssistantSnapshot(messagesRef.current);
+    if (!finishedSameChat) {
+      baselineRef.current = { chatId, snapshot: currentSnapshot };
       return;
     }
-    if (!wasStreaming || isStreaming) return;
 
-    const config = ttsConfigRef.current;
-    if (!config?.enabled || heldByCallRef.current) return;
+    const unchangedBaseline = baselineRef.current.chatId === chatId && baselineRef.current.snapshot === currentSnapshot;
+    baselineRef.current = { chatId, snapshot: currentSnapshot };
 
-    const currentMode = modeRef.current;
-    const shouldAutoplay = currentMode === "roleplay" ? config.autoplayRP : config.autoplayConvo;
-    if (!shouldAutoplay) return;
-    if (config.autoplayStreaming) return;
-
-    const messageList = messagesRef.current ?? [];
-    const lastMessage = findLastAssistantMessage(messageList);
-    if (!lastMessage?.content) return;
-    const baseline = preStreamMessageRef.current;
     if (
-      baseline &&
-      baseline.id === lastMessage.id &&
-      baseline.content === lastMessage.content &&
-      baseline.activeSwipeIndex === (lastMessage.activeSwipeIndex ?? 0)
+      unchangedBaseline ||
+      heldByCall ||
+      !ttsConfig?.enabled ||
+      ttsConfig.autoplayStreaming ||
+      !modeAutoplay ||
+      !lastMessage ||
+      lastMessage.role !== "assistant" ||
+      !lastMessage.content.trim()
     ) {
       return;
     }
 
-    const fallbackSpeaker =
-      lastMessage.role === "narrator"
-        ? "Narrator"
-        : lastMessage.characterId
-          ? characterMap.get(lastMessage.characterId)?.name
-          : undefined;
-    const requests = withTTSVoiceRequestCacheKeys(
-      buildTTSVoiceRequests(lastMessage.content, config, fallbackSpeaker, lastMessage.characterId).filter(
-        (request) => request.text.trim().length > 0,
-      ),
-      config,
-      lastMessage.id,
-    );
-    if (requests.length === 0) return;
+    const fallbackCharacterId = lastMessage.characterId ?? singleCharacterId;
+    const fallbackSpeaker = (fallbackCharacterId ? characterMap.get(fallbackCharacterId)?.name : null) ?? null;
 
-    void ttsService.speakSequence(requests, lastMessage.id, {
-      playbackRate: clientSidePlaybackRate(config),
+    const rawRequests = buildTTSVoiceRequests(
+      lastMessage.content,
+      ttsConfig,
+      fallbackSpeaker,
+      fallbackCharacterId,
+      resolveCharacterIdForSpeaker,
+    ).filter((request) => request.text.trim().length > 0);
+
+    if (rawRequests.length === 0) return;
+
+    const cachedRequests = withTTSVoiceRequestCacheKeys(rawRequests, ttsConfig, lastMessage.id);
+    void ttsService.speakSequence(cachedRequests, lastMessage.id, {
+      playbackRate: clientSidePlaybackRate(ttsConfig),
     });
-  }, [characterMap, chatId, isStreaming]);
+  }, [
+    characterMap,
+    chatId,
+    heldByCall,
+    isStreaming,
+    messages,
+    modeAutoplay,
+    resolveCharacterIdForSpeaker,
+    singleCharacterId,
+    ttsConfig,
+  ]);
 }

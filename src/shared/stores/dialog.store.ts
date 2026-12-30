@@ -1,32 +1,34 @@
 import { create } from "zustand";
 
-type AppDialogTone = "default" | "destructive";
+type DialogTone = "default" | "destructive";
 
-type AppDialogCommon = {
+interface BaseDialogState {
   title?: string;
   message: string;
   confirmLabel?: string;
-  cancelLabel?: string;
-  tone?: AppDialogTone;
-};
+  tone?: DialogTone;
+}
 
-export type AlertDialogState = AppDialogCommon & {
+export type AlertDialogState = BaseDialogState & {
   kind: "alert";
 };
 
-export type ConfirmDialogState = AppDialogCommon & {
+export type ConfirmDialogState = BaseDialogState & {
   kind: "confirm";
+  cancelLabel?: string;
 };
 
-export type ConfirmOptionDialogState = AppDialogCommon & {
+export type ConfirmOptionDialogState = BaseDialogState & {
   kind: "confirm-option";
+  cancelLabel?: string;
   optionLabel: string;
   optionDescription?: string;
   defaultChecked?: boolean;
 };
 
-export type PromptDialogState = AppDialogCommon & {
+export type PromptDialogState = BaseDialogState & {
   kind: "prompt";
+  cancelLabel?: string;
   defaultValue?: string;
   placeholder?: string;
 };
@@ -39,7 +41,7 @@ interface DialogStoreState {
   closeDialog: () => void;
 }
 
-export const useDialogStore = create<DialogStoreState>((set) => ({
+export const useDialogStore = create<DialogStoreState>()((set) => ({
   dialog: null,
   openDialog: (dialog) => set({ dialog }),
   closeDialog: () => set({ dialog: null }),

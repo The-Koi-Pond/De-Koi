@@ -1,140 +1,177 @@
-import { useEffect, useRef } from "react";
-import { useUpdateChatMetadata, type Chat } from "../../../../catalog/chats/index";
+import { useEffect, useMemo, useRef } from "react";
+import type { Chat, Message } from "../../../../../engine/contracts/types/chat";
 import { chatBackgroundMetadataToUrl, chatBackgroundUrlToMetadata } from "../../../../../shared/lib/backgrounds";
 import { useTranslationStore } from "../../../../../shared/stores/translation.store";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
-import type { MessageWithSwipes } from "../types";
+import { useUpdateChatMetadata } from "../../../../catalog/chats/index";
+import { metadataTranslationProvider } from "../lib/chat-settings-metadata";
 
-type UseChatMetadataSyncOptions = {
-  chat: Chat | null | undefined;
+const BACKGROUND_PERSIST_DEBOUNCE_MS = 500;
+
+interface UseChatMetadataSyncOptions {
+  chat: Pick<Chat, "id"> | null | undefined;
   chatMeta: Record<string, unknown>;
-  messages: MessageWithSwipes[] | undefined;
+  messages: readonly Pick<Message, "id" | "extra">[] | undefined;
   messagePageCount: number;
-};
-
-function metadataString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function metadataTranslationProvider(value: unknown): "ai" | "deeplx" | "deepl" | "google" {
-  return value === "ai" || value === "deeplx" || value === "deepl" || value === "google" ? value : "google";
 }
 
 export function useChatMetadataSync({ chat, chatMeta, messages, messagePageCount }: UseChatMetadataSyncOptions) {
-  const chatBackground = useUIStore((state) => state.chatBackground);
+  const chatId = chat?.id ?? null;
   const updateMeta = useUpdateChatMetadata();
+  const updateMetaRef = useRef(updateMeta);
+  updateMetaRef.current = updateMeta;
+
+  const storeChatBackground = useUIStore((state) => state.chatBackground);
+  const metaBackgroundUrl = useMemo(() => chatBackgroundMetadataToUrl(chatMeta.background), [chatMeta.background]);
+
+  const syncedChatIdRef = useRef<string | null>(null);
+  const lastMetaBackgroundRef = useRef<string | null>(null);
+  const pendingLocalBackgroundRef = useRef<{ chatId: string; url: string | null } | null>(null);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const translationProvider = metadataTranslationProvider(chatMeta.translationProvider);
+  const translationTargetLang =
+    typeof chatMeta.translationTargetLang === "string" && chatMeta.translationTargetLang.trim()
+      ? chatMeta.translationTargetLang.trim()
+      : "en";
+  const translationConnectionId =
+    typeof chatMeta.translationConnectionId === "string" && chatMeta.translationConnectionId
+      ? chatMeta.translationConnectionId
+      : undefined;
+  const translationDeeplApiKey =
+    typeof chatMeta.translationDeeplApiKey === "string" && chatMeta.translationDeeplApiKey
+      ? chatMeta.translationDeeplApiKey
+      : undefined;
+  const translationDeeplxUrl =
+    typeof chatMeta.translationDeeplxUrl === "string" && chatMeta.translationDeeplxUrl
+      ? chatMeta.translationDeeplxUrl
+      : undefined;
 
   useEffect(() => {
-    if (!chat?.id) return;
     useTranslationStore.getState().setConfig({
-      provider: metadataTranslationProvider(chatMeta.translationProvider),
-      targetLanguage: metadataString(chatMeta.translationTargetLang) ?? "en",
-      connectionId: metadataString(chatMeta.translationConnectionId),
-      deeplApiKey: metadataString(chatMeta.translationDeeplApiKey),
-      deeplxUrl: metadataString(chatMeta.translationDeeplxUrl),
+      provider: translationProvider,
+      targetLanguage: translationTargetLang,
+      connectionId: translationConnectionId,
+      deeplApiKey: translationDeeplApiKey,
+      deeplxUrl: translationDeeplxUrl,
     });
   }, [
-    chat?.id,
-    chatMeta.translationProvider,
-    chatMeta.translationTargetLang,
-    chatMeta.translationConnectionId,
-    chatMeta.translationDeeplApiKey,
-    chatMeta.translationDeeplxUrl,
+    translationConnectionId,
+    translationDeeplApiKey,
+    translationDeeplxUrl,
+    translationProvider,
+    translationTargetLang,
   ]);
 
-  const prevChatIdRef = useRef(chat?.id);
   useEffect(() => {
-    if (!messages) return;
-    if (prevChatIdRef.current !== chat?.id) {
-      useTranslationStore.getState().clearAll();
-      prevChatIdRef.current = chat?.id;
-    }
-    useTranslationStore
-      .getState()
-      .seedFromMessages(messages as unknown as Array<{ id: string; extra?: string | Record<string, unknown> | null }>);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chat?.id, messagePageCount]);
+    useTranslationStore.getState().clearAll();
+  }, [chatId]);
 
-  const restoredChatBackgroundRef = useRef<{ chatId: string | null; url: string | null; isSyncing: boolean }>({
-    chatId: null,
-    url: null,
-    isSyncing: false,
-  });
-  const restoredUrlForRender = chat?.id ? chatBackgroundMetadataToUrl(chatMeta.background) : null;
-  const chatBackgroundForRender =
-    chat?.id && restoredChatBackgroundRef.current.chatId !== chat.id ? restoredUrlForRender : chatBackground;
   useEffect(() => {
-    if (!chat?.id) return;
-    const restoredUrl = chatBackgroundMetadataToUrl(chatMeta.background);
-    const previousRestore = restoredChatBackgroundRef.current;
-    const currentBackground = useUIStore.getState().chatBackground;
-    const chatChanged = previousRestore.chatId !== chat.id;
-    const metadataCaughtUpToLocalChange = currentBackground === restoredUrl;
-    const backgroundStillAtLastRestore = currentBackground === previousRestore.url;
+    if (!chatId || !messages || messages.length === 0) return;
+    useTranslationStore.getState().seedFromMessages(
+      messages.map((message) => ({
+        id: message.id,
+        extra: message.extra as string | Record<string, unknown> | null | undefined,
+      })),
+    );
+  }, [chatId, messagePageCount, messages]);
 
-    if (!chatChanged && !metadataCaughtUpToLocalChange && !backgroundStillAtLastRestore) return;
-
-    const needsUiRestore = currentBackground !== restoredUrl;
-    restoredChatBackgroundRef.current = { chatId: chat.id, url: restoredUrl, isSyncing: needsUiRestore };
-    if (needsUiRestore) useUIStore.getState().setChatBackground(restoredUrl);
-  }, [chat?.id, chatMeta.background]);
-
-  const bgPersistTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const clearBackgroundPersistTimer = (chatId: string) => {
-    const timer = bgPersistTimers.current.get(chatId);
-    if (!timer) return;
-    clearTimeout(timer);
-    bgPersistTimers.current.delete(chatId);
-  };
-  const scheduleBackgroundPersist = (chatId: string, background: string | null) => {
-    clearBackgroundPersistTimer(chatId);
-    const timer = setTimeout(() => {
-      bgPersistTimers.current.delete(chatId);
-      updateMeta.mutate({ id: chatId, background });
-    }, 500);
-    bgPersistTimers.current.set(chatId, timer);
-  };
   useEffect(() => {
-    if (!chat?.id) return;
-    const chatId = chat.id;
-    const savedBackground = chatBackgroundUrlToMetadata(chatBackgroundMetadataToUrl(chatMeta.background));
-    const restoredBackground = restoredChatBackgroundRef.current;
-
-    if (
-      restoredBackground.isSyncing &&
-      (restoredBackground.chatId !== chatId || chatBackground !== restoredBackground.url)
-    ) {
-      return;
-    }
-    if (restoredBackground.isSyncing) {
-      restoredBackground.isSyncing = false;
-    }
-
-    if (!chatBackground) {
-      if (savedBackground === null) {
-        clearBackgroundPersistTimer(chatId);
-        return;
+    if (!chatId) {
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
       }
-      scheduleBackgroundPersist(chatId, null);
+      pendingLocalBackgroundRef.current = null;
+      syncedChatIdRef.current = null;
+      lastMetaBackgroundRef.current = null;
       return;
     }
 
-    const nextBackground = chatBackgroundUrlToMetadata(chatBackground);
-    if (nextBackground === savedBackground) {
-      clearBackgroundPersistTimer(chatId);
+    if (syncedChatIdRef.current !== chatId) {
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      pendingLocalBackgroundRef.current = null;
+      syncedChatIdRef.current = chatId;
+      lastMetaBackgroundRef.current = metaBackgroundUrl;
+      if (useUIStore.getState().chatBackground !== metaBackgroundUrl) {
+        useUIStore.getState().setChatBackground(metaBackgroundUrl);
+      }
       return;
     }
-    scheduleBackgroundPersist(chatId, nextBackground);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatBackground, chat?.id, chatMeta.background]);
+
+    const pendingLocal = pendingLocalBackgroundRef.current;
+    if (pendingLocal && pendingLocal.chatId === chatId) {
+      if (metaBackgroundUrl === pendingLocal.url) {
+        pendingLocalBackgroundRef.current = null;
+        lastMetaBackgroundRef.current = metaBackgroundUrl;
+      }
+      return;
+    }
+
+    if (metaBackgroundUrl !== lastMetaBackgroundRef.current) {
+      lastMetaBackgroundRef.current = metaBackgroundUrl;
+      if (useUIStore.getState().chatBackground !== metaBackgroundUrl) {
+        useUIStore.getState().setChatBackground(metaBackgroundUrl);
+      }
+    }
+  }, [chatId, metaBackgroundUrl]);
 
   useEffect(() => {
-    const timers = bgPersistTimers.current;
+    if (!chatId || syncedChatIdRef.current !== chatId) return;
+
+    if (storeChatBackground === metaBackgroundUrl) {
+      if (
+        pendingLocalBackgroundRef.current?.chatId === chatId &&
+        pendingLocalBackgroundRef.current.url === storeChatBackground
+      ) {
+        pendingLocalBackgroundRef.current = null;
+      }
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      return;
+    }
+
+    pendingLocalBackgroundRef.current = { chatId, url: storeChatBackground };
+
+    if (persistTimerRef.current !== null) {
+      clearTimeout(persistTimerRef.current);
+    }
+
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      updateMetaRef.current.mutate({
+        id: chatId,
+        background: chatBackgroundUrlToMetadata(storeChatBackground),
+      });
+    }, BACKGROUND_PERSIST_DEBOUNCE_MS);
+
     return () => {
-      for (const timer of timers.values()) clearTimeout(timer);
-      timers.clear();
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+    };
+  }, [chatId, metaBackgroundUrl, storeChatBackground]);
+
+  useEffect(() => {
+    return () => {
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
     };
   }, []);
 
-  return { chatBackground: chatBackgroundForRender, updateMeta };
+  const chatBackground = syncedChatIdRef.current === chatId ? storeChatBackground : metaBackgroundUrl;
+
+  return {
+    chatBackground,
+    updateMeta,
+  };
 }

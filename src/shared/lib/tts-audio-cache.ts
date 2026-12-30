@@ -1,280 +1,336 @@
-// ──────────────────────────────────────────────
-// Persistent TTS audio cache
-// ──────────────────────────────────────────────
-
+const MEMORY_CACHE_LIMIT = 150;
 const DB_NAME = "marinara-tts-audio-cache";
 const DB_VERSION = 1;
 const STORE_NAME = "voiceLines";
-const MAX_MEMORY_ENTRIES = 150;
+const LAST_USED_INDEX = "lastUsedAt";
+const IDB_MAX_ENTRIES = 500;
 
-type CachedVoiceLine = {
+interface CachedVoiceLineRecord {
   key: string;
   blob: Blob;
-  createdAt: number;
   lastUsedAt: number;
-  size: number;
-};
+}
 
-/**
- * One voice line being made. Everyone who asks for it while it is on its way shares the request, but each caller
- * waits with their own signal: a caller that gives up stops only its own wait, and the request itself is cancelled
- * once nobody is waiting for it any more.
- */
-interface PendingLine {
-  readonly keys: string[];
-  readonly controller: AbortController;
-  readonly promise: Promise<Blob>;
+interface InFlightRequest {
+  keys: Set<string>;
+  controller: AbortController;
+  promise: Promise<Blob>;
   waiters: number;
 }
 
 const memoryCache = new Map<string, Blob>();
-const inFlight = new Map<string, PendingLine>();
+const inFlight = new Map<string, InFlightRequest>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
-function abortError(): DOMException {
+function createAbortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
 }
 
-function forgetPendingLine(line: PendingLine) {
-  for (const key of line.keys) {
-    if (inFlight.get(key) === line) inFlight.delete(key);
+function collectCandidateKeys(key: string, aliases?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const candidate of [key, ...(aliases ?? [])]) {
+    const trimmed = candidate.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
   }
+  return result;
 }
 
-/** Waits for a shared line on behalf of one caller. Without a signal the caller waits until it is made. */
-function waitForLine(line: PendingLine, signal: AbortSignal | undefined): Promise<Blob> {
-  if (signal?.aborted) return Promise.reject(abortError());
-  line.waiters += 1;
-  if (!signal) return line.promise;
-  return new Promise<Blob>((resolve, reject) => {
-    const onAbort = () => {
-      reject(abortError());
-      line.waiters -= 1;
-      if (line.waiters > 0) return;
-      // Nobody wants this line any more: cancel its request, and let the next caller start a fresh one.
-      forgetPendingLine(line);
-      line.controller.abort();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    line.promise.then(
-      (blob) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(blob);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-function rememberInMemory(key: string, blob: Blob) {
-  memoryCache.delete(key);
+function touchMemoryCache(key: string, blob: Blob): void {
+  if (memoryCache.has(key)) {
+    memoryCache.delete(key);
+  }
   memoryCache.set(key, blob);
-  while (memoryCache.size > MAX_MEMORY_ENTRIES) {
-    const oldest = memoryCache.keys().next().value;
-    if (!oldest) break;
-    memoryCache.delete(oldest);
+  while (memoryCache.size > MEMORY_CACHE_LIMIT) {
+    const oldestKey = memoryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    memoryCache.delete(oldestKey);
   }
 }
 
-function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
-  });
+function readFromMemoryCache(keys: readonly string[]): Blob | null {
+  for (const candidate of keys) {
+    const cached = memoryCache.get(candidate);
+    if (cached) {
+      touchMemoryCache(candidate, cached);
+      return cached;
+    }
+  }
+  return null;
 }
 
-function transactionDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
-  });
-}
-
-function openDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+function openCacheDatabase(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") {
+    return Promise.resolve(null);
+  }
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise((resolve) => {
-    let request: IDBOpenDBRequest;
+  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
     try {
-      request = indexedDB.open(DB_NAME, DB_VERSION);
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          const store = db.createObjectStore(STORE_NAME, { keyPath: "key" });
+          store.createIndex(LAST_USED_INDEX, LAST_USED_INDEX, { unique: false });
+        }
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      request.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      request.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
-      return;
     }
-
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      const store = db.objectStoreNames.contains(STORE_NAME)
-        ? request.transaction?.objectStore(STORE_NAME)
-        : db.createObjectStore(STORE_NAME, { keyPath: "key" });
-
-      if (store && !store.indexNames.contains("lastUsedAt")) {
-        store.createIndex("lastUsedAt", "lastUsedAt", { unique: false });
-      }
-    };
-
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => resolve(null);
-    request.onblocked = () => resolve(null);
   });
 
   return dbPromise;
 }
 
-async function getPersistentBlob(key: string): Promise<Blob | null> {
-  const db = await openDb();
+async function readFromIndexedDB(keys: readonly string[]): Promise<Blob | null> {
+  const db = await openCacheDatabase();
   if (!db) return null;
 
-  try {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const record = await requestToPromise<CachedVoiceLine | undefined>(store.get(key));
-    if (!record?.blob) return null;
+  return new Promise<Blob | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      let index = 0;
 
-    void transactionDone(tx).catch(() => {});
-    void (async () => {
-      try {
-        const writeTx = db.transaction(STORE_NAME, "readwrite");
-        writeTx.objectStore(STORE_NAME).put({ ...record, lastUsedAt: Date.now() });
-        await transactionDone(writeTx);
-      } catch {
-        // Best-effort recency update only.
-      }
-    })();
+      const checkNext = () => {
+        if (index >= keys.length) {
+          resolve(null);
+          return;
+        }
+        const candidate = keys[index++]!;
+        const req = store.get(candidate);
+        req.onsuccess = () => {
+          const record = req.result as CachedVoiceLineRecord | undefined;
+          if (record?.blob instanceof Blob) {
+            try {
+              store.put({ key: record.key, blob: record.blob, lastUsedAt: Date.now() });
+            } catch {
+              // Ignore best-effort timestamp refresh errors.
+            }
+            resolve(record.blob);
+            return;
+          }
+          checkNext();
+        };
+        req.onerror = () => checkNext();
+      };
 
-    return record.blob;
-  } catch {
-    return null;
-  }
+      checkNext();
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
-async function putPersistentBlob(key: string, blob: Blob): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
+async function writeToIndexedDB(keys: readonly string[], blob: Blob): Promise<void> {
+  const db = await openCacheDatabase();
+  if (!db || keys.length === 0) return;
 
-  try {
-    const now = Date.now();
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put({
-      key,
-      blob,
-      createdAt: now,
-      lastUsedAt: now,
-      size: blob.size,
-    } satisfies CachedVoiceLine);
-    await transactionDone(tx);
-  } catch {
-    // Memory cache still protects this runtime even if IndexedDB is unavailable.
-  }
-}
-
-async function getCachedTTSAudioBlob(key: string): Promise<Blob | null> {
-  const memoryHit = memoryCache.get(key);
-  if (memoryHit) {
-    rememberInMemory(key, memoryHit);
-    return memoryHit;
-  }
-
-  const persisted = await getPersistentBlob(key);
-  if (persisted) rememberInMemory(key, persisted);
-  return persisted;
-}
-
-/**
- * The cached audio for `key` (or one of its aliases), made with `create` when there is none. A line already being
- * made for any of the keys is shared. `signal` is this caller's own: aborting it rejects only this call (with an
- * AbortError), and `create`'s signal aborts once every caller waiting for the line has given up.
- */
-/** Clear in-memory and IndexedDB cached TTS voice lines (used on full privacy wipe). */
-export async function clearTTSAudioCache(): Promise<void> {
-  memoryCache.clear();
-  for (const line of new Set(inFlight.values())) {
-    forgetPendingLine(line);
-    line.controller.abort();
-  }
-  const existingDbPromise = dbPromise;
-  dbPromise = null;
-  if (existingDbPromise) {
-    const db = await existingDbPromise.catch(() => null);
-    db?.close();
-  }
-  if (typeof indexedDB === "undefined") return;
   await new Promise<void>((resolve) => {
     try {
-      const request = indexedDB.deleteDatabase(DB_NAME);
-      request.onsuccess = () => resolve();
-      request.onerror = () => resolve();
-      request.onblocked = () => resolve();
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      const now = Date.now();
+      for (const candidate of keys) {
+        store.put({ key: candidate, blob, lastUsedAt: now } satisfies CachedVoiceLineRecord);
+      }
+
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        const overflow = countReq.result - IDB_MAX_ENTRIES;
+        if (overflow <= 0) return;
+        let removed = 0;
+        const cursorReq = store.index(LAST_USED_INDEX).openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor || removed >= overflow) return;
+          cursor.delete();
+          removed += 1;
+          cursor.continue();
+        };
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
   });
 }
 
-export async function getOrCreateCachedTTSAudioBlob(
-  key: string,
-  create: (signal: AbortSignal) => Promise<Blob>,
-  aliases: string[] = [],
-  signal?: AbortSignal,
-): Promise<Blob> {
-  const keys = [...new Set([key, ...aliases].filter(Boolean))];
-
-  for (const cacheKey of keys) {
-    const cached = await getCachedTTSAudioBlob(cacheKey);
-    if (cached) {
-      if (cacheKey !== key) {
-        rememberInMemory(key, cached);
-        await putPersistentBlob(key, cached);
-      }
-      return cached;
+function unregisterInFlight(entry: InFlightRequest): void {
+  for (const candidate of entry.keys) {
+    if (inFlight.get(candidate) === entry) {
+      inFlight.delete(candidate);
     }
   }
-  if (signal?.aborted) throw abortError();
+}
 
-  for (const cacheKey of keys) {
-    const pending = inFlight.get(cacheKey);
-    if (pending) {
-      const blob = await waitForLine(pending, signal);
-      if (!pending.keys.includes(key)) {
-        rememberInMemory(key, blob);
-        await putPersistentBlob(key, blob);
+function attachCallerToInFlight(entry: InFlightRequest, signal?: AbortSignal): Promise<Blob> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  entry.waiters += 1;
+
+  return new Promise<Blob>((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) {
+        unregisterInFlight(entry);
+        entry.controller.abort();
       }
-      return blob;
+      reject(createAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
     }
+
+    entry.promise.then(
+      (blob) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        resolve(blob);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function clearTTSAudioCache(): Promise<void> {
+  memoryCache.clear();
+  const db = await openCacheDatabase();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export function getOrCreateCachedTTSAudioBlob(
+  key: string,
+  create: (signal: AbortSignal) => Promise<Blob>,
+  aliases?: readonly string[],
+  signal?: AbortSignal,
+): Promise<Blob> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  const candidateKeys = collectCandidateKeys(key, aliases);
+  if (candidateKeys.length === 0) {
+    return create(signal ?? new AbortController().signal);
+  }
+
+  const memoryHit = readFromMemoryCache(candidateKeys);
+  if (memoryHit) {
+    for (const candidate of candidateKeys) {
+      touchMemoryCache(candidate, memoryHit);
+    }
+    return Promise.resolve(memoryHit);
+  }
+
+  let existing: InFlightRequest | undefined;
+  for (const candidate of candidateKeys) {
+    const found = inFlight.get(candidate);
+    if (found) {
+      existing = found;
+      break;
+    }
+  }
+
+  if (existing) {
+    for (const candidate of candidateKeys) {
+      existing.keys.add(candidate);
+      inFlight.set(candidate, existing);
+    }
+    return attachCallerToInFlight(existing, signal);
   }
 
   const controller = new AbortController();
-  const promise = (async () => {
-    for (const cacheKey of keys) {
-      const secondLook = await getCachedTTSAudioBlob(cacheKey);
-      if (secondLook) {
-        if (cacheKey !== key) {
-          rememberInMemory(key, secondLook);
-          await putPersistentBlob(key, secondLook);
-        }
-        return secondLook;
-      }
-    }
-    if (controller.signal.aborted) throw abortError();
+  const keys = new Set<string>(candidateKeys);
+  const entry: InFlightRequest = {
+    keys,
+    controller,
+    promise: Promise.resolve(new Blob()),
+    waiters: 0,
+  };
 
-    const blob = await create(controller.signal);
-    for (const cacheKey of keys) {
-      rememberInMemory(cacheKey, blob);
-      await putPersistentBlob(cacheKey, blob);
-    }
-    return blob;
-  })().finally(() => forgetPendingLine(line));
-  // Every waiter reads the outcome itself; a line nobody waits for any more must not report an unhandled rejection.
-  promise.catch(() => undefined);
-  const line: PendingLine = { keys, controller, promise, waiters: 0 };
-
-  for (const cacheKey of keys) {
-    inFlight.set(cacheKey, line);
+  for (const candidate of candidateKeys) {
+    inFlight.set(candidate, entry);
   }
-  return waitForLine(line, signal);
+
+  const work = (async (): Promise<Blob> => {
+    try {
+      const persisted = await readFromIndexedDB(Array.from(entry.keys));
+      if (persisted) {
+        for (const candidate of entry.keys) {
+          touchMemoryCache(candidate, persisted);
+        }
+        return persisted;
+      }
+
+      if (controller.signal.aborted) {
+        throw createAbortError();
+      }
+
+      const blob = await create(controller.signal);
+      const allKeys = Array.from(entry.keys);
+      for (const candidate of allKeys) {
+        touchMemoryCache(candidate, blob);
+      }
+      await writeToIndexedDB(allKeys, blob);
+      return blob;
+    } finally {
+      unregisterInFlight(entry);
+    }
+  })();
+
+  // Prevent unhandled rejections if all callers abort before `work` settles.
+  work.catch(() => undefined);
+  entry.promise = work;
+
+  return attachCallerToInFlight(entry, signal);
 }

@@ -1,88 +1,70 @@
-import { type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { cn } from "../../../../shared/lib/utils";
-import { visibleText } from "./tracker-display.helpers";
 import { InlineEdit } from "./tracker-data-sidebar.controls";
+import { visibleText } from "./tracker-display.helpers";
 import "../styles/profile-fields.css";
 
 export type CompactCharacterFieldTone = "mood" | "appearance" | "outfit" | "thoughts";
 
-const COMPACT_CHARACTER_FIELD_TONE_CLASSES: Record<CompactCharacterFieldTone, { icon: string }> = {
-  mood: {
-    icon: "tracker-compact-field-tone--mood",
-  },
-  appearance: {
-    icon: "tracker-compact-field-tone--appearance",
-  },
-  outfit: {
-    icon: "tracker-compact-field-tone--outfit",
-  },
-  thoughts: {
-    icon: "tracker-compact-field-tone--thoughts",
-  },
-};
-
 export const COMPACT_CHARACTER_MOOD_EDIT_CLASS = "tracker-compact-field-mood-edit";
 export const COMPACT_CHARACTER_MOOD_STATIC_CLASS = "tracker-compact-field-mood-static";
 
+const COMPACT_FIELD_TONE_CLASS: Record<CompactCharacterFieldTone, string> = {
+  mood: "tracker-compact-field-tone--mood",
+  appearance: "tracker-compact-field-tone--appearance",
+  outfit: "tracker-compact-field-tone--outfit",
+  thoughts: "tracker-compact-field-tone--thoughts",
+};
+
 export function CompactCharacterField({
   icon,
-  accessibleLabel,
+  label,
   value,
-  placeholder,
   onSave,
+  placeholder,
   tone,
-  readable = false,
-  className,
-  valueClassName,
+  editClassName,
+  staticClassName,
+  previewLineCount,
 }: {
   icon: ReactNode;
-  accessibleLabel: string;
+  label: string;
   value: string | null | undefined;
-  placeholder: string;
   onSave?: (value: string) => void;
+  placeholder?: string;
   tone: CompactCharacterFieldTone;
-  readable?: boolean;
-  className?: string;
-  valueClassName?: string;
+  editClassName?: string;
+  staticClassName?: string;
+  previewLineCount?: 2 | 3 | 4 | "full";
 }) {
   if (!onSave && !value) return null;
-  const toneClasses = COMPACT_CHARACTER_FIELD_TONE_CLASSES[tone];
+
+  const fallback = placeholder ?? label;
+  const displayTitle = `${label}: ${visibleText(value, fallback)}`;
 
   return (
-    <div className={cn("tracker-compact-character-field", readable && "items-start pb-px pt-0.5", className)}>
-      <span
-        className={cn("tracker-compact-character-field__icon", toneClasses.icon)}
-        aria-label={accessibleLabel}
-        title={accessibleLabel}
-      >
+    <div className="tracker-compact-character-field" title={displayTitle}>
+      <span className={cn("tracker-compact-character-field__icon", COMPACT_FIELD_TONE_CLASS[tone])} aria-hidden="true">
         {icon}
       </span>
       {onSave ? (
         <InlineEdit
           value={value ?? ""}
           onSave={onSave}
-          placeholder={placeholder}
-          className={cn(
-            "tracker-compact-character-field__edit",
-            readable
-              ? "min-h-7 leading-[1.12] @min-[176px]:leading-[1.15]"
-              : "h-3.5 @min-[176px]:h-4 @min-[176px]:leading-4",
-            valueClassName,
-          )}
-          scrollOnHover={!readable}
-          twoLinePreview={readable}
-          editHintMode={readable ? "overlay" : "inline"}
+          placeholder={fallback}
+          title={displayTitle}
+          className={cn("tracker-compact-character-field__edit", editClassName)}
+          previewLineCount={previewLineCount}
           showEditHint={false}
         />
       ) : (
         <span
           className={cn(
-            "relative z-[1] min-w-0 text-[color:var(--tracker-profile-text)]",
-            readable ? "line-clamp-2 whitespace-normal break-words leading-[1.15]" : "truncate",
-            valueClassName,
+            "relative z-[1] min-w-0 truncate text-[color:var(--tracker-profile-text,var(--foreground))]",
+            staticClassName,
           )}
         >
-          {visibleText(value, placeholder)}
+          {visibleText(value, fallback)}
         </span>
       )}
     </div>

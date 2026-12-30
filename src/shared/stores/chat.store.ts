@@ -1,62 +1,107 @@
-// ──────────────────────────────────────────────
-// Zustand Store: Chat Slice
-// ──────────────────────────────────────────────
 import { create } from "zustand";
-import type { AvatarCropValue } from "../lib/utils";
 import { subscribeWithSelector } from "zustand/middleware";
 import type { Chat, ChatMode, Message } from "../../engine/contracts/types/chat";
 import { notifyDraftPersistenceFailure } from "../lib/draft-persistence-events";
+import type { AvatarCropValue } from "../lib/utils";
 
-const STORAGE_KEY = "marinara-active-chat-id";
-const DRAFTS_KEY = "marinara-input-drafts";
+const ACTIVE_CHAT_STORAGE_KEY = "marinara-active-chat-id";
+const INPUT_DRAFTS_STORAGE_KEY = "marinara-input-drafts";
 
-type NotificationAvatarCrop = AvatarCropValue | null;
-type NewChatSetupIntent = {
-  chatId: string;
-  openSettings: boolean;
-  openWizard: boolean;
-  shortcutMode: boolean;
-};
+type AssistantPhase = "thinking" | "updating";
+
+interface DelayedCharacterInfo {
+  name: string;
+  status: string;
+}
 
 interface GenerationFailureState {
   message: string;
   failedAt: number;
-  /** The model provider or connection failed, so Connections is where to fix it. */
   providerIssue?: boolean;
-  /**
-   * What Retry redoes: the failed request's own fields (a regenerate's message, character and guide, ...), to send
-   * again with the chat id. Null or missing when the user's message never got saved, so Retry sends the box again.
-   */
   retryRequest?: Readonly<Record<string, unknown>> | null;
 }
 
-/** Read the last active chat so reloads reopen the selected transcript. */
+interface NewChatSetupIntent {
+  chatId: string;
+  openSettings: boolean;
+  openWizard: boolean;
+  shortcutMode: boolean;
+}
+
+interface ChatNotification {
+  chatId: string;
+  characterName: string;
+  avatarUrl: string | null;
+  avatarCrop?: AvatarCropValue | null;
+  count: number;
+}
+
+interface UnreadHydrationItem {
+  chatId: string;
+  count: number;
+  characterName: string;
+  avatarUrl: string | null;
+  avatarCrop?: AvatarCropValue | null;
+}
+
+interface GotoMessageRequest {
+  chatId: string;
+  messageNumber: number;
+  token: number;
+}
+
 function loadActiveChatId(): string | null {
+  if (typeof localStorage === "undefined") return null;
   try {
-    const id = localStorage.getItem(STORAGE_KEY)?.trim();
-    return id || null;
+    const raw = localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY)?.trim();
+    return raw ? raw : null;
   } catch (error) {
     notifyDraftPersistenceFailure("active chat selection", "load", error);
     return null;
   }
 }
 
-/** Read drafts from localStorage so typed input survives reloads, tab closes, and app restarts. */
-function loadDrafts(): Map<string, string> {
+function saveActiveChatId(id: string | null): void {
+  if (typeof localStorage === "undefined") return;
   try {
-    const raw = localStorage.getItem(DRAFTS_KEY);
-    if (raw) return new Map(JSON.parse(raw));
+    if (id) {
+      localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, id);
+    } else {
+      localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+    }
   } catch (error) {
-    notifyDraftPersistenceFailure("conversation drafts", "load", error);
+    notifyDraftPersistenceFailure("active chat selection", id ? "save" : "clear", error);
   }
-  return new Map();
 }
 
-/** Write drafts to localStorage. */
-function saveDrafts(m: Map<string, string>) {
+function loadDrafts(): Map<string, string> {
+  if (typeof localStorage === "undefined") return new Map();
   try {
-    if (m.size === 0) localStorage.removeItem(DRAFTS_KEY);
-    else localStorage.setItem(DRAFTS_KEY, JSON.stringify([...m]));
+    const raw = localStorage.getItem(INPUT_DRAFTS_STORAGE_KEY);
+    if (!raw) return new Map();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Map();
+    const map = new Map<string, string>();
+    for (const entry of parsed) {
+      if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "string") {
+        map.set(entry[0], entry[1]);
+      }
+    }
+    return map;
+  } catch (error) {
+    notifyDraftPersistenceFailure("conversation drafts", "load", error);
+    return new Map();
+  }
+}
+
+function saveDrafts(drafts: Map<string, string>): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (drafts.size === 0) {
+      localStorage.removeItem(INPUT_DRAFTS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(INPUT_DRAFTS_STORAGE_KEY, JSON.stringify(Array.from(drafts.entries())));
+    }
   } catch (error) {
     notifyDraftPersistenceFailure("conversation drafts", "save", error);
   }
@@ -67,111 +112,60 @@ interface ChatState {
   activeChat: Chat | null;
   messages: Message[];
   isStreaming: boolean;
-  /** The chatId that the current streaming generation belongs to. */
   streamingChatId: string | null;
-  /**
-   * Per-chat assistant work phase, used to restore the work-status pill when the
-   * user switches chats mid-stream. The CustomEvent transport handles the
-   * live transitions inside the active chat; this map is the source of truth
-   * so the indicator can read the current phase on chat switch.
-   *
-   * - "thinking" — Assistant reply is streaming (set on first token).
-   * - "updating" — Assistant embedded commands are executing (set on
-   *   assistant_commands_start).
-   * - absent — no assistant work in progress for that chat.
-   */
-  assistantPhaseByChatId: Map<string, "thinking" | "updating">;
+  assistantPhaseByChatId: Map<string, AssistantPhase>;
   streamBuffer: string;
-  /** Per-chat stream text for active generations, so switching chats does not lose in-flight UI state. */
   streamBuffers: Map<string, string>;
   thinkingBuffer: string;
-  /** Per-chat live thinking text for active generations. */
   thinkingBuffers: Map<string, string>;
-  /** Per-chat AbortControllers for active generations — keyed by chatId. */
   abortControllers: Map<string, AbortController>;
-  /** When regenerating, the ID of the message being regenerated (so streaming shows in-place). */
   regenerateMessageId: string | null;
-  /** Per-chat regenerate target so switching chats mid-stream doesn't leak one chat's regenerate id into another. */
   regenerateMessageIdByChatId: Map<string, string>;
-  /** During group chat individual mode, the character currently streaming. */
   streamingCharacterId: string | null;
-  /** Per-chat streaming character so switching chats mid-stream doesn't leak one chat's streaming character into another. */
   streamingCharacterIdByChatId: Map<string, string>;
-  /** Character name(s) shown in typing indicator when generation is active. */
   typingCharacterName: string | null;
-  /**
-   * Per chat: a human-readable label for the generation's current phase (e.g. "Calling model..."),
-   * shown while its reply has not started streaming yet.
-   */
   generationPhaseByChatId: Map<string, string>;
-  /** Per chat: when the current generation phase began (ms), so a long wait can show how long it has run. */
   generationPhaseStartedAtByChatId: Map<string, number>;
-  /** Character name + status shown during DND/idle delay (before generation starts). */
-  delayedCharacterInfo: { name: string; status: string } | null;
-  /** Per-chat typing state so switching chats restores the correct indicator. */
+  delayedCharacterInfo: DelayedCharacterInfo | null;
   perChatTyping: Map<string, string>;
-  /** Per-chat delayed state so switching chats restores the correct indicator. */
-  perChatDelayed: Map<string, { name: string; status: string }>;
-  /** Chats whose reply in progress goes out as a voice note, so the indicator says recording, not typing. */
+  perChatDelayed: Map<string, DelayedCharacterInfo>;
   voiceNoteRecordingChatIds: Set<string>;
-  /** Durable per-chat provider failure feedback, cleared by retry or explicit dismissal. */
   generationFailures: Map<string, GenerationFailureState>;
-  swipeIndex: Map<string, number>; // messageId → active swipe index
-  /** When true, ChatArea should open the settings drawer on next render. */
+  swipeIndex: Map<string, number>;
   shouldOpenSettings: boolean;
-  /** When true, ChatArea should show the setup wizard for the newly created chat. */
   shouldOpenWizard: boolean;
-  /** When true (and the wizard opens), it should land directly on the Quick Setup shortcut view. */
   shouldOpenWizardInShortcutMode: boolean;
-  /** Targeted setup intent for a newly created chat. */
   newChatSetupIntent: NewChatSetupIntent | null;
-  /** Pending new-chat mode for first-run connection setup gating. */
   pendingNewChatMode: ChatMode | null;
-  /** Per-chat draft input text so typing isn't lost when navigating away. */
   inputDrafts: Map<string, string>;
-  /** Current chat input */
   currentInput: string;
-  /** Per-chat unread message count (from autonomous messages). */
   unreadCounts: Map<string, number>;
-  /** Floating notification bubbles — tracks character info for each unread chat. */
-  chatNotifications: Map<
-    string,
-    {
-      chatId: string;
-      characterName: string;
-      avatarUrl: string | null;
-      avatarCrop?: NotificationAvatarCrop;
-      count: number;
-    }
-  >;
-  /** Manually dismissed notification chatIds (won't re-appear until next message). */
+  chatNotifications: Map<string, ChatNotification>;
   dismissedNotifications: Set<string>;
-  /** Pending /goto request — ChatArea fulfils by paginating + scrolling to the target message. Token forces re-fire on identical N. */
-  gotoRequest: { chatId: string; messageNumber: number; token: number } | null;
+  gotoRequest: GotoMessageRequest | null;
 
-  // Actions
   setActiveChat: (chat: Chat | null) => void;
   setActiveChatId: (id: string | null) => void;
   setMessages: (messages: Message[]) => void;
   addMessage: (message: Message) => void;
   updateLastMessage: (content: string) => void;
-  setStreaming: (streaming: boolean, chatId?: string) => void;
-  setAssistantPhase: (chatId: string, phase: "thinking" | "updating" | "idle") => void;
+  setStreaming: (streaming: boolean, chatId?: string | null) => void;
+  setAssistantPhase: (chatId: string, phase: AssistantPhase | "idle") => void;
   setAbortController: (chatId: string, controller: AbortController | null) => void;
   stopGeneration: () => void;
-  appendStreamBuffer: (text: string, chatId?: string) => void;
+  appendStreamBuffer: (chunk: string, chatId?: string) => void;
   setStreamBuffer: (text: string, chatId?: string) => void;
   clearStreamBuffer: (chatId?: string) => void;
-  appendThinkingBuffer: (text: string, chatId?: string) => void;
+  appendThinkingBuffer: (chunk: string, chatId?: string) => void;
   setThinkingBuffer: (text: string, chatId?: string) => void;
   clearThinkingBuffer: (chatId?: string) => void;
   setRegenerateMessageId: (id: string | null, chatId?: string) => void;
   setStreamingCharacterId: (id: string | null, chatId?: string) => void;
   setTypingCharacterName: (name: string | null) => void;
+  setDelayedCharacterInfo: (info: DelayedCharacterInfo | null) => void;
   setGenerationPhase: (chatId: string, phase: string | null) => void;
-  setDelayedCharacterInfo: (info: { name: string; status: string } | null) => void;
   setPerChatTyping: (chatId: string, name: string | null) => void;
-  setPerChatDelayed: (chatId: string, info: { name: string; status: string } | null) => void;
+  setPerChatDelayed: (chatId: string, info: DelayedCharacterInfo | null) => void;
   setVoiceNoteRecording: (chatId: string, recording: boolean) => void;
   setGenerationFailure: (chatId: string, failure: GenerationFailureState | null) => void;
   clearPerChatState: (chatId: string) => void;
@@ -186,22 +180,13 @@ interface ChatState {
   clearInputDraft: (chatId: string) => void;
   setCurrentInput: (text: string) => void;
   incrementUnread: (chatId: string) => void;
-  hydrateUnread: (
-    unread: Array<{
-      chatId: string;
-      count: number;
-      characterName: string;
-      avatarUrl: string | null;
-      avatarCrop?: NotificationAvatarCrop;
-    }>,
-    knownChatIds?: string[],
-  ) => void;
   clearUnread: (chatId: string) => void;
+  hydrateUnread: (unread: UnreadHydrationItem[], knownChatIds?: string[]) => void;
   addNotification: (
     chatId: string,
     characterName: string,
     avatarUrl: string | null,
-    avatarCrop?: NotificationAvatarCrop,
+    avatarCrop?: AvatarCropValue | null,
   ) => void;
   dismissNotification: (chatId: string) => void;
   requestGotoMessage: (chatId: string, messageNumber: number) => void;
@@ -209,147 +194,143 @@ interface ChatState {
   reset: () => void;
 }
 
-export const useChatStore = create<ChatState>()(
-  subscribeWithSelector((set, get) => ({
-    activeChatId: loadActiveChatId(),
-    activeChat: null,
-    messages: [],
+function createEmptyChatFields() {
+  return {
+    activeChatId: null as string | null,
+    activeChat: null as Chat | null,
+    messages: [] as Message[],
     isStreaming: false,
-    streamingChatId: null,
-    assistantPhaseByChatId: new Map(),
+    streamingChatId: null as string | null,
+    assistantPhaseByChatId: new Map<string, AssistantPhase>(),
     streamBuffer: "",
-    streamBuffers: new Map(),
+    streamBuffers: new Map<string, string>(),
     thinkingBuffer: "",
-    thinkingBuffers: new Map(),
-    abortControllers: new Map(),
-    regenerateMessageId: null,
-    regenerateMessageIdByChatId: new Map(),
-    streamingCharacterId: null,
-    streamingCharacterIdByChatId: new Map(),
-    typingCharacterName: null,
-    generationPhaseByChatId: new Map(),
-    generationPhaseStartedAtByChatId: new Map(),
-    delayedCharacterInfo: null,
-    perChatTyping: new Map(),
-    perChatDelayed: new Map(),
-    voiceNoteRecordingChatIds: new Set(),
-    generationFailures: new Map(),
-    swipeIndex: new Map(),
+    thinkingBuffers: new Map<string, string>(),
+    abortControllers: new Map<string, AbortController>(),
+    regenerateMessageId: null as string | null,
+    regenerateMessageIdByChatId: new Map<string, string>(),
+    streamingCharacterId: null as string | null,
+    streamingCharacterIdByChatId: new Map<string, string>(),
+    typingCharacterName: null as string | null,
+    generationPhaseByChatId: new Map<string, string>(),
+    generationPhaseStartedAtByChatId: new Map<string, number>(),
+    delayedCharacterInfo: null as DelayedCharacterInfo | null,
+    perChatTyping: new Map<string, string>(),
+    perChatDelayed: new Map<string, DelayedCharacterInfo>(),
+    voiceNoteRecordingChatIds: new Set<string>(),
+    generationFailures: new Map<string, GenerationFailureState>(),
+    swipeIndex: new Map<string, number>(),
     shouldOpenSettings: false,
     shouldOpenWizard: false,
     shouldOpenWizardInShortcutMode: false,
-    newChatSetupIntent: null,
-    pendingNewChatMode: null,
-    inputDrafts: loadDrafts(),
+    newChatSetupIntent: null as NewChatSetupIntent | null,
+    pendingNewChatMode: null as ChatMode | null,
+    inputDrafts: new Map<string, string>(),
     currentInput: "",
-    unreadCounts: new Map(),
-    chatNotifications: new Map(),
-    dismissedNotifications: new Set(),
-    gotoRequest: null,
+    unreadCounts: new Map<string, number>(),
+    chatNotifications: new Map<string, ChatNotification>(),
+    dismissedNotifications: new Set<string>(),
+    gotoRequest: null as GotoMessageRequest | null,
+  };
+}
+
+export const useChatStore = create<ChatState>()(
+  subscribeWithSelector((set, get) => ({
+    ...createEmptyChatFields(),
+    activeChatId: loadActiveChatId(),
+    inputDrafts: loadDrafts(),
 
     setActiveChat: (chat) => set({ activeChat: chat }),
+
     setActiveChatId: (id) => {
-      const prev = get().activeChatId;
-      // Clear unread for the chat being opened
-      if (id) {
-        set((state) => {
-          const hasUnread = state.unreadCounts.has(id);
-          const hasNotif = state.chatNotifications.has(id);
-          const hasDismissed = state.dismissedNotifications.has(id);
-          if (!hasUnread && !hasNotif && !hasDismissed) return {};
-          const m = hasUnread ? new Map(state.unreadCounts) : state.unreadCounts;
-          if (hasUnread) m.delete(id);
-          const n = hasNotif ? new Map(state.chatNotifications) : state.chatNotifications;
-          if (hasNotif) n.delete(id);
-          const d = hasDismissed ? new Set(state.dismissedNotifications) : state.dismissedNotifications;
-          if (hasDismissed) d.delete(id);
-          return { unreadCounts: m, chatNotifications: n, dismissedNotifications: d };
-        });
-      }
-      set({ activeChatId: id, swipeIndex: new Map(), ...(!id && { activeChat: null }) });
-      // Only restore per-chat UI state when actually switching chats — re-selecting the
-      // same chat should not blow away loaded tracker data.
-      if (id !== prev) {
-        // Background is NOT cleared here — it's managed by ChatArea's restore effect.
-        // Clearing it would cause a black flash and wipe the background for new chats.
-        // Restore per-chat typing/delayed indicators for the newly active chat
-        if (id) {
-          const {
-            perChatTyping,
-            perChatDelayed,
-            abortControllers,
-            streamBuffers,
-            thinkingBuffers,
-            regenerateMessageIdByChatId,
-            streamingCharacterIdByChatId,
-          } = get();
-          const typing = perChatTyping.get(id) ?? null;
-          const delayed = perChatDelayed.get(id) ?? null;
-          // If this chat has an active generation, restore streaming state so the
-          // UI shows the typing indicator, stream buffer, and stop button.
-          const hasActiveGeneration = abortControllers.has(id);
-          set({
-            typingCharacterName: typing,
-            delayedCharacterInfo: delayed,
-            isStreaming: hasActiveGeneration,
-            streamingChatId: hasActiveGeneration ? id : null,
-            streamBuffer: hasActiveGeneration ? (streamBuffers.get(id) ?? "") : "",
-            thinkingBuffer: hasActiveGeneration ? (thinkingBuffers.get(id) ?? "") : "",
-            regenerateMessageId: regenerateMessageIdByChatId.get(id) ?? null,
-            streamingCharacterId: streamingCharacterIdByChatId.get(id) ?? null,
-          });
-        } else {
-          set({
-            typingCharacterName: null,
-            delayedCharacterInfo: null,
-            isStreaming: false,
-            streamingChatId: null,
-            streamBuffer: "",
-            thinkingBuffer: "",
-            regenerateMessageId: null,
-            streamingCharacterId: null,
-          });
+      set((state) => {
+        const prev = state.activeChatId;
+        const patch: Partial<ChatState> = {
+          activeChatId: id,
+          swipeIndex: new Map(),
+        };
+
+        if (!id) {
+          patch.activeChat = null;
         }
-      }
-      try {
-        if (id) localStorage.setItem(STORAGE_KEY, id);
-        else localStorage.removeItem(STORAGE_KEY);
-      } catch (error) {
-        notifyDraftPersistenceFailure("active chat selection", id ? "save" : "clear", error);
-      }
+
+        if (id) {
+          if (state.unreadCounts.has(id)) {
+            const nextUnread = new Map(state.unreadCounts);
+            nextUnread.delete(id);
+            patch.unreadCounts = nextUnread;
+          }
+          if (state.chatNotifications.has(id)) {
+            const nextNotifications = new Map(state.chatNotifications);
+            nextNotifications.delete(id);
+            patch.chatNotifications = nextNotifications;
+          }
+          if (state.dismissedNotifications.has(id)) {
+            const nextDismissed = new Set(state.dismissedNotifications);
+            nextDismissed.delete(id);
+            patch.dismissedNotifications = nextDismissed;
+          }
+        }
+
+        if (id !== prev) {
+          if (id) {
+            const hasActiveGeneration = state.abortControllers.has(id);
+            patch.typingCharacterName = state.perChatTyping.get(id) ?? null;
+            patch.delayedCharacterInfo = state.perChatDelayed.get(id) ?? null;
+            patch.isStreaming = hasActiveGeneration;
+            patch.streamingChatId = hasActiveGeneration ? id : null;
+            patch.streamBuffer = hasActiveGeneration ? (state.streamBuffers.get(id) ?? "") : "";
+            patch.thinkingBuffer = hasActiveGeneration ? (state.thinkingBuffers.get(id) ?? "") : "";
+            patch.regenerateMessageId = state.regenerateMessageIdByChatId.get(id) ?? null;
+            patch.streamingCharacterId = state.streamingCharacterIdByChatId.get(id) ?? null;
+          } else {
+            patch.typingCharacterName = null;
+            patch.delayedCharacterInfo = null;
+            patch.isStreaming = false;
+            patch.streamingChatId = null;
+            patch.streamBuffer = "";
+            patch.thinkingBuffer = "";
+            patch.regenerateMessageId = null;
+            patch.streamingCharacterId = null;
+          }
+        }
+
+        return patch;
+      });
+      saveActiveChatId(id);
     },
+
     setMessages: (messages) => set({ messages }),
 
-    addMessage: (message) => set((state) => ({ messages: [...state.messages, message] })),
+    addMessage: (message) =>
+      set((state) => ({
+        messages: [...state.messages, message],
+      })),
 
     updateLastMessage: (content) =>
       set((state) => {
-        const messages = [...state.messages];
-        const last = messages[messages.length - 1];
-        if (last) {
-          messages[messages.length - 1] = { ...last, content };
-        }
-        return { messages };
+        if (state.messages.length === 0) return state;
+        const next = [...state.messages];
+        const last = next[next.length - 1]!;
+        next[next.length - 1] = { ...last, content };
+        return { messages: next };
       }),
 
     setStreaming: (streaming, chatId) =>
       set((state) => {
         if (streaming) {
-          if (chatId && state.activeChatId && state.activeChatId !== chatId) {
-            return state;
-          }
+          if (chatId && state.activeChatId && state.activeChatId !== chatId) return state;
           return { isStreaming: true, streamingChatId: chatId ?? state.activeChatId ?? null };
         }
-        if (chatId && state.streamingChatId && state.streamingChatId !== chatId) {
-          return state;
-        }
+        if (chatId && state.streamingChatId && state.streamingChatId !== chatId) return state;
         return { isStreaming: false, streamingChatId: null };
       }),
+
     setAssistantPhase: (chatId, phase) =>
       set((state) => {
-        const current = state.assistantPhaseByChatId.get(chatId) ?? null;
+        const current = state.assistantPhaseByChatId.get(chatId);
         if (phase === "idle") {
-          if (current === null) return state;
+          if (current === undefined) return state;
           const next = new Map(state.assistantPhaseByChatId);
           next.delete(chatId);
           return { assistantPhaseByChatId: next };
@@ -359,204 +340,272 @@ export const useChatStore = create<ChatState>()(
         next.set(chatId, phase);
         return { assistantPhaseByChatId: next };
       }),
+
     setAbortController: (chatId, controller) =>
       set((state) => {
-        const m = new Map(state.abortControllers);
-        if (controller) m.set(chatId, controller);
-        else m.delete(chatId);
-        return { abortControllers: m };
+        const next = new Map(state.abortControllers);
+        if (controller) {
+          next.set(chatId, controller);
+        } else {
+          next.delete(chatId);
+        }
+        return { abortControllers: next };
       }),
+
     stopGeneration: () => {
-      const { activeChatId, streamingChatId, abortControllers } = useChatStore.getState();
-      for (const candidate of [activeChatId, streamingChatId]) {
-        if (!candidate) continue;
-        const ctrl = abortControllers.get(candidate);
-        if (ctrl) {
-          ctrl.abort();
+      const { activeChatId, streamingChatId, abortControllers } = get();
+      if (activeChatId) {
+        const activeController = abortControllers.get(activeChatId);
+        if (activeController) {
+          activeController.abort();
           return;
         }
       }
-      for (const ctrl of abortControllers.values()) {
-        if (!ctrl.signal.aborted) {
-          ctrl.abort();
+      if (streamingChatId) {
+        const streamingController = abortControllers.get(streamingChatId);
+        if (streamingController) {
+          streamingController.abort();
+          return;
+        }
+      }
+      for (const controller of abortControllers.values()) {
+        if (!controller.signal.aborted) {
+          controller.abort();
           return;
         }
       }
     },
-    appendStreamBuffer: (text, chatId) =>
+
+    appendStreamBuffer: (chunk, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { streamBuffer: state.streamBuffer + text };
-        const nextText = (state.streamBuffers.get(targetChatId) ?? "") + text;
-        const buffers = new Map(state.streamBuffers);
-        buffers.set(targetChatId, nextText);
-        return {
-          streamBuffers: buffers,
-          ...(state.activeChatId === targetChatId ? { streamBuffer: nextText } : {}),
-        };
+        if (!targetChatId) {
+          return { streamBuffer: state.streamBuffer + chunk };
+        }
+        const nextText = (state.streamBuffers.get(targetChatId) ?? "") + chunk;
+        const nextBuffers = new Map(state.streamBuffers);
+        nextBuffers.set(targetChatId, nextText);
+        return state.activeChatId === targetChatId
+          ? { streamBuffers: nextBuffers, streamBuffer: nextText }
+          : { streamBuffers: nextBuffers };
       }),
+
     setStreamBuffer: (text, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { streamBuffer: text };
-        const buffers = new Map(state.streamBuffers);
-        if (text) buffers.set(targetChatId, text);
-        else buffers.delete(targetChatId);
-        return {
-          streamBuffers: buffers,
-          ...(state.activeChatId === targetChatId ? { streamBuffer: text } : {}),
-        };
+        if (!targetChatId) {
+          return { streamBuffer: text };
+        }
+        const nextBuffers = new Map(state.streamBuffers);
+        if (text) {
+          nextBuffers.set(targetChatId, text);
+        } else {
+          nextBuffers.delete(targetChatId);
+        }
+        return state.activeChatId === targetChatId
+          ? { streamBuffers: nextBuffers, streamBuffer: text }
+          : { streamBuffers: nextBuffers };
       }),
+
     clearStreamBuffer: (chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { streamBuffer: "", streamBuffers: new Map() };
-        const buffers = new Map(state.streamBuffers);
-        buffers.delete(targetChatId);
-        return {
-          streamBuffers: buffers,
-          ...(state.activeChatId === targetChatId ? { streamBuffer: "" } : {}),
-        };
+        if (!targetChatId) {
+          return { streamBuffer: "", streamBuffers: new Map() };
+        }
+        const nextBuffers = new Map(state.streamBuffers);
+        nextBuffers.delete(targetChatId);
+        return state.activeChatId === targetChatId
+          ? { streamBuffers: nextBuffers, streamBuffer: "" }
+          : { streamBuffers: nextBuffers };
       }),
-    appendThinkingBuffer: (text, chatId) =>
+
+    appendThinkingBuffer: (chunk, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { thinkingBuffer: state.thinkingBuffer + text };
-        const nextText = (state.thinkingBuffers.get(targetChatId) ?? "") + text;
-        const buffers = new Map(state.thinkingBuffers);
-        buffers.set(targetChatId, nextText);
-        return {
-          thinkingBuffers: buffers,
-          ...(state.activeChatId === targetChatId ? { thinkingBuffer: nextText } : {}),
-        };
+        if (!targetChatId) {
+          return { thinkingBuffer: state.thinkingBuffer + chunk };
+        }
+        const nextText = (state.thinkingBuffers.get(targetChatId) ?? "") + chunk;
+        const nextBuffers = new Map(state.thinkingBuffers);
+        nextBuffers.set(targetChatId, nextText);
+        return state.activeChatId === targetChatId
+          ? { thinkingBuffers: nextBuffers, thinkingBuffer: nextText }
+          : { thinkingBuffers: nextBuffers };
       }),
+
     setThinkingBuffer: (text, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { thinkingBuffer: text };
-        const buffers = new Map(state.thinkingBuffers);
-        if (text) buffers.set(targetChatId, text);
-        else buffers.delete(targetChatId);
-        return {
-          thinkingBuffers: buffers,
-          ...(state.activeChatId === targetChatId ? { thinkingBuffer: text } : {}),
-        };
+        if (!targetChatId) {
+          return { thinkingBuffer: text };
+        }
+        const nextBuffers = new Map(state.thinkingBuffers);
+        if (text) {
+          nextBuffers.set(targetChatId, text);
+        } else {
+          nextBuffers.delete(targetChatId);
+        }
+        return state.activeChatId === targetChatId
+          ? { thinkingBuffers: nextBuffers, thinkingBuffer: text }
+          : { thinkingBuffers: nextBuffers };
       }),
+
     clearThinkingBuffer: (chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { thinkingBuffer: "", thinkingBuffers: new Map() };
-        const buffers = new Map(state.thinkingBuffers);
-        buffers.delete(targetChatId);
-        return {
-          thinkingBuffers: buffers,
-          ...(state.activeChatId === targetChatId ? { thinkingBuffer: "" } : {}),
-        };
+        if (!targetChatId) {
+          return { thinkingBuffer: "", thinkingBuffers: new Map() };
+        }
+        const nextBuffers = new Map(state.thinkingBuffers);
+        nextBuffers.delete(targetChatId);
+        return state.activeChatId === targetChatId
+          ? { thinkingBuffers: nextBuffers, thinkingBuffer: "" }
+          : { thinkingBuffers: nextBuffers };
       }),
 
     setRegenerateMessageId: (id, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { regenerateMessageId: id };
-        const m = new Map(state.regenerateMessageIdByChatId);
-        if (id) m.set(targetChatId, id);
-        else m.delete(targetChatId);
-        return {
-          regenerateMessageIdByChatId: m,
-          ...(state.activeChatId === targetChatId ? { regenerateMessageId: id } : {}),
-        };
+        if (!targetChatId) {
+          return { regenerateMessageId: id };
+        }
+        const nextMap = new Map(state.regenerateMessageIdByChatId);
+        if (id) {
+          nextMap.set(targetChatId, id);
+        } else {
+          nextMap.delete(targetChatId);
+        }
+        return state.activeChatId === targetChatId
+          ? { regenerateMessageIdByChatId: nextMap, regenerateMessageId: id }
+          : { regenerateMessageIdByChatId: nextMap };
       }),
 
     setStreamingCharacterId: (id, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { streamingCharacterId: id };
-        const m = new Map(state.streamingCharacterIdByChatId);
-        if (id) m.set(targetChatId, id);
-        else m.delete(targetChatId);
-        return {
-          streamingCharacterIdByChatId: m,
-          ...(state.activeChatId === targetChatId ? { streamingCharacterId: id } : {}),
-        };
+        if (!targetChatId) {
+          return { streamingCharacterId: id };
+        }
+        const nextMap = new Map(state.streamingCharacterIdByChatId);
+        if (id) {
+          nextMap.set(targetChatId, id);
+        } else {
+          nextMap.delete(targetChatId);
+        }
+        return state.activeChatId === targetChatId
+          ? { streamingCharacterIdByChatId: nextMap, streamingCharacterId: id }
+          : { streamingCharacterIdByChatId: nextMap };
       }),
 
     setTypingCharacterName: (name) => set({ typingCharacterName: name, delayedCharacterInfo: null }),
 
-    setGenerationPhase: (chatId, phase) =>
-      set((state) => {
-        if ((state.generationPhaseByChatId.get(chatId) ?? null) === phase) return state;
-        const phases = new Map(state.generationPhaseByChatId);
-        const startedAt = new Map(state.generationPhaseStartedAtByChatId);
-        if (phase) {
-          phases.set(chatId, phase);
-          startedAt.set(chatId, Date.now());
-        } else {
-          phases.delete(chatId);
-          startedAt.delete(chatId);
-        }
-        return { generationPhaseByChatId: phases, generationPhaseStartedAtByChatId: startedAt };
-      }),
-
     setDelayedCharacterInfo: (info) => set({ delayedCharacterInfo: info, typingCharacterName: null }),
 
-    setPerChatTyping: (chatId: string, name: string | null) =>
+    setGenerationPhase: (chatId, phase) =>
       set((state) => {
-        const m = new Map(state.perChatTyping);
-        if (name) m.set(chatId, name);
-        else m.delete(chatId);
-        const d = new Map(state.perChatDelayed);
-        if (name) d.delete(chatId); // typing clears delayed
-        return { perChatTyping: m, perChatDelayed: d };
+        const current = state.generationPhaseByChatId.get(chatId) ?? null;
+        const normalized = phase || null;
+        if (current === normalized) return state;
+        const nextPhases = new Map(state.generationPhaseByChatId);
+        const nextStartedAt = new Map(state.generationPhaseStartedAtByChatId);
+        if (normalized) {
+          nextPhases.set(chatId, normalized);
+          nextStartedAt.set(chatId, Date.now());
+        } else {
+          nextPhases.delete(chatId);
+          nextStartedAt.delete(chatId);
+        }
+        return {
+          generationPhaseByChatId: nextPhases,
+          generationPhaseStartedAtByChatId: nextStartedAt,
+        };
       }),
 
-    setPerChatDelayed: (chatId: string, info: { name: string; status: string } | null) =>
+    setPerChatTyping: (chatId, name) =>
       set((state) => {
-        const d = new Map(state.perChatDelayed);
-        if (info) d.set(chatId, info);
-        else d.delete(chatId);
-        const t = new Map(state.perChatTyping);
-        if (info) t.delete(chatId);
-        return { perChatDelayed: d, perChatTyping: t };
+        const nextTyping = new Map(state.perChatTyping);
+        if (name) {
+          nextTyping.set(chatId, name);
+          if (state.perChatDelayed.has(chatId)) {
+            const nextDelayed = new Map(state.perChatDelayed);
+            nextDelayed.delete(chatId);
+            return { perChatTyping: nextTyping, perChatDelayed: nextDelayed };
+          }
+        } else {
+          nextTyping.delete(chatId);
+        }
+        return { perChatTyping: nextTyping };
       }),
 
-    setVoiceNoteRecording: (chatId: string, recording: boolean) =>
+    setPerChatDelayed: (chatId, info) =>
       set((state) => {
-        if (state.voiceNoteRecordingChatIds.has(chatId) === recording) return {};
-        const ids = new Set(state.voiceNoteRecordingChatIds);
-        if (recording) ids.add(chatId);
-        else ids.delete(chatId);
-        return { voiceNoteRecordingChatIds: ids };
+        const nextDelayed = new Map(state.perChatDelayed);
+        if (info) {
+          nextDelayed.set(chatId, info);
+          if (state.perChatTyping.has(chatId)) {
+            const nextTyping = new Map(state.perChatTyping);
+            nextTyping.delete(chatId);
+            return { perChatDelayed: nextDelayed, perChatTyping: nextTyping };
+          }
+        } else {
+          nextDelayed.delete(chatId);
+        }
+        return { perChatDelayed: nextDelayed };
+      }),
+
+    setVoiceNoteRecording: (chatId, recording) =>
+      set((state) => {
+        const has = state.voiceNoteRecordingChatIds.has(chatId);
+        if (recording === has) return state;
+        const next = new Set(state.voiceNoteRecordingChatIds);
+        if (recording) {
+          next.add(chatId);
+        } else {
+          next.delete(chatId);
+        }
+        return { voiceNoteRecordingChatIds: next };
       }),
 
     setGenerationFailure: (chatId, failure) =>
       set((state) => {
-        const failures = new Map(state.generationFailures);
-        if (failure) failures.set(chatId, failure);
-        else failures.delete(chatId);
-        return { generationFailures: failures };
+        const next = new Map(state.generationFailures);
+        if (failure) {
+          next.set(chatId, failure);
+        } else {
+          next.delete(chatId);
+        }
+        return { generationFailures: next };
       }),
 
-    clearPerChatState: (chatId: string) =>
+    clearPerChatState: (chatId) =>
       set((state) => {
-        const t = new Map(state.perChatTyping);
-        const d = new Map(state.perChatDelayed);
-        const thoughts = new Map(state.thinkingBuffers);
-        t.delete(chatId);
-        d.delete(chatId);
-        thoughts.delete(chatId);
+        const nextTyping = new Map(state.perChatTyping);
+        nextTyping.delete(chatId);
+        const nextDelayed = new Map(state.perChatDelayed);
+        nextDelayed.delete(chatId);
+        const nextThinking = new Map(state.thinkingBuffers);
+        nextThinking.delete(chatId);
         return {
-          perChatTyping: t,
-          perChatDelayed: d,
-          thinkingBuffers: thoughts,
+          perChatTyping: nextTyping,
+          perChatDelayed: nextDelayed,
+          thinkingBuffers: nextThinking,
           ...(state.activeChatId === chatId ? { thinkingBuffer: "" } : {}),
         };
+      }),
+
+    setSwipeIndex: (messageId, index) =>
+      set((state) => {
+        const next = new Map(state.swipeIndex);
+        next.set(messageId, index);
+        return { swipeIndex: next };
       }),
 
     setShouldOpenSettings: (v, chatId) =>
       set((state) => ({
         shouldOpenSettings: v,
-        newChatSetupIntent:
-          v && chatId
+        newChatSetupIntent: v
+          ? chatId
             ? {
                 chatId,
                 openSettings: true,
@@ -564,16 +613,15 @@ export const useChatStore = create<ChatState>()(
                 shortcutMode:
                   state.newChatSetupIntent?.chatId === chatId ? state.newChatSetupIntent.shortcutMode : false,
               }
-            : v
-              ? state.newChatSetupIntent
-              : null,
+            : state.newChatSetupIntent
+          : null,
       })),
 
     setShouldOpenWizard: (v, chatId) =>
       set((state) => ({
         shouldOpenWizard: v,
-        newChatSetupIntent:
-          v && chatId
+        newChatSetupIntent: v
+          ? chatId
             ? {
                 chatId,
                 openSettings:
@@ -582,18 +630,17 @@ export const useChatStore = create<ChatState>()(
                 shortcutMode:
                   state.newChatSetupIntent?.chatId === chatId ? state.newChatSetupIntent.shortcutMode : false,
               }
-            : v
-              ? state.newChatSetupIntent
-              : state.newChatSetupIntent
-                ? { ...state.newChatSetupIntent, openWizard: false }
-                : null,
+            : state.newChatSetupIntent
+          : state.newChatSetupIntent
+            ? { ...state.newChatSetupIntent, openWizard: false }
+            : null,
       })),
 
     setShouldOpenWizardInShortcutMode: (v, chatId) =>
       set((state) => ({
         shouldOpenWizardInShortcutMode: v,
-        newChatSetupIntent:
-          v && chatId
+        newChatSetupIntent: v
+          ? chatId
             ? {
                 chatId,
                 openSettings:
@@ -601,11 +648,10 @@ export const useChatStore = create<ChatState>()(
                 openWizard: state.newChatSetupIntent?.chatId === chatId ? state.newChatSetupIntent.openWizard : true,
                 shortcutMode: true,
               }
-            : v
-              ? state.newChatSetupIntent
-              : state.newChatSetupIntent
-                ? { ...state.newChatSetupIntent, shortcutMode: false }
-                : null,
+            : state.newChatSetupIntent
+          : state.newChatSetupIntent
+            ? { ...state.newChatSetupIntent, shortcutMode: false }
+            : null,
       })),
 
     setNewChatSetupIntent: (intent) => set({ newChatSetupIntent: intent }),
@@ -624,98 +670,124 @@ export const useChatStore = create<ChatState>()(
 
     setPendingNewChatMode: (mode) => set({ pendingNewChatMode: mode }),
 
-    setInputDraft: (chatId: string, text: string) =>
+    setInputDraft: (chatId, text) =>
       set((state) => {
-        const m = new Map(state.inputDrafts);
-        if (text) m.set(chatId, text);
-        else m.delete(chatId);
-        saveDrafts(m);
-        return { inputDrafts: m };
+        const next = new Map(state.inputDrafts);
+        if (text) {
+          next.set(chatId, text);
+        } else {
+          next.delete(chatId);
+        }
+        saveDrafts(next);
+        return { inputDrafts: next };
       }),
-    clearInputDraft: (chatId: string) =>
+
+    clearInputDraft: (chatId) =>
       set((state) => {
         if (!state.inputDrafts.has(chatId)) return state;
-        const m = new Map(state.inputDrafts);
-        m.delete(chatId);
-        saveDrafts(m);
-        return { inputDrafts: m };
+        const next = new Map(state.inputDrafts);
+        next.delete(chatId);
+        saveDrafts(next);
+        return { inputDrafts: next };
       }),
 
     setCurrentInput: (text) => set({ currentInput: text }),
 
-    incrementUnread: (chatId: string) =>
+    incrementUnread: (chatId) =>
       set((state) => {
-        const m = new Map(state.unreadCounts);
-        m.set(chatId, (m.get(chatId) || 0) + 1);
-        return { unreadCounts: m };
+        const next = new Map(state.unreadCounts);
+        next.set(chatId, (next.get(chatId) ?? 0) + 1);
+        return { unreadCounts: next };
       }),
+
+    clearUnread: (chatId) =>
+      set((state) => {
+        const patch: Partial<ChatState> = {};
+        if (state.unreadCounts.has(chatId)) {
+          const nextUnread = new Map(state.unreadCounts);
+          nextUnread.delete(chatId);
+          patch.unreadCounts = nextUnread;
+        }
+        if (state.chatNotifications.has(chatId)) {
+          const nextNotifications = new Map(state.chatNotifications);
+          nextNotifications.delete(chatId);
+          patch.chatNotifications = nextNotifications;
+        }
+        if (state.dismissedNotifications.has(chatId)) {
+          const nextDismissed = new Set(state.dismissedNotifications);
+          nextDismissed.delete(chatId);
+          patch.dismissedNotifications = nextDismissed;
+        }
+        return Object.keys(patch).length > 0 ? patch : state;
+      }),
+
     hydrateUnread: (unread, knownChatIds) =>
       set((state) => {
-        const unreadCounts = new Map(state.unreadCounts);
-        const chatNotifications = new Map(state.chatNotifications);
+        const nextUnread = new Map(state.unreadCounts);
+        const nextNotifications = new Map(state.chatNotifications);
         const serverChatIds = new Set<string>();
-        const known = knownChatIds ? new Set(knownChatIds) : null;
 
         for (const item of unread) {
           if (item.count <= 0 || state.activeChatId === item.chatId) continue;
           serverChatIds.add(item.chatId);
-          unreadCounts.set(item.chatId, item.count);
+          nextUnread.set(item.chatId, item.count);
           if (!state.dismissedNotifications.has(item.chatId)) {
-            chatNotifications.set(item.chatId, {
+            const prev = nextNotifications.get(item.chatId);
+            nextNotifications.set(item.chatId, {
               chatId: item.chatId,
               characterName: item.characterName,
               avatarUrl: item.avatarUrl,
-              avatarCrop: item.avatarCrop ?? null,
+              avatarCrop: item.avatarCrop !== undefined ? item.avatarCrop : (prev?.avatarCrop ?? null),
               count: item.count,
             });
           }
         }
 
-        if (known) {
-          for (const chatId of Array.from(unreadCounts.keys())) {
+        if (knownChatIds) {
+          const known = new Set(knownChatIds);
+          for (const chatId of Array.from(nextUnread.keys())) {
             if (!known.has(chatId) || !serverChatIds.has(chatId)) {
-              unreadCounts.delete(chatId);
+              nextUnread.delete(chatId);
             }
           }
-          for (const chatId of Array.from(chatNotifications.keys())) {
+          for (const chatId of Array.from(nextNotifications.keys())) {
             if (!known.has(chatId) || !serverChatIds.has(chatId)) {
-              chatNotifications.delete(chatId);
+              nextNotifications.delete(chatId);
             }
           }
         }
 
-        return { unreadCounts, chatNotifications };
+        return {
+          unreadCounts: nextUnread,
+          chatNotifications: nextNotifications,
+        };
       }),
-    clearUnread: (chatId: string) =>
-      set((state) => {
-        if (!state.unreadCounts.has(chatId)) return state;
-        const m = new Map(state.unreadCounts);
-        m.delete(chatId);
-        return { unreadCounts: m };
-      }),
+
     addNotification: (chatId, characterName, avatarUrl, avatarCrop) =>
       set((state) => {
-        // Don't add if this chat is currently active or was dismissed
-        if (state.activeChatId === chatId) return state;
-        if (state.dismissedNotifications.has(chatId)) return state;
-        const m = new Map(state.chatNotifications);
-        const existing = m.get(chatId);
-        m.set(chatId, {
+        if (state.activeChatId === chatId || state.dismissedNotifications.has(chatId)) return state;
+        const next = new Map(state.chatNotifications);
+        const prev = next.get(chatId);
+        next.set(chatId, {
           chatId,
           characterName,
           avatarUrl,
-          avatarCrop: avatarCrop ?? existing?.avatarCrop ?? null,
-          count: (existing?.count ?? 0) + 1,
+          avatarCrop: avatarCrop !== undefined ? avatarCrop : (prev?.avatarCrop ?? null),
+          count: (prev?.count ?? 0) + 1,
         });
-        return { chatNotifications: m };
+        return { chatNotifications: next };
       }),
+
     dismissNotification: (chatId) =>
       set((state) => {
-        const m = new Map(state.chatNotifications);
-        m.delete(chatId);
-        const d = new Set(state.dismissedNotifications);
-        d.add(chatId);
-        return { chatNotifications: m, dismissedNotifications: d };
+        const nextNotifications = new Map(state.chatNotifications);
+        nextNotifications.delete(chatId);
+        const nextDismissed = new Set(state.dismissedNotifications);
+        nextDismissed.add(chatId);
+        return {
+          chatNotifications: nextNotifications,
+          dismissedNotifications: nextDismissed,
+        };
       }),
 
     requestGotoMessage: (chatId, messageNumber) =>
@@ -726,61 +798,23 @@ export const useChatStore = create<ChatState>()(
           token: (state.gotoRequest?.token ?? 0) + 1,
         },
       })),
-    clearGotoRequest: () => set({ gotoRequest: null }),
 
-    setSwipeIndex: (messageId: string, index: number) =>
-      set((state) => {
-        const m = new Map(state.swipeIndex);
-        m.set(messageId, index);
-        return { swipeIndex: m };
-      }),
+    clearGotoRequest: () => set({ gotoRequest: null }),
 
     reset: () => {
       for (const controller of get().abortControllers.values()) {
-        controller.abort();
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
       }
-      set({
-        activeChatId: null,
-        activeChat: null,
-        messages: [],
-        isStreaming: false,
-        streamingChatId: null,
-        assistantPhaseByChatId: new Map(),
-        streamBuffer: "",
-        streamBuffers: new Map(),
-        thinkingBuffer: "",
-        thinkingBuffers: new Map(),
-        abortControllers: new Map(),
-        regenerateMessageId: null,
-        regenerateMessageIdByChatId: new Map(),
-        streamingCharacterId: null,
-        streamingCharacterIdByChatId: new Map(),
-        typingCharacterName: null,
-        generationPhaseByChatId: new Map(),
-        generationPhaseStartedAtByChatId: new Map(),
-        delayedCharacterInfo: null,
-        perChatTyping: new Map(),
-        perChatDelayed: new Map(),
-        voiceNoteRecordingChatIds: new Set(),
-        generationFailures: new Map(),
-        swipeIndex: new Map(),
-        shouldOpenSettings: false,
-        shouldOpenWizard: false,
-        shouldOpenWizardInShortcutMode: false,
-        newChatSetupIntent: null,
-        pendingNewChatMode: null,
-        inputDrafts: new Map(),
-        currentInput: "",
-        unreadCounts: new Map(),
-        chatNotifications: new Map(),
-        dismissedNotifications: new Set(),
-        gotoRequest: null,
-      });
-      try {
-        localStorage.removeItem(STORAGE_KEY);
-        localStorage.removeItem(DRAFTS_KEY);
-      } catch (error) {
-        notifyDraftPersistenceFailure("conversation state", "clear", error);
+      set(createEmptyChatFields());
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+          localStorage.removeItem(INPUT_DRAFTS_STORAGE_KEY);
+        } catch (error) {
+          notifyDraftPersistenceFailure("conversation state", "clear", error);
+        }
       }
     },
   })),

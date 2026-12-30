@@ -2,29 +2,32 @@ import { useCallback, useMemo, useRef } from "react";
 import type { PresentCharacter } from "../../../../engine/contracts/types/tracker-state";
 import { makeManualTrackerRowId } from "../../../../engine/shared/tracker-state/tracker-row-ids";
 import { npcAvatarApi } from "../../../../shared/api/avatar-api";
-import { useAgentConfigs, useUpdateAgent, type AgentConfigRow } from "../../../catalog/agents/index";
+import { useAgentConfigs, useUpdateAgent } from "../../../catalog/agents/index";
 import { replaceTrackerListItem } from "../lib/tracker-state-edits";
-import { TRACKER_SECTION_AGENT_TYPES } from "../lib/tracker-state-display";
-import { useTrackerStateStore } from "../stores/world-state.store";
 
-type UseTrackerCharacterAvatarActionsOptions = {
-  chatId: string | null | undefined;
+interface UseTrackerCharacterAvatarActionsOptions {
+  chatId?: string | null;
   characters: PresentCharacter[];
   onUpdateCharacters: (characters: PresentCharacter[]) => void;
   agentConfigLookupEnabled?: boolean;
-};
+}
 
-function parseAgentSettings(settings: unknown): Record<string, unknown> {
-  if (!settings) return {};
-  if (typeof settings === "string") {
+function parseAgentSettings(raw: unknown): Record<string, unknown> {
+  if (typeof raw === "string") {
     try {
-      const parsed = JSON.parse(settings);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { ...(parsed as Record<string, unknown>) };
+      }
+      return {};
     } catch {
       return {};
     }
   }
-  return typeof settings === "object" && !Array.isArray(settings) ? (settings as Record<string, unknown>) : {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return { ...(raw as Record<string, unknown>) };
+  }
+  return {};
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -34,10 +37,12 @@ function readFileAsDataUrl(file: File): Promise<string> {
       if (typeof reader.result === "string") {
         resolve(reader.result);
       } else {
-        reject(new Error("Unable to read avatar image."));
+        reject(new Error("Could not read avatar file as data URL."));
       }
     };
-    reader.onerror = () => reject(reader.error ?? new Error("Unable to read avatar image."));
+    reader.onerror = () => {
+      reject(reader.error ?? new Error("Failed to read avatar file."));
+    };
     reader.readAsDataURL(file);
   });
 }
@@ -48,93 +53,102 @@ export function useTrackerCharacterAvatarActions({
   onUpdateCharacters,
   agentConfigLookupEnabled = true,
 }: UseTrackerCharacterAvatarActionsOptions) {
-  const avatarUploadSerialRef = useRef(0);
-  const avatarUploadTokenByCharacterRef = useRef(new Map<string, number>());
   const { data: agentConfigs } = useAgentConfigs(agentConfigLookupEnabled);
   const updateAgent = useUpdateAgent();
-  const characterTrackerConfig = useMemo(() => {
-    if (!Array.isArray(agentConfigs)) return null;
-    return (
-      (agentConfigs as AgentConfigRow[]).find((agent) => agent.type === TRACKER_SECTION_AGENT_TYPES.characters) ?? null
-    );
-  }, [agentConfigs]);
+
+  const chatIdRef = useRef(chatId ?? null);
+  chatIdRef.current = chatId ?? null;
+  const charactersRef = useRef(characters);
+  charactersRef.current = characters;
+  const onUpdateCharactersRef = useRef(onUpdateCharacters);
+  onUpdateCharactersRef.current = onUpdateCharacters;
+
+  const uploadSeqRef = useRef(0);
+  const uploadTokensRef = useRef(new Map<string, number>());
+
+  const characterTrackerConfig = useMemo(
+    () => agentConfigs?.find((config) => config.type === "character-tracker") ?? null,
+    [agentConfigs],
+  );
+
   const characterTrackerSettings = useMemo(
     () => parseAgentSettings(characterTrackerConfig?.settings),
-    [characterTrackerConfig],
+    [characterTrackerConfig?.settings],
   );
+
   const autoGenerateCharacterAvatars = characterTrackerSettings.autoGenerateAvatars === true;
+  const canToggleAutoGenerateCharacterAvatars = Boolean(characterTrackerConfig);
+  const isUpdatingAutoGenerateCharacterAvatars = updateAgent.isPending;
 
   const toggleAutoGenerateCharacterAvatars = useCallback(() => {
-    if (!characterTrackerConfig) return;
-    const nextSettings = { ...characterTrackerSettings };
-    if (autoGenerateCharacterAvatars) {
-      delete nextSettings.autoGenerateAvatars;
-    } else {
-      nextSettings.autoGenerateAvatars = true;
-    }
-    updateAgent.mutate({ id: characterTrackerConfig.id, settings: nextSettings });
+    if (!characterTrackerConfig || updateAgent.isPending) return;
+    updateAgent.mutate({
+      id: characterTrackerConfig.id,
+      settings: {
+        ...characterTrackerSettings,
+        autoGenerateAvatars: !autoGenerateCharacterAvatars,
+      },
+    });
   }, [autoGenerateCharacterAvatars, characterTrackerConfig, characterTrackerSettings, updateAgent]);
 
-  const uploadCharacterAvatar = useCallback(
-    async (index: number, file: File) => {
-      if (!chatId) return;
+  const uploadCharacterAvatar = useCallback(async (index: number, file: File) => {
+    const targetChatId = chatIdRef.current;
+    if (!targetChatId) return;
 
-      const currentState = useTrackerStateStore.getState().current;
-      const currentCharacters = currentState?.chatId === chatId ? (currentState.presentCharacters ?? []) : characters;
-      const character = currentCharacters[index] ?? characters[index];
-      if (!character) return;
+    const currentCharacters = charactersRef.current;
+    const targetCharacter = currentCharacters[index];
+    if (!targetCharacter) return;
 
-      const existingCharacterId = character.characterId?.trim();
-      const targetCharacterId = existingCharacterId || makeManualTrackerRowId();
-      const uploadCharacter = existingCharacterId ? character : { ...character, characterId: targetCharacterId };
-      const currentCharactersForUpload = existingCharacterId
-        ? currentCharacters
-        : replaceTrackerListItem(currentCharacters, index, uploadCharacter);
-      if (!existingCharacterId) {
-        onUpdateCharacters(currentCharactersForUpload);
+    let targetCharacterId = targetCharacter.characterId?.trim() ?? "";
+    if (!targetCharacterId) {
+      targetCharacterId = makeManualTrackerRowId();
+      const updated = replaceTrackerListItem(currentCharacters, index, {
+        ...targetCharacter,
+        characterId: targetCharacterId,
+      });
+      charactersRef.current = updated;
+      onUpdateCharactersRef.current(updated);
+    }
+
+    const uploadKey = `${targetChatId}:${targetCharacterId}`;
+    const token = ++uploadSeqRef.current;
+    uploadTokensRef.current.set(uploadKey, token);
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      if (uploadTokensRef.current.get(uploadKey) !== token || chatIdRef.current !== targetChatId) {
+        return;
       }
-      const uploadKey = `${chatId}:${targetCharacterId}`;
-      const uploadToken = avatarUploadSerialRef.current + 1;
-      avatarUploadSerialRef.current = uploadToken;
-      avatarUploadTokenByCharacterRef.current.set(uploadKey, uploadToken);
-      const isLatestUpload = () => avatarUploadTokenByCharacterRef.current.get(uploadKey) === uploadToken;
-      const clearUploadToken = () => {
-        if (isLatestUpload()) {
-          avatarUploadTokenByCharacterRef.current.delete(uploadKey);
-        }
-      };
 
-      try {
-        const dataUrl = await readFileAsDataUrl(file);
-        if (!isLatestUpload()) return;
-        const response = await npcAvatarApi.upload(chatId, uploadCharacter.name, dataUrl);
-        if (!isLatestUpload()) return;
-        const latestState = useTrackerStateStore.getState().current;
-        const latestCharacters =
-          latestState?.chatId === chatId ? (latestState.presentCharacters ?? []) : currentCharactersForUpload;
-        const targetIndex = latestCharacters.findIndex((candidate) => candidate.characterId === targetCharacterId);
-        const latestCharacter = latestCharacters[targetIndex];
-        if (!latestCharacter) return;
-
-        onUpdateCharacters(
-          replaceTrackerListItem(latestCharacters, targetIndex, {
-            ...latestCharacter,
-            avatarPath: response.avatarPath,
-          }),
-        );
-      } catch {
-        // Avatar uploads are an optional tracker enhancement; failed uploads leave tracker data unchanged.
-      } finally {
-        clearUploadToken();
+      const uploaded = await npcAvatarApi.upload(targetChatId, targetCharacter.name || "Character", dataUrl);
+      if (uploadTokensRef.current.get(uploadKey) !== token || chatIdRef.current !== targetChatId) {
+        return;
       }
-    },
-    [characters, chatId, onUpdateCharacters],
-  );
+
+      const latestCharacters = charactersRef.current;
+      const latestIndex = latestCharacters.findIndex((character) => character.characterId === targetCharacterId);
+      if (latestIndex === -1) return;
+
+      const latestCharacter = latestCharacters[latestIndex]!;
+      const nextCharacters = replaceTrackerListItem(latestCharacters, latestIndex, {
+        ...latestCharacter,
+        avatarPath: uploaded.avatarPath,
+      });
+      charactersRef.current = nextCharacters;
+      onUpdateCharactersRef.current(nextCharacters);
+    } catch {
+      /* Swallow upload errors cleanly so tracker data remains intact. */
+    } finally {
+      if (uploadTokensRef.current.get(uploadKey) === token) {
+        uploadTokensRef.current.delete(uploadKey);
+      }
+    }
+  }, []);
 
   return {
     autoGenerateCharacterAvatars,
-    canToggleAutoGenerateCharacterAvatars: !!characterTrackerConfig,
-    isUpdatingAutoGenerateCharacterAvatars: updateAgent.isPending,
+    canToggleAutoGenerateCharacterAvatars,
+    isUpdatingAutoGenerateCharacterAvatars,
     toggleAutoGenerateCharacterAvatars,
     uploadCharacterAvatar,
   };

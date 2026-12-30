@@ -1,31 +1,17 @@
-import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, type RefObject } from "react";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import type { MessageWithSwipes, RegenerateOptions } from "../types";
 
-const INTUITIVE_SWIPE_MIN_DISTANCE = 56;
-const INTUITIVE_SWIPE_MAX_VERTICAL_DRIFT = 44;
+const SWIPE_IGNORE_SELECTOR =
+  'input, textarea, select, button, a, [contenteditable="true"], [role="button"], [data-radix-popper-content-wrapper], [data-no-intuitive-swipe]';
+const ARROW_UP_BLOCK_SELECTOR = 'input, select, [contenteditable="true"]';
 
-function shouldIgnoreIntuitiveSwipeTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  return Boolean(
-    target.closest(
-      [
-        "input",
-        "textarea",
-        "select",
-        "button",
-        "a",
-        '[contenteditable="true"]',
-        '[role="button"]',
-        "[data-radix-popper-content-wrapper]",
-        "[data-no-intuitive-swipe]",
-      ].join(", "),
-    ),
-  );
-}
+const TOUCH_SWIPE_MIN_DX_PX = 56;
+const TOUCH_SWIPE_MAX_DY_PX = 44;
+const TOUCH_SWIPE_HORIZONTAL_RATIO = 1.35;
 
-type UseChatTranscriptShortcutsOptions = {
-  activeChatId: string;
+interface UseChatTranscriptShortcutsOptions {
+  activeChatId: string | null;
   blocked: boolean;
   isStreaming: boolean;
   agentProcessing: boolean;
@@ -34,7 +20,28 @@ type UseChatTranscriptShortcutsOptions = {
   touchSurfaceRef?: RefObject<HTMLElement | null>;
   onSetActiveSwipe: (messageId: string, index: number) => void;
   onRegenerate: (messageId: string, options?: RegenerateOptions) => void | Promise<void>;
-};
+}
+
+function shouldIgnoreSwipeTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(target.closest(SWIPE_IGNORE_SELECTOR));
+}
+
+function hasActiveTextSelection(): boolean {
+  const selection = typeof window !== "undefined" ? window.getSelection() : null;
+  return Boolean(selection && selection.toString().trim().length > 0);
+}
+
+function isArrowUpEditTargetAllowed(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof Element)) return true;
+  if (target instanceof HTMLTextAreaElement) {
+    return target.value.length === 0;
+  }
+  if (target instanceof HTMLElement && target.isContentEditable) {
+    return false;
+  }
+  return !target.closest(ARROW_UP_BLOCK_SELECTOR);
+}
 
 export function useChatTranscriptShortcuts({
   activeChatId,
@@ -50,17 +57,22 @@ export function useChatTranscriptShortcuts({
   const intuitiveSwipeNavigation = useUIStore((state) => state.intuitiveSwipeNavigation);
   const intuitiveSwipeRerollLatest = useUIStore((state) => state.intuitiveSwipeRerollLatest);
   const editLastMessageOnArrowUp = useUIStore((state) => state.editLastMessageOnArrowUp);
-  const intuitiveTouchStartRef = useRef<{ x: number; y: number; target: EventTarget | null } | null>(null);
 
   const navigateLatestSwipe = useCallback(
-    (direction: -1 | 1) => {
-      if (!intuitiveSwipeNavigation || blocked) return false;
-      if (!activeChatId || isStreaming || agentProcessing || !latestAssistantMessageForSwipes) return false;
+    (direction: -1 | 1, options?: { allowReroll?: boolean }): boolean => {
+      if (!activeChatId || blocked || isStreaming || agentProcessing || !latestAssistantMessageForSwipes) {
+        return false;
+      }
 
-      const swipeCount = latestAssistantMessageForSwipes.swipeCount ?? 1;
-      const activeIndex = latestAssistantMessageForSwipes.activeSwipeIndex ?? 0;
+      const swipeCount = Math.max(
+        latestAssistantMessageForSwipes.swipeCount ?? 0,
+        latestAssistantMessageForSwipes.swipes?.length ?? 0,
+        latestAssistantMessageForSwipes.swipePreviews?.length ?? 0,
+        1,
+      );
+      const activeIndex = Math.max(0, Math.min(swipeCount - 1, latestAssistantMessageForSwipes.activeSwipeIndex ?? 0));
 
-      if (direction < 0) {
+      if (direction === -1) {
         if (activeIndex <= 0) return false;
         onSetActiveSwipe(latestAssistantMessageForSwipes.id, activeIndex - 1);
         return true;
@@ -71,18 +83,17 @@ export function useChatTranscriptShortcuts({
         return true;
       }
 
-      if (!intuitiveSwipeRerollLatest) return false;
-      void onRegenerate(latestAssistantMessageForSwipes.id, {
-        skipTouchConfirm: true,
-        forCharacterId: latestAssistantMessageForSwipes.characterId ?? null,
-      });
-      return true;
+      if (options?.allowReroll && intuitiveSwipeRerollLatest) {
+        void onRegenerate(latestAssistantMessageForSwipes.id);
+        return true;
+      }
+
+      return false;
     },
     [
       activeChatId,
       agentProcessing,
       blocked,
-      intuitiveSwipeNavigation,
       intuitiveSwipeRerollLatest,
       isStreaming,
       latestAssistantMessageForSwipes,
@@ -91,112 +102,111 @@ export function useChatTranscriptShortcuts({
     ],
   );
 
+  // Keyboard shortcuts: ArrowLeft / ArrowRight swipe navigation, ArrowUp quick-edit last message.
   useEffect(() => {
-    if (!intuitiveSwipeNavigation || blocked) return;
+    if (!activeChatId || blocked) return;
+    if (!intuitiveSwipeNavigation && !editLastMessageOnArrowUp) return;
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-      if (shouldIgnoreIntuitiveSwipeTarget(event.target)) return;
-
-      if (event.repeat && event.key === "ArrowRight" && latestAssistantMessageForSwipes) {
-        const swipeCount = latestAssistantMessageForSwipes.swipeCount ?? 1;
-        const activeIndex = latestAssistantMessageForSwipes.activeSwipeIndex ?? 0;
-        if (activeIndex >= swipeCount - 1) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+        return;
       }
 
-      const handled = navigateLatestSwipe(event.key === "ArrowLeft" ? -1 : 1);
-      if (handled) event.preventDefault();
-    };
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        if (!intuitiveSwipeNavigation) return;
+        if (shouldIgnoreSwipeTarget(event.target) || hasActiveTextSelection()) return;
+
+        const direction: -1 | 1 = event.key === "ArrowLeft" ? -1 : 1;
+        const allowReroll = direction === 1 && !event.repeat;
+        if (navigateLatestSwipe(direction, { allowReroll })) {
+          event.preventDefault();
+        }
+        return;
+      }
+
+      if (event.key === "ArrowUp") {
+        if (!editLastMessageOnArrowUp || event.repeat || isStreaming || agentProcessing || !latestMessageForEdit) {
+          return;
+        }
+        if (!isArrowUpEditTargetAllowed(event.target)) return;
+
+        event.preventDefault();
+        window.dispatchEvent(
+          new CustomEvent("marinara:start-edit-message", {
+            detail: { messageId: latestMessageForEdit.id },
+          }),
+        );
+      }
+    }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [blocked, intuitiveSwipeNavigation, latestAssistantMessageForSwipes, navigateLatestSwipe]);
+  }, [
+    activeChatId,
+    agentProcessing,
+    blocked,
+    editLastMessageOnArrowUp,
+    intuitiveSwipeNavigation,
+    isStreaming,
+    latestMessageForEdit,
+    navigateLatestSwipe,
+  ]);
 
+  // Single-finger horizontal touch swipe on the transcript surface.
   useEffect(() => {
-    if (!editLastMessageOnArrowUp || blocked) return;
+    const surface = touchSurfaceRef?.current;
+    if (!surface || !activeChatId || blocked || !intuitiveSwipeNavigation) return;
 
-    const handleArrowUp = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (event.key !== "ArrowUp") return;
-      if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (!latestMessageForEdit) return;
-      if (isStreaming || agentProcessing) return;
+    let touchStart: { id: number; x: number; y: number } | null = null;
 
-      const target = event.target;
-      if (target instanceof Element) {
-        if (target.tagName === "TEXTAREA") {
-          const textArea = target as HTMLTextAreaElement;
-          if (textArea.value.length > 0) return;
-        } else if (
-          target.tagName === "INPUT" ||
-          target.tagName === "SELECT" ||
-          target.getAttribute("contenteditable") === "true"
-        ) {
-          return;
-        }
-      }
-
-      event.preventDefault();
-      window.dispatchEvent(
-        new CustomEvent("marinara:start-edit-message", {
-          detail: { messageId: latestMessageForEdit.id },
-        }),
-      );
-    };
-
-    window.addEventListener("keydown", handleArrowUp);
-    return () => window.removeEventListener("keydown", handleArrowUp);
-  }, [agentProcessing, blocked, editLastMessageOnArrowUp, isStreaming, latestMessageForEdit]);
-
-  useEffect(() => {
-    if (!intuitiveSwipeNavigation || blocked) return;
-
-    const handleTouchStart = (event: TouchEvent) => {
-      const surface = touchSurfaceRef?.current;
-      const target = event.target;
-      if (
-        event.touches.length !== 1 ||
-        !surface ||
-        !(target instanceof Node) ||
-        !surface.contains(target) ||
-        shouldIgnoreIntuitiveSwipeTarget(target)
-      ) {
-        intuitiveTouchStartRef.current = null;
+    function handleTouchStart(event: TouchEvent) {
+      if (event.touches.length !== 1 || shouldIgnoreSwipeTarget(event.target)) {
+        touchStart = null;
         return;
       }
-      const touch = event.touches.item(0);
+      const touch = event.touches[0];
       if (!touch) return;
-      intuitiveTouchStartRef.current = {
-        x: touch.clientX,
-        y: touch.clientY,
-        target: event.target,
-      };
-    };
+      touchStart = { id: touch.identifier, x: touch.clientX, y: touch.clientY };
+    }
 
-    const handleTouchEnd = (event: TouchEvent) => {
-      const start = intuitiveTouchStartRef.current;
-      intuitiveTouchStartRef.current = null;
-      const touch = event.changedTouches.item(0);
-      if (!start || !touch || shouldIgnoreIntuitiveSwipeTarget(start.target)) return;
+    function handleTouchMove(event: TouchEvent) {
+      if (event.touches.length !== 1) {
+        touchStart = null;
+      }
+    }
+
+    function handleTouchCancel() {
+      touchStart = null;
+    }
+
+    function handleTouchEnd(event: TouchEvent) {
+      const start = touchStart;
+      touchStart = null;
+      if (!start || event.touches.length > 0 || hasActiveTextSelection()) return;
+
+      const touch = Array.from(event.changedTouches).find((item) => item.identifier === start.id);
+      if (!touch) return;
 
       const deltaX = touch.clientX - start.x;
       const deltaY = touch.clientY - start.y;
       const absX = Math.abs(deltaX);
       const absY = Math.abs(deltaY);
-      if (absX < INTUITIVE_SWIPE_MIN_DISTANCE || absY > INTUITIVE_SWIPE_MAX_VERTICAL_DRIFT || absX < absY * 1.35) {
-        return;
-      }
+      if (absX < TOUCH_SWIPE_MIN_DX_PX || absY > TOUCH_SWIPE_MAX_DY_PX) return;
+      if (absX < absY * TOUCH_SWIPE_HORIZONTAL_RATIO) return;
 
-      const handled = navigateLatestSwipe(deltaX < 0 ? 1 : -1);
-      if (handled) event.preventDefault();
-    };
+      navigateLatestSwipe(deltaX < 0 ? 1 : -1, { allowReroll: true });
+    }
 
-    window.addEventListener("touchstart", handleTouchStart, { passive: true });
-    window.addEventListener("touchend", handleTouchEnd, { passive: false });
+    surface.addEventListener("touchstart", handleTouchStart, { passive: true });
+    surface.addEventListener("touchmove", handleTouchMove, { passive: true });
+    surface.addEventListener("touchcancel", handleTouchCancel, { passive: true });
+    surface.addEventListener("touchend", handleTouchEnd, { passive: true });
+
     return () => {
-      window.removeEventListener("touchstart", handleTouchStart);
-      window.removeEventListener("touchend", handleTouchEnd);
+      surface.removeEventListener("touchstart", handleTouchStart);
+      surface.removeEventListener("touchmove", handleTouchMove);
+      surface.removeEventListener("touchcancel", handleTouchCancel);
+      surface.removeEventListener("touchend", handleTouchEnd);
     };
-  }, [blocked, intuitiveSwipeNavigation, navigateLatestSwipe, touchSurfaceRef]);
+  }, [activeChatId, blocked, intuitiveSwipeNavigation, navigateLatestSwipe, touchSurfaceRef]);
 }

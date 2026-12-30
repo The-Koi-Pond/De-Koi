@@ -1,20 +1,36 @@
-// --------------------------------------------------
-// Zustand Store: UI Slice
-// --------------------------------------------------
-import { systemColorScheme } from "../lib/system-color-scheme";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { normalizeQuoteFormat } from "../lib/dialogue-quotes";
-import { normalizeCustomNotificationSound, normalizeNotificationSoundId } from "../lib/notification-sound";
-import { normalizeCustomTextBlipSound } from "../lib/text-blip-sound";
 import {
   createDefaultImageStyleProfileSettings,
   normalizeImageStyleProfileSettings,
 } from "../../engine/generation/image-style-profile-settings";
+import { normalizeQuoteFormat } from "../lib/dialogue-quotes";
+import { normalizeCustomNotificationSound, normalizeNotificationSoundId } from "../lib/notification-sound";
+import { systemColorScheme } from "../lib/system-color-scheme";
+import { normalizeCustomTextBlipSound } from "../lib/text-blip-sound";
 import {
+  APP_LANGUAGE_OPTIONS,
+  clampImageDimension,
+  CLEARED_DETAIL_IDS,
+  closeDetailRouteState,
+  CONVERSATION_MESSAGE_STYLE_OPTIONS,
   DEFAULT_SUMMARY_POPOVER_SETTINGS,
-  RIGHT_PANEL_WIDTH_MAX,
+  getTrackerPanelWidthForProfile,
+  IMAGE_DIMENSION_MAX,
+  IMAGE_DIMENSION_MIN,
+  mobilePanelClosePatch,
+  normalizeConversationMessageStyle,
+  normalizeSummaryPopoverSettings,
+  normalizeTextBlipMode,
+  normalizeTrackerPanelSectionOrder,
+  normalizeTrackerPanelSizeProfile,
+  normalizeTrackerTemperatureUnit,
+  normalizeTrackerThoughtBubbleDisplay,
+  normalizeUserQuickReplyActions,
+  openDetailRouteState,
+  QUICK_REPLY_ICON_IDS,
   RIGHT_PANEL_WIDTH_DEFAULT,
+  RIGHT_PANEL_WIDTH_MAX,
   RIGHT_PANEL_WIDTH_MIN,
   ROLEPLAY_AVATAR_SCALE_MAX,
   ROLEPLAY_AVATAR_SCALE_MIN,
@@ -24,38 +40,29 @@ import {
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
   TRACKER_DATA_PANEL_SECTIONS,
-  CLEARED_DETAIL_IDS,
-  clampImageDimension,
-  closeDetailRouteState,
-  mobilePanelClosePatch,
-  normalizeConversationMessageStyle,
-  normalizeSummaryPopoverSettings,
-  normalizeTextBlipMode,
-  normalizeUserQuickReplyActions,
-  normalizeTrackerPanelSizeProfile,
-  normalizeTrackerPanelSectionOrder,
-  normalizeTrackerTemperatureUnit,
-  normalizeTrackerThoughtBubbleDisplay,
-  openDetailRouteState,
-} from "./ui/model";
-import type {
-  AppLanguage,
-  ConversationMessageStyle,
-  EchoChamberSide,
-  FontSize,
-  HudPosition,
-  ImagePromptFormat,
-  Panel,
-  QuoteFormat,
-  RoleplayAvatarStyle,
-  TextBlipMode,
-  TrackerPanelSizeProfile,
-  TrackerPanelSide,
-  TrackerTemperatureUnit,
-  TrackerThoughtBubbleDisplay,
-  UIState,
-  UserStatus,
-  VisualTheme,
+  TRACKER_PANEL_SIZE_PROFILES,
+  type AppLanguage,
+  type ConversationMessageStyle,
+  type EchoChamberSide,
+  type FontSize,
+  type HudPosition,
+  type ImagePromptFormat,
+  type Panel,
+  type QuickReplyActionScope,
+  type QuickReplyIconId,
+  type QuickReplyModeScope,
+  type QuoteFormat,
+  type RoleplayAvatarStyle,
+  type SummaryPopoverSourceMode,
+  type TrackerDataPanelSection,
+  type TrackerPanelSide,
+  type TrackerPanelSizeProfile,
+  type TrackerTemperatureUnit,
+  type TrackerThoughtBubbleDisplay,
+  type UIState,
+  type UserQuickReplyActionConfig,
+  type UserStatus,
+  type VisualTheme,
 } from "./ui/model";
 import {
   createDebouncedUiStorage,
@@ -68,17 +75,18 @@ import {
 export {
   APP_LANGUAGE_OPTIONS,
   CONVERSATION_MESSAGE_STYLE_OPTIONS,
+  getTrackerPanelWidthForProfile,
   IMAGE_DIMENSION_MAX,
   IMAGE_DIMENSION_MIN,
+  QUICK_REPLY_ICON_IDS,
   RIGHT_PANEL_WIDTH_MAX,
   RIGHT_PANEL_WIDTH_MIN,
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
   TRACKER_DATA_PANEL_SECTIONS,
   TRACKER_PANEL_SIZE_PROFILES,
-  QUICK_REPLY_ICON_IDS,
-  getTrackerPanelWidthForProfile,
-} from "./ui/model";
+};
+
 export type {
   AppLanguage,
   ConversationMessageStyle,
@@ -87,48 +95,66 @@ export type {
   HudPosition,
   ImagePromptFormat,
   Panel,
-  QuoteFormat,
   QuickReplyActionScope,
   QuickReplyIconId,
   QuickReplyModeScope,
+  QuoteFormat,
   RoleplayAvatarStyle,
   SummaryPopoverSourceMode,
   TrackerDataPanelSection,
-  TrackerPanelSizeProfile,
   TrackerPanelSide,
+  TrackerPanelSizeProfile,
   TrackerTemperatureUnit,
   TrackerThoughtBubbleDisplay,
-  UIState,
   UserQuickReplyActionConfig,
   UserStatus,
   VisualTheme,
-} from "./ui/model";
+};
+
+function clampNumber(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+function clampRounded(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function updateEchoChamberState(
+  state: Pick<UIState, "echoChamberDismissedChatIds">,
+  open: boolean,
+  chatId?: string | null,
+): Pick<UIState, "echoChamberOpen" | "echoChamberDismissedChatIds"> {
+  const chatKey = typeof chatId === "string" ? chatId.trim() : "";
+  if (!chatKey) {
+    return { echoChamberOpen: open, echoChamberDismissedChatIds: state.echoChamberDismissedChatIds };
+  }
+  const nextDismissed = { ...state.echoChamberDismissedChatIds };
+  if (open) {
+    delete nextDismissed[chatKey];
+  } else {
+    nextDismissed[chatKey] = true;
+  }
+  return { echoChamberOpen: open, echoChamberDismissedChatIds: nextDismissed };
+}
+
 export const useUIStore = create<UIState>()(
-  persist(
+  persist<UIState, [], [], Partial<UIState>>(
     (set, get) => ({
+      // Layout & panels
       sidebarOpen: true,
       sidebarWidth: SIDEBAR_WIDTH_DEFAULT,
       rightPanelOpen: false,
+      rightPanel: "chat",
       rightPanelWidth: RIGHT_PANEL_WIDTH_DEFAULT,
-      rightPanel: "chat" as Panel,
-      trackerPanelEnabled: true,
-      trackerPanelOpen: false,
-      trackerPanelSide: "right" as TrackerPanelSide,
-      trackerPanelHideHudWidgets: false,
-      trackerPanelUseExpressionSprites: false,
-      trackerPanelThoughtBubbleDisplay: "inline" as TrackerThoughtBubbleDisplay,
-      trackerPanelDockedThoughtsAlwaysVisible: false,
-      trackerPanelSizeProfile: "standard" as TrackerPanelSizeProfile,
-      trackerTemperatureUnit: "celsius" as TrackerTemperatureUnit,
-      trackerPanelCollapsedSections: {},
-      trackerPanelSectionOrder: [...TRACKER_DATA_PANEL_SECTIONS],
       settingsTab: "general",
       pendingSettingsDestination: null,
+      centerCompact: false,
+      mobileChatToolsOpen: false,
+
+      // Modals & full-page detail routes
       modal: null,
-      theme: systemColorScheme(),
-      followSystemTheme: true,
-      chatBackground: null,
-      chatBackgroundBlur: 0,
       characterDetailId: null,
       characterDetailDestination: null,
       lorebookDetailId: null,
@@ -139,22 +165,73 @@ export const useUIStore = create<UIState>()(
       toolDetailId: null,
       personaDetailId: null,
       regexDetailId: null,
-      botBrowserOpen: false,
       characterLibraryOpen: false,
+      botBrowserOpen: false,
       editorDirty: false,
       mobileDetailOriginPanel: null,
 
-      // Settings defaults
-      fontSize: 17 as FontSize,
-      language: "en" as AppLanguage,
-      chatFontSize: 16,
+      // Appearance & typography
+      theme: systemColorScheme(),
+      followSystemTheme: true,
+      visualTheme: "default",
+      language: "en",
+      fontSize: 17,
       fontFamily: "",
+      chatFontSize: 16,
+      chatFontColor: "",
+      chatFontOpacity: 90,
+      narrationOpacity: 80,
+      textStrokeWidth: 0.5,
+      textStrokeColor: "#000000",
+      convoGradient: {
+        dark: { from: "#0a0a0e", to: "#1c2133" },
+        light: { from: "#f2eff7", to: "#eae6f0" },
+      },
+      chatBackground: null,
+      chatBackgroundBlur: 0,
+
+      // Chat behavior & presentation
       enableStreaming: true,
-      debugMode: false,
       streamingSpeed: 50,
+      enterToSendRP: false,
+      enterToSendConvo: true,
+      confirmBeforeDelete: true,
+      messagesPerPage: 20,
+      messageGrouping: true,
+      conversationMessageStyle: "classic",
+      showTimestamps: true,
+      showModelName: false,
+      showTokenUsage: false,
+      showMessageNumbers: false,
+      showMemoryRecallIndicators: true,
+      automaticMemoryCaptureNotifications: true,
+      quoteFormat: "straight",
+      trimIncompleteModelOutput: false,
+      speechToTextEnabled: false,
+      intuitiveSwipeNavigation: false,
+      intuitiveSwipeRerollLatest: false,
+      editLastMessageOnArrowUp: false,
+      editMessagesOnDoubleClick: true,
+      guideGenerations: false,
+      scheduleGenerationPreferences: "",
+      customConversationPrompt: null,
+
+      // Quick replies & impersonate
+      showQuickRepliesMenu: true,
+      showQuickReplyPostOnly: true,
+      showQuickReplyGuide: true,
+      showQuickReplyImpersonate: true,
+      userQuickReplyActions: [],
+      impersonatePromptTemplate: "",
+      impersonateCyoaChoices: false,
+      impersonatePresetId: null,
+      impersonateConnectionId: null,
+      impersonateBlockAgents: true,
+
+      // Image generation settings
       reviewImagePromptsBeforeSend: false,
       imagePromptIncludeAppearances: true,
-      imagePromptFormat: "descriptive" as ImagePromptFormat,
+      imagePromptFormat: "descriptive",
       imageStyleProfiles: createDefaultImageStyleProfileSettings(),
       imageBackgroundWidth: 1280,
       imageBackgroundHeight: 720,
@@ -163,61 +240,60 @@ export const useUIStore = create<UIState>()(
       imageSelfieWidth: 896,
       imageSelfieHeight: 1152,
 
-      messageGrouping: true,
-      conversationMessageStyle: "classic" as ConversationMessageStyle,
-      showTimestamps: true,
-      showMemoryRecallIndicators: true,
-      showModelName: false,
-      showTokenUsage: false,
-      showMessageNumbers: false,
-      guideGenerations: false,
-      showQuickRepliesMenu: false,
-      showQuickReplyPostOnly: true,
-      showQuickReplyGuide: true,
-      showQuickReplyImpersonate: true,
-      userQuickReplyActions: [],
-      confirmBeforeDelete: true,
-      messagesPerPage: 20,
-      quoteFormat: "straight" as QuoteFormat,
-      trimIncompleteModelOutput: false,
-      speechToTextEnabled: false,
-      musicPlayerEnabled: false,
-      remoteRuntimeUrl: "",
-      musicPlayerMobileWidgetCollapsed: false,
-      musicPlayerMobileWidgetPosition: { x: 16, y: 96 },
-      intuitiveSwipeNavigation: false,
-      intuitiveSwipeRerollLatest: false,
-      editLastMessageOnArrowUp: true,
-      editMessagesOnDoubleClick: true,
-      summaryPopoverSettings: DEFAULT_SUMMARY_POPOVER_SETTINGS,
-      narrationFontColor: "",
-      narrationOpacity: 80,
-      chatFontColor: "",
-      chatFontOpacity: 90,
-      roleplayAvatarStyle: "circles" as RoleplayAvatarStyle,
+      // Roleplay visuals & sound
+      roleplayAvatarStyle: "circles",
       roleplayAvatarScale: 1,
       roleplaySpriteScale: 1,
-      textStrokeWidth: 0.5,
-      textStrokeColor: "#000000",
-      visualTheme: "default" as VisualTheme,
-      convoGradient: {
-        dark: { from: "#0a0a0e", to: "#1c2133" },
-        light: { from: "#f2eff7", to: "#eae6f0" },
-      },
-      convoNotificationSound: true,
-      rpNotificationSound: true,
-      notificationSound: "frog",
-      customNotificationSound: null,
-      textBlipMode: "off" as TextBlipMode,
-      customTextBlipSound: null,
-      conversationBrowserNotifications: false,
-      automaticMemoryCaptureNotifications: true,
-      customConversationPrompt: null,
-      scheduleGenerationPreferences: "",
-      enterToSendRP: false,
-      enterToSendConvo: true,
       weatherEffects: true,
       roleplaySceneSound: false,
+      sceneAmbientVolume: 0.35,
+      sceneEffectsVolume: 0.6,
+
+      // Tracker panel
+      trackerPanelEnabled: true,
+      trackerPanelOpen: false,
+      trackerPanelSide: "right",
+      trackerPanelSizeProfile: "standard",
+      trackerPanelHideHudWidgets: false,
+      trackerPanelUseExpressionSprites: true,
+      trackerPanelThoughtBubbleDisplay: "inline",
+      trackerPanelDockedThoughtsAlwaysVisible: false,
+      trackerTemperatureUnit: "celsius",
+      trackerPanelCollapsedSections: {},
+      trackerPanelSectionOrder: [...TRACKER_DATA_PANEL_SECTIONS],
+
+      // Echo chamber
+      echoChamberOpen: false,
+      echoChamberSide: "bottom-right",
+      echoChamberDismissedChatIds: {},
+
+      // Music player widget
+      musicPlayerMobileWidgetCollapsed: false,
+      musicPlayerMobileWidgetPosition: { x: 16, y: 96 },
+
+      // Notifications & sounds
+      convoNotificationSound: true,
+      rpNotificationSound: false,
+      notificationSound: "frog",
+      customNotificationSound: null,
+      textBlipMode: "off",
+      customTextBlipSound: null,
+      conversationBrowserNotifications: false,
+
+      // Summary popover
+      summaryPopoverSettings: { ...DEFAULT_SUMMARY_POPOVER_SETTINGS },
+
+      // User presence & misc
+      userStatus: "active",
+      userStatusManual: "active",
+      userActivity: "",
+      debugMode: false,
+      hasCompletedOnboarding: false,
+      onboardingTourOpen: false,
+      linkApiBannerDismissed: false,
+      remoteRuntimeUrl: "",
+
+      // Trance preferences
       tranceViewMode: "progressive",
       tranceBackdrop: "drift",
       tranceVoice: "off",
@@ -225,141 +301,41 @@ export const useUIStore = create<UIState>()(
       tranceButtonWords: "quiet",
       tranceAmbience: "auto",
       tranceAmbienceVolume: 0.5,
-      sceneAmbientVolume: 0.35,
-      sceneEffectsVolume: 0.6,
-      hudPosition: "top" as HudPosition,
-      hasCompletedOnboarding: false,
-      onboardingTourOpen: false,
-      linkApiBannerDismissed: false,
-      echoChamberOpen: false,
-      echoChamberSide: "bottom-right" as EchoChamberSide,
-      echoChamberDismissedChatIds: {},
-      userStatusManual: "active" as const,
-      userStatus: "active" as UserStatus,
-      userActivity: "",
-      centerCompact: false,
-      mobileChatToolsOpen: false,
 
-      // Impersonate settings defaults
-      impersonatePromptTemplate: "",
-      impersonateShowQuickButton: false,
-      impersonateCyoaChoices: false,
-      impersonatePresetId: null,
-      impersonateConnectionId: null,
-      impersonateBlockAgents: false,
-
-      toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+      // Actions — layout & panels
+      toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
       setSidebarOpen: (open) => set({ sidebarOpen: open }),
       setSidebarWidth: (width) =>
-        set({ sidebarWidth: Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, width)) }),
+        set({ sidebarWidth: clampRounded(width, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_DEFAULT) }),
       setRightPanelWidth: (width) =>
-        set({ rightPanelWidth: Math.max(RIGHT_PANEL_WIDTH_MIN, Math.min(RIGHT_PANEL_WIDTH_MAX, width)) }),
-      toggleTrackerPanel: () =>
-        set((s) => ({
-          trackerPanelOpen: s.trackerPanelEnabled ? !s.trackerPanelOpen : false,
-        })),
-      setTrackerPanelEnabled: (enabled) =>
         set({
-          trackerPanelEnabled: enabled,
-          trackerPanelOpen: enabled ? get().trackerPanelOpen : false,
+          rightPanelWidth: clampRounded(width, RIGHT_PANEL_WIDTH_MIN, RIGHT_PANEL_WIDTH_MAX, RIGHT_PANEL_WIDTH_DEFAULT),
         }),
-      setTrackerPanelOpen: (open) =>
-        set((s) => ({
-          trackerPanelOpen: s.trackerPanelEnabled ? open : false,
-        })),
-      setTrackerPanelSide: (side) => set({ trackerPanelSide: side }),
-      setTrackerPanelHideHudWidgets: (hidden) => set({ trackerPanelHideHudWidgets: hidden }),
-      setTrackerPanelUseExpressionSprites: (enabled) => set({ trackerPanelUseExpressionSprites: enabled }),
-      setTrackerPanelThoughtBubbleDisplay: (display) =>
-        set({ trackerPanelThoughtBubbleDisplay: normalizeTrackerThoughtBubbleDisplay(display) }),
-      setTrackerPanelDockedThoughtsAlwaysVisible: (visible) =>
-        set({ trackerPanelDockedThoughtsAlwaysVisible: visible }),
-      setTrackerPanelSizeProfile: (profile) =>
-        set({ trackerPanelSizeProfile: normalizeTrackerPanelSizeProfile(profile) }),
-      setTrackerTemperatureUnit: (unit) => set({ trackerTemperatureUnit: normalizeTrackerTemperatureUnit(unit) }),
-      setTrackerPanelSectionOrder: (order) =>
-        set({ trackerPanelSectionOrder: normalizeTrackerPanelSectionOrder(order) }),
-      setTrackerPanelSectionCollapsed: (section, collapsed) =>
-        set((s) => {
-          const next = { ...s.trackerPanelCollapsedSections };
-          if (collapsed) {
-            next[section] = true;
-          } else {
-            delete next[section];
-          }
-          return { trackerPanelCollapsedSections: next };
-        }),
-      toggleTrackerPanelSectionCollapsed: (section) =>
-        set((s) => {
-          const next = { ...s.trackerPanelCollapsedSections };
-          if (next[section]) {
-            delete next[section];
-          } else {
-            next[section] = true;
-          }
-          return { trackerPanelCollapsedSections: next };
-        }),
-
-      openRightPanel: (panel) => set({ rightPanelOpen: true, rightPanel: panel }),
+      openRightPanel: (panel) => set({ rightPanel: panel, rightPanelOpen: true }),
       closeRightPanel: () => set({ rightPanelOpen: false }),
-      toggleRightPanel: (panel) =>
-        set((s) =>
-          s.rightPanelOpen && s.rightPanel === panel
-            ? { rightPanelOpen: false }
-            : { rightPanelOpen: true, rightPanel: panel },
-        ),
-
       setSettingsTab: (tab) => set({ settingsTab: tab }),
       setPendingSettingsDestination: (destination) => set({ pendingSettingsDestination: destination }),
+      setCenterCompact: (compact) => set({ centerCompact: compact }),
+      setMobileChatToolsOpen: (open) => set({ mobileChatToolsOpen: open }),
+
+      // Actions — modals & detail routes
       openModal: (type, props) => set({ modal: { type, props } }),
       closeModal: () => set({ modal: null }),
-      setTheme: (theme) => set({ theme }),
-      setFollowSystemTheme: (follow) => set({ followSystemTheme: follow }),
-      setChatBackground: (url) => set({ chatBackground: url }),
-      setChatBackgroundBlur: (v) =>
-        set({ chatBackgroundBlur: Math.max(0, Math.min(24, Math.round(Number.isFinite(v) ? v : 0))) }),
       openCharacterDetail: (id, destination) =>
-        set((s) => ({
-          ...openDetailRouteState(s, { characterDetailId: id }),
-          characterDetailDestination: destination ?? null,
-        })),
-      clearCharacterDetailDestination: () => set({ characterDetailDestination: null }),
-      closeCharacterDetail: () =>
-        set((s) => ({
-          ...closeDetailRouteState(s, { characterDetailId: null }),
-          characterDetailDestination: null,
-        })),
-      openLorebookDetail: (id) =>
-        set((s) =>
-          openDetailRouteState(s, { lorebookDetailId: id, lorebookEntryDetailId: null, characterLibraryOpen: false }),
-        ),
-      openLorebookEntryDetail: (lorebookId, entryId) =>
-        set((s) =>
-          openDetailRouteState(s, {
-            lorebookDetailId: lorebookId,
-            lorebookEntryDetailId: entryId,
-            characterLibraryOpen: false,
+        set((state) =>
+          openDetailRouteState(state, {
+            characterDetailId: id,
+            characterDetailDestination: destination ?? null,
           }),
         ),
-      clearLorebookEntryDetail: () => set({ lorebookEntryDetailId: null }),
-      closeLorebookDetail: () =>
-        set((s) => closeDetailRouteState(s, { lorebookDetailId: null, lorebookEntryDetailId: null })),
-      openPresetDetail: (id) =>
-        set((s) => openDetailRouteState(s, { presetDetailId: id, characterLibraryOpen: false })),
-      closePresetDetail: () => set((s) => closeDetailRouteState(s, { presetDetailId: null })),
-      openConnectionDetail: (id) =>
-        set((s) => openDetailRouteState(s, { connectionDetailId: id, characterLibraryOpen: false })),
-      closeConnectionDetail: () => set((s) => closeDetailRouteState(s, { connectionDetailId: null })),
-      openAgentDetail: (agentType) =>
-        set((s) => openDetailRouteState(s, { agentDetailId: agentType, characterLibraryOpen: false })),
-      closeAgentDetail: () => set((s) => closeDetailRouteState(s, { agentDetailId: null })),
-      openToolDetail: (id) => set((s) => openDetailRouteState(s, { toolDetailId: id, characterLibraryOpen: false })),
-      closeToolDetail: () => set((s) => closeDetailRouteState(s, { toolDetailId: null })),
-      openPersonaDetail: (id) =>
-        set((s) => openDetailRouteState(s, { personaDetailId: id, characterLibraryOpen: false })),
-      closePersonaDetail: () => set((s) => closeDetailRouteState(s, { personaDetailId: null })),
-      openRegexDetail: (id) => set((s) => openDetailRouteState(s, { regexDetailId: id, characterLibraryOpen: false })),
-      closeRegexDetail: () => set((s) => closeDetailRouteState(s, { regexDetailId: null })),
+      closeCharacterDetail: () =>
+        set((state) =>
+          closeDetailRouteState(state, {
+            characterDetailId: null,
+            characterDetailDestination: null,
+          }),
+        ),
+      clearCharacterDetailDestination: () => set({ characterDetailDestination: null }),
       openCharacterLibrary: () =>
         set({
           ...CLEARED_DETAIL_IDS,
@@ -368,7 +344,7 @@ export const useUIStore = create<UIState>()(
           editorDirty: false,
           rightPanelOpen: false,
         }),
-      closeCharacterLibrary: () => set({ characterLibraryOpen: false }),
+      closeCharacterLibrary: () => set((state) => closeDetailRouteState(state, { characterLibraryOpen: false })),
       openBotBrowser: () =>
         set({
           ...CLEARED_DETAIL_IDS,
@@ -376,11 +352,30 @@ export const useUIStore = create<UIState>()(
           characterLibraryOpen: false,
           ...mobilePanelClosePatch(),
         }),
-      closeBotBrowser: () => set({ botBrowserOpen: false }),
-
+      closeBotBrowser: () => set((state) => closeDetailRouteState(state, { botBrowserOpen: false })),
+      openLorebookDetail: (id) =>
+        set((state) => openDetailRouteState(state, { lorebookDetailId: id, lorebookEntryDetailId: null })),
+      openLorebookEntryDetail: (lorebookId, entryId) =>
+        set((state) => openDetailRouteState(state, { lorebookDetailId: lorebookId, lorebookEntryDetailId: entryId })),
+      clearLorebookEntryDetail: () => set({ lorebookEntryDetailId: null }),
+      closeLorebookDetail: () =>
+        set((state) => closeDetailRouteState(state, { lorebookDetailId: null, lorebookEntryDetailId: null })),
+      openPresetDetail: (id) => set((state) => openDetailRouteState(state, { presetDetailId: id })),
+      closePresetDetail: () => set((state) => closeDetailRouteState(state, { presetDetailId: null })),
+      openConnectionDetail: (id) => set((state) => openDetailRouteState(state, { connectionDetailId: id })),
+      closeConnectionDetail: () => set((state) => closeDetailRouteState(state, { connectionDetailId: null })),
+      openAgentDetail: (id) => set((state) => openDetailRouteState(state, { agentDetailId: id })),
+      closeAgentDetail: () => set((state) => closeDetailRouteState(state, { agentDetailId: null })),
+      openToolDetail: (id) => set((state) => openDetailRouteState(state, { toolDetailId: id })),
+      closeToolDetail: () => set((state) => closeDetailRouteState(state, { toolDetailId: null })),
+      openPersonaDetail: (id) => set((state) => openDetailRouteState(state, { personaDetailId: id })),
+      closePersonaDetail: () => set((state) => closeDetailRouteState(state, { personaDetailId: null })),
+      openRegexDetail: (id) => set((state) => openDetailRouteState(state, { regexDetailId: id })),
+      closeRegexDetail: () => set((state) => closeDetailRouteState(state, { regexDetailId: null })),
+      setEditorDirty: (dirty) => set({ editorDirty: dirty }),
       hasAnyDetailOpen: () => {
         const s = get();
-        return !!(
+        return Boolean(
           s.characterDetailId ||
           s.lorebookDetailId ||
           s.lorebookEntryDetailId ||
@@ -391,39 +386,81 @@ export const useUIStore = create<UIState>()(
           s.personaDetailId ||
           s.regexDetailId ||
           s.characterLibraryOpen ||
-          s.botBrowserOpen
+          s.botBrowserOpen,
         );
       },
-      closeAllDetails: () =>
-        set({
-          characterDetailId: null,
-          lorebookDetailId: null,
-          lorebookEntryDetailId: null,
-          presetDetailId: null,
-          connectionDetailId: null,
-          agentDetailId: null,
-          toolDetailId: null,
-          personaDetailId: null,
-          regexDetailId: null,
-          characterLibraryOpen: false,
-          botBrowserOpen: false,
-          editorDirty: false,
-          mobileDetailOriginPanel: null,
-        }),
-      setEditorDirty: (dirty) => set({ editorDirty: dirty }),
+      closeAllDetails: () => set({ ...CLEARED_DETAIL_IDS, editorDirty: false, mobileDetailOriginPanel: null }),
 
-      // Settings actions
-      setFontSize: (size) => set({ fontSize: size }),
+      // Actions — appearance & typography
+      setTheme: (theme) => set({ theme }),
+      setFollowSystemTheme: (follow) => set({ followSystemTheme: follow }),
+      setVisualTheme: (visualTheme) => set({ visualTheme }),
       setLanguage: (language) => set({ language }),
+      setFontSize: (fontSize) => set({ fontSize }),
+      setFontFamily: (fontFamily) => set({ fontFamily }),
       setChatFontSize: (size) => set({ chatFontSize: size }),
-      setFontFamily: (family) => set({ fontFamily: family }),
-      setEnableStreaming: (v) => set({ enableStreaming: v }),
-      setDebugMode: (v) => set({ debugMode: v }),
-      setStreamingSpeed: (v) => set({ streamingSpeed: Math.max(1, Math.min(100, v)) }),
-      setReviewImagePromptsBeforeSend: (v) => set({ reviewImagePromptsBeforeSend: v }),
-      setImagePromptIncludeAppearances: (v) => set({ imagePromptIncludeAppearances: v }),
+      setChatFontColor: (color) => set({ chatFontColor: color }),
+      setChatFontOpacity: (opacity) => set({ chatFontOpacity: clampRounded(opacity, 0, 100, 90) }),
+      setNarrationOpacity: (opacity) => set({ narrationOpacity: clampRounded(opacity, 0, 100, 80) }),
+      setTextStrokeWidth: (width) => set({ textStrokeWidth: clampNumber(width, 0, 5, 0.5) }),
+      setTextStrokeColor: (color) => set({ textStrokeColor: color }),
+      setConvoGradientField: (scheme, field, value) =>
+        set((state) => ({
+          convoGradient: {
+            ...state.convoGradient,
+            [scheme]: {
+              ...state.convoGradient[scheme],
+              [field]: value,
+            },
+          },
+        })),
+      setChatBackground: (url) => set({ chatBackground: url }),
+      setChatBackgroundBlur: (blur) => set({ chatBackgroundBlur: clampRounded(blur, 0, 24, 0) }),
+
+      // Actions — chat behavior & presentation
+      setEnableStreaming: (enabled) => set({ enableStreaming: enabled }),
+      setStreamingSpeed: (speed) => set({ streamingSpeed: clampRounded(speed, 1, 100, 50) }),
+      setEnterToSendRP: (enabled) => set({ enterToSendRP: enabled }),
+      setEnterToSendConvo: (enabled) => set({ enterToSendConvo: enabled }),
+      setConfirmBeforeDelete: (enabled) => set({ confirmBeforeDelete: enabled }),
+      setMessagesPerPage: (count) => set({ messagesPerPage: count }),
+      setMessageGrouping: (enabled) => set({ messageGrouping: enabled }),
+      setConversationMessageStyle: (style) =>
+        set({ conversationMessageStyle: normalizeConversationMessageStyle(style) }),
+      setShowTimestamps: (show) => set({ showTimestamps: show }),
+      setShowModelName: (show) => set({ showModelName: show }),
+      setShowTokenUsage: (show) => set({ showTokenUsage: show }),
+      setShowMessageNumbers: (show) => set({ showMessageNumbers: show }),
+      setShowMemoryRecallIndicators: (show) => set({ showMemoryRecallIndicators: show }),
+      setAutomaticMemoryCaptureNotifications: (enabled) => set({ automaticMemoryCaptureNotifications: enabled }),
+      setQuoteFormat: (format) => set({ quoteFormat: normalizeQuoteFormat(format) }),
+      setTrimIncompleteModelOutput: (enabled) => set({ trimIncompleteModelOutput: enabled }),
+      setSpeechToTextEnabled: (enabled) => set({ speechToTextEnabled: enabled }),
+      setIntuitiveSwipeNavigation: (enabled) => set({ intuitiveSwipeNavigation: enabled }),
+      setIntuitiveSwipeRerollLatest: (enabled) => set({ intuitiveSwipeRerollLatest: enabled }),
+      setEditLastMessageOnArrowUp: (enabled) => set({ editLastMessageOnArrowUp: enabled }),
+      setEditMessagesOnDoubleClick: (enabled) => set({ editMessagesOnDoubleClick: enabled }),
+      setGuideGenerations: (enabled) => set({ guideGenerations: enabled }),
+      setScheduleGenerationPreferences: (preferences) => set({ scheduleGenerationPreferences: preferences }),
+      setCustomConversationPrompt: (prompt) => set({ customConversationPrompt: prompt }),
+
+      // Actions — quick replies & impersonate
+      setShowQuickRepliesMenu: (show) => set({ showQuickRepliesMenu: show }),
+      setShowQuickReplyPostOnly: (show) => set({ showQuickReplyPostOnly: show }),
+      setShowQuickReplyGuide: (show) => set({ showQuickReplyGuide: show }),
+      setShowQuickReplyImpersonate: (show) => set({ showQuickReplyImpersonate: show }),
+      setUserQuickReplyActions: (actions) => set({ userQuickReplyActions: normalizeUserQuickReplyActions(actions) }),
+      setImpersonatePromptTemplate: (template) => set({ impersonatePromptTemplate: template }),
+      setImpersonateCyoaChoices: (enabled) => set({ impersonateCyoaChoices: enabled }),
+      setImpersonatePresetId: (presetId) => set({ impersonatePresetId: presetId }),
+      setImpersonateConnectionId: (connectionId) => set({ impersonateConnectionId: connectionId }),
+      setImpersonateBlockAgents: (block) => set({ impersonateBlockAgents: block }),
+
+      // Actions — image generation
+      setReviewImagePromptsBeforeSend: (review) => set({ reviewImagePromptsBeforeSend: review }),
+      setImagePromptIncludeAppearances: (include) => set({ imagePromptIncludeAppearances: include }),
       setImagePromptFormat: (format) => set({ imagePromptFormat: format }),
-      setImageStyleProfiles: (settings) => set({ imageStyleProfiles: normalizeImageStyleProfileSettings(settings) }),
+      setImageStyleProfiles: (profiles) => set({ imageStyleProfiles: normalizeImageStyleProfileSettings(profiles) }),
       setImageStyleProfileId: (profileId) =>
         set((state) => ({
           imageStyleProfiles: normalizeImageStyleProfileSettings({
@@ -447,27 +484,61 @@ export const useUIStore = create<UIState>()(
           imageSelfieHeight: clampImageDimension(height),
         }),
 
-      setMessageGrouping: (v) => set({ messageGrouping: v }),
-      setConversationMessageStyle: (v) => set({ conversationMessageStyle: normalizeConversationMessageStyle(v) }),
-      setShowTimestamps: (v) => set({ showTimestamps: v }),
-      setShowMemoryRecallIndicators: (v) => set({ showMemoryRecallIndicators: v }),
-      setShowModelName: (v) => set({ showModelName: v }),
-      setShowTokenUsage: (v) => set({ showTokenUsage: v }),
-      setShowMessageNumbers: (v) => set({ showMessageNumbers: v }),
-      setGuideGenerations: (v) => set({ guideGenerations: v }),
-      setShowQuickRepliesMenu: (v) => set({ showQuickRepliesMenu: v }),
-      setShowQuickReplyPostOnly: (v) => set({ showQuickReplyPostOnly: v }),
-      setShowQuickReplyGuide: (v) => set({ showQuickReplyGuide: v }),
-      setShowQuickReplyImpersonate: (v) => set({ showQuickReplyImpersonate: v }),
-      setUserQuickReplyActions: (actions) => set({ userQuickReplyActions: normalizeUserQuickReplyActions(actions) }),
-      setConfirmBeforeDelete: (v) => set({ confirmBeforeDelete: v }),
-      setMessagesPerPage: (n) => set({ messagesPerPage: n }),
-      setQuoteFormat: (v) => set({ quoteFormat: normalizeQuoteFormat(v) }),
-      setTrimIncompleteModelOutput: (v) => set({ trimIncompleteModelOutput: v }),
-      setSpeechToTextEnabled: (v) => set({ speechToTextEnabled: v }),
-      setMusicPlayerEnabled: (v) => set({ musicPlayerEnabled: v }),
-      setRemoteRuntimeUrl: (v) => set({ remoteRuntimeUrl: v.trim() }),
-      setMusicPlayerMobileWidgetCollapsed: (v) => set({ musicPlayerMobileWidgetCollapsed: v }),
+      // Actions — roleplay visuals & sound
+      setRoleplayAvatarStyle: (style) => set({ roleplayAvatarStyle: style }),
+      setRoleplayAvatarScale: (scale) =>
+        set({ roleplayAvatarScale: clampNumber(scale, ROLEPLAY_AVATAR_SCALE_MIN, ROLEPLAY_AVATAR_SCALE_MAX, 1) }),
+      setRoleplaySpriteScale: (scale) =>
+        set({ roleplaySpriteScale: clampNumber(scale, ROLEPLAY_SPRITE_SCALE_MIN, ROLEPLAY_SPRITE_SCALE_MAX, 1) }),
+      setWeatherEffects: (enabled) => set({ weatherEffects: enabled }),
+      setRoleplaySceneSound: (enabled) => set({ roleplaySceneSound: enabled }),
+      setSceneAmbientVolume: (volume) => set({ sceneAmbientVolume: clampNumber(volume, 0, 1, 0.35) }),
+      setSceneEffectsVolume: (volume) => set({ sceneEffectsVolume: clampNumber(volume, 0, 1, 0.6) }),
+
+      // Actions — tracker panel
+      setTrackerPanelEnabled: (enabled) =>
+        set((state) => ({
+          trackerPanelEnabled: enabled,
+          trackerPanelOpen: enabled ? state.trackerPanelOpen : false,
+        })),
+      setTrackerPanelOpen: (open) =>
+        set((state) => ({
+          trackerPanelOpen: state.trackerPanelEnabled ? open : false,
+        })),
+      toggleTrackerPanel: () =>
+        set((state) => ({
+          trackerPanelOpen: state.trackerPanelEnabled ? !state.trackerPanelOpen : false,
+        })),
+      setTrackerPanelSide: (side) => set({ trackerPanelSide: side }),
+      setTrackerPanelSizeProfile: (profile) =>
+        set({ trackerPanelSizeProfile: normalizeTrackerPanelSizeProfile(profile) }),
+      setTrackerPanelHideHudWidgets: (hidden) => set({ trackerPanelHideHudWidgets: hidden }),
+      setTrackerPanelUseExpressionSprites: (enabled) => set({ trackerPanelUseExpressionSprites: enabled }),
+      setTrackerPanelThoughtBubbleDisplay: (display) =>
+        set({ trackerPanelThoughtBubbleDisplay: normalizeTrackerThoughtBubbleDisplay(display) }),
+      setTrackerPanelDockedThoughtsAlwaysVisible: (visible) =>
+        set({ trackerPanelDockedThoughtsAlwaysVisible: visible }),
+      setTrackerTemperatureUnit: (unit) => set({ trackerTemperatureUnit: normalizeTrackerTemperatureUnit(unit) }),
+      toggleTrackerPanelSectionCollapsed: (section) =>
+        set((state) => {
+          const next = { ...state.trackerPanelCollapsedSections };
+          if (next[section]) {
+            delete next[section];
+          } else {
+            next[section] = true;
+          }
+          return { trackerPanelCollapsedSections: next };
+        }),
+      setTrackerPanelSectionOrder: (order) =>
+        set({ trackerPanelSectionOrder: normalizeTrackerPanelSectionOrder(order) }),
+
+      // Actions — echo chamber
+      setEchoChamberOpen: (open, chatId) => set((state) => updateEchoChamberState(state, open, chatId)),
+      toggleEchoChamber: (chatId) => set((state) => updateEchoChamberState(state, !state.echoChamberOpen, chatId)),
+      setEchoChamberSide: (side) => set({ echoChamberSide: side }),
+
+      // Actions — music player widget
+      setMusicPlayerMobileWidgetCollapsed: (collapsed) => set({ musicPlayerMobileWidgetCollapsed: collapsed }),
       setMusicPlayerMobileWidgetPosition: (position) =>
         set({
           musicPlayerMobileWidgetPosition: {
@@ -475,107 +546,55 @@ export const useUIStore = create<UIState>()(
             y: Number.isFinite(position.y) ? Math.max(8, Math.round(position.y)) : 96,
           },
         }),
-      setIntuitiveSwipeNavigation: (v) => set({ intuitiveSwipeNavigation: v }),
-      setIntuitiveSwipeRerollLatest: (v) => set({ intuitiveSwipeRerollLatest: v }),
-      setEditLastMessageOnArrowUp: (v) => set({ editLastMessageOnArrowUp: v }),
-      setEditMessagesOnDoubleClick: (v) => set({ editMessagesOnDoubleClick: v }),
-      setSummaryPopoverSettings: (settings) =>
+
+      // Actions — notifications & sounds
+      setConvoNotificationSound: (enabled) => set({ convoNotificationSound: enabled }),
+      setRpNotificationSound: (enabled) => set({ rpNotificationSound: enabled }),
+      setNotificationSound: (sound) => set({ notificationSound: normalizeNotificationSoundId(sound) }),
+      setCustomNotificationSound: (sound) => set({ customNotificationSound: normalizeCustomNotificationSound(sound) }),
+      setTextBlipMode: (mode) => set({ textBlipMode: normalizeTextBlipMode(mode) }),
+      setCustomTextBlipSound: (sound) => set({ customTextBlipSound: normalizeCustomTextBlipSound(sound) }),
+      setConversationBrowserNotifications: (enabled) => set({ conversationBrowserNotifications: enabled }),
+
+      // Actions — summary popover
+      setSummaryPopoverSettings: (patch) =>
         set((state) => ({
           summaryPopoverSettings: normalizeSummaryPopoverSettings({
             ...state.summaryPopoverSettings,
-            ...settings,
+            ...patch,
           }),
         })),
-      setNarrationFontColor: (v) => set({ narrationFontColor: v }),
-      setNarrationOpacity: (v) => set({ narrationOpacity: Math.max(0, Math.min(100, v)) }),
-      setChatFontColor: (v) => set({ chatFontColor: v }),
-      setChatFontOpacity: (v) => set({ chatFontOpacity: Math.max(0, Math.min(100, v)) }),
-      setRoleplayAvatarStyle: (v) => set({ roleplayAvatarStyle: v }),
-      setRoleplayAvatarScale: (v) =>
-        set({ roleplayAvatarScale: Math.max(ROLEPLAY_AVATAR_SCALE_MIN, Math.min(ROLEPLAY_AVATAR_SCALE_MAX, v)) }),
-      setRoleplaySpriteScale: (v) =>
-        set({ roleplaySpriteScale: Math.max(ROLEPLAY_SPRITE_SCALE_MIN, Math.min(ROLEPLAY_SPRITE_SCALE_MAX, v)) }),
-      setTextStrokeWidth: (v) => set({ textStrokeWidth: Math.max(0, Math.min(5, v)) }),
-      setTextStrokeColor: (v) => set({ textStrokeColor: v }),
-      setCenterCompact: (v) => set({ centerCompact: v }),
-      setMobileChatToolsOpen: (v) => set({ mobileChatToolsOpen: v }),
-      setVisualTheme: (v) => set({ visualTheme: v }),
-      setConvoGradientField: (scheme, field, value) =>
-        set((s) => ({
-          convoGradient: {
-            ...s.convoGradient,
-            [scheme]: { ...s.convoGradient[scheme], [field]: value },
-          },
-        })),
-      setConvoNotificationSound: (v) => set({ convoNotificationSound: v }),
-      setRpNotificationSound: (v) => set({ rpNotificationSound: v }),
-      setNotificationSound: (v) => set({ notificationSound: normalizeNotificationSoundId(v) }),
-      setCustomNotificationSound: (v) => set({ customNotificationSound: normalizeCustomNotificationSound(v) }),
-      setTextBlipMode: (v) => set({ textBlipMode: normalizeTextBlipMode(v) }),
-      setCustomTextBlipSound: (v) => set({ customTextBlipSound: normalizeCustomTextBlipSound(v) }),
-      setConversationBrowserNotifications: (v) => set({ conversationBrowserNotifications: v }),
-      setAutomaticMemoryCaptureNotifications: (v) => set({ automaticMemoryCaptureNotifications: v }),
-      setCustomConversationPrompt: (v) => set({ customConversationPrompt: v }),
-      setScheduleGenerationPreferences: (v) => set({ scheduleGenerationPreferences: v }),
-      setEnterToSendRP: (v) => set({ enterToSendRP: v }),
-      setEnterToSendConvo: (v) => set({ enterToSendConvo: v }),
-      setWeatherEffects: (v) => set({ weatherEffects: v }),
-      setRoleplaySceneSound: (v) => set({ roleplaySceneSound: v }),
-      setTranceViewMode: (v) => set({ tranceViewMode: v }),
-      setTranceBackdrop: (v) => set({ tranceBackdrop: v }),
-      setTranceVoice: (v) => set({ tranceVoice: v }),
-      setTrancePace: (v) => set({ trancePace: v }),
-      setTranceButtonWords: (v) => set({ tranceButtonWords: v }),
-      setTranceAmbience: (v) => set({ tranceAmbience: v }),
-      setTranceAmbienceVolume: (v) => set({ tranceAmbienceVolume: Math.min(1, Math.max(0, v)) }),
-      setSceneAmbientVolume: (v) => set({ sceneAmbientVolume: Math.max(0, Math.min(1, v)) }),
-      setSceneEffectsVolume: (v) => set({ sceneEffectsVolume: Math.max(0, Math.min(1, v)) }),
-      setHudPosition: (v) => set({ hudPosition: v }),
-      setImpersonatePromptTemplate: (v) => set({ impersonatePromptTemplate: v }),
-      setImpersonateShowQuickButton: (v) => set({ impersonateShowQuickButton: v }),
-      setImpersonateCyoaChoices: (v) => set({ impersonateCyoaChoices: v }),
-      setImpersonatePresetId: (id) => set({ impersonatePresetId: id }),
-      setImpersonateConnectionId: (id) => set({ impersonateConnectionId: id }),
-      setImpersonateBlockAgents: (v) => set({ impersonateBlockAgents: v }),
-      setHasCompletedOnboarding: (v) => set({ hasCompletedOnboarding: v }),
-      setOnboardingTourOpen: (open) => set({ onboardingTourOpen: open }),
-      dismissLinkApiBanner: () => set({ linkApiBannerDismissed: true }),
-      setEchoChamberOpen: (open, chatId) =>
-        set((state) => {
-          const chatKey = typeof chatId === "string" ? chatId.trim() : "";
-          if (!chatKey) return { echoChamberOpen: open };
-          const dismissed = { ...state.echoChamberDismissedChatIds };
-          if (open) {
-            delete dismissed[chatKey];
-          } else {
-            dismissed[chatKey] = true;
-          }
-          return { echoChamberOpen: open, echoChamberDismissedChatIds: dismissed };
-        }),
-      toggleEchoChamber: (chatId) => {
-        const nextOpen = !get().echoChamberOpen;
-        get().setEchoChamberOpen(nextOpen, chatId);
-      },
-      setEchoChamberSide: (side) => set({ echoChamberSide: side }),
+
+      // Actions — user presence & misc
       setUserStatus: (status) =>
-        set((state) => {
-          if (state.userStatusManual === "dnd") {
-            return state.userStatus === "dnd" ? state : { userStatus: "dnd" };
-          }
-          const nextStatus = status === "dnd" ? "active" : status;
-          return state.userStatus === nextStatus ? state : { userStatus: nextStatus };
-        }),
+        set((state) => ({
+          userStatus: state.userStatusManual === "dnd" ? "dnd" : status === "dnd" ? "active" : status,
+        })),
       setUserStatusManual: (status) =>
         set({
           userStatusManual: status === "dnd" ? "dnd" : "active",
           userStatus: status,
         }),
       setUserActivity: (activity) => set({ userActivity: activity.slice(0, 120) }),
+      setDebugMode: (enabled) => set({ debugMode: enabled }),
+      setHasCompletedOnboarding: (completed) => set({ hasCompletedOnboarding: completed }),
+      setOnboardingTourOpen: (open) => set({ onboardingTourOpen: open }),
+      dismissLinkApiBanner: () => set({ linkApiBannerDismissed: true }),
+      setRemoteRuntimeUrl: (url) => set({ remoteRuntimeUrl: url.trim() }),
+
+      // Actions — trance
+      setTranceViewMode: (mode) => set({ tranceViewMode: mode }),
+      setTranceBackdrop: (backdrop) => set({ tranceBackdrop: backdrop }),
+      setTranceVoice: (voice) => set({ tranceVoice: voice }),
+      setTrancePace: (pace) => set({ trancePace: pace }),
+      setTranceButtonWords: (words) => set({ tranceButtonWords: words }),
+      setTranceAmbience: (ambience) => set({ tranceAmbience: ambience }),
+      setTranceAmbienceVolume: (volume) => set({ tranceAmbienceVolume: clampNumber(volume, 0, 1, 0.5) }),
     }),
     {
       name: UI_STORE_NAME,
       version: UI_STORE_VERSION,
-      storage: createDebouncedUiStorage(),
+      storage: createDebouncedUiStorage<Partial<UIState>>(),
       migrate: migrateUiState,
       partialize: partializeUiState,
     },

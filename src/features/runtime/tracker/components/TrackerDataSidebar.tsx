@@ -1,53 +1,86 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { TRACKER_PANEL_SIZE_PROFILES } from "../../../../shared/stores/ui.store";
 import { cn } from "../../../../shared/lib/utils";
 import { useTrackerPanelModel } from "../hooks/use-tracker-panel-model";
 import { EmptySection } from "./tracker-data-sidebar.controls";
-import { TrackerSkeleton } from "./TrackerSkeleton";
 import { TrackerSectionList } from "./TrackerSectionList";
 import { TrackerSidebarHeader } from "./TrackerSidebarHeader";
+import { TrackerSkeleton } from "./TrackerSkeleton";
 
-export function TrackerDataSidebar({ fillHeight = false }: { fillHeight?: boolean } = {}) {
-  const [deleteMode, setDeleteMode] = useState(false);
-  const [addMode, setAddMode] = useState(false);
+export function TrackerDataSidebar({ fillHeight = false }: { fillHeight?: boolean }) {
   const model = useTrackerPanelModel();
+  const [addMode, setAddMode] = useState(false);
+  const [deleteMode, setDeleteMode] = useState(false);
+
+  useEffect(() => {
+    setAddMode(false);
+    setDeleteMode(false);
+  }, [model.activeChatId]);
+
+  const handleToggleAddMode = () => {
+    setAddMode((prev) => {
+      const next = !prev;
+      if (next) setDeleteMode(false);
+      return next;
+    });
+  };
+
+  const handleToggleDeleteMode = () => {
+    setDeleteMode((prev) => {
+      const next = !prev;
+      if (next) setAddMode(false);
+      return next;
+    });
+  };
+
+  const handleCycleSizeProfile = () => {
+    const currentIndex = TRACKER_PANEL_SIZE_PROFILES.indexOf(model.trackerPanelSizeProfile);
+    const nextProfile =
+      TRACKER_PANEL_SIZE_PROFILES[(currentIndex + 1) % TRACKER_PANEL_SIZE_PROFILES.length] ??
+      TRACKER_PANEL_SIZE_PROFILES[0];
+    model.setTrackerPanelSizeProfile(nextProfile);
+  };
 
   return (
     <section
       data-component="TrackerDataSidebar"
       data-tracker-size-profile={model.trackerPanelSizeProfile}
+      aria-label="Tracker data"
       className={cn(
-        "@container relative flex flex-col overflow-hidden bg-[color-mix(in_srgb,var(--background)_8%,transparent)] backdrop-blur-sm",
-        fillHeight ? "h-full" : "min-h-0",
+        "@container relative flex min-w-0 flex-col bg-[var(--card)] text-[var(--foreground)]",
+        fillHeight && "h-full min-h-0",
       )}
     >
-      <div className="pointer-events-none absolute inset-0 z-0 opacity-[0.08] [background-image:linear-gradient(color-mix(in_srgb,var(--foreground)_12%,transparent)_1px,transparent_1px),linear-gradient(90deg,color-mix(in_srgb,var(--foreground)_9%,transparent)_1px,transparent_1px)] [background-size:8px_8px]" />
-
       <TrackerSidebarHeader
         trackerPanelSide={model.trackerPanelSide}
-        sizeProfile={model.trackerPanelSizeProfile}
+        trackerPanelSizeProfile={model.trackerPanelSizeProfile}
         addMode={addMode}
         deleteMode={deleteMode}
-        onSetAddMode={setAddMode}
-        onSetDeleteMode={setDeleteMode}
-        onSetSide={model.setTrackerPanelSide}
-        onSetSizeProfile={model.setTrackerPanelSizeProfile}
         onClose={() => model.setTrackerPanelOpen(false)}
+        onToggleAddMode={handleToggleAddMode}
+        onToggleDeleteMode={handleToggleDeleteMode}
+        onCycleSizeProfile={handleCycleSizeProfile}
+        onSetSide={model.setTrackerPanelSide}
       />
 
-      <div className={cn("relative z-10", fillHeight && "min-h-0 flex-1 overflow-y-auto")}>
-        {model.showTrackerSections ? (
-          <TrackerSectionList model={model} deleteMode={deleteMode} addMode={addMode} />
-        ) : null}
-
+      <div className={cn("min-w-0", fillHeight && "min-h-0 flex-1 overflow-y-auto")}>
         {!model.activeChatId ? (
-          <EmptySection>Select a chat to view tracker data.</EmptySection>
-        ) : model.isLoadingTrackerState ? (
+          <div className="p-2">
+            <EmptySection text="Select a chat to view tracker data." />
+          </div>
+        ) : model.orderedTrackerSections.length === 0 ? (
+          <div className="p-2">
+            <EmptySection text="No enabled tracker panels." />
+          </div>
+        ) : model.isLoadingTrackerState && !model.gameState ? (
           <TrackerSkeleton />
-        ) : !model.gameState ? (
-          <EmptySection>No tracker data yet.</EmptySection>
-        ) : !model.hasFixedTrackerPanel ? (
-          <EmptySection>No enabled tracker panels.</EmptySection>
-        ) : null}
+        ) : !model.showTrackerSections ? (
+          <div className="p-2">
+            <EmptySection text="No tracker data yet." />
+          </div>
+        ) : (
+          <TrackerSectionList model={model} addMode={addMode} deleteMode={deleteMode} />
+        )}
       </div>
     </section>
   );

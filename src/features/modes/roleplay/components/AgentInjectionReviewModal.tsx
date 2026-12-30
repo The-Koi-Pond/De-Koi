@@ -1,14 +1,13 @@
-import { Check, X } from "lucide-react";
 import { Modal } from "../../../../shared/components/ui/Modal";
 import type { AgentInjectionReviewRequest } from "../hooks/use-agent-injection-review";
 
-type AgentInjectionReviewModalProps = {
+interface AgentInjectionReviewModalProps {
   request: AgentInjectionReviewRequest;
   drafts: Record<string, string>;
   onDraftChange: (agentType: string, text: string) => void;
   onContinue: () => void;
   onClose: () => void;
-};
+}
 
 export function AgentInjectionReviewModal({
   request,
@@ -19,44 +18,46 @@ export function AgentInjectionReviewModal({
 }: AgentInjectionReviewModalProps) {
   return (
     <Modal open onClose={onClose} title="Writer Agent Review" width="max-w-3xl">
-      <div className="flex flex-col gap-3">
-        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
-          Edit the writer guidance before the main reply starts.
-        </p>
-        <div className="flex max-h-[55dvh] flex-col gap-2 overflow-y-auto pr-1">
+      <div className="flex flex-col gap-4">
+        <p className="text-xs text-[var(--muted-foreground)]">Edit the writer guidance before the main reply starts.</p>
+
+        <div className="max-h-[55dvh] space-y-3 overflow-y-auto pr-1">
           {request.injections.map((injection) => (
-            <div key={injection.agentType} className="rounded-lg border border-[var(--border)] bg-[var(--card)]/60">
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2">
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-semibold text-[var(--foreground)]">{injection.agentName}</div>
-                  <div className="truncate text-[0.625rem] text-[var(--muted-foreground)]">{injection.agentType}</div>
-                </div>
+            <div
+              key={injection.agentType}
+              className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/30 p-3"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--foreground)]">{injection.agentName}</span>
+                <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5 font-mono text-[0.625rem] text-[var(--muted-foreground)]">
+                  {injection.agentType}
+                </span>
               </div>
               <textarea
+                rows={6}
+                spellCheck={false}
                 value={drafts[injection.agentType] ?? injection.text}
                 onChange={(event) => onDraftChange(injection.agentType, event.target.value)}
-                rows={6}
-                className="min-h-32 w-full resize-y rounded-b-lg border-0 bg-[var(--secondary)]/35 px-3 py-2 font-mono text-xs leading-relaxed text-[var(--foreground)] outline-none focus:ring-1 focus:ring-[var(--ring)]"
-                spellCheck={false}
+                aria-label={`${injection.agentName} guidance`}
+                className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--background)] px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--foreground)] outline-none focus:border-[var(--primary)]/60 focus:ring-1 focus:ring-[var(--primary)]/40"
               />
             </div>
           ))}
         </div>
-        <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
+
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--border)]/40 pt-3">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-2 text-xs text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+            className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
           >
-            <X size="0.875rem" />
             Close
           </button>
           <button
             type="button"
             onClick={onContinue}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90"
+            className="rounded-lg bg-[var(--primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--primary-foreground)] transition-opacity hover:opacity-90"
           >
-            <Check size="0.875rem" />
             Continue
           </button>
         </div>

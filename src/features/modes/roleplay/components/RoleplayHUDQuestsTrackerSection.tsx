@@ -1,13 +1,12 @@
-import { Plus, Scroll } from "lucide-react";
+import { Plus } from "lucide-react";
 import type { QuestProgress } from "../../../../engine/contracts/types/tracker-state";
-import { cn } from "../../../../shared/lib/utils";
 import {
+  TRACKER_SECTION_AGENT_TYPES,
   appendTrackerListItem,
   createManualQuest,
   removeTrackerListItem,
   replaceTrackerListItem,
 } from "../../../runtime/world-state/index";
-import { TRACKER_SECTION_AGENT_TYPES } from "../../../runtime/world-state/index";
 import { TrackerSectionRefresh } from "./RoleplayHUDPanelPrimitives";
 import { QuestCardEditable } from "./RoleplayHUDQuestControls";
 import {
@@ -19,39 +18,26 @@ import {
   type TrackerSectionLayout,
 } from "./RoleplayHUDTrackerSectionLayout";
 
+interface QuestsTrackerSectionProps extends TrackerRetryControls {
+  quests: QuestProgress[];
+  onUpdate: (quests: QuestProgress[]) => void;
+  layout?: TrackerSectionLayout;
+}
+
 export function QuestsTrackerSection({
   quests,
   onUpdate,
   layout = "panel",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  quests: QuestProgress[];
-  onUpdate: (quests: QuestProgress[]) => void;
-  layout?: TrackerSectionLayout;
-} & TrackerRetryControls) {
-  const addQuest = () => {
-    onUpdate(appendTrackerListItem(quests, createManualQuest()));
-  };
-  const removeQuest = (idx: number) => {
-    onUpdate(removeTrackerListItem(quests, idx));
-  };
-  const updateQuest = (idx: number, updated: QuestProgress) => {
-    onUpdate(replaceTrackerListItem(quests, idx, updated));
-  };
-
+}: QuestsTrackerSectionProps) {
   return (
     <div className={sectionPadding(layout)}>
       <div className={headerClass(layout)}>
-        <span
-          className={cn(
-            "text-[0.625rem] font-semibold uppercase tracking-wider flex items-center gap-1",
-            layout === "combined" ? "text-emerald-300/70" : "text-[var(--muted-foreground)]",
-          )}
-        >
-          <Scroll size={layout === "combined" ? "0.5625rem" : "0.625rem"} /> Quests ({quests.length})
+        <span className="text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+          Quests ({quests.length})
         </span>
-        <span className="flex items-center gap-1">
+        <div className="flex items-center gap-1">
           <TrackerSectionRefresh
             agentType={TRACKER_SECTION_AGENT_TYPES.quests}
             onRerunSingleTracker={onRerunSingleTracker}
@@ -60,23 +46,28 @@ export function QuestsTrackerSection({
           />
           <button
             type="button"
-            onClick={addQuest}
-            className="flex items-center gap-0.5 text-[0.625rem] text-emerald-400 hover:text-emerald-300 transition-colors"
+            onClick={() => onUpdate(appendTrackerListItem(quests, createManualQuest()))}
+            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/10"
           >
-            <Plus size="0.625rem" /> Add
+            <Plus size="0.625rem" aria-hidden="true" />
+            <span>Add</span>
           </button>
-        </span>
+        </div>
       </div>
-      <div className={bodyClass(layout, "space-y-2")}>
-        {quests.length === 0 && <div className={emptyClass(layout)}>No active quests</div>}
-        {quests.map((quest, idx) => (
-          <QuestCardEditable
-            key={quest.questEntryId || idx}
-            quest={quest}
-            onUpdate={(updatedQuest) => updateQuest(idx, updatedQuest)}
-            onRemove={() => removeQuest(idx)}
-          />
-        ))}
+
+      <div className={bodyClass(layout, "space-y-1.5")}>
+        {quests.length === 0 ? (
+          <p className={emptyClass(layout)}>No active quests</p>
+        ) : (
+          quests.map((quest, idx) => (
+            <QuestCardEditable
+              key={quest.questEntryId || idx}
+              quest={quest}
+              onUpdate={(updated) => onUpdate(replaceTrackerListItem(quests, idx, updated))}
+              onRemove={() => onUpdate(removeTrackerListItem(quests, idx))}
+            />
+          ))
+        )}
       </div>
     </div>
   );

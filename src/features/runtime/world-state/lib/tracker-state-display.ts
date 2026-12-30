@@ -23,7 +23,9 @@ export const TRACKER_SECTION_RERUN_TITLES: Record<TrackerPanelSection, string> =
   custom: "Re-run custom tracker",
 };
 
-export function getTrackerStatPercent(stat: Pick<CharacterStat, "value" | "max">) {
-  if (!Number.isFinite(stat.max) || stat.max <= 0 || !Number.isFinite(stat.value)) return 0;
+export function getTrackerStatPercent(stat: Pick<CharacterStat, "value" | "max">): number {
+  if (!Number.isFinite(stat.max) || stat.max <= 0 || !Number.isFinite(stat.value)) {
+    return 0;
+  }
   return Math.max(0, Math.min(100, (stat.value / stat.max) * 100));
 }

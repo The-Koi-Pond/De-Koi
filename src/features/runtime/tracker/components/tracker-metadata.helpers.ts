@@ -1,41 +1,50 @@
+import type { Message } from "../../../../engine/contracts/types/chat";
+
 export function parseMetadataRecord(raw: unknown): Record<string, unknown> {
   if (!raw) return {};
   if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
     try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
     } catch {
       return {};
     }
   }
-  return typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 }
 
-export function normalizeLookupText(value: string | null | undefined) {
+export function normalizeLookupText(value: string | null | undefined): string {
   return (value ?? "").trim().toLowerCase();
 }
 
 export function normalizeSpriteExpressionMap(value: unknown): Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  const expressions: Record<string, string> = {};
+  const result: Record<string, string> = {};
   for (const [key, expression] of Object.entries(value as Record<string, unknown>)) {
     if (typeof expression !== "string") continue;
-    const trimmed = expression.trim();
-    if (key && trimmed) expressions[key] = trimmed;
+    const trimmedKey = key.trim();
+    const trimmedExpression = expression.trim();
+    if (trimmedKey && trimmedExpression) {
+      result[trimmedKey] = trimmedExpression;
+    }
   }
-  return expressions;
+  return result;
 }
 
 export function getLatestSpriteExpressionsFromMessages(
-  messages: Array<{ role?: string; extra?: unknown }> | undefined,
-) {
-  if (!messages?.length) return null;
+  messages: readonly Pick<Message, "role" | "extra">[] | null | undefined,
+): Record<string, string> | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message?.role !== "assistant") continue;
+    if (!message || message.role !== "assistant") continue;
     const extra = parseMetadataRecord(message.extra);
-    const expressions = normalizeSpriteExpressionMap(extra.spriteExpressions);
-    if (Object.keys(expressions).length > 0) return expressions;
+    const normalized = normalizeSpriteExpressionMap(extra.spriteExpressions);
+    if (Object.keys(normalized).length > 0) {
+      return normalized;
+    }
   }
   return null;
 }

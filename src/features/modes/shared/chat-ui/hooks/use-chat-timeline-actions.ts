@@ -1,7 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { toast } from "sonner";
+import type { LlmMessage } from "../../../../../engine/capabilities/llm";
+import type {
+  GenerationContextAttribution,
+  GenerationPromptSnapshotInfo,
+  Message,
+} from "../../../../../engine/contracts/types/chat";
+import type { ChatMLMessage } from "../../../../../engine/contracts/types/prompt";
+import type { ContextFitDecision } from "../../../../../engine/generation/context-window";
+import { buildPromptBudgetEstimate } from "../../../../../engine/generation/prompt-budget";
+import { reconstructPromptSnapshotPreview } from "../../../../../engine/shared/prompt-snapshot-preview";
+import { buildGuidedGenerationInstructionMessage } from "../../../../../engine/shared/text/generation-guide";
+import { isRecord } from "../../../../../engine/shared/value-readers";
+import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
+import { formatTextQuotes } from "../../../../../shared/lib/dialogue-quotes";
 import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { useAgentStore } from "../../../../../shared/stores/agent.store";
+import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { useUIStore } from "../../../../../shared/stores/ui.store";
 import {
+  chatKeys,
   useBranchChat,
   useDeleteMessage,
   useDeleteMessages,
@@ -10,19 +29,11 @@ import {
   useUpdateMessage,
   useUpdateMessageExtra,
 } from "../../../../catalog/chats/index";
-import { usePeekPrompt } from "./use-peek-prompt";
 import { useGenerate, useRunnerReattach } from "../../../../runtime/generation/index";
-import { useTrackerStateStore, worldStateApi, type WorldStateTarget } from "../../../../runtime/world-state/index";
-import { BUILT_IN_AGENTS } from "../../../../../engine/contracts/types/agent";
-import { buildGuidedGenerationInstructionMessage } from "../../../../../engine/shared/text/generation-guide";
-import { buildPromptBudgetEstimate } from "../../../../../engine/generation/prompt-budget";
-import type { ContextFitDecision } from "../../../../../engine/generation/context-window";
-import { reconstructPromptSnapshotPreview } from "../../../../../engine/shared/prompt-snapshot-preview";
-import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
-import { formatTextQuotes } from "../../../../../shared/lib/dialogue-quotes";
-import { useAgentStore } from "../../../../../shared/stores/agent.store";
-import { useChatStore } from "../../../../../shared/stores/chat.store";
-import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { TRACKER_AGENT_TYPE_IDS, useTrackerStateStore, worldStateApi } from "../../../../runtime/world-state/index";
+import { dispatchGenerationGuideUsed } from "../lib/generation-guide-events";
+import { resolvePromptSnapshotFromExtra } from "../lib/prompt-snapshot";
+import type { SaveMomentSource } from "../lib/save-moment";
 import type {
   MessageSelectionToggle,
   MessageWithSwipes,
@@ -30,19 +41,19 @@ import type {
   PeekPromptOptions,
   RegenerateOptions,
 } from "../types";
-import { dispatchGenerationGuideUsed } from "../lib/generation-guide-events";
-import { resolvePromptSnapshotFromExtra } from "../lib/prompt-snapshot";
-import type { SaveMomentSource } from "../lib/save-moment";
+import { usePeekPrompt } from "./use-peek-prompt";
 
-const TRACKER_AGENT_IDS = new Set(
-  BUILT_IN_AGENTS.filter((agent) => agent.category === "tracker").map((agent) => agent.id),
-);
-const PEEK_PROMPT_CONTEXT_KINDS = new Set([
+type SnapshotContextKind = NonNullable<ChatMLMessage["contextKind"]>;
+
+const ALLOWED_SNAPSHOT_CONTEXT_KINDS: ReadonlySet<SnapshotContextKind> = new Set<SnapshotContextKind>([
   "prompt",
   "history",
   "injection",
   "summary",
   "canonical_memory",
+  "story_projection",
+  "continuity_director",
+  "campaign",
   "memory",
   "memory_recall",
   "lorebook",
@@ -52,739 +63,922 @@ const PEEK_PROMPT_CONTEXT_KINDS = new Set([
   "optional",
 ]);
 
-type UseChatTimelineActionsOptions = {
-  activeChatId: string;
-  messages: MessageWithSwipes[] | undefined;
-  messageIdByOrderIndex: Map<number, string>;
-  enabledAgentTypes?: Set<string>;
-  refreshWorldStateOnTimelineChange?: boolean;
+const CACHED_PROMPT_AGENT_NOTE =
+  "This is the cached text prompt saved after provider preparation for the active assistant swipe.";
+const MESSAGE_LIVE_PREVIEW_FALLBACK_NOTE =
+  "No saved prompt snapshot was available for this message, so this is a live best-effort preview assembled without sending.";
+
+const EMPTY_AGENT_SET = new Set<string>();
+const WORLD_STATE_IDLE_TIMEOUT_MS = 350;
+const WORLD_STATE_FALLBACK_DELAY_MS = 48;
+
+type WindowWithIdleCallback = Window & {
+  requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+  cancelIdleCallback?: (handle: number) => void;
 };
 
-function readMessageExtra(message: MessageWithSwipes): Record<string, unknown> {
-  return message.extra && typeof message.extra === "object" && !Array.isArray(message.extra)
-    ? (message.extra as unknown as Record<string, unknown>)
-    : {};
+type PeekPromptMessage = PeekPromptData["messages"][number];
+
+function normalizeSnapshotMessage(raw: unknown): PeekPromptMessage | null {
+  if (!isRecord(raw)) return null;
+  const role = typeof raw.role === "string" ? raw.role.trim() : "";
+  const content = typeof raw.content === "string" ? raw.content : "";
+  if (!role || !content) return null;
+
+  const rawContextKind = typeof raw.contextKind === "string" ? raw.contextKind.trim() : "";
+  const contextKind = ALLOWED_SNAPSHOT_CONTEXT_KINDS.has(rawContextKind as SnapshotContextKind)
+    ? (rawContextKind as SnapshotContextKind)
+    : undefined;
+
+  const displayName =
+    (typeof raw.displayName === "string" && raw.displayName.trim()) ||
+    (typeof raw.name === "string" && raw.name.trim()) ||
+    undefined;
+
+  const images = Array.isArray(raw.images)
+    ? raw.images.filter((image): image is string => typeof image === "string" && image.trim().length > 0)
+    : [];
+
+  return {
+    role,
+    content,
+    ...(contextKind ? { contextKind } : {}),
+    ...(displayName ? { displayName } : {}),
+    ...(images.length > 0 ? { images } : {}),
+  };
 }
 
-function readString(value: unknown): string {
-  return typeof value === "string" ? value : value == null ? "" : String(value);
+function normalizeSnapshotMessages(rawList: unknown): PeekPromptMessage[] {
+  if (!Array.isArray(rawList)) return [];
+  const normalized: PeekPromptMessage[] = [];
+  for (const item of rawList) {
+    const entry = normalizeSnapshotMessage(item);
+    if (entry) normalized.push(entry);
+  }
+  return normalized;
 }
 
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+function readNonNegativeFiniteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-function promptSnapshotMessagesToPeekMessages(value: unknown): PeekPromptData["messages"] {
-  const rawMessages = Array.isArray(value) ? value : [];
-  return rawMessages
-    .map((message) => {
-      const record = readRecord(message);
-      const role = readString(record.role).trim();
-      const content = readString(record.content);
-      const contextKind = readString(record.contextKind).trim();
-      const displayName = readString(record.displayName || record.name).trim();
-      const images = Array.isArray(record.images) ? record.images.map(readString).filter(Boolean) : [];
-      return role && content
-        ? {
-            role,
-            content,
-            ...(PEEK_PROMPT_CONTEXT_KINDS.has(contextKind)
-              ? { contextKind: contextKind as NonNullable<PeekPromptData["messages"][number]["contextKind"]> }
-              : {}),
-            ...(displayName ? { displayName } : {}),
-            ...(images.length ? { images } : {}),
-          }
-        : null;
-    })
-    .filter((message): message is PeekPromptData["messages"][number] => !!message);
-}
+function parseContextFitDecision(raw: unknown): ContextFitDecision | null {
+  if (!isRecord(raw)) return null;
 
-function contextFitDecisionFromSnapshot(value: unknown): ContextFitDecision | null {
-  const record = readRecord(value);
-  const removedMessages = Array.isArray(record.removedMessages) ? record.removedMessages : [];
-  const truncatedMessages = Array.isArray(record.truncatedMessages) ? record.truncatedMessages : [];
-  const originalEstimatedTokens = Number(record.originalEstimatedTokens) || 0;
-  const fittedEstimatedTokens = Number(record.fittedEstimatedTokens) || 0;
-  const inputBudgetTokens = Number(record.inputBudgetTokens) || 0;
-  const softLimitTokens = Number(record.softLimitTokens) || 0;
-  const softLimitFallbackUsed = record.softLimitFallbackUsed === true;
+  const removedMessages: ContextFitDecision["removedMessages"] = [];
+  if (Array.isArray(raw.removedMessages)) {
+    for (const item of raw.removedMessages) {
+      if (!isRecord(item)) continue;
+      const contextKind = typeof item.contextKind === "string" ? item.contextKind.trim() : "";
+      if (!contextKind) continue;
+      const displayName =
+        typeof item.displayName === "string" && item.displayName.trim() ? item.displayName : undefined;
+      removedMessages.push({
+        contextKind,
+        ...(displayName ? { displayName } : {}),
+        estimatedTokens: readNonNegativeFiniteNumber(item.estimatedTokens),
+      });
+    }
+  }
+
+  const truncatedMessages: ContextFitDecision["truncatedMessages"] = [];
+  if (Array.isArray(raw.truncatedMessages)) {
+    for (const item of raw.truncatedMessages) {
+      if (!isRecord(item)) continue;
+      const contextKind = typeof item.contextKind === "string" ? item.contextKind.trim() : "";
+      if (!contextKind) continue;
+      truncatedMessages.push({
+        contextKind,
+        removedEstimatedTokens: readNonNegativeFiniteNumber(item.removedEstimatedTokens),
+      });
+    }
+  }
+
+  const originalEstimatedTokens = readNonNegativeFiniteNumber(raw.originalEstimatedTokens);
+  const fittedEstimatedTokens = readNonNegativeFiniteNumber(raw.fittedEstimatedTokens);
+  const inputBudgetTokens = readNonNegativeFiniteNumber(raw.inputBudgetTokens);
+  const softLimitTokens =
+    typeof raw.softLimitTokens === "number" && Number.isFinite(raw.softLimitTokens) && raw.softLimitTokens > 0
+      ? raw.softLimitTokens
+      : undefined;
+  const softLimitFallbackUsed = typeof raw.softLimitFallbackUsed === "boolean" ? raw.softLimitFallbackUsed : undefined;
+
   if (
     removedMessages.length === 0 &&
     truncatedMessages.length === 0 &&
     originalEstimatedTokens === 0 &&
     fittedEstimatedTokens === 0 &&
-    inputBudgetTokens === 0
+    inputBudgetTokens === 0 &&
+    softLimitTokens === undefined &&
+    softLimitFallbackUsed === undefined
   ) {
     return null;
   }
+
   return {
-    removedMessages: removedMessages.map((entry) => {
-      const item = readRecord(entry);
-      return {
-        contextKind: readString(item.contextKind).trim() || "unknown",
-        ...(readString(item.displayName).trim() ? { displayName: readString(item.displayName).trim() } : {}),
-        estimatedTokens: Number(item.estimatedTokens) || 0,
-      };
-    }),
-    truncatedMessages: truncatedMessages.map((entry) => {
-      const item = readRecord(entry);
-      return {
-        contextKind: readString(item.contextKind).trim() || "unknown",
-        removedEstimatedTokens: Number(item.removedEstimatedTokens) || 0,
-      };
-    }),
+    removedMessages,
+    truncatedMessages,
     originalEstimatedTokens,
     fittedEstimatedTokens,
     inputBudgetTokens,
-    ...(softLimitTokens > 0 ? { softLimitTokens } : {}),
-    ...(typeof record.softLimitFallbackUsed === "boolean" ? { softLimitFallbackUsed } : {}),
+    ...(softLimitTokens !== undefined ? { softLimitTokens } : {}),
+    ...(softLimitFallbackUsed !== undefined ? { softLimitFallbackUsed } : {}),
   };
+}
+
+function toBudgetRole(role: string): LlmMessage["role"] {
+  if (role === "system" || role === "user" || role === "assistant" || role === "tool") {
+    return role;
+  }
+  return "system";
+}
+
+function parseContextAttribution(raw: unknown): GenerationContextAttribution | null {
+  if (!isRecord(raw) || !Array.isArray(raw.items)) return null;
+  return raw as unknown as GenerationContextAttribution;
 }
 
 export function promptSnapshotToPeekPromptData(value: unknown): PeekPromptData | null {
-  const snapshot = readRecord(value);
-  const messages = promptSnapshotMessagesToPeekMessages(snapshot.messages);
-  const previewMessages = promptSnapshotMessagesToPeekMessages(
-    reconstructPromptSnapshotPreview(snapshot.messages, snapshot.previewMessageRefs, snapshot.previewMessages),
-  );
+  if (!isRecord(value)) return null;
+
+  const messages = normalizeSnapshotMessages(value.messages);
   if (messages.length === 0) return null;
-  const parameters = readRecord(snapshot.parameters);
-  const contextFitDecision = contextFitDecisionFromSnapshot(snapshot.contextFitDecision);
+
+  const reconstructedPreview = reconstructPromptSnapshotPreview(
+    value.messages,
+    value.previewMessageRefs,
+    value.previewMessages,
+  );
+  const previewMessages = normalizeSnapshotMessages(reconstructedPreview);
+
+  const parameters = isRecord(value.parameters) ? value.parameters : {};
+  const contextFitDecision = parseContextFitDecision(value.contextFitDecision);
+  const budgetMessages: LlmMessage[] = messages.map((message) => ({
+    role: toBudgetRole(message.role),
+    content: message.content,
+    ...(message.contextKind ? { contextKind: message.contextKind } : {}),
+    ...(message.displayName ? { displayName: message.displayName } : {}),
+    ...(message.images ? { images: message.images } : {}),
+  }));
   const budget = buildPromptBudgetEstimate({
-    messages: messages as Parameters<typeof buildPromptBudgetEstimate>[0]["messages"],
+    messages: budgetMessages,
     parameters,
     contextFitDecision,
   });
+
+  const promptPresetId =
+    typeof value.promptPresetId === "string" && value.promptPresetId.trim() ? value.promptPresetId.trim() : null;
+  const generationInfo = isRecord(value.generationInfo) ? (value.generationInfo as GenerationPromptSnapshotInfo) : null;
+  const contextAttribution = parseContextAttribution(value.contextAttribution);
+
   return {
     messages,
-    ...(previewMessages.length ? { previewMessages } : {}),
+    ...(previewMessages.length > 0 ? { previewMessages } : {}),
     parameters,
-    promptPresetId: readString(snapshot.promptPresetId).trim() || null,
+    promptPresetId,
+    contextAttribution,
     source: "cached",
     exact: true,
-    contextAttribution: snapshot.contextAttribution as PeekPromptData["contextAttribution"],
-    generationInfo: readRecord(snapshot.generationInfo) as PeekPromptData["generationInfo"],
+    generationInfo,
+    agentNote: CACHED_PROMPT_AGENT_NOTE,
     budget,
-    agentNote: "This is the cached text prompt saved after provider preparation for the active assistant swipe.",
   };
 }
 
-function promptSnapshotForMessage(message: MessageWithSwipes | undefined): PeekPromptData | null {
+function promptSnapshotForMessage(message: MessageWithSwipes | null | undefined): PeekPromptData | null {
   if (!message) return null;
-  const snapshot = resolvePromptSnapshotFromExtra(readMessageExtra(message), message.activeSwipeIndex);
-  return promptSnapshotToPeekPromptData(snapshot);
+  const rawSnapshot = resolvePromptSnapshotFromExtra(message.extra, message.activeSwipeIndex);
+  return promptSnapshotToPeekPromptData(rawSnapshot);
 }
 
-function useLatestRef<T>(value: T) {
-  const ref = useRef(value);
-  useEffect(() => {
-    ref.current = value;
-  }, [value]);
-  return ref;
+function isChatStreamingInStore(chatId: string): boolean {
+  const state = useChatStore.getState();
+  return state.abortControllers.has(chatId) || (state.isStreaming && state.streamingChatId === chatId);
+}
+
+function readMessageSwipeCount(message: MessageWithSwipes | null | undefined): number {
+  if (!message) return 1;
+  return Math.max(message.swipeCount ?? 0, message.swipes?.length ?? 0, message.swipePreviews?.length ?? 0, 1);
+}
+
+function readUserMessagePersonaId(message: MessageWithSwipes): string | null {
+  if (!isRecord(message.extra) || !isRecord(message.extra.personaSnapshot)) return null;
+  const personaId = message.extra.personaSnapshot.personaId;
+  return typeof personaId === "string" && personaId.trim() ? personaId.trim() : null;
+}
+
+interface UseChatTimelineActionsOptions {
+  activeChatId: string | null;
+  messages: MessageWithSwipes[] | undefined;
+  messageIdByOrderIndex: Map<number, string>;
+  enabledAgentTypes?: Set<string>;
+  refreshWorldStateOnTimelineChange?: boolean;
+}
+
+interface RetryAgentOptions {
+  allowDuringGeneration?: boolean;
+  requestedMusicVolume?: number;
 }
 
 export function useChatTimelineActions({
   activeChatId,
   messages,
   messageIdByOrderIndex,
-  enabledAgentTypes = new Set<string>(),
+  enabledAgentTypes = EMPTY_AGENT_SET,
   refreshWorldStateOnTimelineChange = false,
 }: UseChatTimelineActionsOptions) {
-  const guideGenerations = useUIStore((state) => state.guideGenerations);
-  const quoteFormat = useUIStore((state) => state.quoteFormat);
-  const isStreamingGlobal = useChatStore((state) => state.isStreaming);
-  const streamingChatId = useChatStore((state) => state.streamingChatId);
-  const isStreaming = isStreamingGlobal && streamingChatId === activeChatId;
-  const regenerateMessageId = useChatStore((state) => state.regenerateMessageId);
-  const failedAgentTypes = useAgentStore((state) => state.failedAgentTypes);
+  useRunnerReattach(activeChatId);
+
+  const queryClient = useQueryClient();
+  const isStreaming = useChatStore(
+    (state) =>
+      Boolean(activeChatId) && state.isStreaming && (!state.streamingChatId || state.streamingChatId === activeChatId),
+  );
+  const regenerateMessageId = useChatStore((state) => {
+    if (!activeChatId) return null;
+    return (
+      state.regenerateMessageIdByChatId.get(activeChatId) ??
+      (state.streamingChatId === activeChatId ? state.regenerateMessageId : null)
+    );
+  });
+  const setActiveChatId = useChatStore((state) => state.setActiveChatId);
   const agentProcessing = useAgentStore((state) => state.isProcessing);
 
+  const { generate, retryAgents } = useGenerate();
   const deleteMessage = useDeleteMessage(activeChatId);
   const deleteMessages = useDeleteMessages(activeChatId);
   const deleteSwipe = useDeleteSwipe(activeChatId);
   const updateMessage = useUpdateMessage(activeChatId);
   const updateMessageExtra = useUpdateMessageExtra(activeChatId);
-  const peekPrompt = usePeekPrompt();
-  const branchChat = useBranchChat();
   const setActiveSwipe = useSetActiveSwipe(activeChatId);
-  const { generate, retryAgents } = useGenerate();
-  // A reply still running on the hosted runner for this chat streams here too.
-  useRunnerReattach(activeChatId);
-  const updateMessageRef = useLatestRef(updateMessage);
-  const updateMessageExtraRef = useLatestRef(updateMessageExtra);
-  const setActiveSwipeRef = useLatestRef(setActiveSwipe);
-  const peekPromptRef = useLatestRef(peekPrompt);
-  const branchChatRef = useLatestRef(branchChat);
-  const messagesRef = useLatestRef(messages);
+  const branchChat = useBranchChat();
+  const peekPrompt = usePeekPrompt();
 
-  const swipeActionSeq = useRef(0);
-  const destructiveTimelineActionSeq = useRef(0);
-  const peekPromptActionSeq = useRef(0);
-  const pendingSwipeMutationsRef = useRef(new Map<string, Promise<void>>());
-  const pendingBranchMessageIdsRef = useRef(new Set<string>());
-  const swipeRequestSeqCounterRef = useRef(0);
-  const swipeRequestSeqRef = useRef(new Map<string, number>());
+  const [peekPromptData, setPeekPromptData] = useState<PeekPromptData | null>(null);
   const [deleteDialogMessageId, setDeleteDialogMessageId] = useState<string | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
-  const [selectedMessageIds, setSelectedMessageIds] = useState<Set<string>>(new Set());
-  const [selectionAnchorIndex, setSelectionAnchorIndex] = useState<number | null>(null);
-  const [peekPromptData, setPeekPromptData] = useState<PeekPromptData | null>(null);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<Set<string>>(() => new Set());
+
+  const activeChatIdRef = useRef(activeChatId);
+  activeChatIdRef.current = activeChatId;
+
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+
+  const selectionAnchorIndexRef = useRef<number | null>(null);
+  const peekPromptActionSeqRef = useRef(0);
+  const swipeActionSeqRef = useRef(0);
+  const destructiveTimelineActionSeqRef = useRef(0);
+  const swipeRequestSeqRef = useRef(new Map<string, number>());
+  const pendingSwipeMutationsRef = useRef(new Map<string, Promise<void>>());
+  const pendingBranchIdsRef = useRef(new Set<string>());
+  const cancelWorldStateRefreshRef = useRef<(() => void) | null>(null);
+
+  const cancelScheduledWorldStateRefresh = useCallback(() => {
+    const cancel = cancelWorldStateRefreshRef.current;
+    cancelWorldStateRefreshRef.current = null;
+    cancel?.();
+  }, []);
+
+  // Reset per-chat timeline UI state on chat switch.
+  useEffect(() => {
+    cancelScheduledWorldStateRefresh();
+    peekPromptActionSeqRef.current += 1;
+    selectionAnchorIndexRef.current = null;
+    setMultiSelectMode(false);
+    setSelectedMessageIds(new Set());
+    setPeekPromptData(null);
+    setDeleteDialogMessageId(null);
+  }, [activeChatId, cancelScheduledWorldStateRefresh]);
+
+  useEffect(() => cancelScheduledWorldStateRefresh, [cancelScheduledWorldStateRefresh]);
+
+  const flushTrackerPatches = useCallback(async () => {
+    const flushPatch = useTrackerStateStore.getState().flushPatch;
+    if (!flushPatch) return;
+    try {
+      await flushPatch();
+    } catch (error) {
+      console.warn("[timeline] failed to flush tracker patches before timeline change", error);
+    }
+  }, []);
+
+  const scheduleWorldStateRefresh = useCallback(
+    (chatId: string) => {
+      if (!refreshWorldStateOnTimelineChange || activeChatIdRef.current !== chatId) return;
+      cancelScheduledWorldStateRefresh();
+
+      let cancelled = false;
+      let idleId: number | null = null;
+      let timeoutId: number | null = null;
+      const win = window as WindowWithIdleCallback;
+
+      const cleanup = () => {
+        cancelled = true;
+        if (idleId !== null && typeof win.cancelIdleCallback === "function") {
+          win.cancelIdleCallback(idleId);
+          idleId = null;
+        }
+        if (timeoutId !== null) {
+          window.clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      };
+
+      cancelWorldStateRefreshRef.current = cleanup;
+
+      const runRefresh = () => {
+        if (cancelled || activeChatIdRef.current !== chatId) return;
+        if (cancelWorldStateRefreshRef.current === cleanup) {
+          cancelWorldStateRefreshRef.current = null;
+        }
+        const trackerStore = useTrackerStateStore.getState();
+        trackerStore.setRefreshingChat(chatId);
+        void worldStateApi
+          .get(chatId)
+          .then((nextState) => {
+            if (cancelled || activeChatIdRef.current !== chatId) return;
+            useTrackerStateStore.getState().setTrackerState(nextState);
+          })
+          .catch((error) => {
+            console.warn("[timeline] world-state refresh failed", error);
+          })
+          .finally(() => {
+            useTrackerStateStore.getState().clearRefreshingChat(chatId);
+          });
+      };
+
+      if (typeof win.requestIdleCallback === "function") {
+        idleId = win.requestIdleCallback(
+          () => {
+            idleId = null;
+            runRefresh();
+          },
+          { timeout: WORLD_STATE_IDLE_TIMEOUT_MS },
+        );
+      } else {
+        timeoutId = window.setTimeout(() => {
+          timeoutId = null;
+          runRefresh();
+        }, WORLD_STATE_FALLBACK_DELAY_MS);
+      }
+    },
+    [cancelScheduledWorldStateRefresh, refreshWorldStateOnTimelineChange],
+  );
 
   const deleteDialogMessage = useMemo(
-    () => messages?.find((message) => message.id === deleteDialogMessageId) ?? null,
+    () => (deleteDialogMessageId ? (messages?.find((message) => message.id === deleteDialogMessageId) ?? null) : null),
     [deleteDialogMessageId, messages],
   );
-  const deleteDialogCanDeleteSwipe = (deleteDialogMessage?.swipeCount ?? 0) > 1;
-  const deleteDialogActiveSwipeIndex = deleteDialogMessage?.activeSwipeIndex ?? 0;
-  const deleteDialogSwipeCount = deleteDialogMessage?.swipeCount ?? 0;
-
-  const refreshVisibleWorldState = useCallback(
-    async (target?: WorldStateTarget | null) => {
-      if (!refreshWorldStateOnTimelineChange) return;
-      try {
-        const state = target ? await worldStateApi.get(activeChatId, target) : await worldStateApi.get(activeChatId);
-        if (useChatStore.getState().activeChatId !== activeChatId) return;
-        useTrackerStateStore.getState().setTrackerState(state ?? null);
-      } catch {
-        /* Non-critical refresh failure; the next tracker load will fetch again. */
-      }
-    },
-    [activeChatId, refreshWorldStateOnTimelineChange],
-  );
-
-  const flushTrackerPatchesForTimelineAction = useCallback(
-    async (
-      actionId: number,
-      errorMessage: string,
-      shouldReportFailure: () => boolean = () => swipeActionSeq.current === actionId,
-    ) => {
-      const flushPatch = useTrackerStateStore.getState().flushPatch;
-      if (!flushPatch) return true;
-      try {
-        await flushPatch();
-        return true;
-      } catch {
-        if (shouldReportFailure()) {
-          toast.error(errorMessage);
-        }
-        return false;
-      }
-    },
-    [],
-  );
-
-  const clearRefreshingTimeline = useCallback(
-    (actionId: number) => {
-      if (swipeActionSeq.current === actionId) {
-        useTrackerStateStore.getState().clearRefreshingChat(activeChatId);
-      }
-    },
-    [activeChatId],
-  );
-
-  const scheduleVisibleWorldStateRefresh = useCallback(
-    (actionId: number, target?: WorldStateTarget | null) => {
-      if (!refreshWorldStateOnTimelineChange) return;
-      const run = () => {
-        if (swipeActionSeq.current !== actionId) return;
-        useTrackerStateStore.getState().setRefreshingChat(activeChatId);
-        void refreshVisibleWorldState(target).finally(() => clearRefreshingTimeline(actionId));
-      };
-      const idleWindow = window as Window & {
-        requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
-      };
-      if (typeof idleWindow.requestIdleCallback === "function") {
-        idleWindow.requestIdleCallback(run, { timeout: 500 });
-      } else {
-        window.setTimeout(run, 16);
-      }
-    },
-    [activeChatId, clearRefreshingTimeline, refreshVisibleWorldState, refreshWorldStateOnTimelineChange],
-  );
+  const deleteDialogSwipeCount = readMessageSwipeCount(deleteDialogMessage);
+  const deleteDialogCanDeleteSwipe = deleteDialogSwipeCount > 1;
+  const deleteDialogActiveSwipeIndex = deleteDialogMessage
+    ? Math.max(0, Math.min(deleteDialogSwipeCount - 1, deleteDialogMessage.activeSwipeIndex ?? 0))
+    : 0;
 
   const handleDelete = useCallback((messageId: string) => {
     setDeleteDialogMessageId(messageId);
   }, []);
 
-  const handleDeleteConfirm = useCallback(() => {
-    const messageId = deleteDialogMessageId;
+  const closeDeleteDialog = useCallback(() => {
     setDeleteDialogMessageId(null);
-    if (!messageId) return;
-    const actionId = ++swipeActionSeq.current;
-    void (async () => {
-      try {
-        if (
-          !(await flushTrackerPatchesForTimelineAction(
-            actionId,
-            "Could not save tracker changes before deleting the message.",
-          ))
-        ) {
-          return;
-        }
-        if (swipeActionSeq.current !== actionId) return;
-        destructiveTimelineActionSeq.current += 1;
-        await deleteMessage.mutateAsync(messageId);
-        if (swipeActionSeq.current !== actionId) return;
-        scheduleVisibleWorldStateRefresh(actionId);
-      } catch {
-        if (swipeActionSeq.current !== actionId) return;
-        toast.error("Couldn't delete the message. Try again.");
-      }
-    })();
-  }, [deleteDialogMessageId, deleteMessage, flushTrackerPatchesForTimelineAction, scheduleVisibleWorldStateRefresh]);
+  }, []);
 
-  const handleDeleteSwipe = useCallback(() => {
-    const messageId = deleteDialogMessageId;
-    const index = deleteDialogActiveSwipeIndex;
+  const handleDeleteConfirm = useCallback(() => {
+    const targetId = deleteDialogMessageId;
+    const chatId = activeChatId;
+    if (!targetId || !chatId) return;
     setDeleteDialogMessageId(null);
-    if (!messageId || !deleteDialogCanDeleteSwipe) return;
-    const actionId = ++swipeActionSeq.current;
+
     void (async () => {
+      swipeActionSeqRef.current += 1;
+      await flushTrackerPatches();
+      destructiveTimelineActionSeqRef.current += 1;
       try {
-        if (
-          !(await flushTrackerPatchesForTimelineAction(
-            actionId,
-            "Could not save tracker changes before deleting the swipe.",
-          ))
-        ) {
-          return;
+        await deleteMessage.mutateAsync(targetId);
+        if (refreshWorldStateOnTimelineChange) {
+          scheduleWorldStateRefresh(chatId);
         }
-        if (swipeActionSeq.current !== actionId) return;
-        destructiveTimelineActionSeq.current += 1;
-        await deleteSwipe.mutateAsync({ messageId, index });
-        if (swipeActionSeq.current !== actionId) return;
-        scheduleVisibleWorldStateRefresh(actionId);
-      } catch {
-        if (swipeActionSeq.current !== actionId) return;
-        toast.error("Couldn't delete the swipe. Try again.");
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't delete the message. Try again." }));
       }
     })();
   }, [
+    activeChatId,
+    deleteDialogMessageId,
+    deleteMessage,
+    flushTrackerPatches,
+    refreshWorldStateOnTimelineChange,
+    scheduleWorldStateRefresh,
+  ]);
+
+  const handleDeleteSwipe = useCallback(() => {
+    const targetId = deleteDialogMessageId;
+    const chatId = activeChatId;
+    const swipeIndex = deleteDialogActiveSwipeIndex;
+    if (!targetId || !chatId || !deleteDialogCanDeleteSwipe) return;
+    setDeleteDialogMessageId(null);
+
+    void (async () => {
+      swipeActionSeqRef.current += 1;
+      await flushTrackerPatches();
+      destructiveTimelineActionSeqRef.current += 1;
+      try {
+        await deleteSwipe.mutateAsync({ messageId: targetId, index: swipeIndex });
+        if (refreshWorldStateOnTimelineChange) {
+          scheduleWorldStateRefresh(chatId);
+        }
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't delete this swipe. Try again." }));
+      }
+    })();
+  }, [
+    activeChatId,
     deleteDialogActiveSwipeIndex,
     deleteDialogCanDeleteSwipe,
     deleteDialogMessageId,
     deleteSwipe,
-    flushTrackerPatchesForTimelineAction,
-    scheduleVisibleWorldStateRefresh,
+    flushTrackerPatches,
+    refreshWorldStateOnTimelineChange,
+    scheduleWorldStateRefresh,
   ]);
 
   const handleDeleteMore = useCallback(() => {
-    if (deleteDialogMessageId) {
-      const startIdx = messages?.findIndex((message) => message.id === deleteDialogMessageId) ?? -1;
-      if (messages && startIdx >= 0) {
-        const ids = new Set<string>();
-        for (let index = startIdx; index < messages.length; index += 1) ids.add(messages[index]!.id);
-        setSelectedMessageIds(ids);
-      } else {
-        setSelectedMessageIds(new Set([deleteDialogMessageId]));
-      }
-    }
+    const targetId = deleteDialogMessageId;
+    const list = messagesRef.current ?? [];
     setDeleteDialogMessageId(null);
-    setMultiSelectMode(true);
-  }, [deleteDialogMessageId, messages]);
+    if (!targetId) return;
 
-  const handleToggleSelectMessage = useCallback(
-    (toggle: MessageSelectionToggle) => {
-      const { messageId, orderIndex, checked, shiftKey } = toggle;
-      setSelectedMessageIds((previous) => {
-        const next = new Set(previous);
-        if (shiftKey && selectionAnchorIndex != null) {
-          const start = Math.min(selectionAnchorIndex, orderIndex);
-          const end = Math.max(selectionAnchorIndex, orderIndex);
-          for (let current = start; current <= end; current += 1) {
-            const rangeMessageId = messageIdByOrderIndex.get(current);
-            if (!rangeMessageId) continue;
-            if (checked) next.add(rangeMessageId);
-            else next.delete(rangeMessageId);
-          }
-        } else {
-          if (checked) next.add(messageId);
-          else next.delete(messageId);
-        }
-        return next;
-      });
-      if (!shiftKey || selectionAnchorIndex == null) {
-        setSelectionAnchorIndex(orderIndex);
+    const startIndex = list.findIndex((message) => message.id === targetId);
+    const nextSelected = new Set<string>();
+    if (startIndex >= 0) {
+      for (let index = startIndex; index < list.length; index += 1) {
+        const message = list[index];
+        if (message) nextSelected.add(message.id);
       }
-    },
-    [messageIdByOrderIndex, selectionAnchorIndex],
-  );
+      selectionAnchorIndexRef.current = startIndex;
+    } else {
+      nextSelected.add(targetId);
+      selectionAnchorIndexRef.current = null;
+    }
+    setSelectedMessageIds(nextSelected);
+    setMultiSelectMode(true);
+  }, [deleteDialogMessageId]);
 
   const handleBulkDelete = useCallback(() => {
-    const messageIds = [...selectedMessageIds];
-    if (messageIds.length === 0) return;
-    const actionId = ++swipeActionSeq.current;
+    const chatId = activeChatId;
+    const ids = Array.from(selectedMessageIds);
+    if (!chatId || ids.length === 0) return;
+
+    setMultiSelectMode(false);
+    setSelectedMessageIds(new Set());
+    selectionAnchorIndexRef.current = null;
+
     void (async () => {
+      swipeActionSeqRef.current += 1;
+      await flushTrackerPatches();
+      destructiveTimelineActionSeqRef.current += 1;
       try {
-        if (
-          !(await flushTrackerPatchesForTimelineAction(
-            actionId,
-            "Could not save tracker changes before deleting messages.",
-          ))
-        ) {
-          return;
+        await deleteMessages.mutateAsync(ids);
+        if (refreshWorldStateOnTimelineChange) {
+          scheduleWorldStateRefresh(chatId);
         }
-        if (swipeActionSeq.current !== actionId) return;
-        destructiveTimelineActionSeq.current += 1;
-        await deleteMessages.mutateAsync(messageIds);
-        if (swipeActionSeq.current !== actionId) return;
-        scheduleVisibleWorldStateRefresh(actionId);
-        if (swipeActionSeq.current !== actionId) return;
-        setMultiSelectMode(false);
-        setSelectedMessageIds(new Set());
-        setSelectionAnchorIndex(null);
-      } catch {
-        if (swipeActionSeq.current !== actionId) return;
-        toast.error("Couldn't delete those messages. Try again.");
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't delete the selected messages. Try again." }));
       }
     })();
-  }, [deleteMessages, flushTrackerPatchesForTimelineAction, scheduleVisibleWorldStateRefresh, selectedMessageIds]);
+  }, [
+    activeChatId,
+    deleteMessages,
+    flushTrackerPatches,
+    refreshWorldStateOnTimelineChange,
+    scheduleWorldStateRefresh,
+    selectedMessageIds,
+  ]);
+
+  const handleToggleSelectMessage = useCallback(
+    ({ messageId, orderIndex, checked, shiftKey }: MessageSelectionToggle) => {
+      setSelectedMessageIds((previous) => {
+        const next = new Set(previous);
+        const anchor = selectionAnchorIndexRef.current;
+
+        if (shiftKey && anchor !== null) {
+          const start = Math.min(anchor, orderIndex);
+          const end = Math.max(anchor, orderIndex);
+          const list = messagesRef.current;
+          const useOrderIndexMap = messageIdByOrderIndex.get(orderIndex) === messageId;
+
+          for (let index = start; index <= end; index += 1) {
+            const id = useOrderIndexMap
+              ? messageIdByOrderIndex.get(index)
+              : (list?.[index]?.id ?? messageIdByOrderIndex.get(index));
+            if (!id) continue;
+            if (checked) next.add(id);
+            else next.delete(id);
+          }
+        } else if (checked) {
+          next.add(messageId);
+        } else {
+          next.delete(messageId);
+        }
+
+        return next;
+      });
+      selectionAnchorIndexRef.current = orderIndex;
+    },
+    [messageIdByOrderIndex],
+  );
 
   const handleCancelMultiSelect = useCallback(() => {
     setMultiSelectMode(false);
     setSelectedMessageIds(new Set());
-    setSelectionAnchorIndex(null);
+    selectionAnchorIndexRef.current = null;
   }, []);
-
-  useEffect(() => {
-    setMultiSelectMode(false);
-    setSelectedMessageIds(new Set());
-    setSelectionAnchorIndex(null);
-    peekPromptActionSeq.current += 1;
-    setPeekPromptData(null);
-    setDeleteDialogMessageId(null);
-  }, [activeChatId]);
 
   const handleUnselectAllMessages = useCallback(() => {
     setSelectedMessageIds(new Set());
+    selectionAnchorIndexRef.current = null;
   }, []);
 
   const handleSelectAllAboveSelection = useCallback(() => {
-    if (!messages || messages.length === 0) return;
+    const list = messagesRef.current ?? [];
+    if (list.length === 0) return;
+
     setSelectedMessageIds((previous) => {
       if (previous.size === 0) return previous;
-      let firstIdx = -1;
-      for (let index = 0; index < messages.length; index += 1) {
-        if (previous.has(messages[index]!.id)) {
-          firstIdx = index;
+      let boundaryIndex = -1;
+      for (let index = 0; index < list.length; index += 1) {
+        if (previous.has(list[index]!.id)) {
+          boundaryIndex = index;
           break;
         }
       }
-      if (firstIdx <= 0) return previous;
+      if (boundaryIndex < 0) return previous;
+
       const next = new Set(previous);
-      for (let index = 0; index < firstIdx; index += 1) next.add(messages[index]!.id);
+      for (let index = 0; index <= boundaryIndex; index += 1) {
+        next.add(list[index]!.id);
+      }
       return next;
     });
-  }, [messages]);
+  }, []);
 
   const handleSelectAllBelowSelection = useCallback(() => {
-    if (!messages || messages.length === 0) return;
+    const list = messagesRef.current ?? [];
+    if (list.length === 0) return;
+
     setSelectedMessageIds((previous) => {
       if (previous.size === 0) return previous;
-      let lastIdx = -1;
-      for (let index = messages.length - 1; index >= 0; index -= 1) {
-        if (previous.has(messages[index]!.id)) {
-          lastIdx = index;
+      let boundaryIndex = -1;
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        if (previous.has(list[index]!.id)) {
+          boundaryIndex = index;
           break;
         }
       }
-      if (lastIdx < 0 || lastIdx >= messages.length - 1) return previous;
+      if (boundaryIndex < 0) return previous;
+
       const next = new Set(previous);
-      for (let index = lastIdx + 1; index < messages.length; index += 1) next.add(messages[index]!.id);
+      for (let index = boundaryIndex; index < list.length; index += 1) {
+        next.add(list[index]!.id);
+      }
       return next;
     });
-  }, [messages]);
+  }, []);
 
   const handleRegenerate = useCallback(
     async (messageId: string, options?: RegenerateOptions) => {
-      const targetChatId = readString(options?.chatId).trim() || activeChatId;
-      const chatState = useChatStore.getState();
-      if (!targetChatId || (chatState.isStreaming && chatState.streamingChatId === targetChatId)) return;
-      if (
-        !options?.skipTouchConfirm &&
-        window.matchMedia("(pointer: coarse)").matches &&
-        !(await showConfirmDialog({
-          title: "Regenerate Message",
-          message: "Regenerate this message as a new swipe?",
-          confirmLabel: "Regenerate",
-        }))
-      ) {
+      const targetChatId = options?.chatId?.trim() || activeChatId;
+      if (!targetChatId) return;
+      if (isChatStreamingInStore(targetChatId)) return;
+
+      if (!options?.skipTouchConfirm && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        if (window.matchMedia("(pointer: coarse)").matches) {
+          const confirmed = await showConfirmDialog({
+            title: "Regenerate Message",
+            message: "Regenerate this message as a new swipe?",
+            confirmLabel: "Regenerate",
+          });
+          if (!confirmed) return;
+        }
+      }
+
+      const forCharacterId = options?.forCharacterId ?? null;
+      if (options?.continueResponse) {
+        try {
+          await generate({
+            chatId: targetChatId,
+            connectionId: null,
+            forCharacterId,
+          });
+        } catch (error) {
+          if (options.propagateErrors) throw error;
+        }
         return;
       }
+
+      const guideGenerations = useUIStore.getState().guideGenerations;
+      const generationGuide = useChatStore.getState().currentInput.trim();
+      const hasGuide = guideGenerations && generationGuide.length > 0;
+
       try {
-        if (options?.continueResponse) {
-          const forCharacterId = readString(options.forCharacterId).trim() || null;
-          await generate({ chatId: targetChatId, connectionId: null, forCharacterId });
-          return;
-        }
-        const currentInput = useChatStore.getState().currentInput;
-        const generationGuide = currentInput.trim();
-        const hasInput = generationGuide.length > 0;
-        const forCharacterId = readString(options?.forCharacterId).trim() || null;
-        const regenerateArgs = {
+        await generate({
           chatId: targetChatId,
           connectionId: null,
           regenerateMessageId: messageId,
           forCharacterId,
-        };
-        await generate(
-          guideGenerations && hasInput
+          ...(hasGuide
             ? {
-                ...regenerateArgs,
                 generationGuide: buildGuidedGenerationInstructionMessage(generationGuide),
-                generationGuideSource: "guide",
-                // The guide now belongs to this request (Retry replays it), so it leaves the box. A refused start keeps it.
+                generationGuideSource: "guide" as const,
                 onStarted: () => dispatchGenerationGuideUsed({ chatId: targetChatId, text: generationGuide }),
               }
-            : regenerateArgs,
-        );
+            : {}),
+        });
       } catch (error) {
-        /* Error toast is shown by the generate hook. */
         if (options?.propagateErrors) throw error;
       }
     },
-    [activeChatId, generate, guideGenerations],
+    [activeChatId, generate],
   );
 
   const handleRetryFailedAgents = useCallback(async () => {
-    if (!activeChatId || isStreaming || agentProcessing || failedAgentTypes.length === 0) return;
-    await retryAgents(activeChatId, failedAgentTypes);
-  }, [activeChatId, agentProcessing, failedAgentTypes, isStreaming, retryAgents]);
+    if (!activeChatId) return;
+    if (isChatStreamingInStore(activeChatId) || useAgentStore.getState().isProcessing) return;
+    const failed = useAgentStore.getState().failedAgentTypes;
+    if (failed.length === 0) return;
+
+    try {
+      await retryAgents(activeChatId, failed);
+    } catch {
+      // retryAgents surfaces user-facing toast errors.
+    }
+  }, [activeChatId, retryAgents]);
 
   const handleRetryAgent = useCallback(
-    async (agentType: string, options?: { allowDuringGeneration?: boolean; requestedMusicVolume?: number }) => {
-      const type = agentType.trim();
-      const canRunDuringGeneration = type === "music-dj" && options?.allowDuringGeneration === true && isStreaming;
-      if (
-        !activeChatId ||
-        !type ||
-        (isStreaming && !canRunDuringGeneration) ||
-        (agentProcessing && !canRunDuringGeneration)
-      ) {
-        return;
+    async (agentType: string, options?: RetryAgentOptions) => {
+      if (!activeChatId) return;
+      const streaming = isChatStreamingInStore(activeChatId);
+      const processing = useAgentStore.getState().isProcessing;
+      const allowBackgroundMusic = agentType === "music-dj" && options?.allowDuringGeneration === true && streaming;
+
+      if (streaming && !allowBackgroundMusic) return;
+      if (processing && !allowBackgroundMusic) return;
+
+      const retryOptions: Record<string, unknown> = {};
+      if (allowBackgroundMusic) {
+        retryOptions.runInBackground = true;
       }
-      await retryAgents(activeChatId, [type], {
-        ...(typeof options?.requestedMusicVolume === "number"
-          ? { requestedMusicVolume: options.requestedMusicVolume }
-          : {}),
-        ...(canRunDuringGeneration ? { runInBackground: true } : {}),
-      });
+      if (typeof options?.requestedMusicVolume === "number") {
+        retryOptions.requestedMusicVolume = options.requestedMusicVolume;
+      }
+
+      if (Object.keys(retryOptions).length > 0) {
+        await retryAgents(activeChatId, [agentType], retryOptions);
+      } else {
+        await retryAgents(activeChatId, [agentType]);
+      }
     },
-    [activeChatId, agentProcessing, isStreaming, retryAgents],
+    [activeChatId, retryAgents],
   );
 
   const handleRerunTrackers = useCallback(async () => {
-    if (!activeChatId || isStreaming || agentProcessing) return;
-    const types = Array.from(enabledAgentTypes).filter((type) => TRACKER_AGENT_IDS.has(type));
-    if (types.length === 0) return;
-    await retryAgents(activeChatId, types);
-  }, [activeChatId, agentProcessing, enabledAgentTypes, isStreaming, retryAgents]);
+    if (!activeChatId) return;
+    if (isChatStreamingInStore(activeChatId) || useAgentStore.getState().isProcessing) return;
+
+    const trackerIds = Array.from(enabledAgentTypes).filter((id) => TRACKER_AGENT_TYPE_IDS.has(id));
+    if (trackerIds.length === 0) return;
+
+    try {
+      await retryAgents(activeChatId, trackerIds);
+    } catch {
+      // retryAgents surfaces user-facing toast errors.
+    }
+  }, [activeChatId, enabledAgentTypes, retryAgents]);
 
   const handleRerunSingleTracker = useCallback(
     async (agentType: string) => {
-      if (!activeChatId || isStreaming || agentProcessing) return;
-      if (!TRACKER_AGENT_IDS.has(agentType) || !enabledAgentTypes.has(agentType)) return;
-      await retryAgents(activeChatId, [agentType]);
+      if (!activeChatId) return;
+      if (isChatStreamingInStore(activeChatId) || useAgentStore.getState().isProcessing) return;
+      if (!TRACKER_AGENT_TYPE_IDS.has(agentType) || !enabledAgentTypes.has(agentType)) return;
+
+      try {
+        await retryAgents(activeChatId, [agentType]);
+      } catch {
+        // retryAgents surfaces user-facing toast errors.
+      }
     },
-    [activeChatId, agentProcessing, enabledAgentTypes, isStreaming, retryAgents],
+    [activeChatId, enabledAgentTypes, retryAgents],
   );
 
   const handleIllustrate = useCallback(
     async (source?: SaveMomentSource) => {
-      const forMessageId = readString(source?.messageId).trim();
-      await retryAgents(activeChatId, ["illustrator"], {
-        ...(forMessageId ? { forMessageId } : {}),
-        illustratorManualRequest: true,
-      });
+      const targetChatId = source?.chatId?.trim() || activeChatId;
+      if (!targetChatId) return;
+      if (isChatStreamingInStore(targetChatId) || useAgentStore.getState().isProcessing) return;
+
+      const options: Record<string, unknown> = { illustratorManualRequest: true };
+      const targetMessageId = source?.messageId?.trim();
+      if (targetMessageId) {
+        options.forMessageId = targetMessageId;
+      }
+
+      try {
+        await retryAgents(targetChatId, ["illustrator"], options);
+      } catch {
+        // retryAgents surfaces user-facing toast errors.
+      }
     },
     [activeChatId, retryAgents],
   );
 
   const handleSetActiveSwipe = useCallback(
     (messageId: string, index: number) => {
-      const actionId = ++swipeActionSeq.current;
-      const requestId = ++swipeRequestSeqCounterRef.current;
-      const destructiveTimelineActionId = destructiveTimelineActionSeq.current;
-      const initialStoreChatId = useChatStore.getState().activeChatId;
-      const mutateSwipe = setActiveSwipeRef.current.mutateAsync;
-      const previousMutation = pendingSwipeMutationsRef.current.get(messageId);
-      let resolvePendingTransition: () => void = () => undefined;
-      const pendingTransition = new Promise<void>((resolve) => {
-        resolvePendingTransition = resolve;
-      });
-      swipeRequestSeqRef.current.set(messageId, requestId);
-      pendingSwipeMutationsRef.current.set(messageId, pendingTransition);
-      const isLatestSwipeRequest = () => swipeRequestSeqRef.current.get(messageId) === requestId;
-      const stillOnTargetChat = () =>
-        !initialStoreChatId || useChatStore.getState().activeChatId === initialStoreChatId;
-      const canPersistSwipeRequest = () =>
-        destructiveTimelineActionSeq.current === destructiveTimelineActionId &&
-        isLatestSwipeRequest() &&
-        stillOnTargetChat();
-      const ownsTimelineSideEffects = () =>
-        swipeActionSeq.current === actionId && isLatestSwipeRequest() && stillOnTargetChat();
-      void (async () => {
-        try {
-          if (
-            refreshWorldStateOnTimelineChange &&
-            !(await flushTrackerPatchesForTimelineAction(
-              actionId,
-              "Could not save tracker changes before switching swipes.",
-              canPersistSwipeRequest,
-            ))
-          ) {
-            return;
+      const chatId = activeChatId;
+      if (!chatId) return;
+
+      const requestSeq = (swipeRequestSeqRef.current.get(messageId) ?? 0) + 1;
+      swipeRequestSeqRef.current.set(messageId, requestSeq);
+      const actionSeq = swipeActionSeqRef.current;
+      const destructiveSeq = destructiveTimelineActionSeqRef.current;
+
+      const isStale = () =>
+        activeChatIdRef.current !== chatId ||
+        swipeRequestSeqRef.current.get(messageId) !== requestSeq ||
+        swipeActionSeqRef.current !== actionSeq ||
+        destructiveTimelineActionSeqRef.current !== destructiveSeq;
+
+      const previous = pendingSwipeMutationsRef.current.get(messageId) ?? Promise.resolve();
+      const task = previous
+        .catch(() => undefined)
+        .then(async () => {
+          if (isStale()) return;
+          if (refreshWorldStateOnTimelineChange) {
+            await flushTrackerPatches();
+            if (isStale()) return;
           }
-          if (!canPersistSwipeRequest()) return;
-          if (previousMutation) {
-            try {
-              await previousMutation;
-            } catch {
-              // The active action below will report its own failure if needed.
-            }
+          await setActiveSwipe.mutateAsync({ messageId, index });
+          if (isStale()) return;
+          if (refreshWorldStateOnTimelineChange) {
+            scheduleWorldStateRefresh(chatId);
           }
-          if (!canPersistSwipeRequest()) return;
-          const mutation = mutateSwipe({ messageId, index });
-          await mutation;
-          if (!ownsTimelineSideEffects()) return;
-          scheduleVisibleWorldStateRefresh(actionId);
-        } catch (error) {
-          if (canPersistSwipeRequest()) {
-            toast.error(toUserMessage(error, { fallback: "Couldn't switch swipes. Try again." }));
+        })
+        .catch((error) => {
+          if (!isStale()) {
+            toast.error(toUserMessage(error, { fallback: "Couldn't switch swipe. Try again." }));
           }
-        } finally {
-          resolvePendingTransition();
-          if (pendingSwipeMutationsRef.current.get(messageId) === pendingTransition) {
+        })
+        .finally(() => {
+          if (pendingSwipeMutationsRef.current.get(messageId) === task) {
             pendingSwipeMutationsRef.current.delete(messageId);
           }
-          if (isLatestSwipeRequest()) {
-            swipeRequestSeqRef.current.delete(messageId);
-          }
-        }
-      })();
+        });
+
+      pendingSwipeMutationsRef.current.set(messageId, task);
     },
-    [
-      flushTrackerPatchesForTimelineAction,
-      refreshWorldStateOnTimelineChange,
-      scheduleVisibleWorldStateRefresh,
-      setActiveSwipeRef,
-    ],
+    [activeChatId, flushTrackerPatches, refreshWorldStateOnTimelineChange, scheduleWorldStateRefresh, setActiveSwipe],
   );
 
   const handleEdit = useCallback(
     async (messageId: string, content: string) => {
-      const formattedContent = formatTextQuotes(content, quoteFormat);
+      const quoteFormat = useUIStore.getState().quoteFormat;
+      const formatted = formatTextQuotes(content, quoteFormat);
       try {
-        await updateMessageRef.current.mutateAsync({ messageId, content: formattedContent });
+        await updateMessage.mutateAsync({ messageId, content: formatted });
       } catch (error) {
-        // Rethrow so the editor stays open with the typed text and shows its own error.
         toast.error(toUserMessage(error, { fallback: "Couldn't save your edit. Try again." }));
         throw error;
       }
     },
-    [quoteFormat, updateMessageRef],
+    [updateMessage],
   );
 
   const handleToggleConversationStart = useCallback(
     (messageId: string, current: boolean) => {
-      updateMessageExtraRef.current.mutate({ messageId, extra: { isConversationStart: !current } });
+      updateMessageExtra.mutate({ messageId, extra: { isConversationStart: !current } });
     },
-    [updateMessageExtraRef],
+    [updateMessageExtra],
   );
 
   const handleToggleHiddenFromAI = useCallback(
     (messageId: string, current: boolean) => {
-      updateMessageExtraRef.current.mutate({ messageId, extra: { hiddenFromAI: !current, hiddenFromAi: !current } });
+      updateMessageExtra.mutate({ messageId, extra: { hiddenFromAI: !current, hiddenFromAi: !current } });
     },
-    [updateMessageExtraRef],
+    [updateMessageExtra],
   );
 
   const handleBranch = useCallback(
     async (messageId: string) => {
-      if (!activeChatId || pendingBranchMessageIdsRef.current.has(messageId)) return;
-      pendingBranchMessageIdsRef.current.add(messageId);
+      if (!activeChatId || pendingBranchIdsRef.current.has(messageId)) return;
+      pendingBranchIdsRef.current.add(messageId);
       try {
-        const newChat = await branchChatRef.current.mutateAsync({
-          chatId: activeChatId,
-          upToMessageId: messageId,
-        });
-        if (newChat) useChatStore.getState().setActiveChatId(newChat.id);
-      } catch (error) {
-        toast.error(toUserMessage(error, { fallback: "Couldn't create the branch. Try again." }));
+        const newChat = await branchChat.mutateAsync({ chatId: activeChatId, upToMessageId: messageId });
+        if (newChat?.id) {
+          setActiveChatId(newChat.id);
+        }
+      } catch {
+        toast.error("Couldn't create the branch. Try again.");
       } finally {
-        pendingBranchMessageIdsRef.current.delete(messageId);
+        pendingBranchIdsRef.current.delete(messageId);
       }
     },
-    [activeChatId, branchChatRef],
+    [activeChatId, branchChat, setActiveChatId],
   );
+
+  const closePeekPrompt = useCallback(() => {
+    peekPromptActionSeqRef.current += 1;
+    setPeekPromptData(null);
+  }, []);
 
   const handlePeekPrompt = useCallback(
     (options?: PeekPromptOptions) => {
-      const actionId = ++peekPromptActionSeq.current;
-      const messageId = options?.messageId ?? null;
-      setPeekPromptData({ messages: [], parameters: null, generationInfo: null, loading: true });
+      const chatId = activeChatId;
+      if (!chatId) return;
+
+      const seq = ++peekPromptActionSeqRef.current;
+      const targetMessageId = options?.messageId?.trim() || null;
 
       void (async () => {
-        while (messageId) {
-          const pendingSwipeMutation = pendingSwipeMutationsRef.current.get(messageId);
-          if (!pendingSwipeMutation) break;
-          await pendingSwipeMutation;
-          if (pendingSwipeMutationsRef.current.get(messageId) === pendingSwipeMutation) break;
+        if (targetMessageId) {
+          const pendingSwipe = pendingSwipeMutationsRef.current.get(targetMessageId);
+          if (pendingSwipe) {
+            await pendingSwipe.catch(() => undefined);
+          }
         }
-        if (peekPromptActionSeq.current !== actionId) return;
-        const latestMessage = messageId ? messagesRef.current?.find((message) => message.id === messageId) : undefined;
+        if (peekPromptActionSeqRef.current !== seq || activeChatIdRef.current !== chatId) return;
+
+        let latestMessage: MessageWithSwipes | null = null;
+        if (targetMessageId) {
+          const cached = queryClient.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
+          if (cached?.pages) {
+            for (const page of cached.pages) {
+              const found = page.find((entry) => entry.id === targetMessageId);
+              if (found) {
+                latestMessage = found as MessageWithSwipes;
+                break;
+              }
+            }
+          }
+          if (!latestMessage) {
+            latestMessage = messagesRef.current?.find((entry) => entry.id === targetMessageId) ?? null;
+          }
+        }
+
         const savedSnapshot =
           promptSnapshotForMessage(latestMessage) ?? promptSnapshotToPeekPromptData(options?.promptSnapshot);
         if (savedSnapshot) {
           setPeekPromptData(savedSnapshot);
           return;
         }
-        peekPromptRef.current.mutate(
+
+        setPeekPromptData({ messages: [], parameters: null, loading: true });
+        peekPrompt.mutate(
           {
-            chatId: activeChatId,
+            chatId,
             forCharacterId: options?.forCharacterId ?? null,
-            beforeMessageId: messageId,
-            userMessage: readString(options?.userMessage ?? options?.message).trim() || null,
-            attachments: options?.attachments ?? null,
+            beforeMessageId: targetMessageId,
+            message: options?.message ?? null,
+            userMessage: options?.userMessage ?? null,
+            attachments: options?.attachments ? [...options.attachments] : null,
           },
           {
-            onSuccess: (data) => {
-              if (peekPromptActionSeq.current === actionId) {
-                const peekData = data as PeekPromptData;
-                setPeekPromptData({
-                  ...peekData,
-                  agentNote:
-                    messageId != null
-                      ? "No saved prompt snapshot was available for this response, so this was rebuilt from current chat data before the selected message."
-                      : peekData.agentNote,
-                });
-              }
+            onSuccess: (result) => {
+              if (peekPromptActionSeqRef.current !== seq || activeChatIdRef.current !== chatId) return;
+              setPeekPromptData({
+                messages: result.messages,
+                previewMessages: result.previewMessages,
+                parameters: result.parameters,
+                promptPresetId: result.promptPresetId,
+                source: result.source,
+                exact: result.exact,
+                generationInfo: result.generationInfo,
+                agentNote:
+                  targetMessageId !== null
+                    ? (result.agentNote ?? MESSAGE_LIVE_PREVIEW_FALLBACK_NOTE)
+                    : result.agentNote,
+                budget: result.budget,
+              });
             },
             onError: (error) => {
-              if (peekPromptActionSeq.current !== actionId) return;
+              if (peekPromptActionSeqRef.current !== seq || activeChatIdRef.current !== chatId) return;
               setPeekPromptData({
                 messages: [],
                 parameters: null,
-                generationInfo: null,
-                error: error instanceof Error ? error.message : "Could not assemble prompt.",
+                error: toUserMessage(error, { fallback: "Couldn't assemble prompt preview." }),
               });
             },
           },
         );
       })();
     },
-    [activeChatId, messagesRef, peekPromptRef],
+    [activeChatId, peekPrompt, queryClient],
   );
-
-  const closePeekPrompt = useCallback(() => {
-    peekPromptActionSeq.current++;
-    setPeekPromptData(null);
-  }, []);
 
   const lastAssistantMessageId = useMemo(() => {
     if (!messages) return null;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
-      if (messages[index]!.role === "assistant") return messages[index]!.id;
+      const message = messages[index];
+      if (message?.role === "assistant") return message.id;
     }
     return null;
   }, [messages]);
@@ -792,8 +986,10 @@ export function useChatTimelineActions({
   const latestAssistantMessageForSwipes = useMemo(() => {
     if (!messages) return null;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const candidate = messages[index]!;
-      if (candidate.role === "assistant") return candidate;
+      const message = messages[index];
+      if (message && message.role === "assistant" && message.extra?.hiddenFromUser !== true) {
+        return message;
+      }
     }
     return null;
   }, [messages]);
@@ -801,29 +997,37 @@ export function useChatTimelineActions({
   const latestMessageForEdit = useMemo(() => {
     if (!messages) return null;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const candidate = messages[index]!;
-      if (candidate.role !== "user" && candidate.role !== "assistant") continue;
-      const extra = readMessageExtra(candidate);
-      if (extra?.hiddenFromUser === true) continue;
-      return candidate;
+      const message = messages[index];
+      if (message && message.extra?.hiddenFromUser !== true) {
+        return message;
+      }
     }
     return null;
   }, [messages]);
 
   const isGrouped = useCallback(
     (index: number) => {
-      if (index === 0 || !messages) return false;
-      const prev = messages[index - 1];
-      const curr = messages[index];
-      if (!prev || !curr) return false;
-      if (prev.role !== curr.role || prev.characterId !== curr.characterId) return false;
-      if (prev.role === "user" && curr.role === "user") {
-        const prevSnapshot = readRecord(readMessageExtra(prev).personaSnapshot);
-        const currSnapshot = readRecord(readMessageExtra(curr).personaSnapshot);
-        const prevId = readString(prevSnapshot.personaId);
-        const currId = readString(currSnapshot.personaId);
-        if (prevId && currId && prevId !== currId) return false;
+      if (!messages || index <= 0 || index >= messages.length) return false;
+      const current = messages[index];
+      if (!current) return false;
+
+      let previousIndex = index - 1;
+      while (previousIndex >= 0 && messages[previousIndex]?.extra?.hiddenFromUser === true) {
+        previousIndex -= 1;
       }
+      if (previousIndex < 0) return false;
+
+      const previous = messages[previousIndex];
+      if (!previous) return false;
+      if (previous.role !== current.role) return false;
+      if ((previous.characterId ?? null) !== (current.characterId ?? null)) return false;
+
+      if (current.role === "user") {
+        if (readUserMessagePersonaId(previous) !== readUserMessagePersonaId(current)) {
+          return false;
+        }
+      }
+
       return true;
     },
     [messages],
@@ -833,30 +1037,32 @@ export function useChatTimelineActions({
     isStreaming,
     regenerateMessageId,
     agentProcessing,
-    failedAgentTypes,
+    peekPromptData,
+    closePeekPrompt,
     deleteDialogMessageId,
     deleteDialogCanDeleteSwipe,
     deleteDialogActiveSwipeIndex,
     deleteDialogSwipeCount,
+    closeDeleteDialog,
     multiSelectMode,
     selectedMessageIds,
-    peekPromptData,
+    lastAssistantMessageId,
     latestAssistantMessageForSwipes,
     latestMessageForEdit,
-    lastAssistantMessageId,
     isGrouped,
     handleDelete,
     handleDeleteConfirm,
     handleDeleteSwipe,
     handleDeleteMore,
-    handleToggleSelectMessage,
     handleBulkDelete,
+    handleToggleSelectMessage,
     handleCancelMultiSelect,
     handleUnselectAllMessages,
     handleSelectAllAboveSelection,
     handleSelectAllBelowSelection,
     handleRegenerate,
     handleRetryFailedAgents,
+    handleRetryAgent,
     handleRerunTrackers,
     handleRerunSingleTracker,
     handleIllustrate,
@@ -866,8 +1072,5 @@ export function useChatTimelineActions({
     handleToggleHiddenFromAI,
     handleBranch,
     handlePeekPrompt,
-    closePeekPrompt,
-    handleRetryAgent,
-    closeDeleteDialog: () => setDeleteDialogMessageId(null),
   };
 }

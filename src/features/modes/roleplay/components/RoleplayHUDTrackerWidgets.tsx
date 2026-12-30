@@ -1,6 +1,5 @@
 import { Suspense, lazy } from "react";
 import { BarChart3, Package, Scroll, SlidersHorizontal, Users } from "lucide-react";
-import { cn } from "../../../../shared/lib/utils";
 import type {
   CharacterStat,
   CustomTrackerField,
@@ -8,8 +7,10 @@ import type {
   PresentCharacter,
   QuestProgress,
 } from "../../../../engine/contracts/types/tracker-state";
+import { cn } from "../../../../shared/lib/utils";
 import type { HudPosition } from "../../../../shared/stores/ui.store";
 import { getTrackerStatPercent } from "../../../runtime/world-state/index";
+import type { TrackerRetryControls } from "./RoleplayHUDTrackerSectionLayout";
 import {
   DeferredHUDPanelFallback,
   WIDGET,
@@ -19,19 +20,28 @@ import {
   useWidgetPopoverController,
 } from "./RoleplayHUDWidgetShell";
 
-const PersonaStatsPanel = lazy(async () =>
+const PersonaStatsPanel = lazy(() =>
   import("./RoleplayHUDPanels").then((module) => ({ default: module.PersonaStatsPanel })),
 );
-const CharactersPanel = lazy(async () =>
+
+const CharactersPanel = lazy(() =>
   import("./RoleplayHUDPanels").then((module) => ({ default: module.CharactersPanel })),
 );
-const InventoryPanel = lazy(async () =>
-  import("./RoleplayHUDPanels").then((module) => ({ default: module.InventoryPanel })),
-);
-const QuestsPanel = lazy(async () => import("./RoleplayHUDPanels").then((module) => ({ default: module.QuestsPanel })));
-const CustomTrackerPanel = lazy(async () =>
+
+const InventoryPanel = lazy(() => import("./RoleplayHUDPanels").then((module) => ({ default: module.InventoryPanel })));
+
+const QuestsPanel = lazy(() => import("./RoleplayHUDPanels").then((module) => ({ default: module.QuestsPanel })));
+
+const CustomTrackerPanel = lazy(() =>
   import("./RoleplayHUDPanels").then((module) => ({ default: module.CustomTrackerPanel })),
 );
+
+interface CharactersWidgetProps extends TrackerRetryControls {
+  characters: PresentCharacter[];
+  onUpdate: (chars: PresentCharacter[]) => void;
+  chatId?: string;
+  layout?: HudPosition;
+}
 
 export function CharactersWidget({
   characters,
@@ -40,39 +50,37 @@ export function CharactersWidget({
   layout = "top",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  characters: PresentCharacter[];
-  onUpdate: (chars: PresentCharacter[]) => void;
-  chatId: string;
-  layout?: HudPosition;
-  onRerunSingleTracker?: (agentType: string) => void;
-  isTrackerRetryBusy?: boolean;
-}) {
-  const { buttonRef, close, open, placement, toggle } = useWidgetPopoverController(layout);
+}: CharactersWidgetProps) {
+  const { open, buttonRef, close, toggle, placement } = useWidgetPopoverController(layout);
+  const visible = characters.slice(0, 3);
+  const overflow = Math.max(0, characters.length - visible.length);
 
   return (
-    <div className="relative">
+    <>
       <button
         ref={buttonRef}
+        type="button"
         onClick={toggle}
-        className={cn(WIDGET, "text-purple-500 dark:text-purple-300")}
         title="Present Characters"
+        aria-label="Present Characters"
+        aria-expanded={open}
+        className={cn(WIDGET, open && "border-[var(--primary)]/50 bg-[var(--primary)]/15")}
       >
         {characters.length > 0 ? (
-          <div className="flex items-center -space-x-0.5">
-            {characters.slice(0, 3).map((c, i) => (
-              <span key={i} className="text-xs max-md:text-[0.5625rem] leading-none">
-                {c.emoji || "👤"}
+          <span className="flex flex-wrap items-center justify-center gap-0.5 leading-none">
+            {visible.map((character, idx) => (
+              <span key={character.characterId || idx} className="text-[0.6875rem] leading-none">
+                {character.emoji || "👤"}
               </span>
             ))}
-            {characters.length > 3 && (
-              <span className="text-[0.5625rem] text-[var(--muted-foreground)]/60 ml-0.5">
-                +{characters.length - 3}
+            {overflow > 0 && (
+              <span className="text-[0.5625rem] font-semibold leading-none text-[var(--muted-foreground)]">
+                +{overflow}
               </span>
             )}
-          </div>
+          </span>
         ) : (
-          <Users size="0.875rem" className="text-purple-400/50 max-md:h-3.5 max-md:w-3.5" />
+          <Users size="0.9375rem" className="shrink-0 text-emerald-400/80" aria-hidden="true" />
         )}
       </button>
 
@@ -93,55 +101,59 @@ export function CharactersWidget({
           />
         </Suspense>
       </WidgetPopover>
-    </div>
+    </>
   );
+}
+
+interface PersonaStatsWidgetProps extends TrackerRetryControls {
+  bars: CharacterStat[];
+  onUpdate: (bars: CharacterStat[]) => void;
+  status?: string;
+  onUpdateStatus?: (status: string) => void;
+  layout?: HudPosition;
 }
 
 export function PersonaStatsWidget({
   bars,
   onUpdate,
-  status,
+  status = "",
   onUpdateStatus,
   layout = "top",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  bars: CharacterStat[];
-  onUpdate: (bars: CharacterStat[]) => void;
-  status: string;
-  onUpdateStatus: (status: string) => void;
-  layout?: HudPosition;
-  onRerunSingleTracker?: (agentType: string) => void;
-  isTrackerRetryBusy?: boolean;
-}) {
-  const { buttonRef, close, open, placement, toggle } = useWidgetPopoverController(layout);
+}: PersonaStatsWidgetProps) {
+  const { open, buttonRef, close, toggle, placement } = useWidgetPopoverController(layout);
+  const previewBars = bars.slice(0, 4);
 
   return (
-    <div className="relative">
-      <button ref={buttonRef} onClick={toggle} className={cn(WIDGET, "text-violet-300")} title="Persona Stats">
-        {bars.length > 0 ? (
-          <div className="flex w-6 max-md:w-8 flex-col justify-center gap-0.5 max-md:gap-px shrink-0">
-            {bars.map((bar) => {
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={toggle}
+        title="Persona Stats"
+        aria-label="Persona Stats"
+        aria-expanded={open}
+        className={cn(WIDGET, open && "border-[var(--primary)]/50 bg-[var(--primary)]/15")}
+      >
+        {previewBars.length > 0 ? (
+          <span className="flex w-7 flex-col gap-0.5" aria-hidden="true">
+            {previewBars.map((bar, idx) => {
               const pct = getTrackerStatPercent(bar);
               return (
-                <div
-                  key={bar.name}
-                  className="h-1 max-md:h-px w-full rounded-full bg-[var(--muted)]/30 dark:bg-foreground/10 overflow-hidden"
-                >
-                  <div
-                    className="h-full rounded-full transition-all duration-500"
+                <span key={bar.statId || idx} className="block h-1 w-full overflow-hidden rounded-full bg-white/15">
+                  <span
+                    className="block h-full rounded-full transition-[width]"
                     style={{ width: `${pct}%`, backgroundColor: bar.color || "#8b5cf6" }}
                   />
-                </div>
+                </span>
               );
             })}
-          </div>
+          </span>
         ) : (
-          <BarChart3 size="0.875rem" className="text-violet-400/40 max-md:h-3.5 max-md:w-3.5" />
+          <BarChart3 size="0.9375rem" className="shrink-0 text-violet-400/80" aria-hidden="true" />
         )}
-        <span className="max-w-full truncate text-[0.5625rem] font-semibold leading-tight shrink-0 md:hidden">
-          Persona
-        </span>
+        <span className="text-[0.625rem] font-medium md:hidden">Persona</span>
       </button>
 
       <WidgetPopover
@@ -151,7 +163,7 @@ export function PersonaStatsWidget({
         placement={placement}
         className="w-60 max-h-80 overflow-y-auto"
       >
-        <Suspense fallback={<DeferredHUDPanelFallback label="Loading persona stats…" />}>
+        <Suspense fallback={<DeferredHUDPanelFallback label="Loading stats…" />}>
           <PersonaStatsPanel
             bars={bars}
             onUpdate={onUpdate}
@@ -162,8 +174,14 @@ export function PersonaStatsWidget({
           />
         </Suspense>
       </WidgetPopover>
-    </div>
+    </>
   );
+}
+
+interface CustomTrackerWidgetProps extends TrackerRetryControls {
+  fields: CustomTrackerField[];
+  onUpdate: (fields: CustomTrackerField[]) => void;
+  layout?: HudPosition;
 }
 
 export function CustomTrackerWidget({
@@ -172,37 +190,38 @@ export function CustomTrackerWidget({
   layout = "top",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  fields: CustomTrackerField[];
-  onUpdate: (fields: CustomTrackerField[]) => void;
-  layout?: HudPosition;
-  onRerunSingleTracker?: (agentType: string) => void;
-  isTrackerRetryBusy?: boolean;
-}) {
-  const { buttonRef, close, open, placement, toggle } = useWidgetPopoverController(layout);
+}: CustomTrackerWidgetProps) {
+  const { open, buttonRef, close, toggle, placement } = useWidgetPopoverController(layout);
   const { animKey, cycleIdx } = useCyclingWidgetIndex(fields.length);
-
-  const currentField = fields[cycleIdx];
-  const previewLabel = currentField
-    ? currentField.value
-      ? `${currentField.name}: ${currentField.value}`
-      : currentField.name
+  const activeField = fields[cycleIdx];
+  const previewLabel = activeField
+    ? activeField.value.trim()
+      ? `${activeField.name}: ${activeField.value}`
+      : activeField.name
     : "";
-  const previewFontSize = getWidgetPreviewFontSize(previewLabel);
+  const previewFontSize = previewLabel ? getWidgetPreviewFontSize(previewLabel) : undefined;
 
   return (
-    <div className="relative">
-      <button ref={buttonRef} onClick={toggle} className={cn(WIDGET, "text-cyan-300")} title="Custom Tracker">
-        {fields.length > 0 && currentField ? (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={toggle}
+        title="Custom Tracker"
+        aria-label="Custom Tracker"
+        aria-expanded={open}
+        className={cn(WIDGET, open && "border-[var(--primary)]/50 bg-[var(--primary)]/15")}
+      >
+        {previewLabel ? (
           <span
             key={animKey}
-            className="w-full px-0.5 text-center font-semibold leading-[1.2] animate-[inventory-cycle_0.4s_ease-out]"
             style={{ fontSize: `${previewFontSize}px` }}
+            className="line-clamp-3 break-words px-0.5 text-center font-medium leading-tight text-foreground/90 animate-[inventory-cycle_0.3s_ease-out]"
           >
             {previewLabel}
           </span>
         ) : (
-          <SlidersHorizontal size="0.875rem" className="text-cyan-400/60 max-md:h-3 max-md:w-3" />
+          <SlidersHorizontal size="0.9375rem" className="shrink-0 text-sky-400/80" aria-hidden="true" />
         )}
       </button>
 
@@ -222,43 +241,48 @@ export function CustomTrackerWidget({
           />
         </Suspense>
       </WidgetPopover>
-    </div>
+    </>
   );
 }
 
-export function InventoryWidget({
-  items,
-  onUpdate,
-  layout = "top",
-}: {
+interface InventoryWidgetProps {
   items: InventoryItem[];
   onUpdate: (items: InventoryItem[]) => void;
   layout?: HudPosition;
-}) {
-  const { buttonRef, close, open, placement, toggle } = useWidgetPopoverController(layout);
-  const { animKey, cycleIdx } = useCyclingWidgetIndex(items.length);
+}
 
-  const currentItem = items[cycleIdx];
-  const itemLabel = currentItem
-    ? currentItem.quantity > 1
-      ? `${currentItem.name} ×${currentItem.quantity}`
-      : currentItem.name
+export function InventoryWidget({ items, onUpdate, layout = "top" }: InventoryWidgetProps) {
+  const { open, buttonRef, close, toggle, placement } = useWidgetPopoverController(layout);
+  const { animKey, cycleIdx } = useCyclingWidgetIndex(items.length);
+  const activeItem = items[cycleIdx];
+  const previewLabel = activeItem
+    ? activeItem.quantity > 1
+      ? `${activeItem.name} ×${activeItem.quantity}`
+      : activeItem.name
     : "";
-  const itemFontSize = getWidgetPreviewFontSize(itemLabel);
+  const previewFontSize = previewLabel ? getWidgetPreviewFontSize(previewLabel) : undefined;
 
   return (
-    <div className="relative">
-      <button ref={buttonRef} onClick={toggle} className={cn(WIDGET, "text-amber-300")} title="Inventory">
-        {items.length > 0 && currentItem ? (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={toggle}
+        title="Inventory"
+        aria-label="Inventory"
+        aria-expanded={open}
+        className={cn(WIDGET, open && "border-[var(--primary)]/50 bg-[var(--primary)]/15")}
+      >
+        {previewLabel ? (
           <span
             key={animKey}
-            className="w-full px-0.5 text-center font-semibold leading-[1.2] animate-[inventory-cycle_0.4s_ease-out]"
-            style={{ fontSize: `${itemFontSize}px` }}
+            style={{ fontSize: `${previewFontSize}px` }}
+            className="line-clamp-3 break-words px-0.5 text-center font-medium leading-tight text-foreground/90 animate-[inventory-cycle_0.3s_ease-out]"
           >
-            {itemLabel}
+            {previewLabel}
           </span>
         ) : (
-          <Package size="0.875rem" className="text-amber-400/60 max-md:h-3 max-md:w-3" />
+          <Package size="0.9375rem" className="shrink-0 text-amber-400/80" aria-hidden="true" />
         )}
       </button>
 
@@ -273,8 +297,14 @@ export function InventoryWidget({
           <InventoryPanel items={items} onUpdate={onUpdate} />
         </Suspense>
       </WidgetPopover>
-    </div>
+    </>
   );
+}
+
+interface QuestsWidgetProps extends TrackerRetryControls {
+  quests: QuestProgress[];
+  onUpdate: (quests: QuestProgress[]) => void;
+  layout?: HudPosition;
 }
 
 export function QuestsWidget({
@@ -283,32 +313,35 @@ export function QuestsWidget({
   layout = "top",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  quests: QuestProgress[];
-  onUpdate: (quests: QuestProgress[]) => void;
-  layout?: HudPosition;
-  onRerunSingleTracker?: (agentType: string) => void;
-  isTrackerRetryBusy?: boolean;
-}) {
-  const { buttonRef, close, open, placement, toggle } = useWidgetPopoverController(layout);
-  const incompleteQuests = quests.filter((q) => !q.completed);
-  const mainQuest = incompleteQuests.length > 0 ? incompleteQuests[incompleteQuests.length - 1] : undefined;
-  const currentObjective = mainQuest?.objectives.find((o) => !o.completed);
+}: QuestsWidgetProps) {
+  const { open, buttonRef, close, toggle, placement } = useWidgetPopoverController(layout);
+  const incompleteQuests = quests.filter((quest) => !quest.completed);
+  const latestQuest = incompleteQuests[incompleteQuests.length - 1];
+  const activeObjective = latestQuest?.objectives.find((objective) => !objective.completed);
+  const tickerText = (activeObjective?.text || latestQuest?.name || "").trim();
 
   return (
-    <div className="relative">
-      <button ref={buttonRef} onClick={toggle} className={cn(WIDGET, "text-emerald-300")} title="Active Quests">
-        {currentObjective ? (
-          <span className="widget-scroll-text w-full px-0.5 text-center text-[0.5625rem] font-semibold leading-[1.15]">
-            <span className="inline-flex animate-[widget-scroll_8s_linear_infinite] whitespace-nowrap">
-              <span className="px-3">{currentObjective.text}</span>
-              <span className="px-3" aria-hidden>
-                {currentObjective.text}
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={toggle}
+        title="Active Quests"
+        aria-label="Active Quests"
+        aria-expanded={open}
+        className={cn(WIDGET, open && "border-[var(--primary)]/50 bg-[var(--primary)]/15")}
+      >
+        {tickerText ? (
+          <span className="widget-scroll-text block w-8 whitespace-nowrap text-[0.5625rem] font-medium leading-none text-amber-200/90">
+            <span className="inline-flex min-w-max animate-[widget-scroll_8s_linear_infinite]">
+              <span className="pr-4">{tickerText}</span>
+              <span className="pr-4" aria-hidden="true">
+                {tickerText}
               </span>
             </span>
           </span>
         ) : (
-          <Scroll size="0.875rem" className="text-emerald-400/60 max-md:h-3 max-md:w-3" />
+          <Scroll size="0.9375rem" className="shrink-0 text-amber-400/80" aria-hidden="true" />
         )}
       </button>
 
@@ -328,6 +361,6 @@ export function QuestsWidget({
           />
         </Suspense>
       </WidgetPopover>
-    </div>
+    </>
   );
 }

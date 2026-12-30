@@ -2,169 +2,159 @@ import type { ReactNode } from "react";
 import { Users } from "lucide-react";
 import type { PresentCharacter } from "../../../../engine/contracts/types/tracker-state";
 import type {
-  TrackerPanelSizeProfile,
   TrackerPanelSide,
+  TrackerPanelSizeProfile,
   TrackerThoughtBubbleDisplay,
 } from "../../../../shared/stores/ui.store";
 import { cn } from "../../../../shared/lib/utils";
-import { getCharacterFeatureKey } from "./tracker-character.helpers";
-import { getSpriteExpressionForCharacter } from "./tracker-sprite.helpers";
-import type { TrackerProfileColors } from "./tracker-profile-colors";
-import { AddRowButton, EmptySection, SectionHeader } from "./tracker-data-sidebar.controls";
 import { CharacterTrackerCard } from "./CharacterTrackerCard";
-
-const EXPANDED_COMPACT_CARD_GHOST_CLASS =
-  "pointer-events-none hidden self-stretch rounded-md border border-dashed border-[var(--border)]/35 bg-[color-mix(in_srgb,var(--card)_10%,transparent)] opacity-55 shadow-[inset_0_1px_0_color-mix(in_srgb,var(--foreground)_4%,transparent)] @min-[220px]:block";
+import { getCharacterFeatureKey } from "./tracker-character.helpers";
+import type { TrackerProfileColors } from "./tracker-profile-colors";
+import { AddRowButton, EmptySection, InlineAddRow, SectionHeader } from "./tracker-data-sidebar.controls";
+import { getSpriteExpressionForCharacter } from "./tracker-sprite.helpers";
 
 export function CharacterTrackerPanel({
-  activeChatId,
   characters,
   featuredCharacterCards,
-  spriteExpressions,
-  expressionSpritesEnabled,
-  characterPictures,
-  characterProfileColors,
-  resolveSpriteCharacterId,
-  trackerPanelSide,
-  trackerPanelSizeProfile,
-  thoughtBubbleDisplay,
-  dockedThoughtsAlwaysVisible,
+  onToggleFeaturedCharacter,
   onUpdateCharacter,
   onRemoveCharacter,
   onAddCharacter,
-  onToggleFeatured,
   onUploadAvatar,
-  deleteMode,
-  addMode,
+  resolveSpriteCharacterId,
+  pictureById,
+  profileColorsById,
+  spriteExpressions,
+  expressionSpritesEnabled,
+  trackerPanelSide,
+  sizeProfile,
+  thoughtBubbleDisplay,
+  dockedThoughtsAlwaysVisible,
+  addMode = false,
+  deleteMode = false,
   action,
   collapsed = false,
   onToggleCollapsed,
 }: {
-  activeChatId: string | null;
   characters: PresentCharacter[];
-  featuredCharacterCards: Set<string>;
+  featuredCharacterCards: ReadonlySet<string>;
+  onToggleFeaturedCharacter: (featureKey: string) => void;
+  onUpdateCharacter?: (index: number, character: PresentCharacter) => void;
+  onRemoveCharacter?: (index: number) => void;
+  onAddCharacter?: () => void;
+  onUploadAvatar?: (index: number) => void;
+  resolveSpriteCharacterId: (character: PresentCharacter) => string | null;
+  pictureById: ReadonlyMap<string, string>;
+  profileColorsById: ReadonlyMap<string, TrackerProfileColors>;
   spriteExpressions: Record<string, string>;
   expressionSpritesEnabled: boolean;
-  characterPictures: Record<string, string>;
-  characterProfileColors: Record<string, TrackerProfileColors>;
-  resolveSpriteCharacterId: (character: PresentCharacter) => string | null;
   trackerPanelSide: TrackerPanelSide;
-  trackerPanelSizeProfile: TrackerPanelSizeProfile;
+  sizeProfile: TrackerPanelSizeProfile;
   thoughtBubbleDisplay: TrackerThoughtBubbleDisplay;
   dockedThoughtsAlwaysVisible: boolean;
-  onUpdateCharacter: (index: number, character: PresentCharacter) => void;
-  onRemoveCharacter: (index: number) => void;
-  onAddCharacter: () => void;
-  onToggleFeatured: (key: string) => void;
-  onUploadAvatar: (index: number) => void;
-  deleteMode: boolean;
-  addMode: boolean;
+  addMode?: boolean;
+  deleteMode?: boolean;
   action?: ReactNode;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
 }) {
-  const renderCharacterCards = () => {
-    if (characters.length === 0) {
-      return (
-        <div className="p-1">
-          <EmptySection>No characters tracked.</EmptySection>
-        </div>
-      );
-    }
-
-    const characterEntries = characters.map((character, index) => {
-      const cardKey = getCharacterFeatureKey(character, index);
-      const spriteCharacterId = resolveSpriteCharacterId(character);
-      return {
-        character,
-        cardKey,
-        spriteCharacterId,
-        spriteExpression: expressionSpritesEnabled
-          ? getSpriteExpressionForCharacter(spriteExpressions, character, spriteCharacterId)
-          : undefined,
-        characterPicture: spriteCharacterId ? characterPictures[spriteCharacterId] : undefined,
-        profileColors: spriteCharacterId ? characterProfileColors[spriteCharacterId] : undefined,
-        featured: featuredCharacterCards.has(cardKey),
-        index,
-      };
-    });
-    const featuredEntries = characterEntries.filter((entry) => entry.featured);
-    const compactEntries = characterEntries.filter((entry) => !entry.featured);
-    const allowCompactCardColumns = trackerPanelSizeProfile !== "compact";
-    const showExpandedGhostCard = trackerPanelSizeProfile === "expanded" && compactEntries.length === 1;
-    const renderCharacterCard = ({
+  const entries = characters.map((character, index) => {
+    const featureKey = getCharacterFeatureKey(character, index);
+    return {
       character,
-      cardKey,
-      spriteCharacterId,
-      spriteExpression,
-      characterPicture,
-      profileColors,
-      featured,
       index,
-    }: (typeof characterEntries)[number]) => (
+      featureKey,
+      featured: featuredCharacterCards.has(featureKey),
+    };
+  });
+
+  const featuredEntries = entries.filter((entry) => entry.featured);
+  const compactEntries = entries.filter((entry) => !entry.featured);
+  const showExpandedGhostCard = sizeProfile === "expanded" && compactEntries.length === 1;
+  const compactDense = compactEntries.length >= 2;
+  const addAction =
+    addMode && onAddCharacter ? <AddRowButton label="Add character" onClick={onAddCharacter} /> : undefined;
+
+  const renderCard = (entry: (typeof entries)[number], dense: boolean) => {
+    const spriteCharacterId = resolveSpriteCharacterId(entry.character);
+    const spriteExpression = getSpriteExpressionForCharacter(spriteExpressions, entry.character, spriteCharacterId);
+    const characterPicture = spriteCharacterId ? (pictureById.get(spriteCharacterId) ?? null) : null;
+    const profileColors = spriteCharacterId ? (profileColorsById.get(spriteCharacterId) ?? null) : null;
+
+    return (
       <CharacterTrackerCard
-        key={`${activeChatId ?? "chat"}-${character.characterId}-${index}`}
-        character={character}
+        key={entry.featureKey}
+        character={entry.character}
+        featured={entry.featured}
+        dense={dense}
+        onUpdate={onUpdateCharacter ? (next) => onUpdateCharacter(entry.index, next) : undefined}
+        onRemove={onRemoveCharacter ? () => onRemoveCharacter(entry.index) : undefined}
+        onUploadAvatar={onUploadAvatar ? () => onUploadAvatar(entry.index) : undefined}
+        onToggleFeatured={() => onToggleFeaturedCharacter(entry.featureKey)}
         spriteCharacterId={spriteCharacterId}
         spriteExpression={spriteExpression}
         expressionSpritesEnabled={expressionSpritesEnabled}
         characterPicture={characterPicture}
         profileColors={profileColors}
         trackerPanelSide={trackerPanelSide}
-        trackerPanelSizeProfile={trackerPanelSizeProfile}
+        sizeProfile={sizeProfile}
         thoughtBubbleDisplay={thoughtBubbleDisplay}
         dockedThoughtsAlwaysVisible={dockedThoughtsAlwaysVisible}
-        onUpdate={(updated) => onUpdateCharacter(index, updated)}
-        onRemove={() => onRemoveCharacter(index)}
-        deleteMode={deleteMode}
         addMode={addMode}
-        featured={featured}
-        onToggleFeatured={() => onToggleFeatured(cardKey)}
-        onUploadAvatar={() => onUploadAvatar(index)}
+        deleteMode={deleteMode}
       />
-    );
-
-    return (
-      <div className="space-y-1">
-        {featuredEntries.map(renderCharacterCard)}
-        {compactEntries.length > 0 && (
-          <div
-            className={cn(
-              "grid grid-cols-1 items-start gap-1 px-1 pb-1",
-              allowCompactCardColumns &&
-                (compactEntries.length > 1 || showExpandedGhostCard) &&
-                "@min-[220px]:grid-cols-2",
-              allowCompactCardColumns && compactEntries.length > 2 && "@min-[420px]:grid-cols-3",
-              featuredEntries.length === 0 && "pt-1",
-            )}
-          >
-            {compactEntries.map(renderCharacterCard)}
-            {showExpandedGhostCard && <div aria-hidden="true" className={EXPANDED_COMPACT_CARD_GHOST_CLASS} />}
-          </div>
-        )}
-      </div>
     );
   };
 
   return (
-    <section
-      className="group/characters relative z-10 border-b border-[var(--border)] bg-[color-mix(in_srgb,var(--card)_5%,transparent)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--foreground)_5%,transparent)]"
-      aria-label="Characters"
-    >
+    <div className="relative border-b border-[var(--border)]">
       <SectionHeader
         icon={<Users size="0.6875rem" />}
         title="Present Characters"
+        badge={characters.length > 0 ? characters.length : undefined}
         action={action}
-        addAction={
-          addMode ? (
-            <AddRowButton title="Add character" onClick={onAddCharacter} className="h-4 w-4 rounded-sm" />
-          ) : undefined
-        }
+        addAction={addAction}
         collapsed={collapsed}
         onToggle={onToggleCollapsed}
       />
 
-      {!collapsed && renderCharacterCards()}
-    </section>
+      {!collapsed && (
+        <div className="space-y-1.5 px-1 py-1">
+          {characters.length === 0 ? (
+            addMode && onAddCharacter ? (
+              <InlineAddRow label="Add character" onClick={onAddCharacter} />
+            ) : (
+              <EmptySection text="No characters present." />
+            )
+          ) : (
+            <>
+              {featuredEntries.length > 0 && (
+                <div className="space-y-1.5">{featuredEntries.map((entry) => renderCard(entry, false))}</div>
+              )}
+
+              {compactEntries.length > 0 && (
+                <div
+                  className={cn(
+                    "grid grid-cols-1 gap-1",
+                    (compactEntries.length > 1 || showExpandedGhostCard) && "@min-[220px]:grid-cols-2",
+                    compactEntries.length >= 3 && "@min-[420px]:grid-cols-3",
+                  )}
+                >
+                  {compactEntries.map((entry) => renderCard(entry, compactDense))}
+                  {showExpandedGhostCard && (
+                    <div
+                      aria-hidden="true"
+                      className="hidden min-h-[6rem] rounded-md border border-dashed border-[var(--border)]/45 bg-[var(--card)]/18 @min-[220px]:block"
+                    />
+                  )}
+                </div>
+              )}
+
+              {addMode && onAddCharacter && <InlineAddRow label="Add character" onClick={onAddCharacter} />}
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

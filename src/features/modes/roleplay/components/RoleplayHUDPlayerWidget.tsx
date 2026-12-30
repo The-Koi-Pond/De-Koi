@@ -1,6 +1,5 @@
 import { Suspense, lazy } from "react";
 import { Swords } from "lucide-react";
-import { cn } from "../../../../shared/lib/utils";
 import type {
   CharacterStat,
   CustomTrackerField,
@@ -8,23 +7,53 @@ import type {
   PresentCharacter,
   QuestProgress,
 } from "../../../../engine/contracts/types/tracker-state";
+import { cn } from "../../../../shared/lib/utils";
 import type { HudPosition } from "../../../../shared/stores/ui.store";
-import { DeferredHUDPanelFallback, WIDGET, WidgetPopover, useWidgetPopoverController } from "./RoleplayHUDWidgetShell";
+import type { TrackerRetryControls } from "./RoleplayHUDTrackerSectionLayout";
+import {
+  DeferredHUDPanelFallback,
+  MOBILE_HUD_BTN,
+  WidgetPopover,
+  useWidgetPopoverController,
+} from "./RoleplayHUDWidgetShell";
 
-const CombinedPlayerPanel = lazy(async () =>
+const CombinedPlayerPanel = lazy(() =>
   import("./RoleplayHUDPanels").then((module) => ({ default: module.CombinedPlayerPanel })),
 );
 
+interface CombinedPlayerWidgetProps extends TrackerRetryControls {
+  layout?: HudPosition;
+  chatId?: string;
+  showPersona?: boolean;
+  showCharacters?: boolean;
+  showInventory?: boolean;
+  showQuests?: boolean;
+  showCustomTracker?: boolean;
+  personaStats: CharacterStat[];
+  onUpdatePersonaStats: (bars: CharacterStat[]) => void;
+  personaStatus?: string;
+  onUpdatePersonaStatus?: (status: string) => void;
+  characters: PresentCharacter[];
+  onUpdateCharacters: (chars: PresentCharacter[]) => void;
+  inventory: InventoryItem[];
+  onUpdateInventory: (items: InventoryItem[]) => void;
+  quests: QuestProgress[];
+  onUpdateQuests: (quests: QuestProgress[]) => void;
+  customTrackerFields: CustomTrackerField[];
+  onUpdateCustomTracker: (fields: CustomTrackerField[]) => void;
+}
+
 export function CombinedPlayerWidget({
   layout = "top",
-  showPersona,
-  showCharacters,
-  showInventory,
-  showQuests,
-  showCustomTracker,
+  chatId,
+  showPersona = true,
+  showCharacters = true,
+  showInventory = true,
+  showQuests = true,
+  showCustomTracker = true,
   personaStats,
   onUpdatePersonaStats,
-  personaStatus,
+  personaStatus = "",
   onUpdatePersonaStatus,
   characters,
   onUpdateCharacters,
@@ -36,39 +65,22 @@ export function CombinedPlayerWidget({
   onUpdateCustomTracker,
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  layout?: HudPosition;
-  showPersona: boolean;
-  showCharacters: boolean;
-  showInventory: boolean;
-  showQuests: boolean;
-  showCustomTracker: boolean;
-  personaStats: CharacterStat[];
-  onUpdatePersonaStats: (bars: CharacterStat[]) => void;
-  personaStatus: string;
-  onUpdatePersonaStatus: (status: string) => void;
-  characters: PresentCharacter[];
-  onUpdateCharacters: (chars: PresentCharacter[]) => void;
-  inventory: InventoryItem[];
-  onUpdateInventory: (items: InventoryItem[]) => void;
-  quests: QuestProgress[];
-  onUpdateQuests: (quests: QuestProgress[]) => void;
-  customTrackerFields: CustomTrackerField[];
-  onUpdateCustomTracker: (fields: CustomTrackerField[]) => void;
-  onRerunSingleTracker?: (agentType: string) => void;
-  isTrackerRetryBusy?: boolean;
-}) {
-  const { buttonRef, close, open, placement, toggle } = useWidgetPopoverController(layout);
+}: CombinedPlayerWidgetProps) {
+  const { open, buttonRef, close, toggle, placement } = useWidgetPopoverController(layout);
 
   return (
-    <div className="relative">
-      <button ref={buttonRef} onClick={toggle} className={cn(WIDGET, "text-orange-300")} title="Player & Tracker">
-        <div className="flex h-7 max-md:h-auto items-center justify-center shrink-0">
-          <Swords size="0.875rem" className="text-orange-400/70 max-md:h-4 max-md:w-4" />
-        </div>
-        <span className="max-w-full truncate text-[0.5625rem] font-semibold leading-tight shrink-0 max-md:hidden">
-          Tracker
-        </span>
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={toggle}
+        title="Player & Tracker"
+        aria-label="Player & Tracker"
+        aria-expanded={open}
+        className={cn(MOBILE_HUD_BTN, open && "border-[var(--primary)]/50 bg-[var(--primary)]/15")}
+      >
+        <Swords size="0.875rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
+        <span className="hidden text-[0.6875rem] font-medium md:inline">Tracker</span>
       </button>
 
       <WidgetPopover
@@ -80,6 +92,7 @@ export function CombinedPlayerWidget({
       >
         <Suspense fallback={<DeferredHUDPanelFallback label="Loading trackers…" />}>
           <CombinedPlayerPanel
+            chatId={chatId}
             showPersona={showPersona}
             showCharacters={showCharacters}
             showInventory={showInventory}
@@ -103,6 +116,6 @@ export function CombinedPlayerWidget({
           />
         </Suspense>
       </WidgetPopover>
-    </div>
+    </>
   );
 }

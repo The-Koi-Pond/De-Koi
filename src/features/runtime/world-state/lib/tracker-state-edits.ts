@@ -8,19 +8,13 @@ import type {
 } from "../../../../engine/contracts/types/tracker-state";
 import { makeManualTrackerRowId } from "../../../../engine/shared/tracker-state/tracker-row-ids";
 
-type TrackerItemMerger<T extends object> = (previous: T | undefined, latest: T | undefined, next: T) => T;
-type TrackerItemKeyGetter<T> = (item: T | undefined) => string | null | undefined;
-type NamedTrackerItem = { name?: string | null };
-type StatTrackerItem = { statId?: string | null; name?: string | null };
-type InventoryTrackerItem = { inventoryItemId?: string | null; name?: string | null };
-type CustomTrackerItem = { customFieldId?: string | null; name?: string | null };
-
 export function replaceTrackerListItem<T>(items: readonly T[], index: number, item: T): T[] {
   if (index < 0 || index >= items.length) return [...items];
-  return items.map((current, currentIndex) => (currentIndex === index ? item : current));
+  return items.map((existing, currentIndex) => (currentIndex === index ? item : existing));
 }
 
 export function removeTrackerListItem<T>(items: readonly T[], index: number): T[] {
+  if (index < 0 || index >= items.length) return [...items];
   return items.filter((_, currentIndex) => currentIndex !== index);
 }
 
@@ -28,164 +22,308 @@ export function appendTrackerListItem<T>(items: readonly T[], item: T): T[] {
   return [...items, item];
 }
 
-function mergeChangedTrackerFields<T extends object>(previous: T | undefined, latest: T | undefined, next: T): T {
-  const merged = { ...(latest ?? previous ?? next) } as T;
-  for (const key of Object.keys(next) as Array<keyof T>) {
-    if (!previous || !Object.is(next[key], previous[key])) {
-      merged[key] = next[key];
+function getStatKey(stat: CharacterStat | undefined): string | null {
+  if (!stat) return null;
+  const id = stat.statId?.trim();
+  if (id) return `id:${id}`;
+  const name = stat.name?.trim();
+  return name ? `legacy:${name}` : null;
+}
+
+function getInventoryItemKey(item: InventoryItem | undefined): string | null {
+  if (!item) return null;
+  const id = item.inventoryItemId?.trim();
+  if (id) return `id:${id}`;
+  const name = item.name?.trim();
+  return name ? `legacy:${name}` : null;
+}
+
+function getCustomTrackerFieldKey(field: CustomTrackerField | undefined): string | null {
+  if (!field) return null;
+  const id = field.customFieldId?.trim();
+  if (id) return `id:${id}`;
+  const name = field.name?.trim();
+  return name ? `legacy:${name}` : null;
+}
+
+function getQuestObjectiveKey(objective: QuestObjective | undefined): string | null {
+  if (!objective) return null;
+  const id = objective.objectiveId?.trim();
+  if (id) return `id:${id}`;
+  const text = objective.text?.trim();
+  return text ? `legacy:${text}` : null;
+}
+
+function getPresentCharacterKey(character: PresentCharacter | undefined): string | null {
+  const id = character?.characterId?.trim();
+  return id || null;
+}
+
+function getQuestProgressKey(quest: QuestProgress | undefined): string | null {
+  const id = quest?.questEntryId?.trim();
+  return id || null;
+}
+
+function mergeFlatFields<T extends object>(previous: T, latest: T, next: T, skipKeys?: ReadonlySet<string>): T {
+  const prevRecord = previous as Record<string, unknown>;
+  const nextRecord = next as Record<string, unknown>;
+  const merged: Record<string, unknown> = { ...(latest as Record<string, unknown>) };
+  const keys = new Set([...Object.keys(prevRecord), ...Object.keys(nextRecord)]);
+
+  for (const key of keys) {
+    if (skipKeys?.has(key)) continue;
+    if (!Object.is(nextRecord[key], prevRecord[key])) {
+      if (Object.prototype.hasOwnProperty.call(nextRecord, key)) {
+        merged[key] = nextRecord[key];
+      } else {
+        delete merged[key];
+      }
     }
   }
-  return merged;
+
+  return merged as T;
 }
 
-function getLatestListIndexByKey<T>(
-  previousItems: readonly T[],
-  latestItems: readonly T[],
-  index: number,
-  getKey: TrackerItemKeyGetter<T>,
-) {
-  const previousKey = getKey(previousItems[index]);
-  if (!previousKey) return index < latestItems.length ? index : null;
-  const latestIndex = latestItems.findIndex((item) => getKey(item) === previousKey);
-  return latestIndex === -1 ? null : latestIndex;
-}
+function mergeStringRecord(
+  previous: Record<string, string> | undefined,
+  latest: Record<string, string> | undefined,
+  next: Record<string, string> | undefined,
+): Record<string, string> {
+  const prevMap = previous ?? {};
+  const nextMap = next ?? {};
+  const merged: Record<string, string> = { ...(latest ?? {}) };
+  const keys = new Set([...Object.keys(prevMap), ...Object.keys(nextMap)]);
 
-function mergeTrackerListItemsByKey<T extends object>(
-  previousItems: readonly T[],
-  latestItems: readonly T[],
-  nextItems: readonly T[],
-  getKey: TrackerItemKeyGetter<T>,
-  mergeItem: TrackerItemMerger<T>,
-): T[] {
-  const merged = [...latestItems];
-  for (let index = 0; index < nextItems.length; index += 1) {
-    const latestIndex = getLatestListIndexByKey(previousItems, latestItems, index, getKey);
-    if (latestIndex === null) continue;
-    const latestItem = latestItems[latestIndex];
-    if (!latestItem && latestIndex >= latestItems.length) continue;
-    merged[latestIndex] = mergeItem(previousItems[index], latestItem, nextItems[index]);
+  for (const key of keys) {
+    const hadPrev = Object.prototype.hasOwnProperty.call(prevMap, key);
+    const hasNext = Object.prototype.hasOwnProperty.call(nextMap, key);
+    if (!hasNext && hadPrev) {
+      delete merged[key];
+    } else if (hasNext && (!hadPrev || !Object.is(nextMap[key], prevMap[key]))) {
+      merged[key] = nextMap[key]!;
+    }
   }
+
   return merged;
 }
 
-function mergeKeyedTrackerListItemUpdate<T extends object>(
+function itemsMatchSlot<T>(a: T, b: T, getKey: (item: T | undefined) => string | null): boolean {
+  if (Object.is(a, b)) return true;
+  const keyA = getKey(a);
+  const keyB = getKey(b);
+  return keyA !== null && keyA === keyB;
+}
+
+function findSingleRemovedIndex<T>(
+  previousItems: readonly T[],
+  nextItems: readonly T[],
+  getKey: (item: T | undefined) => string | null,
+): number {
+  if (nextItems.length !== previousItems.length - 1) return -1;
+  let removedIndex = -1;
+  let nextCursor = 0;
+
+  for (let prevCursor = 0; prevCursor < previousItems.length; prevCursor += 1) {
+    if (nextCursor < nextItems.length && itemsMatchSlot(previousItems[prevCursor]!, nextItems[nextCursor]!, getKey)) {
+      nextCursor += 1;
+    } else if (removedIndex === -1) {
+      removedIndex = prevCursor;
+    } else {
+      return -1;
+    }
+  }
+
+  return removedIndex;
+}
+
+function isSingleAppend<T>(
+  previousItems: readonly T[],
+  nextItems: readonly T[],
+  getKey: (item: T | undefined) => string | null,
+): boolean {
+  if (nextItems.length !== previousItems.length + 1) return false;
+  for (let index = 0; index < previousItems.length; index += 1) {
+    if (!itemsMatchSlot(previousItems[index]!, nextItems[index]!, getKey)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findLatestIndex<T>(
+  latestItems: readonly T[],
+  targetItem: T,
+  fallbackIndex: number,
+  getKey: (item: T | undefined) => string | null,
+): number {
+  const key = getKey(targetItem);
+  if (key !== null) {
+    return latestItems.findIndex((item) => getKey(item) === key);
+  }
+  return fallbackIndex >= 0 && fallbackIndex < latestItems.length ? fallbackIndex : -1;
+}
+
+function mergeKeyedItemUpdate<T>(
   previousItems: readonly T[],
   latestItems: readonly T[],
   index: number,
   nextItem: T,
-  getKey: TrackerItemKeyGetter<T>,
-  mergeItem: TrackerItemMerger<T>,
+  getKey: (item: T | undefined) => string | null,
+  mergeItem: (previous: T, latest: T, next: T) => T,
 ): T[] {
-  const latestIndex = getLatestListIndexByKey(previousItems, latestItems, index, getKey);
-  if (latestIndex === null) return [...latestItems];
-  const latestItem = latestItems[latestIndex];
-  if (!latestItem && latestIndex >= latestItems.length) return [...latestItems];
-  return replaceTrackerListItem(latestItems, latestIndex, mergeItem(previousItems[index], latestItem, nextItem));
+  const previousItem = previousItems[index];
+  if (!previousItem) {
+    return index >= 0 && index < latestItems.length
+      ? replaceTrackerListItem(latestItems, index, nextItem)
+      : [...latestItems];
+  }
+
+  const latestIndex = findLatestIndex(latestItems, previousItem, index, getKey);
+  if (latestIndex === -1) {
+    return [...latestItems];
+  }
+
+  return replaceTrackerListItem(latestItems, latestIndex, mergeItem(previousItem, latestItems[latestIndex]!, nextItem));
 }
 
-function removeKeyedTrackerListItem<T>(
+function removeKeyedListItem<T>(
   previousItems: readonly T[],
   latestItems: readonly T[],
   index: number,
-  getKey: TrackerItemKeyGetter<T>,
+  getKey: (item: T | undefined) => string | null,
 ): T[] {
-  const latestIndex = getLatestListIndexByKey(previousItems, latestItems, index, getKey);
-  return latestIndex === null ? [...latestItems] : removeTrackerListItem(latestItems, latestIndex);
-}
-
-function isSameListItem<T>(previousItem: T | undefined, nextItem: T | undefined, getKey?: TrackerItemKeyGetter<T>) {
-  if (!getKey) return previousItem === nextItem;
-
-  const previousKey = getKey(previousItem);
-  const nextKey = getKey(nextItem);
-  if (previousKey || nextKey) return previousKey === nextKey;
-  return previousItem === nextItem;
-}
-
-function getRemovedListIndex<T>(
-  previousItems: readonly T[],
-  nextItems: readonly T[],
-  getKey?: TrackerItemKeyGetter<T>,
-) {
-  if (nextItems.length !== previousItems.length - 1) return null;
-  for (let index = 0; index < previousItems.length; index += 1) {
-    if (!isSameListItem(previousItems[index], nextItems[index], getKey)) return index;
+  const removedItem = previousItems[index];
+  if (!removedItem) {
+    return removeTrackerListItem(latestItems, index);
   }
-  return previousItems.length - 1;
-}
 
-function getAppendedListItem<T>(
-  previousItems: readonly T[],
-  nextItems: readonly T[],
-  getKey?: TrackerItemKeyGetter<T>,
-) {
-  if (nextItems.length !== previousItems.length + 1) return null;
-  for (let index = 0; index < previousItems.length; index += 1) {
-    if (!isSameListItem(previousItems[index], nextItems[index], getKey)) return null;
+  const latestIndex = findLatestIndex(latestItems, removedItem, index, getKey);
+  if (latestIndex === -1) {
+    return [...latestItems];
   }
-  return nextItems[nextItems.length - 1];
+
+  return removeTrackerListItem(latestItems, latestIndex);
 }
 
-function mergeTrackerListUpdate<T extends object>(
+function mergeKeyedListUpdate<T>(
   previousItems: readonly T[],
   latestItems: readonly T[],
   nextItems: readonly T[],
-  mergeItem: TrackerItemMerger<T> = mergeChangedTrackerFields,
-  getKey?: TrackerItemKeyGetter<T>,
+  getKey: (item: T | undefined) => string | null,
+  mergeItem: (previous: T, latest: T, next: T) => T,
 ): T[] {
-  const removedIndex = getRemovedListIndex(previousItems, nextItems, getKey);
-  if (removedIndex !== null) {
-    return getKey
-      ? removeKeyedTrackerListItem(previousItems, latestItems, removedIndex, getKey)
-      : removeTrackerListItem(latestItems, removedIndex);
+  const singleRemovedIndex = findSingleRemovedIndex(previousItems, nextItems, getKey);
+  if (singleRemovedIndex !== -1) {
+    return removeKeyedListItem(previousItems, latestItems, singleRemovedIndex, getKey);
   }
 
-  const appendedItem = getAppendedListItem(previousItems, nextItems, getKey);
-  if (appendedItem) return appendTrackerListItem(latestItems, appendedItem);
-
-  if (nextItems.length !== previousItems.length) return [...nextItems];
-
-  if (getKey) return mergeTrackerListItemsByKey(previousItems, latestItems, nextItems, getKey, mergeItem);
-
-  const merged = [...latestItems];
-  for (let index = 0; index < nextItems.length; index += 1) {
-    merged[index] = mergeItem(previousItems[index], latestItems[index], nextItems[index]);
+  if (isSingleAppend(previousItems, nextItems, getKey)) {
+    const appended = nextItems[nextItems.length - 1]!;
+    const appendedKey = getKey(appended);
+    if (appendedKey !== null && latestItems.some((item) => getKey(item) === appendedKey)) {
+      return [...latestItems];
+    }
+    return appendTrackerListItem(latestItems, appended);
   }
+
+  if (previousItems.length === nextItems.length) {
+    const result = [...latestItems];
+    for (let index = 0; index < previousItems.length; index += 1) {
+      const previousItem = previousItems[index]!;
+      const nextItem = nextItems[index]!;
+      if (Object.is(previousItem, nextItem)) continue;
+
+      const latestIndex = findLatestIndex(result, previousItem, index, getKey);
+      if (latestIndex !== -1) {
+        result[latestIndex] = mergeItem(previousItem, result[latestIndex]!, nextItem);
+      }
+    }
+    return result;
+  }
+
+  const nextByKey = new Map<string, T>();
+  for (const item of nextItems) {
+    const key = getKey(item);
+    if (key !== null) nextByKey.set(key, item);
+  }
+
+  const prevByKey = new Map<string, T>();
+  for (const item of previousItems) {
+    const key = getKey(item);
+    if (key !== null) prevByKey.set(key, item);
+  }
+
+  const result: T[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const latestItem of latestItems) {
+    const key = getKey(latestItem);
+    if (key === null) {
+      result.push(latestItem);
+      continue;
+    }
+
+    const prevItem = prevByKey.get(key);
+    const nextItem = nextByKey.get(key);
+
+    if (prevItem && !nextItem) {
+      continue;
+    }
+
+    seenKeys.add(key);
+    if (prevItem && nextItem && !Object.is(prevItem, nextItem)) {
+      result.push(mergeItem(prevItem, latestItem, nextItem));
+    } else {
+      result.push(latestItem);
+    }
+  }
+
+  for (const nextItem of nextItems) {
+    const key = getKey(nextItem);
+    if (key !== null && !prevByKey.has(key) && !seenKeys.has(key)) {
+      seenKeys.add(key);
+      result.push(nextItem);
+    }
+  }
+
+  return result;
+}
+
+const PRESENT_CHARACTER_NESTED_KEYS = new Set(["stats", "customFields"]);
+const QUEST_PROGRESS_NESTED_KEYS = new Set(["objectives"]);
+
+function mergePresentCharacter(
+  previous: PresentCharacter,
+  latest: PresentCharacter,
+  next: PresentCharacter,
+): PresentCharacter {
+  const merged = mergeFlatFields(previous, latest, next, PRESENT_CHARACTER_NESTED_KEYS);
+
+  if (!Object.is(next.stats, previous.stats)) {
+    merged.stats = mergeCharacterStatListUpdate(previous.stats ?? [], latest.stats ?? [], next.stats ?? []);
+  }
+
+  if (!Object.is(next.customFields, previous.customFields)) {
+    merged.customFields = mergeStringRecord(previous.customFields, latest.customFields, next.customFields);
+  }
+
   return merged;
 }
 
-function namedTrackerItemKey(item: NamedTrackerItem | undefined) {
-  return item?.name?.trim() || null;
-}
+function mergeQuestProgress(previous: QuestProgress, latest: QuestProgress, next: QuestProgress): QuestProgress {
+  const merged = mergeFlatFields(previous, latest, next, QUEST_PROGRESS_NESTED_KEYS);
 
-function trackerIdKey(value: string | null | undefined) {
-  return value?.trim() || null;
-}
+  if (!Object.is(next.objectives, previous.objectives)) {
+    merged.objectives = mergeKeyedListUpdate(
+      previous.objectives ?? [],
+      latest.objectives ?? [],
+      next.objectives ?? [],
+      getQuestObjectiveKey,
+      (prevObjective, latestObjective, nextObjective) => mergeFlatFields(prevObjective, latestObjective, nextObjective),
+    );
+  }
 
-function trackerKeyWithLegacyFallback(id: string | null | undefined, legacyKey: string | null | undefined) {
-  const durableId = trackerIdKey(id);
-  if (durableId) return `id:${durableId}`;
-  return legacyKey ? `legacy:${legacyKey}` : null;
-}
-
-function statTrackerItemKey(item: StatTrackerItem | undefined) {
-  return trackerKeyWithLegacyFallback(item?.statId, namedTrackerItemKey(item));
-}
-
-function inventoryTrackerItemKey(item: InventoryTrackerItem | undefined) {
-  return trackerKeyWithLegacyFallback(item?.inventoryItemId, namedTrackerItemKey(item));
-}
-
-function customTrackerItemKey(item: CustomTrackerItem | undefined) {
-  return trackerKeyWithLegacyFallback(item?.customFieldId, namedTrackerItemKey(item));
-}
-
-function questObjectiveKey(item: QuestObjective | undefined) {
-  return trackerKeyWithLegacyFallback(item?.objectiveId, item?.text?.trim() || null);
-}
-
-function makeManualTrackerId() {
-  return makeManualTrackerRowId();
+  return merged;
 }
 
 export function mergeCharacterStatListUpdate(
@@ -193,7 +331,9 @@ export function mergeCharacterStatListUpdate(
   latestItems: readonly CharacterStat[],
   nextItems: readonly CharacterStat[],
 ): CharacterStat[] {
-  return mergeTrackerListUpdate(previousItems, latestItems, nextItems, mergeChangedTrackerFields, statTrackerItemKey);
+  return mergeKeyedListUpdate(previousItems, latestItems, nextItems, getStatKey, (prev, latest, next) =>
+    mergeFlatFields(prev, latest, next),
+  );
 }
 
 export function mergeInventoryItemListUpdate(
@@ -201,12 +341,8 @@ export function mergeInventoryItemListUpdate(
   latestItems: readonly InventoryItem[],
   nextItems: readonly InventoryItem[],
 ): InventoryItem[] {
-  return mergeTrackerListUpdate(
-    previousItems,
-    latestItems,
-    nextItems,
-    mergeChangedTrackerFields,
-    inventoryTrackerItemKey,
+  return mergeKeyedListUpdate(previousItems, latestItems, nextItems, getInventoryItemKey, (prev, latest, next) =>
+    mergeFlatFields(prev, latest, next),
   );
 }
 
@@ -216,13 +352,8 @@ export function mergeInventoryItemListItemUpdate(
   index: number,
   nextItem: InventoryItem,
 ): InventoryItem[] {
-  return mergeKeyedTrackerListItemUpdate(
-    previousItems,
-    latestItems,
-    index,
-    nextItem,
-    inventoryTrackerItemKey,
-    mergeChangedTrackerFields,
+  return mergeKeyedItemUpdate(previousItems, latestItems, index, nextItem, getInventoryItemKey, (prev, latest, next) =>
+    mergeFlatFields(prev, latest, next),
   );
 }
 
@@ -231,7 +362,7 @@ export function removeInventoryItemListItem(
   latestItems: readonly InventoryItem[],
   index: number,
 ): InventoryItem[] {
-  return removeKeyedTrackerListItem(previousItems, latestItems, index, inventoryTrackerItemKey);
+  return removeKeyedListItem(previousItems, latestItems, index, getInventoryItemKey);
 }
 
 export function mergeCustomTrackerFieldListUpdate(
@@ -239,86 +370,9 @@ export function mergeCustomTrackerFieldListUpdate(
   latestItems: readonly CustomTrackerField[],
   nextItems: readonly CustomTrackerField[],
 ): CustomTrackerField[] {
-  return mergeTrackerListUpdate(previousItems, latestItems, nextItems, mergeChangedTrackerFields, customTrackerItemKey);
-}
-
-function mergeTrackerRecordUpdate<T>(
-  previous: Readonly<Record<string, T>>,
-  latest: Readonly<Record<string, T>>,
-  next: Readonly<Record<string, T>>,
-): Record<string, T> {
-  const merged = { ...latest };
-  for (const key of Object.keys(previous)) {
-    if (!Object.prototype.hasOwnProperty.call(next, key)) delete merged[key];
-  }
-  for (const key of Object.keys(next)) {
-    if (!Object.prototype.hasOwnProperty.call(previous, key) || !Object.is(previous[key], next[key])) {
-      merged[key] = next[key];
-    }
-  }
-  return merged;
-}
-
-function mergePresentCharacterUpdate(
-  previous: PresentCharacter | undefined,
-  latest: PresentCharacter | undefined,
-  next: PresentCharacter,
-): PresentCharacter {
-  const merged = mergeChangedTrackerFields(previous, latest, next);
-  if (!previous) return merged;
-
-  if (!Object.is(previous.stats, next.stats)) {
-    merged.stats = mergeCharacterStatListUpdate(previous.stats ?? [], latest?.stats ?? [], next.stats ?? []);
-  }
-
-  if (!Object.is(previous.customFields, next.customFields)) {
-    merged.customFields = mergeTrackerRecordUpdate(
-      previous.customFields ?? {},
-      latest?.customFields ?? {},
-      next.customFields ?? {},
-    );
-  }
-
-  return merged;
-}
-
-function mergeKeyedTrackerListUpdate<T extends object>(
-  previousItems: readonly T[],
-  latestItems: readonly T[],
-  nextItems: readonly T[],
-  getKey: TrackerItemKeyGetter<T>,
-  mergeItem: TrackerItemMerger<T>,
-): T[] {
-  const removedIndex = getRemovedListIndex(previousItems, nextItems, getKey);
-  if (removedIndex !== null) return removeKeyedTrackerListItem(previousItems, latestItems, removedIndex, getKey);
-
-  const appendedItem = getAppendedListItem(previousItems, nextItems, getKey);
-  if (appendedItem) return appendTrackerListItem(latestItems, appendedItem);
-
-  if (nextItems.length !== previousItems.length) return [...nextItems];
-
-  return mergeTrackerListItemsByKey(previousItems, latestItems, nextItems, getKey, mergeItem);
-}
-
-function mergeQuestProgressUpdate(
-  previous: QuestProgress | undefined,
-  latest: QuestProgress | undefined,
-  next: QuestProgress,
-): QuestProgress {
-  const merged = mergeChangedTrackerFields(previous, latest, next);
-  if (!previous) return merged;
-
-  if (!Object.is(previous.objectives, next.objectives)) {
-    merged.objectives = mergeTrackerListUpdate(
-      previous.objectives ?? [],
-      latest?.objectives ?? [],
-      next.objectives ?? [],
-      mergeChangedTrackerFields,
-      questObjectiveKey,
-    );
-  }
-
-  return merged;
+  return mergeKeyedListUpdate(previousItems, latestItems, nextItems, getCustomTrackerFieldKey, (prev, latest, next) =>
+    mergeFlatFields(prev, latest, next),
+  );
 }
 
 export function mergePresentCharacterListItemUpdate(
@@ -327,13 +381,13 @@ export function mergePresentCharacterListItemUpdate(
   index: number,
   nextItem: PresentCharacter,
 ): PresentCharacter[] {
-  return mergeKeyedTrackerListItemUpdate(
+  return mergeKeyedItemUpdate(
     previousItems,
     latestItems,
     index,
     nextItem,
-    (character) => character?.characterId,
-    mergePresentCharacterUpdate,
+    getPresentCharacterKey,
+    mergePresentCharacter,
   );
 }
 
@@ -342,13 +396,15 @@ export function mergePresentCharacterListUpdate(
   latestItems: readonly PresentCharacter[],
   nextItems: readonly PresentCharacter[],
 ): PresentCharacter[] {
-  return mergeKeyedTrackerListUpdate(
-    previousItems,
-    latestItems,
-    nextItems,
-    (character) => character?.characterId,
-    mergePresentCharacterUpdate,
-  );
+  return mergeKeyedListUpdate(previousItems, latestItems, nextItems, getPresentCharacterKey, mergePresentCharacter);
+}
+
+export function removePresentCharacterListItem(
+  previousItems: readonly PresentCharacter[],
+  latestItems: readonly PresentCharacter[],
+  index: number,
+): PresentCharacter[] {
+  return removeKeyedListItem(previousItems, latestItems, index, getPresentCharacterKey);
 }
 
 export function mergeQuestProgressListItemUpdate(
@@ -357,14 +413,7 @@ export function mergeQuestProgressListItemUpdate(
   index: number,
   nextItem: QuestProgress,
 ): QuestProgress[] {
-  return mergeKeyedTrackerListItemUpdate(
-    previousItems,
-    latestItems,
-    index,
-    nextItem,
-    (quest) => quest?.questEntryId,
-    mergeQuestProgressUpdate,
-  );
+  return mergeKeyedItemUpdate(previousItems, latestItems, index, nextItem, getQuestProgressKey, mergeQuestProgress);
 }
 
 export function mergeQuestProgressListUpdate(
@@ -372,21 +421,7 @@ export function mergeQuestProgressListUpdate(
   latestItems: readonly QuestProgress[],
   nextItems: readonly QuestProgress[],
 ): QuestProgress[] {
-  return mergeKeyedTrackerListUpdate(
-    previousItems,
-    latestItems,
-    nextItems,
-    (quest) => quest?.questEntryId,
-    mergeQuestProgressUpdate,
-  );
-}
-
-export function removePresentCharacterListItem(
-  previousItems: readonly PresentCharacter[],
-  latestItems: readonly PresentCharacter[],
-  index: number,
-): PresentCharacter[] {
-  return removeKeyedTrackerListItem(previousItems, latestItems, index, (character) => character?.characterId);
+  return mergeKeyedListUpdate(previousItems, latestItems, nextItems, getQuestProgressKey, mergeQuestProgress);
 }
 
 export function removeQuestProgressListItem(
@@ -394,80 +429,76 @@ export function removeQuestProgressListItem(
   latestItems: readonly QuestProgress[],
   index: number,
 ): QuestProgress[] {
-  return removeKeyedTrackerListItem(previousItems, latestItems, index, (quest) => quest?.questEntryId);
+  return removeKeyedListItem(previousItems, latestItems, index, getQuestProgressKey);
 }
 
-export function createManualPresentCharacter(options: Partial<PresentCharacter> = {}): PresentCharacter {
+export function createManualPresentCharacter(options?: Partial<PresentCharacter>): PresentCharacter {
   return {
-    characterId: options.characterId ?? makeManualTrackerId(),
-    name: options.name ?? "New Character",
-    emoji: options.emoji ?? "?",
-    mood: options.mood ?? "",
-    appearance: options.appearance ?? null,
-    outfit: options.outfit ?? null,
-    avatarPath: options.avatarPath,
-    portraitFocusX: options.portraitFocusX,
-    portraitFocusY: options.portraitFocusY,
-    portraitZoom: options.portraitZoom,
-    customFields: options.customFields ?? {},
-    stats: options.stats ?? [],
-    thoughts: options.thoughts ?? null,
+    characterId: makeManualTrackerRowId(),
+    name: "New Character",
+    emoji: "?",
+    mood: "",
+    appearance: null,
+    outfit: null,
+    customFields: {},
+    stats: [],
+    thoughts: null,
+    ...options,
   };
 }
 
-export function createManualInventoryItem(options: Partial<InventoryItem> = {}): InventoryItem {
+export function createManualInventoryItem(options?: Partial<InventoryItem>): InventoryItem {
   return {
-    inventoryItemId: options.inventoryItemId ?? makeManualTrackerId(),
-    name: options.name ?? "New Item",
-    description: options.description ?? "",
-    quantity: options.quantity ?? 1,
-    location: options.location ?? "on_person",
+    inventoryItemId: makeManualTrackerRowId(),
+    name: "New Item",
+    description: "",
+    quantity: 1,
+    location: "on_person",
+    ...options,
   };
 }
 
-function createManualQuestObjective(options: Partial<QuestProgress["objectives"][number]> = {}) {
+export function createManualQuest(options?: Partial<QuestProgress>): QuestProgress {
   return {
-    objectiveId: options.objectiveId ?? makeManualTrackerId(),
-    text: options.text ?? "New objective",
-    completed: options.completed ?? false,
+    questEntryId: makeManualTrackerRowId(),
+    name: "New Quest",
+    currentStage: 0,
+    objectives: [
+      {
+        objectiveId: makeManualTrackerRowId(),
+        text: "Objective 1",
+        completed: false,
+      },
+    ],
+    completed: false,
+    ...options,
   };
 }
 
-export function createManualQuest(options: Partial<QuestProgress> = {}): QuestProgress {
+export function createManualCustomTrackerField(options?: Partial<CustomTrackerField>): CustomTrackerField {
   return {
-    questEntryId: options.questEntryId ?? makeManualTrackerId(),
-    name: options.name ?? "New Quest",
-    currentStage: options.currentStage ?? 0,
-    objectives: options.objectives ?? [createManualQuestObjective({ text: "Objective 1" })],
-    completed: options.completed ?? false,
+    customFieldId: makeManualTrackerRowId(),
+    name: "New Field",
+    value: "",
+    ...options,
   };
 }
 
-export function createManualCustomTrackerField(options: Partial<CustomTrackerField> = {}): CustomTrackerField {
+export function createManualCharacterStat(options?: Partial<CharacterStat>): CharacterStat {
   return {
-    customFieldId: options.customFieldId ?? makeManualTrackerId(),
-    name: options.name ?? "New Field",
-    value: options.value ?? "",
+    statId: makeManualTrackerRowId(),
+    name: "New Stat",
+    value: 0,
+    max: 100,
+    color: "var(--primary)",
+    ...options,
   };
 }
 
-export function createManualCharacterStat(options: Partial<CharacterStat> = {}): CharacterStat {
-  return {
-    statId: options.statId ?? makeManualTrackerId(),
-    name: options.name ?? "New Stat",
-    value: options.value ?? 0,
-    max: options.max ?? 100,
-    color: options.color ?? "var(--primary)",
-  };
-}
-
-export function addPresentCharacterStat(
-  character: PresentCharacter,
-  stat = createManualCharacterStat(),
-): PresentCharacter {
+export function addPresentCharacterStat(character: PresentCharacter, stat?: Partial<CharacterStat>): PresentCharacter {
   return {
     ...character,
-    stats: appendTrackerListItem(character.stats ?? [], stat),
+    stats: appendTrackerListItem(character.stats ?? [], createManualCharacterStat(stat)),
   };
 }
 
@@ -477,49 +508,77 @@ export function updatePresentCharacterCustomField(
   nextName: string,
   nextValue: string,
 ): PresentCharacter | null {
-  const nextFields = { ...(character.customFields ?? {}) };
+  const currentFields = character.customFields ?? {};
   const trimmedName = nextName.trim();
-  if (trimmedName && trimmedName !== oldName && Object.prototype.hasOwnProperty.call(nextFields, trimmedName)) {
+
+  if (trimmedName && trimmedName !== oldName && Object.prototype.hasOwnProperty.call(currentFields, trimmedName)) {
     return null;
   }
-  delete nextFields[oldName];
-  if (trimmedName) nextFields[trimmedName] = nextValue;
-  return { ...character, customFields: nextFields };
-}
 
-export function addQuestObjective(quest: QuestProgress, objective = createManualQuestObjective()): QuestProgress {
+  const nextFields: Record<string, string> = {};
+  let replaced = false;
+
+  for (const [key, value] of Object.entries(currentFields)) {
+    if (key === oldName) {
+      if (trimmedName) {
+        nextFields[trimmedName] = nextValue;
+      }
+      replaced = true;
+    } else {
+      nextFields[key] = value;
+    }
+  }
+
+  if (!replaced && trimmedName) {
+    nextFields[trimmedName] = nextValue;
+  }
+
   return {
-    ...quest,
-    objectives: appendTrackerListItem(quest.objectives, objective),
+    ...character,
+    customFields: nextFields,
   };
 }
 
-function replaceQuestObjective(
-  quest: QuestProgress,
-  index: number,
-  objective: QuestProgress["objectives"][number],
-): QuestProgress {
+export function addQuestObjective(quest: QuestProgress, objective?: Partial<QuestObjective>): QuestProgress {
+  const nextObjective: QuestObjective = {
+    objectiveId: makeManualTrackerRowId(),
+    text: "New objective",
+    completed: false,
+    ...objective,
+  };
   return {
     ...quest,
-    objectives: replaceTrackerListItem(quest.objectives, index, objective),
+    objectives: appendTrackerListItem(quest.objectives ?? [], nextObjective),
   };
 }
 
 export function removeQuestObjective(quest: QuestProgress, index: number): QuestProgress {
   return {
     ...quest,
-    objectives: removeTrackerListItem(quest.objectives, index),
+    objectives: removeTrackerListItem(quest.objectives ?? [], index),
   };
 }
 
 export function updateQuestObjectiveText(quest: QuestProgress, index: number, text: string): QuestProgress {
-  const objective = quest.objectives[index];
-  if (!objective) return quest;
-  return replaceQuestObjective(quest, index, { ...objective, text });
+  const existing = quest.objectives?.[index];
+  if (!existing) return quest;
+  return {
+    ...quest,
+    objectives: replaceTrackerListItem(quest.objectives, index, {
+      ...existing,
+      text,
+    }),
+  };
 }
 
 export function toggleQuestObjectiveCompletion(quest: QuestProgress, index: number): QuestProgress {
-  const objective = quest.objectives[index];
-  if (!objective) return quest;
-  return replaceQuestObjective(quest, index, { ...objective, completed: !objective.completed });
+  const existing = quest.objectives?.[index];
+  if (!existing) return quest;
+  return {
+    ...quest,
+    objectives: replaceTrackerListItem(quest.objectives, index, {
+      ...existing,
+      completed: !existing.completed,
+    }),
+  };
 }

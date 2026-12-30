@@ -1,60 +1,72 @@
+import { Globe } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Globe, Loader2 } from "lucide-react";
 import { cn } from "../../../../shared/lib/utils";
-import { useActiveLorebookEntries } from "../../../catalog/lorebooks/index";
 import { useUIStore } from "../../../../shared/stores/ui.store";
+import { useActiveLorebookEntries } from "../../../catalog/lorebooks/index";
 
 const WorldInfoPanel = lazy(async () => {
   const module = await import("./WorldInfoPanel");
   return { default: module.WorldInfoPanel };
 });
 
-const PANEL_BACKDROP =
-  "fixed inset-0 z-[9999] flex items-center justify-center p-4 max-md:pt-[max(1rem,env(safe-area-inset-top))]";
-const PANEL_CONTAINER =
-  "relative max-h-[calc(100dvh-4rem)] w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 shadow-2xl shadow-black/40 animate-message-in";
+interface ActiveWorldInfoModalProps {
+  chatId: string | null | undefined;
+  open: boolean;
+  onClose: () => void;
+}
 
-type ButtonClassNameInput = {
+interface ActiveWorldInfoButtonClassState {
   open: boolean;
   hasEntries: boolean;
   hasSkippedEntries: boolean;
   isLoading: boolean;
   compact: boolean;
-};
-
-type ActiveWorldInfoButtonProps = {
-  chatId: string | null;
-  buttonClassName?: string | ((state: ButtonClassNameInput) => string);
-  iconSize?: number | string;
-  title?: string;
-};
-
-function WorldInfoLoadingFallback() {
-  return (
-    <div className="flex items-center gap-2 py-4 text-xs text-[var(--muted-foreground)]">
-      <Loader2 size="0.75rem" className="animate-spin" />
-      Loading world info...
-    </div>
-  );
 }
 
-export function ActiveWorldInfoModal({
-  chatId,
-  open,
-  onClose,
-}: {
-  chatId: string | null;
-  open: boolean;
-  onClose: () => void;
-}) {
-  if (!open || !chatId) return null;
+interface ActiveWorldInfoButtonProps {
+  chatId: string | null | undefined;
+  buttonClassName?: string | ((state: ActiveWorldInfoButtonClassState) => string);
+  iconSize?: number | string;
+  title?: string;
+}
+
+function PanelFallback() {
+  return <div className="p-4 text-center text-xs text-[var(--muted-foreground)]">Loading lorebook inspector...</div>;
+}
+
+export function ActiveWorldInfoModal({ chatId, open, onClose }: ActiveWorldInfoModalProps) {
+  useEffect(() => {
+    if (!open) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
+  if (!open || !chatId || typeof document === "undefined") {
+    return null;
+  }
 
   return createPortal(
-    <div className={PANEL_BACKDROP} onMouseDown={(e) => e.stopPropagation()} onTouchStart={(e) => e.stopPropagation()}>
-      <div className="absolute inset-0 bg-black/30" onClick={onClose} />
-      <div className={PANEL_CONTAINER} onClick={(e) => e.stopPropagation()}>
-        <Suspense fallback={<WorldInfoLoadingFallback />}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Lorebook Inspector"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm max-md:pt-[max(1rem,env(safe-area-inset-top))]"
+    >
+      <div className="max-h-[calc(100dvh-4rem)] w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--popover)] shadow-2xl">
+        <Suspense fallback={<PanelFallback />}>
           <WorldInfoPanel chatId={chatId} isMobile onClose={onClose} />
         </Suspense>
       </div>
@@ -70,61 +82,85 @@ export function ActiveWorldInfoButton({
   title = "Active World Info",
 }: ActiveWorldInfoButtonProps) {
   const [open, setOpen] = useState(false);
-  const { data, isLoading } = useActiveLorebookEntries(chatId, open, { includeTestScanTrigger: true });
-  const ref = useRef<HTMLDivElement>(null);
-  const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
-  const compact = useUIStore((s) => s.centerCompact);
+  const [isMobile, setIsMobile] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 768 : false));
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const compact = useUIStore((state) => state.centerCompact);
+  const { data, isLoading } = useActiveLorebookEntries(chatId ?? null, Boolean(chatId) && open, {
+    includeTestScanTrigger: true,
+  });
 
   useEffect(() => {
-    if (!open) return;
-    const handle = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    if (typeof window === "undefined") return;
+    const handleResize = () => {
+      setIsMobile(window.innerWidth < 768);
     };
-    document.addEventListener("mousedown", handle);
-    return () => document.removeEventListener("mousedown", handle);
-  }, [open]);
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+    if (!open || isMobile) return;
+
+    const handleMouseDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
     };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [open]);
 
-  if (!chatId) return null;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    };
 
-  const entries = data?.entries ?? [];
-  const skippedEntries = data?.budgetSkippedEntries ?? [];
-  const hasEntries = entries.length > 0;
-  const hasSkippedEntries = skippedEntries.length > 0;
-  const resolvedButtonClassName =
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, isMobile]);
+
+  if (!chatId) {
+    return null;
+  }
+
+  const hasEntries = (data?.entries?.length ?? 0) > 0;
+  const hasSkippedEntries =
+    (data?.budgetSkippedEntries?.length ?? 0) > 0 ||
+    (data?.activationTrace?.entries?.some((entry) => entry.status === "skipped") ?? false);
+
+  const resolvedButtonClass =
     typeof buttonClassName === "function"
       ? buttonClassName({ open, hasEntries, hasSkippedEntries, isLoading, compact })
       : (buttonClassName ??
         cn(
-          "flex items-center justify-center rounded-full border backdrop-blur-md transition-all",
-          compact ? "p-1" : "p-1.5",
-          open
-            ? "bg-foreground/15 border-foreground/20 text-foreground/90"
-            : (hasEntries || hasSkippedEntries) && !isLoading
-              ? "bg-foreground/10 border-foreground/25 text-foreground/80 hover:bg-foreground/15 hover:text-foreground"
-              : "bg-foreground/5 border-foreground/10 text-foreground/60 hover:bg-foreground/10 hover:text-foreground",
+          "relative inline-flex items-center justify-center rounded-lg border border-transparent text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]",
+          compact ? "h-7 w-7" : "h-8 w-8",
+          (open || hasEntries) && "bg-[var(--accent)] text-[var(--foreground)]",
         ));
 
   return (
-    <div className="relative" ref={ref} onClick={(e) => e.stopPropagation()}>
-      <button onClick={() => setOpen(!open)} className={resolvedButtonClassName} title={title} aria-label={title}>
-        <Globe size={iconSize} />
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className={resolvedButtonClass}
+        title={title}
+        aria-label={title}
+        aria-expanded={open}
+      >
+        <Globe size={iconSize} aria-hidden="true" />
       </button>
+
       {open &&
         (isMobile ? (
           <ActiveWorldInfoModal chatId={chatId} open={open} onClose={() => setOpen(false)} />
         ) : (
-          <div className="absolute right-0 top-full z-50 mt-2 max-h-[60vh] w-[min(20rem,calc(100vw-2rem))] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 shadow-2xl shadow-black/40 animate-message-in">
-            <Suspense fallback={<WorldInfoLoadingFallback />}>
-              <WorldInfoPanel chatId={chatId} isMobile={isMobile} onClose={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-2 max-h-[60vh] w-[min(20rem,calc(100vw-2rem))] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--popover)] shadow-xl">
+            <Suspense fallback={<PanelFallback />}>
+              <WorldInfoPanel chatId={chatId} isMobile={false} onClose={() => setOpen(false)} />
             </Suspense>
           </div>
         ))}

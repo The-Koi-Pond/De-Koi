@@ -1,16 +1,16 @@
-import { useCallback, useRef, useState } from "react";
-import { ImagePlus, Plus, Sparkles, Users, X } from "lucide-react";
+import { useCallback, useRef } from "react";
+import { ImagePlus, Plus, Sparkles, X } from "lucide-react";
 import type { PresentCharacter } from "../../../../engine/contracts/types/tracker-state";
-import { cn } from "../../../../shared/lib/utils";
 import { AvatarImage } from "../../../../shared/components/ui/AvatarImage";
-import { useTrackerCharacterAvatarActions } from "../../../runtime/world-state/index";
+import { cn } from "../../../../shared/lib/utils";
 import {
+  TRACKER_SECTION_AGENT_TYPES,
   appendTrackerListItem,
   createManualPresentCharacter,
   removeTrackerListItem,
   replaceTrackerListItem,
+  useTrackerCharacterAvatarActions,
 } from "../../../runtime/world-state/index";
-import { TRACKER_SECTION_AGENT_TYPES } from "../../../runtime/world-state/index";
 import { InlineEdit } from "./RoleplayHUDInlineEdit";
 import { LabeledEdit, TrackerSectionRefresh } from "./RoleplayHUDPanelPrimitives";
 import { StatBarEditable } from "./RoleplayHUDStatControls";
@@ -23,6 +23,13 @@ import {
   type TrackerSectionLayout,
 } from "./RoleplayHUDTrackerSectionLayout";
 
+interface CharactersTrackerSectionProps extends TrackerRetryControls {
+  characters: PresentCharacter[];
+  onUpdate: (characters: PresentCharacter[]) => void;
+  chatId?: string | null;
+  layout?: TrackerSectionLayout;
+}
+
 export function CharactersTrackerSection({
   characters,
   onUpdate,
@@ -30,14 +37,10 @@ export function CharactersTrackerSection({
   layout = "panel",
   onRerunSingleTracker,
   isTrackerRetryBusy,
-}: {
-  characters: PresentCharacter[];
-  onUpdate: (chars: PresentCharacter[]) => void;
-  chatId?: string;
-  layout?: TrackerSectionLayout;
-} & TrackerRetryControls) {
+}: CharactersTrackerSectionProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [uploadIdx, setUploadIdx] = useState<number | null>(null);
+  const uploadIndexRef = useRef<number | null>(null);
+
   const {
     autoGenerateCharacterAvatars,
     canToggleAutoGenerateCharacterAvatars,
@@ -51,189 +54,196 @@ export function CharactersTrackerSection({
     agentConfigLookupEnabled: layout === "panel",
   });
 
-  const handleAvatarUpload = useCallback(
-    (idx: number, file: File) => void uploadCharacterAvatar(idx, file),
+  const handleOpenAvatarPicker = useCallback((index: number) => {
+    uploadIndexRef.current = index;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+      fileInputRef.current.click();
+    }
+  }, []);
+
+  const handleFileChange = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      const index = uploadIndexRef.current;
+      uploadIndexRef.current = null;
+      event.target.value = "";
+      if (!file || index === null) return;
+      void uploadCharacterAvatar(index, file);
+    },
     [uploadCharacterAvatar],
   );
 
-  const addCharacter = () => {
-    onUpdate(appendTrackerListItem(characters, createManualPresentCharacter({ emoji: "👤" })));
-  };
-  const removeCharacter = (idx: number) => {
-    onUpdate(removeTrackerListItem(characters, idx));
-  };
-  const updateCharacter = (idx: number, updated: PresentCharacter) => {
-    onUpdate(replaceTrackerListItem(characters, idx, updated));
-  };
-
-  const renderCharacterAvatar = (char: PresentCharacter, idx: number) => {
-    if (layout === "combined") {
-      return (
-        <InlineEdit
-          value={char.emoji || "👤"}
-          onSave={(value) => updateCharacter(idx, { ...char, emoji: value })}
-          className="w-8 text-center text-sm!"
-        />
-      );
-    }
-
-    if (char.avatarPath) {
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            setUploadIdx(idx);
-            fileInputRef.current?.click();
-          }}
-          className="shrink-0 rounded-full overflow-hidden ring-1 ring-purple-400/40 hover:ring-purple-400/80 transition-all"
-          title="Change avatar"
-        >
-          <AvatarImage src={char.avatarPath} alt={char.name} className="h-8 w-8" />
-        </button>
-      );
-    }
-
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          setUploadIdx(idx);
-          fileInputRef.current?.click();
-        }}
-        className="shrink-0 w-8 h-8 rounded-full bg-[var(--muted)]/30 flex items-center justify-center text-[var(--muted-foreground)]/50 hover:text-purple-400 hover:bg-[var(--muted)]/50 transition-all ring-1 ring-[var(--border)]"
-        title="Upload avatar"
-      >
-        <ImagePlus size="0.75rem" />
-      </button>
-    );
-  };
-
   return (
     <div className={sectionPadding(layout)}>
+      {layout === "panel" && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleFileChange}
+          className="hidden"
+          aria-hidden="true"
+          tabIndex={-1}
+        />
+      )}
+
       <div className={headerClass(layout)}>
-        <span
-          className={cn(
-            "text-[0.625rem] font-semibold uppercase tracking-wider flex items-center gap-1",
-            layout === "combined" ? "text-purple-300/70" : "text-[var(--muted-foreground)]",
-          )}
-        >
-          <Users size={layout === "combined" ? "0.5625rem" : "0.625rem"} />
+        <span className="text-[0.6875rem] font-semibold text-[var(--foreground)]">
           {layout === "combined" ? `Characters (${characters.length})` : "Present Characters"}
         </span>
-        <span className={cn("flex items-center", layout === "combined" ? "gap-1" : "gap-2")}>
+
+        <div className="flex items-center gap-1">
           <TrackerSectionRefresh
             agentType={TRACKER_SECTION_AGENT_TYPES.characters}
             onRerunSingleTracker={onRerunSingleTracker}
             busy={isTrackerRetryBusy}
             title="Re-run character tracker only"
           />
+
           {layout === "panel" && canToggleAutoGenerateCharacterAvatars && (
             <button
               type="button"
               onClick={toggleAutoGenerateCharacterAvatars}
               disabled={isUpdatingAutoGenerateCharacterAvatars}
+              title={`Auto-generate avatars: ${autoGenerateCharacterAvatars ? "ON" : "OFF"}`}
+              aria-label={`Auto-generate avatars: ${autoGenerateCharacterAvatars ? "ON" : "OFF"}`}
+              aria-pressed={autoGenerateCharacterAvatars}
               className={cn(
-                "flex items-center gap-1 text-[0.5625rem] transition-colors",
+                "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors disabled:opacity-50",
                 autoGenerateCharacterAvatars
-                  ? "text-purple-400"
-                  : "text-[var(--muted-foreground)]/50 hover:text-[var(--muted-foreground)]",
+                  ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-500/35"
+                  : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
               )}
-              title={autoGenerateCharacterAvatars ? "Auto-generate avatars: ON" : "Auto-generate avatars: OFF"}
             >
-              <Sparkles size="0.5625rem" />
-              <span className="hidden sm:inline">Auto</span>
+              <Sparkles size="0.5625rem" aria-hidden="true" />
+              <span>Auto</span>
             </button>
           )}
+
           <button
             type="button"
-            onClick={addCharacter}
-            className="flex items-center gap-0.5 text-[0.625rem] text-purple-400 hover:text-purple-300 transition-colors"
+            onClick={() => onUpdate(appendTrackerListItem(characters, createManualPresentCharacter({ emoji: "👤" })))}
+            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/15"
           >
-            <Plus size="0.625rem" /> Add
+            <Plus size="0.625rem" aria-hidden="true" />
+            <span>Add</span>
           </button>
-        </span>
+        </div>
       </div>
-      <div className={bodyClass(layout, "space-y-2")}>
-        {characters.length === 0 && <div className={emptyClass(layout)}>No characters in scene</div>}
-        {characters.map((char, idx) => (
-          <div key={char.characterId ?? idx} className="rounded-lg bg-[var(--muted)]/20 p-2 space-y-1">
-            <div className="flex items-center gap-1.5">
-              {renderCharacterAvatar(char, idx)}
-              <InlineEdit
-                value={char.name}
-                onSave={(value) => updateCharacter(idx, { ...char, name: value })}
-                className="flex-1 font-medium!"
-                placeholder="Name"
-              />
-              <button
-                type="button"
-                onClick={() => removeCharacter(idx)}
-                className="text-[var(--muted-foreground)]/40 hover:text-red-500 transition-colors shrink-0"
-                title="Remove character"
-              >
-                <X size="0.625rem" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 pl-1">
-              <LabeledEdit
-                label="Mood"
-                value={char.mood}
-                onSave={(value) => updateCharacter(idx, { ...char, mood: value })}
-              />
-              <LabeledEdit
-                label="Look"
-                value={char.appearance ?? ""}
-                onSave={(value) => updateCharacter(idx, { ...char, appearance: value || null })}
-              />
-              <LabeledEdit
-                label="Outfit"
-                value={char.outfit ?? ""}
-                onSave={(value) => updateCharacter(idx, { ...char, outfit: value || null })}
-              />
-              <LabeledEdit
-                label="Thinks"
-                value={char.thoughts ?? ""}
-                onSave={(value) => updateCharacter(idx, { ...char, thoughts: value || null })}
-              />
-            </div>
-            {char.stats?.length > 0 && (
-              <div className="space-y-1 pt-1 border-t border-[var(--border)]">
-                {char.stats.map((stat, statIndex) => (
-                  <StatBarEditable
-                    key={stat.name}
-                    stat={stat}
-                    onUpdateValue={(value) => {
-                      updateCharacter(idx, {
-                        ...char,
-                        stats: replaceTrackerListItem(char.stats ?? [], statIndex, { ...stat, value }),
-                      });
-                    }}
-                    onUpdateMax={(value) => {
-                      updateCharacter(idx, {
-                        ...char,
-                        stats: replaceTrackerListItem(char.stats ?? [], statIndex, { ...stat, max: value }),
-                      });
-                    }}
+
+      <div className={bodyClass(layout, "space-y-1.5")}>
+        {characters.length === 0 ? (
+          <p className={emptyClass(layout)}>No characters in scene</p>
+        ) : (
+          characters.map((char, idx) => (
+            <div
+              key={char.characterId ?? idx}
+              className="group/char rounded-lg border border-[var(--border)]/70 bg-[var(--background)]/40 p-2"
+            >
+              <div className="mb-1 flex items-center gap-1.5">
+                {layout === "combined" ? (
+                  <InlineEdit
+                    value={char.emoji || "👤"}
+                    onSave={(emoji) =>
+                      onUpdate(replaceTrackerListItem(characters, idx, { ...char, emoji: emoji || "👤" }))
+                    }
+                    placeholder="👤"
+                    className="w-7 shrink-0 text-center text-xs"
                   />
-                ))}
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenAvatarPicker(idx)}
+                    title={char.avatarPath ? "Change avatar" : "Upload avatar"}
+                    aria-label={
+                      char.avatarPath
+                        ? `Change ${char.name || "character"} avatar`
+                        : `Upload ${char.name || "character"} avatar`
+                    }
+                    className="relative flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[var(--border)] bg-[var(--muted)]/50 text-[var(--muted-foreground)] transition-colors hover:border-[var(--primary)]/60 hover:text-[var(--foreground)]"
+                  >
+                    {char.avatarPath ? (
+                      <AvatarImage
+                        src={char.avatarPath}
+                        alt={char.name || "Character avatar"}
+                        className="h-full w-full rounded-full"
+                      />
+                    ) : (
+                      <ImagePlus size="0.75rem" aria-hidden="true" />
+                    )}
+                  </button>
+                )}
+
+                <InlineEdit
+                  value={char.name}
+                  onSave={(name) => onUpdate(replaceTrackerListItem(characters, idx, { ...char, name }))}
+                  placeholder="Name"
+                  className="min-w-0 flex-1 text-[0.6875rem] font-medium text-[var(--foreground)]"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => onUpdate(removeTrackerListItem(characters, idx))}
+                  title="Remove character"
+                  aria-label={`Remove ${char.name || "character"}`}
+                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] opacity-100 transition-opacity hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)] md:opacity-0 md:group-hover/char:opacity-100 md:focus-visible:opacity-100"
+                >
+                  <X size="0.625rem" aria-hidden="true" />
+                </button>
               </div>
-            )}
-          </div>
-        ))}
+
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5">
+                <LabeledEdit
+                  label="Mood"
+                  value={char.mood ?? ""}
+                  onSave={(mood) => onUpdate(replaceTrackerListItem(characters, idx, { ...char, mood }))}
+                />
+                <LabeledEdit
+                  label="Look"
+                  value={char.appearance ?? ""}
+                  onSave={(appearance) =>
+                    onUpdate(replaceTrackerListItem(characters, idx, { ...char, appearance: appearance || null }))
+                  }
+                />
+                <LabeledEdit
+                  label="Outfit"
+                  value={char.outfit ?? ""}
+                  onSave={(outfit) =>
+                    onUpdate(replaceTrackerListItem(characters, idx, { ...char, outfit: outfit || null }))
+                  }
+                />
+                <LabeledEdit
+                  label="Thinks"
+                  value={char.thoughts ?? ""}
+                  onSave={(thoughts) =>
+                    onUpdate(replaceTrackerListItem(characters, idx, { ...char, thoughts: thoughts || null }))
+                  }
+                />
+              </div>
+
+              {char.stats && char.stats.length > 0 && (
+                <div className="mt-1.5 space-y-1 border-t border-[var(--border)]/50 pt-1.5">
+                  {char.stats.map((stat, statIdx) => (
+                    <StatBarEditable
+                      key={stat.statId || statIdx}
+                      stat={stat}
+                      onUpdateValue={(value) => {
+                        const nextStats = replaceTrackerListItem(char.stats, statIdx, { ...stat, value });
+                        onUpdate(replaceTrackerListItem(characters, idx, { ...char, stats: nextStats }));
+                      }}
+                      onUpdateMax={(max) => {
+                        const nextStats = replaceTrackerListItem(char.stats, statIdx, { ...stat, max });
+                        onUpdate(replaceTrackerListItem(characters, idx, { ...char, stats: nextStats }));
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          ))
+        )}
       </div>
-      {layout === "panel" && (
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            if (file && uploadIdx !== null) handleAvatarUpload(uploadIdx, file);
-            event.target.value = "";
-          }}
-        />
-      )}
     </div>
   );
 }
