@@ -210,7 +210,19 @@ Exports `CharacterRow`, `ParsedCharacterRow`, `ParsedGroupRow`, `SortOption`, `F
 
 ### 21. `lib/character-query-cache.ts`
 
-Exports `normalizeCharacterAvatarFields`, `invalidateCharacterCollectionQueries`, `cacheCharacterListRecordFromResult` (upserts into any cached array for `list`, `summaries`, `librarySummaries`, `panelSummaries`, sets `detail` & `summaryDetail`, returns boolean whether any collection cache was updated), `removeCachedCharacterRecord`, `refreshCharacterCollectionAfterMutation`, `invalidateCharacterRecordQueries`.
+Exports:
+
+- `normalizeCharacterAvatarFields<T>(character: T): T`: returns input unchanged if not a plain record; computes `avatarPath = characterAvatarUrl(character)`; returns input unchanged if own property `"avatarPath"` already equals `avatarPath`, else `{ ...character, avatarPath }`.
+- `invalidateCharacterCollectionQueries(queryClient)`: invalidates query keys in exact order:
+  1. `characterKeys.presence()`
+  2. `characterKeys.list()`
+  3. `characterKeys.summaries()`
+  4. `characterKeys.librarySummaries()`
+  5. `characterKeys.panelSummaries()`
+- `cacheCharacterListRecordFromResult(queryClient, result): boolean`: expects `result` to be a non-array object whose `.character` property (after `normalizeCharacterAvatarFields`) is a non-array object with a string `id`. If valid, upserts into any cached array at `list()`, `summaries()`, `librarySummaries()`, `panelSummaries()` (if an element with the same `id` exists, shallow-merges `{ ...existing, ...record }`; otherwise prepends `[record, ...current]`), writes `detail(record.id)` and `summaryDetail(record.id)` via `setQueryData`, and returns `true` iff at least one collection cache array was updated.
+- `removeCachedCharacterRecord(queryClient, id)`: invalidates `characterKeys.presence()`, filters out `id` from cached arrays at `list()`, `summaries()`, `librarySummaries()`, `panelSummaries()`, calls `removeQueries` for `detail(id)` and `summaryDetail(id)`, and invalidates `summaries()`, `librarySummaries()`, `panelSummaries()`.
+- `refreshCharacterCollectionAfterMutation(queryClient, result)`: invalidates `characterKeys.presence()`, calls `cacheCharacterListRecordFromResult(queryClient, { character: result })`; if `!updated`, calls `invalidateCharacterCollectionQueries(queryClient)`; otherwise invalidates `summaries()`, `librarySummaries()`, `panelSummaries()`.
+- `invalidateCharacterRecordQueries(queryClient, id, options?: { includeVersions?: boolean })`: calls `invalidateCharacterCollectionQueries(queryClient)`, invalidates `detail(id)` and `summaryDetail(id)`, and when `options?.includeVersions` is truthy also invalidates `versions(id)`.
 
 ### 22. `lib/blank-character-card.ts`
 
