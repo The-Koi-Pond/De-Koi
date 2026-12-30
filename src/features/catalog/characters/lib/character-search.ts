@@ -1,128 +1,144 @@
-export type CharacterSearchData = Record<string, unknown> & {
+export type CharacterSearchData = {
+  name?: unknown;
+  description?: unknown;
+  personality?: unknown;
   tags?: unknown;
 };
 
-type CharacterSearchScope = "name" | "title" | "tag" | "description" | "personality";
+type CharacterScopedSearchField = "name" | "title" | "tag" | "description" | "personality";
 
-export type CharacterScopedSearchTerm = {
-  scope: CharacterSearchScope;
+export interface CharacterScopedSearchTerm {
+  field: CharacterScopedSearchField;
   value: string;
-};
+}
 
-export type CharacterSearchQuery = {
+export interface CharacterSearchQuery {
   text: string;
   terms: string[];
   excludedTags: string[];
   scopedTerms: CharacterScopedSearchTerm[];
-};
-
-const NEGATED_TAG_PATTERN = /(^|\s)(?:-|!)(?:tag:|#)(?:"([^"]+)"|(\S+))/gi;
-const SCOPED_TERM_PATTERN = /(^|\s)(name|title|comment|tag|tags|description|desc|personality):(?:"([^"]+)"|(\S+))/gi;
-
-function splitCharacterSearchTerms(value: string): string[] {
-  return value.trim().toLowerCase().split(/\s+/).filter(Boolean);
 }
 
-export function parseCharacterSearchQuery(value: string): CharacterSearchQuery {
+const NEGATED_TAG_RE = /(?<=^|\s)[!-](?:tag:|#)(?:"([^"]*)"|'([^']*)'|(\S+))/gi;
+const SCOPED_TERM_RE =
+  /(?<=^|\s)(name|title|comment|tag|tags|description|desc|personality):(?:"([^"]*)"|'([^']*)'|(\S+))/gi;
+
+function normalizeScopedField(rawField: string): CharacterScopedSearchField {
+  switch (rawField.toLowerCase()) {
+    case "comment":
+    case "title":
+      return "title";
+    case "tags":
+    case "tag":
+      return "tag";
+    case "desc":
+    case "description":
+      return "description";
+    case "personality":
+      return "personality";
+    default:
+      return "name";
+  }
+}
+
+function readLowerText(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+export function parseCharacterSearchQuery(raw: string): CharacterSearchQuery {
   const excludedTags: string[] = [];
+  const excludedSeen = new Set<string>();
   const scopedTerms: CharacterScopedSearchTerm[] = [];
-  const withoutExcludedTags = value
-    .replace(
-      NEGATED_TAG_PATTERN,
-      (_match, leadingSpace: string, quoted: string | undefined, bare: string | undefined) => {
-        const tag = (quoted ?? bare ?? "").trim();
-        if (tag) excludedTags.push(tag.toLowerCase());
-        return leadingSpace ? " " : "";
-      },
-    )
-    .trim();
-  const text = withoutExcludedTags
-    .replace(
-      SCOPED_TERM_PATTERN,
-      (_match, leadingSpace: string, rawScope: string, quoted: string | undefined, bare: string | undefined) => {
-        const value = (quoted ?? bare ?? "").trim();
-        const scope = normalizeSearchScope(rawScope);
-        if (scope && value) scopedTerms.push({ scope, value });
-        return leadingSpace ? " " : "";
-      },
-    )
-    .replace(/\s+/g, " ")
-    .trim();
+
+  const withoutExcluded = raw.replace(
+    NEGATED_TAG_RE,
+    (_match, doubleQuoted?: string, singleQuoted?: string, bare?: string) => {
+      const value = (doubleQuoted ?? singleQuoted ?? bare ?? "").trim().toLowerCase();
+      if (value && !excludedSeen.has(value)) {
+        excludedSeen.add(value);
+        excludedTags.push(value);
+      }
+      return " ";
+    },
+  );
+
+  const withoutScoped = withoutExcluded.replace(
+    SCOPED_TERM_RE,
+    (_match, rawField: string, doubleQuoted?: string, singleQuoted?: string, bare?: string) => {
+      const value = (doubleQuoted ?? singleQuoted ?? bare ?? "").trim().toLowerCase();
+      if (value) {
+        scopedTerms.push({
+          field: normalizeScopedField(rawField),
+          value,
+        });
+      }
+      return " ";
+    },
+  );
+
+  const text = withoutScoped.replace(/\s+/g, " ").trim();
+  const terms = text ? text.toLowerCase().split(/\s+/).filter(Boolean) : [];
 
   return {
     text,
-    terms: splitCharacterSearchTerms(text),
+    terms,
     excludedTags,
     scopedTerms,
   };
 }
 
-function normalizeSearchScope(value: string): CharacterSearchScope | null {
-  switch (value.toLowerCase()) {
-    case "name":
-      return "name";
-    case "title":
-    case "comment":
-      return "title";
-    case "tag":
-    case "tags":
-      return "tag";
-    case "description":
-    case "desc":
-      return "description";
-    case "personality":
-      return "personality";
-    default:
-      return null;
-  }
-}
-
 export function getCharacterTagsFromData(data: CharacterSearchData | null | undefined): string[] {
-  if (!Array.isArray(data?.tags)) return [];
-  return data.tags
-    .map((tag) => (typeof tag === "string" ? tag.trim() : ""))
-    .filter((tag): tag is string => tag.length > 0);
-}
+  if (!data || !Array.isArray(data.tags)) return [];
+  const seen = new Set<string>();
+  const tags: string[] = [];
 
-function normalizedTagSet(data: CharacterSearchData | null | undefined): Set<string> {
-  return new Set(getCharacterTagsFromData(data).map((tag) => tag.toLowerCase()));
+  for (const rawTag of data.tags) {
+    if (typeof rawTag !== "string") continue;
+    const trimmed = rawTag.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(trimmed);
+  }
+
+  return tags;
 }
 
 export function characterHasAnyExcludedTag(
   data: CharacterSearchData | null | undefined,
-  excludedTags: Iterable<string>,
+  excludedTags: Iterable<string> | null | undefined,
 ): boolean {
-  const tags = normalizedTagSet(data);
+  if (!excludedTags) return false;
+  const excluded = new Set<string>();
   for (const tag of excludedTags) {
-    if (tags.has(tag.toLowerCase())) return true;
+    const normalized = tag.trim().toLowerCase();
+    if (normalized) excluded.add(normalized);
   }
-  return false;
+  if (excluded.size === 0) return false;
+
+  return getCharacterTagsFromData(data).some((tag) => excluded.has(tag.toLowerCase()));
 }
 
 export function countIncludedTagMatches(
   data: CharacterSearchData | null | undefined,
-  includedTags: Iterable<string>,
+  includedTags: Iterable<string> | null | undefined,
 ): number {
-  const tags = normalizedTagSet(data);
-  let matches = 0;
+  if (!includedTags) return 0;
+  const included = new Set<string>();
   for (const tag of includedTags) {
-    if (tags.has(tag.toLowerCase())) matches += 1;
+    const normalized = tag.trim().toLowerCase();
+    if (normalized) included.add(normalized);
+  }
+  if (included.size === 0) return 0;
+
+  let matches = 0;
+  for (const tag of getCharacterTagsFromData(data)) {
+    if (included.has(tag.toLowerCase())) {
+      matches += 1;
+    }
   }
   return matches;
-}
-
-function fieldText(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function fieldMatches(value: unknown, term: string): boolean {
-  const haystack = fieldText(value).toLowerCase();
-  return haystack.includes(term.toLowerCase());
-}
-
-function tagMatches(data: CharacterSearchData | null | undefined, term: string): boolean {
-  const normalizedTerm = term.toLowerCase();
-  return getCharacterTagsFromData(data).some((tag) => tag.toLowerCase().includes(normalizedTerm));
 }
 
 export function characterMatchesScopedSearchTerms({
@@ -135,20 +151,30 @@ export function characterMatchesScopedSearchTerms({
   scopedTerms: readonly CharacterScopedSearchTerm[];
 }): boolean {
   if (scopedTerms.length === 0) return true;
-  return scopedTerms.every((term) => {
-    switch (term.scope) {
+
+  let cachedTags: string[] | null = null;
+  const getLowerTags = () => {
+    if (!cachedTags) {
+      cachedTags = getCharacterTagsFromData(data).map((tag) => tag.toLowerCase());
+    }
+    return cachedTags;
+  };
+
+  return scopedTerms.every(({ field, value }) => {
+    const needle = value.trim().toLowerCase();
+    if (!needle) return true;
+
+    switch (field) {
       case "name":
-        return fieldMatches(data?.name, term.value);
+        return readLowerText(data?.name).includes(needle);
       case "title":
-        return fieldMatches(comment, term.value);
-      case "tag":
-        return tagMatches(data, term.value);
+        return readLowerText(comment).includes(needle);
       case "description":
-        return fieldMatches(data?.description, term.value);
+        return readLowerText(data?.description).includes(needle);
       case "personality":
-        return fieldMatches(data?.personality, term.value);
-      default:
-        return true;
+        return readLowerText(data?.personality).includes(needle);
+      case "tag":
+        return getLowerTags().some((tag) => tag.includes(needle));
     }
   });
 }

@@ -1,55 +1,45 @@
-import { CHARACTER_IMPORT_UNSUPPORTED_FILE_MESSAGE, isSupportedCharacterImportFilename } from "./import-drop";
-import type { ImportResultRow } from "./character-import-model";
+import { isRecord } from "../../../../engine/shared/value-readers";
 import { CHARACTER_IMPORT_SIZE_ERROR, MAX_CHARACTER_IMPORT_UPLOAD_BYTES } from "../../../../shared/api/file-payload";
+import type { ImportResultRow } from "./character-import-model";
+import { CHARACTER_IMPORT_UNSUPPORTED_FILE_MESSAGE, isSupportedCharacterImportFilename } from "./import-drop";
 
-type MarinaraImportPayload = {
-  file: File;
-  payload: Record<string, unknown>;
-};
-
-export type ClassifiedCharacterImportFiles = {
+export interface ClassifiedCharacterImportFiles {
   stCharacterFiles: File[];
-  marinaraPayloads: MarinaraImportPayload[];
+  marinaraPayloads: Array<{ file: File; payload: Record<string, unknown> }>;
   marinaraPackages: File[];
-  results: ImportResultRow[];
-};
-
-async function isZipCharacterImportFile(file: File): Promise<boolean> {
-  if (file.size < 4) return false;
-  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-  return head[0] === 0x50 && head[1] === 0x4b;
+  invalidResults: ImportResultRow[];
 }
 
-export async function classifyCharacterImportFiles(files: File[]): Promise<ClassifiedCharacterImportFiles> {
+async function hasZipMagicBytes(file: File): Promise<boolean> {
+  if (file.size < 2) return false;
+  const header = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  return header.length >= 2 && header[0] === 0x50 && header[1] === 0x4b;
+}
+
+export async function classifyCharacterImportFiles(files: readonly File[]): Promise<ClassifiedCharacterImportFiles> {
   const stCharacterFiles: File[] = [];
-  const marinaraPayloads: MarinaraImportPayload[] = [];
+  const marinaraPayloads: Array<{ file: File; payload: Record<string, unknown> }> = [];
   const marinaraPackages: File[] = [];
-  const results: ImportResultRow[] = [];
+  const invalidResults: ImportResultRow[] = [];
 
   for (const file of files) {
-    const lower = file.name.toLowerCase();
     if (file.size > MAX_CHARACTER_IMPORT_UPLOAD_BYTES) {
-      results.push({
+      invalidResults.push({
         filename: file.name,
         success: false,
         message: CHARACTER_IMPORT_SIZE_ERROR,
       });
       continue;
     }
-    if (lower.endsWith(".png") || lower.endsWith(".charx")) {
+
+    const lowerName = file.name.trim().toLowerCase();
+    if (lowerName.endsWith(".png") || lowerName.endsWith(".charx")) {
       stCharacterFiles.push(file);
       continue;
     }
 
-    // Marinara native files are .marinara zip files (data.json + avatar
-    // binary). Detect via the zip signature so a renamed file still works.
-    if (await isZipCharacterImportFile(file)) {
-      marinaraPackages.push(file);
-      continue;
-    }
-
     if (!isSupportedCharacterImportFilename(file.name)) {
-      results.push({
+      invalidResults.push({
         filename: file.name,
         success: false,
         message: CHARACTER_IMPORT_UNSUPPORTED_FILE_MESSAGE,
@@ -57,28 +47,32 @@ export async function classifyCharacterImportFiles(files: File[]): Promise<Class
       continue;
     }
 
-    const text = await file.text();
-    let json: Record<string, unknown>;
-    try {
-      json = JSON.parse(text) as Record<string, unknown>;
-    } catch (error) {
-      results.push({
-        filename: file.name,
-        success: false,
-        message: error instanceof Error ? error.message : "Invalid JSON file",
-      });
+    if (await hasZipMagicBytes(file)) {
+      marinaraPackages.push(file);
       continue;
     }
 
-    const isMarinaraEnvelope =
-      json.version === 1 && typeof json.type === "string" && (json.type as string).startsWith("marinara_");
-
-    if (isMarinaraEnvelope) {
-      marinaraPayloads.push({ file, payload: json });
-    } else {
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (
+        isRecord(parsed) &&
+        parsed.version === 1 &&
+        typeof parsed.type === "string" &&
+        parsed.type.startsWith("marinara_")
+      ) {
+        marinaraPayloads.push({ file, payload: parsed });
+      } else {
+        stCharacterFiles.push(file);
+      }
+    } catch {
       stCharacterFiles.push(file);
     }
   }
 
-  return { stCharacterFiles, marinaraPayloads, marinaraPackages, results };
+  return {
+    stCharacterFiles,
+    marinaraPayloads,
+    marinaraPackages,
+    invalidResults,
+  };
 }

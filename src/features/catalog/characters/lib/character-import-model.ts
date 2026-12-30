@@ -1,39 +1,37 @@
+import { isRecord } from "../../../../engine/shared/value-readers";
 import type { CardLintTarget } from "./card-lint-target";
 
-export type ImportResultRow = {
+export type TagImportMode = "all" | "existing" | "none";
+
+export type CharacterImportMode = "new" | "update";
+
+export interface ImportResultRow {
   filename: string;
   success: boolean;
   message: string;
-  /** The saved character, so the card check can lint it and save fixes. */
   lint?: CardLintTarget | null;
-};
+}
 
-export type TagImportMode = "all" | "none" | "existing";
-export type CharacterImportMode = "new" | "update";
-
-export type CharacterImportRow = Record<string, unknown> & {
-  id?: string;
-  name?: string;
+export interface CharacterImportRow {
+  id: string;
   data?: unknown;
-  comment?: string;
+  comment?: string | null;
   avatarPath?: string | null;
   avatarFilePath?: string | null;
   avatarFilename?: string | null;
-};
+}
 
-type CharacterImportUpdatePatch = {
+interface CharacterImportUpdatePatch {
   id: string;
   data: Record<string, unknown>;
   comment: string;
-  avatarPath?: string;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  versionSource: "import";
-  versionReason: string;
+  avatarPath: string | null;
+  avatarFilePath: string | null;
+  avatarFilename: string | null;
   skipVersionSnapshot: true;
-};
+}
 
-type CharacterImportVersionSnapshot = {
+interface CharacterImportVersionSnapshot {
   characterId: string;
   data: Record<string, unknown>;
   comment: string;
@@ -43,133 +41,127 @@ type CharacterImportVersionSnapshot = {
   version: string;
   source: "import";
   reason: string;
-};
+}
 
-export type CharacterImportUpdatePlan = {
+export interface CharacterImportUpdatePlan {
+  importedId: string;
   patch: CharacterImportUpdatePatch;
   snapshot: CharacterImportVersionSnapshot;
-  importedId: string;
-  updatedName: string;
-};
+}
 
 export class CharacterImportPartialSuccessError extends Error {
-  readonly importedId: string;
-  readonly importedName: string;
-  readonly targetId: string;
-  readonly updatedName: string;
+  readonly causeError?: unknown;
 
-  constructor({
-    cause,
-    importedId,
-    importedName,
-    targetId,
-    updatedName,
-  }: {
-    cause: unknown;
-    importedId: string;
-    importedName: string;
-    targetId: string;
-    updatedName: string;
-  }) {
-    const causeMessage = cause instanceof Error ? cause.message : "Unknown cleanup error.";
-    super(
-      `Updated "${updatedName}" from "${importedName}", but the imported duplicate "${importedId}" could not be removed. Delete the duplicate manually. ${causeMessage}`,
-    );
+  constructor(message: string, causeError?: unknown) {
+    super(message);
     this.name = "CharacterImportPartialSuccessError";
-    this.importedId = importedId;
-    this.importedName = importedName;
-    this.targetId = targetId;
-    this.updatedName = updatedName;
+    this.causeError = causeError;
   }
 }
 
-export const TAG_IMPORT_OPTIONS: Array<{ value: TagImportMode; label: string; description: string }> = [
-  { value: "all", label: "All tags", description: "Keep source tags." },
-  { value: "none", label: "No tags", description: "Skip source tags." },
-  { value: "existing", label: "Existing only", description: "Keep tags already in De-Koi." },
+export const TAG_IMPORT_OPTIONS: ReadonlyArray<{
+  value: TagImportMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "all",
+    label: "All tags",
+    description: "Keep every tag from the imported card.",
+  },
+  {
+    value: "existing",
+    label: "Existing only",
+    description: "Only keep tags already used in your library.",
+  },
+  {
+    value: "none",
+    label: "No tags",
+    description: "Import the character without any source tags.",
+  },
 ];
 
-function readCharacterImportString(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function readCharacterImportRecord(value: unknown): Record<string, unknown> {
-  if (typeof value === "string") {
+function parseCardDataObject(raw: unknown): Record<string, unknown> | null {
+  let candidate: unknown = raw;
+  if (typeof raw === "string") {
     try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+      candidate = JSON.parse(raw);
     } catch {
-      return {};
+      return null;
     }
   }
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  return isRecord(candidate) ? candidate : null;
 }
 
-function characterImportData(row: CharacterImportRow | null | undefined): Record<string, unknown> {
-  return readCharacterImportRecord(row?.data);
-}
-
-export function characterImportDisplayName(row: CharacterImportRow | null | undefined): string {
-  return (
-    readCharacterImportString(row?.name) ||
-    readCharacterImportString(characterImportData(row).name) ||
-    "Unnamed character"
-  );
+export function characterImportDisplayName(character: CharacterImportRow): string {
+  const data = parseCardDataObject(character.data);
+  const name = typeof data?.name === "string" && data.name.trim() ? data.name.trim() : "Unnamed";
+  const comment = typeof character.comment === "string" ? character.comment.trim() : "";
+  return comment ? `${name} (${comment})` : name;
 }
 
 export function buildCharacterImportUpdatePlan(
-  target: CharacterImportRow | null | undefined,
-  imported: unknown,
-  importedName: string,
+  target: CharacterImportRow,
+  imported: CharacterImportRow,
+  sourceFilename: string,
 ): CharacterImportUpdatePlan {
-  const targetId = readCharacterImportString(target?.id);
-  if (!targetId) throw new Error("Target character not found.");
-
-  const importedRow =
-    imported && typeof imported === "object" && !Array.isArray(imported) ? (imported as CharacterImportRow) : null;
-  const importedData = characterImportData(importedRow);
-  if (Object.keys(importedData).length === 0) throw new Error("Imported character record did not include card data.");
-  const missingRequiredFields = ["name", "description"].filter((field) => typeof importedData[field] !== "string");
-  if (missingRequiredFields.length > 0) {
-    const displayName = readCharacterImportString(importedRow?.name) || importedName || "imported character";
-    throw new Error(
-      `Imported character "${displayName}" is missing required card field${missingRequiredFields.length === 1 ? "" : "s"}: ${missingRequiredFields.join(", ")}.`,
-    );
+  const targetId = typeof target.id === "string" ? target.id.trim() : "";
+  if (!targetId) {
+    throw new Error("Target character id is required to update an existing character.");
   }
 
-  const targetData = characterImportData(target);
-  const patch: CharacterImportUpdatePatch = {
-    id: targetId,
-    data: importedData,
-    comment: readCharacterImportString(importedRow?.comment),
-    versionSource: "import",
-    versionReason: `Imported updated card from ${importedName}`,
-    skipVersionSnapshot: true,
-  };
-
-  const importedAvatarPath = readCharacterImportString(importedRow?.avatarPath);
-  if (importedAvatarPath.trim()) {
-    const importedAvatarFilePath = readCharacterImportString(importedRow?.avatarFilePath);
-    const importedAvatarFilename = readCharacterImportString(importedRow?.avatarFilename);
-    patch.avatarPath = importedAvatarPath;
-    patch.avatarFilePath = importedAvatarFilePath.trim() ? importedAvatarFilePath : null;
-    patch.avatarFilename = importedAvatarFilename.trim() ? importedAvatarFilename : null;
+  const importedId = typeof imported.id === "string" ? imported.id.trim() : "";
+  if (!importedId) {
+    throw new Error("Imported character id is missing.");
   }
+
+  const importedData = parseCardDataObject(imported.data);
+  if (!importedData) {
+    throw new Error("Imported character card data is missing or invalid.");
+  }
+
+  if (typeof importedData.name !== "string" || importedData.name.trim().length === 0) {
+    throw new Error("Imported character card is missing a valid name.");
+  }
+
+  if (typeof importedData.description !== "string") {
+    throw new Error("Imported character card is missing a valid description.");
+  }
+
+  const targetData = parseCardDataObject(target.data) ?? {};
+  const targetVersion =
+    typeof targetData.character_version === "string" && targetData.character_version.trim()
+      ? targetData.character_version.trim()
+      : "1.0";
+
+  const hasImportedAvatar = Boolean(imported.avatarPath || imported.avatarFilePath || imported.avatarFilename);
+  const avatarPath = hasImportedAvatar ? (imported.avatarPath ?? null) : (target.avatarPath ?? null);
+  const avatarFilePath = hasImportedAvatar ? (imported.avatarFilePath ?? null) : (target.avatarFilePath ?? null);
+  const avatarFilename = hasImportedAvatar ? (imported.avatarFilename ?? null) : (target.avatarFilename ?? null);
+
+  const normalizedFilename = sourceFilename.trim() || "imported file";
 
   return {
-    patch,
+    importedId,
+    patch: {
+      id: targetId,
+      data: importedData,
+      comment: typeof imported.comment === "string" ? imported.comment : (target.comment ?? ""),
+      avatarPath,
+      avatarFilePath,
+      avatarFilename,
+      skipVersionSnapshot: true,
+    },
     snapshot: {
       characterId: targetId,
       data: targetData,
-      comment: readCharacterImportString(target?.comment),
-      avatarPath: target?.avatarPath ?? null,
-      avatarFilePath: target?.avatarFilePath ?? null,
-      avatarFilename: target?.avatarFilename ?? null,
-      version: readCharacterImportString(targetData.character_version, "current"),
+      comment: typeof target.comment === "string" ? target.comment : "",
+      avatarPath: target.avatarPath ?? null,
+      avatarFilePath: target.avatarFilePath ?? null,
+      avatarFilename: target.avatarFilename ?? null,
+      version: targetVersion,
       source: "import",
-      reason: `Before in-place import from ${importedName}`,
+      reason: `Before import update from ${normalizedFilename}`,
     },
-    importedId: readCharacterImportString(importedRow?.id),
-    updatedName: characterImportDisplayName(target),
   };
 }

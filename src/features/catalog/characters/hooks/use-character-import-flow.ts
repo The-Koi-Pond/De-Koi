@@ -1,15 +1,18 @@
-import { useState, type DragEvent } from "react";
+import { useCallback, useMemo, useState, type DragEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { isRecord } from "../../../../engine/shared/value-readers";
 import { importApi } from "../../../../shared/api/import-api";
 import { storageApi } from "../../../../shared/api/storage-api";
-import { importRegexScriptsForCharacter } from "../../../../shared/lib/regex-script-import";
 import {
   inspectCharacterFilesForEmbeddedLorebooks,
   type EmbeddedLorebookImportPreview,
 } from "../../../../shared/lib/character-import";
+import { getErrorMessage } from "../../../../shared/lib/error-message";
+import { importRegexScriptsForCharacter } from "../../../../shared/lib/regex-script-import";
 import { generateClientId } from "../../../../shared/lib/utils";
-import { lorebookKeys } from "../../lorebooks/index";
+import { lorebookKeys } from "../../lorebooks/query-keys";
+import { cardLintTarget } from "../lib/card-lint-target";
 import { classifyCharacterImportFiles } from "../lib/character-import-file-classifier";
 import {
   buildCharacterImportUpdatePlan,
@@ -19,46 +22,63 @@ import {
   type ImportResultRow,
   type TagImportMode,
 } from "../lib/character-import-model";
+import { cacheCharacterListRecordFromResult, invalidateCharacterCollectionQueries } from "../lib/character-query-cache";
 import { extractDroppedCharacterImportFiles } from "../lib/import-drop";
-import { cardLintTarget } from "../lib/card-lint-target";
-import {
-  cacheCharacterListRecordFromResult,
-  invalidateCharacterCollectionQueries,
-  useCharacterSummaries,
-  useDeleteCharacter,
-  useUpdateCharacter,
-} from "./use-characters";
-
-type CharacterImportStatus = "idle" | "loading" | "done";
+import { useCharacterSummaries, useUpdateCharacter } from "./use-characters";
 
 type PendingLorebookChoice = {
   files: File[];
   previews: EmbeddedLorebookImportPreview[];
 };
 
-type RegexImportSource = Parameters<typeof importRegexScriptsForCharacter>[0];
+type SingleImportApiResult = {
+  filename?: string;
+  success?: boolean;
+  name?: string;
+  characterId?: string;
+  character?: CharacterImportRow;
+  lorebook?: unknown;
+  lorebookId?: string;
+  error?: string;
+};
 
-async function importRegexScriptsSafely(source: RegexImportSource): Promise<{ count: number; failed: boolean }> {
-  try {
-    return { count: await importRegexScriptsForCharacter(source), failed: false };
-  } catch (error) {
-    console.warn("[character-import] Failed to import embedded regex scripts.", error);
-    return { count: 0, failed: true };
+type BatchImportApiResult = {
+  success?: boolean;
+  error?: string;
+  results?: SingleImportApiResult[];
+};
+
+function readImportedCharacterId(result: SingleImportApiResult | undefined): string | null {
+  if (!result) return null;
+  if (typeof result.characterId === "string" && result.characterId.trim()) return result.characterId.trim();
+  if (isRecord(result.character) && typeof result.character.id === "string" && result.character.id.trim()) {
+    return result.character.id.trim();
   }
+  return null;
 }
 
-function formatRegexImportSuffix(result: { count: number; failed: boolean }): string {
-  if (result.count > 0) return ` (${result.count} regex scripts)`;
-  return result.failed ? " (regex scripts skipped)" : "";
+function hasImportedLorebook(result: SingleImportApiResult | undefined): boolean {
+  if (!result) return false;
+  return Boolean(result.lorebook || (typeof result.lorebookId === "string" && result.lorebookId.trim()));
+}
+
+function importedDisplayName(result: SingleImportApiResult, fallbackFilename: string): string {
+  if (typeof result.name === "string" && result.name.trim()) return result.name.trim();
+  if (isRecord(result.character) && isRecord(result.character.data)) {
+    const name = result.character.data.name;
+    if (typeof name === "string" && name.trim()) return name.trim();
+  }
+  return fallbackFilename;
 }
 
 export function useCharacterImportFlow(open: boolean) {
-  const { data: rawCharacters } = useCharacterSummaries(open);
-  const updateCharacter = useUpdateCharacter();
-  const deleteCharacter = useDeleteCharacter();
   const qc = useQueryClient();
+  const { data: characterSummaries } = useCharacterSummaries(open);
+  const updateCharacter = useUpdateCharacter();
 
-  const [status, setStatus] = useState<CharacterImportStatus>("idle");
+  const characters = useMemo<CharacterImportRow[]>(() => characterSummaries ?? [], [characterSummaries]);
+
+  const [status, setStatus] = useState<"idle" | "loading" | "done">("idle");
   const [results, setResults] = useState<ImportResultRow[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [dropError, setDropError] = useState<string | null>(null);
@@ -67,402 +87,365 @@ export function useCharacterImportFlow(open: boolean) {
   const [importMode, setImportMode] = useState<CharacterImportMode>("new");
   const [targetCharacterId, setTargetCharacterId] = useState("");
 
-  const characters = (rawCharacters ?? []) as CharacterImportRow[];
-
-  const updateCharacterFromImportPlan = async (
-    plan: ReturnType<typeof buildCharacterImportUpdatePlan>,
-    importedName: string,
-  ): Promise<void> => {
-    const snapshotId = generateClientId();
-    await storageApi.create("character-versions", { id: snapshotId, ...plan.snapshot });
-    try {
-      await updateCharacter.mutateAsync(plan.patch);
-    } catch (error) {
-      try {
-        await storageApi.delete("character-versions", snapshotId);
-      } catch (rollbackError) {
-        const updateMessage = error instanceof Error ? error.message : "Character update failed.";
-        const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : "Snapshot rollback failed.";
-        throw new Error(`${updateMessage} ${rollbackMessage}`);
-      }
-      throw error;
-    }
-
-    if (plan.importedId && plan.importedId !== plan.patch.id) {
-      try {
-        await deleteCharacter.mutateAsync(plan.importedId);
-      } catch (error) {
-        throw new CharacterImportPartialSuccessError({
-          cause: error,
-          importedId: plan.importedId,
-          importedName,
-          targetId: plan.patch.id,
-          updatedName: plan.updatedName,
-        });
-      }
-    }
-  };
-
-  const updateImportedCharacterInPlace = async (imported: unknown, importedName: string) => {
-    const importedId =
-      imported && typeof imported === "object" && typeof (imported as { id?: unknown }).id === "string"
-        ? (imported as { id: string }).id.trim()
-        : "";
-    try {
-      if (!targetCharacterId) throw new Error("Choose a character to update.");
-      const target = await storageApi.get<CharacterImportRow>("characters", targetCharacterId, {
-        fields: ["id", "data", "comment", "avatarPath", "avatarFilePath", "avatarFilename"],
-      });
-      const plan = buildCharacterImportUpdatePlan(target, imported, importedName);
-
-      await updateCharacterFromImportPlan(plan, importedName);
-
-      return plan;
-    } catch (error) {
-      if (!(error instanceof CharacterImportPartialSuccessError) && importedId && importedId !== targetCharacterId) {
-        try {
-          await deleteCharacter.mutateAsync(importedId);
-        } catch (cleanupError) {
-          const updateMessage = error instanceof Error ? error.message : "Character update failed.";
-          const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : "Cleanup failed.";
-          throw new Error(`${updateMessage} Also failed to remove temporary imported character: ${cleanupMessage}`);
-        }
-      }
-      throw error;
-    }
-  };
-
-  const pushUpdateExistingResult = async ({
-    filename,
-    imported,
-    importedName,
-    nextResults,
-  }: {
-    filename: string;
-    imported: unknown;
-    importedName: string;
-    nextResults: ImportResultRow[];
-  }) => {
-    try {
-      const plan = await updateImportedCharacterInPlace(imported, importedName);
-      nextResults.push({
-        filename,
-        success: true,
-        message: `Updated "${plan.updatedName}" from "${importedName}"`,
-        lint: cardLintTarget({ id: plan.patch.id, data: plan.patch.data }),
-      });
-    } catch (error) {
-      if (!(error instanceof CharacterImportPartialSuccessError)) throw error;
-      nextResults.push({
-        filename,
-        success: true,
-        message: error.message,
-      });
-    }
-  };
-
-  const handleFiles = async (files: File[], importEmbeddedLorebook?: boolean) => {
-    if (files.length === 0) return;
-    if (importMode === "update" && !targetCharacterId) {
-      setResults([
-        {
-          filename: files.length === 1 ? files[0]!.name : `${files.length} files`,
-          success: false,
-          message: "Choose a character to update first.",
-        },
-      ]);
-      setStatus("done");
-      return;
-    }
-    if (importMode === "update" && files.length !== 1) {
-      setResults([
-        {
-          filename: `${files.length} files`,
-          success: false,
-          message: "Update existing accepts one character file at a time.",
-        },
-      ]);
-      setStatus("done");
-      return;
-    }
-    setStatus("loading");
+  const reset = useCallback(() => {
+    setStatus("idle");
     setResults([]);
-    setPendingLorebookChoice(null);
+    setDragOver(false);
     setDropError(null);
+    setPendingLorebookChoice(null);
+    setImportMode("new");
+    setTargetCharacterId("");
+  }, []);
 
-    try {
-      const {
-        stCharacterFiles,
-        marinaraPayloads,
-        marinaraPackages,
-        results: nextResults,
-      } = await classifyCharacterImportFiles(files);
-
-      const hasImportableFiles =
-        stCharacterFiles.length > 0 || marinaraPayloads.length > 0 || marinaraPackages.length > 0;
-      if (!hasImportableFiles) {
-        setResults(nextResults);
-        setStatus("done");
-        return;
+  const applyImportedCharacterUpdate = useCallback(
+    async (
+      importedResult: SingleImportApiResult,
+      sourceFilename: string,
+    ): Promise<{ updatedCharacter: unknown; name: string }> => {
+      const importedId = readImportedCharacterId(importedResult);
+      if (!importedId) {
+        throw new Error(importedResult.error || "Imported file did not produce a character.");
       }
 
-      if (importMode !== "update" && stCharacterFiles.length > 0 && importEmbeddedLorebook === undefined) {
-        const previews = await inspectCharacterFilesForEmbeddedLorebooks(stCharacterFiles);
-        if (previews.length > 0) {
-          setPendingLorebookChoice({ files, previews });
-          setStatus("idle");
+      const [targetRecord, importedRecord] = await Promise.all([
+        storageApi.get<CharacterImportRow>("characters", targetCharacterId),
+        importedResult.character && isRecord(importedResult.character.data)
+          ? Promise.resolve(importedResult.character)
+          : storageApi.get<CharacterImportRow>("characters", importedId),
+      ]);
+
+      if (!targetRecord) {
+        throw new Error("Selected target character could not be found.");
+      }
+      if (!importedRecord) {
+        throw new Error("Temporary imported character could not be loaded.");
+      }
+
+      const plan = buildCharacterImportUpdatePlan(targetRecord, importedRecord, sourceFilename);
+      const snapshotId = generateClientId();
+      await storageApi.create("character-versions", { id: snapshotId, ...plan.snapshot });
+
+      let updatedCharacter: unknown;
+      try {
+        updatedCharacter = await updateCharacter.mutateAsync(plan.patch);
+      } catch (updateError) {
+        await storageApi.delete("character-versions", snapshotId).catch(() => undefined);
+        throw updateError;
+      }
+
+      try {
+        await storageApi.delete("characters", plan.importedId);
+      } catch (cleanupError) {
+        throw new CharacterImportPartialSuccessError(
+          `Updated character, but couldn't remove the temporary imported copy (${getErrorMessage(cleanupError, "cleanup failed")}).`,
+          cleanupError,
+        );
+      }
+
+      const name =
+        typeof plan.patch.data.name === "string" && plan.patch.data.name.trim()
+          ? plan.patch.data.name.trim()
+          : sourceFilename;
+
+      return { updatedCharacter, name };
+    },
+    [targetCharacterId, updateCharacter],
+  );
+
+  const importStBatch = useCallback(
+    async (stCharacterFiles: File[], importEmbeddedLorebook?: boolean): Promise<SingleImportApiResult[]> => {
+      const form = new FormData();
+      for (const file of stCharacterFiles) {
+        form.append("files", file, file.name);
+      }
+      form.append(
+        "fileTimestamps",
+        JSON.stringify(stCharacterFiles.map((file) => ({ name: file.name, lastModified: file.lastModified }))),
+      );
+      if (importEmbeddedLorebook !== undefined) {
+        form.append("importEmbeddedLorebook", String(importEmbeddedLorebook));
+      }
+      form.append("tagImportMode", tagImportMode);
+
+      const response = await importApi.stCharacterBatch<BatchImportApiResult>(form);
+      if (Array.isArray(response?.results) && response.results.length > 0) {
+        return response.results;
+      }
+      return stCharacterFiles.map((file) => ({
+        filename: file.name,
+        success: false,
+        error: response?.error || "Import failed.",
+      }));
+    },
+    [tagImportMode],
+  );
+
+  const handleFiles = useCallback(
+    async (files: File[], importEmbeddedLorebook?: boolean) => {
+      if (files.length === 0) return;
+
+      setDropError(null);
+      setPendingLorebookChoice(null);
+
+      if (importMode === "update") {
+        if (!targetCharacterId) {
+          setDropError("Choose a character to update before importing.");
+          return;
+        }
+        if (files.length !== 1) {
+          setDropError("Choose a single file when updating an existing character.");
           return;
         }
       }
 
-      let importedLorebook = false;
+      setStatus("loading");
+      setResults([]);
 
-      if (stCharacterFiles.length > 0) {
-        const shouldImportEmbeddedLorebook = importMode === "update" ? false : (importEmbeddedLorebook ?? true);
-        const form = new FormData();
-        for (const file of stCharacterFiles) {
-          form.append("files", file);
+      try {
+        const classified = await classifyCharacterImportFiles(files);
+
+        if (importMode !== "update" && classified.stCharacterFiles.length > 0 && importEmbeddedLorebook === undefined) {
+          const previews = await inspectCharacterFilesForEmbeddedLorebooks(classified.stCharacterFiles);
+          if (previews.length > 0) {
+            setPendingLorebookChoice({ files, previews });
+            setStatus("idle");
+            return;
+          }
         }
-        form.append(
-          "fileTimestamps",
-          JSON.stringify(
-            stCharacterFiles.map((file) => ({
-              name: file.name,
-              lastModified: file.lastModified,
-            })),
-          ),
-        );
-        form.append("importEmbeddedLorebook", String(shouldImportEmbeddedLorebook));
-        form.append("tagImportMode", tagImportMode);
 
-        const batchResult = await importApi.stCharacterBatch<{
-          success: boolean;
-          results: Array<{
-            filename: string;
-            success: boolean;
-            name?: string;
-            error?: string;
-            character?: unknown;
-            lorebook?: { lorebookId?: string };
-            embeddedLorebook?: { hasEmbeddedLorebook?: boolean; skipped?: boolean; entries?: number };
-          }>;
-        }>(form);
+        const nextResults: ImportResultRow[] = [...classified.invalidResults];
+        let importedAnyLorebook = false;
+        let shouldInvalidateCollections = false;
 
-        for (const result of batchResult.results) {
-          if (result.lorebook?.lorebookId) importedLorebook = true;
-          if (result.success) {
-            if (importMode === "update") {
-              try {
-                const beforeUpdateResults = nextResults.length;
-                await pushUpdateExistingResult({
-                  filename: result.filename,
-                  imported: result.character,
-                  importedName: result.name ?? result.filename,
-                  nextResults,
+        if (importMode === "update") {
+          const sourceFile = files[0]!;
+          if (classified.invalidResults.length === 0) {
+            try {
+              let rawResult: SingleImportApiResult;
+              if (classified.stCharacterFiles.length > 0) {
+                const batchResults = await importStBatch(classified.stCharacterFiles, false);
+                rawResult = batchResults[0] ?? { filename: sourceFile.name, success: false, error: "Import failed." };
+              } else if (classified.marinaraPayloads.length > 0) {
+                const { file, payload } = classified.marinaraPayloads[0]!;
+                rawResult = await importApi.marinara<SingleImportApiResult>({
+                  ...payload,
+                  timestampOverrides: { createdAt: file.lastModified, updatedAt: file.lastModified },
                 });
-                const updateResult = nextResults[beforeUpdateResults];
-                if (updateResult?.success && result.character && targetCharacterId) {
-                  const regexImport = await importRegexScriptsSafely({
-                    characterId: targetCharacterId,
-                    character: result.character as { data?: Record<string, unknown> },
-                  });
-                  updateResult.message = `${updateResult.message}${formatRegexImportSuffix(regexImport)}`;
-                }
-              } catch (error) {
+              } else if (classified.marinaraPackages.length > 0) {
+                const file = classified.marinaraPackages[0]!;
+                rawResult = await importApi.marinaraFile<SingleImportApiResult>({
+                  file,
+                  fields: {
+                    timestampOverrides: JSON.stringify({
+                      createdAt: file.lastModified,
+                      updatedAt: file.lastModified,
+                    }),
+                  },
+                });
+              } else {
+                rawResult = { filename: sourceFile.name, success: false, error: "Unsupported file." };
+              }
+
+              if (!rawResult.success) {
                 nextResults.push({
-                  filename: result.filename,
+                  filename: sourceFile.name,
                   success: false,
-                  message: error instanceof Error ? error.message : "Import failed",
+                  message: rawResult.error || "Import failed.",
+                });
+              } else {
+                const { updatedCharacter, name } = await applyImportedCharacterUpdate(rawResult, sourceFile.name);
+                if (!cacheCharacterListRecordFromResult(qc, { character: updatedCharacter })) {
+                  shouldInvalidateCollections = true;
+                }
+                if (hasImportedLorebook(rawResult)) importedAnyLorebook = true;
+                nextResults.push({
+                  filename: sourceFile.name,
+                  success: true,
+                  message: `Updated "${name}" (previous version saved).`,
+                  lint: cardLintTarget(updatedCharacter, targetCharacterId),
                 });
               }
-              continue;
-            } else {
-              cacheCharacterListRecordFromResult(qc, result);
-            }
-          }
-          let regexImport = { count: 0, failed: false };
-          if (result.success && result.character) {
-            const charRecord = result.character as { id?: string; data?: Record<string, unknown> };
-            if (charRecord.id && charRecord.data) {
-              regexImport = await importRegexScriptsSafely({
-                characterId: charRecord.id,
-                character: charRecord,
+            } catch (error) {
+              const isPartial = error instanceof CharacterImportPartialSuccessError;
+              shouldInvalidateCollections = true;
+              nextResults.push({
+                filename: sourceFile.name,
+                success: isPartial,
+                message: isPartial
+                  ? error.message
+                  : getErrorMessage(error, "Couldn't update the selected character. Try again."),
               });
             }
           }
-          nextResults.push({
-            filename: result.filename,
-            success: result.success,
-            message: result.success
-              ? `Imported "${result.name ?? result.filename}"${
-                  result.embeddedLorebook?.skipped
-                    ? " without creating the embedded lorebook"
-                    : result.lorebook?.lorebookId
-                      ? " with its embedded lorebook"
-                      : ""
-                }${formatRegexImportSuffix(regexImport)}`
-              : (result.error ?? "Import failed"),
-            lint: result.success ? cardLintTarget(result.character) : null,
-          });
-        }
-      }
+        } else {
+          if (classified.stCharacterFiles.length > 0) {
+            try {
+              const batchResults = await importStBatch(classified.stCharacterFiles, importEmbeddedLorebook);
+              for (let index = 0; index < batchResults.length; index += 1) {
+                const item = batchResults[index]!;
+                const filename = item.filename || classified.stCharacterFiles[index]?.name || "character";
+                if (!item.success) {
+                  nextResults.push({
+                    filename,
+                    success: false,
+                    message: item.error || "Import failed.",
+                  });
+                  continue;
+                }
 
-      for (const item of marinaraPayloads) {
-        try {
-          const result = await importApi.marinara<{
-            success: boolean;
-            name?: string;
-            error?: string;
-            character?: unknown;
-          }>({
-            ...item.payload,
-            timestampOverrides: {
-              createdAt: item.file.lastModified,
-              updatedAt: item.file.lastModified,
-            },
-          });
+                const characterId = readImportedCharacterId(item);
+                if (characterId && item.character) {
+                  await importRegexScriptsForCharacter({ characterId, character: item.character }).catch(() => 0);
+                }
+                if (!cacheCharacterListRecordFromResult(qc, item)) {
+                  shouldInvalidateCollections = true;
+                }
+                if (hasImportedLorebook(item)) importedAnyLorebook = true;
 
-          if (result.success) {
-            if (importMode === "update") {
-              await pushUpdateExistingResult({
-                filename: item.file.name,
-                imported: result.character,
-                importedName: result.name ?? item.file.name,
-                nextResults,
-              });
-              continue;
-            } else {
-              cacheCharacterListRecordFromResult(qc, result);
+                nextResults.push({
+                  filename,
+                  success: true,
+                  message: `Imported "${importedDisplayName(item, filename)}"`,
+                  lint: cardLintTarget(item.character, characterId),
+                });
+              }
+            } catch (error) {
+              const message = getErrorMessage(error, "Couldn't import character files. Try again.");
+              for (const file of classified.stCharacterFiles) {
+                nextResults.push({ filename: file.name, success: false, message });
+              }
             }
           }
-          nextResults.push({
-            filename: item.file.name,
-            success: result.success,
-            message: result.success ? `Imported "${result.name ?? item.file.name}"` : (result.error ?? "Import failed"),
-            lint: result.success ? cardLintTarget(result.character) : null,
-          });
-        } catch (error) {
-          nextResults.push({
-            filename: item.file.name,
-            success: false,
-            message: error instanceof Error ? error.message : "Import failed",
-          });
-        }
-      }
 
-      for (const file of marinaraPackages) {
-        try {
-          const result = await importApi.marinaraFile<{
-            success: boolean;
-            name?: string;
-            error?: string;
-            character?: unknown;
-          }>({
-            file,
-            fields: {
-              timestampOverrides: JSON.stringify({
-                createdAt: file.lastModified,
-                updatedAt: file.lastModified,
-              }),
-            },
-          });
-          if (result.success) {
-            if (importMode === "update") {
-              await pushUpdateExistingResult({
+          for (const { file, payload } of classified.marinaraPayloads) {
+            try {
+              const item = await importApi.marinara<SingleImportApiResult>({
+                ...payload,
+                timestampOverrides: {
+                  createdAt: file.lastModified,
+                  updatedAt: file.lastModified,
+                },
+              });
+              if (!item.success) {
+                nextResults.push({
+                  filename: file.name,
+                  success: false,
+                  message: item.error || "Import failed.",
+                });
+                continue;
+              }
+
+              const characterId = readImportedCharacterId(item);
+              if (!cacheCharacterListRecordFromResult(qc, item)) {
+                shouldInvalidateCollections = true;
+              }
+              if (hasImportedLorebook(item)) importedAnyLorebook = true;
+
+              nextResults.push({
                 filename: file.name,
-                imported: result.character,
-                importedName: result.name ?? file.name,
-                nextResults,
+                success: true,
+                message: `Imported "${importedDisplayName(item, file.name)}"`,
+                lint: cardLintTarget(item.character, characterId),
               });
-              continue;
-            } else {
-              cacheCharacterListRecordFromResult(qc, result);
+            } catch (error) {
+              nextResults.push({
+                filename: file.name,
+                success: false,
+                message: getErrorMessage(error, "Import failed."),
+              });
             }
           }
-          nextResults.push({
-            filename: file.name,
-            success: result.success,
-            message: result.success ? `Imported "${result.name ?? file.name}"` : (result.error ?? "Import failed"),
-            lint: result.success ? cardLintTarget(result.character) : null,
-          });
-        } catch (error) {
-          nextResults.push({
-            filename: file.name,
-            success: false,
-            message: error instanceof Error ? error.message : "Import failed",
-          });
+
+          for (const file of classified.marinaraPackages) {
+            try {
+              const item = await importApi.marinaraFile<SingleImportApiResult>({
+                file,
+                fields: {
+                  timestampOverrides: JSON.stringify({
+                    createdAt: file.lastModified,
+                    updatedAt: file.lastModified,
+                  }),
+                },
+              });
+              if (!item.success) {
+                nextResults.push({
+                  filename: file.name,
+                  success: false,
+                  message: item.error || "Import failed.",
+                });
+                continue;
+              }
+
+              const characterId = readImportedCharacterId(item);
+              if (!cacheCharacterListRecordFromResult(qc, item)) {
+                shouldInvalidateCollections = true;
+              }
+              if (hasImportedLorebook(item)) importedAnyLorebook = true;
+
+              nextResults.push({
+                filename: file.name,
+                success: true,
+                message: `Imported "${importedDisplayName(item, file.name)}"`,
+                lint: cardLintTarget(item.character, characterId),
+              });
+            } catch (error) {
+              nextResults.push({
+                filename: file.name,
+                success: false,
+                message: getErrorMessage(error, "Import failed."),
+              });
+            }
+          }
         }
+
+        if (shouldInvalidateCollections || nextResults.some((row) => row.success)) {
+          invalidateCharacterCollectionQueries(qc);
+        }
+        if (importedAnyLorebook) {
+          void qc.invalidateQueries({ queryKey: lorebookKeys.all });
+        }
+
+        setResults(nextResults);
+        setStatus("done");
+      } catch (error) {
+        setDropError(getErrorMessage(error, "Couldn't inspect or import those files. Try again."));
+        setStatus("idle");
       }
+    },
+    [applyImportedCharacterUpdate, importMode, importStBatch, qc, targetCharacterId],
+  );
 
-      setResults(nextResults);
-      setStatus("done");
+  const handleDragEnter = useCallback((event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragOver(true);
+  }, []);
 
-      invalidateCharacterCollectionQueries(qc);
-      if (importedLorebook) {
-        qc.invalidateQueries({ queryKey: lorebookKeys.all });
+  const handleDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragOver(true);
+  }, []);
+
+  const handleDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const nextTarget = event.relatedTarget;
+    if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
+    setDragOver(false);
+  }, []);
+
+  const handleDrop = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      setDragOver(false);
+      const extracted = extractDroppedCharacterImportFiles(event.dataTransfer);
+      if (extracted.error) {
+        setDropError(extracted.error);
+        return;
       }
-    } catch (err) {
-      setResults([
-        {
-          filename: files.length === 1 ? files[0]!.name : `${files.length} files`,
-          success: false,
-          message: err instanceof Error ? err.message : "Failed to parse import files",
-        },
-      ]);
-      setStatus("done");
-      invalidateCharacterCollectionQueries(qc);
-    }
-  };
-
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDragOver(false);
-
-    const { files, error } = extractDroppedCharacterImportFiles(e.dataTransfer);
-    if (error) {
-      setDropError(error);
-      setPendingLorebookChoice(null);
-      setStatus("idle");
-      setResults([]);
-      return;
-    }
-
-    void handleFiles(files);
-  };
-
-  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDropError(null);
-    setDragOver(true);
-  };
-
-  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    e.dataTransfer.dropEffect = "copy";
-    setDragOver(true);
-  };
-
-  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const nextTarget = e.relatedTarget;
-    if (nextTarget instanceof Node && e.currentTarget.contains(nextTarget)) return;
-    setDragOver(false);
-  };
-
-  const reset = () => {
-    setStatus("idle");
-    setResults([]);
-    setPendingLorebookChoice(null);
-    setTagImportMode("all");
-    setImportMode("new");
-    setTargetCharacterId("");
-    setDropError(null);
-    setDragOver(false);
-  };
+      setDropError(null);
+      void handleFiles(extracted.files);
+    },
+    [handleFiles],
+  );
 
   return {
     characters,

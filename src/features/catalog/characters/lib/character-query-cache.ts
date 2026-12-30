@@ -1,137 +1,117 @@
 import type { QueryClient } from "@tanstack/react-query";
+
+import { isRecord } from "../../../../engine/shared/value-readers";
 import { characterKeys } from "../query-keys";
 import { characterAvatarUrl, type CharacterAvatarSource } from "./character-avatar-url";
-import { isRecord } from "../../../../engine/shared/value-readers";
 
-type CharacterListRecord = Record<string, unknown> & { id?: string };
+type CharacterCacheRecord = Record<string, unknown> & { id: string };
+type InvalidateClient = Pick<QueryClient, "invalidateQueries">;
+type ReadWriteCacheClient = Pick<QueryClient, "getQueryData" | "setQueryData">;
 
-function isCharacterListRecord(value: unknown): value is CharacterListRecord & { id: string } {
-  return Boolean(
-    value && typeof value === "object" && !Array.isArray(value) && typeof (value as { id?: unknown }).id === "string",
-  );
+function getCharacterCollectionKeys() {
+  return [
+    characterKeys.list(),
+    characterKeys.summaries(),
+    characterKeys.librarySummaries(),
+    characterKeys.panelSummaries(),
+  ] as const;
+}
+
+function isCharacterCacheRecord(value: unknown): value is CharacterCacheRecord {
+  return isRecord(value) && typeof value.id === "string" && value.id.length > 0;
+}
+
+function invalidateCharacterSummaryQueries(queryClient: InvalidateClient): void {
+  void queryClient.invalidateQueries({ queryKey: characterKeys.summaries() });
+  void queryClient.invalidateQueries({ queryKey: characterKeys.librarySummaries() });
+  void queryClient.invalidateQueries({ queryKey: characterKeys.panelSummaries() });
 }
 
 export function normalizeCharacterAvatarFields<T>(character: T): T {
   if (!isRecord(character)) return character;
   const avatarPath = characterAvatarUrl(character as CharacterAvatarSource);
-  const hasAvatarPath = Object.prototype.hasOwnProperty.call(character, "avatarPath");
-  const currentAvatarPath = character.avatarPath as string | null | undefined;
-  if (hasAvatarPath && currentAvatarPath === avatarPath) return character;
-  return { ...character, avatarPath } as T;
+  if (Object.prototype.hasOwnProperty.call(character, "avatarPath") && character.avatarPath === avatarPath) {
+    return character;
+  }
+  return {
+    ...character,
+    avatarPath,
+  } as T;
 }
 
-function upsertCharacterListRecord(current: unknown[] | undefined, record: unknown): unknown[] | undefined {
-  if (!isCharacterListRecord(record)) return current;
-  if (!Array.isArray(current)) return current;
-
-  const existingIndex = current.findIndex((item) => isCharacterListRecord(item) && item.id === record.id);
-  if (existingIndex === -1) return [record, ...current];
-
-  return current.map((item, index) =>
-    index === existingIndex && isCharacterListRecord(item) ? { ...item, ...record } : item,
-  );
+export function invalidateCharacterCollectionQueries(queryClient: InvalidateClient): void {
+  void queryClient.invalidateQueries({ queryKey: characterKeys.presence() });
+  void queryClient.invalidateQueries({ queryKey: characterKeys.list() });
+  invalidateCharacterSummaryQueries(queryClient);
 }
 
-function removeCharacterListRecord(current: unknown[] | undefined, id: string): unknown[] | undefined {
-  if (!Array.isArray(current)) return current;
-  return current.filter((item) => !isCharacterListRecord(item) || item.id !== id);
-}
+export function cacheCharacterListRecordFromResult(queryClient: ReadWriteCacheClient, result: unknown): boolean {
+  if (!isRecord(result)) return false;
+  const record = normalizeCharacterAvatarFields(result.character);
+  if (!isCharacterCacheRecord(record)) return false;
 
-export function invalidateCharacterCollectionQueries(queryClient: Pick<QueryClient, "invalidateQueries">): void {
-  queryClient.invalidateQueries({ queryKey: characterKeys.presence() });
-  queryClient.invalidateQueries({ queryKey: characterKeys.list() });
-  queryClient.invalidateQueries({ queryKey: characterKeys.summaries() });
-  queryClient.invalidateQueries({ queryKey: characterKeys.librarySummaries() });
-  queryClient.invalidateQueries({ queryKey: characterKeys.panelSummaries() });
-}
+  let updated = false;
+  for (const key of getCharacterCollectionKeys()) {
+    const cached = queryClient.getQueryData(key);
+    if (!Array.isArray(cached)) continue;
+    updated = true;
+    queryClient.setQueryData(key, (current: unknown) => {
+      if (!Array.isArray(current)) return current;
+      const existingIndex = current.findIndex((item) => isRecord(item) && item.id === record.id);
+      if (existingIndex === -1) {
+        return [record, ...current];
+      }
+      const existing = current[existingIndex];
+      const merged = isRecord(existing) ? { ...existing, ...record } : record;
+      return current.map((item, index) => (index === existingIndex ? merged : item));
+    });
+  }
 
-function upsertCharacterCollectionRecord(
-  queryClient: Pick<QueryClient, "getQueryData" | "setQueryData">,
-  queryKey: readonly unknown[],
-  record: CharacterListRecord & { id: string },
-): boolean {
-  const current = queryClient.getQueryData<unknown[] | undefined>(queryKey);
-  if (!Array.isArray(current)) return false;
-  queryClient.setQueryData<unknown[] | undefined>(queryKey, (value) => upsertCharacterListRecord(value, record));
-  return true;
-}
-
-function removeCharacterCollectionRecord(
-  queryClient: Pick<QueryClient, "setQueryData">,
-  queryKey: readonly unknown[],
-  id: string,
-): void {
-  queryClient.setQueryData<unknown[] | undefined>(queryKey, (value) => removeCharacterListRecord(value, id));
-}
-
-export function cacheCharacterListRecordFromResult(
-  queryClient: Pick<QueryClient, "getQueryData" | "setQueryData">,
-  result: unknown,
-): boolean {
-  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
-  const record = normalizeCharacterAvatarFields((result as { character?: unknown }).character);
-  if (!isCharacterListRecord(record)) return false;
-
-  const updatedList = upsertCharacterCollectionRecord(queryClient, characterKeys.list(), record);
-  const updatedSummaries = upsertCharacterCollectionRecord(queryClient, characterKeys.summaries(), record);
-  const updatedLibrarySummaries = upsertCharacterCollectionRecord(
-    queryClient,
-    characterKeys.librarySummaries(),
-    record,
-  );
-  const updatedPanelSummaries = upsertCharacterCollectionRecord(queryClient, characterKeys.panelSummaries(), record);
   queryClient.setQueryData(characterKeys.detail(record.id), record);
   queryClient.setQueryData(characterKeys.summaryDetail(record.id), record);
-  return updatedList || updatedSummaries || updatedLibrarySummaries || updatedPanelSummaries;
+
+  return updated;
 }
 
 export function removeCachedCharacterRecord(
-  queryClient: Pick<QueryClient, "setQueryData" | "removeQueries" | "invalidateQueries">,
+  queryClient: ReadWriteCacheClient & Pick<QueryClient, "removeQueries" | "invalidateQueries">,
   id: string,
-) {
-  queryClient.invalidateQueries({ queryKey: characterKeys.presence() });
-  removeCharacterCollectionRecord(queryClient, characterKeys.list(), id);
-  removeCharacterCollectionRecord(queryClient, characterKeys.summaries(), id);
-  removeCharacterCollectionRecord(queryClient, characterKeys.librarySummaries(), id);
-  removeCharacterCollectionRecord(queryClient, characterKeys.panelSummaries(), id);
+): void {
+  void queryClient.invalidateQueries({ queryKey: characterKeys.presence() });
+  for (const key of getCharacterCollectionKeys()) {
+    if (!Array.isArray(queryClient.getQueryData(key))) continue;
+    queryClient.setQueryData(key, (current: unknown) => {
+      if (!Array.isArray(current)) return current;
+      return current.filter((item) => !(isRecord(item) && item.id === id));
+    });
+  }
   queryClient.removeQueries({ queryKey: characterKeys.detail(id) });
   queryClient.removeQueries({ queryKey: characterKeys.summaryDetail(id) });
-  queryClient.invalidateQueries({ queryKey: characterKeys.summaries() });
-  queryClient.invalidateQueries({ queryKey: characterKeys.librarySummaries() });
-  queryClient.invalidateQueries({ queryKey: characterKeys.panelSummaries() });
+  invalidateCharacterSummaryQueries(queryClient);
 }
 
 export function refreshCharacterCollectionAfterMutation(
-  queryClient: Pick<QueryClient, "getQueryData" | "setQueryData" | "invalidateQueries">,
+  queryClient: ReadWriteCacheClient & InvalidateClient,
   result: unknown,
 ): void {
-  queryClient.invalidateQueries({ queryKey: characterKeys.presence() });
+  void queryClient.invalidateQueries({ queryKey: characterKeys.presence() });
   const updated = cacheCharacterListRecordFromResult(queryClient, { character: result });
-  if (!updated) invalidateCharacterCollectionQueries(queryClient);
-  else {
-    queryClient.invalidateQueries({ queryKey: characterKeys.summaries() });
-    queryClient.invalidateQueries({ queryKey: characterKeys.librarySummaries() });
-    queryClient.invalidateQueries({ queryKey: characterKeys.panelSummaries() });
+  if (!updated) {
+    invalidateCharacterCollectionQueries(queryClient);
+    return;
   }
-}
-
-function invalidateCharacterDetailQueries(
-  queryClient: Pick<QueryClient, "invalidateQueries">,
-  id: string,
-  options: { includeVersions?: boolean } = {},
-): void {
-  queryClient.invalidateQueries({ queryKey: characterKeys.detail(id) });
-  queryClient.invalidateQueries({ queryKey: characterKeys.summaryDetail(id) });
-  if (options.includeVersions) {
-    queryClient.invalidateQueries({ queryKey: characterKeys.versions(id) });
-  }
+  invalidateCharacterSummaryQueries(queryClient);
 }
 
 export function invalidateCharacterRecordQueries(
-  queryClient: Pick<QueryClient, "invalidateQueries">,
+  queryClient: InvalidateClient,
   id: string,
-  options: { includeVersions?: boolean } = {},
+  options?: { includeVersions?: boolean },
 ): void {
   invalidateCharacterCollectionQueries(queryClient);
-  invalidateCharacterDetailQueries(queryClient, id, options);
+  void queryClient.invalidateQueries({ queryKey: characterKeys.detail(id) });
+  void queryClient.invalidateQueries({ queryKey: characterKeys.summaryDetail(id) });
+  if (options?.includeVersions) {
+    void queryClient.invalidateQueries({ queryKey: characterKeys.versions(id) });
+  }
 }

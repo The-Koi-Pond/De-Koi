@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type RefObject } from "react";
 import { toast } from "sonner";
 
+import { toUserMessage } from "../../../../shared/lib/error-message";
 import { generateClientId } from "../../../../shared/lib/utils";
 import { useRemoveAvatar, useUploadAvatar } from "./use-characters";
-import { toUserMessage } from "../../../../shared/lib/error-message";
 
-type MutableRef<T> = {
-  current: T;
+type AvatarUploadRecord = {
+  token: string;
+  characterId: string;
 };
 
 export function useCharacterEditorAvatar({
@@ -20,249 +21,210 @@ export function useCharacterEditorAvatar({
 }: {
   characterId: string | null;
   currentAvatarCrop: unknown;
-  dirtyRef: MutableRef<boolean>;
-  editRevisionRef: MutableRef<number>;
+  dirtyRef: RefObject<boolean>;
+  editRevisionRef: RefObject<number>;
   saving: boolean;
   setDirtyState: (nextDirty: boolean) => void;
   setExtensionValue: (key: string, value: unknown) => void;
 }) {
   const uploadAvatar = useUploadAvatar();
   const removeAvatar = useRemoveAvatar();
+
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [avatarUploading, setAvatarUploading] = useState(false);
+
   const activeCharacterIdRef = useRef<string | null>(characterId);
-  const latestAvatarUploadRef = useRef<{ token: string; characterId: string } | null>(null);
+  activeCharacterIdRef.current = characterId;
+  const latestAvatarUploadRef = useRef<AvatarUploadRecord | null>(null);
   const avatarUploadInFlightRef = useRef(false);
 
   useEffect(() => {
-    activeCharacterIdRef.current = characterId;
-    const upload = latestAvatarUploadRef.current;
-    if (upload && upload.characterId !== characterId) {
+    if (latestAvatarUploadRef.current && latestAvatarUploadRef.current.characterId !== characterId) {
       latestAvatarUploadRef.current = null;
       avatarUploadInFlightRef.current = false;
       setAvatarUploading(false);
     }
   }, [characterId]);
 
-  const beginAvatarUpload = useCallback(() => {
-    if (avatarUploadInFlightRef.current) return false;
-    avatarUploadInFlightRef.current = true;
-    setAvatarUploading(true);
-    return true;
-  }, []);
-
-  const isCurrentAvatarUpload = useCallback((uploadToken: string, uploadCharacterId: string) => {
-    const upload = latestAvatarUploadRef.current;
-    return (
-      upload?.token === uploadToken &&
-      upload.characterId === uploadCharacterId &&
-      activeCharacterIdRef.current === uploadCharacterId
-    );
-  }, []);
-
-  const finishAvatarUpload = useCallback((uploadToken: string, uploadCharacterId: string) => {
-    const upload = latestAvatarUploadRef.current;
-    if (upload?.token !== uploadToken || upload.characterId !== uploadCharacterId) return;
-    latestAvatarUploadRef.current = null;
-    avatarUploadInFlightRef.current = false;
-    setAvatarUploading(false);
-  }, []);
-
   const isAvatarUploadInFlight = useCallback(() => avatarUploadInFlightRef.current, []);
 
-  const handleAvatarUpload = useCallback(
-    async (event: ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      if (!file || !characterId) return;
-      if (saving) {
-        event.target.value = "";
-        toast.error("Wait for the current save to finish before uploading an avatar.");
-        return;
-      }
-      if (!beginAvatarUpload()) {
-        event.target.value = "";
-        toast.error("Wait for the current avatar change to finish.");
-        return;
+  const uploadAvatarDataUrl = useCallback(
+    async (
+      targetCharacterId: string,
+      token: string,
+      dataUrl: string,
+      previousPreview: string | null,
+      previousCrop: unknown,
+      previousDirty: boolean,
+      revisionAtStart: number,
+    ) => {
+      const isCurrent = () =>
+        latestAvatarUploadRef.current?.token === token && activeCharacterIdRef.current === targetCharacterId;
+
+      if (!isCurrent()) return;
+
+      setAvatarPreview(dataUrl);
+      const hadCrop = previousCrop !== undefined && previousCrop !== null;
+      if (hadCrop) {
+        setExtensionValue("avatarCrop", undefined);
       }
 
-      const uploadCharacterId = characterId;
-      const uploadToken = generateClientId();
-      latestAvatarUploadRef.current = { token: uploadToken, characterId: uploadCharacterId };
-      const fallbackAvatarPreview = avatarPreview;
-      const fallbackAvatarCrop = currentAvatarCrop;
-      const shouldClearAvatarCrop = fallbackAvatarCrop != null;
-      const fallbackDirty = dirtyRef.current;
-      const editRevisionAtUploadStart = editRevisionRef.current;
-
-      const reader = new FileReader();
-      reader.onload = async () => {
-        if (!isCurrentAvatarUpload(uploadToken, uploadCharacterId)) return;
-        const dataUrl = reader.result as string;
-        setAvatarPreview(dataUrl);
-        // Clear saved crop because the replacement image almost certainly has different framing.
-        if (shouldClearAvatarCrop) {
-          setExtensionValue("avatarCrop", null);
-        }
-        if (fallbackDirty || shouldClearAvatarCrop) {
-          setDirtyState(true);
-        }
-        try {
-          await uploadAvatar.mutateAsync({ id: uploadCharacterId, avatar: dataUrl });
-        } catch (error) {
-          if (!isCurrentAvatarUpload(uploadToken, uploadCharacterId)) return;
-          toast.error(toUserMessage(error, { fallback: "Couldn't upload avatar. Try again." }));
-          setAvatarPreview(fallbackAvatarPreview);
-          if (shouldClearAvatarCrop) {
-            setExtensionValue("avatarCrop", fallbackAvatarCrop);
-          }
-          if (editRevisionRef.current === editRevisionAtUploadStart) {
-            setDirtyState(fallbackDirty);
-          }
-        } finally {
-          finishAvatarUpload(uploadToken, uploadCharacterId);
-        }
-      };
-      reader.onerror = () => {
-        if (!isCurrentAvatarUpload(uploadToken, uploadCharacterId)) return;
-        toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
-        finishAvatarUpload(uploadToken, uploadCharacterId);
-      };
-      event.target.value = "";
       try {
-        reader.readAsDataURL(file);
-      } catch {
-        toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
-        finishAvatarUpload(uploadToken, uploadCharacterId);
+        await uploadAvatar.mutateAsync({ id: targetCharacterId, avatar: dataUrl });
+      } catch (error) {
+        if (!isCurrent()) return;
+        toast.error(toUserMessage(error, { fallback: "Couldn't upload avatar. Try again." }));
+        setAvatarPreview(previousPreview);
+        if (editRevisionRef.current === revisionAtStart) {
+          if (hadCrop) setExtensionValue("avatarCrop", previousCrop);
+          setDirtyState(previousDirty);
+        }
+      } finally {
+        if (isCurrent()) {
+          avatarUploadInFlightRef.current = false;
+          setAvatarUploading(false);
+        }
       }
     },
-    [
-      avatarPreview,
-      beginAvatarUpload,
-      characterId,
-      currentAvatarCrop,
-      dirtyRef,
-      editRevisionRef,
-      finishAvatarUpload,
-      isCurrentAvatarUpload,
-      saving,
-      setDirtyState,
-      setExtensionValue,
-      uploadAvatar,
-    ],
+    [editRevisionRef, setDirtyState, setExtensionValue, uploadAvatar],
+  );
+
+  const handleAvatarUpload = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file || !characterId) return;
+      if (saving || avatarUploadInFlightRef.current) {
+        toast.error("Wait for the current save or avatar change to finish.");
+        return;
+      }
+
+      const targetCharacterId = characterId;
+      const token = generateClientId();
+      const previousPreview = avatarPreview;
+      const previousCrop = currentAvatarCrop;
+      const previousDirty = dirtyRef.current;
+      const revisionAtStart = editRevisionRef.current;
+
+      latestAvatarUploadRef.current = { token, characterId: targetCharacterId };
+      avatarUploadInFlightRef.current = true;
+      setAvatarUploading(true);
+
+      const isCurrent = () =>
+        latestAvatarUploadRef.current?.token === token && activeCharacterIdRef.current === targetCharacterId;
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (!isCurrent()) return;
+        const dataUrl = typeof reader.result === "string" ? reader.result : null;
+        if (!dataUrl) {
+          avatarUploadInFlightRef.current = false;
+          setAvatarUploading(false);
+          toast.error("Couldn't read that image. Pick a PNG, JPG, or WEBP file and try again.");
+          return;
+        }
+        void uploadAvatarDataUrl(
+          targetCharacterId,
+          token,
+          dataUrl,
+          previousPreview,
+          previousCrop,
+          previousDirty,
+          revisionAtStart,
+        );
+      };
+      reader.onerror = () => {
+        if (!isCurrent()) return;
+        avatarUploadInFlightRef.current = false;
+        setAvatarUploading(false);
+        toast.error("Couldn't read that image. Pick a PNG, JPG, or WEBP file and try again.");
+      };
+      reader.readAsDataURL(file);
+    },
+    [avatarPreview, characterId, currentAvatarCrop, dirtyRef, editRevisionRef, saving, uploadAvatarDataUrl],
   );
 
   const handleGeneratedAvatar = useCallback(
     async (avatarDataUrl: string) => {
       if (!characterId) return;
-      if (saving) {
-        throw new Error("Wait for the current save to finish before uploading an avatar.");
+      if (saving || avatarUploadInFlightRef.current) {
+        toast.error("Wait for the current save or avatar change to finish.");
+        return;
       }
-      if (!beginAvatarUpload()) {
-        throw new Error("Wait for the current avatar change to finish.");
-      }
-      const uploadCharacterId = characterId;
-      const uploadToken = generateClientId();
-      latestAvatarUploadRef.current = { token: uploadToken, characterId: uploadCharacterId };
-      const fallbackAvatarPreview = avatarPreview;
-      const fallbackAvatarCrop = currentAvatarCrop;
-      const shouldClearAvatarCrop = fallbackAvatarCrop != null;
-      const fallbackDirty = dirtyRef.current;
-      const editRevisionAtUploadStart = editRevisionRef.current;
 
-      setAvatarPreview(avatarDataUrl);
-      if (shouldClearAvatarCrop) {
-        setExtensionValue("avatarCrop", null);
-      }
-      if (fallbackDirty || shouldClearAvatarCrop) {
-        setDirtyState(true);
-      }
-      try {
-        await uploadAvatar.mutateAsync({ id: uploadCharacterId, avatar: avatarDataUrl });
-        if (isCurrentAvatarUpload(uploadToken, uploadCharacterId)) {
-          toast.success("Character avatar generated.");
-        }
-      } catch (error) {
-        if (isCurrentAvatarUpload(uploadToken, uploadCharacterId)) {
-          setAvatarPreview(fallbackAvatarPreview);
-          if (shouldClearAvatarCrop) {
-            setExtensionValue("avatarCrop", fallbackAvatarCrop);
-          }
-          if (editRevisionRef.current === editRevisionAtUploadStart) {
-            setDirtyState(fallbackDirty);
-          }
-        }
-        throw error;
-      } finally {
-        finishAvatarUpload(uploadToken, uploadCharacterId);
-      }
+      const targetCharacterId = characterId;
+      const token = generateClientId();
+      const previousPreview = avatarPreview;
+      const previousCrop = currentAvatarCrop;
+      const previousDirty = dirtyRef.current;
+      const revisionAtStart = editRevisionRef.current;
+
+      latestAvatarUploadRef.current = { token, characterId: targetCharacterId };
+      avatarUploadInFlightRef.current = true;
+      setAvatarUploading(true);
+
+      await uploadAvatarDataUrl(
+        targetCharacterId,
+        token,
+        avatarDataUrl,
+        previousPreview,
+        previousCrop,
+        previousDirty,
+        revisionAtStart,
+      );
     },
-    [
-      avatarPreview,
-      beginAvatarUpload,
-      characterId,
-      currentAvatarCrop,
-      dirtyRef,
-      editRevisionRef,
-      finishAvatarUpload,
-      isCurrentAvatarUpload,
-      saving,
-      setDirtyState,
-      setExtensionValue,
-      uploadAvatar,
-    ],
+    [avatarPreview, characterId, currentAvatarCrop, dirtyRef, editRevisionRef, saving, uploadAvatarDataUrl],
   );
 
   const handleRemoveAvatar = useCallback(async () => {
     if (!characterId) return;
-    if (saving) {
-      toast.error("Wait for the current save to finish before removing the avatar.");
+    if (saving || avatarUploadInFlightRef.current) {
+      toast.error("Wait for the current save or avatar change to finish.");
       return;
     }
-    if (!beginAvatarUpload()) {
-      toast.error("Wait for the current avatar change to finish.");
-      return;
-    }
-    const uploadCharacterId = characterId;
-    const uploadToken = generateClientId();
-    latestAvatarUploadRef.current = { token: uploadToken, characterId: uploadCharacterId };
-    const fallbackAvatarPreview = avatarPreview;
-    const fallbackAvatarCrop = currentAvatarCrop;
-    const shouldClearAvatarCrop = fallbackAvatarCrop != null;
-    const fallbackDirty = dirtyRef.current;
-    const editRevisionAtRemoveStart = editRevisionRef.current;
+
+    const targetCharacterId = characterId;
+    const token = generateClientId();
+    const previousPreview = avatarPreview;
+    const previousCrop = currentAvatarCrop;
+    const previousDirty = dirtyRef.current;
+    const revisionAtStart = editRevisionRef.current;
+
+    latestAvatarUploadRef.current = { token, characterId: targetCharacterId };
+    avatarUploadInFlightRef.current = true;
+    setAvatarUploading(true);
+
+    const isCurrent = () =>
+      latestAvatarUploadRef.current?.token === token && activeCharacterIdRef.current === targetCharacterId;
 
     setAvatarPreview(null);
-    if (shouldClearAvatarCrop) {
-      setExtensionValue("avatarCrop", null);
+    const hadCrop = previousCrop !== undefined && previousCrop !== null;
+    if (hadCrop) {
+      setExtensionValue("avatarCrop", undefined);
     }
-    setDirtyState(true);
+
     try {
-      await removeAvatar.mutateAsync(uploadCharacterId);
-      if (isCurrentAvatarUpload(uploadToken, uploadCharacterId)) {
-        toast.success("Character avatar removed.");
-      }
+      await removeAvatar.mutateAsync(targetCharacterId);
     } catch (error) {
-      if (!isCurrentAvatarUpload(uploadToken, uploadCharacterId)) return;
+      if (!isCurrent()) return;
       toast.error(toUserMessage(error, { fallback: "Couldn't remove avatar. Try again." }));
-      setAvatarPreview(fallbackAvatarPreview);
-      if (shouldClearAvatarCrop) {
-        setExtensionValue("avatarCrop", fallbackAvatarCrop);
-      }
-      if (editRevisionRef.current === editRevisionAtRemoveStart) {
-        setDirtyState(fallbackDirty);
+      setAvatarPreview(previousPreview);
+      if (editRevisionRef.current === revisionAtStart) {
+        if (hadCrop) setExtensionValue("avatarCrop", previousCrop);
+        setDirtyState(previousDirty);
       }
     } finally {
-      finishAvatarUpload(uploadToken, uploadCharacterId);
+      if (isCurrent()) {
+        avatarUploadInFlightRef.current = false;
+        setAvatarUploading(false);
+      }
     }
   }, [
     avatarPreview,
-    beginAvatarUpload,
     characterId,
     currentAvatarCrop,
     dirtyRef,
     editRevisionRef,
-    finishAvatarUpload,
-    isCurrentAvatarUpload,
     removeAvatar,
     saving,
     setDirtyState,

@@ -1,51 +1,70 @@
+import type { CharacterData, CharacterSceneBackground } from "../../../../engine/contracts/types/character";
 import type { StarterCharacter } from "../../../../engine/modes/roleplay/starter-characters";
 
-// The create payload for a new, mostly empty character card.
-export function blankCharacterCreateInput(name: string, description = "") {
+export type CharacterCreateInput = {
+  name: string;
+  format: "chara_card_v2";
+  data: CharacterData;
+};
+
+export function blankCharacterCreateInput(name: string, description = ""): CharacterCreateInput {
   return {
     name,
+    format: "chara_card_v2",
     data: {
       name,
       description,
       personality: "",
-      first_mes: "",
       scenario: "",
-      system_prompt: "",
+      first_mes: "",
       mes_example: "",
       creator_notes: "",
+      system_prompt: "",
+      post_history_instructions: "",
       tags: [],
       creator: "",
       character_version: "1.0",
-      extensions: {},
       alternate_greetings: [],
-      character_book: undefined,
-      post_history_instructions: "",
+      character_book: null,
+      extensions: {
+        talkativeness: 0.5,
+        fav: false,
+        world: "",
+        depth_prompt: { prompt: "", depth: 4, role: "system" },
+        backstory: "",
+        appearance: "",
+      },
     },
-    format: "chara_card_v2" as const,
   };
 }
 
-// The create payload for one of the ready-made starter characters.
-export function starterCharacterCreateInput(starter: StarterCharacter) {
-  const input = blankCharacterCreateInput(starter.name, starter.description);
+export function starterCharacterCreateInput(starter: StarterCharacter): CharacterCreateInput {
+  const base = blankCharacterCreateInput(starter.name, starter.description);
+  const stagingExtensions: { sceneBackgrounds?: CharacterSceneBackground[]; startsStaged?: boolean } = starter.staging
+    ? {
+        sceneBackgrounds: starter.staging.scenes.map((scene) => ({
+          background: scene.background,
+          name: scene.name,
+          keywords: [...scene.keywords],
+        })),
+        startsStaged: true,
+      }
+    : {};
+
   return {
-    ...input,
+    ...base,
     data: {
-      ...input.data,
+      ...base.data,
       personality: starter.personality,
       scenario: starter.scenario,
       first_mes: starter.firstMessage,
       tags: [...starter.tags],
       creator: "De-Koi",
-      creator_notes: "A De-Koi starter character. Edit anything you like.",
-      // A staged starter opens new Roleplays in its first scene with its sprites shown, and its backgrounds follow
-      // the story (see engine/modes/roleplay/scene/starter-staging.ts).
-      extensions: starter.staging
-        ? {
-            sceneBackgrounds: starter.staging.scenes.map((scene) => ({ ...scene, keywords: [...scene.keywords] })),
-            startsStaged: true,
-          }
-        : {},
+      creator_notes: starter.hook,
+      extensions: {
+        ...base.data.extensions,
+        ...stagingExtensions,
+      },
     },
   };
 }

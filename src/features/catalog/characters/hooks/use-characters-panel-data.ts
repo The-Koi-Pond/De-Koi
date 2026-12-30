@@ -1,18 +1,29 @@
 import { useMemo } from "react";
 
+import type { CharacterGroupMemberPreview } from "../components/CharacterGroupsSection";
 import { characterAvatarUrl } from "../lib/character-avatar-url";
+import { getText } from "../lib/character-library-model";
+import type { CharacterScopedSearchTerm } from "../lib/character-search";
 import {
   filterCharacterRows,
   parseCharacterGroups,
   sortCharacterRows,
+  type CharacterGroupInputRow,
   type FavoriteFilter,
   type ParsedCharacterRow,
   type SortOption,
 } from "../lib/characters-panel-model";
-import type { CharacterScopedSearchTerm } from "../lib/character-search";
 
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+interface UseCharactersPanelDataParams {
+  assigningToGroup: string | null;
+  excludedTags: ReadonlySet<string>;
+  favoriteFilter: FavoriteFilter;
+  groups: readonly CharacterGroupInputRow[] | null | undefined;
+  includedTags: ReadonlySet<string>;
+  parsedCharacters: readonly ParsedCharacterRow[];
+  scopedSearchTerms: readonly CharacterScopedSearchTerm[];
+  searchExcludedTags: readonly string[];
+  sort: SortOption;
 }
 
 export function useCharactersPanelData({
@@ -22,37 +33,21 @@ export function useCharactersPanelData({
   groups,
   includedTags,
   parsedCharacters,
-  searchExcludedTags,
   scopedSearchTerms,
+  searchExcludedTags,
   sort,
-}: {
-  assigningToGroup: string | null;
-  excludedTags: ReadonlySet<string>;
-  favoriteFilter: FavoriteFilter;
-  groups: unknown;
-  includedTags: ReadonlySet<string>;
-  parsedCharacters: ParsedCharacterRow[];
-  searchExcludedTags: readonly string[];
-  scopedSearchTerms: readonly CharacterScopedSearchTerm[];
-  sort: SortOption;
-}) {
+}: UseCharactersPanelDataParams) {
   const charMap = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        name: string;
-        comment?: string | null;
-        avatarPath: string | null;
-        avatarFilePath?: string | null;
-        avatarFilename?: string | null;
-        avatarCrop?: unknown;
-        isFavorite: boolean;
-      }
-    >();
+    const map = new Map<string, CharacterGroupMemberPreview>();
     for (const character of parsedCharacters) {
-      const extensions = readRecord(character.parsed.extensions);
+      const extensions =
+        character.parsed.extensions &&
+        typeof character.parsed.extensions === "object" &&
+        !Array.isArray(character.parsed.extensions)
+          ? character.parsed.extensions
+          : {};
       map.set(character.id, {
-        name: typeof character.parsed.name === "string" ? character.parsed.name : "Unknown",
+        name: getText(character.parsed.name) || "Unnamed",
         comment: character.comment,
         avatarPath: characterAvatarUrl(character),
         avatarFilePath: character.avatarFilePath,
@@ -64,16 +59,18 @@ export function useCharactersPanelData({
     return map;
   }, [parsedCharacters]);
 
-  const filteredCharacters = useMemo(() => {
-    return filterCharacterRows({
-      characters: parsedCharacters,
-      favoriteFilter,
-      includedTags,
-      excludedTags,
-      searchExcludedTags,
-      scopedTerms: scopedSearchTerms,
-    });
-  }, [parsedCharacters, favoriteFilter, includedTags, excludedTags, searchExcludedTags, scopedSearchTerms]);
+  const filteredCharacters = useMemo(
+    () =>
+      filterCharacterRows({
+        characters: parsedCharacters,
+        favoriteFilter,
+        includedTags,
+        excludedTags,
+        searchExcludedTags,
+        scopedSearchTerms,
+      }),
+    [excludedTags, favoriteFilter, includedTags, parsedCharacters, scopedSearchTerms, searchExcludedTags],
+  );
 
   const sortedCharacters = useMemo(
     () => sortCharacterRows(filteredCharacters, sort, includedTags),
@@ -82,12 +79,10 @@ export function useCharactersPanelData({
 
   const parsedGroups = useMemo(() => parseCharacterGroups(groups, parsedCharacters), [groups, parsedCharacters]);
 
-  const assigningGroup = useMemo(() => {
-    if (!assigningToGroup) return null;
-    const group = parsedGroups.find((candidate) => candidate.id === assigningToGroup);
-    if (!group) return null;
-    return { id: group.id, memberIds: group.memberIds };
-  }, [assigningToGroup, parsedGroups]);
+  const assigningGroup = useMemo(
+    () => (assigningToGroup ? (parsedGroups.find((group) => group.id === assigningToGroup) ?? null) : null),
+    [assigningToGroup, parsedGroups],
+  );
 
   return {
     assigningGroup,

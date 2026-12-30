@@ -1,92 +1,81 @@
-import type {
-  CharacterBook,
-  CharacterBookEntry,
-  CharacterData,
-  DepthPrompt,
-} from "../../../../engine/contracts/types/character";
+import { isRecord } from "../../../../engine/shared/value-readers";
 import { estimateTextTokens } from "../../lib/card-token-recommendation";
 
 export { formatEstimatedTokens } from "../../lib/card-token-recommendation";
 
-export type CharacterTokenData = Partial<
-  Omit<CharacterData, "alternate_greetings" | "character_book" | "extensions">
-> & {
+export type CharacterTokenData = {
+  name?: unknown;
+  description?: unknown;
+  personality?: unknown;
+  scenario?: unknown;
+  first_mes?: unknown;
+  mes_example?: unknown;
+  creator_notes?: unknown;
+  system_prompt?: unknown;
+  post_history_instructions?: unknown;
   alternate_greetings?: unknown;
-  character_book?: unknown;
   extensions?: unknown;
+  character_book?: unknown;
 };
 
-const CARD_TEXT_FIELDS: Array<keyof CharacterData> = [
-  "name",
-  "description",
-  "personality",
-  "scenario",
-  "first_mes",
-  "mes_example",
-  "creator_notes",
-  "system_prompt",
-  "post_history_instructions",
-];
-
-function asString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
 function collectString(value: unknown, output: string[]): void {
-  const text = asString(value);
-  if (text) output.push(text);
+  if (typeof value !== "string") return;
+  const trimmed = value.trim();
+  if (trimmed) output.push(trimmed);
 }
 
 function collectStringArray(value: unknown, output: string[]): void {
   if (!Array.isArray(value)) return;
-  for (const item of value) collectString(item, output);
+  for (const item of value) {
+    collectString(item, output);
+  }
 }
 
-function collectDepthPrompt(value: unknown, output: string[]): void {
-  const depthPrompt = asRecord(value) as Partial<DepthPrompt>;
-  collectString(depthPrompt.prompt, output);
-}
+function collectCharacterBook(book: unknown, output: string[]): void {
+  if (!isRecord(book)) return;
 
-function collectCharacterBookEntry(entry: Partial<CharacterBookEntry>, output: string[]): void {
-  collectString(entry.name, output);
-  collectString(entry.comment, output);
-  collectString(entry.content, output);
-  collectStringArray(entry.keys, output);
-  collectStringArray(entry.secondary_keys, output);
-}
-
-function collectCharacterBook(value: unknown, output: string[]): void {
-  const book = asRecord(value) as Partial<CharacterBook>;
   collectString(book.name, output);
   collectString(book.description, output);
 
-  if (!Array.isArray(book.entries)) return;
-  for (const entry of book.entries) {
-    collectCharacterBookEntry(asRecord(entry) as Partial<CharacterBookEntry>, output);
+  const rawEntries = book.entries;
+  const entries = Array.isArray(rawEntries) ? rawEntries : isRecord(rawEntries) ? Object.values(rawEntries) : [];
+
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    collectString(entry.name, output);
+    collectString(entry.comment, output);
+    collectString(entry.content, output);
+    collectStringArray(entry.keys, output);
+    collectStringArray(entry.secondary_keys, output);
   }
 }
 
 export function estimateCharacterCardTokens(data: CharacterTokenData | null | undefined): number {
   if (!data) return 0;
-  const textParts: string[] = [];
 
-  for (const field of CARD_TEXT_FIELDS) {
-    collectString(data[field], textParts);
+  const parts: string[] = [];
+
+  collectString(data.name, parts);
+  collectString(data.description, parts);
+  collectString(data.personality, parts);
+  collectString(data.scenario, parts);
+  collectString(data.first_mes, parts);
+  collectString(data.mes_example, parts);
+  collectString(data.creator_notes, parts);
+  collectString(data.system_prompt, parts);
+  collectString(data.post_history_instructions, parts);
+  collectStringArray(data.alternate_greetings, parts);
+
+  if (isRecord(data.extensions)) {
+    collectString(data.extensions.backstory, parts);
+    collectString(data.extensions.appearance, parts);
+    collectString(data.extensions.world, parts);
+    if (isRecord(data.extensions.depth_prompt)) {
+      collectString(data.extensions.depth_prompt.prompt, parts);
+    }
   }
 
-  collectStringArray(data.alternate_greetings, textParts);
+  collectCharacterBook(data.character_book, parts);
 
-  const extensions = asRecord(data.extensions);
-  collectString(extensions.backstory, textParts);
-  collectString(extensions.appearance, textParts);
-  collectString(extensions.world, textParts);
-  collectDepthPrompt(extensions.depth_prompt, textParts);
-
-  collectCharacterBook(data.character_book, textParts);
-
-  return estimateTextTokens(textParts.join("\n"));
+  return estimateTextTokens(parts.join("\n"));
 }

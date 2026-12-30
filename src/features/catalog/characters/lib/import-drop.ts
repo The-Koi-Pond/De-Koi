@@ -1,70 +1,76 @@
 export const CHARACTER_IMPORT_UNSUPPORTED_FILE_MESSAGE =
-  "Unsupported file type. Drop JSON, PNG character cards, CharX, or Marinara exports.";
-
-const EMPTY_DROP_ERROR = "Drop supported character files here.";
-const FOLDER_DROP_ERROR = "Folders are not supported here. Drop supported character files instead.";
-const UNSUPPORTED_DROP_ERROR = "Drop supported character files here. Folders and other items are not supported.";
-
-const SUPPORTED_CHARACTER_IMPORT_EXTENSIONS = [".json", ".png", ".charx", ".marinara"] as const;
-
-interface DroppedEntryLike {
-  isDirectory?: boolean;
-}
-
-interface DroppedItemLike {
-  kind: string;
-  getAsFile(): File | null;
-  webkitGetAsEntry?: () => DroppedEntryLike | null;
-}
-
-interface DropDataTransferLike {
-  items?: ArrayLike<DroppedItemLike> | null;
-  files?: ArrayLike<File> | null;
-}
+  "Unsupported file type. Use a .json, .png, .charx, or .marinara character file.";
 
 export interface DroppedCharacterImportFiles {
   files: File[];
   error: string | null;
 }
 
+const SUPPORTED_CHARACTER_IMPORT_EXT_RE = /\.(?:json|png|charx|marinara)$/i;
+
+type FileSystemEntryLike = {
+  isDirectory?: boolean;
+};
+
+type WebkitDataTransferItem = DataTransferItem & {
+  webkitGetAsEntry?: () => FileSystemEntryLike | null;
+};
+
 export function isSupportedCharacterImportFilename(filename: string): boolean {
-  const lower = filename.toLowerCase();
-  return SUPPORTED_CHARACTER_IMPORT_EXTENSIONS.some((extension) => lower.endsWith(extension));
+  return SUPPORTED_CHARACTER_IMPORT_EXT_RE.test(filename.trim());
 }
 
-export function extractDroppedCharacterImportFiles(dataTransfer: DropDataTransferLike): DroppedCharacterImportFiles {
-  const items = Array.from(dataTransfer.items ?? []);
-  if (items.length > 0) {
-    const files: File[] = [];
-    let hasFolder = false;
-    let hasUnsupportedItem = false;
+export function extractDroppedCharacterImportFiles(
+  dataTransfer: DataTransfer | null | undefined,
+): DroppedCharacterImportFiles {
+  if (!dataTransfer) {
+    return { files: [], error: "No files were dropped." };
+  }
 
-    for (const item of items) {
+  const items = dataTransfer.items;
+  if (items && items.length > 0) {
+    const files: File[] = [];
+    let hasDirectory = false;
+    let hasNonFile = false;
+
+    for (const item of Array.from(items)) {
       if (item.kind !== "file") {
-        hasUnsupportedItem = true;
+        hasNonFile = true;
         continue;
       }
 
-      const entry = item.webkitGetAsEntry?.() ?? null;
+      const entry = (item as WebkitDataTransferItem).webkitGetAsEntry?.();
       if (entry?.isDirectory) {
-        hasFolder = true;
+        hasDirectory = true;
         continue;
       }
 
       const file = item.getAsFile();
-      if (!file) {
-        hasFolder = true;
-        continue;
+      if (file) {
+        files.push(file);
       }
-
-      files.push(file);
     }
 
-    if (hasFolder) return { files: [], error: FOLDER_DROP_ERROR };
-    if (hasUnsupportedItem) return { files: [], error: UNSUPPORTED_DROP_ERROR };
-    return files.length > 0 ? { files, error: null } : { files: [], error: EMPTY_DROP_ERROR };
+    if (hasDirectory) {
+      return {
+        files: [],
+        error: "Folders cannot be dropped here. Drop individual .json, .png, .charx, or .marinara files instead.",
+      };
+    }
+
+    if (files.length > 0) {
+      return { files, error: null };
+    }
+
+    if (hasNonFile) {
+      return { files: [], error: CHARACTER_IMPORT_UNSUPPORTED_FILE_MESSAGE };
+    }
   }
 
-  const files = Array.from(dataTransfer.files ?? []);
-  return files.length > 0 ? { files, error: null } : { files: [], error: EMPTY_DROP_ERROR };
+  const fallbackFiles = Array.from(dataTransfer.files ?? []);
+  if (fallbackFiles.length > 0) {
+    return { files: fallbackFiles, error: null };
+  }
+
+  return { files: [], error: "No files were dropped." };
 }

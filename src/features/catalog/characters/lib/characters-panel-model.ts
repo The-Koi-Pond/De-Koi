@@ -1,81 +1,74 @@
 import { normalizeCharacterGroupMemberIds } from "./character-groups";
 import {
-  characterMatchesScopedSearchTerms,
+  getText,
+  parseCharacterRow,
+  type CharacterRow,
+  type ParsedCharacterRow,
+  type SortOption,
+} from "./character-library-model";
+import {
   characterHasAnyExcludedTag,
+  characterMatchesScopedSearchTerms,
   countIncludedTagMatches,
   getCharacterTagsFromData,
   type CharacterScopedSearchTerm,
-  type CharacterSearchData,
 } from "./character-search";
-import { readString } from "../../../../engine/shared/value-readers";
 
-export type CharacterRow = {
-  id: string;
-  data: CharacterSearchData & Record<string, unknown>;
-  comment?: string | null;
-  avatarPath?: string | null;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
-};
+export type { CharacterRow, ParsedCharacterRow, SortOption };
 
-type GroupRow = {
+export type FavoriteFilter = "all" | "favorites" | "non-favorites";
+
+export interface CharacterGroupInputRow {
   id: string;
   name: string;
   description?: string;
-  characterIds?: unknown;
   avatarPath?: string | null;
-};
+  characterIds?: unknown;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
-export type ParsedCharacterRow = CharacterRow & { parsed: Record<string, unknown> };
-
-export type ParsedGroupRow = Omit<GroupRow, "characterIds"> & {
+export interface ParsedGroupRow {
+  id: string;
+  name: string;
+  description?: string;
+  avatarPath?: string | null;
   characterIds: string[];
   memberIds: string[];
+  createdAt?: string;
+  updatedAt?: string;
   isSynthetic?: boolean;
-};
-
-export type SortOption = "name-asc" | "name-desc" | "newest" | "oldest" | "favorites";
-export type FavoriteFilter = "all" | "favorites" | "non-favorites";
-
-const UNGROUPED_CHARACTER_GROUP_ID = "__ungrouped-characters__";
-
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function isGroupRow(value: unknown): value is GroupRow {
-  return !!value && typeof value === "object" && !Array.isArray(value);
+export interface FilterCharacterRowsOptions {
+  characters: readonly ParsedCharacterRow[];
+  favoriteFilter: FavoriteFilter;
+  includedTags: Iterable<string>;
+  excludedTags: Iterable<string>;
+  searchExcludedTags?: readonly string[];
+  scopedSearchTerms?: readonly CharacterScopedSearchTerm[];
 }
 
-function characterExtensions(char: ParsedCharacterRow): Record<string, unknown> {
-  return readRecord(char.parsed.extensions);
+const UNGROUPED_CHARACTERS_GROUP_ID = "__ungrouped-characters__";
+
+export function parseCharacterRows(rows: readonly CharacterRow[] | null | undefined): ParsedCharacterRow[] {
+  if (!rows) return [];
+  return rows.map((row) => parseCharacterRow(row));
 }
 
-export function parseCharacterRows(characters: unknown): ParsedCharacterRow[] {
-  if (!characters) return [];
-  return (characters as CharacterRow[]).map((char) => ({
-    ...char,
-    parsed: char.data ?? { name: "Unknown", description: "" },
-  }));
+export function getCharacterTags(character: ParsedCharacterRow): string[] {
+  return getCharacterTagsFromData(character.parsed);
 }
 
-export function getCharacterTags(char: ParsedCharacterRow): string[] {
-  return getCharacterTagsFromData(char.parsed);
-}
-
-export function getCharacterPreviewMetadata(char: ParsedCharacterRow): string | null {
+export function getCharacterPreviewMetadata(character: ParsedCharacterRow): string {
   const parts: string[] = [];
-  const creator = typeof char.parsed.creator === "string" ? char.parsed.creator.trim() : "";
-  const version = typeof char.parsed.character_version === "string" ? char.parsed.character_version.trim() : "";
+  const creator = getText(character.parsed.creator);
+  const version = getText(character.parsed.character_version);
 
-  // Creator and card version only. Tags show as their own chips on the row, the card format (chara_card_v2 and
-  // its spec version) means nothing to most people, and a token count would need the whole card, which the list
-  // doesn't load.
   if (creator) parts.push(`by ${creator}`);
-  if (version) parts.push(`v${version}`);
-  return parts.length > 0 ? parts.join(" · ") : null;
+  if (version) parts.push(/^[vV]/.test(version) ? version : `v${version}`);
+
+  return parts.join(" · ");
 }
 
 export function filterCharacterRows({
@@ -83,117 +76,130 @@ export function filterCharacterRows({
   favoriteFilter,
   includedTags,
   excludedTags,
-  searchExcludedTags,
-  scopedTerms,
-}: {
-  characters: ParsedCharacterRow[];
-  favoriteFilter: FavoriteFilter;
-  includedTags: ReadonlySet<string>;
-  excludedTags: ReadonlySet<string>;
-  searchExcludedTags: readonly string[];
-  scopedTerms: readonly CharacterScopedSearchTerm[];
-}): ParsedCharacterRow[] {
-  let list = characters;
-  if (favoriteFilter === "favorites") {
-    list = list.filter((c) => characterExtensions(c).fav);
-  } else if (favoriteFilter === "non-favorites") {
-    list = list.filter((c) => !characterExtensions(c).fav);
-  }
-  if (includedTags.size > 0) {
-    list = list.filter((c) => countIncludedTagMatches(c.parsed, includedTags) > 0);
-  }
-  const excludedTagFilters = new Set([...Array.from(excludedTags, (tag) => tag.toLowerCase()), ...searchExcludedTags]);
-  if (excludedTagFilters.size > 0) {
-    list = list.filter((c) => !characterHasAnyExcludedTag(c.parsed, excludedTagFilters));
-  }
-  if (scopedTerms.length > 0) {
-    list = list.filter((c) => characterMatchesScopedSearchTerms({ data: c.parsed, comment: c.comment, scopedTerms }));
-  }
-  return list;
+  searchExcludedTags = [],
+  scopedSearchTerms = [],
+}: FilterCharacterRowsOptions): ParsedCharacterRow[] {
+  const includedList = Array.from(includedTags);
+  const excludedList = [...Array.from(excludedTags), ...searchExcludedTags];
+
+  return characters.filter((character) => {
+    const isFavorite = Boolean(character.parsed.extensions?.fav);
+    if (favoriteFilter === "favorites" && !isFavorite) return false;
+    if (favoriteFilter === "non-favorites" && isFavorite) return false;
+
+    if (includedList.length > 0 && countIncludedTagMatches(character.parsed, includedList) === 0) {
+      return false;
+    }
+
+    if (excludedList.length > 0 && characterHasAnyExcludedTag(character.parsed, excludedList)) {
+      return false;
+    }
+
+    if (
+      scopedSearchTerms.length > 0 &&
+      !characterMatchesScopedSearchTerms({
+        data: character.parsed,
+        comment: character.comment,
+        scopedTerms: scopedSearchTerms,
+      })
+    ) {
+      return false;
+    }
+
+    return true;
+  });
 }
 
-export function collectCharacterTags(characters: ParsedCharacterRow[]): string[] {
-  const tagSet = new Set<string>();
-  for (const c of characters) {
-    for (const tag of getCharacterTags(c)) {
-      tagSet.add(tag);
+export function collectCharacterTags(characters: readonly ParsedCharacterRow[]): string[] {
+  const tagMap = new Map<string, string>();
+  for (const character of characters) {
+    for (const tag of getCharacterTags(character)) {
+      const key = tag.toLowerCase();
+      if (!tagMap.has(key)) {
+        tagMap.set(key, tag);
+      }
     }
   }
-  return [...tagSet].sort((a, b) => a.localeCompare(b));
+  return Array.from(tagMap.values()).sort((left, right) => left.localeCompare(right));
 }
 
 export function sortCharacterRows(
-  characters: ParsedCharacterRow[],
+  characters: readonly ParsedCharacterRow[],
   sort: SortOption,
-  includedTags: ReadonlySet<string>,
+  includedTags?: Iterable<string> | null,
 ): ParsedCharacterRow[] {
+  const includedList = includedTags ? Array.from(includedTags) : [];
+  const hasIncludedTags = includedList.length > 0;
   const list = [...characters];
-  const hasIncludedTags = includedTags.size > 0;
-  const matchCounts = hasIncludedTags
-    ? new Map(list.map((char) => [char.id, countIncludedTagMatches(char.parsed, includedTags)]))
-    : null;
-  const compareIncludedTagMatches = (left: ParsedCharacterRow, right: ParsedCharacterRow) => {
-    if (!matchCounts) return 0;
-    return (matchCounts.get(right.id) ?? 0) - (matchCounts.get(left.id) ?? 0);
-  };
 
-  switch (sort) {
-    case "name-asc":
-      return list.sort(
-        (a, b) => compareIncludedTagMatches(a, b) || readString(a.parsed.name).localeCompare(readString(b.parsed.name)),
-      );
-    case "name-desc":
-      return list.sort(
-        (a, b) => compareIncludedTagMatches(a, b) || readString(b.parsed.name).localeCompare(readString(a.parsed.name)),
-      );
-    case "newest":
-      return list.sort(
-        (a, b) => compareIncludedTagMatches(a, b) || (b.createdAt ?? "").localeCompare(a.createdAt ?? ""),
-      );
-    case "oldest":
-      return list.sort(
-        (a, b) => compareIncludedTagMatches(a, b) || (a.createdAt ?? "").localeCompare(b.createdAt ?? ""),
-      );
-    case "favorites":
-      return list.sort((a, b) => {
-        const aFav = characterExtensions(a).fav ? 1 : 0;
-        const bFav = characterExtensions(b).fav ? 1 : 0;
-        if (bFav !== aFav) return bFav - aFav;
-        const tagMatchDiff = compareIncludedTagMatches(a, b);
-        if (tagMatchDiff !== 0) return tagMatchDiff;
-        return readString(a.parsed.name).localeCompare(readString(b.parsed.name));
-      });
-    default:
-      return list;
-  }
+  return list.sort((left, right) => {
+    const leftName = getText(left.parsed.name);
+    const rightName = getText(right.parsed.name);
+    const leftMatches = hasIncludedTags ? countIncludedTagMatches(left.parsed, includedList) : 0;
+    const rightMatches = hasIncludedTags ? countIncludedTagMatches(right.parsed, includedList) : 0;
+
+    if (sort === "favorites") {
+      const leftFav = left.parsed.extensions?.fav ? 1 : 0;
+      const rightFav = right.parsed.extensions?.fav ? 1 : 0;
+      if (rightFav !== leftFav) return rightFav - leftFav;
+      if (rightMatches !== leftMatches) return rightMatches - leftMatches;
+      return leftName.localeCompare(rightName);
+    }
+
+    if (rightMatches !== leftMatches) {
+      return rightMatches - leftMatches;
+    }
+
+    switch (sort) {
+      case "name-asc":
+        return leftName.localeCompare(rightName);
+      case "name-desc":
+        return rightName.localeCompare(leftName);
+      case "newest":
+        return (right.createdAt ?? "").localeCompare(left.createdAt ?? "");
+      case "oldest":
+        return (left.createdAt ?? "").localeCompare(right.createdAt ?? "");
+      default:
+        return 0;
+    }
+  });
 }
 
-export function parseCharacterGroups(groups: unknown, parsedCharacters: ParsedCharacterRow[]): ParsedGroupRow[] {
-  if (!groups) return [];
+export function parseCharacterGroups(
+  groupsRaw: readonly CharacterGroupInputRow[] | null | undefined,
+  characters?: readonly ParsedCharacterRow[],
+): ParsedGroupRow[] {
+  if (!groupsRaw) return [];
+
   const assignedIds = new Set<string>();
-  const realGroups = (Array.isArray(groups) ? groups : []).filter(isGroupRow).map((group) => {
+  const groups: ParsedGroupRow[] = groupsRaw.map((group) => {
     const memberIds = normalizeCharacterGroupMemberIds(group.characterIds);
-    for (const id of memberIds) assignedIds.add(id);
+    for (const id of memberIds) {
+      assignedIds.add(id);
+    }
     return {
       ...group,
-      characterIds: memberIds,
+      characterIds: [...memberIds],
       memberIds,
     };
   });
-  const ungroupedMemberIds = parsedCharacters
-    .filter((char) => !assignedIds.has(char.id))
-    .sort((a, b) => readString(a.parsed.name).localeCompare(readString(b.parsed.name)))
-    .map((char) => char.id);
-  // With no real folders, "Ungrouped" would just repeat the whole list below it.
-  if (ungroupedMemberIds.length === 0 || realGroups.length === 0) return realGroups;
+
+  if (!characters || groups.length === 0) return groups;
+
+  const ungroupedMemberIds = characters
+    .filter((character) => !assignedIds.has(character.id))
+    .sort((left, right) => getText(left.parsed.name).localeCompare(getText(right.parsed.name)))
+    .map((character) => character.id);
+
+  if (ungroupedMemberIds.length === 0) return groups;
+
   return [
-    ...realGroups,
+    ...groups,
     {
-      id: UNGROUPED_CHARACTER_GROUP_ID,
+      id: UNGROUPED_CHARACTERS_GROUP_ID,
       name: "Ungrouped",
-      description: "Characters not assigned to any group",
-      characterIds: ungroupedMemberIds,
-      avatarPath: null,
+      description: "Characters not assigned to any folder",
+      characterIds: [...ungroupedMemberIds],
       memberIds: ungroupedMemberIds,
       isSynthetic: true,
     },

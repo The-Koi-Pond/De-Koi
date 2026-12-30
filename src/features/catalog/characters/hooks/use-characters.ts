@@ -1,24 +1,21 @@
-// ──────────────────────────────────────────────
-// React Query: Character & Group hooks
-// ──────────────────────────────────────────────
 import { useMemo } from "react";
-import { useQuery, useQueries, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
-import { characterKeys } from "../query-keys";
-// Loaded on use: zod and the character schemas are not needed to boot the app shell.
-const loadCharacterSchemas = () => import("../../../../engine/contracts/schemas/character.schema");
-import { characterApi } from "../../../../shared/api/character-api";
-import { storageApi } from "../../../../shared/api/storage-api";
-import { storageCommandsApi } from "../../../../shared/api/storage-commands-api";
-import { galleryApi } from "../../../../shared/api/image-generation-api";
-import { runGalleryUploadBatch } from "../../../../shared/lib/gallery-upload";
-import { resolveGalleryFileUrl } from "../../../../shared/api/local-file-api";
-import type { CustomKind, CustomTagPatch } from "../../../../shared/lib/custom-emoji";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+
 import type {
   CharacterBehavioralInterpretation,
   CharacterCardVersion,
+  CharacterGroup,
   CharacterMemoryPersistence,
 } from "../../../../engine/contracts/types/character";
+import { isRecord } from "../../../../engine/shared/value-readers";
+import { characterApi } from "../../../../shared/api/character-api";
+import { galleryApi } from "../../../../shared/api/image-generation-api";
+import { resolveGalleryFileUrl } from "../../../../shared/api/local-file-api";
+import { storageApi } from "../../../../shared/api/storage-api";
+import { storageCommandsApi } from "../../../../shared/api/storage-commands-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
+import type { CustomKind, CustomTagPatch } from "../../../../shared/lib/custom-emoji";
+import { runGalleryUploadBatch } from "../../../../shared/lib/gallery-upload";
 import {
   cacheCharacterListRecordFromResult,
   invalidateCharacterCollectionQueries,
@@ -27,125 +24,74 @@ import {
   refreshCharacterCollectionAfterMutation,
   removeCachedCharacterRecord,
 } from "../lib/character-query-cache";
+import { characterKeys } from "../query-keys";
+
+// Loaded on demand so Zod and character schemas stay out of the initial boot bundle.
+const loadCharacterSchemas = () => import("../../../../engine/contracts/schemas/character.schema");
 
 export { characterKeys } from "../query-keys";
 export { cacheCharacterListRecordFromResult, invalidateCharacterCollectionQueries } from "../lib/character-query-cache";
 
-export type CharacterSummary = {
-  id: string;
-  memoryPersistence?: CharacterMemoryPersistence;
-  data?: {
-    name?: string;
-    description?: string;
-    personality?: string;
-    scenario?: string;
-    first_mes?: string;
-    mes_example?: string;
-    creator?: string;
-    creator_notes?: string;
-    character_version?: string;
-    system_prompt?: string;
-    post_history_instructions?: string;
-    tags?: unknown[];
-    alternate_greetings?: unknown[];
-    character_book?: unknown;
-    extensions?: Record<string, unknown>;
-  };
-  comment?: string | null;
-  avatarPath?: string | null;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
+type CharacterSummaryData = {
+  name?: string;
+  description?: string;
+  personality?: string;
+  scenario?: string;
+  first_mes?: string;
+  mes_example?: string;
+  creator?: string;
+  creator_notes?: string;
+  character_version?: string;
+  system_prompt?: string;
+  post_history_instructions?: string;
+  tags?: string[];
+  alternate_greetings?: string[];
+  character_book?: unknown;
+  extensions?: Record<string, unknown>;
+  [key: string]: unknown;
 };
 
-export type CharacterLibrarySummary = {
+export interface CharacterSummary {
   id: string;
   memoryPersistence?: CharacterMemoryPersistence;
-  data?: {
-    name?: string;
-    description?: string;
-    personality?: string;
-    creator?: string;
-    character_version?: string;
-    tags?: unknown[];
-    extensions?: {
-      avatarCrop?: unknown;
-      fav?: unknown;
-      publicProfile?: unknown;
-    };
-  };
+  data?: CharacterSummaryData;
   comment?: string | null;
   avatarPath?: string | null;
   avatarFilePath?: string | null;
   avatarFilename?: string | null;
   createdAt?: string;
   updatedAt?: string;
-};
+}
 
-export type ChatSurfaceCharacterSummary = {
+export type CharacterLibrarySummary = CharacterSummary;
+export type ChatSurfaceCharacterSummary = CharacterSummary;
+export type CharacterPanelSummary = CharacterSummary;
+
+export interface UseCharacterOptions {
+  refreshDerivedOnMount?: boolean;
+}
+
+export interface CharacterGalleryImage {
   id: string;
-  memoryPersistence?: CharacterMemoryPersistence;
-  data?: {
-    name?: string;
-    description?: string;
-    personality?: string;
-    scenario?: string;
-    mes_example?: string;
-    creator?: string;
-    creator_notes?: string;
-    character_version?: string;
-    system_prompt?: string;
-    post_history_instructions?: string;
-    tags?: unknown[];
-    extensions?: {
-      backstory?: string;
-      appearance?: string;
-      avatarCrop?: unknown;
-      fav?: unknown;
-      conversationStatus?: string;
-      conversationStatusMessage?: string;
-      conversationActivity?: string;
-      conversationAvailabilityExplanation?: string;
-      conversationAvatar?: unknown;
-      nameColor?: string;
-      dialogueColor?: string;
-      boxColor?: string;
-      publicProfile?: unknown;
-      musicProfile?: unknown;
-    };
+  characterId: string;
+  filePath: string;
+  filename?: string | null;
+  prompt: string;
+  provider: string;
+  model: string;
+  width: number | null;
+  height: number | null;
+  createdAt: string;
+  url: string;
+  customKind?: CustomKind | null;
+  customName?: string | null;
+}
+
+type CharacterListProjection = {
+  fields: string[];
+  fieldSelections: {
+    data: string[];
   };
-  comment?: string | null;
-  avatarPath?: string | null;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
-};
-export type CharacterPanelSummary = {
-  id: string;
-  memoryPersistence?: CharacterMemoryPersistence;
-  data?: {
-    name?: string;
-    description?: string;
-    personality?: string;
-    creator?: string;
-    character_version?: string;
-    tags?: unknown[];
-    extensions?: {
-      avatarCrop?: unknown;
-      fav?: unknown;
-      importMetadata?: unknown;
-      nameColor?: string;
-      publicProfile?: unknown;
-    };
-  };
-  comment?: string | null;
-  avatarPath?: string | null;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
 };
 
 const CHARACTER_LIST_FIELDS = [
@@ -158,10 +104,10 @@ const CHARACTER_LIST_FIELDS = [
   "avatarFilename",
   "createdAt",
   "updatedAt",
-];
+] as const;
 
-const CHARACTER_SUMMARY_OPTIONS = {
-  fields: CHARACTER_LIST_FIELDS,
+const CHARACTER_SUMMARY_OPTIONS: CharacterListProjection = {
+  fields: [...CHARACTER_LIST_FIELDS],
   fieldSelections: {
     data: [
       "name",
@@ -182,11 +128,9 @@ const CHARACTER_SUMMARY_OPTIONS = {
     ],
   },
 };
-const EMPTY_CHARACTER_SUMMARIES: CharacterSummary[] = [];
-const EMPTY_CHAT_SURFACE_CHARACTER_SUMMARIES: ChatSurfaceCharacterSummary[] = [];
 
-const CHARACTER_LIBRARY_SUMMARY_OPTIONS = {
-  fields: CHARACTER_LIST_FIELDS,
+const CHARACTER_LIBRARY_SUMMARY_OPTIONS: CharacterListProjection = {
+  fields: [...CHARACTER_LIST_FIELDS],
   fieldSelections: {
     data: [
       "name",
@@ -202,8 +146,8 @@ const CHARACTER_LIBRARY_SUMMARY_OPTIONS = {
   },
 };
 
-const CHAT_SURFACE_CHARACTER_SUMMARY_OPTIONS = {
-  fields: CHARACTER_LIST_FIELDS,
+const CHAT_SURFACE_CHARACTER_SUMMARY_OPTIONS: CharacterListProjection = {
+  fields: [...CHARACTER_LIST_FIELDS],
   fieldSelections: {
     data: [
       "name",
@@ -236,8 +180,9 @@ const CHAT_SURFACE_CHARACTER_SUMMARY_OPTIONS = {
     ],
   },
 };
-const CHARACTER_PANEL_SUMMARY_OPTIONS = {
-  fields: CHARACTER_LIST_FIELDS,
+
+const CHARACTER_PANEL_SUMMARY_OPTIONS: CharacterListProjection = {
+  fields: [...CHARACTER_LIST_FIELDS],
   fieldSelections: {
     data: [
       "name",
@@ -255,79 +200,71 @@ const CHARACTER_PANEL_SUMMARY_OPTIONS = {
   },
 };
 
-function isPresent<T>(value: T | null | undefined): value is NonNullable<T> {
-  return value != null;
+const EMPTY_CHARACTER_SUMMARIES: CharacterSummary[] = [];
+const EMPTY_CHAT_SURFACE_SUMMARIES: ChatSurfaceCharacterSummary[] = [];
+
+function dedupeCharacterIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const rawId of ids) {
+    const trimmed = typeof rawId === "string" ? rawId.trim() : "";
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+  }
+  return unique;
 }
 
-function normalizeSearchQuery(search: string | null | undefined): string {
-  return search?.trim() ?? "";
+async function listProjectedCharacters<T>(options: CharacterListProjection, search?: string): Promise<T[]> {
+  const trimmedSearch = search?.trim() ?? "";
+  const listOptions = trimmedSearch ? { ...options, search: trimmedSearch } : options;
+  const rows = await storageApi.list<T>("characters", listOptions);
+  return rows.map(normalizeCharacterAvatarFields);
 }
 
-function readTrimmed(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-async function listCharacterSummaries(search?: string): Promise<CharacterSummary[]> {
-  const query = normalizeSearchQuery(search);
-  const characters = await storageApi.list<CharacterSummary>("characters", {
-    ...CHARACTER_SUMMARY_OPTIONS,
-    ...(query ? { search: query } : {}),
+async function listProjectedCharactersByIds<T extends { id: string }>(
+  ids: readonly string[],
+  options: CharacterListProjection,
+): Promise<T[]> {
+  if (ids.length === 0) return [];
+  const rows = await storageApi.list<T>("characters", {
+    ...options,
+    whereIn: { field: "id", values: [...ids] },
   });
-  return characters.map(normalizeCharacterAvatarFields);
+  const byId = new Map<string, T>();
+  for (const row of rows) {
+    const normalized = normalizeCharacterAvatarFields(row);
+    byId.set(normalized.id, normalized);
+  }
+  const ordered: T[] = [];
+  for (const id of ids) {
+    const found = byId.get(id);
+    if (found) ordered.push(found);
+  }
+  return ordered;
 }
 
-async function listCharacterLibrarySummaries(search?: string): Promise<CharacterLibrarySummary[]> {
-  const query = normalizeSearchQuery(search);
-  const characters = await storageApi.list<CharacterLibrarySummary>("characters", {
-    ...CHARACTER_LIBRARY_SUMMARY_OPTIONS,
-    ...(query ? { search: query } : {}),
-  });
-  return characters.map(normalizeCharacterAvatarFields);
-}
-
-async function listCharacterPanelSummaries(search?: string): Promise<CharacterPanelSummary[]> {
-  const query = normalizeSearchQuery(search);
-  const characters = await storageApi.list<CharacterPanelSummary>("characters", {
-    ...CHARACTER_PANEL_SUMMARY_OPTIONS,
-    ...(query ? { search: query } : {}),
-  });
-  return characters.map(normalizeCharacterAvatarFields);
-}
-
-async function getCharacter(id: string): Promise<unknown> {
+async function getCharacterDetail(id: string): Promise<unknown> {
   return normalizeCharacterAvatarFields(await storageApi.get<unknown>("characters", id));
 }
 
-async function listCharacterSummariesByIds(ids: string[]): Promise<CharacterSummary[]> {
-  if (ids.length === 0) return EMPTY_CHARACTER_SUMMARIES;
-  const characters = (
-    await storageApi.list<CharacterSummary>("characters", {
-      ...CHARACTER_SUMMARY_OPTIONS,
-      whereIn: { field: "id", values: ids },
-    })
-  ).map(normalizeCharacterAvatarFields);
-  const byId = new Map(characters.map((character) => [character.id, character]));
-  return ids.map((id) => byId.get(id)).filter(isPresent);
+function readTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-async function listChatSurfaceCharacterSummariesByIds(ids: string[]): Promise<ChatSurfaceCharacterSummary[]> {
-  if (ids.length === 0) return EMPTY_CHAT_SURFACE_CHARACTER_SUMMARIES;
-  const characters = (
-    await storageApi.list<ChatSurfaceCharacterSummary>("characters", {
-      ...CHAT_SURFACE_CHARACTER_SUMMARY_OPTIONS,
-      whereIn: { field: "id", values: ids },
-    })
-  ).map(normalizeCharacterAvatarFields);
-  const byId = new Map(characters.map((character) => [character.id, character]));
-  return ids.map((id) => byId.get(id)).filter(isPresent);
+async function normalizeCharacterGalleryImage(image: CharacterGalleryImage): Promise<CharacterGalleryImage> {
+  const managedUrl = await resolveGalleryFileUrl(image.filename, image.filePath).catch(() => null);
+  return {
+    ...image,
+    url: managedUrl || readTrimmedString(image.url) || readTrimmedString(image.filePath),
+  };
 }
 
-// ── Characters ──
 export function useCharacterSummaries(enabled = true, search?: string) {
-  const query = normalizeSearchQuery(search);
+  const trimmedQuery = search?.trim() ?? "";
   return useQuery({
-    queryKey: query ? characterKeys.summarySearch(query) : characterKeys.summaries(),
-    queryFn: () => listCharacterSummaries(query),
+    queryKey: trimmedQuery ? characterKeys.summarySearch(trimmedQuery) : characterKeys.summaries(),
+    queryFn: () => listProjectedCharacters<CharacterSummary>(CHARACTER_SUMMARY_OPTIONS, trimmedQuery),
     enabled,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
@@ -335,10 +272,10 @@ export function useCharacterSummaries(enabled = true, search?: string) {
 }
 
 export function useCharacterLibrarySummaries(enabled = true, search?: string) {
-  const query = normalizeSearchQuery(search);
+  const trimmedQuery = search?.trim() ?? "";
   return useQuery({
-    queryKey: query ? characterKeys.librarySummarySearch(query) : characterKeys.librarySummaries(),
-    queryFn: () => listCharacterLibrarySummaries(query),
+    queryKey: trimmedQuery ? characterKeys.librarySummarySearch(trimmedQuery) : characterKeys.librarySummaries(),
+    queryFn: () => listProjectedCharacters<CharacterLibrarySummary>(CHARACTER_LIBRARY_SUMMARY_OPTIONS, trimmedQuery),
     enabled,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
@@ -346,144 +283,112 @@ export function useCharacterLibrarySummaries(enabled = true, search?: string) {
 }
 
 export function useCharacterPanelSummaries(enabled = true, search?: string) {
-  const query = normalizeSearchQuery(search);
+  const trimmedQuery = search?.trim() ?? "";
   return useQuery({
-    queryKey: query ? characterKeys.panelSummarySearch(query) : characterKeys.panelSummaries(),
-    queryFn: () => listCharacterPanelSummaries(query),
+    queryKey: trimmedQuery ? characterKeys.panelSummarySearch(trimmedQuery) : characterKeys.panelSummaries(),
+    queryFn: () => listProjectedCharacters<CharacterPanelSummary>(CHARACTER_PANEL_SUMMARY_OPTIONS, trimmedQuery),
     enabled,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
 }
 
-export interface UseCharacterOptions {
-  /** Bypass the five-minute cache when mounting a surface that inspects detached engine-owned artifacts. */
-  refreshDerivedOnMount?: boolean;
-}
-
 export function useCharacter(id: string | null, options: UseCharacterOptions = {}) {
   return useQuery({
     queryKey: characterKeys.detail(id ?? ""),
-    queryFn: () => getCharacter(id!),
+    queryFn: () => getCharacterDetail(id!),
     enabled: !!id,
     staleTime: 5 * 60_000,
-    // Only inspection surfaces need to bypass the cache after detached engine updates.
-    refetchOnMount: options.refreshDerivedOnMount ? "always" : undefined,
     refetchOnWindowFocus: false,
+    refetchOnMount: options.refreshDerivedOnMount ? "always" : undefined,
   });
 }
 
-export function useCharactersByIds(ids: string[], enabled = true) {
-  const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
-  const queries = useQueries({
+export function useCharactersByIds(ids: readonly string[], enabled = true) {
+  const uniqueIds = useMemo(() => dedupeCharacterIds(ids), [ids]);
+  return useQueries({
     queries: uniqueIds.map((id) => ({
       queryKey: characterKeys.detail(id),
-      queryFn: () => getCharacter(id),
+      queryFn: () => getCharacterDetail(id),
       enabled: enabled && !!id,
       staleTime: 5 * 60_000,
       refetchOnWindowFocus: false,
     })),
   });
-
-  return {
-    data: queries.map((query) => query.data).filter(isPresent),
-    isLoading: queries.some((query) => query.isLoading),
-    isFetching: queries.some((query) => query.isFetching),
-  };
 }
 
-export function useCharacterSummariesByIds(ids: string[], enabled = true) {
-  const normalizedIdKey = ids
-    .map((id) => id.trim())
-    .filter(Boolean)
-    .join("\0");
-  const uniqueIds = useMemo(
-    () => (normalizedIdKey ? Array.from(new Set(normalizedIdKey.split("\0").filter(Boolean))) : []),
-    [normalizedIdKey],
-  );
-  const shouldRead = enabled && normalizedIdKey.length > 0;
+export function useCharacterSummariesByIds(ids: readonly string[], enabled = true) {
+  const uniqueIds = useMemo(() => dedupeCharacterIds(ids), [ids]);
+  const isEnabled = enabled && uniqueIds.length > 0;
   const query = useQuery({
     queryKey: characterKeys.summaryByIds(uniqueIds),
-    queryFn: () => listCharacterSummariesByIds(uniqueIds),
-    enabled: shouldRead,
+    queryFn: () => listProjectedCharactersByIds<CharacterSummary>(uniqueIds, CHARACTER_SUMMARY_OPTIONS),
+    enabled: isEnabled,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
-  const data = useMemo(() => {
-    if (!shouldRead) return EMPTY_CHARACTER_SUMMARIES;
-    const byId = new Map((query.data ?? []).map((character) => [character.id, character]));
-    return uniqueIds.map((id) => byId.get(id)).filter(isPresent);
-  }, [query.data, shouldRead, uniqueIds]);
-
   return {
-    data,
-    isLoading: shouldRead ? query.isLoading : false,
-    isFetching: shouldRead ? query.isFetching : false,
+    ...query,
+    data: isEnabled ? (query.data ?? EMPTY_CHARACTER_SUMMARIES) : EMPTY_CHARACTER_SUMMARIES,
   };
 }
 
-export function useChatSurfaceCharacterSummariesByIds(ids: string[], enabled = true) {
-  const normalizedIdKey = ids
-    .map((id) => id.trim())
-    .filter(Boolean)
-    .join("\0");
-  const uniqueIds = useMemo(
-    () => (normalizedIdKey ? Array.from(new Set(normalizedIdKey.split("\0").filter(Boolean))) : []),
-    [normalizedIdKey],
-  );
-  const shouldRead = enabled && normalizedIdKey.length > 0;
+export function useChatSurfaceCharacterSummariesByIds(ids: readonly string[], enabled = true) {
+  const uniqueIds = useMemo(() => dedupeCharacterIds(ids), [ids]);
+  const isEnabled = enabled && uniqueIds.length > 0;
   const query = useQuery({
     queryKey: characterKeys.chatSurfaceSummaryByIds(uniqueIds),
-    queryFn: () => listChatSurfaceCharacterSummariesByIds(uniqueIds),
-    enabled: shouldRead,
+    queryFn: () =>
+      listProjectedCharactersByIds<ChatSurfaceCharacterSummary>(uniqueIds, CHAT_SURFACE_CHARACTER_SUMMARY_OPTIONS),
+    enabled: isEnabled,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
-  const data = useMemo(() => {
-    if (!shouldRead) return EMPTY_CHAT_SURFACE_CHARACTER_SUMMARIES;
-    const byId = new Map((query.data ?? []).map((character) => [character.id, character]));
-    return uniqueIds.map((id) => byId.get(id)).filter(isPresent);
-  }, [query.data, shouldRead, uniqueIds]);
-
   return {
-    data,
-    isLoading: shouldRead ? query.isLoading : false,
-    isFetching: shouldRead ? query.isFetching : false,
+    ...query,
+    data: isEnabled ? (query.data ?? EMPTY_CHAT_SURFACE_SUMMARIES) : EMPTY_CHAT_SURFACE_SUMMARIES,
   };
 }
+
 export function useCreateCharacter() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: Record<string, unknown>) =>
-      storageApi.create("characters", (await loadCharacterSchemas()).createCharacterSchema.parse(data)),
-    onSuccess: (character) => {
-      refreshCharacterCollectionAfterMutation(qc, character);
+    mutationFn: async (data: Record<string, unknown>) => {
+      const { createCharacterSchema } = await loadCharacterSchemas();
+      return storageApi.create("characters", createCharacterSchema.parse(data));
+    },
+    onSuccess: (created) => {
+      refreshCharacterCollectionAfterMutation(qc, created);
     },
   });
 }
 
+type UpdateCharacterVariables = {
+  id: string;
+  data?: Record<string, unknown>;
+  comment?: string;
+  memoryPersistence?: CharacterMemoryPersistence;
+  behavioralInterpretation?: CharacterBehavioralInterpretation;
+  avatarPath?: string | null;
+  avatarFilePath?: string | null;
+  avatarFilename?: string | null;
+  versionSource?: string;
+  versionReason?: string;
+  skipVersionSnapshot?: boolean;
+};
+
 export function useUpdateCharacter() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      id,
-      ...data
-    }: {
-      id: string;
-      data?: Record<string, unknown>;
-      avatarPath?: string;
-      avatarFilePath?: string | null;
-      avatarFilename?: string | null;
-      comment?: string;
-      memoryPersistence?: CharacterMemoryPersistence;
-      behavioralInterpretation?: CharacterBehavioralInterpretation;
-      versionSource?: string;
-      versionReason?: string;
-      skipVersionSnapshot?: boolean;
-    }) => characterApi.update(id, (await loadCharacterSchemas()).updateCharacterSchema.parse(data)),
+    mutationFn: async ({ id, ...data }: UpdateCharacterVariables) => {
+      const { updateCharacterSchema } = await loadCharacterSchemas();
+      return characterApi.update(id, updateCharacterSchema.parse(data));
+    },
     onSuccess: (data, variables) => {
       const updated = cacheCharacterListRecordFromResult(qc, { character: data });
-      if (!updated) invalidateCharacterCollectionQueries(qc);
+      if (!updated) {
+        invalidateCharacterCollectionQueries(qc);
+      }
       qc.invalidateQueries({ queryKey: characterKeys.detail(variables.id) });
       qc.invalidateQueries({ queryKey: characterKeys.summaryDetail(variables.id) });
       qc.invalidateQueries({ queryKey: characterKeys.versions(variables.id) });
@@ -502,6 +407,7 @@ export function useCharacterVersions(id: string | null) {
       }),
     enabled: !!id,
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 }
 
@@ -530,8 +436,10 @@ export function useSetCharacterVersionPinned() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ versionId, pinned }: { characterId: string; versionId: string; pinned: boolean }) =>
-      storageApi.update<CharacterCardVersion>("character-versions", versionId, { pinned }),
-    onSuccess: (_data, variables) => qc.invalidateQueries({ queryKey: characterKeys.versions(variables.characterId) }),
+      storageApi.update("character-versions", versionId, { pinned }),
+    onSuccess: (_data, variables) => {
+      qc.invalidateQueries({ queryKey: characterKeys.versions(variables.characterId) });
+    },
   });
 }
 
@@ -560,18 +468,14 @@ export function useDeleteCharacter() {
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("characters", id),
     onSuccess: (result, id) => {
-      if (result?.deleted !== true) {
-        invalidateCharacterCollectionQueries(qc);
-        return;
-      }
-
-      const hasListCache = Array.isArray(qc.getQueryData<unknown[] | undefined>(characterKeys.list()));
-      const hasSummaryCache = Array.isArray(qc.getQueryData<unknown[] | undefined>(characterKeys.summaries()));
-      if (!hasListCache && !hasSummaryCache) {
-        invalidateCharacterCollectionQueries(qc);
-      }
-
+      const deleted = isRecord(result) && result.deleted === true;
+      const hasCollectionCache =
+        Array.isArray(qc.getQueryData(characterKeys.list())) ||
+        Array.isArray(qc.getQueryData(characterKeys.summaries()));
       removeCachedCharacterRecord(qc, id);
+      if (!deleted || !hasCollectionCache) {
+        invalidateCharacterCollectionQueries(qc);
+      }
     },
   });
 }
@@ -580,35 +484,10 @@ export function useDuplicateCharacter() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => storageCommandsApi.duplicate("characters", id),
-    onSuccess: (character) => {
-      refreshCharacterCollectionAfterMutation(qc, character);
+    onSuccess: (duplicated) => {
+      refreshCharacterCollectionAfterMutation(qc, duplicated);
     },
   });
-}
-
-export interface CharacterGalleryImage {
-  id: string;
-  characterId: string;
-  filePath: string;
-  filename?: string | null;
-  prompt: string;
-  provider: string;
-  model: string;
-  width: number | null;
-  height: number | null;
-  createdAt: string;
-  url: string;
-  /** Set when this image is tagged as a custom emoji or sticker. */
-  customKind?: CustomKind | null;
-  customName?: string | null;
-}
-
-async function normalizeCharacterGalleryImage(image: CharacterGalleryImage): Promise<CharacterGalleryImage> {
-  const managedUrl = await resolveGalleryFileUrl(image.filename, image.filePath).catch(() => null);
-  return {
-    ...image,
-    url: managedUrl || readTrimmed(image.url) || readTrimmed(image.filePath),
-  };
 }
 
 export function useCharacterGalleryImages(characterId: string | null) {
@@ -657,30 +536,45 @@ export function useTagCharacterGalleryImage(characterId: string) {
   });
 }
 
-// ── Character Groups ──
-
-export function useCharacterGroups() {
+export function useCharacterGroups(enabled = true) {
   return useQuery({
     queryKey: characterKeys.groups,
-    queryFn: () => storageApi.list<unknown>("character-groups", { orderBy: "updatedAt", descending: true }),
+    queryFn: () => storageApi.list<CharacterGroup>("character-groups", { orderBy: "updatedAt", descending: true }),
+    enabled,
   });
 }
 
 export function useCreateGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: { name: string; description?: string; characterIds?: string[] }) =>
-      storageApi.create("character-groups", (await loadCharacterSchemas()).createGroupSchema.parse(data)),
-    onSuccess: () => qc.invalidateQueries({ queryKey: characterKeys.groups }),
+    mutationFn: async (data: { name: string; description?: string; characterIds?: string[] }) => {
+      const { createGroupSchema } = await loadCharacterSchemas();
+      return storageApi.create("character-groups", createGroupSchema.parse(data));
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: characterKeys.groups });
+    },
   });
 }
 
 export function useUpdateGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, ...data }: { id: string; name?: string; description?: string; characterIds?: string[] }) =>
-      storageApi.update("character-groups", id, (await loadCharacterSchemas()).updateGroupSchema.parse(data)),
-    onSuccess: () => qc.invalidateQueries({ queryKey: characterKeys.groups }),
+    mutationFn: async ({
+      id,
+      ...data
+    }: {
+      id: string;
+      name?: string;
+      description?: string;
+      characterIds?: string[];
+    }) => {
+      const { updateGroupSchema } = await loadCharacterSchemas();
+      return storageApi.update("character-groups", id, updateGroupSchema.parse(data));
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: characterKeys.groups });
+    },
   });
 }
 
@@ -688,6 +582,8 @@ export function useDeleteGroup() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("character-groups", id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: characterKeys.groups }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: characterKeys.groups });
+    },
   });
 }

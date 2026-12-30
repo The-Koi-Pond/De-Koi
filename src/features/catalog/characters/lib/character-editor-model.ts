@@ -1,19 +1,43 @@
 import { characterDataSchema, characterExtensionsSchema } from "../../../../engine/contracts/schemas/character.schema";
-import type { CharacterCardVersion, CharacterData, RPGStatsConfig } from "../../../../engine/contracts/types/character";
+import type {
+  CharacterBook,
+  CharacterCardVersion,
+  CharacterData,
+  CharacterExtensions,
+  RPGStatsConfig,
+} from "../../../../engine/contracts/types/character";
+import { isRecord, readString } from "../../../../engine/shared/value-readers";
 import { formatTextQuotes, type QuoteFormat } from "../../../../shared/lib/dialogue-quotes";
 
-export const VERSION_COMPARE_FIELDS: Array<{ key: string; label: string }> = [
+export type VersionCompareFieldKey =
+  | "name"
+  | "description"
+  | "personality"
+  | "backstory"
+  | "appearance"
+  | "scenario"
+  | "first_mes"
+  | "alternate_greetings"
+  | "mes_example"
+  | "system_prompt"
+  | "post_history_instructions"
+  | "creator_notes"
+  | "tags";
+
+export const VERSION_COMPARE_FIELDS: ReadonlyArray<{ key: VersionCompareFieldKey; label: string }> = [
   { key: "name", label: "Name" },
   { key: "description", label: "Description" },
   { key: "personality", label: "Personality" },
+  { key: "backstory", label: "Backstory" },
+  { key: "appearance", label: "Appearance" },
   { key: "scenario", label: "Scenario" },
   { key: "first_mes", label: "First Message" },
+  { key: "alternate_greetings", label: "Alternate Greetings" },
   { key: "mes_example", label: "Example Dialogue" },
-  { key: "extensions.backstory", label: "Backstory" },
-  { key: "extensions.appearance", label: "Appearance" },
-  { key: "creator_notes", label: "Creator Notes" },
   { key: "system_prompt", label: "System Prompt" },
   { key: "post_history_instructions", label: "Post-History Instructions" },
+  { key: "creator_notes", label: "Creator Notes" },
+  { key: "tags", label: "Tags" },
 ];
 
 export const DEFAULT_RPG_STATS: RPGStatsConfig = {
@@ -29,37 +53,25 @@ export const DEFAULT_RPG_STATS: RPGStatsConfig = {
   hp: { value: 100, max: 100 },
 };
 
-const QUOTE_FORMATTED_CHARACTER_FIELDS = new Set<keyof CharacterData>([
+const QUOTE_FORMATTED_TEXT_FIELDS = new Set<keyof CharacterData>([
   "description",
   "personality",
   "scenario",
   "first_mes",
   "mes_example",
-  "creator_notes",
   "system_prompt",
   "post_history_instructions",
-  "alternate_greetings",
 ]);
 
-const QUOTE_FORMATTED_EXTENSION_FIELDS = new Set(["backstory", "appearance", "depth_prompt"]);
-const CREATOR_NOTES_STYLE_BLOCK_RE = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
+const STYLE_BLOCK_RE = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
 
-function formatDepthPrompt(value: unknown, quoteFormat: QuoteFormat): unknown {
-  if (!value || typeof value !== "object") return value;
-  const record = value as Record<string, unknown>;
-  return {
-    ...record,
-    prompt: typeof record.prompt === "string" ? formatTextQuotes(record.prompt, quoteFormat) : record.prompt,
-  };
-}
-
-function formatCreatorNotes(value: string, quoteFormat: QuoteFormat): string {
+function formatQuotesPreservingStyleBlocks(value: string, quoteFormat: QuoteFormat): string {
+  STYLE_BLOCK_RE.lastIndex = 0;
   let result = "";
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  CREATOR_NOTES_STYLE_BLOCK_RE.lastIndex = 0;
 
-  while ((match = CREATOR_NOTES_STYLE_BLOCK_RE.exec(value)) !== null) {
+  while ((match = STYLE_BLOCK_RE.exec(value)) !== null) {
     result += formatTextQuotes(value.slice(lastIndex, match.index), quoteFormat);
     result += match[0];
     lastIndex = match.index + match[0].length;
@@ -74,79 +86,173 @@ export function formatCharacterEditorField<K extends keyof CharacterData>(
   value: CharacterData[K],
   quoteFormat: QuoteFormat,
 ): CharacterData[K] {
-  if (!QUOTE_FORMATTED_CHARACTER_FIELDS.has(key)) return value;
   if (key === "creator_notes" && typeof value === "string") {
-    return formatCreatorNotes(value, quoteFormat) as CharacterData[K];
+    return formatQuotesPreservingStyleBlocks(value, quoteFormat) as CharacterData[K];
   }
-  if (typeof value === "string") return formatTextQuotes(value, quoteFormat) as CharacterData[K];
+
+  if (QUOTE_FORMATTED_TEXT_FIELDS.has(key) && typeof value === "string") {
+    return formatTextQuotes(value, quoteFormat) as CharacterData[K];
+  }
+
   if (key === "alternate_greetings" && Array.isArray(value)) {
     return value.map((greeting) =>
       typeof greeting === "string" ? formatTextQuotes(greeting, quoteFormat) : greeting,
     ) as CharacterData[K];
   }
+
   return value;
 }
 
 export function formatCharacterEditorExtension(key: string, value: unknown, quoteFormat: QuoteFormat): unknown {
-  if (!QUOTE_FORMATTED_EXTENSION_FIELDS.has(key)) return value;
-  if (typeof value === "string") return formatTextQuotes(value, quoteFormat);
-  if (key === "depth_prompt") return formatDepthPrompt(value, quoteFormat);
+  if ((key === "backstory" || key === "appearance") && typeof value === "string") {
+    return formatTextQuotes(value, quoteFormat);
+  }
+
+  if (key === "depth_prompt" && isRecord(value) && typeof value.prompt === "string") {
+    return {
+      ...value,
+      prompt: formatTextQuotes(value.prompt, quoteFormat),
+    };
+  }
+
   return value;
 }
 
-export function normalizeCharacterEditorData(data: CharacterData | null | undefined): CharacterData | null {
-  if (!data) return null;
+function readStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
 
-  const parsed = characterDataSchema.safeParse(data);
+function defaultCharacterExtensions(): CharacterExtensions {
+  return {
+    talkativeness: 0.5,
+    fav: false,
+    world: "",
+    depth_prompt: { prompt: "", depth: 4, role: "system" },
+    backstory: "",
+    appearance: "",
+  };
+}
+
+function normalizeCharacterExtensions(rawExtensions: unknown): CharacterExtensions {
+  const source = isRecord(rawExtensions) ? rawExtensions : {};
+  const parsed = characterExtensionsSchema.safeParse(source);
+  if (parsed.success) {
+    return parsed.data as CharacterExtensions;
+  }
+
+  const defaults = defaultCharacterExtensions();
+  const depthPrompt = isRecord(source.depth_prompt) ? source.depth_prompt : {};
+  const role =
+    depthPrompt.role === "user" || depthPrompt.role === "assistant" || depthPrompt.role === "system"
+      ? depthPrompt.role
+      : defaults.depth_prompt.role;
+
+  return {
+    ...source,
+    talkativeness:
+      typeof source.talkativeness === "number" && Number.isFinite(source.talkativeness)
+        ? Math.min(1, Math.max(0, source.talkativeness))
+        : defaults.talkativeness,
+    fav: typeof source.fav === "boolean" ? source.fav : defaults.fav,
+    world: readString(source.world, defaults.world),
+    depth_prompt: {
+      prompt: readString(depthPrompt.prompt, defaults.depth_prompt.prompt),
+      depth:
+        typeof depthPrompt.depth === "number" && Number.isFinite(depthPrompt.depth) && depthPrompt.depth >= 0
+          ? Math.trunc(depthPrompt.depth)
+          : defaults.depth_prompt.depth,
+      role,
+    },
+    backstory: readString(source.backstory, defaults.backstory),
+    appearance: readString(source.appearance, defaults.appearance),
+  };
+}
+
+export function normalizeCharacterEditorData(raw: unknown): CharacterData {
+  let candidate: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      candidate = JSON.parse(raw);
+    } catch {
+      candidate = {};
+    }
+  }
+
+  const parsed = characterDataSchema.safeParse(candidate);
   if (parsed.success) {
     return parsed.data as CharacterData;
   }
 
-  // Keep recoverable cards editable while still applying nested extension defaults.
-  const ext = characterExtensionsSchema.safeParse(data.extensions ?? {});
+  const record = isRecord(candidate) ? candidate : {};
+  const characterBook = isRecord(record.character_book) ? (record.character_book as unknown as CharacterBook) : null;
+
   return {
-    ...data,
-    extensions: (ext.success ? ext.data : {}) as CharacterData["extensions"],
+    ...record,
+    name: readString(record.name),
+    description: readString(record.description),
+    personality: readString(record.personality),
+    scenario: readString(record.scenario),
+    first_mes: readString(record.first_mes),
+    mes_example: readString(record.mes_example),
+    creator_notes: readString(record.creator_notes),
+    system_prompt: readString(record.system_prompt),
+    post_history_instructions: readString(record.post_history_instructions),
+    tags: readStringArray(record.tags),
+    creator: readString(record.creator),
+    character_version: readString(record.character_version),
+    alternate_greetings: readStringArray(record.alternate_greetings),
+    extensions: normalizeCharacterExtensions(record.extensions),
+    character_book: characterBook,
   };
 }
 
-export function getVersionFieldValue(data: CharacterData, key: string): string {
-  if (key === "extensions.backstory" || key === "extensions.appearance") {
-    const extensionKey = key.split(".")[1] ?? "";
-    const value = data.extensions?.[extensionKey];
-    return typeof value === "string" ? value : "";
+export function getVersionFieldValue(
+  data: CharacterData | Record<string, unknown> | null | undefined,
+  key: VersionCompareFieldKey | string,
+): string {
+  if (!isRecord(data)) return "";
+
+  if (key === "backstory" || key === "appearance") {
+    const extensions = isRecord(data.extensions) ? data.extensions : null;
+    return readString(extensions?.[key]);
   }
-  const value = data[key as keyof CharacterData];
-  if (Array.isArray(value)) return value.join(", ");
-  return typeof value === "string" ? value : "";
+
+  if (key === "tags") {
+    return readStringArray(data.tags).join(", ");
+  }
+
+  if (key === "alternate_greetings") {
+    return readStringArray(data.alternate_greetings).join("\n\n---\n\n");
+  }
+
+  return readString(data[key]);
 }
 
-export function formatVersionTimestamp(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+export function formatVersionTimestamp(timestamp: string | null | undefined): string {
+  if (!timestamp) return "";
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return timestamp;
+  return date.toLocaleString();
 }
 
-export function getVersionTitle(version: CharacterCardVersion): string {
-  return version.version?.trim() ? `v${version.version}` : "Untitled version";
+export function getVersionTitle(version: Pick<CharacterCardVersion, "version" | "reason" | "source">): string {
+  const versionText = readString(version.version).trim();
+  if (versionText) {
+    return /^[vV]/.test(versionText) ? versionText : `v${versionText}`;
+  }
+  const reasonText = readString(version.reason).trim();
+  if (reasonText) return reasonText;
+  return "Saved version";
 }
 
-/**
- * Which editor tab a character opens on. A brand-new, blank character opens on Description (what a first-timer needs
- * to write); a filled-in character keeps opening on Metadata.
- */
 export function initialCharacterEditorTab(
-  data: Pick<CharacterData, "description" | "personality" | "scenario" | "first_mes"> | null | undefined,
+  data: Partial<Pick<CharacterData, "description" | "personality" | "scenario" | "first_mes">> | null | undefined,
 ): "description" | "metadata" {
   if (!data) return "metadata";
-  const blank = [data.description, data.personality, data.scenario, data.first_mes].every(
-    (value) => typeof value !== "string" || value.trim().length === 0,
-  );
-  return blank ? "description" : "metadata";
+  const hasCoreText =
+    readString(data.description).trim().length > 0 ||
+    readString(data.personality).trim().length > 0 ||
+    readString(data.scenario).trim().length > 0 ||
+    readString(data.first_mes).trim().length > 0;
+  return hasCoreText ? "metadata" : "description";
 }

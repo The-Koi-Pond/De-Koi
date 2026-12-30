@@ -1,156 +1,163 @@
-import { useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useRef, useState, type ChangeEvent } from "react";
 import { toast } from "sonner";
-import { useUploadSprite, useUploadSprites } from "../../sprites/index";
-import { normalizeSpriteExpressionForCategory, type SpriteCategory } from "../lib/character-sprites-model";
+
 import { toUserMessage } from "../../../../shared/lib/error-message";
+import { useUploadSprite, useUploadSprites, type SpriteUploadItem } from "../../sprites/index";
+import { normalizeSpriteExpressionForCategory, type SpriteCategory } from "../lib/character-sprites-model";
 
-const SPRITE_FOLDER_UPLOAD_BATCH_SIZE = 12;
+const SPRITE_IMAGE_EXTENSION_PATTERN = /\.(png|jpe?g|gif|webp|avif)$/i;
+const FOLDER_UPLOAD_BATCH_SIZE = 12;
 
-type UseCharacterSpriteUploadsArgs = {
-  characterId: string;
-  category: SpriteCategory;
-  newExpression: string;
-  setNewExpression: (expression: string) => void;
-};
+function stripFileExtension(filename: string): string {
+  return filename.replace(/\.[^.]+$/, "");
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error(`Couldn't read ${file.name}.`));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(`Couldn't read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
 
 export function useCharacterSpriteUploads({
   characterId,
   category,
   newExpression,
   setNewExpression,
-}: UseCharacterSpriteUploadsArgs) {
+}: {
+  characterId: string;
+  category: SpriteCategory;
+  newExpression: string;
+  setNewExpression: (value: string) => void;
+}) {
   const uploadSprite = useUploadSprite();
   const uploadSprites = useUploadSprites();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingExpressionRef = useRef("");
   const [uploading, setUploading] = useState(false);
   const [folderProgress, setFolderProgress] = useState<{ done: number; total: number } | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const folderInputRef = useRef<HTMLInputElement>(null);
-  const pendingExpressionRef = useRef("");
 
-  const normalizeExpressionForCategory = (raw: string, forCategory: SpriteCategory = category) => {
-    return normalizeSpriteExpressionForCategory(raw, forCategory);
-  };
-
-  const handleUpload = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (uploading) {
-      e.target.value = "";
-      return;
-    }
-    const expression = pendingExpressionRef.current || normalizeExpressionForCategory(newExpression);
-    if (!expression) {
-      e.target.value = "";
-      return;
-    }
-
-    setUploading(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        await uploadSprite.mutateAsync({
-          characterId,
-          expression,
-          image: reader.result as string,
-        });
-        setNewExpression("");
-      } catch (error) {
-        toast.error(toUserMessage(error, { fallback: "Couldn't upload sprite. Try again." }));
-      } finally {
-        pendingExpressionRef.current = "";
-        setUploading(false);
-      }
-    };
-    reader.onerror = () => {
-      toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
-      pendingExpressionRef.current = "";
-      setUploading(false);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
-  };
-
-  const startUpload = (expression: string) => {
-    if (!expression || uploading) return;
+  const startUpload = useCallback((expression: string) => {
     pendingExpressionRef.current = expression;
     fileInputRef.current?.click();
-  };
+  }, []);
 
-  const handleFolderUpload = async (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    if (uploading) {
-      e.target.value = "";
-      return;
-    }
+  const handleUpload = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
 
-    const imageFiles = Array.from(files).filter((f) => /\.(png|jpg|jpeg|gif|webp|avif)$/i.test(f.name));
-    if (imageFiles.length === 0) return;
-
-    setFolderProgress({ done: 0, total: imageFiles.length });
-    try {
-      let uploads: Array<{ expression: string; image: string }> = [];
-      let imported = 0;
-      const failed: Array<{ expression: string; filename?: string; error: string }> = [];
-      const folderCategory = category;
-      let skipped = 0;
-      const flushUploads = async () => {
-        if (uploads.length === 0) return;
-        const result = await uploadSprites.mutateAsync({ characterId, sprites: uploads });
-        imported += result.imported;
-        failed.push(...result.failed);
-        uploads = [];
-      };
-
-      for (let i = 0; i < imageFiles.length; i++) {
-        const file = imageFiles[i]!;
-        const expression = file.name.replace(/\.[^.]+$/, "").trim();
-        const normalized = normalizeExpressionForCategory(expression, folderCategory);
-        if (!normalized) {
-          skipped += 1;
-          setFolderProgress({ done: i + 1, total: imageFiles.length });
-          continue;
-        }
-
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
-          reader.readAsDataURL(file);
-        }).catch(() => {
-          skipped += 1;
-          return null;
-        });
-
-        if (dataUrl) {
-          uploads.push({ expression: normalized, image: dataUrl });
-          if (uploads.length >= SPRITE_FOLDER_UPLOAD_BATCH_SIZE) {
-            await flushUploads();
-          }
-        }
-        setFolderProgress({ done: i + 1, total: imageFiles.length });
+      const rawExpression = pendingExpressionRef.current || newExpression || stripFileExtension(file.name);
+      const expression = normalizeSpriteExpressionForCategory(rawExpression, category);
+      pendingExpressionRef.current = "";
+      if (!expression) {
+        toast.error("Enter a sprite name before uploading.");
+        return;
       }
 
-      await flushUploads();
+      setUploading(true);
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const image = typeof reader.result === "string" ? reader.result : null;
+        if (!image) {
+          setUploading(false);
+          toast.error("Couldn't read that image file. Try another image.");
+          return;
+        }
+        try {
+          await uploadSprite.mutateAsync({ characterId, expression, image });
+          setNewExpression("");
+        } catch (error) {
+          toast.error(toUserMessage(error, { fallback: "Couldn't upload sprite. Try again." }));
+        } finally {
+          setUploading(false);
+        }
+      };
+      reader.onerror = () => {
+        setUploading(false);
+        toast.error("Couldn't read that image file. Try another image.");
+      };
+      reader.readAsDataURL(file);
+    },
+    [category, characterId, newExpression, setNewExpression, uploadSprite],
+  );
 
-      if (imported > 0 || failed.length > 0) {
-        if (failed.length > 0 || skipped > 0) {
+  const handleFolderUpload = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const selectedFiles = Array.from(event.target.files ?? []);
+      event.target.value = "";
+      if (selectedFiles.length === 0) return;
+
+      const imageFiles = selectedFiles.filter((file) => SPRITE_IMAGE_EXTENSION_PATTERN.test(file.name));
+      if (imageFiles.length === 0) {
+        toast.error("No supported image files found in that folder.");
+        return;
+      }
+
+      setFolderProgress({ done: 0, total: imageFiles.length });
+      let importedCount = 0;
+      let failedCount = 0;
+
+      try {
+        for (let offset = 0; offset < imageFiles.length; offset += FOLDER_UPLOAD_BATCH_SIZE) {
+          const chunk = imageFiles.slice(offset, offset + FOLDER_UPLOAD_BATCH_SIZE);
+          const sprites: SpriteUploadItem[] = [];
+
+          for (const file of chunk) {
+            const expression = normalizeSpriteExpressionForCategory(stripFileExtension(file.name), category);
+            if (!expression) {
+              failedCount += 1;
+              continue;
+            }
+            try {
+              const image = await readFileAsDataUrl(file);
+              sprites.push({ expression, image });
+            } catch {
+              failedCount += 1;
+            }
+          }
+
+          if (sprites.length > 0) {
+            try {
+              const result = await uploadSprites.mutateAsync({ characterId, sprites });
+              importedCount += result.imported;
+              failedCount += result.failed.length;
+            } catch {
+              failedCount += sprites.length;
+            }
+          }
+
+          setFolderProgress({
+            done: Math.min(offset + chunk.length, imageFiles.length),
+            total: imageFiles.length,
+          });
+        }
+
+        if (importedCount > 0 && failedCount === 0) {
+          toast.success(`Uploaded ${importedCount} sprite${importedCount === 1 ? "" : "s"}.`);
+        } else if (importedCount > 0 && failedCount > 0) {
           toast.warning(
-            `${failed.length + skipped} sprite${failed.length + skipped === 1 ? "" : "s"} couldn't be imported. Check those files are images, then try again.`,
+            `Uploaded ${importedCount} sprite${importedCount === 1 ? "" : "s"}; ${failedCount} couldn't be uploaded.`,
           );
         } else {
-          toast.success(`Imported ${imported} sprite${imported === 1 ? "" : "s"}.`);
+          toast.error("Couldn't upload the sprites from that folder. Try again.");
         }
-      } else if (skipped > 0) {
-        toast.error("No sprites could be imported. Check that the files are images, then try again.");
+      } finally {
+        setFolderProgress(null);
       }
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't import sprites. Try again." }));
-    } finally {
-      setFolderProgress(null);
-      e.target.value = "";
-    }
-  };
+    },
+    [category, characterId, uploadSprites],
+  );
 
   return {
     fileInputRef,

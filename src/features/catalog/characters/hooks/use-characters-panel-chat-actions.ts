@@ -3,184 +3,198 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { storageApi } from "../../../../shared/api/storage-api";
-import { useChatStore } from "../../../../shared/stores/chat.store";
-import { chatKeys, useCreateMessage, useUpdateChat } from "../../chats/index";
+import { parseCharacterDisplayData } from "../../../../shared/lib/character-display";
 import { normalizeChatCharacterIds } from "../../../../shared/lib/chat-display";
-import type { CharacterFirstMessageConfirmation } from "../components/CharacterFirstMessageDialog";
-import { type CharacterRow, type ParsedCharacterRow } from "../lib/characters-panel-model";
-import { useStartChatFromCharacter } from "./use-start-chat-from-character";
 import { toUserMessage } from "../../../../shared/lib/error-message";
+import { useChatStore } from "../../../../shared/stores/chat.store";
+import { chatKeys, useChat, useCreateMessage, useUpdateChat } from "../../chats/index";
+import type { CharacterFirstMessageConfirmation } from "../components/CharacterFirstMessageDialog";
+import { useStartChatFromCharacter } from "./use-start-chat-from-character";
+
+function readCardFirstMessage(raw: unknown): {
+  charName: string;
+  message: string;
+  alternateGreetings: string[];
+} | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as { data?: unknown; comment?: string | null };
+  const data =
+    record.data && typeof record.data === "object" && !Array.isArray(record.data)
+      ? (record.data as Record<string, unknown>)
+      : {};
+  const firstMes = typeof data.first_mes === "string" ? data.first_mes : "";
+  if (!firstMes.trim()) return null;
+
+  const alternateGreetings = Array.isArray(data.alternate_greetings)
+    ? data.alternate_greetings.filter(
+        (greeting): greeting is string => typeof greeting === "string" && greeting.trim().length > 0,
+      )
+    : [];
+  const display = parseCharacterDisplayData({ data, comment: record.comment });
+  return {
+    charName: display.name || "Character",
+    message: firstMes,
+    alternateGreetings,
+  };
+}
 
 export function useCharactersPanelChatActions() {
-  const activeChat = useChatStore((state) => state.activeChat);
+  const qc = useQueryClient();
+  const activeChatId = useChatStore((state) => state.activeChatId);
+  const activeChatFromStore = useChatStore((state) => state.activeChat);
+  const { data: activeChatQueryData } = useChat(activeChatId);
+  const activeChat = activeChatFromStore?.id === activeChatId ? activeChatFromStore : (activeChatQueryData ?? null);
+  const hasActiveChat = Boolean(activeChatId && activeChat?.id === activeChatId);
+  const chatCharacterIds = useMemo(
+    () => normalizeChatCharacterIds(activeChat?.characterIds),
+    [activeChat?.characterIds],
+  );
+
   const updateChat = useUpdateChat();
-  const createMessage = useCreateMessage(activeChat?.id ?? null);
-  const queryClient = useQueryClient();
+  const createMessage = useCreateMessage(activeChatId);
   const { startChatFromCharacter, isStartingChat } = useStartChatFromCharacter();
+
   const [firstMesConfirm, setFirstMesConfirm] = useState<CharacterFirstMessageConfirmation | null>(null);
-  const pendingStartCharacterIdRef = useRef<string | null>(null);
   const [pendingStartCharacterId, setPendingStartCharacterId] = useState<string | null>(null);
 
-  const chatCharacterIds = useMemo(
-    () => normalizeChatCharacterIds((activeChat as unknown as { characterIds?: unknown })?.characterIds),
-    [activeChat],
-  );
-  const isConversation = (activeChat as unknown as { mode?: string })?.mode === "conversation";
+  const activeChatIdRef = useRef(activeChatId);
+  activeChatIdRef.current = activeChatId;
+  const activeChatModeRef = useRef(activeChat?.mode);
+  activeChatModeRef.current = activeChat?.mode;
+  const chatCharacterIdsRef = useRef(chatCharacterIds);
+  chatCharacterIdsRef.current = chatCharacterIds;
 
-  const loadFullCharacter = useCallback(async (charId: string): Promise<ParsedCharacterRow | null> => {
-    try {
-      const character = await storageApi.get<CharacterRow>("characters", charId);
-      if (!character) return null;
-      return {
-        ...character,
-        parsed: character.data ?? { name: "Unknown", description: "" },
-      };
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't load character details. Try again." }));
-      return null;
-    }
+  const closeFirstMessageConfirm = useCallback(() => {
+    setFirstMesConfirm(null);
   }, []);
 
-  const isFirstMessageTargetStillCurrent = useCallback((chatId: string, charId: string): boolean => {
-    const currentChat = useChatStore.getState().activeChat;
-    return (
-      currentChat?.id === chatId &&
-      normalizeChatCharacterIds((currentChat as unknown as { characterIds?: unknown })?.characterIds).includes(charId)
-    );
+  const offerFirstMessageForCharacter = useCallback(async (chatId: string, charId: string) => {
+    try {
+      const fullCharacter = await storageApi.get<unknown>("characters", charId);
+      if (activeChatIdRef.current !== chatId) return;
+      if (activeChatModeRef.current === "conversation") return;
+      const latestStoreChat = useChatStore.getState().activeChat;
+      const currentIds =
+        latestStoreChat?.id === chatId
+          ? normalizeChatCharacterIds(latestStoreChat.characterIds)
+          : chatCharacterIdsRef.current;
+      if (!currentIds.includes(charId)) return;
+
+      const cardGreeting = readCardFirstMessage(fullCharacter);
+      if (!cardGreeting) return;
+
+      setFirstMesConfirm({
+        chatId,
+        charId,
+        charName: cardGreeting.charName,
+        message: cardGreeting.message,
+        alternateGreetings: cardGreeting.alternateGreetings,
+      });
+    } catch {
+      // Failing to load an optional first-message prompt should not interrupt adding the character.
+    }
   }, []);
 
   const toggleCharacter = useCallback(
     (charId: string) => {
-      if (!activeChat) return;
-      const targetChatId = activeChat.id;
-      const isActive = chatCharacterIds.includes(charId);
-      const newIds = isActive ? chatCharacterIds.filter((id: string) => id !== charId) : [...chatCharacterIds, charId];
-      if (newIds.length === 0) return;
+      if (!hasActiveChat || !activeChat) return;
+      const isInChat = chatCharacterIds.includes(charId);
+      if (isInChat) {
+        if (chatCharacterIds.length <= 1) {
+          toast.info("A chat must have at least one character.");
+          return;
+        }
+        updateChat.mutate({
+          id: activeChat.id,
+          characterIds: chatCharacterIds.filter((id) => id !== charId),
+        });
+        return;
+      }
+
+      const chatId = activeChat.id;
+      const isConversation = activeChat.mode === "conversation";
       updateChat.mutate(
-        { id: activeChat.id, characterIds: newIds },
+        { id: chatId, characterIds: [...chatCharacterIds, charId] },
         {
           onSuccess: () => {
-            if (isActive) return;
-            if (isConversation) return;
-            void loadFullCharacter(charId).then((character) => {
-              if (!character) return;
-              if (!isFirstMessageTargetStillCurrent(targetChatId, charId)) return;
-              const firstMes = character.parsed.first_mes as string | undefined;
-              const altGreetings = (character.parsed.alternate_greetings ?? []) as string[];
-              const name = (character.parsed.name as string | undefined) ?? "Unknown";
-              if (firstMes) {
-                setFirstMesConfirm({
-                  chatId: targetChatId,
-                  charId,
-                  charName: name,
-                  message: firstMes,
-                  alternateGreetings: altGreetings,
-                });
-              }
-            });
+            if (!isConversation) {
+              void offerFirstMessageForCharacter(chatId, charId);
+            }
           },
         },
       );
     },
-    [activeChat, chatCharacterIds, isConversation, isFirstMessageTargetStillCurrent, loadFullCharacter, updateChat],
+    [activeChat, chatCharacterIds, hasActiveChat, offerFirstMessageForCharacter, updateChat],
   );
 
   const addGroupToChat = useCallback(
     (memberIds: string[]) => {
-      if (!activeChat || memberIds.length === 0) return;
-      const targetChatId = activeChat.id;
-      const merged = [...new Set([...chatCharacterIds, ...memberIds])];
-      const newlyAdded = memberIds.filter((id) => !chatCharacterIds.includes(id));
+      if (!hasActiveChat || !activeChat) return;
+      const newIds = memberIds.filter((id) => !chatCharacterIds.includes(id));
+      if (newIds.length === 0) return;
+
+      const chatId = activeChat.id;
+      const isConversation = activeChat.mode === "conversation";
       updateChat.mutate(
-        { id: activeChat.id, characterIds: merged },
+        { id: chatId, characterIds: [...chatCharacterIds, ...newIds] },
         {
           onSuccess: () => {
-            if (isConversation) return;
-            void (async () => {
-              for (const charId of newlyAdded) {
-                const character = await loadFullCharacter(charId);
-                if (!character) continue;
-                if (!isFirstMessageTargetStillCurrent(targetChatId, charId)) continue;
-                const firstMes = character.parsed.first_mes as string | undefined;
-                const altGreetings = (character.parsed.alternate_greetings ?? []) as string[];
-                const name = (character.parsed.name as string | undefined) ?? "Unknown";
-                if (firstMes) {
-                  setFirstMesConfirm({
-                    chatId: targetChatId,
-                    charId,
-                    charName: name,
-                    message: firstMes,
-                    alternateGreetings: altGreetings,
-                  });
-                  break;
-                }
-              }
-            })();
+            if (!isConversation && newIds.length === 1) {
+              void offerFirstMessageForCharacter(chatId, newIds[0]!);
+            }
           },
         },
       );
     },
-    [activeChat, chatCharacterIds, isConversation, isFirstMessageTargetStillCurrent, loadFullCharacter, updateChat],
+    [activeChat, chatCharacterIds, hasActiveChat, offerFirstMessageForCharacter, updateChat],
   );
 
   const handleStartRoleplay = useCallback(
-    async (characterId: string, characterName: string, firstMessage?: string, alternateGreetings?: string[]) => {
-      if (pendingStartCharacterIdRef.current === characterId) return;
-      pendingStartCharacterIdRef.current = characterId;
-      setPendingStartCharacterId(characterId);
+    async (charId: string, charName: string, firstMes?: string, altGreetings?: string[]) => {
+      if (pendingStartCharacterId) return;
+      setPendingStartCharacterId(charId);
       try {
-        let resolvedFirstMessage = firstMessage;
-        let resolvedAlternateGreetings = alternateGreetings;
-        if (resolvedFirstMessage === undefined && resolvedAlternateGreetings === undefined) {
-          const fullCharacter = await loadFullCharacter(characterId);
-          if (!fullCharacter) return;
-          resolvedFirstMessage = fullCharacter.parsed.first_mes as string | undefined;
-          resolvedAlternateGreetings = (fullCharacter.parsed.alternate_greetings ?? []) as string[];
-        }
         startChatFromCharacter({
-          characterId,
-          characterName,
+          characterId: charId,
+          characterName: charName,
           mode: "roleplay",
-          firstMessage: resolvedFirstMessage,
-          alternateGreetings: resolvedAlternateGreetings,
+          firstMessage: firstMes,
+          alternateGreetings: altGreetings,
         });
       } finally {
-        pendingStartCharacterIdRef.current = null;
         setPendingStartCharacterId(null);
       }
     },
-    [loadFullCharacter, startChatFromCharacter],
+    [pendingStartCharacterId, startChatFromCharacter],
   );
 
   const handleStartConversation = useCallback(
-    (characterId: string, characterName: string) => {
+    (charId: string, charName: string) => {
       startChatFromCharacter({
-        characterId,
-        characterName,
+        characterId: charId,
+        characterName: charName,
         mode: "conversation",
       });
     },
     [startChatFromCharacter],
   );
 
-  // A new fic with this character in it; the fic's request form opens to fill in the rest.
   const handleStartFanfic = useCallback(
-    (characterId: string, characterName: string) => {
+    (charId: string, charName: string) => {
       startChatFromCharacter({
-        characterId,
-        characterName,
+        characterId: charId,
+        characterName: charName,
         mode: "fanfic",
       });
     },
     [startChatFromCharacter],
   );
 
-  // A new trance session guided by this character; the session form opens to pick the rest.
   const handleStartTrance = useCallback(
-    (characterId: string, characterName: string) => {
+    (charId: string, charName: string) => {
       startChatFromCharacter({
-        characterId,
-        characterName,
+        characterId: charId,
+        characterName: charName,
         mode: "trance",
       });
     },
@@ -188,47 +202,45 @@ export function useCharactersPanelChatActions() {
   );
 
   const handleStartNewChat = useCallback(
-    (characterId: string, characterName: string) => {
-      handleStartConversation(characterId, characterName);
+    (charId: string, charName: string) => {
+      handleStartConversation(charId, charName);
     },
     [handleStartConversation],
   );
 
   const handleAddFirstMessage = useCallback(
     async (confirmation: CharacterFirstMessageConfirmation) => {
+      setFirstMesConfirm(null);
+
+      const storeState = useChatStore.getState();
+      if (storeState.activeChatId !== confirmation.chatId) return;
+      if (
+        storeState.activeChat?.id === confirmation.chatId &&
+        !normalizeChatCharacterIds(storeState.activeChat.characterIds).includes(confirmation.charId)
+      ) {
+        return;
+      }
+
       try {
-        if (!isFirstMessageTargetStillCurrent(confirmation.chatId, confirmation.charId)) {
-          toast.error("That character is no longer in the active chat.");
-          setFirstMesConfirm(null);
-          return;
-        }
-        const msg = await createMessage.mutateAsync({
+        const created = await createMessage.mutateAsync({
           role: "assistant",
           content: confirmation.message,
           characterId: confirmation.charId,
         });
-        if (msg?.id && confirmation.alternateGreetings.length > 0) {
-          for (const greeting of confirmation.alternateGreetings) {
-            if (greeting.trim()) {
-              await storageApi.addChatMessageSwipe(confirmation.chatId, msg.id, greeting, {
-                activate: false,
-              });
-            }
+        const messageId = (created as { id?: string } | null | undefined)?.id;
+        if (messageId) {
+          for (const alternate of confirmation.alternateGreetings) {
+            if (!alternate.trim()) continue;
+            await storageApi.addChatMessageSwipe(confirmation.chatId, messageId, alternate, { activate: false });
           }
-          queryClient.invalidateQueries({ queryKey: chatKeys.messages(confirmation.chatId) });
         }
-      } catch {
-        toast.error("Couldn't add the first message. Try again.");
-      } finally {
-        setFirstMesConfirm(null);
+        void qc.invalidateQueries({ queryKey: chatKeys.messages(confirmation.chatId) });
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't add the character's first message. Try again." }));
       }
     },
-    [createMessage, isFirstMessageTargetStillCurrent, queryClient],
+    [createMessage, qc],
   );
-
-  const closeFirstMessageConfirm = useCallback(() => {
-    setFirstMesConfirm(null);
-  }, []);
 
   return {
     addGroupToChat,
@@ -241,7 +253,7 @@ export function useCharactersPanelChatActions() {
     handleStartNewChat,
     handleStartRoleplay,
     handleStartTrance,
-    hasActiveChat: !!activeChat,
+    hasActiveChat,
     isStartingChat,
     pendingStartCharacterId,
     toggleCharacter,

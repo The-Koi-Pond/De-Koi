@@ -1,14 +1,35 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { toast } from "sonner";
 
 import type { CharacterData, RPGStatsConfig } from "../../../../engine/contracts/types/character";
-import {
-  parseTrackerCardColorConfig,
-  serializeTrackerCardColorConfig,
-} from "../../../../shared/lib/tracker-card-colors";
+import { toUserMessage } from "../../../../shared/lib/error-message";
 import { urlToDataUrl } from "../../../../shared/lib/url-blob";
 import { useCreatePersona, useUploadPersonaAvatar } from "../../personas/index";
-import { toUserMessage } from "../../../../shared/lib/error-message";
+
+const DEFAULT_PERSONA_STAT_BARS = [
+  { name: "Satiety", value: 100, max: 100, color: "#f59e0b" },
+  { name: "Energy", value: 100, max: 100, color: "#22c55e" },
+  { name: "Hygiene", value: 100, max: 100, color: "#3b82f6" },
+  { name: "Mood", value: 100, max: 100, color: "#ec4899" },
+] as const;
+
+function buildPersonaStatsFromRpgStats(rpgStats: RPGStatsConfig | undefined) {
+  if (!rpgStats) return undefined;
+  return {
+    enabled: false,
+    bars: DEFAULT_PERSONA_STAT_BARS.map((bar) => ({ ...bar })),
+    rpgStats: {
+      enabled: Boolean(rpgStats.enabled),
+      attributes: Array.isArray(rpgStats.attributes)
+        ? rpgStats.attributes.map((attribute) => ({ name: attribute.name, value: attribute.value }))
+        : [],
+      hp: {
+        value: rpgStats.hp?.value ?? 100,
+        max: rpgStats.hp?.max ?? 100,
+      },
+    },
+  };
+}
 
 export function useCharacterEditorImportPersona({
   avatarPreview,
@@ -19,81 +40,55 @@ export function useCharacterEditorImportPersona({
 }) {
   const createPersona = useCreatePersona();
   const uploadPersonaAvatar = useUploadPersonaAvatar();
+  const [importing, setImporting] = useState(false);
 
   const handleImportAsPersona = useCallback(async () => {
-    if (!formData) return;
-
-    const personaName = formData.name.trim();
-    if (!personaName) {
-      toast.error("Character needs a name before it can be imported as a persona.");
+    if (importing) return;
+    const trimmedName = formData?.name.trim() ?? "";
+    if (!formData || !trimmedName) {
+      toast.error("Give this character a name before importing as a persona.");
       return;
     }
 
-    const rpgStats = formData.extensions.rpgStats as RPGStatsConfig | undefined;
-    const personaStats = rpgStats
-      ? {
-          enabled: !!rpgStats.enabled,
-          bars: [
-            { name: "Satiety", value: 100, max: 100, color: "#f59e0b" },
-            { name: "Energy", value: 100, max: 100, color: "#22c55e" },
-            { name: "Hygiene", value: 100, max: 100, color: "#3b82f6" },
-            { name: "Mood", value: 100, max: 100, color: "#ec4899" },
-          ],
-          rpgStats,
-        }
-      : null;
-
+    setImporting(true);
     try {
-      const created = (await createPersona.mutateAsync({
-        name: personaName,
-        comment: formData.creator_notes ?? "",
-        description: formData.description ?? "",
-        personality: formData.personality ?? "",
-        scenario: formData.scenario ?? "",
-        backstory: (formData.extensions.backstory as string) ?? "",
-        appearance: (formData.extensions.appearance as string) ?? "",
-        nameColor: (formData.extensions.nameColor as string) ?? "",
-        dialogueColor: (formData.extensions.dialogueColor as string) ?? "",
-        boxColor: (formData.extensions.boxColor as string) ?? "",
-        trackerCardColors: serializeTrackerCardColorConfig(
-          parseTrackerCardColorConfig(formData.extensions.trackerCardColors),
-        ),
-        personaStats,
-        altDescriptions: [],
-        tags: formData.tags ?? [],
-      })) as { id?: string };
+      const personaStats = buildPersonaStatsFromRpgStats(formData.extensions.rpgStats);
+      const created = await createPersona.mutateAsync({
+        name: trimmedName,
+        description: formData.description,
+        personality: formData.personality,
+        scenario: formData.scenario,
+        backstory: formData.extensions.backstory,
+        appearance: formData.extensions.appearance,
+        nameColor: formData.extensions.nameColor,
+        dialogueColor: formData.extensions.dialogueColor,
+        boxColor: formData.extensions.boxColor,
+        tags: formData.tags,
+        avatarCrop: formData.extensions.avatarCrop,
+        ...(personaStats ? { personaStats } : {}),
+      });
 
-      const personaId = created?.id;
-      if (!personaId) {
-        throw new Error("Persona was created without an id");
-      }
-
-      if (avatarPreview) {
+      const personaId = (created as { id?: string } | null | undefined)?.id;
+      if (personaId && avatarPreview) {
         try {
-          const avatarDataUrl = await urlToDataUrl(avatarPreview, "Failed to read character avatar");
-          const extMatch = avatarDataUrl.match(/^data:image\/([\w+]+)/);
-          const ext = extMatch?.[1]?.replace("+xml", "") || "png";
-          await uploadPersonaAvatar.mutateAsync({
-            id: personaId,
-            avatar: avatarDataUrl,
-            filename: `persona-${personaId}-${Date.now()}.${ext}`,
-          });
-        } catch (error) {
-          console.warn("[CharacterEditor] Failed to copy avatar to imported persona:", error);
-          toast.error("Persona imported, but the avatar couldn't be copied. Add it again in the persona's editor.");
+          const avatarDataUrl = await urlToDataUrl(avatarPreview, "Failed to read the character avatar.");
+          await uploadPersonaAvatar.mutateAsync({ id: personaId, avatar: avatarDataUrl });
+        } catch {
+          toast.error(`Imported "${trimmedName}" as a persona, but couldn't copy the avatar.`);
           return;
         }
       }
 
-      toast.success(`Imported "${personaName}" as a persona.`);
+      toast.success(`Imported "${trimmedName}" as a persona.`);
     } catch (error) {
-      console.error("[CharacterEditor] Failed to import character as persona:", error);
-      toast.error(toUserMessage(error, { fallback: "Couldn't import character as persona. Try again." }));
+      toast.error(toUserMessage(error, { fallback: "Couldn't import character as a persona. Try again." }));
+    } finally {
+      setImporting(false);
     }
-  }, [avatarPreview, createPersona, formData, uploadPersonaAvatar]);
+  }, [avatarPreview, createPersona, formData, importing, uploadPersonaAvatar]);
 
   return {
     handleImportAsPersona,
-    isImportingPersona: createPersona.isPending || uploadPersonaAvatar.isPending,
+    isImportingPersona: importing || createPersona.isPending || uploadPersonaAvatar.isPending,
   };
 }
