@@ -2,11 +2,16 @@ import type { LlmGateway } from "../../capabilities/llm";
 import type { StorageGateway } from "../../capabilities/storage";
 import type { FanficOutline, FanficState } from "../../contracts/types/fanfic";
 import { extractLeadingThinkingBlocks } from "../../generation-core/llm/inline-thinking";
-import { loadCharacters, scanLorebooksForText } from "../../generation/prompt-assembly";
+import { loadCharacters, loadPersona, scanLorebooksForText } from "../../generation/prompt-assembly";
 import { isRecord, parseRecord, readString } from "../../generation/runtime-records";
 import { parseGameJsonish } from "../../shared/parsing-jsonish";
 import { fanficLoreScanText } from "./lore";
-import { buildFanficOutlineMessages, renderFanficCastCards } from "./prompts";
+import {
+  buildFanficOutlineMessages,
+  fanficInvolvesPersona,
+  fanficUserReplacement,
+  renderFanficCastCards,
+} from "./prompts";
 import { normalizeFanficOutline, readFanficState } from "./request";
 import { userFacingError } from "../../shared/user-facing-error";
 import { pickHelperConnection } from "../../generation/helper-connection";
@@ -81,15 +86,23 @@ export async function generateFanficOutline(
     allowRandom: true,
   });
 
-  const [characters, worldInfo] = await Promise.all([
+  const [characters, persona, worldInfo] = await Promise.all([
     loadCharacters(deps.storage, chat),
+    loadPersona(deps.storage, chat),
     scanLorebooksForText(deps.storage, chat, fanficLoreScanText(state.request)),
   ]);
+  const fanficPersona = fanficInvolvesPersona(state.request, {
+    explicitPersonaId: readString(chat.personaId).trim() || null,
+    personaName: persona?.name ?? null,
+  })
+    ? persona
+    : null;
   const messages = buildFanficOutlineMessages({
     request: state.request,
-    castCards: renderFanficCastCards(characters),
+    castCards: renderFanficCastCards(characters, undefined, fanficUserReplacement(state.request, fanficPersona)),
     worldInfo,
     researchNotes: state.research?.notes,
+    persona: fanficPersona,
   });
   const raw = await deps.llm.complete(
     {

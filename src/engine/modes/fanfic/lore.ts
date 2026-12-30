@@ -1,6 +1,11 @@
 import type { FanficRequest } from "../../contracts/types/fanfic";
 import type { JsonRecord } from "../../generation/runtime-records";
 
+/** Strips quoted draft prose from revise/continue guides so passing mentions inside a draft don't flood lorebooks. */
+function stripQuotedDraftText(extra: string): string {
+  return extra.replace(/\n*(?:Previous draft|Chapter [^\n]+ so far):\n"""[\s\S]*$/i, "").trim();
+}
+
 /**
  * The text lorebook keywords are matched against for a fic. A fic has no user turns, so without this
  * a keyword entry could only fire once its keyword turned up in a chapter that was already written.
@@ -15,7 +20,7 @@ export function fanficLoreScanText(request: FanficRequest, extra = ""): string {
     request.tags.join(", "),
     request.settingNotes,
     request.prompt,
-    extra,
+    stripQuotedDraftText(extra),
   ]
     .map((part) => part.trim())
     .filter(Boolean)

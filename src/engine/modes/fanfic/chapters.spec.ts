@@ -359,6 +359,85 @@ describe("startFanficGeneration", () => {
     expect(llm.requests[0]!.messages.filter((message) => message.role === "user")).toHaveLength(1);
   });
 
+  it("does not flood solo fics with passing mentions from earlier chapters and keeps depth lore in system prompt", async () => {
+    const setup = fanficStorage();
+    addLore(setup);
+    setup.loreEntries.push(
+      {
+        id: "e-passing",
+        lorebookId: "lb-omens",
+        name: "e-passing",
+        keys: ["Metatron"],
+        content: "LORE-PASSING: Metatron's speech pattern.",
+        enabled: true,
+        constant: false,
+        position: 0,
+      },
+      {
+        id: "e-depth",
+        lorebookId: "lb-omens",
+        name: "e-depth",
+        keys: ["bookshop"],
+        content: "LORE-DEPTH: The back room smells of old paper.",
+        enabled: true,
+        constant: false,
+        position: 4,
+        depth: 4,
+      },
+    );
+    const llm = proseLlm([
+      "Crowley mentioned Metatron once in passing while shaking snow off his coat.",
+      "They finally talked.",
+    ]);
+    const deps = { storage: setup.storage, llm, integrations: {} as IntegrationGateway };
+
+    await drain(startFanficGeneration(deps, { chatId: "chat-1", connectionId: "conn-1", fanficKind: "chapter" }));
+    await drain(startFanficGeneration(deps, { chatId: "chat-1", connectionId: "conn-1", fanficKind: "chapter" }));
+
+    const ch2Messages = llm.requests[1]!.messages;
+    const prompt = promptText(llm.requests[1]);
+    expect(prompt).toContain("LORE-SHOP: The bookshop is A.Z. Fell & Co. in Soho.");
+    expect(prompt).toContain("LORE-DEPTH: The back room smells of old paper.");
+    expect(prompt).not.toContain("LORE-PASSING");
+    // Depth-positioned lore folds into the leading system prompt instead of splicing mid-history.
+    expect(ch2Messages.filter((message) => message.role === "system")).toHaveLength(1);
+    expect(ch2Messages[0]!.content).toContain("LORE-DEPTH: The back room smells of old paper.");
+  });
+
+  it("injects the persona and replaces {{user}} in second-person and explicit-persona fics", async () => {
+    const secondPerson: FanficState = {
+      ...approvedState,
+      request: normalizeFanficRequest({
+        ...approvedState.request,
+        relationships: ["Crowley/Reader"],
+        pov: "second",
+        tense: "present",
+      }),
+    };
+    const setup = fanficStorage(secondPerson);
+    setup.records["persona-1"] = {
+      id: "persona-1",
+      name: "Chai",
+      isActive: true,
+      description: "Uses they/them pronouns. Wears a green coat.",
+    };
+    const llm = proseLlm(["Snow falls on Soho."]);
+
+    await drain(
+      startFanficGeneration(
+        { storage: setup.storage, llm, integrations: {} as IntegrationGateway },
+        { chatId: "chat-1", connectionId: "conn-1", fanficKind: "chapter" },
+      ),
+    );
+
+    const prompt = promptText(llm.requests[0]);
+    expect(prompt).toContain("## Reader / Protagonist");
+    expect(prompt).toContain("Name: Chai");
+    expect(prompt).toContain("Uses they/them pronouns.");
+    expect(prompt).toContain("Description: A demon who Crowley insists is not nice.");
+    expect(prompt).not.toContain("another character");
+  });
+
   it("shows earlier chapters with headings and asks for the next one", async () => {
     const { storage, messages } = fanficStorage();
     const llm = proseLlm(["Snow fell on Soho.", "They finally talked."]);

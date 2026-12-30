@@ -210,11 +210,28 @@ function normalizeFanficResearch(raw: unknown): FanficResearch | null {
   return { notes, sources, fromWeb: raw.fromWeb === true && sources.length > 0 };
 }
 
+function clipAtBoundary(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (trimmed.length <= max) return trimmed;
+  const slice = trimmed.slice(0, max);
+  const sentence = Math.max(
+    slice.lastIndexOf(". "),
+    slice.lastIndexOf("! "),
+    slice.lastIndexOf("? "),
+    slice.lastIndexOf("\n"),
+  );
+  if (sentence >= Math.floor(max * 0.6)) return slice.slice(0, sentence + 1).trimEnd();
+  const word = slice.lastIndexOf(" ");
+  if (word >= Math.floor(max * 0.6)) return slice.slice(0, word).trimEnd();
+  return slice.trimEnd();
+}
+
 export const FANFIC_VOICE_LIMITS = {
   sheets: 8,
   name: 80,
-  speech: 1200,
-  motives: 800,
+  speech: 2400,
+  motives: 1400,
   /** What the model is asked for; the requester can add more, up to neverSays. */
   askNeverSays: 12,
   neverSays: 30,
@@ -236,16 +253,16 @@ export function normalizeFanficVoices(raw: unknown): FanficVoiceSheet[] {
     seen.add(name.toLowerCase());
     sheets.push({
       name,
-      speech: text(entry.speech, L.speech),
+      speech: clipAtBoundary(entry.speech, L.speech),
       neverSays: (Array.isArray(entry.neverSays) ? entry.neverSays : [])
         .map((item) => text(item, L.neverSaysItem))
         .filter(Boolean)
         .slice(0, L.neverSays),
-      motives: text(entry.motives, L.motives),
+      motives: clipAtBoundary(entry.motives, L.motives),
       quotes: (Array.isArray(entry.quotes) ? entry.quotes : [])
         .filter(isRecord)
         .map((quote) => ({
-          text: text(quote.text, L.quote),
+          text: clipAtBoundary(quote.text, L.quote),
           source: text(quote.source, 300),
           url: text(quote.url, 2000),
         }))

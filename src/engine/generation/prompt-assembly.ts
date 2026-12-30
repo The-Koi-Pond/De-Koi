@@ -64,7 +64,13 @@ import {
 import { readFanficLedger, renderFanficLedgerForPrompt } from "../modes/fanfic/ledger";
 import { buildFanficLinkedChatsSection, buildLinkedFicContext } from "../modes/fanfic/links";
 import { fanficLoreScanMessages } from "../modes/fanfic/lore";
-import { buildFanficSystemSegments, labelFanficChapterHistory, renderFanficCastCards } from "../modes/fanfic/prompts";
+import {
+  buildFanficSystemSegments,
+  fanficInvolvesPersona,
+  fanficUserReplacement,
+  labelFanficChapterHistory,
+  renderFanficCastCards,
+} from "../modes/fanfic/prompts";
 import { readFanficState } from "../modes/fanfic/request";
 import { fingerprintChatSummary } from "../shared/text/chat-summary-fingerprint";
 import { activeCharacterIds } from "./active-characters";
@@ -1830,11 +1836,22 @@ function fallbackSystemPrompt(
   if (mode === "fanfic") {
     const state = readFanficState(meta);
     if (!state) throw new Error("This fanfic has no request yet.");
+    const fanficPersona = fanficInvolvesPersona(state.request, {
+      explicitPersonaId: readString(input.chat.personaId).trim() || null,
+      personaName: args.persona?.name ?? null,
+    })
+      ? args.persona
+      : null;
     return finalize([
       ...buildFanficSystemSegments({
         state,
-        castCards: renderFanficCastCards(args.characters, state.voices),
+        castCards: renderFanficCastCards(
+          args.characters,
+          state.voices,
+          fanficUserReplacement(state.request, fanficPersona),
+        ),
         worldInfo: "",
+        persona: fanficPersona,
       }).map((segment) => ({ ...segment, contextKind: "prompt" as const })),
       { content: args.worldBefore, contextKind: "lorebook", displayName: "World Info Before" },
       { content: args.worldAfter, contextKind: "lorebook", displayName: "World Info After" },
@@ -4506,9 +4523,10 @@ export async function assembleGenerationPrompt(
   if (reusableContext) applyReusableGreetingPromptVariables(macros, greetingPromptVariables);
   const baseLorebookIncludedPositions =
     reusableContext?.baseLorebookIncludedPositions ?? lorebookIncludedPositionsForPrompt(selectedPreset);
-  // A fic has no user turns: its request and this chapter's plan stand in for one, so keyword lore fires from chapter 1.
+  // A fic scans only its request and current chapter guide (never all past prose or sticky timers), so
+  // passing mentions of non-cast characters in earlier chapters don't flood solo fics or churn prompt caches.
   const fanficLoreScan =
-    chatMode === "fanfic"
+    chatMode === "fanfic" && !fanficComment
       ? fanficLoreScanMessages(readFanficState(chatMeta)?.request, readString(input.request.generationGuide))
       : [];
   const scanLorebooksForPositions = (includedPositions: ActiveLorebookIncludedPositions) =>
@@ -4526,13 +4544,14 @@ export async function assembleGenerationPrompt(
               ...(userRegenerationSourceMessage.images?.length ? { images: userRegenerationSourceMessage.images } : {}),
             },
           ]
-        : fanficLoreScan.length > 0
-          ? [...input.storedMessages, ...fanficLoreScan]
+        : chatMode === "fanfic" && !fanficComment
+          ? fanficLoreScan
           : input.storedMessages,
       request: input.request,
       latestUserInput: input.latestUserInput,
       embeddingSource,
       includedPositions,
+      ...(chatMode === "fanfic" && !fanficComment ? { ignoreTiming: true } : {}),
       contentResolver: {
         resolve: (content) => cleanPromptText(resolvePromptMacros(content, macros, deferCharacterMacros)),
         snapshotVariables: () => snapshotMacroVariables(macros),
@@ -4831,12 +4850,19 @@ export async function assembleGenerationPrompt(
       chatMode === "fanfic" && !fanficComment && readString(input.request.generationGuideSource) === "fanfic_chapter"
         ? await buildFanficLinkedChatsSection(storage, input.chat, input.storedMessages)
         : "";
+    const fanficWorldAfter =
+      chatMode === "fanfic" && !fanficComment
+        ? [processedLore.worldInfoAfter, ...processedLore.depthEntries.map((entry) => entry.content)]
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .join("\n\n")
+        : processedLore.worldInfoAfter;
     const fallback = fallbackSystemPrompt(input, {
       characters: promptCharacters,
       conversationCharacters: characters,
       persona,
       worldBefore: processedLore.worldInfoBefore,
-      worldAfter: processedLore.worldInfoAfter,
+      worldAfter: fanficWorldAfter,
       summary,
       wrapFormat,
       macros,
@@ -4972,20 +4998,16 @@ export async function assembleGenerationPrompt(
   const authorNotesEntry = authorNotesDepthEntry(input.chat, input.storedMessages);
   const characterDepthEntries =
     chatMode === "fanfic" ? [] : characterDepthPromptEntries(promptCharacters, macros, activeGroupScenarioOverride);
+  // Fanfic folds depth-positioned lore entries into system World Info so chapter history stays prefix-cacheable.
+  const loreDepthEntries =
+    chatMode === "fanfic" && !fanficComment
+      ? []
+      : processedLore.depthEntries.map((entry) => ({ ...entry, contextKind: "lorebook" as const }));
   messages = injectAtDepth(
     messages,
     authorNotesEntry
-      ? [
-          ...processedLore.depthEntries.map((entry) => ({ ...entry, contextKind: "lorebook" as const })),
-          ...characterDepthEntries,
-          ...presetDepthEntries,
-          authorNotesEntry,
-        ]
-      : [
-          ...processedLore.depthEntries.map((entry) => ({ ...entry, contextKind: "lorebook" as const })),
-          ...characterDepthEntries,
-          ...presetDepthEntries,
-        ],
+      ? [...loreDepthEntries, ...characterDepthEntries, ...presetDepthEntries, authorNotesEntry]
+      : [...loreDepthEntries, ...characterDepthEntries, ...presetDepthEntries],
     chatHistoryDepthInjectionBounds(messages),
   );
   applyRegexScriptsToPromptMessages(messages, regexScripts, {

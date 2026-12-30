@@ -49,6 +49,94 @@ export const FANFIC_PROSE_RULES = [
 const PLAIN_PROSE_REMINDER =
   'Keep the narration plain and specific: say what people do and let them talk. No stacks of "he did not" beats, no "Then... Then..." chains, no ", which was worse" asides, no ending on a symbolic object.';
 
+const STYLE_REMINDER_LIMIT = 600;
+const READER_INSERT_RE = /(?:^|[\s/&,(])(?:reader|you|y\/n)(?:$|[\s/&,)!?.])/i;
+
+export interface FanficPersonaContext {
+  name: string;
+  description?: string;
+  personality?: string;
+  appearance?: string;
+  backstory?: string;
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * True when the user's persona belongs in this fic: the chat picked a persona, the POV is second person, or the
+ * request names a reader insert or the active persona itself. Ordinary third-person canon fics leave the active
+ * persona out so it never leaks into unrelated characters.
+ */
+export function fanficInvolvesPersona(
+  request: FanficRequest,
+  options: { explicitPersonaId?: string | null; personaName?: string | null } = {},
+): boolean {
+  if (options.explicitPersonaId?.trim()) return true;
+  if (request.pov === "second") return true;
+  const fields = [...request.characters, ...request.relationships, request.povCharacter];
+  if (fields.some((entry) => READER_INSERT_RE.test(entry))) return true;
+  const personaName = options.personaName?.trim() ?? "";
+  if (personaName.length >= 2) {
+    const pattern = new RegExp(`(?:^|[\\s/&,(])${escapeRegex(personaName)}(?:$|[\\s/&,)!?.])`, "i");
+    if (fields.some((entry) => pattern.test(entry))) return true;
+  }
+  return false;
+}
+
+/** Replacement for `{{user}}` inside library character cards used as canon reference for a fic. */
+export function fanficUserReplacement(request: FanficRequest, persona?: FanficPersonaContext | null): string {
+  const name = persona?.name.trim();
+  if (name) return name;
+  return request.pov === "second" ? "you" : "another character";
+}
+
+function renderFanficPersonaSection(persona: FanficPersonaContext | null | undefined): string {
+  if (!persona) return "";
+  const name = persona.name.trim();
+  const field = (label: string, value: string | undefined) => {
+    const trimmed = value?.trim() ?? "";
+    if (!trimmed) return "";
+    return `${label}: ${trimmed.length > CAST_FIELD_LIMIT ? `${trimmed.slice(0, CAST_FIELD_LIMIT).trimEnd()}…` : trimmed}`;
+  };
+  const lines = [
+    name ? `Name: ${name}` : "",
+    field("Description", persona.description),
+    field("Personality", persona.personality),
+    field("Appearance", persona.appearance),
+    field("Backstory", persona.backstory),
+  ].filter(Boolean);
+  if (lines.length === 0) return "";
+  return [
+    "## Reader / Protagonist",
+    "Notes for the reader character from the requester's persona. Respect their name, pronouns, appearance, and traits whenever they appear.",
+    ...lines,
+  ].join("\n");
+}
+
+function fanficWordCeiling(wordsPerChapter: number): number {
+  return Math.max(wordsPerChapter + 200, Math.round((wordsPerChapter * 1.35) / 100) * 100);
+}
+
+function compactStyleNotes(styleNotes: string): string {
+  const normalized = styleNotes.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (normalized.length <= STYLE_REMINDER_LIMIT) return normalized;
+  const slice = normalized.slice(0, STYLE_REMINDER_LIMIT);
+  const word = slice.lastIndexOf(" ");
+  return `${(word >= Math.floor(STYLE_REMINDER_LIMIT * 0.6) ? slice.slice(0, word) : slice).trimEnd()}…`;
+}
+
+function fanficStyleAndVoiceReminder(request: FanficRequest): string {
+  const pov = `${FANFIC_POV_LABELS[request.pov].toLowerCase()}${request.povCharacter ? ` (${request.povCharacter})` : ""}`;
+  const tense = FANFIC_TENSE_LABELS[request.tense].toLowerCase();
+  const style = compactStyleNotes(request.styleNotes);
+  return style
+    ? `Keep ${pov}, ${tense}, and the requester's style rules: ${style}`
+    : `Keep ${pov} and ${tense} consistent throughout the chapter.`;
+}
+
 function list(values: string[]): string {
   return values.length > 0 ? values.join(", ") : "none";
 }
@@ -105,14 +193,22 @@ export function buildFanficSystemSegments(args: {
   state: FanficState;
   castCards: string;
   worldInfo: string;
+  persona?: FanficPersonaContext | null;
 }): FanficPromptSegment[] {
   const { request, outline } = args.state;
   const voice = `${FANFIC_POV_LABELS[request.pov]}${request.povCharacter ? ` from ${request.povCharacter}'s point of view` : ""}, ${FANFIC_TENSE_LABELS[request.tense].toLowerCase()}`;
+  const fandomPrefix = request.fandom ? `${request.fandom} ` : "";
+  const personaName = args.persona?.name.trim() ?? "";
+  const openingLine = personaName
+    ? `You are writing a requested ${fandomPrefix}fanfic. The reader character (${personaName}) is in the story; respect their pronouns, appearance, and traits from the Reader / Protagonist notes below.`
+    : request.pov === "second"
+      ? `You are writing a requested ${fandomPrefix}fanfic in second person ("you"). Stay inside the story and do not invent gendered pronouns for "you" unless the request specifies them.`
+      : `You are writing a requested ${fandomPrefix}fanfic. The requester reads; they are not a character in the story and you never address them inside the prose.`;
   return [
     {
       displayName: "Fanfic Author",
       content: [
-        `You are writing a requested ${request.fandom ? `${request.fandom} ` : ""}fanfic. The requester reads; they are not a character in the story and you never address them inside the prose.`,
+        openingLine,
         ...FANFIC_PROSE_RULES,
         `Narration: ${voice}. Keep it consistent.`,
         "Output only the chapter's prose. No chapter heading, no title, no author's notes, no word counts, no commentary before or after.",
@@ -125,6 +221,7 @@ export function buildFanficSystemSegments(args: {
       displayName: "Outline",
       content: outline ? `## The outline\n${renderFanficOutline(outline)}` : "",
     },
+    { displayName: "Reader / Protagonist", content: renderFanficPersonaSection(args.persona) },
     {
       displayName: "Canon Reference",
       content: args.castCards.trim()
@@ -167,14 +264,17 @@ function knowledgeBoundaryReminder(state: FanficState, chapterNumber: number): s
 
 /** `overused` is the repetition guide for what earlier chapters already wore out (see repetition.ts). */
 export function buildFanficChapterGuide(state: FanficState, chapterNumber: number, notes = "", overused = ""): string {
+  const words = state.request.wordsPerChapter;
   return [
-    `Write chapter ${chapterNumber} now, about ${state.request.wordsPerChapter} words.`,
+    `Write chapter ${chapterNumber} now, about ${words} words. Stay under roughly ${fanficWordCeiling(words)} words so the chapter lands cleanly.`,
     chapterPlan(state, chapterNumber),
     nextChapterGuard(state, chapterNumber),
     knowledgeBoundaryReminder(state, chapterNumber),
     finalChapterNote(state, chapterNumber),
     notes.trim() ? `Requester's notes for this chapter:\n${notes.trim()}` : "",
     overused.trim(),
+    chapterNumber > 1 ? "Open on a fresh moment and image rather than recycling an earlier chapter's opening." : "",
+    fanficStyleAndVoiceReminder(state.request),
     PLAIN_PROSE_REMINDER,
     "Output only the chapter prose.",
   ]
@@ -192,13 +292,16 @@ export function buildFanficExtraGuide(
   notes = "",
   overused = "",
 ): string {
+  const words = state.request.wordsPerChapter;
   return [
-    `Write chapter ${chapter.label} now, about ${state.request.wordsPerChapter} words.`,
+    `Write chapter ${chapter.label} now, about ${words} words. Stay under roughly ${fanficWordCeiling(words)} words so the chapter lands cleanly.`,
     `Chapter ${chapter.label} is an extra chapter, a side chapter the outline doesn't plan. It picks up from the end of chapter ${chapter.follows}.`,
     notes.trim()
       ? `Requester's notes for this chapter:\n${notes.trim()}`
       : "The requester left it to you: choose what this extra chapter is about, consistent with the story so far.",
     overused.trim(),
+    "Open on a fresh moment and image rather than recycling an earlier chapter's opening.",
+    fanficStyleAndVoiceReminder(state.request),
     PLAIN_PROSE_REMINDER,
     "Output only the chapter prose.",
   ]
@@ -227,6 +330,7 @@ export function buildFanficRevisionGuide(
       : chapterPlan(state, chapter.mainNumber),
     `Requester's notes:\n${notes.trim()}`,
     overused.trim(),
+    fanficStyleAndVoiceReminder(state.request),
     `Previous draft:\n"""\n${previousText.trim()}\n"""`,
     "Output only the rewritten chapter prose.",
   ]
@@ -265,6 +369,7 @@ export function buildFanficOutlineMessages(args: {
   castCards: string;
   worldInfo?: string;
   researchNotes?: string;
+  persona?: FanficPersonaContext | null;
 }): Array<{ role: "system" | "user"; content: string }> {
   const { request } = args;
   const system = [
@@ -274,6 +379,7 @@ export function buildFanficOutlineMessages(args: {
     "When you don't know a canon detail, plan around it instead of inventing a specific.",
     `## Content rules\n${fanficContentRules(request)}`,
     `## The request\n${renderFanficRequestForPrompt(request)}`,
+    renderFanficPersonaSection(args.persona),
     args.castCards.trim() ? `## Canon reference\n${args.castCards.trim()}` : "",
     researchSection(args.researchNotes),
     args.worldInfo?.trim() ? `## World info\n${args.worldInfo.trim()}` : "",
@@ -337,10 +443,15 @@ export interface FanficCastCard {
 
 const CAST_FIELD_LIMIT = 1600;
 
-function cardField(label: string, value: string | undefined, name: string): string {
+function cardField(
+  label: string,
+  value: string | undefined,
+  name: string,
+  userReplacement = "another character",
+): string {
   const resolved = (value ?? "")
     .replace(/\{\{char\}\}/gi, name)
-    .replace(/\{\{user\}\}/gi, "another character")
+    .replace(/\{\{user\}\}/gi, userReplacement)
     .trim();
   if (!resolved) return "";
   return `${label}: ${resolved.length > CAST_FIELD_LIMIT ? `${resolved.slice(0, CAST_FIELD_LIMIT).trimEnd()}…` : resolved}`;
@@ -350,18 +461,22 @@ function cardField(label: string, value: string | undefined, name: string): stri
  * Library character cards rendered as canon reference. Roleplay-only fields (greetings, scenario) are left out, and so
  * are the example lines of characters with a voice sheet: card examples are often model-written, the sheet is canon.
  */
-export function renderFanficCastCards(cards: FanficCastCard[], voices?: readonly FanficVoiceSheet[]): string {
+export function renderFanficCastCards(
+  cards: FanficCastCard[],
+  voices?: readonly FanficVoiceSheet[],
+  userReplacement = "another character",
+): string {
   return cards
     .map((card) => {
       const name = card.name.trim() || "Character";
       const samples = fanficHasVoiceSheet(voices, name) ? "" : card.mesExample;
       return [
         `### ${name}`,
-        cardField("Description", card.description, name),
-        cardField("Personality", card.personality, name),
-        cardField("Appearance", card.appearance, name),
-        cardField("Backstory", card.backstory, name),
-        cardField("Voice samples", samples, name),
+        cardField("Description", card.description, name, userReplacement),
+        cardField("Personality", card.personality, name, userReplacement),
+        cardField("Appearance", card.appearance, name, userReplacement),
+        cardField("Backstory", card.backstory, name, userReplacement),
+        cardField("Voice samples", samples, name, userReplacement),
       ]
         .filter(Boolean)
         .join("\n");

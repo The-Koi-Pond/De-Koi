@@ -4,7 +4,13 @@ import type { LlmGateway, LlmRequest } from "../../capabilities/llm";
 import type { StorageEntity, StorageGateway } from "../../capabilities/storage";
 import type { FanficState, FanficVoiceSheet } from "../../contracts/types/fanfic";
 import { buildFanficSystemSegments, renderFanficCastCards } from "./prompts";
-import { createFanficState, defaultFanficRequest, readFanficState } from "./request";
+import {
+  createFanficState,
+  defaultFanficRequest,
+  FANFIC_VOICE_LIMITS,
+  normalizeFanficVoices,
+  readFanficState,
+} from "./request";
 import type { FanficWebResearchGateway, FanficWebSource } from "./research";
 import { checkFanficChapterVoice, groundFanficVoiceIssues, parseFanficVoiceCheckReply } from "./voice-check";
 import {
@@ -83,6 +89,22 @@ describe("voice sheet characters and searches", () => {
       "The Freak Circus Pierrot quotes",
       "The Freak Circus Harlequin quotes",
     ]);
+  });
+
+  it("expands ensemble placeholders using named characters from relationships and clips sheets cleanly", () => {
+    expect(
+      fanficVoiceCharacters({
+        ...request,
+        characters: ["The Freak Circus - All Five"],
+        relationships: ["Harlequin/Reader", "Pierrot & Harlequin"],
+      }),
+    ).toEqual(["Harlequin", "Pierrot"]);
+
+    const longSpeech = `${"Harlequin speaks in smooth theatrical rhythms. ".repeat(55)}Trailingwordthatwouldcut.`;
+    const [normalized] = normalizeFanficVoices([{ name: "Harlequin", speech: longSpeech, neverSays: [], motives: "" }]);
+    expect(normalized!.speech.length).toBeLessThanOrEqual(FANFIC_VOICE_LIMITS.speech);
+    expect(normalized!.speech.endsWith(".")).toBe(true);
+    expect(normalized!.speech).not.toMatch(/Trailingword/);
   });
 });
 

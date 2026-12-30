@@ -68,13 +68,17 @@ function profile(name: string, description: string): string {
   return text ? `${name}: ${text.length > PROFILE_MAX_CHARS ? `${text.slice(0, PROFILE_MAX_CHARS)}…` : text}` : name;
 }
 
-function rulesForSource(scriptStyle?: string): string {
+function rulesForSource(scriptStyle?: string, sourceMode?: string): string {
   const intro =
     scriptStyle === "scene"
       ? "You turn a scripted scene into a request for a fanfic that retells its story as prose. The person who played the script wants it written up as a fic, the way they would request one on AO3. Read the whole transcript and fill in the request for them, keeping the scene's actual characters, tone, dialogue, and beats (do not add hypnosis or trance elements unless the transcript itself has them)."
       : scriptStyle === "unwind"
         ? "You turn a guided relaxation session into a request for a fanfic that retells it as prose. The person who played the session wants it written up as a fic, the way they would request one on AO3. Read the whole transcript and fill in the request for them as the calm, grounding scene it was (do not add hypnosis or trance framing unless the transcript itself has it)."
         : "You turn a chat, roleplay or hypnosis session into a request for a fanfic that retells its story as prose. The person who had the chat wants it written up as a fic, the way they would request one on AO3. Read the whole chat and fill in the request for them. A hypnosis session (a character guiding the user's character into trance, in parts) is retold as the scene it was: the two of them, what the guide said and did to them, and how it felt.";
+  const povGuidance =
+    sourceMode === "trance"
+      ? `  "pov": one of ${FANFIC_POVS.map((value) => `"${value}"`).join(", ")}; prefer "second" for scripts and hypnosis sessions unless the transcript clearly uses another point of view,`
+      : `  "pov": one of ${FANFIC_POVS.map((value) => `"${value}"`).join(", ")}, the one this story reads best in,`;
   return [
     intro,
     "",
@@ -89,7 +93,7 @@ function rulesForSource(scriptStyle?: string): string {
     '  "tags": up to 10 tropes and tags, as on AO3,',
     `  "setting": one of ${FANFIC_SETTINGS.map((value) => `"${value}"`).join(", ")} relative to the fandom ("canon" for Original Work),`,
     '  "settingNotes": only when the setting isn\'t "canon": what is different from canon, else "",',
-    `  "pov": one of ${FANFIC_POVS.map((value) => `"${value}"`).join(", ")}, the one this story reads best in,`,
+    povGuidance,
     '  "povCharacter": whose point of view, when it is one character\'s,',
     `  "chapterCount": 1 for a short chat, more when it has distinct stages, at most ${MAX_CHAPTERS},`,
     '  "prompt": the story to write',
@@ -105,6 +109,7 @@ function buildMessages(input: {
   characters: string[];
   persona: string;
   summary: string;
+  sourceMode?: string;
   scriptStyle?: string;
   transcript: { text: string; left: number };
 }): LlmMessage[] {
@@ -117,7 +122,7 @@ function buildMessages(input: {
     "Write the request now.",
   ];
   return [
-    { role: "system", content: rulesForSource(input.scriptStyle) },
+    { role: "system", content: rulesForSource(input.scriptStyle, input.sourceMode) },
     { role: "user", content: parts.filter(Boolean).join("\n\n") },
   ];
 }
@@ -127,10 +132,18 @@ function stringList(value: unknown): string[] {
 }
 
 /** The drafted request: the model's picks, the app's defaults for the rest. Adults are never confirmed for the requester. */
-function parseDraft(raw: string): FanficRequest {
+function parseDraft(raw: string, options: { sourceMode?: string; personaName?: string } = {}): FanficRequest {
   const reply = parseFanficJsonReply(raw);
   if (!reply || !readString(reply.prompt).trim()) throw new FanficReplyParseError("The draft has no story prompt.");
   const chapters = Number(reply.chapterCount);
+  const rawPov = readString(reply.pov).trim();
+  const rawPovCharacter = readString(reply.povCharacter).trim();
+  const tranceDefaultsToSecond =
+    options.sourceMode === "trance" &&
+    (!rawPov ||
+      (rawPov === "third_limited" &&
+        (!rawPovCharacter ||
+          (!!options.personaName && rawPovCharacter.toLowerCase() === options.personaName.toLowerCase()))));
   const request = normalizeFanficRequest({
     ...defaultFanficRequest(),
     fandom: readString(reply.fandom),
@@ -141,8 +154,8 @@ function parseDraft(raw: string): FanficRequest {
     tags: stringList(reply.tags).slice(0, 10),
     setting: readString(reply.setting),
     settingNotes: readString(reply.settingNotes),
-    pov: readString(reply.pov),
-    povCharacter: readString(reply.povCharacter),
+    pov: tranceDefaultsToSecond ? "second" : rawPov,
+    povCharacter: tranceDefaultsToSecond ? "" : rawPovCharacter,
     chapterCount: Number.isFinite(chapters) ? Math.min(MAX_CHAPTERS, Math.max(1, Math.round(chapters))) : undefined,
     prompt: readString(reply.prompt),
     adultsConfirmed: false,
@@ -217,6 +230,7 @@ export async function startFanficFromChat(
     characters: characters.map((character) => profile(character.name, character.description)),
     persona: profile(personaName, persona?.description ?? ""),
     summary: readString(metadata.summary),
+    sourceMode: mode,
     scriptStyle,
   };
   const budget = fanficCallBudget(effectiveMaxContext(connection.row, {}), {
@@ -233,7 +247,7 @@ export async function startFanficFromChat(
       messages: buildMessages({ ...frame, transcript: fitTranscript(lines, budget.proseChars) }),
       maxTokens: budget.replyTokens,
     },
-    parseDraft,
+    (raw) => parseDraft(raw, { sourceMode: mode, personaName: persona?.name.trim() || undefined }),
     options.signal,
   );
   if (options.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
@@ -245,7 +259,7 @@ export async function startFanficFromChat(
     characterIds: Array.isArray(chat.characterIds) ? chat.characterIds : [],
     groupId: null,
     folderId: null,
-    personaId: readString(chat.personaId).trim() || null,
+    personaId: readString(chat.personaId).trim() || persona?.id || null,
     promptPresetId: null,
     connectionId: connection.id,
     connectedChatId: null,
