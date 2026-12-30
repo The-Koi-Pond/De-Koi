@@ -118,3 +118,7 @@ This specification defines the exact behavioral, parsing, security, and type con
 26. **`generation-core/regex/regex-application.ts`**:
     - Export `RegexMessageLike`, `applyRegexScriptsToPromptMessages(messages, scripts, options?)`.
     - Only mutates messages where `contextKind === "history"`; checks `enabled`, `regexScriptSurfaces(..., characterScoped).prompt`, target character IDs, placement (`user_input` / `ai_output`), depth (`totalMessages - 1 - index`) against `minDepth`/`maxDepth`, updates or drops `contextSegments` when content changes.
+
+## Type Signature Alignment (`tracker-state-text.ts`)
+
+- `coerceTrackerStateTextFields(fields: Partial<Record<TrackerStateTextField, unknown>>): Partial<Record<TrackerStateTextField, string | null>>` — parameter MUST be `Partial<Record<TrackerStateTextField, unknown>>` (NOT `Record<string, unknown>`) so interfaces without index signatures such as `TrackerState` can be passed directly.

@@ -82,7 +82,7 @@ function coerceValueToText(value: unknown, seen: WeakSet<object>): string | null
 }
 
 export function coerceTrackerStateTextFields(
-  fields: Record<string, unknown>,
+  fields: Partial<Record<TrackerStateTextField, unknown>>,
 ): Partial<Record<TrackerStateTextField, string | null>> {
   const result: Partial<Record<TrackerStateTextField, string | null>> = {};
 
