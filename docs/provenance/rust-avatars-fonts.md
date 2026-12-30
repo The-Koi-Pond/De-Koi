@@ -30,10 +30,12 @@ This specification defines the exact public and `pub(crate)` behavioral, securit
 #### 1. `src-tauri/src/commands/storage/avatars.rs`
 
 Constants:
+
 - `AVATAR_THUMBNAIL_SIZES: &[u32] = &[64, 96, 128, 256]`
 - `MAX_INLINE_AVATAR_THUMBNAIL_BYTES: usize = 20 * 1024 * 1024`
 
 `pub(crate)` exports:
+
 - `pub(crate) fn update_character_avatar(state: &AppState, collection: &str, id: &str, body: Value) -> AppResult<Value>`:
   - Loads existing record via `shared::get_required(state, collection, id)?`.
   - Persists avatar via `persist_avatar_image_upload(state, &format!("avatars/{}", safe_filename(collection)), id, &body, "avatar")?`.
@@ -71,12 +73,14 @@ Constants:
 #### 2. `src-tauri/src/commands/storage/fonts.rs`
 
 Constants & statics:
+
 - `FONT_EXTS: &[&str] = &["ttf", "otf", "woff", "woff2"]`
 - `MAX_FONT_BYTES: usize = 10 * 1024 * 1024`
 - `GOOGLE_FONTS_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"`
 - Per-family in-flight download lock (`DOWNLOADING_GOOGLE_FONTS`) + metadata serialization lock (`GOOGLE_FONT_METADATA_LOCK`).
 
 `pub(crate)` exports:
+
 - `pub(crate) async fn fonts_call(state: &AppState, method: &str, rest: &[&str], body: Value) -> AppResult<Value>`:
   - `("GET", [])` -> list installed fonts from `data_dir/fonts` joined with `font-metadata.json`, hiding shadowed single legacy Google font files when sharded Google files exist for the same family, sorted by `family` ascending. Item JSON: `{ filename, family, url: "tauri-api:/fonts/file/{percent_encode_component(filename)}", absolutePath, weight, style, unicodeRange }`. Display name strips style/weight tokens (`regular`, `bold`, `italic`, `light`, `medium`, `semibold`, `black`, `thin`) and replaces `-`/`_` with spaces; infers weight (`thin`->100, `light`->300, `medium`->500, `semibold`->600, `bold`->700, `black`->900, else 400) and style (`italic` else `normal`).
   - `("GET", ["file", filename])` -> reads validated font file via `font_file_path`, returns `{ base64, contentType ("font/ttf"|"font/otf"|"font/woff"|"font/woff2"), filename }`.
@@ -99,6 +103,7 @@ Constants & statics:
 #### 3. `src-tauri/src/commands/storage/commands/media.rs`
 
 All 52 `#[tauri::command]` wrapper functions delegating directly to storage submodules (preserving exact function names, `async` qualifiers, and snake_case parameter names):
+
 - Sprites: `sprite_capabilities_command(state)`, `sprite_cleanup_status_command(state)`, `async sprite_generate_sheet_preview(state, body)`, `async sprite_generate_sheet(state, body)`, `sprite_cleanup(state, body)`, `sprite_list(state, character_id, owner_type)`, `sprite_export(state, character_id, owner_type, body)`, `sprite_upload(state, character_id, owner_type, body)`, `sprite_upload_bulk(state, character_id, owner_type, body)`, `sprite_delete(state, character_id, owner_type, expression)`, `sprite_cleanup_saved(state, character_id, owner_type, body)`, `sprite_cleanup_restore(state, character_id, owner_type, body)`.
 - Images & Gallery: `avatar_generation_preview_command(state, body)`, `async avatar_generation_command(state, body)`, `async image_generate(state, body)`, `character_gallery_upload(state, character_id, body)`, `persona_gallery_upload(state, persona_id, body)`, `global_gallery_upload(state, folder_id, body)`, `chat_gallery_upload(state, chat_id, body)`, `gallery_file_path(state, filename)`.
 - Connections & Auth: `async connection_test(state, id)`, `async connection_test_message(state, id)`, `async connection_test_image(state, id)`, `async connection_models(state, id)`, `async connection_diagnose_claude_subscription(state, id)`, `async connection_openrouter_login_start(state, id)` (`LoginMode::Callback`), `connection_openrouter_login_status(login_id)`, `async connection_openrouter_login_finish(state, login_id, code)`, `google_ai_plan_auth_status(state)`, `async google_ai_plan_login_start(state)` (`LoginMode::Callback`), `google_ai_plan_login_status(login_id)`, `async google_ai_plan_login_finish(state, login_id, code)`, `async google_ai_plan_disconnect(state)`, `connection_save_default_parameters(state, id, params)`.
@@ -108,6 +113,7 @@ All 52 `#[tauri::command]` wrapper functions delegating directly to storage subm
 #### 4. `src-tauri/src/commands/storage/commands/assets.rs`
 
 All 16 `#[tauri::command]` wrapper functions preserving exact names, `async` qualifiers, and snake_case parameter names:
+
 - Backgrounds: `backgrounds_list(state)`, `backgrounds_tags(state)`, `background_upload(state, body)`, `background_delete(state, filename)`, `background_tags_update(state, filename, tags: Vec<String>)`, `background_rename(state, filename, name)`.
 - Fonts: `async fonts_list(state)`, `async fonts_google_download(state, family)`, `async fonts_upload(state, body)`, `async fonts_open_folder(state)`.
 - Managed Paths: `background_file_path(state, filename)`, `lorebook_image_file_path(state, filename)`, `managed_asset_thumbnail_file_path(state, kind, path, size)`.
