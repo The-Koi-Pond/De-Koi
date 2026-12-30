@@ -1,72 +1,36 @@
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// Panel: Settings (polished)
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-import {
-  APP_LANGUAGE_OPTIONS,
-  IMAGE_DIMENSION_MAX,
-  IMAGE_DIMENSION_MIN,
-  TRACKER_DATA_PANEL_SECTIONS,
-  TRACKER_PANEL_SIZE_PROFILES,
-  getTrackerPanelWidthForProfile,
-  useUIStore,
-  type QuoteFormat,
-  type RoleplayAvatarStyle,
-  type TrackerDataPanelSection,
-  type TrackerPanelSizeProfile,
-  type TrackerTemperatureUnit,
-  type TrackerThoughtBubbleDisplay,
-  type VisualTheme,
-} from "../../../../../shared/stores/ui.store";
-import { cn } from "../../../../../shared/lib/utils";
-import { useSetupJourneyStore } from "../../../../../shared/stores/setup-journey.store";
-import { restoreSetupJourneyFocus } from "../../../onboarding/shell";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
-import { forceRefreshSpa } from "../../../../../shared/lib/browser-runtime";
-import { TEMPERATURE_UNITS } from "../../../../../shared/lib/temperature-units";
-import { QUOTE_FORMATS } from "../../../../../shared/lib/dialogue-quotes";
-import {
-  buildImportedExtensionInput,
-  extensionHasRunnableJavaScript,
-} from "../../../../../shared/lib/extension-import";
-import {
-  useExtensions,
-  useCreateExtension,
-  useDeleteExtension,
-  useExtensionRetainedData,
-  usePurgeRetainedExtensionData,
-  useReconnectExtensionData,
-  useUpdateExtension,
-} from "../../hooks/use-extensions";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../../shared/hooks/use-mutation";
-import { openExternalUrl } from "../../../../../shared/api/external-link-api";
-import { importApi } from "../../../../../shared/api/import-api";
-import { CHARACTER_IMPORT_SIZE_ERROR, MAX_CHARACTER_IMPORT_UPLOAD_BYTES } from "../../../../../shared/api/file-payload";
 import {
-  canOpenUpdateRelease,
-  formatUpdateIdentity,
-  openUpdateRelease,
-  updatesApi,
-  type UpdateCheckResponse,
-} from "../../../../../shared/api/updates-api";
-import { backgroundsApi, fontsApi } from "../../../../../shared/api/settings-assets-api";
-import { storageApi } from "../../../../../shared/api/storage-api";
-import { saveTextFileToUserSelectedLocation } from "../../../../../shared/api/file-save-api";
-import { chatBackgroundMetadataToUrl, chatBackgroundUrlToMetadata } from "../../../../../shared/lib/backgrounds";
-import {
-  backgroundFileUrlFromPath,
-  displayableAssetSrc,
-  resolveManagedAssetThumbnailFileUrl,
-  resolveManagedLocalAssetUrl,
-  userBackgroundUrl,
-} from "../../../../../shared/api/local-file-api";
-import {
-  checkRemoteRuntimeHealth,
-  readAdminSecretStorage,
-  writeAdminSecretStorage,
-} from "../../../../../shared/api/remote-runtime";
-import React, { useRef, useState, useCallback, useEffect } from "react";
+  AlertTriangle,
+  Check,
+  Code2,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Image as ImageIcon,
+  KeyRound,
+  Loader2,
+  Palette,
+  Pencil,
+  Plus,
+  Power,
+  Puzzle,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Shield,
+  Sparkles,
+  Trash2,
+  Type,
+  Upload,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
+import { isInjectableExtensionCss, isInjectableThemeCss } from "../../../../../engine/contracts/customization-content";
+import { extensionCompatibilityStatus } from "../../../../../engine/contracts/extension-compatibility";
+import type { InstalledExtension } from "../../../../../engine/contracts/types/extension";
+import type { Theme } from "../../../../../engine/contracts/types/theme";
 import {
   findImageStyleProfile,
   normalizeImageStyleProfileSettings,
@@ -75,19 +39,69 @@ import {
   type ImagePromptMode,
   type ImageStyleProfile,
 } from "../../../../../engine/generation/image-style-profiles";
-import type { Theme } from "../../../../../engine/contracts/types/theme";
-import { useCreateTheme, useDeleteTheme, useSetActiveTheme, useThemes, useUpdateTheme } from "../../hooks/use-themes";
-import { ThemePreview } from "./ThemePreview";
-import { ExtensionRemovalDialog } from "./ExtensionRemovalDialog";
-import { ExtensionActivationDialog } from "./ExtensionActivationDialog";
-import { useExtensionDeviceActivation } from "../../hooks/use-extension-device-activation";
+import { currentRuntimeConsentScope } from "../../../../../shared/api/customization-api";
+import { openExternalUrl } from "../../../../../shared/api/external-link-api";
+import { saveTextFileToUserSelectedLocation } from "../../../../../shared/api/file-save-api";
+import { importApi } from "../../../../../shared/api/import-api";
+import {
+  checkRemoteRuntimeHealth,
+  readAdminSecretStorage,
+  writeAdminSecretStorage,
+} from "../../../../../shared/api/remote-runtime";
+import { fontsApi } from "../../../../../shared/api/settings-assets-api";
+import { storageApi } from "../../../../../shared/api/storage-api";
+import {
+  canOpenUpdateRelease,
+  formatUpdateIdentity,
+  openUpdateRelease,
+  updatesApi,
+  type UpdateCheckResponse,
+} from "../../../../../shared/api/updates-api";
+import { DraftNumberInput } from "../../../../../shared/components/ui/DraftNumberInput";
+import { HelpTooltip } from "../../../../../shared/components/ui/HelpTooltip";
+import { useMutation } from "../../../../../shared/hooks/use-mutation";
+import { chatBackgroundUrlToMetadata } from "../../../../../shared/lib/backgrounds";
+import { forceRefreshSpa } from "../../../../../shared/lib/browser-runtime";
+import { QUOTE_FORMATS, type QuoteFormat } from "../../../../../shared/lib/dialogue-quotes";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import {
   extensionConsentFingerprint,
   extensionDeviceConsentStore,
 } from "../../../../../shared/lib/extension-device-consent";
-import { currentRuntimeConsentScope } from "../../../../../shared/api/customization-api";
-import { extensionCompatibilityStatus } from "../../../../../engine/contracts/extension-compatibility";
-import { isInjectableExtensionCss, isInjectableThemeCss } from "../../../../../engine/contracts/customization-content";
+import {
+  buildImportedExtensionInput,
+  extensionHasRunnableJavaScript,
+} from "../../../../../shared/lib/extension-import";
+import { cn } from "../../../../../shared/lib/utils";
+import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { useSetupJourneyStore } from "../../../../../shared/stores/setup-journey.store";
+import {
+  APP_LANGUAGE_OPTIONS,
+  IMAGE_DIMENSION_MAX,
+  IMAGE_DIMENSION_MIN,
+  useUIStore,
+  type AppLanguage,
+  type FontSize,
+  type ImagePromptFormat,
+  type RoleplayAvatarStyle,
+  type VisualTheme,
+} from "../../../../../shared/stores/ui.store";
+import { offerCardLintReview } from "../../../../catalog/characters";
+import { chatKeys, useUpdateChatMetadata } from "../../../../catalog/chats/index";
+import { TrackerCardColorSettings } from "../../../../runtime/tracker/shell";
+import { restoreSetupJourneyFocus } from "../../../onboarding/shell";
+import { useExtensionDeviceActivation } from "../../hooks/use-extension-device-activation";
+import {
+  useCreateExtension,
+  useDeleteExtension,
+  useExtensionRetainedData,
+  useExtensions,
+  usePurgeRetainedExtensionData,
+  useReconnectExtensionData,
+  useUpdateExtension,
+} from "../../hooks/use-extensions";
+import { useCreateTheme, useDeleteTheme, useSetActiveTheme, useThemes, useUpdateTheme } from "../../hooks/use-themes";
+import { fontManagementMode } from "../../lib/font-settings-actions";
 import {
   initialRemoteRuntimeHealth,
   remoteRuntimeHealthDotTone,
@@ -99,558 +113,159 @@ import {
   findImportedThemeDuplicate,
   parseThemeImportText,
 } from "../../lib/theme-settings-actions";
-import { fontManagementMode } from "../../lib/font-settings-actions";
-import {
-  ArrowDown,
-  ArrowUp,
-  Upload,
-  X,
-  Image,
-  Trash2,
-  Check,
-  ChevronDown,
-  Loader2,
-  Palette,
-  Puzzle,
-  CloudRain,
-  FileCode2,
-  Power,
-  PowerOff,
-  Paintbrush,
-  Tag,
-  Pencil,
-  Code,
-  Plus,
-  Save,
-  Eye,
-  EyeOff,
-  Download,
-  Dock,
-  FolderOpen,
-  MessageCircle,
-  RefreshCw,
-  RotateCcw,
-} from "lucide-react";
-import { useUpdateChatMetadata } from "../../../../catalog/chats";
-import { useChatStore } from "../../../../../shared/stores/chat.store";
-import { chatKeys } from "../../../../catalog/chats";
-import { offerCardLintReview } from "../../../../catalog/characters/index";
-import { HelpTooltip } from "../../../../../shared/components/ui/HelpTooltip";
-import { TrackerPanelIcon } from "../../../../../shared/components/ui/TrackerPanelIcon";
-import { TrackerSizeTierIcon } from "../../../../../shared/components/ui/TrackerSizeTierIcon";
-import { ImageUploadDropzone } from "../../../../../shared/components/ui/ImageUploadDropzone";
-import { ConversationSoundSetting, ToggleSetting } from "./SettingControls";
-import { PromptOverridesEditor } from "./PromptOverridesEditor";
-import { RoleplaySceneSoundSettings } from "./RoleplaySceneSoundSettings";
+import { ProfileImportSection } from "../ProfileImportSection";
+import { BackgroundPicker } from "./BackgroundPicker";
 import { ChatBehaviorSettings } from "./ChatBehaviorSettings";
 import { ChatPresentationSettings } from "./ChatPresentationSettings";
-import { DraftNumberInput } from "../../../../../shared/components/ui/DraftNumberInput";
-import { TrackerCardColorSettings } from "../../../../runtime/tracker/shell";
-import { inspectCharacterFilesForEmbeddedLorebooks } from "../../../../../shared/lib/character-import";
-import { ProfileImportSection } from "../ProfileImportSection";
-import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
+import { ExtensionActivationDialog } from "./ExtensionActivationDialog";
+import { ExtensionRemovalDialog } from "./ExtensionRemovalDialog";
+import { ImportButton } from "./ImportButton";
+import { PromptOverridesEditor } from "./PromptOverridesEditor";
+import { RoleplaySceneSoundSettings } from "./RoleplaySceneSoundSettings";
+import { ConversationSoundSetting, ToggleSetting } from "./SettingControls";
+import { ThemePreview } from "./ThemePreview";
+import { TrackerPanelAppearanceDrawer } from "./TrackerPanelAppearanceDrawer";
 
 type CustomFontFace = {
   filename: string;
   family: string;
-  url: string;
+  url?: string;
+  absolutePath?: string;
   weight?: string;
   style?: string;
-  unicodeRange?: string;
+  unicodeRange?: string | null;
 };
 
-const ROLEPLAY_AVATAR_STYLE_OPTIONS: Array<{ id: RoleplayAvatarStyle; label: string; desc: string }> = [
-  {
-    id: "none",
-    label: "None",
-    desc: "Hide roleplay message avatars for the cleanest reading layout.",
-  },
-  {
-    id: "circles",
-    label: "Small Circles",
-    desc: "Compact portrait bubbles beside each roleplay message.",
-  },
-  {
-    id: "rectangles",
-    label: "Small Rectangles",
-    desc: "Compact side portraits with a taller frame for less top-edge cutoff.",
-  },
-  {
-    id: "panel",
-    label: "Glued Side Panel",
-    desc: "A taller portrait strip fused into the message bubble.",
-  },
-];
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
-const QUOTE_FORMAT_OPTION_COPY = {
+const QUOTE_FORMAT_META: Record<QuoteFormat, { label: string; sample: string }> = {
   straight: { label: "Straight", sample: '"Hello", it\'s me.' },
-  typographic: { label: "Typographic", sample: "\u201cHello,\u201d it\u2019s me." },
-} satisfies Record<QuoteFormat, { label: string; sample: string }>;
-
-const QUOTE_FORMAT_OPTIONS: Array<{ id: QuoteFormat; label: string; sample: string }> = QUOTE_FORMATS.map((id) => ({
-  id,
-  ...QUOTE_FORMAT_OPTION_COPY[id],
-}));
-
-const IMAGE_PROMPT_KIND_OPTIONS: Array<{ id: ImagePromptKind; label: string }> = [
-  { id: "portrait", label: "Portrait" },
-  { id: "selfie", label: "Selfie" },
-  { id: "background", label: "Background" },
-  { id: "illustration", label: "Illustration" },
-  { id: "sprite", label: "Sprite" },
-  { id: "avatar", label: "Avatar" },
-];
-
-const IMAGE_PROMPT_MODE_OPTIONS: Array<{ id: ImagePromptMode; label: string }> = [
-  { id: "natural", label: "Natural" },
-  { id: "tagged", label: "Tagged" },
-  { id: "danbooru", label: "Danbooru" },
-  { id: "hybrid", label: "Hybrid" },
-];
-
-const IMAGE_PROMPT_DEDUPE_OPTIONS: Array<{ id: ImagePromptDedupeStrength; label: string }> = [
-  { id: "light", label: "Light" },
-  { id: "normal", label: "Normal" },
-  { id: "strict", label: "Strict" },
-];
-
-const TRACKER_PANEL_SIZE_PROFILE_COPY: Record<TrackerPanelSizeProfile, { label: string; desc: string }> = {
-  compact: { label: "Compact", desc: `${getTrackerPanelWidthForProfile("compact")} px` },
-  standard: { label: "Standard", desc: `${getTrackerPanelWidthForProfile("standard")} px` },
-  expanded: { label: "Expanded", desc: `${getTrackerPanelWidthForProfile("expanded")} px` },
+  typographic: { label: "Typographic", sample: "“Hello,” it’s me." },
 };
 
-const TRACKER_PANEL_SIZE_PROFILE_OPTIONS = TRACKER_PANEL_SIZE_PROFILES.map((id) => ({
-  id,
-  ...TRACKER_PANEL_SIZE_PROFILE_COPY[id],
-}));
-
-const TRACKER_TEMPERATURE_UNIT_OPTIONS: Array<{
-  id: TrackerTemperatureUnit;
-  label: string;
-  name: string;
-}> = TEMPERATURE_UNITS.map((id) => ({
-  id,
-  label: id === "celsius" ? "Â°C" : "Â°F",
-  name: id === "celsius" ? "Celsius" : "Fahrenheit",
-}));
-
-function getTrackerTemperatureUnitOption(unit: TrackerTemperatureUnit) {
-  return TRACKER_TEMPERATURE_UNIT_OPTIONS.find((option) => option.id === unit) ?? TRACKER_TEMPERATURE_UNIT_OPTIONS[0]!;
-}
-
-function getNextTrackerTemperatureUnit(unit: TrackerTemperatureUnit): TrackerTemperatureUnit {
-  const currentIndex = TRACKER_TEMPERATURE_UNIT_OPTIONS.findIndex((option) => option.id === unit);
-  return (
-    TRACKER_TEMPERATURE_UNIT_OPTIONS[(currentIndex + 1) % TRACKER_TEMPERATURE_UNIT_OPTIONS.length]?.id ?? "celsius"
-  );
-}
-
-const TRACKER_THOUGHT_BUBBLE_DISPLAY_OPTIONS: Array<{
-  id: TrackerThoughtBubbleDisplay;
-  label: string;
-  desc: string;
-}> = [
-  { id: "inline", label: "Docked", desc: "Inside the card" },
-  { id: "floating", label: "Floating", desc: "Opens beside the card" },
+const IMAGE_PROMPT_MODE_OPTIONS: Array<{ value: ImagePromptMode; label: string }> = [
+  { value: "natural", label: "Natural" },
+  { value: "tagged", label: "Tagged" },
+  { value: "danbooru", label: "Danbooru" },
+  { value: "hybrid", label: "Hybrid" },
 ];
 
-const TRACKER_PANEL_CARD_OPTIONS: Record<TrackerDataPanelSection, { label: string; desc: string }> = {
-  world: {
-    label: "World State",
-    desc: "Date, time, location, weather, and temperature.",
-  },
-  persona: {
-    label: "Persona",
-    desc: "Persona status, stats, portrait, and inventory.",
-  },
-  characters: {
-    label: "Characters",
-    desc: "Present character cards, stats, portraits, and thoughts.",
-  },
-  quests: {
-    label: "Quests",
-    desc: "Active quest progress and objectives.",
-  },
-  custom: {
-    label: "Custom",
-    desc: "Extra tracker fields from custom tracker agents.",
-  },
-};
+const IMAGE_DEDUPE_OPTIONS: Array<{ value: ImagePromptDedupeStrength; label: string }> = [
+  { value: "light", label: "Light" },
+  { value: "normal", label: "Normal" },
+  { value: "strict", label: "Strict" },
+];
+
+const IMAGE_SUBJECT_TAG_FIELDS: Array<{ kind: ImagePromptKind; label: string }> = [
+  { kind: "portrait", label: "Portrait" },
+  { kind: "selfie", label: "Selfie" },
+  { kind: "background", label: "Background" },
+  { kind: "illustration", label: "Illustration" },
+  { kind: "sprite", label: "Sprite" },
+  { kind: "avatar", label: "Avatar" },
+];
+
+const VISUAL_STYLE_OPTIONS: Array<{ id: VisualTheme; label: string; description: string }> = [
+  { id: "default", label: "Default (De-Koi)", description: "Classic balanced interface" },
+  { id: "pond", label: "Pond (new look)", description: "Left rail with spacious layout" },
+  { id: "sillytavern", label: "SillyTavern", description: "Compact tavern-inspired layout" },
+];
+
+const DISPLAY_SIZE_OPTIONS: Array<{ value: FontSize; label: string }> = [
+  { value: 12, label: "Tiny (12px)" },
+  { value: 14, label: "Small (14px)" },
+  { value: 16, label: "Medium (16px)" },
+  { value: 17, label: "Default (17px)" },
+  { value: 19, label: "Large (19px)" },
+  { value: 22, label: "Huge (22px)" },
+];
+
+const ROLEPLAY_AVATAR_OPTIONS: Array<{ id: RoleplayAvatarStyle; label: string; description: string }> = [
+  { id: "none", label: "None", description: "Text only" },
+  { id: "circles", label: "Circles", description: "Round portrait" },
+  { id: "rectangles", label: "Rectangles", description: "Tall portrait" },
+  { id: "panel", label: "Panel", description: "Side column" },
+];
+
+const DEFAULT_CONVO_GRADIENT = {
+  dark: { from: "#0a0a0e", to: "#1c2133" },
+  light: { from: "#f2eff7", to: "#eae6f0" },
+} as const;
+
+const STARTER_THEME_CSS = `/* Custom De-Koi theme overrides */
+:root {
+  /* --background: #0f172a; */
+  /* --foreground: #f8fafc; */
+  /* --card: #1e293b; */
+  /* --primary: #f472b6; */
+  /* --border: #334155; */
+}
+`;
+
+const THEME_CSS_VARIABLES = [
+  ["--background", "Main app background"],
+  ["--foreground", "Primary text color"],
+  ["--card", "Elevated panel and card surfaces"],
+  ["--primary", "Primary accent and active highlight"],
+  ["--primary-foreground", "Text on primary buttons"],
+  ["--secondary", "Secondary fills and input surfaces"],
+  ["--muted-foreground", "Secondary captions and labels"],
+  ["--accent", "Hover and selection tint"],
+  ["--border", "Dividers and outline borders"],
+  ["--destructive", "Error and danger accents"],
+] as const;
+
+function isHexColor(value: string): boolean {
+  return HEX_COLOR_RE.test(value.trim());
+}
+
+function sanitizeExportFilename(name: string, fallback: string): string {
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || fallback;
+}
 
 function ImageDimensionRow({
   label,
-  help,
   width,
   height,
   onCommit,
 }: {
   label: string;
-  help: string;
   width: number;
   height: number;
-  onCommit: (width: number, height: number) => void;
+  onCommit: (nextWidth: number, nextHeight: number) => void;
 }) {
   return (
-    <div className="grid gap-2 rounded-lg bg-[var(--background)]/55 p-3 ring-1 ring-[var(--border)] sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
-      <div className="min-w-0">
-        <div className="inline-flex items-center gap-1 text-xs font-medium text-[var(--foreground)]">
-          {label}
-          <HelpTooltip text={help} />
-        </div>
-        <div className="mt-1 text-[0.625rem] text-[var(--muted-foreground)]">
-          Pixels, clamped from {IMAGE_DIMENSION_MIN} to {IMAGE_DIMENSION_MAX}.
-        </div>
-      </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 sm:w-40">
+    <div className="grid grid-cols-1 items-center gap-1.5 sm:grid-cols-[7.5rem_minmax(0,1fr)]">
+      <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">{label}</span>
+      <div className="flex min-w-0 items-center gap-1.5">
         <DraftNumberInput
           value={width}
           min={IMAGE_DIMENSION_MIN}
           max={IMAGE_DIMENSION_MAX}
-          onCommit={(nextWidth) => onCommit(nextWidth, height)}
+          selectOnFocus
           aria-label={`${label} width`}
-          className="min-w-0 rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2 py-1 text-xs"
+          onCommit={(nextWidth) => onCommit(nextWidth, height)}
+          className="min-w-0 flex-1 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
         />
-        <span className="text-[0.625rem] text-[var(--muted-foreground)]">x</span>
+        <span className="shrink-0 text-[0.6875rem] text-[var(--muted-foreground)]" aria-hidden="true">
+          ×
+        </span>
         <DraftNumberInput
           value={height}
           min={IMAGE_DIMENSION_MIN}
           max={IMAGE_DIMENSION_MAX}
-          onCommit={(nextHeight) => onCommit(width, nextHeight)}
+          selectOnFocus
           aria-label={`${label} height`}
-          className="min-w-0 rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2 py-1 text-xs"
+          onCommit={(nextHeight) => onCommit(width, nextHeight)}
+          className="min-w-0 flex-1 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
         />
       </div>
     </div>
-  );
-}
-
-function TrackerPanelCardOrderSetting() {
-  const trackerPanelSectionOrder = useUIStore((s) => s.trackerPanelSectionOrder);
-  const setTrackerPanelSectionOrder = useUIStore((s) => s.setTrackerPanelSectionOrder);
-  const orderedSections = [
-    ...trackerPanelSectionOrder.filter((section) => TRACKER_DATA_PANEL_SECTIONS.includes(section)),
-    ...TRACKER_DATA_PANEL_SECTIONS.filter((section) => !trackerPanelSectionOrder.includes(section)),
-  ];
-  const isDefaultOrder = orderedSections.every((section, index) => section === TRACKER_DATA_PANEL_SECTIONS[index]);
-  const [orderOpen, setOrderOpen] = useState(!isDefaultOrder);
-  const orderId = React.useId();
-
-  const moveCard = (section: TrackerDataPanelSection, direction: -1 | 1) => {
-    const index = orderedSections.indexOf(section);
-    const nextIndex = index + direction;
-    if (index < 0 || nextIndex < 0 || nextIndex >= orderedSections.length) return;
-
-    const nextOrder = [...orderedSections];
-    [nextOrder[index], nextOrder[nextIndex]] = [nextOrder[nextIndex]!, nextOrder[index]!];
-    setTrackerPanelSectionOrder(nextOrder);
-  };
-
-  return (
-    <div className="mt-1.5 flex flex-col gap-1.5 rounded-lg bg-[var(--background)]/36 p-1.5 ring-1 ring-[var(--border)]">
-      <div className="flex min-h-5 items-center justify-between gap-2 px-0.5">
-        <button
-          type="button"
-          onClick={() => setOrderOpen((open) => !open)}
-          aria-expanded={orderOpen}
-          aria-controls={orderId}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left text-[0.625rem] font-medium text-[var(--foreground)] transition-colors hover:text-[var(--primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)]"
-        >
-          <ChevronDown
-            size="0.6875rem"
-            className={cn("shrink-0 text-[var(--muted-foreground)] transition-transform", !orderOpen && "-rotate-90")}
-          />
-          <span className="truncate">Card order</span>
-          <span className="shrink-0 rounded-full bg-[var(--secondary)] px-1.5 py-0.5 text-[0.5625rem] font-normal text-[var(--muted-foreground)]">
-            {isDefaultOrder ? "Default" : "Custom"}
-          </span>
-        </button>
-        <HelpTooltip text="Controls the top-to-bottom order of tracker cards when their matching tracker agents are enabled for a chat." />
-        <button
-          type="button"
-          onClick={() => setTrackerPanelSectionOrder([...TRACKER_DATA_PANEL_SECTIONS])}
-          disabled={isDefaultOrder}
-          title="Reset tracker card order"
-          aria-label="Reset tracker card order"
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--secondary)] hover:text-[var(--foreground)] active:scale-95 disabled:cursor-default disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[var(--muted-foreground)]"
-        >
-          <RotateCcw size="0.6875rem" />
-        </button>
-      </div>
-      {orderOpen && (
-        <div id={orderId} className="grid gap-0.5">
-          {orderedSections.map((section, index) => {
-            const option = TRACKER_PANEL_CARD_OPTIONS[section];
-            return (
-              <div
-                key={section}
-                className="grid min-h-7 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5 rounded-sm bg-[var(--secondary)]/42 px-1.5 py-1 ring-1 ring-[var(--border)]/60"
-                title={option.desc}
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-[0.6875rem] font-medium leading-4 text-[var(--foreground)]">
-                    {option.label}
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={() => moveCard(section, -1)}
-                    disabled={index === 0}
-                    title={`Move ${option.label} up`}
-                    aria-label={`Move ${option.label} up`}
-                    className="flex h-5 w-5 items-center justify-center rounded-sm text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--background)] hover:text-[var(--primary)] active:scale-95 disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--muted-foreground)]"
-                  >
-                    <ArrowUp size="0.6875rem" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => moveCard(section, 1)}
-                    disabled={index === orderedSections.length - 1}
-                    title={`Move ${option.label} down`}
-                    aria-label={`Move ${option.label} down`}
-                    className="flex h-5 w-5 items-center justify-center rounded-sm text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--background)] hover:text-[var(--primary)] active:scale-95 disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--muted-foreground)]"
-                  >
-                    <ArrowDown size="0.6875rem" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TrackerPanelAppearanceDrawer({
-  trackerPanelEnabled,
-  setTrackerPanelEnabled,
-  trackerPanelHideHudWidgets,
-  setTrackerPanelHideHudWidgets,
-  trackerPanelUseExpressionSprites,
-  setTrackerPanelUseExpressionSprites,
-  trackerPanelThoughtBubbleDisplay,
-  setTrackerPanelThoughtBubbleDisplay,
-  trackerPanelDockedThoughtsAlwaysVisible,
-  setTrackerPanelDockedThoughtsAlwaysVisible,
-  trackerPanelSizeProfile,
-  setTrackerPanelSizeProfile,
-  trackerTemperatureUnit,
-  setTrackerTemperatureUnit,
-}: {
-  trackerPanelEnabled: boolean;
-  setTrackerPanelEnabled: (enabled: boolean) => void;
-  trackerPanelHideHudWidgets: boolean;
-  setTrackerPanelHideHudWidgets: (hidden: boolean) => void;
-  trackerPanelUseExpressionSprites: boolean;
-  setTrackerPanelUseExpressionSprites: (enabled: boolean) => void;
-  trackerPanelThoughtBubbleDisplay: TrackerThoughtBubbleDisplay;
-  setTrackerPanelThoughtBubbleDisplay: (display: TrackerThoughtBubbleDisplay) => void;
-  trackerPanelDockedThoughtsAlwaysVisible: boolean;
-  setTrackerPanelDockedThoughtsAlwaysVisible: (visible: boolean) => void;
-  trackerPanelSizeProfile: TrackerPanelSizeProfile;
-  setTrackerPanelSizeProfile: (profile: TrackerPanelSizeProfile) => void;
-  trackerTemperatureUnit: TrackerTemperatureUnit;
-  setTrackerTemperatureUnit: (unit: TrackerTemperatureUnit) => void;
-}) {
-  const [drawerOpen, setDrawerOpen] = useState(true);
-  const drawerId = React.useId();
-  const currentTemperatureUnitOption = getTrackerTemperatureUnitOption(trackerTemperatureUnit);
-  const nextTemperatureUnit = getNextTrackerTemperatureUnit(trackerTemperatureUnit);
-  const nextTemperatureUnitOption = getTrackerTemperatureUnitOption(nextTemperatureUnit);
-  const isAlternateTemperatureUnit = trackerTemperatureUnit === TRACKER_TEMPERATURE_UNIT_OPTIONS[1]?.id;
-
-  const toggleTrackerPanel = (event: React.MouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
-    setTrackerPanelEnabled(!trackerPanelEnabled);
-    if (!trackerPanelEnabled) setDrawerOpen(true);
-  };
-
-  return (
-    <section className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--background)]/34 shadow-[inset_0_1px_0_color-mix(in_srgb,var(--foreground)_8%,transparent)]">
-      <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 px-3 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--secondary)]/70 text-[var(--primary)] ring-1 ring-[var(--border)]">
-            <TrackerPanelIcon size="0.9rem" strokeWidth={1.95} />
-          </span>
-          <span className="min-w-0">
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--foreground)]">
-              Tracker Panel
-              <HelpTooltip text="Controls the Roleplay HUD side panel for the fixed tracker board." />
-            </span>
-            <span className="block truncate text-[0.625rem] text-[var(--muted-foreground)]">
-              {trackerPanelEnabled ? "Shown in the Roleplay HUD" : "Hidden from the Roleplay HUD"}
-            </span>
-          </span>
-        </div>
-
-        <button
-          type="button"
-          role="switch"
-          aria-checked={trackerPanelEnabled}
-          aria-label={trackerPanelEnabled ? "Disable Tracker Panel" : "Enable Tracker Panel"}
-          onClick={toggleTrackerPanel}
-          className={cn(
-            "inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 ring-1 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]",
-            trackerPanelEnabled
-              ? "bg-[var(--primary)]/80 ring-[var(--primary)]/45"
-              : "bg-[var(--secondary)] ring-[var(--border)]",
-          )}
-        >
-          <span
-            className={cn(
-              "h-5 w-5 rounded-full bg-[var(--background)] shadow-sm transition-transform",
-              trackerPanelEnabled ? "translate-x-5" : "translate-x-0",
-            )}
-          />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setDrawerOpen((open) => !open)}
-          aria-expanded={drawerOpen}
-          aria-controls={drawerId}
-          aria-label={drawerOpen ? "Collapse Tracker Panel settings" : "Expand Tracker Panel settings"}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-all hover:bg-[var(--secondary)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] active:scale-95"
-        >
-          <ChevronDown
-            size="0.875rem"
-            className={cn("transition-transform duration-200", drawerOpen ? "rotate-180" : "rotate-0")}
-          />
-        </button>
-      </div>
-
-      <fieldset
-        id={drawerId}
-        disabled={!trackerPanelEnabled}
-        hidden={!drawerOpen}
-        aria-hidden={!drawerOpen}
-        className={cn(
-          "border-t border-[var(--border)] px-3 pb-3 pt-2 transition-opacity",
-          trackerPanelEnabled ? "" : "opacity-45",
-          !drawerOpen && "hidden",
-        )}
-      >
-        <ToggleSetting
-          label="Replace tracker HUD icons"
-          checked={trackerPanelHideHudWidgets}
-          onChange={setTrackerPanelHideHudWidgets}
-          help="Hides the old world/player tracker icon strip so the Tracker panel can dock to the edge. The Agents button stays visible."
-        />
-        <ToggleSetting
-          label="Use expression sprites for tracker portraits"
-          checked={trackerPanelUseExpressionSprites}
-          onChange={setTrackerPanelUseExpressionSprites}
-          help="When on, tracker portraits can switch to Expression Engine sprites if that agent is enabled for the chat and the character has matching sprite images."
-        />
-        <div className="mt-2 grid gap-1.5">
-          <span className="inline-flex items-center gap-1 text-[0.6875rem] font-medium">
-            Desktop size
-            <HelpTooltip text="Choose the designed desktop width for the Tracker panel. Compact favors quick scanning, Standard balances density, and Expanded gives character cards more room." />
-          </span>
-          <div className="grid grid-cols-3 gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/45 p-0.5">
-            {TRACKER_PANEL_SIZE_PROFILE_OPTIONS.map((opt) => {
-              const selected = trackerPanelSizeProfile === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setTrackerPanelSizeProfile(opt.id)}
-                  aria-pressed={selected}
-                  title={`${opt.label}: ${getTrackerPanelWidthForProfile(opt.id)}px. ${opt.desc}`}
-                  className={cn(
-                    "flex min-h-8 min-w-0 items-center justify-center rounded-md px-1.5 text-[0.6875rem] transition-all disabled:cursor-not-allowed",
-                    selected
-                      ? "bg-[var(--primary)]/12 text-[var(--foreground)] ring-1 ring-[var(--primary)]/45"
-                      : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
-                  )}
-                >
-                  <span className="inline-flex items-center gap-1 font-semibold">
-                    <span className={cn("inline-flex", selected && "text-[var(--primary)]")}>
-                      <TrackerSizeTierIcon sizeProfile={opt.id} />
-                    </span>
-                    {opt.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div className="mt-2 grid gap-1.5">
-          <span className="inline-flex items-center gap-1 text-[0.6875rem] font-medium">
-            Thought display mode
-            <HelpTooltip text="Choose whether featured character thoughts open inside the tracker card or float beside the portrait. This no longer changes automatically when the panel width changes." />
-          </span>
-          <div className="grid grid-cols-2 gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/45 p-0.5">
-            {TRACKER_THOUGHT_BUBBLE_DISPLAY_OPTIONS.map((opt) => {
-              const selected = trackerPanelThoughtBubbleDisplay === opt.id;
-              const Icon = opt.id === "inline" ? Dock : MessageCircle;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setTrackerPanelThoughtBubbleDisplay(opt.id)}
-                  aria-pressed={selected}
-                  title={opt.desc}
-                  className={cn(
-                    "flex min-h-8 min-w-0 items-center justify-center gap-1.5 rounded-md px-2 text-[0.6875rem] transition-all disabled:cursor-not-allowed",
-                    selected
-                      ? "bg-[var(--primary)]/12 text-[var(--foreground)] ring-1 ring-[var(--primary)]/45"
-                      : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
-                  )}
-                >
-                  <span className="inline-flex items-center gap-1.5 font-semibold">
-                    <Icon size="0.75rem" className={selected ? "text-[var(--primary)]" : ""} />
-                    {opt.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <ToggleSetting
-          label="Always show Docked thoughts"
-          checked={trackerPanelDockedThoughtsAlwaysVisible}
-          onChange={setTrackerPanelDockedThoughtsAlwaysVisible}
-          help="When Thought display mode is Docked, every featured character's thought stays visible inside the tracker card instead of waiting for the per-card thought button."
-        />
-        <div className="mt-2 flex min-h-8 items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1 text-[0.6875rem] font-medium">
-            Temperature unit
-            <HelpTooltip text="Changes Tracker Panel and Roleplay HUD temperature displays without rewriting the saved world-state temperature." />
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={isAlternateTemperatureUnit}
-            aria-label={`Tracker temperature unit: ${currentTemperatureUnitOption.name}`}
-            title={`Showing tracker temperatures as ${currentTemperatureUnitOption.label}. Click for ${nextTemperatureUnitOption.label}.`}
-            onClick={() => setTrackerTemperatureUnit(nextTemperatureUnit)}
-            className="relative grid h-7 w-[4.75rem] shrink-0 grid-cols-2 items-center rounded-full border border-[var(--border)] bg-[var(--secondary)]/55 p-0.5 text-[0.625rem] font-semibold transition-colors hover:bg-[var(--accent)]/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)]"
-          >
-            <span
-              className={cn(
-                "absolute inset-y-0.5 left-0.5 w-[calc(50%-0.125rem)] rounded-full bg-[var(--primary)]/16 ring-1 ring-[var(--primary)]/45 transition-transform",
-                isAlternateTemperatureUnit && "translate-x-full",
-              )}
-            />
-            {TRACKER_TEMPERATURE_UNIT_OPTIONS.map((option) => (
-              <span
-                key={option.id}
-                className={cn(
-                  "relative z-10 text-center transition-colors",
-                  trackerTemperatureUnit === option.id ? "text-[var(--foreground)]" : "text-[var(--muted-foreground)]",
-                )}
-              >
-                {option.label}
-              </span>
-            ))}
-          </button>
-        </div>
-        <TrackerPanelCardOrderSetting />
-      </fieldset>
-    </section>
   );
 }
 
@@ -661,6 +276,29 @@ export function GeneralSettings() {
   const setEnableStreaming = useUIStore((s) => s.setEnableStreaming);
   const streamingSpeed = useUIStore((s) => s.streamingSpeed);
   const setStreamingSpeed = useUIStore((s) => s.setStreamingSpeed);
+  const enterToSendRP = useUIStore((s) => s.enterToSendRP);
+  const setEnterToSendRP = useUIStore((s) => s.setEnterToSendRP);
+  const enterToSendConvo = useUIStore((s) => s.enterToSendConvo);
+  const setEnterToSendConvo = useUIStore((s) => s.setEnterToSendConvo);
+  const confirmBeforeDelete = useUIStore((s) => s.confirmBeforeDelete);
+  const setConfirmBeforeDelete = useUIStore((s) => s.setConfirmBeforeDelete);
+  const messagesPerPage = useUIStore((s) => s.messagesPerPage);
+  const setMessagesPerPage = useUIStore((s) => s.setMessagesPerPage);
+  const quoteFormat = useUIStore((s) => s.quoteFormat);
+  const setQuoteFormat = useUIStore((s) => s.setQuoteFormat);
+  const trimIncompleteModelOutput = useUIStore((s) => s.trimIncompleteModelOutput);
+  const setTrimIncompleteModelOutput = useUIStore((s) => s.setTrimIncompleteModelOutput);
+  const speechToTextEnabled = useUIStore((s) => s.speechToTextEnabled);
+  const setSpeechToTextEnabled = useUIStore((s) => s.setSpeechToTextEnabled);
+  const intuitiveSwipeNavigation = useUIStore((s) => s.intuitiveSwipeNavigation);
+  const setIntuitiveSwipeNavigation = useUIStore((s) => s.setIntuitiveSwipeNavigation);
+  const intuitiveSwipeRerollLatest = useUIStore((s) => s.intuitiveSwipeRerollLatest);
+  const setIntuitiveSwipeRerollLatest = useUIStore((s) => s.setIntuitiveSwipeRerollLatest);
+  const editLastMessageOnArrowUp = useUIStore((s) => s.editLastMessageOnArrowUp);
+  const setEditLastMessageOnArrowUp = useUIStore((s) => s.setEditLastMessageOnArrowUp);
+  const editMessagesOnDoubleClick = useUIStore((s) => s.editMessagesOnDoubleClick);
+  const setEditMessagesOnDoubleClick = useUIStore((s) => s.setEditMessagesOnDoubleClick);
+
   const reviewImagePromptsBeforeSend = useUIStore((s) => s.reviewImagePromptsBeforeSend);
   const setReviewImagePromptsBeforeSend = useUIStore((s) => s.setReviewImagePromptsBeforeSend);
   const imagePromptIncludeAppearances = useUIStore((s) => s.imagePromptIncludeAppearances);
@@ -679,929 +317,1002 @@ export function GeneralSettings() {
   const imageSelfieWidth = useUIStore((s) => s.imageSelfieWidth);
   const imageSelfieHeight = useUIStore((s) => s.imageSelfieHeight);
   const setImageSelfieDimensions = useUIStore((s) => s.setImageSelfieDimensions);
-  const enterToSendRP = useUIStore((s) => s.enterToSendRP);
-  const setEnterToSendRP = useUIStore((s) => s.setEnterToSendRP);
-  const enterToSendConvo = useUIStore((s) => s.enterToSendConvo);
-  const setEnterToSendConvo = useUIStore((s) => s.setEnterToSendConvo);
-  const confirmBeforeDelete = useUIStore((s) => s.confirmBeforeDelete);
-  const setConfirmBeforeDelete = useUIStore((s) => s.setConfirmBeforeDelete);
-  const messagesPerPage = useUIStore((s) => s.messagesPerPage);
-  const setMessagesPerPage = useUIStore((s) => s.setMessagesPerPage);
-  const quoteFormat = useUIStore((s) => s.quoteFormat);
-  const setQuoteFormat = useUIStore((s) => s.setQuoteFormat);
-  const trimIncompleteModelOutput = useUIStore((s) => s.trimIncompleteModelOutput);
-  const setTrimIncompleteModelOutput = useUIStore((s) => s.setTrimIncompleteModelOutput);
-  const speechToTextEnabled = useUIStore((s) => s.speechToTextEnabled);
-  const setSpeechToTextEnabled = useUIStore((s) => s.setSpeechToTextEnabled);
 
-  const intuitiveSwipeNavigation = useUIStore((s) => s.intuitiveSwipeNavigation);
-  const setIntuitiveSwipeNavigation = useUIStore((s) => s.setIntuitiveSwipeNavigation);
-  const intuitiveSwipeRerollLatest = useUIStore((s) => s.intuitiveSwipeRerollLatest);
-  const setIntuitiveSwipeRerollLatest = useUIStore((s) => s.setIntuitiveSwipeRerollLatest);
-  const editLastMessageOnArrowUp = useUIStore((s) => s.editLastMessageOnArrowUp);
-  const setEditLastMessageOnArrowUp = useUIStore((s) => s.setEditLastMessageOnArrowUp);
-  const editMessagesOnDoubleClick = useUIStore((s) => s.editMessagesOnDoubleClick);
-  const setEditMessagesOnDoubleClick = useUIStore((s) => s.setEditMessagesOnDoubleClick);
-  const selectedImageStyleProfile = findImageStyleProfile(imageStyleProfiles, imageStyleProfiles.defaultProfileId);
-  const imageStyleProfileIsCustom = selectedImageStyleProfile.builtIn !== true;
+  const selectedProfile = useMemo(
+    () => findImageStyleProfile(imageStyleProfiles, imageStyleProfiles.defaultProfileId),
+    [imageStyleProfiles],
+  );
+  const isBuiltInProfile = selectedProfile.builtIn === true;
 
-  const updateImageStyleProfile = (patch: Partial<ImageStyleProfile>) => {
-    if (!imageStyleProfileIsCustom) return;
-    setImageStyleProfiles(
-      normalizeImageStyleProfileSettings({
-        ...imageStyleProfiles,
-        profiles: imageStyleProfiles.profiles.map((profile) =>
-          profile.id === selectedImageStyleProfile.id
-            ? {
-                ...profile,
-                ...patch,
-                subjectTags: patch.subjectTags ? { ...profile.subjectTags, ...patch.subjectTags } : profile.subjectTags,
-                rules: patch.rules ? { ...profile.rules, ...patch.rules } : profile.rules,
-              }
-            : profile,
-        ),
-      }),
-    );
+  const updateSelectedProfile = (updater: (profile: ImageStyleProfile) => ImageStyleProfile) => {
+    if (isBuiltInProfile) return;
+    setImageStyleProfiles({
+      ...imageStyleProfiles,
+      profiles: imageStyleProfiles.profiles.map((profile) =>
+        profile.id === selectedProfile.id ? updater(profile) : profile,
+      ),
+    });
   };
 
-  const duplicateImageStyleProfile = () => {
+  const handleDuplicateProfile = () => {
     const id = `custom-${Date.now().toString(36)}`;
-    setImageStyleProfiles(
-      normalizeImageStyleProfileSettings({
-        ...imageStyleProfiles,
-        defaultProfileId: id,
-        profiles: [
-          ...imageStyleProfiles.profiles,
-          {
-            ...selectedImageStyleProfile,
-            id,
-            name: `${selectedImageStyleProfile.name} Custom`,
-            baseStyle: "custom",
-            builtIn: false,
-          },
-        ],
-      }),
-    );
+    const copy: ImageStyleProfile = {
+      ...selectedProfile,
+      id,
+      name: `${selectedProfile.name} Copy`,
+      baseStyle: "custom",
+      builtIn: false,
+      subjectTags: { ...selectedProfile.subjectTags },
+      rules: { ...selectedProfile.rules },
+    };
+    setImageStyleProfiles({
+      defaultProfileId: id,
+      profiles: [...imageStyleProfiles.profiles, copy],
+    });
+    toast.success(`Duplicated "${selectedProfile.name}" as a custom profile.`);
   };
 
-  const resetImageStyleProfiles = () => {
+  const handleResetProfiles = () => {
     setImageStyleProfiles(normalizeImageStyleProfileSettings(null));
+    toast.success("Image style profiles reset to defaults.");
   };
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="text-xs text-[var(--muted-foreground)]">General application settings.</div>
+    <div className="flex min-w-0 flex-col gap-3">
+      <p className="text-xs text-[var(--muted-foreground)]">General application settings.</p>
+
       <ChatBehaviorSettings />
 
-      <label className="flex flex-col gap-1">
-        <span className="inline-flex items-center gap-1 text-xs font-medium">
-          Language
-          <HelpTooltip text="Choose the app language. Only English is available right now, but this setting is persisted so future translation PRs can extend it cleanly." />
-        </span>
-        <select
-          value={language}
-          onChange={(e) => setLanguage(e.target.value as (typeof APP_LANGUAGE_OPTIONS)[number]["id"])}
-          className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
-        >
-          {APP_LANGUAGE_OPTIONS.map((option) => (
-            <option key={option.id} value={option.id}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-        <p className="text-[0.625rem] text-[var(--muted-foreground)]">
-          English is the only bundled language for now. Future translations can add more options here without changing
-          the settings shape.
-        </p>
-      </label>
-
-      <ToggleSetting
-        label="Enable streaming responses"
-        checked={enableStreaming}
-        onChange={setEnableStreaming}
-        help="When on, AI responses appear word-by-word as they're generated. When off, the full response appears at once after completion."
-      />
-
-      {/* Streaming Speed */}
-      <label
-        className={cn(
-          "flex flex-col gap-1.5 rounded-lg p-1 transition-colors",
-          enableStreaming ? "hover:bg-[var(--secondary)]/50" : "opacity-40 pointer-events-none",
-        )}
-      >
-        <div className="flex items-center gap-2">
-          <span className="text-xs">Streaming speed</span>
-          <span className="text-xs tabular-nums text-[var(--muted-foreground)]">{streamingSpeed}</span>
-          <HelpTooltip text="How fast streaming tokens appear on screen. Lower values give a slower typewriter effect so you can read along. Higher values show text almost instantly." />
-        </div>
-        <input
-          type="range"
-          min={1}
-          max={100}
-          step={1}
-          value={streamingSpeed}
-          onChange={(e) => setStreamingSpeed(Number(e.target.value))}
-          className="w-full accent-[var(--primary)]"
-        />
-        <div className="flex justify-between text-[0.625rem] text-[var(--muted-foreground)]">
-          <span>Slow</span>
-          <span>Fast</span>
-        </div>
-      </label>
-
-      {/* Send on Enter â€” inline toggles per mode */}
-      <div className="flex flex-col gap-1.5 rounded-lg p-1 transition-colors hover:bg-[var(--secondary)]/50">
-        <div className="flex items-center gap-2">
-          <span className="text-xs">Send on Enter</span>
-          <HelpTooltip text="Choose which chat modes send on Enter. When off, Enter creates a new line; Ctrl+Enter or Command+Enter still sends." />
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            onClick={() => setEnterToSendRP(!enterToSendRP)}
-            className={cn(
-              "rounded-md px-2 py-1 text-[0.625rem] font-medium transition-all",
-              enterToSendRP
-                ? "bg-[var(--primary)]/15 text-[var(--primary)] ring-1 ring-[var(--primary)]/30"
-                : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:bg-[var(--accent)]",
-            )}
+      <div className="flex min-w-0 flex-col gap-2.5 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--foreground)]">
+            Language
+            <HelpTooltip text="Interface language for De-Koi. Additional translations can be bundled in future updates." />
+          </span>
+          <select
+            value={language}
+            onChange={(event) => setLanguage(event.target.value as AppLanguage)}
+            className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
           >
-            Roleplay
-          </button>
-          <button
-            onClick={() => setEnterToSendConvo(!enterToSendConvo)}
-            className={cn(
-              "rounded-md px-2 py-1 text-[0.625rem] font-medium transition-all",
-              enterToSendConvo
-                ? "bg-[var(--primary)]/15 text-[var(--primary)] ring-1 ring-[var(--primary)]/30"
-                : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:bg-[var(--accent)]",
-            )}
-          >
-            Conversations
-          </button>
-        </div>
-      </div>
+            {APP_LANGUAGE_OPTIONS.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <span className="text-[0.625rem] text-[var(--muted-foreground)]">
+            English is the only bundled language for now.
+          </span>
+        </label>
 
-      <ToggleSetting
-        label="Confirm before deleting"
-        checked={confirmBeforeDelete}
-        onChange={setConfirmBeforeDelete}
-        help="Shows a confirmation dialog before permanently deleting chats, characters, or other items. Recommended to keep on."
-      />
-
-      {/* Messages per page */}
-      <label className="flex items-center gap-2.5 rounded-lg p-1 transition-colors hover:bg-[var(--secondary)]/50">
-        <span className="text-xs">Messages per page</span>
-        <DraftNumberInput
-          value={messagesPerPage}
-          min={1}
-          max={500}
-          onCommit={(nextValue) => setMessagesPerPage(Math.max(1, Math.min(500, nextValue)))}
-          className="w-16 rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2 py-1 text-xs"
-        />
-        <HelpTooltip text="How many messages to load at a time. Click 'Load More' in the chat to see older messages." />
-      </label>
-
-      <div className="flex flex-col gap-1.5 rounded-lg p-1 transition-colors hover:bg-[var(--secondary)]/50">
-        <div className="flex items-center gap-2">
-          <span className="text-xs">Quote style</span>
-          <HelpTooltip text="Choose how straight and smart quotation marks are unified in chat inputs and displayed AI output." />
-        </div>
-        <div className="grid grid-cols-2 gap-1.5">
-          {QUOTE_FORMAT_OPTIONS.map((option) => {
-            const active = quoteFormat === option.id;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setQuoteFormat(option.id)}
-                className={cn(
-                  "flex min-w-0 flex-col items-start gap-0.5 rounded-lg px-2.5 py-2 text-left text-xs transition-all ring-1",
-                  active
-                    ? "bg-[var(--primary)]/15 text-[var(--primary)] ring-[var(--primary)]/35"
-                    : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
-                )}
-              >
-                <span className="font-medium">{option.label}</span>
-                <span className="max-w-full truncate text-[0.625rem] opacity-80">{option.sample}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <ToggleSetting
-        label="Trim incomplete model endings"
-        checked={trimIncompleteModelOutput}
-        onChange={setTrimIncompleteModelOutput}
-        help="When on, De-Koi trims a trailing unfinished sentence from AI responses before saving the message. It leaves complete responses and command-only endings alone."
-      />
-
-      <ToggleSetting
-        label="Speech-to-text microphone"
-        checked={speechToTextEnabled}
-        onChange={setSpeechToTextEnabled}
-        help="When on, chat input bars show a microphone button for browser dictation. Handy still works independently by pasting into the focused input field."
-      />
-
-      <ToggleSetting
-        label="Intuitive swipe navigation"
-        checked={intuitiveSwipeNavigation}
-        onChange={setIntuitiveSwipeNavigation}
-        help="In Conversation and Roleplay modes, use Left/Right Arrow on desktop or horizontal touch swipes on mobile to move between alternate generations on the latest assistant message."
-      />
-
-      <div className={cn("pl-5 transition-opacity", intuitiveSwipeNavigation ? "" : "pointer-events-none opacity-45")}>
         <ToggleSetting
-          label="Reroll past the newest swipe"
-          checked={intuitiveSwipeRerollLatest}
-          onChange={setIntuitiveSwipeRerollLatest}
-          help="When intuitive swipes are enabled, pressing Right Arrow or swiping left on the newest swipe of the latest assistant message creates a new reroll."
+          label="Enable streaming responses"
+          checked={enableStreaming}
+          onChange={setEnableStreaming}
+          help="Display model output incrementally as tokens arrive instead of waiting for the complete reply."
+        />
+
+        <div
+          className={cn(
+            "flex min-w-0 flex-col gap-1 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)] transition-opacity",
+            !enableStreaming && "pointer-events-none opacity-40",
+          )}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[var(--foreground)]">Streaming speed</span>
+            <span className="tabular-nums text-[var(--muted-foreground)]">{streamingSpeed}</span>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={100}
+            step={1}
+            value={streamingSpeed}
+            disabled={!enableStreaming}
+            aria-label="Streaming speed"
+            onChange={(event) => setStreamingSpeed(Number(event.target.value))}
+            className="w-full min-w-0 accent-[var(--primary)]"
+          />
+          <div className="flex items-center justify-between text-[0.625rem] text-[var(--muted-foreground)]">
+            <span>Slow</span>
+            <span>Fast</span>
+          </div>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-1.5 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-medium text-[var(--foreground)]">Send on Enter</span>
+            <HelpTooltip text="Choose which chat modes send when pressing Enter instead of inserting a newline." />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-pressed={enterToSendRP}
+              onClick={() => setEnterToSendRP(!enterToSendRP)}
+              className={cn(
+                "rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+                enterToSendRP
+                  ? "border-[var(--primary)] bg-[var(--primary)]/15 text-[var(--primary)]"
+                  : "border-[var(--border)] bg-[var(--secondary)]/50 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+              )}
+            >
+              Roleplay
+            </button>
+            <button
+              type="button"
+              aria-pressed={enterToSendConvo}
+              onClick={() => setEnterToSendConvo(!enterToSendConvo)}
+              className={cn(
+                "rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+                enterToSendConvo
+                  ? "border-[var(--primary)] bg-[var(--primary)]/15 text-[var(--primary)]"
+                  : "border-[var(--border)] bg-[var(--secondary)]/50 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+              )}
+            >
+              Conversations
+            </button>
+          </div>
+        </div>
+
+        <ToggleSetting
+          label="Confirm before deleting"
+          checked={confirmBeforeDelete}
+          onChange={setConfirmBeforeDelete}
+          help="Ask for confirmation before deleting messages or chats."
+        />
+
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--background)]/45 px-2.5 py-2 ring-1 ring-[var(--border)]">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--foreground)]">
+            Messages per page
+            <HelpTooltip text="How many recent messages load per page in a chat (1–500)." />
+          </span>
+          <DraftNumberInput
+            value={messagesPerPage}
+            min={1}
+            max={500}
+            selectOnFocus
+            aria-label="Messages per page"
+            onCommit={(next) => setMessagesPerPage(Math.max(1, Math.min(500, next)))}
+            className="w-24 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-right text-xs tabular-nums text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+          />
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-1.5 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-medium text-[var(--foreground)]">Quote style</span>
+            <HelpTooltip text="Choose whether dialogue quotes use straight ASCII marks or typographic curly quotes." />
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {QUOTE_FORMATS.map((format) => {
+              const meta = QUOTE_FORMAT_META[format];
+              const selected = quoteFormat === format;
+              return (
+                <button
+                  key={format}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setQuoteFormat(format)}
+                  className={cn(
+                    "flex min-w-0 flex-col items-start gap-0.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                    selected
+                      ? "border-[var(--primary)] bg-[var(--primary)]/12 text-[var(--foreground)]"
+                      : "border-[var(--border)] bg-[var(--secondary)]/45 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                  )}
+                >
+                  <span className="text-xs font-semibold">{meta.label}</span>
+                  <span className="text-[0.6875rem] text-[var(--muted-foreground)]">{meta.sample}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <ToggleSetting
+          label="Trim incomplete model endings"
+          checked={trimIncompleteModelOutput}
+          onChange={setTrimIncompleteModelOutput}
+          help="Trim trailing cut-off fragments back to the last complete sentence when a reply hits the token limit."
+        />
+
+        <ToggleSetting
+          label="Speech-to-text microphone"
+          checked={speechToTextEnabled}
+          onChange={setSpeechToTextEnabled}
+          help="Show a microphone dictation button in the chat composer."
+        />
+
+        <div className="flex flex-col gap-1">
+          <ToggleSetting
+            label="Intuitive swipe navigation"
+            checked={intuitiveSwipeNavigation}
+            onChange={setIntuitiveSwipeNavigation}
+            help="Navigate message swipes with left/right arrows and horizontal touch gestures."
+          />
+          <div className={cn("pl-6 transition-opacity", !intuitiveSwipeNavigation && "opacity-50")}>
+            <ToggleSetting
+              label="Reroll past the newest swipe"
+              checked={intuitiveSwipeRerollLatest}
+              disabled={!intuitiveSwipeNavigation}
+              onChange={setIntuitiveSwipeRerollLatest}
+              help="Swiping past the last variation on the newest reply generates another alternative."
+            />
+          </div>
+        </div>
+
+        <ToggleSetting
+          label="Up Arrow edits last message"
+          checked={editLastMessageOnArrowUp}
+          onChange={setEditLastMessageOnArrowUp}
+          help="Pressing Up Arrow with an empty chat box opens your latest message for editing."
+        />
+
+        <ToggleSetting
+          label="Double-click edits messages"
+          checked={editMessagesOnDoubleClick}
+          onChange={setEditMessagesOnDoubleClick}
+          help="Double-clicking or double-tapping a message opens its inline editor."
         />
       </div>
 
-      <ToggleSetting
-        label="Up Arrow edits last message"
-        checked={editLastMessageOnArrowUp}
-        onChange={setEditLastMessageOnArrowUp}
-        help="In Conversation and Roleplay modes, press Up Arrow while the chat input is empty to open the most recent message in the chat for editing â€” whether it's yours or the AI's."
-      />
-
-      <ToggleSetting
-        label="Double-click edits messages"
-        checked={editMessagesOnDoubleClick}
-        onChange={setEditMessagesOnDoubleClick}
-        help="When on, double-clicking or double-tapping a chat message opens the message editor. Edit buttons and keyboard shortcuts still work when this is off."
-      />
-
-      <div
+      <section
         id="settings-destination-image-settings"
-        className="scroll-mt-4 rounded-xl bg-[var(--secondary)]/50 p-4 ring-1 ring-[var(--border)] transition-shadow duration-700"
+        className="scroll-mt-4 flex min-w-0 flex-col gap-3 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)] transition-shadow duration-700"
       >
-        <div className="mb-3 flex flex-col gap-1">
-          <div className="text-xs font-semibold text-[var(--foreground)]">Image Generation</div>
-          <p className="text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
-            Review generated prompts before they are sent, and set default canvases for generated images.
-          </p>
+        <div className="flex items-center gap-1.5">
+          <ImageIcon size="0.875rem" className="shrink-0 text-[var(--primary)]" />
+          <h3 className="text-xs font-semibold text-[var(--foreground)]">Image Generation</h3>
         </div>
 
-        <div className="flex flex-col gap-2.5">
+        <div className="flex flex-col gap-1">
           <ToggleSetting
             label="Expose image prompts before sending"
             checked={reviewImagePromptsBeforeSend}
             onChange={setReviewImagePromptsBeforeSend}
-            help="Shows generated image prompts for review before sending character or persona avatars, sprites, chat selfies, and Roleplay Illustrator images to the image provider."
+            help="Let you review and edit compiled prompts before calling your image provider."
           />
           <ToggleSetting
             label="Include card appearances"
             checked={imagePromptIncludeAppearances}
             onChange={setImagePromptIncludeAppearances}
-            help="Allows character and persona appearance text to be included when De-Koi asks for image prompts."
+            help="Include character and persona appearance text when generating image prompts."
           />
-          <label className="flex flex-col gap-1.5 rounded-xl bg-[var(--background)]/50 p-3 ring-1 ring-[var(--border)]">
-            <span className="text-xs font-medium text-[var(--foreground)]">Prompt wording</span>
-            <select
-              value={imagePromptFormat}
-              onChange={(event) => setImagePromptFormat(event.target.value === "tags" ? "tags" : "descriptive")}
-              className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)]"
-            >
-              <option value="descriptive">Proper descriptions</option>
-              <option value="tags">Tags</option>
-            </select>
+        </div>
+
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Prompt wording</span>
+          <select
+            value={imagePromptFormat}
+            onChange={(event) => setImagePromptFormat(event.target.value as ImagePromptFormat)}
+            className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+          >
+            <option value="descriptive">Proper descriptions</option>
+            <option value="tags">Tags</option>
+          </select>
+        </label>
+
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--foreground)]">Image style profile</span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleDuplicateProfile}
+                title="Duplicate selected profile"
+                aria-label="Duplicate selected profile"
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--secondary)] px-2 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
+              >
+                <Plus size="0.75rem" />
+                <span>Duplicate</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleResetProfiles}
+                title="Reset image style profiles"
+                aria-label="Reset image style profiles"
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--secondary)] px-2 text-[0.6875rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              >
+                <RotateCcw size="0.75rem" />
+                <span>Reset</span>
+              </button>
+            </div>
+          </div>
+
+          <select
+            aria-label="Image style profile"
+            value={selectedProfile.id}
+            onChange={(event) => setImageStyleProfileId(event.target.value)}
+            className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+          >
+            {imageStyleProfiles.profiles.map((profile) => (
+              <option key={profile.id} value={profile.id}>
+                {profile.name}
+                {profile.builtIn ? " (Built-in)" : ""}
+              </option>
+            ))}
+          </select>
+
+          {isBuiltInProfile && (
+            <p className="text-[0.625rem] text-[var(--muted-foreground)]">
+              Built-in profiles are read-only. Duplicate this profile to customize its tags and rules.
+            </p>
+          )}
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Mode</span>
+              <select
+                value={selectedProfile.promptMode}
+                disabled={isBuiltInProfile}
+                onChange={(event) =>
+                  updateSelectedProfile((profile) => ({
+                    ...profile,
+                    promptMode: event.target.value as ImagePromptMode,
+                  }))
+                }
+                className="w-full min-w-0 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
+              >
+                {IMAGE_PROMPT_MODE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Dedupe</span>
+              <select
+                value={selectedProfile.rules.dedupeStrength}
+                disabled={isBuiltInProfile}
+                onChange={(event) =>
+                  updateSelectedProfile((profile) => ({
+                    ...profile,
+                    rules: {
+                      ...profile.rules,
+                      dedupeStrength: event.target.value as ImagePromptDedupeStrength,
+                    },
+                  }))
+                }
+                className="w-full min-w-0 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
+              >
+                {IMAGE_DEDUPE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Profile name</span>
+            <input
+              type="text"
+              value={selectedProfile.name}
+              disabled={isBuiltInProfile}
+              onChange={(event) =>
+                updateSelectedProfile((profile) => ({
+                  ...profile,
+                  name: event.target.value,
+                }))
+              }
+              className="w-full min-w-0 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
+            />
           </label>
-          <div className="flex flex-col gap-2 rounded-xl bg-[var(--background)]/50 p-3 ring-1 ring-[var(--border)]">
-            <div className="flex items-center justify-between gap-2">
-              <label className="min-w-0 flex-1">
-                <span className="mb-1.5 block text-xs font-medium text-[var(--foreground)]">Image style profile</span>
-                <select
-                  value={imageStyleProfiles.defaultProfileId}
-                  onChange={(event) => setImageStyleProfileId(event.target.value)}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)]"
-                >
-                  {imageStyleProfiles.profiles.map((profile) => (
-                    <option key={profile.id} value={profile.id}>
-                      {profile.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="mt-5 flex shrink-0 gap-1">
-                <button
-                  type="button"
-                  onClick={duplicateImageStyleProfile}
-                  title="Duplicate selected profile"
-                  aria-label="Duplicate selected profile"
-                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:text-[var(--foreground)]"
-                >
-                  <Plus size="0.875rem" />
-                </button>
-                <button
-                  type="button"
-                  onClick={resetImageStyleProfiles}
-                  title="Reset image style profiles"
-                  aria-label="Reset image style profiles"
-                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:text-[var(--foreground)]"
-                >
-                  <RotateCcw size="0.875rem" />
-                </button>
-              </div>
-            </div>
 
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="flex flex-col gap-1">
-                <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Mode</span>
-                <select
-                  value={selectedImageStyleProfile.promptMode}
-                  disabled={!imageStyleProfileIsCustom}
-                  onChange={(event) => updateImageStyleProfile({ promptMode: event.target.value as ImagePromptMode })}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
-                >
-                  {IMAGE_PROMPT_MODE_OPTIONS.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1">
-                <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Dedupe</span>
-                <select
-                  value={selectedImageStyleProfile.rules.dedupeStrength}
-                  disabled={!imageStyleProfileIsCustom}
-                  onChange={(event) =>
-                    updateImageStyleProfile({
-                      rules: {
-                        ...selectedImageStyleProfile.rules,
-                        dedupeStrength: event.target.value as ImagePromptDedupeStrength,
-                      },
-                    })
-                  }
-                  className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
-                >
-                  {IMAGE_PROMPT_DEDUPE_OPTIONS.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Style text</span>
+            <textarea
+              rows={2}
+              value={selectedProfile.styleText}
+              disabled={isBuiltInProfile}
+              onChange={(event) =>
+                updateSelectedProfile((profile) => ({
+                  ...profile,
+                  styleText: event.target.value,
+                }))
+              }
+              className="w-full min-w-0 resize-y rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
+            />
+          </label>
 
-            <label className="flex flex-col gap-1">
-              <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Profile name</span>
-              <input
-                value={selectedImageStyleProfile.name}
-                disabled={!imageStyleProfileIsCustom}
-                onChange={(event) => updateImageStyleProfile({ name: event.target.value })}
-                className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Style text</span>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Positive tags</span>
               <textarea
-                value={selectedImageStyleProfile.styleText}
-                disabled={!imageStyleProfileIsCustom}
-                onChange={(event) => updateImageStyleProfile({ styleText: event.target.value })}
                 rows={2}
-                className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
+                value={selectedProfile.positiveTags}
+                disabled={isBuiltInProfile}
+                onChange={(event) =>
+                  updateSelectedProfile((profile) => ({
+                    ...profile,
+                    positiveTags: event.target.value,
+                  }))
+                }
+                className="w-full min-w-0 resize-y rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
               />
             </label>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="flex flex-col gap-1">
-                <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Positive tags</span>
-                <textarea
-                  value={selectedImageStyleProfile.positiveTags}
-                  disabled={!imageStyleProfileIsCustom}
-                  onChange={(event) => updateImageStyleProfile({ positiveTags: event.target.value })}
-                  rows={2}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
-                />
-              </label>
-              <label className="flex flex-col gap-1">
-                <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Negative tags</span>
-                <textarea
-                  value={selectedImageStyleProfile.negativeTags}
-                  disabled={!imageStyleProfileIsCustom}
-                  onChange={(event) => updateImageStyleProfile({ negativeTags: event.target.value })}
-                  rows={2}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
-                />
-              </label>
-            </div>
-            <div className="grid gap-1.5 sm:grid-cols-2">
-              {IMAGE_PROMPT_KIND_OPTIONS.map((option) => (
-                <label key={option.id} className="flex flex-col gap-1">
-                  <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">
-                    {option.label} tags
-                  </span>
+
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Negative tags</span>
+              <textarea
+                rows={2}
+                value={selectedProfile.negativeTags}
+                disabled={isBuiltInProfile}
+                onChange={(event) =>
+                  updateSelectedProfile((profile) => ({
+                    ...profile,
+                    negativeTags: event.target.value,
+                  }))
+                }
+                className="w-full min-w-0 resize-y rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[0.625rem] font-medium text-[var(--muted-foreground)]">Subject tags</span>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {IMAGE_SUBJECT_TAG_FIELDS.map(({ kind, label }) => (
+                <label key={kind} className="flex min-w-0 flex-col gap-1">
+                  <span className="text-[0.625rem] text-[var(--muted-foreground)]">{label}</span>
                   <input
-                    value={selectedImageStyleProfile.subjectTags[option.id] ?? ""}
-                    disabled={!imageStyleProfileIsCustom}
+                    type="text"
+                    value={selectedProfile.subjectTags[kind] ?? ""}
+                    disabled={isBuiltInProfile}
                     onChange={(event) =>
-                      updateImageStyleProfile({
-                        subjectTags: { [option.id]: event.target.value },
-                      })
+                      updateSelectedProfile((profile) => ({
+                        ...profile,
+                        subjectTags: {
+                          ...profile.subjectTags,
+                          [kind]: event.target.value,
+                        },
+                      }))
                     }
-                    className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)] disabled:opacity-60"
+                    className="w-full min-w-0 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)] disabled:opacity-60"
                   />
                 </label>
               ))}
             </div>
           </div>
+        </div>
 
+        <div className="flex min-w-0 flex-col gap-2 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
+          <span className="text-xs font-semibold text-[var(--foreground)]">Default dimensions (px)</span>
           <ImageDimensionRow
             label="Backgrounds"
-            help="Used for generated chat backgrounds and special scene illustrations."
             width={imageBackgroundWidth}
             height={imageBackgroundHeight}
             onCommit={setImageBackgroundDimensions}
           />
           <ImageDimensionRow
             label="Portraits"
-            help="Used for generated character and NPC portraits."
             width={imagePortraitWidth}
             height={imagePortraitHeight}
             onCommit={setImagePortraitDimensions}
           />
           <ImageDimensionRow
             label="Selfies"
-            help="Default selfie canvas for Roleplay and Conversation image commands when a chat does not override selfie resolution."
             width={imageSelfieWidth}
             height={imageSelfieHeight}
             onCommit={setImageSelfieDimensions}
           />
         </div>
+      </section>
+    </div>
+  );
+}
+
+function RoleplayAvatarMiniPreview({ style }: { style: RoleplayAvatarStyle }) {
+  if (style === "none") {
+    return (
+      <div className="flex h-8 w-12 flex-col justify-center gap-1 rounded border border-[var(--border)]/70 bg-[var(--background)]/70 p-1.5">
+        <span className="h-1 w-7 rounded-full bg-[var(--muted-foreground)]/50" />
+        <span className="h-1 w-5 rounded-full bg-[var(--muted-foreground)]/35" />
       </div>
+    );
+  }
+  if (style === "circles") {
+    return (
+      <div className="flex h-8 w-12 items-center gap-1 rounded border border-[var(--border)]/70 bg-[var(--background)]/70 p-1">
+        <span className="h-4 w-4 shrink-0 rounded-full bg-[var(--primary)]/50 ring-1 ring-[var(--primary)]/60" />
+        <span className="flex flex-1 flex-col gap-1">
+          <span className="h-1 w-full rounded-full bg-[var(--muted-foreground)]/50" />
+          <span className="h-1 w-3/4 rounded-full bg-[var(--muted-foreground)]/35" />
+        </span>
+      </div>
+    );
+  }
+  if (style === "rectangles") {
+    return (
+      <div className="flex h-8 w-12 items-center gap-1 rounded border border-[var(--border)]/70 bg-[var(--background)]/70 p-1">
+        <span className="h-6 w-4 shrink-0 rounded-sm bg-[var(--primary)]/50 ring-1 ring-[var(--primary)]/60" />
+        <span className="flex flex-1 flex-col gap-1">
+          <span className="h-1 w-full rounded-full bg-[var(--muted-foreground)]/50" />
+          <span className="h-1 w-3/4 rounded-full bg-[var(--muted-foreground)]/35" />
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-8 w-12 overflow-hidden rounded border border-[var(--border)]/70 bg-[var(--background)]/70">
+      <span className="h-full w-4 shrink-0 border-r border-[var(--primary)]/60 bg-[var(--primary)]/45" />
+      <span className="flex flex-1 flex-col justify-center gap-1 p-1">
+        <span className="h-1 w-full rounded-full bg-[var(--muted-foreground)]/50" />
+        <span className="h-1 w-3/4 rounded-full bg-[var(--muted-foreground)]/35" />
+      </span>
     </div>
   );
 }
 
 export function AppearanceSettings() {
+  const qc = useQueryClient();
+  const visualTheme = useUIStore((s) => s.visualTheme);
+  const setVisualTheme = useUIStore((s) => s.setVisualTheme);
   const theme = useUIStore((s) => s.theme);
   const setTheme = useUIStore((s) => s.setTheme);
   const followSystemTheme = useUIStore((s) => s.followSystemTheme);
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme);
-  const visualTheme = useUIStore((s) => s.visualTheme);
-  const setVisualTheme = useUIStore((s) => s.setVisualTheme);
-  const chatBackground = useUIStore((s) => s.chatBackground);
-  const setChatBackgroundRaw = useUIStore((s) => s.setChatBackground);
-  const chatBackgroundBlur = useUIStore((s) => s.chatBackgroundBlur);
-  const setChatBackgroundBlur = useUIStore((s) => s.setChatBackgroundBlur);
-  const activeChatId = useChatStore((s) => s.activeChatId);
-  const updateMeta = useUpdateChatMetadata();
-  // Persist background changes to the active chat's metadata immediately so
-  // a clear (or pick) survives chat switches and page reloads. The effect-based
-  // persist in ChatArea covers other sources (agents/scene/slash commands), but
-  // for the Settings UI we wire the mutation directly to the click to remove
-  // any timing ambiguity around clearing.
-  const setChatBackground = useCallback(
-    (url: string | null) => {
-      setChatBackgroundRaw(url);
-      if (!activeChatId) return;
-      updateMeta.mutate({ id: activeChatId, background: chatBackgroundUrlToMetadata(url) });
-    },
-    [setChatBackgroundRaw, activeChatId, updateMeta],
-  );
   const fontFamily = useUIStore((s) => s.fontFamily);
   const setFontFamily = useUIStore((s) => s.setFontFamily);
-  const convoGradient = useUIStore((s) => s.convoGradient);
-  const setConvoGradientField = useUIStore((s) => s.setConvoGradientField);
-  const [activeGradientScheme, setActiveGradientScheme] = useState<"dark" | "light">(theme);
-  const currentGradient = convoGradient[activeGradientScheme];
-  const [draftFrom, setDraftFrom] = useState(currentGradient.from);
-  const [draftTo, setDraftTo] = useState(currentGradient.to);
-
-  // Sync draft inputs when switching between scheme tabs so the text fields
-  // always reflect the stored value for the active scheme.
-  useEffect(() => {
-    setDraftFrom(currentGradient.from);
-    setDraftTo(currentGradient.to);
-  }, [activeGradientScheme, currentGradient.from, currentGradient.to]);
   const fontSize = useUIStore((s) => s.fontSize);
   const setFontSize = useUIStore((s) => s.setFontSize);
   const chatFontSize = useUIStore((s) => s.chatFontSize);
   const setChatFontSize = useUIStore((s) => s.setChatFontSize);
-  const weatherEffects = useUIStore((s) => s.weatherEffects);
-  const setWeatherEffects = useUIStore((s) => s.setWeatherEffects);
+  const chatFontColor = useUIStore((s) => s.chatFontColor);
+  const setChatFontColor = useUIStore((s) => s.setChatFontColor);
+  const chatFontOpacity = useUIStore((s) => s.chatFontOpacity);
+  const setChatFontOpacity = useUIStore((s) => s.setChatFontOpacity);
+  const textStrokeWidth = useUIStore((s) => s.textStrokeWidth);
+  const setTextStrokeWidth = useUIStore((s) => s.setTextStrokeWidth);
+  const textStrokeColor = useUIStore((s) => s.textStrokeColor);
+  const setTextStrokeColor = useUIStore((s) => s.setTextStrokeColor);
+
   const trackerPanelEnabled = useUIStore((s) => s.trackerPanelEnabled);
   const setTrackerPanelEnabled = useUIStore((s) => s.setTrackerPanelEnabled);
   const trackerPanelHideHudWidgets = useUIStore((s) => s.trackerPanelHideHudWidgets);
   const setTrackerPanelHideHudWidgets = useUIStore((s) => s.setTrackerPanelHideHudWidgets);
   const trackerPanelUseExpressionSprites = useUIStore((s) => s.trackerPanelUseExpressionSprites);
   const setTrackerPanelUseExpressionSprites = useUIStore((s) => s.setTrackerPanelUseExpressionSprites);
-  const trackerPanelSizeProfile = useUIStore((s) => s.trackerPanelSizeProfile);
-  const setTrackerPanelSizeProfile = useUIStore((s) => s.setTrackerPanelSizeProfile);
   const trackerPanelThoughtBubbleDisplay = useUIStore((s) => s.trackerPanelThoughtBubbleDisplay);
   const setTrackerPanelThoughtBubbleDisplay = useUIStore((s) => s.setTrackerPanelThoughtBubbleDisplay);
   const trackerPanelDockedThoughtsAlwaysVisible = useUIStore((s) => s.trackerPanelDockedThoughtsAlwaysVisible);
   const setTrackerPanelDockedThoughtsAlwaysVisible = useUIStore((s) => s.setTrackerPanelDockedThoughtsAlwaysVisible);
+  const trackerPanelSizeProfile = useUIStore((s) => s.trackerPanelSizeProfile);
+  const setTrackerPanelSizeProfile = useUIStore((s) => s.setTrackerPanelSizeProfile);
   const trackerTemperatureUnit = useUIStore((s) => s.trackerTemperatureUnit);
   const setTrackerTemperatureUnit = useUIStore((s) => s.setTrackerTemperatureUnit);
 
-  // Text appearance
-  const chatFontColor = useUIStore((s) => s.chatFontColor);
-  const setChatFontColor = useUIStore((s) => s.setChatFontColor);
-  const chatFontOpacity = useUIStore((s) => s.chatFontOpacity);
-  const setChatFontOpacity = useUIStore((s) => s.setChatFontOpacity);
   const roleplayAvatarStyle = useUIStore((s) => s.roleplayAvatarStyle);
   const setRoleplayAvatarStyle = useUIStore((s) => s.setRoleplayAvatarStyle);
   const roleplayAvatarScale = useUIStore((s) => s.roleplayAvatarScale);
   const setRoleplayAvatarScale = useUIStore((s) => s.setRoleplayAvatarScale);
   const roleplaySpriteScale = useUIStore((s) => s.roleplaySpriteScale);
   const setRoleplaySpriteScale = useUIStore((s) => s.setRoleplaySpriteScale);
-  const textStrokeWidth = useUIStore((s) => s.textStrokeWidth);
-  const setTextStrokeWidth = useUIStore((s) => s.setTextStrokeWidth);
-  const textStrokeColor = useUIStore((s) => s.textStrokeColor);
-  const setTextStrokeColor = useUIStore((s) => s.setTextStrokeColor);
-  const [draftChatFontColor, setDraftChatFontColor] = useState(chatFontColor || "#c3c2c2");
-  const [draftStrokeColor, setDraftStrokeColor] = useState(textStrokeColor);
+  const weatherEffects = useUIStore((s) => s.weatherEffects);
+  const setWeatherEffects = useUIStore((s) => s.setWeatherEffects);
 
-  // Custom fonts â€” query is pre-warmed in App.tsx, no fetch here
-  const { data: customFonts } = useQuery<CustomFontFace[]>({
+  const convoGradient = useUIStore((s) => s.convoGradient);
+  const setConvoGradientField = useUIStore((s) => s.setConvoGradientField);
+  const chatBackground = useUIStore((s) => s.chatBackground);
+  const setChatBackgroundRaw = useUIStore((s) => s.setChatBackground);
+  const chatBackgroundBlur = useUIStore((s) => s.chatBackgroundBlur);
+  const setChatBackgroundBlur = useUIStore((s) => s.setChatBackgroundBlur);
+
+  const activeChatId = useChatStore((s) => s.activeChatId);
+  const updateMeta = useUpdateChatMetadata();
+
+  const fontUploadInputRef = useRef<HTMLInputElement>(null);
+  const [googleFontInput, setGoogleFontInput] = useState("");
+  const [chatColorDraft, setChatColorDraft] = useState(chatFontColor || "#c3c2c2");
+  const [activeGradientScheme, setActiveGradientScheme] = useState<"dark" | "light">(() => theme);
+  const currentGradient = convoGradient[activeGradientScheme];
+  const [gradientFromDraft, setGradientFromDraft] = useState(currentGradient.from);
+  const [gradientToDraft, setGradientToDraft] = useState(currentGradient.to);
+
+  useEffect(() => {
+    setChatColorDraft(chatFontColor || "#c3c2c2");
+  }, [chatFontColor]);
+
+  useEffect(() => {
+    setGradientFromDraft(currentGradient.from);
+    setGradientToDraft(currentGradient.to);
+  }, [currentGradient.from, currentGradient.to]);
+
+  const { data: customFonts = [] } = useQuery({
     queryKey: ["custom-fonts"],
     queryFn: () => fontsApi.list<CustomFontFace[]>(),
     staleTime: Infinity,
   });
-  const customFontOptions = React.useMemo(() => {
+
+  const fontFamilies = useMemo(() => {
     const seen = new Set<string>();
-    return (customFonts ?? []).filter((font) => {
-      const family = font.family.trim();
-      if (!family || seen.has(family)) return false;
+    const families: string[] = [];
+    for (const face of customFonts) {
+      const family = face?.family?.trim();
+      if (!family || seen.has(family)) continue;
       seen.add(family);
-      return true;
-    });
+      families.push(family);
+    }
+    return families;
   }, [customFonts]);
 
-  // Google Fonts download
-  const [googleFontName, setGoogleFontName] = useState("");
-  const fontUploadRef = useRef<HTMLInputElement>(null);
-  const queryClient = useQueryClient();
-  const googleFontMutation = useMutation({
-    meta: { handlesOwnErrors: true },
-    mutationFn: (family: string) =>
-      fontsApi.downloadGoogle<{ filename: string; family: string; url: string; files?: CustomFontFace[] }>(family),
-    onSuccess: (data) => {
-      toast.success(`Installed "${data.family}"`);
-      setGoogleFontName("");
-      queryClient.invalidateQueries({ queryKey: ["custom-fonts"] });
-      window.dispatchEvent(new Event("marinara-fonts-updated"));
-    },
-    onError: (err: Error) => {
-      toast.error(toUserMessage(err, { fallback: "Couldn't download that font. Check the URL and try again." }));
-    },
-  });
-  const fontUploadMutation = useMutation({
-    meta: { handlesOwnErrors: true },
-    mutationFn: (file: File) => fontsApi.upload<{ filename: string; family: string; files?: CustomFontFace[] }>(file),
-    onSuccess: (data) => {
-      toast.success(`Installed "${data.family}"`);
-      setFontFamily(data.family);
-      queryClient.invalidateQueries({ queryKey: ["custom-fonts"] });
-      window.dispatchEvent(new Event("marinara-fonts-updated"));
-    },
-    onError: (err: Error) => {
-      toast.error(toUserMessage(err, { fallback: "Couldn't upload that font. Check the file and try again." }));
-    },
-  });
   const fontMode = fontManagementMode(fontsApi.folderCapability());
 
+  const uploadFontMutation = useMutation({
+    meta: { handlesOwnErrors: true },
+    mutationFn: (file: File) => fontsApi.upload<{ family?: string }>(file),
+    onSuccess: (data) => {
+      const uploadedFamily = data?.family?.trim();
+      toast.success(uploadedFamily ? `Uploaded font "${uploadedFamily}"` : "Font uploaded.");
+      if (uploadedFamily) setFontFamily(uploadedFamily);
+      void qc.invalidateQueries({ queryKey: ["custom-fonts"] });
+      window.dispatchEvent(new Event("marinara-fonts-updated"));
+    },
+    onError: (error) => {
+      toast.error(toUserMessage(error, { fallback: "Couldn't upload that font file." }));
+    },
+  });
+
+  const downloadGoogleFontMutation = useMutation({
+    meta: { handlesOwnErrors: true },
+    mutationFn: (family: string) => fontsApi.downloadGoogle<{ family?: string }>(family),
+    onSuccess: (data, requestedFamily) => {
+      const installed = data?.family?.trim() || requestedFamily;
+      toast.success(`Added Google Font "${installed}"`);
+      setGoogleFontInput("");
+      void qc.invalidateQueries({ queryKey: ["custom-fonts"] });
+      window.dispatchEvent(new Event("marinara-fonts-updated"));
+    },
+    onError: (error) => {
+      toast.error(toUserMessage(error, { fallback: "Couldn't download that Google Font." }));
+    },
+  });
+
+  const handleOpenFontsFolder = async () => {
+    try {
+      await fontsApi.openFolder();
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't open the fonts folder." }));
+    }
+  };
+
+  const handleFontFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    uploadFontMutation.mutate(file);
+  };
+
+  const handleAddGoogleFont = () => {
+    const trimmed = googleFontInput.trim();
+    if (!trimmed || downloadGoogleFontMutation.isPending) return;
+    downloadGoogleFontMutation.mutate(trimmed);
+  };
+
+  const handleSelectBackground = (url: string | null) => {
+    setChatBackgroundRaw(url);
+    if (activeChatId) {
+      updateMeta.mutate({ id: activeChatId, background: chatBackgroundUrlToMetadata(url) });
+    }
+  };
+
+  const colorSchemeValue = followSystemTheme ? "system" : theme;
+
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-3">
       <ChatPresentationSettings />
-      {/* â”€â”€ Visual Style â”€â”€ */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-1.5">
-          <Paintbrush size="0.75rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-xs font-medium">Visual Style</span>
-          <HelpTooltip text="Choose how the entire app looks. 'Default' uses De-Koi's retro Y2K aesthetic with glow effects. 'Pond' is De-Koi's new look, still being built: calm night water, solid panels and Pond Pebbles titles. 'SillyTavern' uses a clean, minimal look inspired by the original SillyTavern." />
-        </div>
-        <div className="grid grid-cols-1 gap-2">
-          {(
-            [
-              {
-                id: "default" as VisualTheme,
-                label: "Default (De-Koi)",
-                desc: "Y2K / retro aesthetic with glow effects",
-              },
-              {
-                id: "pond" as VisualTheme,
-                label: "Pond (new look)",
-                desc: "Calm night water, solid panels, Pond Pebbles titles",
-              },
-              {
-                id: "sillytavern" as VisualTheme,
-                label: "SillyTavern",
-                desc: "Classic SillyTavern look, clean & minimal",
-              },
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              onClick={() => setVisualTheme(opt.id)}
-              className={cn(
-                "flex flex-col items-start gap-1 rounded-lg border p-3 text-left text-xs transition-all",
-                visualTheme === opt.id
-                  ? "border-[var(--primary)] bg-[var(--primary)]/10 ring-1 ring-[var(--primary)]"
-                  : "border-[var(--border)] hover:border-[var(--primary)]/40",
-              )}
-            >
-              <span className="font-semibold">{opt.label}</span>
-              <span className="text-[0.625rem] text-[var(--muted-foreground)] leading-tight">{opt.desc}</span>
-            </button>
-          ))}
-        </div>
-      </div>
 
-      <label className="flex flex-col gap-1">
-        <span className="text-xs font-medium inline-flex items-center gap-1">
-          Color Scheme{" "}
-          <HelpTooltip text="Dark, light, or match your device's setting (switching when it does). Dark mode is easier on the eyes in low light." />
-        </span>
-        <select
-          value={followSystemTheme ? "system" : theme}
-          onChange={(e) => {
-            const value = e.target.value;
-            if (value === "system") {
-              setFollowSystemTheme(true);
-              return;
-            }
-            setFollowSystemTheme(false);
-            setTheme(value === "light" ? "light" : "dark");
-          }}
-          className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
-        >
-          <option value="system">Match system</option>
-          <option value="dark">Dark</option>
-          <option value="light">Light</option>
-        </select>
-      </label>
+      <section className="flex min-w-0 flex-col gap-2.5 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-semibold text-[var(--foreground)]">Visual Style</span>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {VISUAL_STYLE_OPTIONS.map((option) => {
+              const selected = visualTheme === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setVisualTheme(option.id)}
+                  className={cn(
+                    "flex min-w-0 flex-col items-start gap-0.5 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                    selected
+                      ? "border-[var(--primary)] bg-[var(--primary)]/12 text-[var(--foreground)]"
+                      : "border-[var(--border)] bg-[var(--background)]/45 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                  )}
+                >
+                  <span className="text-xs font-semibold">{option.label}</span>
+                  <span className="text-[0.625rem] leading-snug text-[var(--muted-foreground)]">
+                    {option.description}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
-      <label
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="text-xs font-medium text-[var(--foreground)]">Color Scheme</span>
+          <select
+            value={colorSchemeValue}
+            onChange={(event) => {
+              const next = event.target.value;
+              if (next === "system") {
+                setFollowSystemTheme(true);
+              } else {
+                setFollowSystemTheme(false);
+                setTheme(next === "light" ? "light" : "dark");
+              }
+            }}
+            className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+          >
+            <option value="system">Match system</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+      </section>
+
+      <section
         id="settings-destination-fonts"
-        className="scroll-mt-4 flex flex-col gap-1 rounded-xl transition-shadow duration-700"
+        className="scroll-mt-4 flex min-w-0 flex-col gap-2.5 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)] transition-shadow duration-700"
       >
-        <span className="text-xs font-medium inline-flex items-center gap-1">
-          Font{" "}
-          <HelpTooltip text="Choose the font used across the app. 'Default (Inter)' is optimized for screen readability. Drop .ttf, .otf, .woff, or .woff2 font files into the data/fonts/ folder to add custom fonts." />
-        </span>
+        <div className="flex items-center gap-1.5">
+          <Type size="0.875rem" className="shrink-0 text-[var(--primary)]" />
+          <h3 className="text-xs font-semibold text-[var(--foreground)]">Font</h3>
+        </div>
+
         <select
+          aria-label="Font family"
           value={fontFamily}
-          onChange={(e) => setFontFamily(e.target.value)}
-          className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
+          onChange={(event) => setFontFamily(event.target.value)}
+          className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
         >
           <option value="">Default (Inter)</option>
-          {customFontOptions.map((f) => (
-            <option key={f.family} value={f.family}>
-              {f.family}
+          {fontFamilies.map((family) => (
+            <option key={family} value={family}>
+              {family}
             </option>
           ))}
         </select>
-        {(!customFonts || customFonts.length === 0) && (
-          <p className="text-[0.625rem] text-[var(--muted-foreground)]">
-            Drop font files (.ttf, .otf, .woff, .woff2) into the <span className="font-medium">data/fonts/</span> folder
-            to add custom fonts.
+
+        {fontFamilies.length === 0 && (
+          <p className="text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+            No custom fonts installed yet. Add font files to <code className="font-mono">data/fonts/</code> or download
+            one from Google Fonts below.
           </p>
         )}
+
         {fontMode === "folder" ? (
-          <button
-            onClick={() =>
-              fontsApi
-                .openFolder()
-                .catch((error) => toast.error(toUserMessage(error, { fallback: "Couldn't open the fonts folder." })))
-            }
-            className="mt-1 inline-flex items-center gap-1.5 self-start rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-[0.6875rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-          >
-            <FolderOpen size="0.75rem" />
-            Open Fonts Folder
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleOpenFontsFolder()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--background)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
+            >
+              <FolderOpen size="0.8125rem" />
+              Open Fonts Folder
+            </button>
+          </div>
         ) : fontMode === "upload" ? (
-          <>
+          <div className="flex flex-col gap-1.5">
             <input
-              ref={fontUploadRef}
+              ref={fontUploadInputRef}
               type="file"
               accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2"
               className="hidden"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) fontUploadMutation.mutate(file);
-                event.target.value = "";
+              onChange={handleFontFileChange}
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={uploadFontMutation.isPending}
+                onClick={() => fontUploadInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {uploadFontMutation.isPending ? (
+                  <Loader2 size="0.8125rem" className="animate-spin" />
+                ) : (
+                  <Upload size="0.8125rem" />
+                )}
+                Upload Font
+              </button>
+              <span className="text-[0.625rem] text-[var(--muted-foreground)]">
+                TTF, OTF, WOFF, or WOFF2 · 10 MiB maximum
+              </span>
+            </div>
+          </div>
+        ) : (
+          <p role="alert" className="text-[0.6875rem] text-[var(--destructive)]">
+            Unable to detect font storage availability for this runtime.
+          </p>
+        )}
+
+        <div className="flex min-w-0 flex-col gap-1.5 border-t border-[var(--border)]/60 pt-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="text-xs font-medium text-[var(--foreground)]">Google Fonts</span>
+            <a
+              href="https://fonts.google.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[0.625rem] text-[var(--primary)] hover:underline"
+            >
+              Browse Google Fonts
+              <ExternalLink size="0.625rem" />
+            </a>
+          </div>
+          <div className="flex min-w-0 gap-2 max-sm:flex-col">
+            <input
+              type="text"
+              value={googleFontInput}
+              onChange={(event) => setGoogleFontInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  handleAddGoogleFont();
+                }
               }}
+              placeholder="e.g. Lora, Merriweather, JetBrains Mono"
+              aria-label="Google Font family name"
+              className="min-w-0 flex-1 rounded-lg bg-[var(--background)] px-3 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
             />
             <button
               type="button"
-              onClick={() => fontUploadRef.current?.click()}
-              disabled={fontUploadMutation.isPending}
-              className="mt-1 inline-flex items-center gap-1.5 self-start rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-[0.6875rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-50"
+              disabled={!googleFontInput.trim() || downloadGoogleFontMutation.isPending}
+              onClick={handleAddGoogleFont}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
             >
-              {fontUploadMutation.isPending ? (
+              {downloadGoogleFontMutation.isPending ? (
                 <Loader2 size="0.75rem" className="animate-spin" />
               ) : (
-                <Upload size="0.75rem" />
+                <Download size="0.75rem" />
               )}
-              {fontUploadMutation.isPending ? "Uploading…" : "Upload Font"}
+              Add
             </button>
-            <p className="text-[0.625rem] text-[var(--muted-foreground)]">TTF, OTF, WOFF, or WOFF2 · 10 MiB maximum</p>
-          </>
-        ) : (
-          <p role="alert" className="mt-1 text-[0.625rem] text-[var(--destructive)]">
-            Font storage availability could not be detected. Check the Remote Runtime URL, then reopen Settings.
-          </p>
-        )}
-      </label>
-
-      {/* â”€â”€ Google Fonts â”€â”€ */}
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium inline-flex items-center gap-1">
-          Google Fonts{" "}
-          <HelpTooltip text="Download a font directly from Google Fonts by name. Browse available fonts at fonts.google.com and type the exact name here." />
-        </span>
-        <div className="flex gap-1.5">
-          <input
-            type="text"
-            value={googleFontName}
-            onChange={(e) => setGoogleFontName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && googleFontName.trim() && !googleFontMutation.isPending) {
-                googleFontMutation.mutate(googleFontName.trim());
-              }
-            }}
-            placeholder="e.g. Fira Code, Lora, Poppinsâ€¦"
-            className="flex-1 rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-xs outline-none ring-1 ring-transparent transition-shadow placeholder:text-[var(--muted-foreground)]/50 focus:ring-[var(--primary)]"
-          />
-          <button
-            onClick={() => googleFontMutation.mutate(googleFontName.trim())}
-            disabled={!googleFontName.trim() || googleFontMutation.isPending}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-[0.6875rem] font-medium text-[var(--primary-foreground)] transition-all hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            {googleFontMutation.isPending ? (
-              <Loader2 size="0.75rem" className="animate-spin" />
-            ) : (
-              <Download size="0.75rem" />
-            )}
-            {googleFontMutation.isPending ? "Downloadingâ€¦" : "Add"}
-          </button>
+          </div>
         </div>
-        <a
-          href="https://fonts.google.com"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[0.625rem] text-[var(--muted-foreground)] hover:text-[var(--primary)] transition-colors inline-flex items-center gap-1"
-        >
-          Browse fonts at fonts.google.com â†’
-        </a>
-      </div>
+      </section>
 
-      <label className="flex flex-col gap-1">
-        <span className="text-xs font-medium inline-flex items-center gap-1">
-          Display Size{" "}
-          <HelpTooltip text="Adjusts the base font size across the whole app. Larger sizes improve readability. Default is 17px." />
-        </span>
-        <select
-          value={String(fontSize)}
-          onChange={(e) => setFontSize(Number(e.target.value) as 12 | 14 | 16 | 17 | 19 | 22)}
-          className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
-        >
-          <option value="12">Tiny</option>
-          <option value="14">Small</option>
-          <option value="16">Medium</option>
-          <option value="17">Default</option>
-          <option value="19">Large</option>
-          <option value="22">Huge</option>
-        </select>
-      </label>
+      <section className="flex min-w-0 flex-col gap-3 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="text-xs font-medium text-[var(--foreground)]">Display Size</span>
+          <select
+            value={fontSize}
+            onChange={(event) => setFontSize(Number(event.target.value) as FontSize)}
+            className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+          >
+            {DISPLAY_SIZE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
 
-      <label className="flex flex-col gap-1">
-        <span className="text-xs font-medium inline-flex items-center gap-1">
-          Chat Font Size{" "}
-          <HelpTooltip text="Adjusts the font size of chat messages. Drag the slider to find your preferred reading size. Default is 16px." />
-        </span>
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[var(--foreground)]">Chat Font Size</span>
+            <span className="tabular-nums text-[var(--muted-foreground)]">{chatFontSize}px</span>
+          </div>
           <input
             type="range"
             min={12}
             max={48}
             step={1}
             value={chatFontSize}
-            onChange={(e) => setChatFontSize(Number(e.target.value))}
-            className="flex-1 accent-[var(--primary)]"
+            aria-label="Chat Font Size"
+            onChange={(event) => setChatFontSize(Number(event.target.value))}
+            className="w-full min-w-0 accent-[var(--primary)]"
           />
-          <span className="text-xs tabular-nums text-[var(--muted-foreground)] w-8 text-right">{chatFontSize}px</span>
-        </div>
-      </label>
-
-      {/* â”€â”€ Text Appearance â”€â”€ */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-1.5">
-          <Paintbrush size="0.75rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-xs font-medium">Text Appearance</span>
-          <HelpTooltip text="Customize the look of chat message text. Chat Text Color sets the default font color for all non-dialogue text. Background Opacity controls the transparency of roleplay message bubbles." />
         </div>
 
-        {/* Chat Text Color */}
-        <div className="flex flex-col gap-1">
-          <span className="text-[0.6875rem] font-medium">Chat Text Color</span>
-          <div className="flex items-center gap-2">
-            <input
-              type="color"
-              value={draftChatFontColor}
-              onChange={(e) => {
-                setDraftChatFontColor(e.target.value);
-                setChatFontColor(e.target.value);
+        <div className="flex min-w-0 flex-col gap-2.5 border-t border-[var(--border)]/60 pt-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--foreground)]">Text Appearance</span>
+            <button
+              type="button"
+              onClick={() => {
+                setChatFontColor("");
+                setChatColorDraft("#c3c2c2");
+                setChatFontOpacity(90);
               }}
-              className="h-8 w-8 flex-shrink-0 cursor-pointer rounded-md border border-[var(--border)] bg-transparent p-0.5"
-            />
-            <input
-              type="text"
-              value={draftChatFontColor}
-              onChange={(e) => {
-                setDraftChatFontColor(e.target.value);
-                if (/^#[0-9a-fA-F]{6}$/.test(e.target.value)) setChatFontColor(e.target.value);
-              }}
-              onBlur={() => setDraftChatFontColor(chatFontColor || "#c3c2c2")}
-              className="w-24 rounded-md bg-[var(--secondary)] px-2 py-1.5 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40"
-            />
+              className="inline-flex items-center gap-1 rounded-md bg-[var(--background)] px-2 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]"
+            >
+              <RotateCcw size="0.625rem" />
+              Reset
+            </button>
           </div>
-        </div>
 
-        {/* Roleplay Messages Background Opacity */}
-        <label className="flex flex-col gap-1">
-          <span className="text-[0.6875rem] font-medium">Roleplay Messages Background Opacity</span>
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-[var(--foreground)]">Chat Text Color</span>
+            <div className="flex items-center gap-2">
+              <input
+                type="color"
+                aria-label="Chat Text Color picker"
+                value={isHexColor(chatFontColor) ? chatFontColor : "#c3c2c2"}
+                onChange={(event) => {
+                  setChatFontColor(event.target.value);
+                  setChatColorDraft(event.target.value);
+                }}
+                className="h-7 w-9 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"
+              />
+              <input
+                type="text"
+                aria-label="Chat Text Color hex"
+                value={chatColorDraft}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setChatColorDraft(next);
+                  if (isHexColor(next)) setChatFontColor(next.trim());
+                }}
+                onBlur={() => {
+                  if (!isHexColor(chatColorDraft)) {
+                    setChatColorDraft(chatFontColor || "#c3c2c2");
+                  }
+                }}
+                className="w-24 rounded-lg bg-[var(--background)] px-2 py-1 font-mono text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+              />
+            </div>
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--foreground)]">Roleplay Messages Background Opacity</span>
+              <span className="tabular-nums text-[var(--muted-foreground)]">{chatFontOpacity}%</span>
+            </div>
             <input
               type="range"
               min={0}
               max={100}
               step={5}
               value={chatFontOpacity}
-              onChange={(e) => setChatFontOpacity(Number(e.target.value))}
-              className="flex-1 accent-[var(--primary)]"
+              aria-label="Roleplay Messages Background Opacity"
+              onChange={(event) => setChatFontOpacity(Number(event.target.value))}
+              className="w-full min-w-0 accent-[var(--primary)]"
             />
-            <span className="text-xs tabular-nums text-[var(--muted-foreground)] w-8 text-right">
-              {chatFontOpacity}%
-            </span>
           </div>
-        </label>
-        <button
-          onClick={() => {
-            setChatFontColor("");
-            setDraftChatFontColor("#c3c2c2");
-            setChatFontOpacity(90);
-          }}
-          className="text-[0.625rem] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors self-start"
-        >
-          Reset to default
-        </button>
 
-        {/* Text Stroke */}
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[0.6875rem] font-medium inline-flex items-center gap-1">
-            Text Outline / Stroke
-            <HelpTooltip text="Adds an outline around chat text for better readability over backgrounds. Set width to 0 to disable." />
-          </span>
-          <div className="flex items-center gap-3">
-            <label className="flex flex-col gap-1 flex-1">
-              <span className="text-[0.625rem] text-[var(--muted-foreground)]">Width</span>
-              <div className="flex items-center gap-2">
-                <input
-                  type="range"
-                  min={0}
-                  max={5}
-                  step={0.5}
-                  value={textStrokeWidth}
-                  onChange={(e) => setTextStrokeWidth(Number(e.target.value))}
-                  className="flex-1 accent-[var(--primary)]"
-                />
-                <span className="text-xs tabular-nums text-[var(--muted-foreground)] w-10 text-right">
-                  {textStrokeWidth}px
-                </span>
-              </div>
-            </label>
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="color"
-                  value={draftStrokeColor}
-                  onChange={(e) => {
-                    setDraftStrokeColor(e.target.value);
-                    setTextStrokeColor(e.target.value);
-                  }}
-                  className="h-8 w-8 flex-shrink-0 cursor-pointer rounded-md border border-[var(--border)] bg-transparent p-0.5"
-                />
-              </div>
+          <div className="flex min-w-0 flex-col gap-2 border-t border-[var(--border)]/60 pt-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[var(--foreground)]">Text Outline / Stroke</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setTextStrokeWidth(0.5);
+                  setTextStrokeColor("#000000");
+                }}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--background)] px-2 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]"
+              >
+                <RotateCcw size="0.625rem" />
+                Reset
+              </button>
+            </div>
+            <div className="flex min-w-0 items-center gap-3">
+              <input
+                type="range"
+                min={0}
+                max={5}
+                step={0.5}
+                value={textStrokeWidth}
+                aria-label="Text outline width"
+                onChange={(event) => setTextStrokeWidth(Number(event.target.value))}
+                className="min-w-0 flex-1 accent-[var(--primary)]"
+              />
+              <span className="w-10 shrink-0 text-right text-xs tabular-nums text-[var(--muted-foreground)]">
+                {textStrokeWidth}px
+              </span>
+              <input
+                type="color"
+                aria-label="Text outline color"
+                value={isHexColor(textStrokeColor) ? textStrokeColor : "#000000"}
+                onChange={(event) => setTextStrokeColor(event.target.value)}
+                className="h-7 w-9 shrink-0 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"
+              />
             </div>
           </div>
-          <button
-            onClick={() => {
-              setTextStrokeWidth(0.5);
-              setTextStrokeColor("#000000");
-              setDraftStrokeColor("#000000");
-            }}
-            className="text-[0.625rem] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors self-start"
-          >
-            Reset to default
-          </button>
         </div>
-      </div>
+      </section>
 
       <TrackerPanelAppearanceDrawer
         trackerPanelEnabled={trackerPanelEnabled}
@@ -1622,1361 +1333,966 @@ export function AppearanceSettings() {
 
       <TrackerCardColorSettings />
 
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-1.5">
-          <Image size="0.75rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-xs font-medium">Roleplay Avatars</span>
-          <HelpTooltip text="Choose how avatars sit next to roleplay messages. Small Circles keeps the current compact layout. Small Rectangles keeps avatars beside the bubble but gives portraits a taller frame. Glued Side Panel embeds a larger portrait strip into the message bubble itself." />
-        </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {ROLEPLAY_AVATAR_STYLE_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              onClick={() => setRoleplayAvatarStyle(opt.id)}
-              className={cn(
-                "flex flex-col items-start gap-2 rounded-lg border p-3 text-left text-xs transition-all",
-                roleplayAvatarStyle === opt.id
-                  ? "border-[var(--primary)] bg-[var(--primary)]/10 ring-1 ring-[var(--primary)]"
-                  : "border-[var(--border)] hover:border-[var(--primary)]/40",
-              )}
-            >
-              <div className="w-full overflow-hidden rounded-md bg-[var(--secondary)]/80 ring-1 ring-[var(--border)]/70">
-                {opt.id === "none" ? (
-                  <div className="flex h-14 items-center px-3">
-                    <div className="flex-1 rounded-2xl bg-black/25 px-3 py-2">
-                      <div className="h-1.5 w-16 rounded-full bg-white/20" />
-                      <div className="mt-1.5 h-1.5 w-24 rounded-full bg-white/12" />
-                    </div>
-                  </div>
-                ) : opt.id === "circles" ? (
-                  <div className="flex h-14 items-center px-3">
-                    <div className="relative flex-1 rounded-2xl rounded-tl-sm bg-black/25 px-3 py-2">
-                      <div className="absolute left-2 top-2 h-2.5 w-2.5 rounded-full bg-gradient-to-br from-rose-400 to-orange-300 shadow-[0_0_0_2px_rgba(255,255,255,0.16)]" />
-                      <div className="ml-4 h-1.5 w-14 rounded-full bg-white/20" />
-                      <div className="mt-1.5 ml-4 h-1.5 w-20 rounded-full bg-white/12" />
-                    </div>
-                  </div>
-                ) : opt.id === "rectangles" ? (
-                  <div className="flex h-14 items-center px-3">
-                    <div className="relative flex-1 rounded-2xl rounded-tl-sm bg-black/25 py-2 pl-8 pr-3">
-                      <div className="absolute left-2 top-2 h-4 w-4 overflow-hidden rounded bg-gradient-to-b from-rose-400/75 via-orange-300/55 to-zinc-600/80 ring-1 ring-white/20">
-                        <div className="h-full w-full bg-[radial-gradient(circle_at_top,rgba(255,255,255,0.24),transparent_58%)]" />
-                      </div>
-                      <div className="h-1.5 w-14 rounded-full bg-white/20" />
-                      <div className="mt-1.5 h-1.5 w-20 rounded-full bg-white/12" />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex h-14 items-stretch overflow-hidden">
-                    <div className="relative w-14 overflow-hidden border-r border-white/8 bg-gradient-to-b from-rose-400/60 via-orange-300/45 to-transparent">
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[32%] backdrop-blur-[4px] [mask-image:linear-gradient(to_bottom,transparent_0%,rgba(0,0,0,0.25)_28%,rgba(0,0,0,0.8)_100%)] [-webkit-mask-image:linear-gradient(to_bottom,transparent_0%,rgba(0,0,0,0.25)_28%,rgba(0,0,0,0.8)_100%)]" />
-                      <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_bottom,rgba(255,255,255,0)_0%,rgba(255,255,255,0)_72%,rgba(113,113,122,0.84)_92%,rgba(113,113,122,1)_100%)]" />
-                    </div>
-                    <div className="flex-1 px-3 py-2">
-                      <div className="h-1.5 w-14 rounded-full bg-white/20" />
-                      <div className="mt-1.5 h-1.5 w-20 rounded-full bg-white/12" />
-                    </div>
-                  </div>
-                )}
-              </div>
-              <span className="font-semibold">{opt.label}</span>
-              <span className="text-[0.625rem] leading-tight text-[var(--muted-foreground)]">{opt.desc}</span>
-            </button>
-          ))}
-        </div>
-        <div className="rounded-lg border border-[var(--border)] bg-[var(--secondary)]/45 p-3">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <div className="flex h-20 w-full shrink-0 items-end justify-center gap-3 overflow-hidden rounded-md bg-black/30 ring-1 ring-[var(--border)]/70 sm:w-28">
-              {roleplayAvatarStyle !== "none" && (
-                <div
-                  className={cn(
-                    "mb-2 border border-white/20 bg-gradient-to-b from-rose-300/85 via-fuchsia-300/65 to-slate-900/90 shadow-lg transition-all",
-                    roleplayAvatarStyle === "circles"
-                      ? "rounded-full"
-                      : roleplayAvatarStyle === "rectangles"
-                        ? "rounded-xl"
-                        : "rounded-md",
-                  )}
-                  style={{
-                    width: `${
-                      roleplayAvatarStyle === "panel"
-                        ? Math.min(5.5, 2.2 * roleplayAvatarScale)
-                        : Math.min(5.5, (roleplayAvatarStyle === "rectangles" ? 2.15 : 2) * roleplayAvatarScale)
-                    }rem`,
-                    height: `${
-                      roleplayAvatarStyle === "circles"
-                        ? Math.min(5.5, 2 * roleplayAvatarScale)
-                        : Math.min(6, (roleplayAvatarStyle === "rectangles" ? 2.7 : 3.4) * roleplayAvatarScale)
-                    }rem`,
-                  }}
-                />
-              )}
-              <div
-                className="mb-1 rounded-full border border-white/20 bg-gradient-to-b from-violet-200/85 via-purple-200/70 to-slate-900/95 shadow-lg transition-all"
-                style={{
-                  width: `${Math.min(2.1, 0.85 * roleplaySpriteScale)}rem`,
-                  height: `${Math.min(4.7, 3.2 * roleplaySpriteScale)}rem`,
-                }}
-              />
-            </div>
-            <div className="grid min-w-0 flex-1 gap-3">
-              <label className="flex min-w-0 flex-col gap-1">
-                <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">Message avatar scale</span>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="range"
-                    min={0.75}
-                    max={2.5}
-                    step={0.05}
-                    disabled={roleplayAvatarStyle === "none"}
-                    value={roleplayAvatarScale}
-                    onChange={(e) => setRoleplayAvatarScale(Number(e.target.value))}
-                    className="min-w-0 flex-1 accent-[var(--primary)] disabled:opacity-50"
-                  />
-                  <span className="w-12 text-right text-xs tabular-nums text-[var(--muted-foreground)]">
-                    {Math.round(roleplayAvatarScale * 100)}%
-                  </span>
-                </div>
-              </label>
-              <label className="flex min-w-0 flex-col gap-1">
-                <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">Default sprite scale</span>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={1.75}
-                    step={0.05}
-                    value={roleplaySpriteScale}
-                    onChange={(e) => setRoleplaySpriteScale(Number(e.target.value))}
-                    className="min-w-0 flex-1 accent-[var(--primary)]"
-                  />
-                  <span className="w-12 text-right text-xs tabular-nums text-[var(--muted-foreground)]">
-                    {Math.round(roleplaySpriteScale * 100)}%
-                  </span>
-                </div>
-              </label>
-            </div>
-          </div>
-        </div>
-        <p className="text-[0.625rem] text-[var(--muted-foreground)]">
-          Rectangles keep the compact side slot but give portraits a bit more vertical room. The larger panel crops
-          portraits from the top on short messages and fades them back into the bubble background on taller ones.
-          Per-chat sprite sizing still overrides the default sprite scale here.
-        </p>
-      </div>
-
-      {/* â”€â”€ Effects â”€â”€ */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-1.5">
-          <CloudRain size="0.75rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-xs font-medium">Effects</span>
-          <HelpTooltip text="Effects that set the roleplay atmosphere: weather particles like rain, snow and fog, and optional scene sound, based on the story context." />
-        </div>
-        <ToggleSetting
-          label="Dynamic weather effects (rain, snow, fog, etc.)"
-          checked={weatherEffects}
-          onChange={setWeatherEffects}
-        />
-        <p className="text-[0.625rem] text-[var(--muted-foreground)] pl-6">
-          Shows animated weather particles based on in-story weather and time of day. Requires the{" "}
-          <span className="font-medium">World State</span> agent to be enabled so weather data is extracted from the
-          narrative.
-        </p>
-        <RoleplaySceneSoundSettings />
-      </div>
-
-      {/* â”€â”€ Conversation Gradient (per color-scheme) â”€â”€ */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <Palette size="0.75rem" className="text-[var(--muted-foreground)]" />
-            <span className="text-xs font-medium">Conversation Theme</span>
-            <HelpTooltip text="Set a background gradient for all Conversation-mode chats, separately for dark and light color schemes." />
-          </div>
-          {/* Scheme tabs */}
-          <div className="flex rounded-lg bg-[var(--secondary)] p-0.5 text-[0.625rem]">
-            <button
-              type="button"
-              onClick={() => setActiveGradientScheme("dark")}
-              className={cn(
-                "rounded-md px-2 py-1 transition-colors",
-                activeGradientScheme === "dark"
-                  ? "bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm"
-                  : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-              )}
-            >
-              Dark
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveGradientScheme("light")}
-              className={cn(
-                "rounded-md px-2 py-1 transition-colors",
-                activeGradientScheme === "light"
-                  ? "bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm"
-                  : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-              )}
-            >
-              Light
-            </button>
-          </div>
-        </div>
-        {/* Preview */}
-        <div
-          className="h-16 rounded-lg ring-1 ring-[var(--border)]"
-          style={{ background: `linear-gradient(135deg, ${currentGradient.from}, ${currentGradient.to})` }}
-        />
-        <div className="grid grid-cols-2 gap-3">
-          <label className="flex flex-col gap-1">
-            <div className="flex items-center gap-2">
-              <input
-                type="color"
-                value={currentGradient.from}
-                onChange={(e) => {
-                  setConvoGradientField(activeGradientScheme, "from", e.target.value);
-                  setDraftFrom(e.target.value);
-                }}
-                className="h-8 w-8 flex-shrink-0 cursor-pointer rounded-md border border-[var(--border)] bg-transparent p-0.5"
-              />
-              <input
-                type="text"
-                value={draftFrom}
-                onChange={(e) => {
-                  setDraftFrom(e.target.value);
-                  if (/^#[0-9a-fA-F]{6}$/.test(e.target.value))
-                    setConvoGradientField(activeGradientScheme, "from", e.target.value);
-                }}
-                onBlur={() => setDraftFrom(currentGradient.from)}
-                className="w-full rounded-md bg-[var(--secondary)] px-2 py-1.5 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40"
-              />
-            </div>
-          </label>
-          <label className="flex flex-col gap-1">
-            <div className="flex items-center gap-2">
-              <input
-                type="color"
-                value={currentGradient.to}
-                onChange={(e) => {
-                  setConvoGradientField(activeGradientScheme, "to", e.target.value);
-                  setDraftTo(e.target.value);
-                }}
-                className="h-8 w-8 flex-shrink-0 cursor-pointer rounded-md border border-[var(--border)] bg-transparent p-0.5"
-              />
-              <input
-                type="text"
-                value={draftTo}
-                onChange={(e) => {
-                  setDraftTo(e.target.value);
-                  if (/^#[0-9a-fA-F]{6}$/.test(e.target.value))
-                    setConvoGradientField(activeGradientScheme, "to", e.target.value);
-                }}
-                onBlur={() => setDraftTo(currentGradient.to)}
-                className="w-full rounded-md bg-[var(--secondary)] px-2 py-1.5 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40"
-              />
-            </div>
-          </label>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            const defaults =
-              activeGradientScheme === "dark" ? { from: "#0a0a0e", to: "#1c2133" } : { from: "#f2eff7", to: "#eae6f0" };
-            setConvoGradientField(activeGradientScheme, "from", defaults.from);
-            setConvoGradientField(activeGradientScheme, "to", defaults.to);
-            setDraftFrom(defaults.from);
-            setDraftTo(defaults.to);
-          }}
-          className="text-[0.625rem] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors self-start"
-        >
-          Reset {activeGradientScheme === "dark" ? "Dark" : "Light"} to default
-        </button>
-      </div>
-
-      {/* â”€â”€ Conversation Sound â”€â”€ */}
-      <ConversationSoundSetting />
-
-      {/* â”€â”€ Chat Background Picker â”€â”€ */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-medium inline-flex items-center gap-1">
-            Chat Background{" "}
-            <HelpTooltip text="Import one or more custom images, or choose a built-in background. Supports JPG, PNG, GIF, and WebP. Remove to use the default background." />
-          </span>
-          {chatBackground && (
-            <button
-              onClick={() => setChatBackground(null)}
-              className="flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.625rem] text-[var(--destructive)] transition-colors hover:bg-[var(--destructive)]/10"
-            >
-              <X size="0.625rem" /> Remove
-            </button>
-          )}
-        </div>
-        <BackgroundPicker selected={chatBackground} onSelect={setChatBackground} />
-        <label className="flex flex-col gap-1 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/35 p-3">
-          <span className="text-[0.6875rem] font-medium inline-flex items-center gap-1">
-            Background Blur
-            <HelpTooltip text="Softens the selected roleplay background image behind the chat. Set to 0px for a sharp background." />
-          </span>
-          <div className="flex items-center gap-3">
-            <input
-              type="range"
-              min={0}
-              max={24}
-              step={1}
-              value={chatBackgroundBlur}
-              onChange={(e) => setChatBackgroundBlur(Number(e.target.value))}
-              className="flex-1 accent-[var(--primary)]"
-            />
-            <span className="w-10 text-right text-xs tabular-nums text-[var(--muted-foreground)]">
-              {chatBackgroundBlur}px
-            </span>
-          </div>
-        </label>
-      </div>
-    </div>
-  );
-}
-
-type BackgroundLibraryItem = {
-  id?: string;
-  filename: string;
-  url: string;
-  absolutePath?: string;
-  path?: string;
-  originalName: string | null;
-  tags: string[];
-  source?: "user" | "built_in";
-  tag?: string;
-  editable?: boolean;
-  deletable?: boolean;
-  renameable?: boolean;
-};
-
-type BackgroundUploadResponse = {
-  success: boolean;
-  filename: string;
-  url: string;
-  originalName: string;
-  tags: string[];
-};
-
-function BackgroundThumbnail({ item }: { item: BackgroundLibraryItem }) {
-  const filename = item.filename ?? item.path ?? item.id;
-  const [src, setSrc] = useState(() => (filename ? backgroundFileUrlFromPath(filename, item.absolutePath) : ""));
-
-  useEffect(() => {
-    let cancelled = false;
-    if (filename) {
-      setSrc(backgroundFileUrlFromPath(filename, item.absolutePath));
-      resolveManagedAssetThumbnailFileUrl("background", filename, 256)
-        .then((url) => {
-          if (!cancelled) setSrc(url || backgroundFileUrlFromPath(filename, item.absolutePath));
-        })
-        .catch(() => {
-          if (!cancelled) setSrc(backgroundFileUrlFromPath(filename, item.absolutePath));
-        });
-      return () => {
-        cancelled = true;
-      };
-    }
-    resolveManagedLocalAssetUrl(item.url)
-      .then((url) => {
-        if (!cancelled) setSrc(url ?? "");
-      })
-      .catch(() => {
-        if (!cancelled) setSrc("");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [filename, item.absolutePath, item.url]);
-
-  return <img src={displayableAssetSrc(src)} alt="" className="h-full w-full object-cover" loading="lazy" />;
-}
-
-function BackgroundPicker({ selected, onSelect }: { selected: string | null; onSelect: (url: string | null) => void }) {
-  const [uploading, setUploading] = useState(false);
-  const [editingTags, setEditingTags] = useState<string | null>(null);
-  const [tagInput, setTagInput] = useState("");
-  const [renamingFile, setRenamingFile] = useState<string | null>(null);
-  const [renameInput, setRenameInput] = useState("");
-  const qc = useQueryClient();
-
-  const { data: backgrounds } = useQuery({
-    queryKey: ["backgrounds"],
-    queryFn: async () => {
-      const rows =
-        await backgroundsApi.list<
-          Array<BackgroundLibraryItem & { name?: string; type?: string; isDirectory?: boolean }>
-        >();
-      return rows
-        .filter((row) => row.type !== "folder" && row.isDirectory !== true)
-        .map((row) => {
-          const filename = row.filename ?? row.name ?? row.path ?? "background";
-          return {
-            ...row,
-            id: row.id ?? filename,
-            filename,
-            url: row.url ?? userBackgroundUrl(filename),
-            originalName: row.originalName ?? filename,
-            tags: Array.isArray(row.tags) ? row.tags : [],
-            source: row.source ?? "user",
-          } satisfies BackgroundLibraryItem;
-        });
-    },
-  });
-
-  const { data: allTags } = useQuery({
-    queryKey: ["background-tags"],
-    queryFn: () => backgroundsApi.tags<string[]>(),
-  });
-
-  const deleteBg = useMutation({
-    mutationFn: (filename: string) => backgroundsApi.delete(filename),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["backgrounds"] });
-      qc.invalidateQueries({ queryKey: ["background-tags"] });
-    },
-  });
-
-  const updateTags = useMutation({
-    mutationFn: ({ filename, tags }: { filename: string; tags: string[] }) => backgroundsApi.updateTags(filename, tags),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["backgrounds"] });
-      qc.invalidateQueries({ queryKey: ["background-tags"] });
-    },
-  });
-
-  const renameBg = useMutation({
-    mutationFn: ({ filename, name }: { filename: string; name: string }) =>
-      backgroundsApi.rename<{ success: boolean; oldFilename: string; filename: string; url: string }>(filename, name),
-    onSuccess: (data) => {
-      const oldUrl = chatBackgroundMetadataToUrl(data.oldFilename);
-      if (selected === oldUrl) {
-        onSelect(data.url);
-      }
-      setRenamingFile(null);
-      qc.invalidateQueries({ queryKey: ["backgrounds"] });
-    },
-  });
-
-  const handleUpload = async (files: File[]) => {
-    if (files.length === 0) return;
-    setUploading(true);
-    try {
-      const uploads = await Promise.allSettled(
-        files.map((file) => backgroundsApi.upload<BackgroundUploadResponse>(file)),
-      );
-      const successfulUploads = uploads
-        .filter((result): result is PromiseFulfilledResult<BackgroundUploadResponse> => result.status === "fulfilled")
-        .map((result) => result.value)
-        .filter((result) => result.success);
-      const failed = uploads.length - successfulUploads.length;
-
-      if (successfulUploads.length > 0) {
-        qc.invalidateQueries({ queryKey: ["backgrounds"] });
-        qc.invalidateQueries({ queryKey: ["background-tags"] });
-        onSelect(successfulUploads[successfulUploads.length - 1]!.url);
-        toast.success(`Imported ${successfulUploads.length} background${successfulUploads.length === 1 ? "" : "s"}.`);
-      }
-
-      if (failed > 0) {
-        const rejected = uploads.find((result) => result.status === "rejected");
-        toast.error(
-          rejected?.status === "rejected" && rejected.reason instanceof Error
-            ? toUserMessage(rejected.reason, {
-                fallback: `${failed} background import${failed === 1 ? "" : "s"} failed.`,
-              })
-            : `${failed} background import${failed === 1 ? "" : "s"} failed.`,
-        );
-      }
-    } catch {
-      toast.error("Couldn't import that background. Choose a PNG, JPG, or WEBP and try again.");
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const addTag = (filename: string, currentTags: string[]) => {
-    const tag = tagInput
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9 _-]/g, "");
-    if (!tag || currentTags.includes(tag)) return;
-    updateTags.mutate({ filename, tags: [...currentTags, tag] });
-    setTagInput("");
-  };
-
-  const removeTag = (filename: string, currentTags: string[], tagToRemove: string) => {
-    updateTags.mutate({ filename, tags: currentTags.filter((t) => t !== tagToRemove) });
-  };
-
-  return (
-    <div className="flex flex-col gap-2">
-      <ImageUploadDropzone
-        label="Import Backgrounds"
-        pending={uploading}
-        pendingLabel="Importing..."
-        dragLabel="Drop backgrounds to import"
-        onFilesSelected={(files) => void handleUpload(files)}
-        icon={uploading ? <Loader2 size="0.875rem" className="animate-spin" /> : <Download size="0.875rem" />}
-        className="gap-1.5 rounded-lg p-3 hover:border-[var(--primary)]/40 hover:bg-[var(--secondary)]/50"
-      />
-
-      {/* Background grid */}
-      {backgrounds && backgrounds.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {backgrounds.map((bg) => {
-            const itemKey = bg.id ?? bg.url;
-            const isSelected = selected === bg.url;
-            const isUserBackground = bg.source !== "built_in";
-            const isEditable = bg.editable !== false && isUserBackground;
-            const canRename = bg.renameable !== false && isUserBackground;
-            const canDelete = bg.deletable !== false && isUserBackground;
-            const isEditing = editingTags === itemKey;
-            const isRenaming = renamingFile === itemKey;
-            const title = bg.originalName ?? bg.tag ?? bg.filename;
-            const sourceLabel = bg.source === "built_in" ? "Built-in" : "Library";
+      <section className="flex min-w-0 flex-col gap-2.5 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <span className="text-xs font-semibold text-[var(--foreground)]">Roleplay Avatars</span>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {ROLEPLAY_AVATAR_OPTIONS.map((option) => {
+            const selected = roleplayAvatarStyle === option.id;
             return (
-              <div key={itemKey} className="flex flex-col gap-1">
-                {/* Thumbnail row */}
-                <div className="group relative flex gap-2">
-                  <button
-                    onClick={() => onSelect(isSelected ? null : bg.url)}
-                    className={cn(
-                      "relative aspect-video w-24 shrink-0 overflow-hidden rounded-lg border-2 transition-all",
-                      isSelected
-                        ? "border-[var(--primary)] shadow-md shadow-[var(--primary)]/20"
-                        : "border-transparent hover:border-[var(--muted-foreground)]/30",
-                    )}
-                  >
-                    <BackgroundThumbnail item={bg} />
-                    {isSelected && (
-                      <div className="absolute inset-0 flex items-center justify-center bg-black/30">
-                        <Check size="0.875rem" className="text-white" />
-                      </div>
-                    )}
-                  </button>
-                  <div className="flex min-w-0 flex-1 flex-col gap-1 py-0.5">
-                    <div className="flex items-center gap-1">
-                      {isRenaming ? (
-                        <form
-                          className="flex min-w-0 flex-1 items-center gap-1"
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            if (renameInput.trim())
-                              renameBg.mutate({ filename: bg.filename, name: renameInput.trim() });
-                          }}
-                        >
-                          <input
-                            type="text"
-                            value={renameInput}
-                            onChange={(e) => setRenameInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape") setRenamingFile(null);
-                            }}
-                            className="w-full min-w-0 rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[0.625rem] text-[var(--foreground)] outline-none focus:border-[var(--primary)]"
-                            autoFocus
-                          />
-                          <button
-                            type="submit"
-                            disabled={!renameInput.trim() || renameBg.isPending}
-                            className="shrink-0 rounded bg-[var(--primary)] px-1.5 py-0.5 text-[0.5625rem] text-[var(--primary-foreground)] disabled:opacity-40"
-                          >
-                            {renameBg.isPending ? "â€¦" : "Save"}
-                          </button>
-                        </form>
-                      ) : (
-                        <>
-                          <span className="truncate text-[0.625rem] text-[var(--muted-foreground)]" title={title}>
-                            {bg.filename}
-                          </span>
-                          <span
-                            className={cn(
-                              "shrink-0 rounded-full px-1.5 py-0 text-[0.5625rem]",
-                              bg.source === "built_in"
-                                ? "bg-[var(--primary)]/10 text-[var(--primary)]"
-                                : "bg-[var(--secondary)] text-[var(--muted-foreground)]",
-                            )}
-                          >
-                            {sourceLabel}
-                          </span>
-                          {canRename && (
-                            <button
-                              onClick={() => {
-                                const nameWithoutExt = bg.filename.replace(/\.[^.]+$/, "");
-                                setRenameInput(nameWithoutExt);
-                                setRenamingFile(itemKey);
-                              }}
-                              className="shrink-0 rounded-md p-0.5 text-[var(--muted-foreground)] opacity-0 transition-opacity hover:text-[var(--primary)] group-hover:opacity-100"
-                              title="Rename"
-                            >
-                              <Pencil size="0.5625rem" />
-                            </button>
-                          )}
-                        </>
-                      )}
-                      {canDelete && (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (selected === bg.url) onSelect(null);
-                            deleteBg.mutate(bg.filename);
-                          }}
-                          className="ml-auto shrink-0 rounded-md p-0.5 text-[var(--muted-foreground)] opacity-0 transition-opacity hover:text-[var(--destructive)] group-hover:opacity-100"
-                        >
-                          <Trash2 size="0.625rem" />
-                        </button>
-                      )}
-                    </div>
-                    {/* Tags */}
-                    <div className="flex flex-wrap items-center gap-1">
-                      {bg.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className="inline-flex items-center gap-0.5 rounded-full bg-[var(--secondary)] px-1.5 py-0 text-[0.5625rem] text-[var(--muted-foreground)]"
-                        >
-                          {tag}
-                          {isEditing && isEditable && (
-                            <button
-                              onClick={() => removeTag(bg.filename, bg.tags, tag)}
-                              className="ml-0.5 hover:text-[var(--destructive)]"
-                            >
-                              <X size="0.5rem" />
-                            </button>
-                          )}
-                        </span>
-                      ))}
-                      {isEditable && (
-                        <button
-                          onClick={() => {
-                            setEditingTags(isEditing ? null : itemKey);
-                            setTagInput("");
-                          }}
-                          className={cn(
-                            "rounded-full p-0.5 transition-colors",
-                            isEditing
-                              ? "bg-[var(--primary)]/20 text-[var(--primary)]"
-                              : "text-[var(--muted-foreground)]/60 hover:text-[var(--primary)]",
-                          )}
-                          title="Edit tags"
-                        >
-                          <Tag size="0.5625rem" />
-                        </button>
-                      )}
-                    </div>
-                    {/* Tag input */}
-                    {isEditing && isEditable && (
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="text"
-                          value={tagInput}
-                          onChange={(e) => setTagInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              addTag(bg.filename, bg.tags);
-                            }
-                            if (e.key === "Escape") setEditingTags(null);
-                          }}
-                          placeholder="Add tagâ€¦"
-                          className="w-full min-w-0 rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[0.625rem] text-[var(--foreground)] outline-none focus:border-[var(--primary)]"
-                          autoFocus
-                          list={`tag-suggestions-${itemKey}`}
-                        />
-                        <datalist id={`tag-suggestions-${itemKey}`}>
-                          {(allTags ?? [])
-                            .filter((t) => !bg.tags.includes(t))
-                            .map((t) => (
-                              <option key={t} value={t} />
-                            ))}
-                        </datalist>
-                        <button
-                          onClick={() => addTag(bg.filename, bg.tags)}
-                          disabled={!tagInput.trim()}
-                          className="shrink-0 rounded bg-[var(--primary)] px-1.5 py-0.5 text-[0.5625rem] text-[var(--primary-foreground)] disabled:opacity-40"
-                        >
-                          Add
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setRoleplayAvatarStyle(option.id)}
+                className={cn(
+                  "flex min-w-0 flex-col items-center gap-1.5 rounded-lg border p-2 text-center transition-colors",
+                  selected
+                    ? "border-[var(--primary)] bg-[var(--primary)]/12 text-[var(--foreground)]"
+                    : "border-[var(--border)] bg-[var(--background)]/45 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                )}
+              >
+                <RoleplayAvatarMiniPreview style={option.id} />
+                <span className="text-[0.6875rem] font-semibold">{option.label}</span>
+                <span className="text-[0.5625rem] leading-tight text-[var(--muted-foreground)]">
+                  {option.description}
+                </span>
+              </button>
             );
           })}
         </div>
-      )}
 
-      {(!backgrounds || backgrounds.length === 0) && (
-        <div className="flex flex-col items-center gap-1.5 py-4 text-center">
-          <Image size="1.25rem" className="text-[var(--muted-foreground)]/40" />
-          <p className="text-[0.625rem] text-[var(--muted-foreground)]">No backgrounds available yet</p>
+        <div className="flex min-w-0 flex-col gap-2 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
+          <div className="flex h-20 items-center justify-around gap-4 overflow-hidden rounded-md border border-[var(--border)]/70 bg-[var(--secondary)]/35 px-3">
+            <div className="flex flex-col items-center gap-1">
+              <div
+                className={cn(
+                  "flex items-center justify-center bg-[var(--primary)]/25 text-[0.625rem] font-semibold text-[var(--primary)] ring-1 ring-[var(--primary)]/40 transition-all",
+                  roleplayAvatarStyle === "circles" ? "rounded-full" : "rounded-md",
+                  roleplayAvatarStyle === "none" && "opacity-35",
+                )}
+                style={{
+                  width: `${Math.min(56, Math.round(28 * roleplayAvatarScale))}px`,
+                  height: `${Math.min(56, Math.round(28 * roleplayAvatarScale))}px`,
+                }}
+              >
+                {roleplayAvatarStyle === "none" ? "Off" : "RP"}
+              </div>
+              <span className="text-[0.5625rem] text-[var(--muted-foreground)]">Avatar</span>
+            </div>
+            <div className="flex flex-col items-center gap-1">
+              <div
+                className="flex items-end justify-center rounded-md bg-[var(--accent)]/60 ring-1 ring-[var(--border)] transition-all"
+                style={{
+                  width: `${Math.min(48, Math.round(22 * roleplaySpriteScale))}px`,
+                  height: `${Math.min(58, Math.round(36 * roleplaySpriteScale))}px`,
+                }}
+              >
+                <span className="mb-1 text-[0.5625rem] text-[var(--muted-foreground)]">Sprite</span>
+              </div>
+              <span className="text-[0.5625rem] text-[var(--muted-foreground)]">Sprite</span>
+            </div>
+          </div>
+
+          <div className={cn("flex min-w-0 flex-col gap-1", roleplayAvatarStyle === "none" && "opacity-50")}>
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--foreground)]">Message avatar scale</span>
+              <span className="tabular-nums text-[var(--muted-foreground)]">
+                {Math.round(roleplayAvatarScale * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.75}
+              max={2.5}
+              step={0.05}
+              value={roleplayAvatarScale}
+              disabled={roleplayAvatarStyle === "none"}
+              aria-label="Message avatar scale"
+              onChange={(event) => setRoleplayAvatarScale(Number(event.target.value))}
+              className="w-full min-w-0 accent-[var(--primary)]"
+            />
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--foreground)]">Default sprite scale</span>
+              <span className="tabular-nums text-[var(--muted-foreground)]">
+                {Math.round(roleplaySpriteScale * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={1.75}
+              step={0.05}
+              value={roleplaySpriteScale}
+              aria-label="Default sprite scale"
+              onChange={(event) => setRoleplaySpriteScale(Number(event.target.value))}
+              className="w-full min-w-0 accent-[var(--primary)]"
+            />
+          </div>
         </div>
-      )}
+      </section>
+
+      <section className="flex min-w-0 flex-col gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <span className="text-xs font-semibold text-[var(--foreground)]">Effects</span>
+        <ToggleSetting
+          label="Weather effects"
+          checked={weatherEffects}
+          onChange={setWeatherEffects}
+          help="Render animated weather particles (rain, snow, embers) in Roleplay scenes."
+        />
+        <RoleplaySceneSoundSettings />
+      </section>
+
+      <section className="flex min-w-0 flex-col gap-2.5 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[var(--foreground)]">Conversation Theme (Gradient)</span>
+          <div className="flex items-center gap-1.5">
+            <div className="inline-flex rounded-lg bg-[var(--background)] p-0.5 ring-1 ring-[var(--border)]">
+              {(["dark", "light"] as const).map((scheme) => (
+                <button
+                  key={scheme}
+                  type="button"
+                  aria-pressed={activeGradientScheme === scheme}
+                  onClick={() => setActiveGradientScheme(scheme)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-[0.6875rem] font-medium capitalize transition-colors",
+                    activeGradientScheme === scheme
+                      ? "bg-[var(--primary)] text-[var(--primary-foreground)]"
+                      : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                  )}
+                >
+                  {scheme}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const defaults = DEFAULT_CONVO_GRADIENT[activeGradientScheme];
+                setConvoGradientField(activeGradientScheme, "from", defaults.from);
+                setConvoGradientField(activeGradientScheme, "to", defaults.to);
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-[var(--background)] px-2 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:text-[var(--foreground)]"
+            >
+              <RotateCcw size="0.625rem" />
+              Reset
+            </button>
+          </div>
+        </div>
+
+        <div
+          className="h-12 w-full rounded-lg ring-1 ring-[var(--border)]"
+          style={{
+            background: `linear-gradient(135deg, ${currentGradient.from}, ${currentGradient.to})`,
+          }}
+        />
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-[var(--background)]/45 px-2.5 py-1.5 ring-1 ring-[var(--border)]">
+            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">From</span>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="color"
+                aria-label="Conversation gradient start color"
+                value={
+                  isHexColor(currentGradient.from)
+                    ? currentGradient.from
+                    : DEFAULT_CONVO_GRADIENT[activeGradientScheme].from
+                }
+                onChange={(event) => {
+                  setConvoGradientField(activeGradientScheme, "from", event.target.value);
+                  setGradientFromDraft(event.target.value);
+                }}
+                className="h-6 w-8 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"
+              />
+              <input
+                type="text"
+                aria-label="Conversation gradient start hex"
+                value={gradientFromDraft}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setGradientFromDraft(next);
+                  if (isHexColor(next)) setConvoGradientField(activeGradientScheme, "from", next.trim());
+                }}
+                onBlur={() => {
+                  if (!isHexColor(gradientFromDraft)) setGradientFromDraft(currentGradient.from);
+                }}
+                className="w-20 rounded bg-[var(--background)] px-2 py-1 font-mono text-[0.6875rem] text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+              />
+            </div>
+          </div>
+
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-[var(--background)]/45 px-2.5 py-1.5 ring-1 ring-[var(--border)]">
+            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">To</span>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="color"
+                aria-label="Conversation gradient end color"
+                value={
+                  isHexColor(currentGradient.to) ? currentGradient.to : DEFAULT_CONVO_GRADIENT[activeGradientScheme].to
+                }
+                onChange={(event) => {
+                  setConvoGradientField(activeGradientScheme, "to", event.target.value);
+                  setGradientToDraft(event.target.value);
+                }}
+                className="h-6 w-8 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"
+              />
+              <input
+                type="text"
+                aria-label="Conversation gradient end hex"
+                value={gradientToDraft}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setGradientToDraft(next);
+                  if (isHexColor(next)) setConvoGradientField(activeGradientScheme, "to", next.trim());
+                }}
+                onBlur={() => {
+                  if (!isHexColor(gradientToDraft)) setGradientToDraft(currentGradient.to);
+                }}
+                className="w-20 rounded bg-[var(--background)] px-2 py-1 font-mono text-[0.6875rem] text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <ConversationSoundSetting />
+
+      <section className="flex min-w-0 flex-col gap-2.5 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[var(--foreground)]">Chat Background</span>
+          {chatBackground && (
+            <button
+              type="button"
+              onClick={() => handleSelectBackground(null)}
+              className="inline-flex items-center gap-1 rounded-md bg-[var(--background)] px-2 py-1 text-[0.6875rem] font-medium text-[var(--destructive)] ring-1 ring-[var(--border)] hover:bg-[var(--destructive)]/10"
+            >
+              <X size="0.75rem" />
+              Remove
+            </button>
+          )}
+        </div>
+
+        <BackgroundPicker selected={chatBackground} onSelect={handleSelectBackground} />
+
+        <div className="flex min-w-0 flex-col gap-1 border-t border-[var(--border)]/60 pt-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[var(--foreground)]">Background Blur</span>
+            <span className="tabular-nums text-[var(--muted-foreground)]">{chatBackgroundBlur}px</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={24}
+            step={1}
+            value={chatBackgroundBlur}
+            aria-label="Background Blur"
+            onChange={(event) => setChatBackgroundBlur(Number(event.target.value))}
+            className="w-full min-w-0 accent-[var(--primary)]"
+          />
+        </div>
+      </section>
     </div>
   );
 }
 
 export function ThemesSettings() {
-  const { data: customThemes = [], isLoading } = useThemes();
+  const { data: themes = [], isLoading } = useThemes();
   const createTheme = useCreateTheme();
   const updateTheme = useUpdateTheme();
   const deleteTheme = useDeleteTheme();
   const setActiveTheme = useSetActiveTheme();
-  const fileRef = useRef<HTMLInputElement>(null);
-  const storedActiveCustomTheme = customThemes.find((theme) => theme.isActive) ?? null;
-  const activeCustomTheme =
-    storedActiveCustomTheme && isInjectableThemeCss(storedActiveCustomTheme.css) ? storedActiveCustomTheme : null;
-  const isSavingTheme = createTheme.isPending || updateTheme.isPending || setActiveTheme.isPending;
 
-  // Editor state
+  const importInputRef = useRef<HTMLInputElement>(null);
   const [editorOpen, setEditorOpen] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null); // null = creating new
+  const [editingThemeId, setEditingThemeId] = useState<string | null>(null);
   const [themeName, setThemeName] = useState("");
-  const [themeCss, setThemeCss] = useState("");
+  const [themeCss, setThemeCss] = useState(STARTER_THEME_CSS);
   const [previewEnabled, setPreviewEnabled] = useState(false);
+  const [importing, setImporting] = useState(false);
 
-  const openNewTheme = useCallback(() => {
-    setEditingId(null);
+  const activeCustomTheme = useMemo(
+    () => themes.find((item) => (item.isActive || item.active) && isInjectableThemeCss(item.css)) ?? null,
+    [themes],
+  );
+
+  const openCreateEditor = () => {
+    setEditingThemeId(null);
     setThemeName("");
-    setThemeCss(CSS_TEMPLATE);
+    setThemeCss(STARTER_THEME_CSS);
+    setPreviewEnabled(false);
     setEditorOpen(true);
-  }, []);
-
-  const openEditTheme = useCallback((theme: Theme) => {
-    setEditingId(theme.id);
-    setThemeName(theme.name);
-    setThemeCss(typeof theme.css === "string" ? theme.css : "");
-    setEditorOpen(true);
-  }, []);
-
-  const handleSave = useCallback(async () => {
-    try {
-      const themeInput = buildThemeSaveInput(themeName, themeCss);
-      if (editingId) {
-        await updateTheme.mutateAsync({ id: editingId, name: themeInput.name, css: themeInput.css });
-        toast.success(`Theme "${themeInput.name}" updated`);
-      } else {
-        const theme = await createTheme.mutateAsync(themeInput);
-        await setActiveTheme.mutateAsync(theme.id);
-        toast.success(`Theme "${themeInput.name}" saved and activated`);
-      }
-      setEditorOpen(false);
-    } catch (err) {
-      console.error("[ThemesSettings] Failed to save theme:", err);
-      toast.error("Couldn't save this theme. Fix any CSS or JSON errors, then try Save again.");
-    }
-  }, [createTheme, editingId, setActiveTheme, themeCss, themeName, updateTheme]);
-
-  const handleImportTheme = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const importedTheme = parseThemeImportText(file.name, text);
-
-      const latestThemes = await storageApi.list<Theme>("themes");
-      const duplicate = findImportedThemeDuplicate(latestThemes, importedTheme);
-      if (duplicate) {
-        toast.success(`Theme "${duplicate.name}" is already installed`);
-      } else {
-        await createTheme.mutateAsync({
-          name: importedTheme.name,
-          css: importedTheme.css,
-          installedAt: new Date().toISOString(),
-        });
-        toast.success(`Theme "${importedTheme.name}" imported`);
-      }
-    } catch (err) {
-      console.error("[ThemesSettings] Failed to import theme:", err);
-      toast.error("Failed to import theme. Ensure it's a valid CSS or JSON file.");
-    }
-    e.target.value = "";
   };
 
-  // â”€â”€ CSS Editor View â”€â”€
-  if (editorOpen) {
-    return (
-      <div className="flex flex-col gap-3">
-        {/* Header */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => setEditorOpen(false)}
-              className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--secondary)] hover:text-[var(--foreground)]"
-            >
-              <X size="0.875rem" />
-            </button>
-            <span className="text-xs font-semibold">{editingId ? "Edit Theme" : "New Theme"}</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => setPreviewEnabled(!previewEnabled)}
-              className={cn(
-                "flex items-center gap-1 rounded-md px-2 py-1 text-[0.625rem] transition-colors",
-                previewEnabled
-                  ? "bg-emerald-500/15 text-emerald-400"
-                  : "bg-[var(--secondary)] text-[var(--muted-foreground)]",
-              )}
-              title={previewEnabled ? "Disable live preview" : "Enable live preview"}
-            >
-              {previewEnabled ? <Eye size="0.6875rem" /> : <EyeOff size="0.6875rem" />}
-              Preview
-            </button>
-            <button
-              onClick={handleSave}
-              disabled={isSavingTheme}
-              className="flex items-center gap-1 rounded-md bg-[var(--primary)] px-2.5 py-1 text-[0.625rem] font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {isSavingTheme ? <Loader2 size="0.6875rem" className="animate-spin" /> : <Save size="0.6875rem" />}
-              {isSavingTheme ? "Saving..." : "Save"}
-            </button>
-          </div>
-        </div>
+  const openEditEditor = (themeItem: Theme) => {
+    setEditingThemeId(themeItem.id);
+    setThemeName(themeItem.name);
+    setThemeCss(themeItem.css);
+    setPreviewEnabled(false);
+    setEditorOpen(true);
+  };
 
-        {/* Theme name */}
-        <input
-          type="text"
-          value={themeName}
-          onChange={(e) => setThemeName(e.target.value)}
-          placeholder="Theme name..."
-          className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] outline-none transition-colors focus:border-[var(--primary)]/50"
-        />
+  const handleSaveTheme = async () => {
+    const input = buildThemeSaveInput(themeName, themeCss);
+    try {
+      if (editingThemeId) {
+        await updateTheme.mutateAsync({ id: editingThemeId, name: input.name, css: input.css });
+        toast.success(`Updated theme "${input.name}"`);
+      } else {
+        const created = await createTheme.mutateAsync(input);
+        if (isInjectableThemeCss(created.css)) {
+          await setActiveTheme.mutateAsync(created.id);
+        }
+        toast.success(`Created theme "${created.name}"`);
+      }
+      setEditorOpen(false);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't save theme." }));
+    }
+  };
 
-        {/* CSS textarea */}
-        <textarea
-          value={themeCss}
-          onChange={(e) => setThemeCss(e.target.value)}
-          spellCheck={false}
-          className="min-h-[22.5rem] resize-y rounded-lg border border-[var(--border)] bg-[#0d1117] p-3 font-mono text-[0.6875rem] leading-relaxed text-emerald-300 outline-none transition-colors focus:border-[var(--primary)]/50 placeholder:text-white/20"
-          placeholder="/* Enter your CSS here... */"
-        />
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const draft = parseThemeImportText(file.name, text);
+      const existing = await storageApi.list<Theme>("themes");
+      const duplicate = findImportedThemeDuplicate(existing, draft);
+      if (duplicate) {
+        toast.info(`Theme "${duplicate.name}" is already installed.`);
+        return;
+      }
+      const created = await createTheme.mutateAsync(buildThemeSaveInput(draft.name, draft.css));
+      toast.success(`Imported theme "${created.name}"`);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't import that theme file." }));
+    } finally {
+      setImporting(false);
+    }
+  };
 
-        <ThemePreview css={themeCss} enabled={previewEnabled} />
+  const handleExportTheme = async (themeItem: Theme) => {
+    try {
+      const result = await saveTextFileToUserSelectedLocation({
+        filename: `${sanitizeExportFilename(themeItem.name, "theme")}.json`,
+        content: JSON.stringify({ name: themeItem.name, css: themeItem.css }, null, 2),
+        title: "Export theme",
+        mimeType: "application/json",
+        filters: [{ name: "JSON", extensions: ["json"], mimeType: "application/json" }],
+      });
+      if (result !== "cancelled") {
+        toast.success(`Exported theme "${themeItem.name}"`);
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't export theme." }));
+    }
+  };
 
-        {/* Quick reference */}
-        <details className="group rounded-lg bg-[var(--secondary)]/50 ring-1 ring-[var(--border)]">
-          <summary className="cursor-pointer px-3 py-2 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]">
-            CSS Variable Reference
-          </summary>
-          <div className="border-t border-[var(--border)] px-3 py-2 font-mono text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
-            <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
-              <span>--background</span>
-              <span className="text-white/40">Page background</span>
-              <span>--foreground</span>
-              <span className="text-white/40">Main text</span>
-              <span>--primary</span>
-              <span className="text-white/40">Accent / buttons</span>
-              <span>--primary-foreground</span>
-              <span className="text-white/40">Text on primary</span>
-              <span>--secondary</span>
-              <span className="text-white/40">Cards / inputs</span>
-              <span>--card</span>
-              <span className="text-white/40">Card background</span>
-              <span>--border</span>
-              <span className="text-white/40">Borders</span>
-              <span>--muted-foreground</span>
-              <span className="text-white/40">Dimmed text</span>
-              <span>--sidebar</span>
-              <span className="text-white/40">Sidebar bg</span>
-              <span>--sidebar-border</span>
-              <span className="text-white/40">Sidebar border</span>
-              <span>--destructive</span>
-              <span className="text-white/40">Error / delete</span>
-              <span>--popover</span>
-              <span className="text-white/40">Dropdown bg</span>
-              <span>--accent</span>
-              <span className="text-white/40">Hover highlights</span>
-            </div>
-          </div>
-        </details>
-      </div>
-    );
-  }
+  const handleDeleteTheme = async (themeItem: Theme) => {
+    try {
+      await deleteTheme.mutateAsync(themeItem.id);
+      toast.success(`Deleted theme "${themeItem.name}"`);
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't delete theme." }));
+    }
+  };
 
-  // â”€â”€ Theme List View â”€â”€
+  const saving = createTheme.isPending || updateTheme.isPending || setActiveTheme.isPending;
+
   return (
     <div
       id="settings-destination-themes"
-      className="scroll-mt-4 flex flex-col gap-4 rounded-xl transition-shadow duration-700"
+      className="scroll-mt-4 flex min-w-0 flex-col gap-3 rounded-xl transition-shadow duration-700"
     >
-      <div className="flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
-        <Palette size="0.75rem" />
-        Create or import custom CSS themes. Themes are stored locally in this Tauri app, while extensions stay local to
-        this device.
-      </div>
-      <a
-        href="?safe-mode=customizations"
-        className="self-start text-[0.6875rem] text-[var(--primary)] underline-offset-4 hover:underline"
-      >
-        Open customization safe mode
-      </a>
-
-      {/* Action buttons */}
-      <div className="flex gap-2">
-        <button
-          onClick={openNewTheme}
-          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border-2 border-dashed border-[var(--primary)]/30 bg-[var(--primary)]/5 p-3 text-xs text-[var(--primary)] transition-all hover:border-[var(--primary)]/50 hover:bg-[var(--primary)]/10"
-        >
-          <Plus size="0.875rem" /> Create Theme
-        </button>
-        <button
-          onClick={() => fileRef.current?.click()}
-          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border-2 border-dashed border-[var(--border)] p-3 text-xs text-[var(--muted-foreground)] transition-all hover:border-[var(--primary)]/40 hover:bg-[var(--secondary)]/50"
-        >
-          <Download size="0.875rem" /> Import File
-        </button>
-      </div>
-      <input ref={fileRef} type="file" accept=".css,.json" className="hidden" onChange={handleImportTheme} />
-
-      {/* Active theme: None option */}
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium">Installed Themes</span>
-        <button
-          onClick={() =>
-            setActiveTheme.mutate(null, {
-              onError: (err) => {
-                console.error("[ThemesSettings] Failed to reset active theme:", err);
-                toast.error("Couldn't reset the active theme. Try again.");
-              },
-            })
-          }
-          className={cn(
-            "flex items-center gap-2 rounded-lg px-3 py-2 text-xs transition-all",
-            activeCustomTheme === null
-              ? "bg-[var(--primary)]/15 text-[var(--primary)] ring-1 ring-[var(--primary)]/30"
-              : "bg-[var(--secondary)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]",
-          )}
-        >
-          <Palette size="0.75rem" />
-          Default Theme
-          {activeCustomTheme === null && <Check size="0.75rem" className="ml-auto" />}
-        </button>
-
-        {/* Custom theme list */}
-        {customThemes.map((t) => {
-          const hasValidCss = isInjectableThemeCss(t.css);
-          const isActive = hasValidCss && activeCustomTheme?.id === t.id;
-          return (
-            <div
-              key={t.id}
-              className={cn(
-                "flex items-center gap-2 rounded-lg px-3 py-2 text-xs transition-all",
-                isActive
-                  ? "bg-[var(--primary)]/15 text-[var(--primary)] ring-1 ring-[var(--primary)]/30"
-                  : "bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)]",
-              )}
-            >
+      {editorOpen ? (
+        <div className="flex min-w-0 flex-col gap-3 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)]/60 pb-2.5">
+            <div className="flex min-w-0 items-center gap-2">
               <button
-                disabled={!hasValidCss}
-                onClick={() =>
-                  setActiveTheme.mutate(t.id, {
-                    onError: (err) => {
-                      console.error("[ThemesSettings] Failed to activate theme:", err);
-                      toast.error("Couldn't switch to that theme. Try again.");
-                    },
-                  })
-                }
-                className="flex min-w-0 flex-1 items-center gap-2 disabled:cursor-not-allowed disabled:opacity-60"
-                title={hasValidCss ? "Activate theme" : "This theme has invalid or empty CSS"}
+                type="button"
+                aria-label="Close theme editor"
+                onClick={() => setEditorOpen(false)}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
               >
-                <FileCode2 size="0.75rem" className="shrink-0" />
-                <span className="flex min-w-0 flex-1 flex-col items-start">
-                  <span className="truncate">{t.name}</span>
-                  {!hasValidCss && (
-                    <span className="text-[0.5625rem] text-[var(--destructive)]">Invalid or empty CSS</span>
-                  )}
-                </span>
-                {isActive && <Check size="0.75rem" className="shrink-0" />}
+                <X size="0.875rem" />
+              </button>
+              <h3 className="truncate text-xs font-semibold text-[var(--foreground)]">
+                {editingThemeId ? "Edit Theme" : "New Theme"}
+              </h3>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={previewEnabled}
+                onClick={() => setPreviewEnabled((prev) => !prev)}
+                className={cn(
+                  "rounded-lg px-2.5 py-1.5 text-xs font-medium ring-1 transition-colors",
+                  previewEnabled
+                    ? "bg-[var(--primary)]/15 text-[var(--primary)] ring-[var(--primary)]/40"
+                    : "bg-[var(--background)] text-[var(--muted-foreground)] ring-[var(--border)] hover:text-[var(--foreground)]",
+                )}
+              >
+                Preview
               </button>
               <button
-                onClick={() => openEditTheme(t)}
-                className="rounded p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--primary)]/10 hover:text-[var(--primary)]"
-                title="Edit theme CSS"
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSaveTheme()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
               >
-                <Code size="0.6875rem" />
-              </button>
-              <button
-                onClick={() => {
-                  void (async () => {
-                    try {
-                      const result = await saveTextFileToUserSelectedLocation({
-                        filename: `${t.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`,
-                        content: JSON.stringify({ name: t.name, css: t.css }, null, 2),
-                        title: "Export theme",
-                        mimeType: "application/json",
-                        filters: [{ name: "JSON", extensions: ["json"] }],
-                      });
-                      if (result !== "cancelled") toast.success(`Theme "${t.name}" exported`);
-                    } catch (err) {
-                      console.error("[ThemesSettings] Failed to export theme:", err);
-                      toast.error("Couldn't export the theme. Try again.");
-                    }
-                  })();
-                }}
-                className="rounded p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-emerald-500/10 hover:text-emerald-400"
-                title="Export theme"
-              >
-                <Upload size="0.6875rem" />
-              </button>
-              <button
-                onClick={() => {
-                  void (async () => {
-                    try {
-                      await deleteTheme.mutateAsync(t.id);
-                      toast.success(`Theme "${t.name}" removed`);
-                    } catch (err) {
-                      console.error("[ThemesSettings] Failed to remove theme:", err);
-                      toast.error("Couldn't remove the theme. Try again.");
-                    }
-                  })();
-                }}
-                className="rounded p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
-                title="Remove theme"
-              >
-                <Trash2 size="0.6875rem" />
+                {saving ? <Loader2 size="0.75rem" className="animate-spin" /> : <Save size="0.75rem" />}
+                Save
               </button>
             </div>
-          );
-        })}
+          </div>
 
-        {isLoading && customThemes.length === 0 && (
-          <p className="py-2 text-center text-[0.625rem] text-[var(--muted-foreground)]">Loading custom themes...</p>
-        )}
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Theme Name</span>
+            <input
+              type="text"
+              value={themeName}
+              onChange={(event) => setThemeName(event.target.value)}
+              placeholder="My Custom Theme"
+              className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+            />
+          </label>
 
-        {!isLoading && customThemes.length === 0 && (
-          <p className="py-2 text-center text-[0.625rem] text-[var(--muted-foreground)]">
-            No custom themes yet. Create one or import a .css file above.
-          </p>
-        )}
-      </div>
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Theme CSS</span>
+            <textarea
+              rows={10}
+              spellCheck={false}
+              value={themeCss}
+              onChange={(event) => setThemeCss(event.target.value)}
+              className="min-h-48 w-full min-w-0 resize-y rounded-lg bg-[var(--background)] p-2.5 font-mono text-xs leading-relaxed text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+            />
+          </label>
 
-      {/* Info box */}
-      <div className="rounded-lg bg-[var(--secondary)]/50 p-2.5 text-[0.625rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
-        <strong>Tip:</strong> CSS themes can override any CSS variable (e.g.{" "}
-        <code className="rounded bg-[var(--secondary)] px-1">--background</code>,{" "}
-        <code className="rounded bg-[var(--secondary)] px-1">--primary</code>) or add custom styles. JSON themes should
-        have <code className="rounded bg-[var(--secondary)] px-1">{`{ "name": "...", "css": "..." }`}</code> format.
-        Imported theme files are stored locally but do not auto-activate.
-      </div>
+          <ThemePreview css={themeCss} enabled={previewEnabled} />
+
+          <details className="rounded-lg bg-[var(--background)]/50 p-2.5 ring-1 ring-[var(--border)]">
+            <summary className="cursor-pointer text-xs font-medium text-[var(--foreground)]">
+              CSS Variable Reference
+            </summary>
+            <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              {THEME_CSS_VARIABLES.map(([token, description]) => (
+                <div key={token} className="min-w-0 rounded bg-[var(--secondary)]/45 px-2 py-1 text-[0.625rem]">
+                  <code className="block truncate font-mono font-semibold text-[var(--primary)]">{token}</code>
+                  <span className="text-[var(--muted-foreground)]">{description}</span>
+                </div>
+              ))}
+            </div>
+          </details>
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={openCreateEditor}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90"
+              >
+                <Plus size="0.8125rem" />
+                Create Theme
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".css,.json"
+                className="hidden"
+                onChange={(event) => void handleImportFile(event)}
+              />
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => importInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--background)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
+              >
+                {importing ? <Loader2 size="0.8125rem" className="animate-spin" /> : <Upload size="0.8125rem" />}
+                Import File
+              </button>
+            </div>
+            <a
+              href="?safe-mode=customizations"
+              className="text-[0.6875rem] font-medium text-[var(--primary)] hover:underline"
+            >
+              Open customization safe mode
+            </a>
+          </div>
+
+          <button
+            type="button"
+            disabled={setActiveTheme.isPending}
+            onClick={() => setActiveTheme.mutate(null)}
+            className={cn(
+              "flex min-w-0 items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors",
+              !activeCustomTheme
+                ? "border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--foreground)]"
+                : "border-[var(--border)] bg-[var(--secondary)]/35 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Palette size="0.875rem" className="shrink-0 text-[var(--primary)]" />
+              <div className="min-w-0">
+                <span className="block truncate text-xs font-semibold">Default Theme</span>
+                <span className="block text-[0.625rem] text-[var(--muted-foreground)]">
+                  Built-in De-Koi colors and styling
+                </span>
+              </div>
+            </div>
+            {!activeCustomTheme && <Check size="0.875rem" className="shrink-0 text-[var(--primary)]" />}
+          </button>
+
+          {isLoading ? (
+            <div className="flex items-center gap-2 rounded-xl bg-[var(--secondary)]/35 px-3 py-3 text-xs text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
+              <Loader2 size="0.875rem" className="animate-spin" />
+              Loading themes…
+            </div>
+          ) : themes.length === 0 ? (
+            <div className="rounded-xl bg-[var(--secondary)]/35 px-3 py-4 text-center text-xs text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
+              No custom themes installed yet. Create one or import a <code className="font-mono">.css</code> /{" "}
+              <code className="font-mono">.json</code> file.
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {themes.map((themeItem) => {
+                const validCss = isInjectableThemeCss(themeItem.css);
+                const isActive = Boolean(themeItem.isActive || themeItem.active) && validCss;
+                return (
+                  <div
+                    key={themeItem.id}
+                    className={cn(
+                      "flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border p-2.5",
+                      isActive
+                        ? "border-[var(--primary)] bg-[var(--primary)]/10"
+                        : "border-[var(--border)] bg-[var(--secondary)]/35",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      disabled={!validCss || setActiveTheme.isPending}
+                      onClick={() => setActiveTheme.mutate(themeItem.id)}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-semibold text-[var(--foreground)]">
+                          {themeItem.name}
+                        </span>
+                        {!validCss && (
+                          <span className="block text-[0.625rem] text-[var(--destructive)]">Invalid or empty CSS</span>
+                        )}
+                      </span>
+                      {isActive && <Check size="0.875rem" className="shrink-0 text-[var(--primary)]" />}
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label={`Edit ${themeItem.name}`}
+                        title="Edit theme"
+                        onClick={() => openEditEditor(themeItem)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--background)] hover:text-[var(--foreground)]"
+                      >
+                        <Pencil size="0.75rem" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Export ${themeItem.name}`}
+                        title="Export theme"
+                        onClick={() => void handleExportTheme(themeItem)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--background)] hover:text-[var(--foreground)]"
+                      >
+                        <Download size="0.75rem" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete ${themeItem.name}`}
+                        title="Delete theme"
+                        disabled={deleteTheme.isPending}
+                        onClick={() => void handleDeleteTheme(themeItem)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)] disabled:opacity-50"
+                      >
+                        <Trash2 size="0.75rem" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="rounded-xl bg-[var(--secondary)]/25 p-3 text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
+            <strong className="font-semibold text-[var(--foreground)]">Tip:</strong> If a custom theme makes the UI hard
+            to read, use the customization safe mode link above to turn off custom themes and extensions cleanly.
+          </div>
+        </>
+      )}
     </div>
   );
 }
 
-const CSS_TEMPLATE = `/* â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-   My Custom Theme
-   â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• */
-
-:root {
-  /* â”€â”€ Core Colors â”€â”€ */
-  /* --background: #0a0a0f; */
-  /* --foreground: #e4e4e7; */
-  /* --primary: #a78bfa; */
-  /* --primary-foreground: #fff; */
-
-  /* â”€â”€ Surface Colors â”€â”€ */
-  /* --card: #111118; */
-  /* --secondary: #1a1a24; */
-  /* --accent: #252534; */
-  /* --popover: #111118; */
-
-  /* â”€â”€ Borders â”€â”€ */
-  /* --border: #27272a; */
-  /* --sidebar-border: #27272a; */
-
-  /* â”€â”€ Text â”€â”€ */
-  /* --muted-foreground: #71717a; */
-
-  /* â”€â”€ Sidebar â”€â”€ */
-  /* --sidebar: #0c0c12; */
-}
-
-/* Uncomment and edit the variables above.
-   You can also add any custom CSS below: */
-`;
-
 export function ExtensionsSettings() {
-  const { data: extensions, isLoading } = useExtensions();
-  const extensionList = extensions ?? [];
+  const { data: extensions = [], isLoading } = useExtensions();
   const createExtension = useCreateExtension();
   const updateExtension = useUpdateExtension();
   const deleteExtension = useDeleteExtension();
   const { data: retainedData = [] } = useExtensionRetainedData();
-  const purgeRetainedData = usePurgeRetainedExtensionData();
   const reconnectData = useReconnectExtensionData();
-  const [removingExtension, setRemovingExtension] = useState<(typeof extensionList)[number] | null>(null);
-  const [activatingExtension, setActivatingExtension] = useState<(typeof extensionList)[number] | null>(null);
-  const deviceActivation = useExtensionDeviceActivation(activatingExtension);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const purgeRetainedData = usePurgeRetainedExtensionData();
 
-  const handleRemoveExtension = async (dataPolicy: "retain" | "purge") => {
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+  const [removingExtension, setRemovingExtension] = useState<InstalledExtension | null>(null);
+  const [activatingExtension, setActivatingExtension] = useState<InstalledExtension | null>(null);
+
+  const deviceActivation = useExtensionDeviceActivation(activatingExtension);
+
+  const handleImportExtension = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const imported = buildImportedExtensionInput(file.name, text, new Date().toISOString());
+      const created = await createExtension.mutateAsync(imported.input);
+
+      if (!imported.hasRunnableJavaScript && isInjectableExtensionCss(created.css)) {
+        let compatibility: "compatible" | "incompatible" | "not-declared" = "not-declared";
+        try {
+          compatibility = extensionCompatibilityStatus(created.compatibility?.deKoi);
+        } catch {
+          compatibility = "incompatible";
+        }
+        if (compatibility !== "incompatible") {
+          const fingerprint = await extensionConsentFingerprint(created);
+          extensionDeviceConsentStore.grant(currentRuntimeConsentScope(), created.id, fingerprint, {
+            css: true,
+            javascript: false,
+          });
+        }
+      }
+
+      if (imported.hasRunnableJavaScript) {
+        toast.success(
+          `Imported "${created.name}". JavaScript extensions install disabled until you review and activate device access.`,
+        );
+      } else {
+        toast.success(`Imported extension "${created.name}".`);
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't import that extension file." }));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleRemoveConfirm = async (policy: "retain" | "purge") => {
     if (!removingExtension) return;
     try {
-      const result = await deleteExtension.mutateAsync({ id: removingExtension.id, dataPolicy });
+      await deleteExtension.mutateAsync({ id: removingExtension.id, dataPolicy: policy });
+      extensionDeviceConsentStore.revoke(currentRuntimeConsentScope(), removingExtension.id);
       toast.success(
-        result.retainedMemoryRows > 0
-          ? `Removed ${removingExtension.name} and kept ${result.retainedMemoryRows} data record${result.retainedMemoryRows === 1 ? "" : "s"}.`
-          : `Removed ${removingExtension.name}.`,
+        policy === "purge"
+          ? `Removed "${removingExtension.name}" and its local data.`
+          : `Removed "${removingExtension.name}".`,
       );
       setRemovingExtension(null);
     } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't remove that extension. Try again." }));
+      toast.error(toUserMessage(error, { fallback: "Couldn't remove extension." }));
     }
-  };
-
-  const handleToggleExtension = async (ext: (typeof extensionList)[number]) => {
-    const nextEnabled = !ext.enabled;
-    updateExtension.mutate({ id: ext.id, enabled: nextEnabled });
-  };
-
-  const handleImportExtension = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const installedAt = new Date().toISOString();
-
-      const result = buildImportedExtensionInput(file.name, text, installedAt);
-      const created = await createExtension.mutateAsync(result.input);
-      if (
-        !result.hasRunnableJavaScript &&
-        created.css?.trim() &&
-        extensionCompatibilityStatus(created.compatibility?.deKoi) !== "incompatible"
-      ) {
-        const fingerprint = await extensionConsentFingerprint(created);
-        extensionDeviceConsentStore.grant(currentRuntimeConsentScope(), created.id, fingerprint, {
-          css: true,
-          javascript: false,
-        });
-      }
-      toast.success(
-        result.hasRunnableJavaScript
-          ? `Extension "${result.input.name}" installed disabled. Review it before enabling.`
-          : `Extension "${result.input.name}" installed`,
-      );
-    } catch (err) {
-      toast.error(
-        toUserMessage(err, {
-          fallback: "Couldn't import that extension. Choose a supported extension file and try again.",
-        }),
-      );
-    }
-    e.target.value = "";
   };
 
   return (
     <div
       id="settings-destination-extensions"
-      className="scroll-mt-4 flex flex-col gap-4 rounded-xl transition-shadow duration-700"
+      className="scroll-mt-4 flex min-w-0 flex-col gap-3 rounded-xl transition-shadow duration-700"
     >
-      <div className="flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
-        <Puzzle size="0.75rem" />
-        Install custom extensions to add new features and styles.
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--foreground)]">
+            <Puzzle size="0.875rem" className="shrink-0 text-[var(--primary)]" />
+            Installed Extensions
+          </div>
+          <p className="mt-0.5 text-[0.625rem] text-[var(--muted-foreground)]">
+            Import <code className="font-mono">.json</code>, <code className="font-mono">.css</code>, or{" "}
+            <code className="font-mono">.js</code> add-ons and control device-level access.
+          </p>
+        </div>
+        <div className="shrink-0">
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,.css,.js"
+            className="hidden"
+            onChange={(event) => void handleImportExtension(event)}
+          />
+          <button
+            type="button"
+            disabled={importing}
+            onClick={() => importInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {importing ? <Loader2 size="0.8125rem" className="animate-spin" /> : <Upload size="0.8125rem" />}
+            Import Extension
+          </button>
+        </div>
       </div>
 
-      {/* Import button */}
-      <button
-        onClick={() => fileRef.current?.click()}
-        className="flex items-center justify-center gap-1.5 rounded-lg border-2 border-dashed border-[var(--border)] p-3 text-xs text-[var(--muted-foreground)] transition-all hover:border-[var(--primary)]/40 hover:bg-[var(--secondary)]/50"
-      >
-        <Download size="0.875rem" /> Import Extension (.json, .css, or .js)
-      </button>
-      <input ref={fileRef} type="file" accept=".json,.css,.js" className="hidden" onChange={handleImportExtension} />
+      {isLoading ? (
+        <div className="flex items-center gap-2 rounded-xl bg-[var(--secondary)]/35 px-3 py-3 text-xs text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
+          <Loader2 size="0.875rem" className="animate-spin" />
+          Loading extensions…
+        </div>
+      ) : extensions.length === 0 ? (
+        <div className="rounded-xl bg-[var(--secondary)]/35 px-3 py-4 text-center text-xs text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
+          No extensions installed yet.
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {extensions.map((ext) => {
+            const hasValidCss = isInjectableExtensionCss(ext.css);
+            const hasValidJavaScript = extensionHasRunnableJavaScript(ext);
+            const hasRunnableContent = hasValidCss || hasValidJavaScript;
+            const isEffectivelyEnabled = ext.enabled && hasRunnableContent;
+            const hasInvalidCss = Boolean(ext.css?.trim()) && !hasValidCss;
+            const permissionCount = ext.permissions?.length ?? 0;
 
-      {/* Extension list */}
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium">Installed Extensions</span>
-
-        {extensionList.map((ext) => {
-          const hasValidCss = isInjectableExtensionCss(ext.css);
-          const hasValidJavaScript = extensionHasRunnableJavaScript(ext);
-          const hasRunnableContent = hasValidCss || hasValidJavaScript;
-          const isEffectivelyEnabled = ext.enabled && hasRunnableContent;
-          return (
-            <div
-              key={ext.id}
-              className={cn(
-                "flex items-center gap-2 rounded-lg px-3 py-2 text-xs transition-all",
-                isEffectivelyEnabled
-                  ? "bg-[var(--secondary)] text-[var(--secondary-foreground)]"
-                  : "bg-[var(--secondary)]/40 text-[var(--muted-foreground)]",
-              )}
-            >
-              <button
-                disabled={!hasRunnableContent && !ext.enabled}
-                onClick={() => void handleToggleExtension(ext)}
-                className={cn(
-                  "rounded p-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                  isEffectivelyEnabled
-                    ? "text-emerald-400 hover:text-emerald-300"
-                    : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-                )}
-                title={
-                  !hasRunnableContent
-                    ? "This extension has no valid CSS or JavaScript"
-                    : ext.enabled
-                      ? "Disable extension"
-                      : "Enable extension"
-                }
-              >
-                {isEffectivelyEnabled ? <Power size="0.75rem" /> : <PowerOff size="0.75rem" />}
-              </button>
-              <div className="flex flex-1 flex-col min-w-0">
-                <span className="truncate font-medium">{ext.name}</span>
-                {ext.description && (
-                  <span className="truncate text-[0.625rem] text-[var(--muted-foreground)]">{ext.description}</span>
-                )}
-                {ext.packageId && (
-                  <span className="truncate text-[0.625rem] text-[var(--muted-foreground)]">
-                    {ext.packageId}
-                    {ext.packageVersion ? ` v${ext.packageVersion}` : ""}
-                    {ext.permissions?.length ? ` - ${ext.permissions.length} permissions` : ""}
-                  </span>
-                )}
-                {!hasRunnableContent && (
-                  <span className="text-[0.5625rem] text-[var(--destructive)]">
-                    Inactive: no valid CSS or JavaScript
-                  </span>
-                )}
-                {ext.css != null && !hasValidCss && hasValidJavaScript && (
-                  <span className="text-[0.5625rem] text-[var(--destructive)]">Invalid CSS will not run</span>
-                )}
-              </div>
-              <button
-                onClick={() => setRemovingExtension(ext)}
-                className="rounded p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
-                title="Remove extension"
-              >
-                <Trash2 size="0.6875rem" />
-              </button>
-              <button
-                onClick={() => setActivatingExtension(ext)}
-                disabled={!hasRunnableContent}
-                className="rounded px-1.5 py-1 text-[0.625rem] text-[var(--primary)] ring-1 ring-[var(--primary)]/30 disabled:cursor-not-allowed disabled:opacity-50"
-                title={
-                  hasRunnableContent ? "Manage activation on this device" : "No valid extension content to activate"
-                }
-              >
-                Device access
-              </button>
-            </div>
-          );
-        })}
-
-        {!isLoading && extensionList.length === 0 && (
-          <p className="py-2 text-center text-[0.625rem] text-[var(--muted-foreground)]">
-            No extensions installed. Import a .json, .css, or .js extension file above.
-          </p>
-        )}
-      </div>
-
-      {retainedData.length > 0 && (
-        <div className="flex flex-col gap-2 rounded-lg bg-[var(--secondary)]/40 p-3 ring-1 ring-[var(--border)]">
-          <span className="text-xs font-medium">Retained extension data</span>
-          <p className="text-[0.625rem] text-[var(--muted-foreground)]">
-            Data kept after removal stays inactive until you explicitly reconnect it to the same package.
-          </p>
-          {retainedData.map((retained) => {
-            const match = extensionList.find(
-              (extension) => retained.packageId && extension.packageId === retained.packageId,
-            );
             return (
               <div
-                key={retained.id}
-                className="flex flex-wrap items-center gap-2 rounded-md bg-[var(--card)] p-2 text-[0.625rem]"
+                key={ext.id}
+                className="flex min-w-0 flex-col gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">
-                    {retained.name || retained.packageId || "Removed extension"}
+                <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!hasRunnableContent && !ext.enabled}
+                      aria-label={ext.enabled ? `Disable ${ext.name}` : `Enable ${ext.name}`}
+                      aria-pressed={isEffectivelyEnabled}
+                      onClick={() => updateExtension.mutate({ id: ext.id, enabled: !ext.enabled })}
+                      className={cn(
+                        "mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ring-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                        isEffectivelyEnabled
+                          ? "bg-emerald-500/15 text-emerald-500 ring-emerald-500/35"
+                          : "bg-[var(--background)] text-[var(--muted-foreground)] ring-[var(--border)] hover:text-[var(--foreground)]",
+                      )}
+                    >
+                      <Power size="0.8125rem" />
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-semibold text-[var(--foreground)]">{ext.name}</div>
+                      {ext.description && (
+                        <p className="mt-0.5 break-words text-[0.6875rem] leading-snug text-[var(--muted-foreground)]">
+                          {ext.description}
+                        </p>
+                      )}
+                      {(ext.packageId || ext.packageVersion || permissionCount > 0) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[0.625rem] text-[var(--muted-foreground)]">
+                          {ext.packageId && (
+                            <span className="rounded bg-[var(--background)] px-1.5 py-0.5 font-mono ring-1 ring-[var(--border)]">
+                              {ext.packageId}
+                            </span>
+                          )}
+                          {ext.packageVersion && (
+                            <span className="rounded bg-[var(--background)] px-1.5 py-0.5 font-mono ring-1 ring-[var(--border)]">
+                              v{ext.packageVersion}
+                            </span>
+                          )}
+                          {permissionCount > 0 && (
+                            <span>
+                              {permissionCount} permission{permissionCount === 1 ? "" : "s"}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[var(--muted-foreground)]">
-                    {retained.packageId || "Legacy extension"}
-                    {retained.packageVersion ? ` v${retained.packageVersion}` : ""}
-                    {` · ${retained.rowCount} record${retained.rowCount === 1 ? "" : "s"}`}
-                    {` · kept ${Number.isNaN(Date.parse(retained.retainedAt)) ? retained.retainedAt : new Date(retained.retainedAt).toLocaleString()}`}
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!hasRunnableContent}
+                      onClick={() => setActivatingExtension(ext)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--background)] px-2.5 py-1.5 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Shield size="0.75rem" />
+                      Device access
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${ext.name}`}
+                      onClick={() => setRemovingExtension(ext)}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
+                    >
+                      <Trash2 size="0.75rem" />
+                    </button>
                   </div>
                 </div>
-                {match && (
-                  <button
-                    onClick={() => reconnectData.mutate({ extensionId: match.id, retentionId: retained.id })}
-                    disabled={reconnectData.isPending}
-                    className="rounded-md bg-[var(--secondary)] px-2 py-1"
-                  >
-                    Reconnect
-                  </button>
+
+                {(hasInvalidCss || !hasRunnableContent) && (
+                  <div className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[0.625rem] text-amber-500 ring-1 ring-amber-500/25">
+                    <AlertTriangle size="0.75rem" className="mt-0.5 shrink-0" />
+                    <span>
+                      {hasInvalidCss
+                        ? "This extension's CSS is invalid or exceeds the size limit and will not be injected."
+                        : "This extension has no runnable CSS or JavaScript content and remains inactive."}
+                    </span>
+                  </div>
                 )}
-                <button
-                  onClick={() => purgeRetainedData.mutate(retained.id)}
-                  disabled={purgeRetainedData.isPending}
-                  className="rounded-md px-2 py-1 text-[var(--destructive)]"
-                >
-                  Delete data
-                </button>
               </div>
             );
           })}
         </div>
       )}
 
-      {/* Info box */}
-      <div className="rounded-lg bg-[var(--secondary)]/50 p-2.5 text-[0.625rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
-        <strong>JSON format:</strong>{" "}
-        <code className="rounded bg-[var(--secondary)] px-1">{`{ "name": "...", "description": "...", "css": "..." }`}</code>
-        . Extensions can inject custom CSS and/or JavaScript to modify the UI.
+      {retainedData.length > 0 && (
+        <section className="flex min-w-0 flex-col gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+          <h3 className="text-xs font-semibold text-[var(--foreground)]">Retained extension data</h3>
+          <div className="flex flex-col gap-2">
+            {retainedData.map((record) => {
+              const matchingExtension = record.packageId
+                ? extensions.find((ext) => ext.packageId === record.packageId)
+                : undefined;
+              return (
+                <div
+                  key={record.id}
+                  className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--background)]/55 p-2.5 ring-1 ring-[var(--border)]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-semibold text-[var(--foreground)]">
+                      {record.name || record.packageId || record.originalExtensionId}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.625rem] text-[var(--muted-foreground)]">
+                      {record.packageId && <span className="font-mono">{record.packageId}</span>}
+                      {record.packageVersion && <span className="font-mono">v{record.packageVersion}</span>}
+                      <span>
+                        {record.rowCount} row{record.rowCount === 1 ? "" : "s"}
+                      </span>
+                      <span>Kept {new Date(record.retainedAt).toLocaleDateString()}</span>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {matchingExtension && (
+                      <button
+                        type="button"
+                        disabled={reconnectData.isPending}
+                        onClick={() =>
+                          reconnectData.mutate(
+                            { extensionId: matchingExtension.id, retentionId: record.id },
+                            {
+                              onSuccess: () =>
+                                toast.success(`Reconnected retained data to "${matchingExtension.name}".`),
+                            },
+                          )
+                        }
+                        className="rounded-md bg-[var(--primary)] px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                      >
+                        Reconnect
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={purgeRetainedData.isPending}
+                      onClick={() =>
+                        purgeRetainedData.mutate(record.id, {
+                          onSuccess: () => toast.success("Deleted retained extension data."),
+                        })
+                      }
+                      className="rounded-md bg-[var(--destructive)]/10 px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--destructive)] ring-1 ring-[var(--destructive)]/30 hover:bg-[var(--destructive)]/20 disabled:opacity-50"
+                    >
+                      Delete data
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <div className="rounded-xl bg-[var(--secondary)]/25 p-3 text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)] ring-1 ring-[var(--border)]">
+        <div className="mb-1 flex items-center gap-1.5 font-semibold text-[var(--foreground)]">
+          <Code2 size="0.75rem" />
+          Extension JSON format
+        </div>
+        <p>
+          Import a package JSON with <code className="font-mono">manifestVersion: 1</code>,{" "}
+          <code className="font-mono">id</code>, <code className="font-mono">version</code>,{" "}
+          <code className="font-mono">compatibility.deKoi</code>, and <code className="font-mono">entrypoints</code> (
+          <code className="font-mono">css</code> / <code className="font-mono">js</code>), or a legacy JSON object with{" "}
+          <code className="font-mono">name</code>, <code className="font-mono">css</code>, and{" "}
+          <code className="font-mono">js</code>.
+        </p>
       </div>
-      {removingExtension && (
-        <ExtensionRemovalDialog
-          extension={removingExtension}
-          pending={deleteExtension.isPending}
-          onCancel={() => setRemovingExtension(null)}
-          onRemove={(policy) => void handleRemoveExtension(policy)}
-        />
-      )}
-      {activatingExtension && (
-        <ExtensionActivationDialog
-          extension={activatingExtension}
-          compatibility={deviceActivation.compatibility}
-          canActivate={deviceActivation.canActivate}
-          consent={deviceActivation.consent}
-          onCancel={() => setActivatingExtension(null)}
-          onActivate={(activation) => {
-            if (!activatingExtension.enabled) updateExtension.mutate({ id: activatingExtension.id, enabled: true });
-            if (deviceActivation.grant(activation)) {
-              toast.success(`${activatingExtension.name} is active on this device.`);
+
+      {removingExtension &&
+        createPortal(
+          <ExtensionRemovalDialog
+            extension={removingExtension}
+            pending={deleteExtension.isPending}
+            onCancel={() => setRemovingExtension(null)}
+            onRemove={(policy) => void handleRemoveConfirm(policy)}
+          />,
+          document.body,
+        )}
+
+      {activatingExtension &&
+        createPortal(
+          <ExtensionActivationDialog
+            extension={activatingExtension}
+            compatibility={deviceActivation.compatibility}
+            canActivate={deviceActivation.canActivate}
+            consent={deviceActivation.consent}
+            onCancel={() => setActivatingExtension(null)}
+            onActivate={(activation) => {
+              if (!activatingExtension.enabled) {
+                updateExtension.mutate({ id: activatingExtension.id, enabled: true });
+              }
+              if (deviceActivation.grant(activation)) {
+                toast.success(`Activated "${activatingExtension.name}" on this device.`);
+                setActivatingExtension(null);
+              } else {
+                toast.error("Couldn't activate this extension on this device.");
+              }
+            }}
+            onRevoke={() => {
+              deviceActivation.revoke();
+              toast.success(`Deactivated "${activatingExtension.name}" on this device.`);
               setActivatingExtension(null);
-            }
-          }}
-          onRevoke={() => {
-            deviceActivation.revoke();
-            toast.success(`${activatingExtension.name} is inactive on this device.`);
-            setActivatingExtension(null);
-          }}
-        />
-      )}
+            }}
+          />,
+          document.body,
+        )}
     </div>
   );
 }
 
 export function ImportSettings() {
-  const openModal = useUIStore((s) => s.openModal);
   const qc = useQueryClient();
+  const openModal = useUIStore((s) => s.openModal);
   const setActiveChatId = useChatStore((s) => s.setActiveChatId);
+  const legacyFileInputRef = useRef<HTMLInputElement>(null);
+  const [importingLegacy, setImportingLegacy] = useState(false);
 
-  const handleMarinaraImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleLegacyFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || importingLegacy) return;
+    setImportingLegacy(true);
     try {
-      const head = file.size >= 4 ? new Uint8Array(await file.slice(0, 4).arrayBuffer()) : new Uint8Array();
-      const isZip = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
-      let data: {
-        success?: boolean;
-        name?: string;
-        type?: string;
-        error?: string;
-      };
+      const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      const isZip = header.length >= 2 && header[0] === 0x50 && header[1] === 0x4b;
+      let result: { success?: boolean; error?: string; name?: string; message?: string };
+
       if (isZip) {
-        data = await importApi.marinaraFile({
+        result = await importApi.marinaraFile({
           file,
           fields: {
             timestampOverrides: JSON.stringify({
@@ -2986,303 +2302,186 @@ export function ImportSettings() {
           },
         });
       } else {
-        let envelope: unknown;
-        try {
-          envelope = JSON.parse(await file.text());
-        } catch {
-          throw new Error("parse");
-        }
-        data = await importApi.marinara(envelope);
+        const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+        result = await importApi.marinara({
+          ...parsed,
+          timestampOverrides: {
+            createdAt: file.lastModified,
+            updatedAt: file.lastModified,
+          },
+        });
       }
-      if (data.success) {
-        qc.invalidateQueries();
-        toast.success(`Imported ${data.name ?? data.type} successfully!`);
-      } else {
-        toast.error(toUserMessage(data.error, "importSettings"));
+
+      if (result?.success === false) {
+        throw new Error(result.error ?? result.message ?? "Import failed.");
       }
-    } catch (err) {
-      if (err instanceof Error && err.message === "parse") {
-        toast.error("Import failed. Make sure this is a valid .dekoi.json, .marinara, or .json file.");
-      } else {
-        toast.error(toUserMessage(err, "importSettings"));
-      }
+
+      void qc.invalidateQueries();
+      toast.success(result?.name ? `Imported "${result.name}".` : `Imported "${file.name}".`);
+    } catch (error) {
+      toast.error(toUserMessage(error, "importSettings"));
+    } finally {
+      setImportingLegacy(false);
     }
-    e.target.value = "";
   };
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="text-xs text-[var(--muted-foreground)]">
-        Import data from De-Koi exports, legacy Marinara exports, SillyTavern, or other tools. Full profile imports also
-        restore custom themes.
-      </div>
-
+    <div className="flex min-w-0 flex-col gap-3">
       <ProfileImportSection />
 
-      {/* De-Koi and legacy Marinara import */}
-      <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-pink-500/20 to-orange-500/20 px-3 py-3 text-xs font-semibold ring-1 ring-pink-500/30 transition-all hover:ring-pink-500/50 active:scale-[0.98]">
-        <Download size="1rem" />
-        Import De-Koi/Legacy File (.dekoi.json / .marinara / .json)
-        <input type="file" accept=".json,.dekoi.json,.marinara" onChange={handleMarinaraImport} className="hidden" />
-      </label>
+      <div className="flex min-w-0 flex-col gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <span className="text-xs font-semibold text-[var(--foreground)]">De-Koi & SillyTavern Imports</span>
 
-      <div className="retro-divider" />
-
-      {/* Bulk ST import */}
-      <span className="text-[0.625rem] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-        SillyTavern Import
-      </span>
-
-      <button
-        onClick={() => openModal("st-bulk-import")}
-        className="flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-500/20 to-purple-500/20 px-3 py-3 text-xs font-semibold ring-1 ring-violet-500/30 transition-all hover:ring-violet-500/50 active:scale-[0.98]"
-      >
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
+        <input
+          ref={legacyFileInputRef}
+          type="file"
+          accept=".dekoi.json,.marinara,.json,.zip"
+          className="hidden"
+          onChange={(event) => void handleLegacyFileChange(event)}
+        />
+        <button
+          type="button"
+          disabled={importingLegacy}
+          onClick={() => legacyFileInputRef.current?.click()}
+          className="flex min-w-0 items-center justify-center gap-2 rounded-lg bg-[var(--background)] px-3 py-2.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
         >
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-          <polyline points="7 10 12 15 17 10" />
-          <line x1="12" y1="15" x2="12" y2="3" />
-        </svg>
-        Import from SillyTavern Folder
-      </button>
+          {importingLegacy ? <Loader2 size="0.875rem" className="animate-spin" /> : <Upload size="0.875rem" />}
+          Import De-Koi/Legacy File (.dekoi.json / .marinara / .json)
+        </button>
 
-      <div className="flex flex-col gap-2">
-        <ImportButton
-          label="Import Character (JSON/PNG)"
-          accept=".json,.png"
-          endpoint="/import/st-character"
-          mode="auto"
-        />
-        <ImportButton
-          label="Import Chat (JSONL)"
-          accept=".jsonl"
-          endpoint="/import/st-chat"
-          mode="file"
-          onImported={(data) => {
-            qc.invalidateQueries({ queryKey: chatKeys.list() });
-            if (data.chatId) setActiveChatId(data.chatId);
-          }}
-        />
-        <ImportButton label="Import Preset (JSON)" accept=".json" endpoint="/import/st-preset" mode="json" />
-        <ImportButton label="Import Lorebook (JSON)" accept=".json" endpoint="/import/st-lorebook" mode="json" />
+        <button
+          type="button"
+          onClick={() => openModal("st-bulk-import")}
+          className="flex min-w-0 items-center justify-center gap-2 rounded-lg bg-[var(--primary)]/12 px-3 py-2.5 text-xs font-semibold text-[var(--primary)] ring-1 ring-[var(--primary)]/35 transition-colors hover:bg-[var(--primary)]/20"
+        >
+          <FolderOpen size="0.875rem" />
+          Import from SillyTavern Folder
+        </button>
+
+        <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+          <ImportButton
+            label="Import Character (JSON/PNG)"
+            accept=".json,.png"
+            endpoint="/import/st-character"
+            mode="auto"
+            onImported={(data) => {
+              void offerCardLintReview(data);
+            }}
+          />
+          <ImportButton
+            label="Import Chat (JSONL)"
+            accept=".jsonl"
+            endpoint="/import/st-chat"
+            mode="file"
+            onImported={(data) => {
+              void qc.invalidateQueries({ queryKey: chatKeys.list() });
+              if (data.chatId) setActiveChatId(data.chatId);
+            }}
+          />
+          <ImportButton label="Import Preset (JSON)" accept=".json" endpoint="/import/st-preset" mode="json" />
+          <ImportButton label="Import Lorebook (JSON)" accept=".json" endpoint="/import/st-lorebook" mode="json" />
+        </div>
       </div>
     </div>
   );
 }
 
-type ImportButtonResult = {
-  success?: boolean;
-  error?: string;
-  chatId?: string;
-  character?: unknown;
-  characterId?: string | null;
-};
-
-function ImportButton({
-  label,
-  accept,
-  endpoint,
-  mode = "file",
-  onImported,
-}: {
-  label: string;
-  accept: string;
-  endpoint: string;
-  mode?: "file" | "json" | "auto";
-  onImported?: (data: ImportButtonResult) => void;
-}) {
-  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      let data: ImportButtonResult;
-      let importEmbeddedLorebook: boolean | undefined;
-
-      // "auto" mode: send binary files (PNG) as multipart, JSON files as JSON body
-      const effectiveMode = mode === "auto" ? (file.name.toLowerCase().endsWith(".json") ? "json" : "file") : mode;
-      if (endpoint === "/import/st-character") {
-        if (file.size > MAX_CHARACTER_IMPORT_UPLOAD_BYTES) {
-          throw new Error(CHARACTER_IMPORT_SIZE_ERROR);
-        }
-        const previews = await inspectCharacterFilesForEmbeddedLorebooks([file]);
-        const preview = previews[0];
-        if (preview) {
-          importEmbeddedLorebook = await showConfirmDialog({
-            title: "Import Embedded Lorebook",
-            message: `${preview.name ?? file.name} includes an embedded lorebook with ${preview.embeddedLorebookEntries} entr${
-              preview.embeddedLorebookEntries === 1 ? "y" : "ies"
-            }.\n\nImport it as a standalone De-Koi lorebook too?`,
-            confirmLabel: "Import",
-          });
-        }
-      }
-
-      if (effectiveMode === "json") {
-        const text = await file.text();
-        const json = JSON.parse(text);
-        // Pass filename as fallback name for lorebook/preset imports
-        if (endpoint.includes("lorebook") || endpoint.includes("preset")) {
-          json.__filename = file.name.replace(/\.json$/i, "");
-        }
-        if (endpoint === "/import/st-character" && importEmbeddedLorebook !== undefined) {
-          json.importEmbeddedLorebook = importEmbeddedLorebook;
-        }
-        data =
-          endpoint === "/import/st-preset"
-            ? await importApi.stPreset(json)
-            : endpoint === "/import/st-lorebook"
-              ? await importApi.stLorebook(json)
-              : endpoint === "/import/st-character"
-                ? await importApi.stCharacterJson(json)
-                : await importApi.marinara(json);
-      } else {
-        const payload = { file, fields: { importEmbeddedLorebook } };
-        data =
-          endpoint === "/import/st-character"
-            ? await importApi.stCharacterFile(payload)
-            : endpoint === "/import/st-chat"
-              ? await importApi.stChat(file)
-              : await importApi.marinaraFile(file);
-      }
-      if (data.success) {
-        if (onImported) {
-          onImported(data);
-        } else {
-          toast.success("Imported successfully!");
-        }
-        if (endpoint === "/import/st-character")
-          void offerCardLintReview(data).catch((error) =>
-            console.warn("[card-check] Could not check the imported card.", error),
-          );
-      } else {
-        toast.error(toUserMessage(data.error, "importSettings"));
-      }
-    } catch (error) {
-      toast.error(
-        error instanceof Error && error.message === CHARACTER_IMPORT_SIZE_ERROR
-          ? CHARACTER_IMPORT_SIZE_ERROR
-          : "Couldn't import that character. Pick a supported character file and try again.",
-      );
-    }
-    e.target.value = "";
-  };
-
-  return (
-    <label className="flex cursor-pointer items-center justify-center rounded-xl bg-[var(--secondary)] px-3 py-2.5 text-xs font-medium text-[var(--secondary-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] active:scale-[0.98]">
-      {label}
-      <input type="file" accept={accept} onChange={handleImport} className="hidden" />
-    </label>
-  );
-}
-
 export function AdvancedSettings() {
-  const debugMode = useUIStore((s) => s.debugMode);
-  const setDebugMode = useUIStore((s) => s.setDebugMode);
+  const qc = useQueryClient();
   const remoteRuntimeUrl = useUIStore((s) => s.remoteRuntimeUrl);
   const setRemoteRuntimeUrl = useUIStore((s) => s.setRemoteRuntimeUrl);
-  const [refreshingSpa, setRefreshingSpa] = useState(false);
+  const debugMode = useUIStore((s) => s.debugMode);
+  const setDebugMode = useUIStore((s) => s.setDebugMode);
+  const setupIntent = useSetupJourneyStore((s) => s.intent);
+
+  const [adminSecret, setAdminSecret] = useState(() => readAdminSecretStorage());
+  const [refreshingApp, setRefreshingApp] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [openingUpdate, setOpeningUpdate] = useState(false);
+  const [openingRelease, setOpeningRelease] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
-  const [savedAdminSecret, setSavedAdminSecret] = useState(readAdminSecretStorage);
-  const [adminSecret, setAdminSecret] = useState(savedAdminSecret);
+
   const remoteRuntimeSectionRef = useRef<HTMLDivElement>(null);
-  const remoteRuntimeHealthAbortRef = useRef<AbortController | null>(null);
-  const remoteRuntimeHealthCheckIdRef = useRef(0);
+  const [remoteRuntimeVisible, setRemoteRuntimeVisible] = useState(() => typeof IntersectionObserver === "undefined");
   const [remoteRuntimeHealth, setRemoteRuntimeHealth] = useState<RemoteRuntimeHealthView>(() =>
     initialRemoteRuntimeHealth(remoteRuntimeUrl),
   );
-  const setupIntent = useSetupJourneyStore((state) => state.intent);
-  const queryClient = useQueryClient();
-
-  const runRemoteRuntimeHealthCheck = useCallback(() => {
-    const url = remoteRuntimeUrl.trim();
-    remoteRuntimeHealthAbortRef.current?.abort();
-
-    if (!url) {
-      setRemoteRuntimeHealth(initialRemoteRuntimeHealth(url));
-      return;
-    }
-
-    const checkId = remoteRuntimeHealthCheckIdRef.current + 1;
-    remoteRuntimeHealthCheckIdRef.current = checkId;
-    const controller = new AbortController();
-    remoteRuntimeHealthAbortRef.current = controller;
-    setRemoteRuntimeHealth({ status: "checking", message: "Checking remote runtime..." });
-
-    void checkRemoteRuntimeHealth(url, { signal: controller.signal })
-      .then((result) => {
-        if (controller.signal.aborted || remoteRuntimeHealthCheckIdRef.current !== checkId) return;
-        setRemoteRuntimeHealth(result);
-      })
-      .catch((error) => {
-        if (controller.signal.aborted || remoteRuntimeHealthCheckIdRef.current !== checkId) return;
-        setRemoteRuntimeHealth(remoteRuntimeHealthErrorView(error));
-      });
-  }, [remoteRuntimeUrl]);
 
   useEffect(() => {
-    if (!setupIntent || setupIntent.completed || remoteRuntimeHealth.status !== "ok") return;
-    if (remoteRuntimeHealth.health.writable === false) return;
-    useSetupJourneyStore.getState().resume();
-    useUIStore.getState().closeRightPanel();
-    restoreSetupJourneyFocus("runtime");
-  }, [remoteRuntimeHealth, setupIntent]);
-
-  useEffect(
-    () => () => {
-      remoteRuntimeHealthAbortRef.current?.abort();
-    },
-    [],
-  );
-
-  useEffect(() => {
-    if (!remoteRuntimeUrl.trim()) {
-      remoteRuntimeHealthAbortRef.current?.abort();
-      setRemoteRuntimeHealth(initialRemoteRuntimeHealth(remoteRuntimeUrl));
+    if (typeof IntersectionObserver === "undefined") {
+      setRemoteRuntimeVisible(true);
       return;
     }
-
-    const element = remoteRuntimeSectionRef.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      runRemoteRuntimeHealthCheck();
-      return;
-    }
-
+    const node = remoteRuntimeSectionRef.current;
+    if (!node) return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          runRemoteRuntimeHealthCheck();
+          setRemoteRuntimeVisible(true);
+          observer.disconnect();
         }
       },
       { threshold: 0.25 },
     );
-
-    observer.observe(element);
+    observer.observe(node);
     return () => observer.disconnect();
-  }, [remoteRuntimeUrl, runRemoteRuntimeHealthCheck]);
+  }, []);
 
-  const handleForceRefreshSpa = async () => {
-    if (refreshingSpa) {
+  useEffect(() => {
+    const trimmed = remoteRuntimeUrl.trim();
+    if (!trimmed) {
+      setRemoteRuntimeHealth(initialRemoteRuntimeHealth(""));
+      return;
+    }
+    if (!remoteRuntimeVisible) {
+      setRemoteRuntimeHealth(initialRemoteRuntimeHealth(trimmed));
       return;
     }
 
-    setRefreshingSpa(true);
+    const controller = new AbortController();
+    setRemoteRuntimeHealth({ status: "checking", message: "Checking remote runtime…" });
+    void checkRemoteRuntimeHealth(trimmed, { signal: controller.signal })
+      .then((result) => {
+        if (!controller.signal.aborted) setRemoteRuntimeHealth(result);
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setRemoteRuntimeHealth(remoteRuntimeHealthErrorView(error));
+      });
+    return () => controller.abort();
+  }, [remoteRuntimeUrl, remoteRuntimeVisible]);
 
+  useEffect(() => {
+    if (
+      setupIntent &&
+      !setupIntent.completed &&
+      remoteRuntimeHealth.status === "ok" &&
+      remoteRuntimeHealth.health.writable !== false
+    ) {
+      useSetupJourneyStore.getState().resume();
+      useUIStore.getState().closeRightPanel();
+      restoreSetupJourneyFocus("runtime");
+    }
+  }, [remoteRuntimeHealth, setupIntent]);
+
+  const handleSaveAdminSecret = () => {
+    const trimmed = adminSecret.trim();
+    writeAdminSecretStorage(trimmed);
+    setAdminSecret(trimmed);
+    if (trimmed) {
+      void qc.invalidateQueries({ queryKey: ["backups"] });
+      toast.success("Admin Access secret saved.");
+    } else {
+      toast.success("Admin Access secret cleared.");
+    }
+  };
+
+  const handleRefreshApp = async () => {
+    if (refreshingApp) return;
+    setRefreshingApp(true);
     try {
-      toast.info("Refreshing app...");
       await forceRefreshSpa();
-    } catch (err) {
-      setRefreshingSpa(false);
-      toast.error(toUserMessage(err, "refreshApp"));
+    } catch (error) {
+      setRefreshingApp(false);
+      toast.error(toUserMessage(error, "refreshApp"));
     }
   };
 
@@ -3292,206 +2491,191 @@ export function AdvancedSettings() {
     try {
       const result = await updatesApi.check();
       setUpdateInfo(result);
-      if (result.installType === "server" && result.commitUpdate && !result.versionUpdate) {
-        toast.success("A newer main build is available.");
-      } else if (result.updateAvailable) {
-        toast.success(`Update ${result.releaseTag} is available.`);
-      } else if (result.commitUpdate) {
-        toast.info("Build identity differs, but no newer packaged release is available.");
+      if (result.updateAvailable) {
+        toast.info(`Update available: ${result.latestVersion}`);
       } else {
-        toast.info("De-Koi is up to date.");
+        toast.success("De-Koi is up to date.");
       }
-    } catch (err) {
-      setUpdateInfo(null);
-      toast.error(toUserMessage(err, "checkUpdates"));
+    } catch (error) {
+      toast.error(toUserMessage(error, "checkUpdates"));
     } finally {
       setCheckingUpdates(false);
     }
   };
 
-  const handleOpenUpdate = async () => {
-    if (!updateInfo || !canOpenUpdateRelease(updateInfo) || openingUpdate || checkingUpdates) return;
-    setOpeningUpdate(true);
+  const handleOpenRelease = async () => {
+    if (!updateInfo || openingRelease) return;
+    setOpeningRelease(true);
     try {
       await openUpdateRelease(updateInfo, openExternalUrl);
-      toast.info(updateInfo.manualUpdateHint);
-    } catch (err) {
-      toast.error(toUserMessage(err, "openUpdate"));
+    } catch (error) {
+      toast.error(toUserMessage(error, "openUpdate"));
     } finally {
-      setOpeningUpdate(false);
+      setOpeningRelease(false);
     }
   };
 
-  const saveAdminSecret = useCallback(() => {
-    const trimmed = adminSecret.trim();
-    writeAdminSecretStorage(trimmed);
-    setSavedAdminSecret(trimmed);
-    if (trimmed) {
-      toast.success("Admin secret saved for this browser");
-      queryClient.invalidateQueries({ queryKey: ["backups"] });
-    } else {
-      toast.info("Admin secret cleared");
-    }
-  }, [adminSecret, queryClient]);
-
-  const remoteRuntimeHealthTone = remoteRuntimeHealthDotTone(remoteRuntimeHealth.status);
-  const remoteRuntimeHealthDotClass = cn(
-    "h-2 w-2 shrink-0 rounded-full",
-    remoteRuntimeHealthTone === "ok" && "bg-emerald-400",
-    remoteRuntimeHealthTone === "checking" && "animate-pulse bg-sky-400",
-    remoteRuntimeHealthTone === "warning" && "bg-amber-400",
-    remoteRuntimeHealthTone === "error" && "bg-rose-400",
-    remoteRuntimeHealthTone === "idle" && "bg-[var(--muted-foreground)]/45",
-  );
+  const healthTone = remoteRuntimeHealthDotTone(remoteRuntimeHealth.status);
+  const healthDotClass =
+    healthTone === "ok"
+      ? "bg-emerald-500"
+      : healthTone === "checking"
+        ? "animate-pulse bg-sky-400"
+        : healthTone === "warning"
+          ? "bg-amber-500"
+          : healthTone === "error"
+            ? "bg-rose-500"
+            : "bg-[var(--muted-foreground)]";
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="text-xs text-[var(--muted-foreground)]">Advanced settings for power users.</div>
-
-      <div
+    <div className="flex min-w-0 flex-col gap-3">
+      <section
         id="settings-destination-admin-access"
-        className="scroll-mt-4 flex flex-col gap-2 rounded-lg bg-[var(--secondary)]/40 p-2.5 ring-1 ring-[var(--border)] transition-shadow duration-700"
+        className="scroll-mt-4 flex min-w-0 flex-col gap-2 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)] transition-shadow duration-700"
       >
         <div className="flex items-center gap-1.5">
-          <Power size="0.75rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-xs font-medium">Admin Access</span>
+          <KeyRound size="0.875rem" className="shrink-0 text-[var(--primary)]" />
+          <h3 className="text-xs font-semibold text-[var(--foreground)]">Admin Access</h3>
+          <HelpTooltip text="Optional ADMIN_SECRET sent with privileged remote runtime actions. Stored only in this browser's local storage." />
         </div>
-        <div className="flex gap-2 max-sm:flex-col">
+        <p className="text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+          Enter your De-Koi server&apos;s <code className="font-mono">ADMIN_SECRET</code> to unlock privileged remote
+          operations. Leave blank and save to clear.
+        </p>
+        <div className="flex min-w-0 gap-2 max-sm:flex-col">
           <input
             type="password"
             value={adminSecret}
-            onChange={(e) => setAdminSecret(e.target.value)}
-            placeholder="ADMIN_SECRET"
-            className="flex-1 rounded-lg bg-[var(--background)] px-3 py-2 text-xs outline-none ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)]/50 focus:ring-[var(--primary)]"
+            onChange={(event) => setAdminSecret(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                handleSaveAdminSecret();
+              }
+            }}
+            autoComplete="off"
+            placeholder="Server ADMIN_SECRET"
+            aria-label="Admin Access secret"
+            className="min-w-0 flex-1 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
           />
           <button
-            onClick={saveAdminSecret}
-            className="flex items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-medium text-white transition-all hover:opacity-90 active:scale-95"
+            type="button"
+            onClick={handleSaveAdminSecret}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90"
           >
             <Save size="0.75rem" />
             Save
           </button>
         </div>
-      </div>
+      </section>
 
-      {/* â”€â”€ Runtime â”€â”€ */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-1.5">
-          <RefreshCw size="0.75rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-xs font-medium">Runtime</span>
-        </div>
+      <section className="flex min-w-0 flex-col gap-3 rounded-xl bg-[var(--secondary)]/35 p-3 ring-1 ring-[var(--border)]">
+        <h3 className="text-xs font-semibold text-[var(--foreground)]">Runtime</h3>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => void handleForceRefreshSpa()}
-            disabled={refreshingSpa}
-            className="flex items-center justify-center gap-1.5 rounded-lg bg-[var(--background)]/70 px-3 py-2 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {refreshingSpa ? (
-              <>
-                <Loader2 size="0.8125rem" className="animate-spin" />
-                Refreshingâ€¦
-              </>
-            ) : (
-              <>
-                <RefreshCw size="0.8125rem" />
-                Refresh App
-              </>
-            )}
-          </button>
-          <HelpTooltip
-            side="bottom"
-            text="Manual refresh unregisters the active service worker and clears browser caches before reloading. De-Koi's stored chats, settings, and other local app data stay intact."
-          />
-        </div>
-
-        <div className="flex flex-col gap-2 rounded-lg bg-[var(--secondary)]/35 p-2.5 ring-1 ring-[var(--border)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
           <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium">App Updates</span>
-            <HelpTooltip text="Checks the current GitHub release source. De-Koi opens the release page for manual install because signed Tauri updater artifacts are not configured yet." />
+            <span className="text-xs font-medium text-[var(--foreground)]">Refresh App</span>
+            <HelpTooltip text="Clears browser runtime caches and reloads the latest app shell without deleting your De-Koi data." />
           </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCheckUpdates()}
-              disabled={checkingUpdates}
-              className="flex items-center justify-center gap-1.5 rounded-lg bg-[var(--background)]/70 px-3 py-2 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {checkingUpdates ? (
-                <>
-                  <Loader2 size="0.8125rem" className="animate-spin" />
-                  Checking...
-                </>
-              ) : (
-                <>
-                  <RefreshCw size="0.8125rem" />
-                  Check for Updates
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleOpenUpdate()}
-              disabled={!updateInfo || !canOpenUpdateRelease(updateInfo) || openingUpdate || checkingUpdates}
-              className="flex items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-medium text-white transition-all hover:opacity-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {openingUpdate ? (
-                <>
-                  <Loader2 size="0.8125rem" className="animate-spin" />
-                  Opening...
-                </>
-              ) : (
-                <>
-                  <Download size="0.8125rem" />
+          <button
+            type="button"
+            disabled={refreshingApp}
+            onClick={() => void handleRefreshApp()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
+          >
+            {refreshingApp ? <Loader2 size="0.75rem" className="animate-spin" /> : <RefreshCw size="0.75rem" />}
+            Refresh App
+          </button>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-2 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--foreground)]">
+              <Sparkles size="0.75rem" className="text-[var(--primary)]" />
+              App Updates
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={checkingUpdates}
+                onClick={() => void handleCheckUpdates()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
+              >
+                {checkingUpdates ? <Loader2 size="0.75rem" className="animate-spin" /> : <RefreshCw size="0.75rem" />}
+                Check for Updates
+              </button>
+              {updateInfo && canOpenUpdateRelease(updateInfo) && (
+                <button
+                  type="button"
+                  disabled={openingRelease}
+                  onClick={() => void handleOpenRelease()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {openingRelease ? (
+                    <Loader2 size="0.75rem" className="animate-spin" />
+                  ) : (
+                    <ExternalLink size="0.75rem" />
+                  )}
                   Open Release
-                </>
+                </button>
               )}
-            </button>
+            </div>
           </div>
+
           {updateInfo && (
-            <div className="space-y-0.5 text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
-              <div>Current build: {formatUpdateIdentity(updateInfo.currentVersion, updateInfo.currentCommit)}</div>
+            <div className="flex flex-col gap-1 rounded-md bg-[var(--secondary)]/45 px-2.5 py-2 text-[0.6875rem] text-[var(--muted-foreground)]">
               <div>
-                Latest {updateInfo.targetChannel || "release"}:{" "}
+                <span className="font-medium text-[var(--foreground)]">Current build:</span>{" "}
+                {formatUpdateIdentity(updateInfo.currentVersion, updateInfo.currentCommit)}
+              </div>
+              <div>
+                <span className="font-medium text-[var(--foreground)]">Latest release:</span>{" "}
                 {formatUpdateIdentity(updateInfo.latestVersion, updateInfo.targetCommit)}
               </div>
-              <div>{updateInfo.manualUpdateHint}</div>
+              {updateInfo.manualUpdateHint && <p className="mt-0.5 leading-relaxed">{updateInfo.manualUpdateHint}</p>}
             </div>
           )}
         </div>
 
         <div
           ref={remoteRuntimeSectionRef}
-          className="flex flex-col gap-1.5 rounded-lg bg-[var(--secondary)]/35 p-2.5 ring-1 ring-[var(--border)]"
+          className="flex min-w-0 flex-col gap-2 rounded-lg bg-[var(--background)]/45 p-2.5 ring-1 ring-[var(--border)]"
         >
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium">Remote Runtime URL</span>
-            <HelpTooltip text="Blank uses the embedded Tauri backend. Set this to a De-Koi Rust server URL to route supported storage and generation calls through the remote runtime." />
-          </div>
-          <input
-            type="url"
-            value={remoteRuntimeUrl}
-            onChange={(event) => setRemoteRuntimeUrl(event.target.value)}
-            placeholder="http://127.0.0.1:8787"
-            className="rounded-lg bg-[var(--background)] px-3 py-2 text-xs outline-none ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)]/50 focus:ring-[var(--primary)]"
-          />
-          <div className="flex min-h-7 items-center gap-2 rounded-lg bg-[var(--background)]/55 px-2.5 py-1.5 text-[0.625rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)]/70">
-            <span className={remoteRuntimeHealthDotClass} aria-hidden="true" />
-            <span>{remoteRuntimeHealth.message}</span>
-          </div>
-          <div className="text-[0.625rem] text-[var(--muted-foreground)]">
-            Supports reverse-proxy Basic Auth with https://user:password@example.com.
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--foreground)]">
+              Remote Runtime URL
+              <HelpTooltip text="Point De-Koi at a remote server (e.g. http://pi:7860). Leave blank to use the embedded local runtime." />
+            </span>
+            <input
+              type="url"
+              value={remoteRuntimeUrl}
+              onChange={(event) => setRemoteRuntimeUrl(event.target.value)}
+              placeholder="http://pi:7860"
+              className="w-full min-w-0 rounded-lg bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--primary)]"
+            />
+          </label>
+
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex min-w-0 items-start gap-2 rounded-lg bg-[var(--secondary)]/55 px-2.5 py-1.5 text-[0.6875rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)]"
+          >
+            <span className={cn("mt-1 h-2 w-2 shrink-0 rounded-full", healthDotClass)} aria-hidden="true" />
+            <span className="min-w-0 break-words leading-relaxed">{remoteRuntimeHealth.message}</span>
           </div>
         </div>
-      </div>
+      </section>
 
       <PromptOverridesEditor />
-      <ToggleSetting
-        label="Debug mode"
-        checked={debugMode}
-        onChange={setDebugMode}
-        help="Shows the in-app agent debug panel and emits agent runtime diagnostics to the console for troubleshooting."
-      />
+
+      <div className="rounded-xl bg-[var(--secondary)]/35 p-2.5 ring-1 ring-[var(--border)]">
+        <ToggleSetting
+          label="Debug mode"
+          checked={debugMode}
+          onChange={setDebugMode}
+          help="Show developer diagnostics and agent debug panels when available."
+        />
+      </div>
     </div>
   );
 }
