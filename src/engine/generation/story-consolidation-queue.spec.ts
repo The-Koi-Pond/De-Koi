@@ -486,6 +486,8 @@ describe("story consolidation queue", () => {
 
   it.each([
     "Provider returned reasoning but no final assistant text.",
+    "Provider response did not contain assistant text or tool calls",
+    "The model hit its output token limit while thinking and returned no reply text.",
     "GLM 5.3 always thinks and does not support disabling reasoning.",
   ])("retries a forced-reasoning response without unsupported reasoning controls: %s", async (providerError) => {
     const test = harness();

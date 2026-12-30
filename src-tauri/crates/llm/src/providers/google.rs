@@ -552,6 +552,10 @@ pub(crate) async fn complete_google_rich(request: LlmRequest) -> AppResult<LlmCo
     if !status.is_success() {
         return Err(provider_http_error(status, json));
     }
+    parse_google_completion_json(json)
+}
+
+pub(crate) fn parse_google_completion_json(json: Value) -> AppResult<LlmCompletion> {
     let candidate = json
         .get("candidates")
         .and_then(Value::as_array)
@@ -566,9 +570,16 @@ pub(crate) async fn complete_google_rich(request: LlmRequest) -> AppResult<LlmCo
             )
         })?;
     let content = google_candidate_text(candidate).ok_or_else(|| {
+        let message = if google_candidate_has_thoughts(candidate)
+            || response_usage_has_reasoning_tokens(&json)
+        {
+            "Provider returned reasoning but no final assistant text. Increase Max Output Tokens or lower Reasoning Effort in this connection's generation controls.".to_string()
+        } else {
+            provider_empty_reply_message("Provider response did not contain assistant text")
+        };
         AppError::with_details(
             "llm_response_error",
-            provider_empty_reply_message("Provider response did not contain assistant text"),
+            message,
             redact_sensitive_json(json.clone()),
         )
     })?;
@@ -582,6 +593,24 @@ pub(crate) async fn complete_google_rich(request: LlmRequest) -> AppResult<LlmCo
         usage: json.get("usageMetadata").cloned(),
         provider_metadata: None,
     })
+}
+
+pub(crate) fn google_candidate_has_thoughts(candidate: &Value) -> bool {
+    candidate
+        .get("content")
+        .and_then(|content| content.get("parts"))
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+        })
 }
 
 pub(crate) fn google_candidate_text(candidate: &Value) -> Option<String> {

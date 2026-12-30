@@ -285,6 +285,104 @@ describe("resolveRecommendedGenerationProfile", () => {
     ).toMatchObject({ profileId: "provider-neutral-fallback", source: "provider-neutral-fallback" });
   });
 
+  it.each([
+    {
+      mode: "conversation" as const,
+      model: "gemini-helium",
+      baseUrl: "https://api.linkapi.ai/v1",
+      profileId: "conversation-balanced",
+    },
+    {
+      mode: "roleplay" as const,
+      model: "gemini-helium",
+      baseUrl: "https://api.linkapi.ai/v1",
+      profileId: "roleplay-expressive",
+    },
+    {
+      mode: "roleplay" as const,
+      model: "gemini-3.8-flash",
+      baseUrl: "https://api.linkapi.ai/v1",
+      profileId: "roleplay-expressive",
+    },
+    {
+      mode: "visual_novel" as const,
+      model: "gemini-4-neon",
+      baseUrl: "https://home.linkapi.ai/v1",
+      profileId: "roleplay-expressive",
+    },
+  ])("recognizes maintained LinkAPI Gemini $model on $baseUrl for $mode", ({ mode, model, baseUrl, profileId }) => {
+    const profile = resolveRecommendedGenerationProfile({
+      mode,
+      provider: "custom",
+      model,
+      baseUrl,
+      capabilities: null,
+      maxContext: 1_050_000,
+      executionTarget: "remote",
+    });
+
+    expect(profile).toMatchObject({
+      profileId,
+      source: "recommended",
+      parameters: {
+        maxTokens: 8192,
+        reasoningEffort: "low",
+        verbosity: "medium",
+      },
+      suppressedParameters: ["temperature", "topP"],
+    });
+  });
+
+  it.each([
+    { mode: "conversation" as const, model: "google/gemini-4-helium", profileId: "conversation-balanced" },
+    { mode: "roleplay" as const, model: "google/gemini-4-neon", profileId: "roleplay-expressive" },
+    { mode: "roleplay" as const, model: "google/gemini-3.8-flash", profileId: "roleplay-expressive" },
+    { mode: "visual_novel" as const, model: "google/gemini-3.5-flash-lite", profileId: "roleplay-expressive" },
+  ])(
+    "uses Gemini-native NanoGPT defaults for $model in $mode instead of provider-neutral fallback",
+    ({ mode, model, profileId }) => {
+      const profile = resolveRecommendedGenerationProfile({
+        mode,
+        provider: "nanogpt",
+        model,
+        capabilities: null,
+        maxContext: 1_050_000,
+        executionTarget: "remote",
+      });
+
+      expect(profile).toMatchObject({
+        profileId,
+        source: "recommended",
+        parameters: {
+          temperature: 1,
+          topP: 1,
+          maxTokens: 8192,
+          reasoningEffort: "low",
+          verbosity: "medium",
+        },
+      });
+    },
+  );
+
+  it("recognizes unnumbered Google AI Plan Gemini codenames as maintained reasoning models", () => {
+    const profile = resolveRecommendedGenerationProfile({
+      mode: "roleplay",
+      provider: "google_ai_plan",
+      model: "gemini-hydrogen",
+      capabilities: null,
+      maxContext: 1_050_000,
+      executionTarget: "remote",
+    });
+
+    expect(profile).toMatchObject({
+      profileId: "roleplay-expressive",
+      source: "recommended",
+      parameters: {
+        reasoningEffort: "low",
+      },
+    });
+  });
+
   it("does not treat unrelated custom Gemini models as maintained LinkAPI metadata", () => {
     expect(
       resolveRecommendedGenerationProfile({

@@ -294,4 +294,64 @@ describe("providerVisibleLlmParameters", () => {
       },
     });
   });
+
+  it("does not emit NanoGPT caching=true from enableCaching on Gemini models", () => {
+    const gemini = providerVisibleLlmParameters(
+      {
+        provider: "nanogpt",
+        model: "google/gemini-4-helium",
+        enableCaching: true,
+      },
+      { maxTokens: 8192 },
+    );
+    expect(gemini).not.toHaveProperty("caching");
+
+    const claude = providerVisibleLlmParameters(
+      {
+        provider: "nanogpt",
+        model: "anthropic/claude-opus-4.7",
+        enableCaching: true,
+      },
+      { maxTokens: 8192 },
+    );
+    expect(claude).toMatchObject({ caching: true });
+  });
+
+  it("applies Gemini 3+ payload rules to unnumbered Gemini 4 codenames", () => {
+    const google = providerVisibleLlmParameters(
+      {
+        provider: "google",
+        model: "gemini-hydrogen",
+      },
+      {
+        maxTokens: 8192,
+        reasoningEffort: "low",
+        temperature: 0.9,
+        topP: 0.95,
+      },
+    );
+    expect(google).toMatchObject({
+      generationConfig: {
+        maxOutputTokens: 8192,
+        thinkingConfig: {
+          thinkingLevel: "low",
+          includeThoughts: true,
+        },
+      },
+    });
+    expect((google.generationConfig as Record<string, unknown>).temperature).toBeUndefined();
+    expect((google.generationConfig as Record<string, unknown>).topP).toBeUndefined();
+
+    const nanogpt = providerVisibleLlmParameters(
+      {
+        provider: "nanogpt",
+        model: "google/gemini-helium",
+      },
+      {
+        maxTokens: 8192,
+        reasoningEffort: "none",
+      },
+    );
+    expect(nanogpt).toMatchObject({ reasoning_effort: "low" });
+  });
 });

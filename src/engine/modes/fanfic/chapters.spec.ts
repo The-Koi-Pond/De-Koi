@@ -18,7 +18,7 @@ import { rewriteFanficFlaggedScenes, type FanficEditorReport } from "./editor";
 import { fanficChapterTextKey } from "./ledger";
 import { removeFanficBannedPhrasesFrom, suggestFanficPassageRewrite } from "./passage";
 import { FanficOutlineCountError, generateFanficOutline } from "./outline";
-import { defaultFanficRequest, normalizeFanficRequest } from "./request";
+import { defaultFanficRequest, fanficChapterMaxTokens, normalizeFanficRequest } from "./request";
 import { saveFanficRequest } from "./request-save";
 import { fanficModelLabel, readFanficVersion } from "./versions";
 
@@ -307,6 +307,36 @@ describe("startFanficGeneration", () => {
     expect(last.content).toContain("Chapter 1: First Flakes");
     expect(Number(llm.requests[0]!.parameters?.maxTokens)).toBeGreaterThanOrEqual(5000);
     expect(messages[0]!.extra.generationReplay).toMatchObject({ generationGuideSource: "fanfic_chapter" });
+  });
+
+  it("allocates chapter maxTokens headroom for reasoning models and preserves larger explicit ceilings", () => {
+    const budget2k = fanficChapterMaxTokens(
+      normalizeFanficRequest({ ...defaultFanficRequest(), wordsPerChapter: 2000 }),
+    );
+    expect(budget2k).toBeGreaterThanOrEqual(10_000);
+    expect(fanficChapterMaxTokens(normalizeFanficRequest({ ...defaultFanficRequest(), wordsPerChapter: 500 }))).toBe(
+      8192,
+    );
+    expect(fanficChapterMaxTokens(normalizeFanficRequest({ ...defaultFanficRequest(), wordsPerChapter: 6000 }))).toBe(
+      22_096,
+    );
+    expect(
+      fanficChapterMaxTokens(normalizeFanficRequest({ ...defaultFanficRequest(), wordsPerChapter: 2000 }), 11_500),
+    ).toBe(5175);
+
+    const baseInput: StartFanficGenerationInput = {
+      chatId: "chat-1",
+      connectionId: "conn-1",
+      fanficKind: "chapter",
+    };
+    const defaultCall = fanficGenerationInput(approvedState, [], baseInput);
+    expect(defaultCall.parameters?.maxTokens).toBe(fanficChapterMaxTokens(approvedState.request));
+
+    const largerCall = fanficGenerationInput(approvedState, [], { ...baseInput, parameters: { maxTokens: 16_000 } });
+    expect(largerCall.parameters?.maxTokens).toBe(16_000);
+
+    const smallerCall = fanficGenerationInput(approvedState, [], { ...baseInput, parameters: { maxTokens: 2048 } });
+    expect(smallerCall.parameters?.maxTokens).toBe(fanficChapterMaxTokens(approvedState.request));
   });
 
   it("brings in picked lore that the request mentions from chapter 1, with no user turns to scan", async () => {

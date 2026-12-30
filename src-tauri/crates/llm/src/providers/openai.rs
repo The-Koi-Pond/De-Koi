@@ -1399,8 +1399,10 @@ pub(crate) fn apply_openai_parameters(body: &mut Value, request: &LlmRequest) {
         if let Some(prompt_caching) = nanogpt_prompt_caching_config(parameters) {
             body["prompt_caching"] = prompt_caching;
         }
-        if let Some(caching) = param_boolish(parameters, &["caching"], false)
-            .or(request.connection.enable_caching.then_some(true))
+        if let Some(caching) =
+            param_boolish(parameters, &["caching"], false).or((request.connection.enable_caching
+                && !is_gemini_model(&request.connection.model))
+            .then_some(true))
         {
             body["caching"] = json!(caching);
         }
@@ -1640,7 +1642,10 @@ fn normalize_nanogpt_no_reasoning_effort(body: &mut Value, model: &str, paramete
         }
         return;
     }
-    if !(asks_for_none && gemini_major_version(model).is_some_and(|major| major >= 3)) {
+    if !(asks_for_none
+        && (is_gemini_3_model(model)
+            || gemini_major_version(model).is_some_and(|major| major >= 3)))
+    {
         return;
     }
     object.remove("reasoningEffort");
