@@ -1,265 +1,277 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+
 import {
   checkConversationAutonomous,
   checkConversationCharacterExchange,
   clearGenerationInProgress,
   getConversationBusyDelay,
   markGenerationInProgress,
-  recordAssistantActivity as recordAssistantActivityState,
+  recordAssistantActivity as recordEngineAssistantActivity,
   recordAutonomousClientPresence,
-  recordUserActivity as recordUserActivityState,
+  recordUserActivity as recordEngineUserActivity,
 } from "../../../../../engine/modes/chat/autonomous/autonomous.service";
 import { generateConversationSchedules } from "../../../../../engine/modes/chat/schedules/schedule.service";
 import { maybeRefreshConversationStatusMessages } from "../../../../../engine/modes/chat/status/status-message.service";
+import { generationRunnerHealth } from "../../../../../shared/api/generation-runner-api";
 import { llmApi } from "../../../../../shared/api/llm-api";
 import { storageApi } from "../../../../../shared/api/storage-api";
-import { generationRunnerHealth } from "../../../../../shared/api/generation-runner-api";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import { invalidateCharacterCollectionQueries } from "../../../../catalog/characters/index";
 import { chatKeys } from "../../../../catalog/chats/index";
 import { useGenerate } from "../../../../runtime/generation/index";
 
+const INITIAL_POLL_DELAY_MS = 10_000;
+const POLL_INTERVAL_MS = 30_000;
+const EXCHANGE_MIN_DELAY_MS = 2_000;
+const EXCHANGE_MAX_DELAY_MS = 5_000;
+
 export function useAutonomousMessaging(
   chatId: string | null,
   autonomousEnabled: boolean,
   exchangesEnabled: boolean,
   conversationStatusMessagesEnabled: boolean,
-  onAutonomousMessage?: (characterId: string) => void,
+  onAutonomousMessage?: (characterId: string, reason: string) => void,
 ) {
+  const queryClient = useQueryClient();
   const { generate } = useGenerate();
-  const qc = useQueryClient();
-  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const busyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const busyGenerationRef = useRef<{ chatId: string; startedAt: number; epoch: number } | null>(null);
-  const generatingChatEpochsRef = useRef<Map<string, number>>(new Map());
+
   const pollEpochRef = useRef(0);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDelayTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const activeLocksRef = useRef<Map<string, number>>(new Map());
+
   const onAutonomousMessageRef = useRef(onAutonomousMessage);
   onAutonomousMessageRef.current = onAutonomousMessage;
 
-  const schedulePoll = useCallback((run: () => Promise<void>, epoch: number, delayMs = 30_000) => {
-    if (pollEpochRef.current !== epoch) return;
-    clearTimeout(pollTimerRef.current);
-    pollTimerRef.current = setTimeout(() => {
-      if (pollEpochRef.current !== epoch) return;
-      void run();
-    }, delayMs);
-  }, []);
+  const exchangesEnabledRef = useRef(exchangesEnabled);
+  exchangesEnabledRef.current = exchangesEnabled;
+
+  const statusMessagesEnabledRef = useRef(conversationStatusMessagesEnabled);
+  statusMessagesEnabledRef.current = conversationStatusMessagesEnabled;
+
+  const recordUserActivity = useCallback(() => {
+    if (!chatId) return;
+    recordEngineUserActivity(chatId);
+  }, [chatId]);
 
   const recordAssistantActivity = useCallback(
     (characterId?: string) => {
       if (!chatId) return;
-      recordAssistantActivityState(chatId, characterId);
+      recordEngineAssistantActivity(chatId, characterId);
     },
     [chatId],
   );
 
   const ensureSchedules = useCallback(
-    async (characterIds?: string[]) => {
+    async (forceRefresh = false) => {
       if (!chatId) return;
-      await generateConversationSchedules(
-        { storage: storageApi, llm: llmApi },
-        {
-          chatId,
-          characterIds,
-          scheduleGenerationPreferences: useUIStore.getState().scheduleGenerationPreferences,
-        },
-      );
-      invalidateCharacterCollectionQueries(qc);
-      await qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
+      try {
+        await generateConversationSchedules({ storage: storageApi, llm: llmApi }, { chatId, forceRefresh });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
+          queryClient.invalidateQueries({ queryKey: chatKeys.list() }),
+        ]);
+      } catch (error) {
+        console.warn("[autonomous] Failed to ensure conversation schedules:", error);
+      }
     },
-    [chatId, qc],
+    [chatId, queryClient],
   );
 
-  const recordUserActivity = useCallback(() => {
-    if (!chatId) return;
-    recordUserActivityState(chatId, {
-      preserveGenerationInProgress: useChatStore.getState().abortControllers.has(chatId),
-    });
-  }, [chatId]);
+  useEffect(() => {
+    const clearPendingWork = () => {
+      if (pollTimerRef.current !== null) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      for (const timer of pendingDelayTimersRef.current) {
+        clearTimeout(timer);
+      }
+      pendingDelayTimersRef.current.clear();
+      for (const [lockedChatId, lockedAt] of activeLocksRef.current.entries()) {
+        clearGenerationInProgress(lockedChatId, lockedAt);
+      }
+      activeLocksRef.current.clear();
+    };
 
-  const triggerAutonomousGeneration = useCallback(
-    async (characterId: string, poll: () => Promise<void>, epoch: number, lockedAt?: number) => {
-      if (!chatId || pollEpochRef.current !== epoch) return;
-      generatingChatEpochsRef.current.set(chatId, epoch);
-      const startedAt = lockedAt ?? markGenerationInProgress(chatId);
-      let produced = false;
-      let shouldSchedulePoll = true;
+    const epoch = ++pollEpochRef.current;
+    clearPendingWork();
+
+    if (!chatId || (!autonomousEnabled && !conversationStatusMessagesEnabled)) {
+      return () => {
+        pollEpochRef.current += 1;
+        clearPendingWork();
+      };
+    }
+
+    const releaseLock = (targetChatId: string, lockToken: number) => {
+      clearGenerationInProgress(targetChatId, lockToken);
+      if (activeLocksRef.current.get(targetChatId) === lockToken) {
+        activeLocksRef.current.delete(targetChatId);
+      }
+    };
+
+    const scheduleCharacterExchange = async (targetChatId: string, lastSpeakerCharId: string, runEpoch: number) => {
+      if (pollEpochRef.current !== runEpoch || !exchangesEnabledRef.current) return;
       try {
-        produced = await generate({
-          chatId,
+        const exchange = await checkConversationCharacterExchange(storageApi, {
+          chatId: targetChatId,
+          lastSpeakerCharId,
+        });
+        if (pollEpochRef.current !== runEpoch || !exchangesEnabledRef.current) return;
+        const nextCharId = exchange.shouldTrigger ? exchange.characterIds[0] : undefined;
+        if (!nextCharId) return;
+
+        const lockToken = markGenerationInProgress(targetChatId);
+        activeLocksRef.current.set(targetChatId, lockToken);
+
+        const delayMs =
+          EXCHANGE_MIN_DELAY_MS + Math.floor(Math.random() * (EXCHANGE_MAX_DELAY_MS - EXCHANGE_MIN_DELAY_MS));
+
+        const timer = setTimeout(() => {
+          pendingDelayTimersRef.current.delete(timer);
+          void (async () => {
+            try {
+              if (pollEpochRef.current !== runEpoch || !exchangesEnabledRef.current) return;
+              if (useUIStore.getState().userStatus === "dnd") return;
+              if (useChatStore.getState().abortControllers.has(targetChatId)) return;
+
+              const succeeded = await generate({
+                chatId: targetChatId,
+                connectionId: null,
+                forCharacterId: nextCharId,
+                textsFirst: true,
+              });
+              if (succeeded) {
+                recordEngineAssistantActivity(targetChatId, nextCharId);
+                onAutonomousMessageRef.current?.(nextCharId, exchange.reason);
+              }
+            } catch (error) {
+              console.warn("[autonomous] Character exchange failed:", error);
+            } finally {
+              releaseLock(targetChatId, lockToken);
+            }
+          })();
+        }, delayMs);
+
+        pendingDelayTimersRef.current.add(timer);
+      } catch (error) {
+        console.warn("[autonomous] Character exchange check failed:", error);
+      }
+    };
+
+    const runAutonomousReply = async (
+      targetChatId: string,
+      characterId: string,
+      reason: string,
+      lockToken: number,
+      runEpoch: number,
+    ) => {
+      try {
+        if (pollEpochRef.current !== runEpoch) return;
+        if (useUIStore.getState().userStatus === "dnd") return;
+        if (useChatStore.getState().abortControllers.has(targetChatId)) return;
+
+        const succeeded = await generate({
+          chatId: targetChatId,
           connectionId: null,
           forCharacterId: characterId,
           textsFirst: true,
         });
-        if (pollEpochRef.current !== epoch) return;
-        if (produced) {
-          recordAssistantActivityState(chatId, characterId);
-          await qc.invalidateQueries({ queryKey: chatKeys.list() });
-          await qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
-          onAutonomousMessageRef.current?.(characterId);
+        if (succeeded) {
+          recordEngineAssistantActivity(targetChatId, characterId);
+          onAutonomousMessageRef.current?.(characterId, reason);
+          if (pollEpochRef.current === runEpoch && exchangesEnabledRef.current) {
+            void scheduleCharacterExchange(targetChatId, characterId, runEpoch);
+          }
         }
-      } catch {
-        // Autonomous generation failures are surfaced through provider/runtime state; keep polling alive.
+      } catch (error) {
+        console.warn("[autonomous] Autonomous reply failed:", error);
       } finally {
-        clearGenerationInProgress(chatId, startedAt);
-        if (generatingChatEpochsRef.current.get(chatId) === epoch) {
-          generatingChatEpochsRef.current.delete(chatId);
-        }
+        releaseLock(targetChatId, lockToken);
       }
+    };
 
-      if (pollEpochRef.current !== epoch) return;
+    const poll = async (runEpoch: number) => {
+      pollTimerRef.current = null;
+      if (pollEpochRef.current !== runEpoch) return;
 
-      if (produced && exchangesEnabled) {
-        try {
-          const exchange = await checkConversationCharacterExchange(storageApi, {
-            chatId,
-            lastSpeakerCharId: characterId,
-          });
-          const nextCharacterId = exchange.characterIds[0];
-          if (exchange.shouldTrigger && nextCharacterId) {
-            shouldSchedulePoll = false;
-            clearTimeout(busyTimerRef.current);
-            busyTimerRef.current = setTimeout(
-              () => {
-                if (!useChatStore.getState().abortControllers.has(chatId)) {
-                  void triggerAutonomousGeneration(nextCharacterId, poll, epoch);
-                } else {
-                  schedulePoll(poll, epoch);
-                }
-              },
-              2_000 + Math.random() * 3_000,
-            );
-          }
-        } catch {
-          // Exchange probing is opportunistic; a failure should not stop normal polling.
-        }
-      }
-
-      if (!produced) {
-        recordAssistantActivityState(chatId);
-      }
-      if (shouldSchedulePoll) schedulePoll(poll, epoch);
-    },
-    [chatId, exchangesEnabled, generate, qc, schedulePoll],
-  );
-
-  useEffect(() => {
-    if (!chatId || (!autonomousEnabled && !conversationStatusMessagesEnabled)) return;
-    const epoch = ++pollEpochRef.current;
-
-    const poll = async () => {
-      if (pollEpochRef.current !== epoch) return;
-      if (generatingChatEpochsRef.current.has(chatId) || useChatStore.getState().abortControllers.has(chatId)) {
-        schedulePoll(poll, epoch);
-        return;
-      }
-
-      if (conversationStatusMessagesEnabled) {
-        try {
-          const statusMessages = await maybeRefreshConversationStatusMessages(
-            { storage: storageApi, llm: llmApi },
-            { chatId },
-          );
-          if (statusMessages.refreshed.length > 0) {
-            invalidateCharacterCollectionQueries(qc);
-          }
-        } catch (error) {
-          console.error("Failed to refresh conversation status blurbs.", error);
-        }
-        if (pollEpochRef.current !== epoch) return;
-      }
-
-      if (!autonomousEnabled) {
-        schedulePoll(poll, epoch);
-        return;
-      }
-
-      const userStatus = useUIStore.getState().userStatus;
-      recordAutonomousClientPresence(chatId, userStatus);
-      if (userStatus === "dnd") {
-        schedulePoll(poll, epoch);
-        return;
-      }
-      // The hosted runner texts first on the server; this tab must not send a second one.
-      if ((await generationRunnerHealth()).textingFirst) {
-        schedulePoll(poll, epoch);
-        return;
-      }
-
-      let startedAt: number | null = null;
       try {
-        const result = await checkConversationAutonomous(storageApi, { chatId, userStatus });
-        if (pollEpochRef.current !== epoch) return;
-        invalidateCharacterCollectionQueries(qc);
-        const characterId = result.characterIds[0];
-        if (!result.shouldTrigger || !characterId) {
-          schedulePoll(poll, epoch);
-          return;
-        }
-        startedAt = markGenerationInProgress(chatId);
+        const userStatus = useUIStore.getState().userStatus;
+        recordAutonomousClientPresence(chatId, userStatus);
 
-        const delay = await getConversationBusyDelay(storageApi, { chatId, characterId });
-        if (pollEpochRef.current !== epoch) {
-          clearGenerationInProgress(chatId, startedAt);
-          return;
-        }
-        if (delay.delayMs > 0) {
-          const lockedAt = startedAt;
-          const priorBusyGeneration = busyGenerationRef.current;
-          if (priorBusyGeneration != null) {
-            clearGenerationInProgress(priorBusyGeneration.chatId, priorBusyGeneration.startedAt);
-          }
-          clearTimeout(busyTimerRef.current);
-          busyGenerationRef.current = { chatId, startedAt: lockedAt, epoch };
-          busyTimerRef.current = setTimeout(() => {
-            if (pollEpochRef.current !== epoch) return;
-            if (busyGenerationRef.current?.epoch === epoch) busyGenerationRef.current = null;
-            if (generatingChatEpochsRef.current.has(chatId) || useChatStore.getState().abortControllers.has(chatId)) {
-              clearGenerationInProgress(chatId, lockedAt);
-              schedulePoll(poll, epoch);
-              return;
+        if (statusMessagesEnabledRef.current) {
+          try {
+            const refreshResult = await maybeRefreshConversationStatusMessages(
+              { storage: storageApi, llm: llmApi },
+              { chatId },
+            );
+            if (pollEpochRef.current !== runEpoch) return;
+            if (refreshResult.refreshed.length > 0) {
+              invalidateCharacterCollectionQueries(queryClient);
             }
-            void triggerAutonomousGeneration(characterId, poll, epoch, lockedAt);
-          }, delay.delayMs);
-          return;
+          } catch (error) {
+            console.warn("[autonomous] Status message refresh failed:", error);
+          }
         }
 
-        await triggerAutonomousGeneration(characterId, poll, epoch, startedAt);
-      } catch {
-        if (startedAt != null) {
-          clearGenerationInProgress(chatId, startedAt);
+        if (autonomousEnabled && userStatus !== "dnd" && !useChatStore.getState().abortControllers.has(chatId)) {
+          const runner = await generationRunnerHealth().catch(() => ({ ok: false, push: false, textingFirst: false }));
+          if (pollEpochRef.current !== runEpoch) return;
+
+          if (!runner.textingFirst) {
+            const result = await checkConversationAutonomous(storageApi, { chatId, userStatus });
+            if (pollEpochRef.current !== runEpoch) return;
+
+            const forCharacterId = result.shouldTrigger ? result.characterIds[0] : undefined;
+            if (forCharacterId && !useChatStore.getState().abortControllers.has(chatId)) {
+              const lockToken = markGenerationInProgress(chatId);
+              activeLocksRef.current.set(chatId, lockToken);
+
+              let delayMs = 0;
+              try {
+                const busy = await getConversationBusyDelay(storageApi, { chatId, characterId: forCharacterId });
+                delayMs = Math.max(0, busy.delayMs ?? 0);
+              } catch (error) {
+                releaseLock(chatId, lockToken);
+                throw error;
+              }
+
+              if (pollEpochRef.current !== runEpoch) {
+                releaseLock(chatId, lockToken);
+                return;
+              }
+
+              if (delayMs > 0) {
+                const timer = setTimeout(() => {
+                  pendingDelayTimersRef.current.delete(timer);
+                  void runAutonomousReply(chatId, forCharacterId, result.reason, lockToken, runEpoch);
+                }, delayMs);
+                pendingDelayTimersRef.current.add(timer);
+              } else {
+                await runAutonomousReply(chatId, forCharacterId, result.reason, lockToken, runEpoch);
+              }
+            }
+          }
         }
-        const busyGeneration = busyGenerationRef.current;
-        if (busyGeneration?.epoch === epoch) {
-          clearGenerationInProgress(busyGeneration.chatId, busyGeneration.startedAt);
-          busyGenerationRef.current = null;
+      } catch (error) {
+        console.warn("[autonomous] Active chat autonomous poll failed:", error);
+      } finally {
+        if (pollEpochRef.current === runEpoch) {
+          pollTimerRef.current = setTimeout(() => void poll(runEpoch), POLL_INTERVAL_MS);
         }
-        schedulePoll(poll, epoch);
       }
     };
 
-    schedulePoll(poll, epoch, 10_000);
+    pollTimerRef.current = setTimeout(() => void poll(epoch), INITIAL_POLL_DELAY_MS);
+
     return () => {
-      if (pollEpochRef.current === epoch) pollEpochRef.current += 1;
-      clearTimeout(pollTimerRef.current);
-      clearTimeout(busyTimerRef.current);
-      const busyGeneration = busyGenerationRef.current;
-      if (busyGeneration?.epoch === epoch) {
-        clearGenerationInProgress(busyGeneration.chatId, busyGeneration.startedAt);
-        busyGenerationRef.current = null;
-      }
+      pollEpochRef.current += 1;
+      clearPendingWork();
     };
-  }, [
-    autonomousEnabled,
-    chatId,
-    conversationStatusMessagesEnabled,
-    exchangesEnabled,
-    qc,
-    schedulePoll,
-    triggerAutonomousGeneration,
-  ]);
+  }, [autonomousEnabled, chatId, conversationStatusMessagesEnabled, generate, queryClient]);
 
   return {
     recordUserActivity,

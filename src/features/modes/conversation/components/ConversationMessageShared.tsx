@@ -1,428 +1,299 @@
-import { memo, useMemo, type CSSProperties, type MouseEvent, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
-import { Brain, ChevronRight, EyeOff, RefreshCw, Trash2, User, X } from "lucide-react";
-import type { Message, MessageAttachment, MessageExtra, MessageSwipe } from "../../../../engine/contracts/types/chat";
-import { isVoiceNoteAttachment } from "../../../../engine/modes/chat/voice-notes/voice-notes";
-import { VoiceNotePlayer } from "./VoiceNotePlayer";
+import { Brain, Check, Eye, EyeOff, Loader2, RefreshCw, Trash2, X } from "lucide-react";
 import type { ConversationAvatarOverride } from "../../../../engine/contracts/types/character";
+import type {
+  CharacterWebResearchRequest,
+  Message,
+  MessageAttachment,
+  MessageExtra,
+  MessageSwipe,
+} from "../../../../engine/contracts/types/chat";
 import { formatTextQuotes, type QuoteFormat } from "../../../../shared/lib/dialogue-quotes";
+import { applyInlineMarkdown, renderMarkdownBlocks, stabilizeStreamingMarkdown } from "../../../../shared/lib/markdown";
 import { applyTextareaQuoteFormat } from "../../../../shared/lib/textarea-quotes";
 import { cn, type AvatarCropValue } from "../../../../shared/lib/utils";
-import { applyInlineMarkdown, renderMarkdownBlocks, stabilizeStreamingMarkdown } from "../../../../shared/lib/markdown";
+import { useChatStore } from "../../../../shared/stores/chat.store";
 import type { ConversationMessageStyle } from "../../../../shared/stores/ui.store";
-import type {
-  CharacterMap,
-  MessageSelectionToggle,
-  PeekPromptOptions,
-  PersonaInfo,
-  RegenerateOptions,
-} from "../../shared/chat-ui/types";
-import type { MessageSpeech, SaveMomentSource } from "../../shared/chat-ui/index";
 import {
-  GenerationReplayDetailsModal,
+  CharacterWebResearchCard,
+  CharacterWebResearchSources,
   GenerationInterruptedStatus,
+  GenerationReplayDetailsModal,
   ImagePromptPanel,
-  isImageMessageAttachment,
   MessageAttachmentImagePreview,
   MessageMemoryIndicators,
   MessageReasoningPanel,
-  CharacterWebResearchCard,
-  CharacterWebResearchSources,
   ResolvedAvatarImage,
-  SwipeJumpControl,
   SLOW_REPLY_HINT,
+  SwipeJumpControl,
   useReplyWait,
-} from "../../shared/chat-ui/index";
-import { useChatStore } from "../../../../shared/stores/chat.store";
+  type CharacterMap,
+  type MessageSelectionToggle,
+  type MessageSpeech,
+  type PeekPromptOptions,
+  type PersonaInfo,
+  type RegenerateOptions,
+  type SaveMomentSource,
+} from "../../shared/chat-ui";
+import type { BubbleGroupPosition } from "./conversation-view/types";
+import { VoiceNotePlayer } from "./VoiceNotePlayer";
 
-const IMAGE_URL_RE = /^https?:\/\/\S+\.(?:gif|png|jpe?g|webp)(?:\?[^\s]*)?$/i;
 export const MESSAGE_EDIT_GESTURE_IGNORE_SELECTOR =
   "button, a, textarea, input, select, label, [role='button'], [contenteditable='true'], .mari-message-actions";
 
-export type ConversationMessageExtra = Partial<MessageExtra> & { hiddenFromAI?: unknown; hiddenFromAi?: unknown };
-export const EMPTY_MESSAGE_EXTRA: ConversationMessageExtra = {};
-type ConversationMessageData = Omit<Message, "extra"> & {
-  extra: ConversationMessageExtra | string;
-  swipes?: Array<Pick<MessageSwipe, "content" | "extra" | "characterId"> & { id?: string }>;
-};
+const DIRECT_IMAGE_URL_RE = /^https?:\/\/\S+\.(?:gif|png|jpe?g|webp)(?:\?[^\s]*)?$/i;
+const MENTION_TOKEN_RE = /(@[\p{L}\p{N}_.-]+)/gu;
+
+export type ConversationMessageExtra = Partial<MessageExtra> & Record<string, unknown>;
+
+export const EMPTY_MESSAGE_EXTRA: ConversationMessageExtra = Object.freeze({});
 
 export interface ConversationMessageProps {
-  message: ConversationMessageData;
+  message: Message & {
+    swipes?: Array<{ id?: string; content: string; characterId?: string | null; extra?: MessageSwipe["extra"] }>;
+  };
+  originalContent?: string;
+  contentParts?: string[];
+  visiblePartCount?: number;
   isStreaming?: boolean;
   isGrouped?: boolean;
-  hideActions?: boolean;
-  hideUserAvatar?: boolean;
-  hideTimestamp?: boolean;
-  noHoverGroup?: boolean;
-  plainUserMessages?: boolean;
-  forceShowActions?: boolean;
+  bubbleGroupPosition?: BubbleGroupPosition;
   actionsActive?: boolean;
   onActiveActionMessageChange?: (messageId: string | null) => void;
-  forceCanRegenerate?: boolean;
-  regenerateButtonTitle?: string;
-  onDelete?: (messageId: string) => void;
-  onRegenerate?: (messageId: string, options?: RegenerateOptions) => void | Promise<void>;
-  onEdit?: (messageId: string, content: string) => void | Promise<void>;
-  /** Save the edit as a new version of your message and get a new reply (or a branch, for older messages). */
-  onEditAndResend?: (messageId: string, content: string) => Promise<void>;
-  onSetActiveSwipe?: (messageId: string, index: number) => void;
-  onPeekPrompt?: (options?: PeekPromptOptions) => void;
-  onToggleHiddenFromAI?: (messageId: string, current: boolean) => void;
-  onBranch?: (messageId: string) => void;
-  onOpenCharacterProfile?: (characterId: string, anchorRect: DOMRect) => void;
-  onSaveMomentSummary?: (source: SaveMomentSource) => void;
-  onIllustrateMoment?: (source: SaveMomentSource) => void | Promise<void>;
   isLastAssistantMessage?: boolean;
   characterMap?: CharacterMap;
   personaInfo?: PersonaInfo;
-  onEditClick?: () => void;
   chatCharacterIds?: string[];
   messageIndex?: number;
   messageOrderIndex?: number;
   multiSelectMode?: boolean;
   isSelected?: boolean;
   onToggleSelect?: (toggle: MessageSelectionToggle) => void;
-  suppressCardCss?: boolean;
   messageStyle?: ConversationMessageStyle;
-  contentParts?: string[];
-  visiblePartCount?: number;
-  bubbleGroupPosition?: "single" | "first" | "middle" | "last";
-  originalContent?: string;
   typingLabel?: string;
-  showInlineReasoning?: boolean;
-  /** Render external markdown/URL images as non-fetching links (e.g. Deki responses). */
-  blockExternalImages?: boolean;
-}
-
-export interface ConversationAvatarRender {
-  hide: boolean;
-  emoji: string | null;
-  url: string | null;
-  isOverride: boolean;
-}
-
-export interface ConversationMessageRenderContext {
-  message: ConversationMessageData;
-  /** Display name for a reaction's reactor ("You" for the user). */
-  reactorName: (by: string) => string;
-  cardCssId?: string;
-  messageStyle: ConversationMessageStyle;
-  isStreaming?: boolean;
-  isGrouped?: boolean;
   hideActions?: boolean;
-  hideTimestamp: boolean;
-  noHoverGroup?: boolean;
   forceShowActions?: boolean;
-  multiSelectMode?: boolean;
-  isSelected?: boolean;
-  onToggleSelect?: (shiftKey: boolean) => void;
-  handleMessageKeyDown?: (event: React.KeyboardEvent) => void;
-  messageIndex?: number;
-  showActions: boolean;
-  showMessageNumbers: boolean;
-  isUser: boolean;
-  isBubbleStyle: boolean;
-  isHiddenFromAI: boolean;
-  isHiddenCollapsed: boolean;
-  hiddenFromAIHeader: ReactNode;
-  canRegenerate: boolean;
-  editing: boolean;
-  editRef: RefObject<HTMLTextAreaElement | null>;
-  editValue: string;
-  editSaving: boolean;
-  editError: string | null;
-  quoteFormat: QuoteFormat;
-  setEditValue: (value: string) => void;
-  onCancelEdit: () => void;
-  onSaveEdit: () => void | Promise<void>;
-  onSaveAndResend?: () => void | Promise<void>;
-  messageTextStyle: CSSProperties;
-  displayName: string;
-  nameColor?: string;
-  conversationAvatar: ConversationAvatarRender;
-  avatarUrl: string | null;
-  avatarFilePath: string | null;
-  avatarFilename: string | null;
-  avatarCrop?: AvatarCropValue | null;
-  shouldHideUserAvatarGraphic: boolean;
-  shouldHideAvatarColumn: boolean;
-  shouldShowMessageNumber: boolean;
-  renderedContent: string;
-  renderedContentParts: string[] | null;
-  hasRenderedContent: boolean;
-  typingLabel?: string;
-  mentionNames: string[];
-  attachments: MessageAttachment[];
-  translatedText?: string | null;
-  isTranslating: boolean;
-  hasSwipes: boolean;
-  swipeCount: number;
-  bubbleCornerClass: string;
-  generationDurationLabel: string | null;
-  generationDurationTitle: string;
-  regenerateButtonTitle: string;
-  regenerateGuidedClass?: string;
-  thinking: string | null;
-  showInlineReasoning: boolean;
+  noHoverGroup?: boolean;
+  forceCanRegenerate?: boolean;
+  regenerateButtonTitle?: string;
   blockExternalImages?: boolean;
-  generationReplay: MessageExtra["generationReplay"] | null;
-  memoryCapture: MessageExtra["memoryCapture"] | null;
-  generationInterrupted: MessageExtra["generationInterrupted"] | null;
-  characterWebResearchRequest: MessageExtra["characterWebResearchRequest"] | null;
-  characterWebResearchSources: MessageExtra["characterWebResearchSources"] | null;
-  activePromptSnapshot: Message["extra"]["generationPromptSnapshot"] | null;
-  copied: boolean;
-  speech: MessageSpeech;
-  handleMessageClick: (event: MouseEvent) => void;
-  handleMessageDoubleClick: (event: MouseEvent) => void;
-  handleCopy: () => void;
-  onTranslate: (content: string) => void;
-  onCancelTranslation: () => void;
-  onStartEdit: () => void;
+  showInlineReasoning?: boolean;
+  onDelete?: (messageId: string) => void;
   onRegenerate?: (messageId: string, options?: RegenerateOptions) => void | Promise<void>;
+  onEdit?: (messageId: string, content: string) => void | Promise<void>;
+  onEditAndResend?: (messageId: string, content: string) => Promise<void>;
   onSetActiveSwipe?: (messageId: string, index: number) => void;
   onPeekPrompt?: (options?: PeekPromptOptions) => void;
   onToggleHiddenFromAI?: (messageId: string, current: boolean) => void;
-  onBranch?: (messageId: string) => void;
-  branchPending: boolean;
+  onBranch?: (messageId: string) => void | Promise<void>;
   onOpenCharacterProfile?: (characterId: string, anchorRect: DOMRect) => void;
-  canOpenCharacterProfile?: boolean;
+  onSaveMomentSummary?: (source: SaveMomentSource) => void;
+  onIllustrateMoment?: (source: SaveMomentSource) => void | Promise<void>;
+}
+
+export interface ConversationAvatarRender {
+  mode: "default" | "hide" | "emoji" | "image";
+  src?: string | null;
+  emoji?: string;
+}
+
+export interface ConversationMessageRenderContext {
+  message: ConversationMessageProps["message"];
+  extra: ConversationMessageExtra;
+  isUser: boolean;
+  isGrouped: boolean;
+  bubbleGroupPosition: BubbleGroupPosition;
+  isStreaming: boolean;
+  messageStyle: ConversationMessageStyle;
+  isBubbleStyle: boolean;
+  cardCssId: string | undefined;
+  displayName: string;
+  nameColor: string | null;
+  avatarRender: ConversationAvatarRender;
+  avatarFilePath: string | null;
+  avatarFilename: string | null;
+  avatarCrop: AvatarCropValue | null;
+  canOpenCharacterProfile: boolean;
+  onOpenCharacterProfile?: (characterId: string, anchorRect: DOMRect) => void;
+  timeLabel: string;
+  genLabel: string | null;
+  generationDurationLabel: string | null;
+  generationDurationTitle: string;
+  messageIndex?: number;
+  showMessageNumbers: boolean;
+  chatFontSize: number;
+  quoteFormat: QuoteFormat;
+  blockExternalImages: boolean;
+  renderedContent: string;
+  editInitialContent: string;
+  visibleParts?: string[];
+  typingLabel?: string;
+  voiceNoteAttachment: MessageAttachment | null;
+  imageAttachments: Array<{ attachment: MessageAttachment; index: number }>;
+  canRegenerateAttachment: (attachment: MessageAttachment) => boolean;
+  onRegenerateAttachment: (attachment: MessageAttachment, index: number) => void;
+  onRemoveAttachment: (index: number) => void;
+  regeneratingAttachmentKey: string | null;
+  editing: boolean;
+  onStartEdit: () => void;
+  onCancelEdit: () => void;
+  onSaveEdit: (nextContent: string) => Promise<void>;
+  onEditAndResend?: (nextContent: string) => Promise<void>;
+  isHiddenFromAI: boolean;
+  isHiddenCollapsed: boolean;
+  hiddenFromAIHeader: ReactNode;
+  onToggleHiddenFromAI?: (messageId: string, current: boolean) => void;
+  hideActions: boolean;
+  showActions: boolean;
+  forceShowActions: boolean;
+  noHoverGroup: boolean;
+  copied: boolean;
+  handleCopy: () => void;
+  speech: MessageSpeech;
+  translatedText: string | null;
+  isTranslating: boolean;
+  onTranslate: (content: string) => void;
+  onCancelTranslation: () => void;
+  canRegenerate: boolean;
+  onRegenerate?: (messageId: string, options?: RegenerateOptions) => void | Promise<void>;
+  regenerateButtonTitle: string;
+  regenerateGuidedClass: string | undefined;
+  hasSwipes: boolean;
+  onSetActiveSwipe?: (messageId: string, index: number) => void;
+  onCreateNextSwipe?: () => void;
+  onPeekPrompt?: (options?: PeekPromptOptions) => void;
+  activePromptSnapshot: Message["extra"]["generationPromptSnapshot"] | null;
+  generationReplay: NonNullable<MessageExtra["generationReplay"]> | null;
+  showGenerationReplay: boolean;
+  onShowGenerationReplay: () => void;
+  onCloseGenerationReplay: () => void;
+  thinking: string | null;
+  showInlineReasoning: boolean;
+  showThinking: boolean;
+  onShowThinking: () => void;
+  onCloseThinking: () => void;
+  webResearchRequest: CharacterWebResearchRequest | null;
+  webResearchSources: Array<{ title: string; url: string }> | null;
+  generationInterrupted: MessageExtra["generationInterrupted"] | null;
+  lightboxSrc: string | null;
+  lightboxPrompt: string | null;
+  onOpenLightbox: (src: string, prompt: string | null) => void;
+  onCloseLightbox: () => void;
+  onBranch?: (messageId: string) => void | Promise<void>;
+  branchPending: boolean;
   onSaveMomentSummary?: (source: SaveMomentSource) => void;
   onIllustrateMoment?: (source: SaveMomentSource) => void | Promise<void>;
   onDelete?: (messageId: string) => void;
-  onShowGenerationReplay: () => void;
-  onShowThinking: () => void;
-  onImageOpen: (url: string, prompt?: string | null) => void;
-  onRemoveAttachment: (index: number) => void | Promise<void>;
-  onRegenerateAttachment?: (index: number) => void | Promise<void>;
-  onCloseThinking: () => void;
-  onCloseGenerationReplay: () => void;
-  imageLightbox: { url: string; prompt?: string | null } | null;
-  onCloseImageLightbox: () => void;
-  showThinking: boolean;
-  showGenerationReplay: boolean;
-}
-
-function nameColorStyle(color?: string): CSSProperties | undefined {
-  if (!color) return undefined;
-  if (color.includes("gradient(")) {
-    return {
-      backgroundImage: color,
-      backgroundRepeat: "no-repeat",
-      backgroundSize: "100% 100%",
-      WebkitBackgroundClip: "text",
-      WebkitTextFillColor: "transparent",
-      backgroundClip: "text",
-      color: "transparent",
-      display: "inline-block",
-    };
-  }
-  return { color };
+  multiSelectMode: boolean;
+  isSelected: boolean;
+  onToggleSelect?: (shiftKey: boolean) => void;
+  reactorName: (by: string) => string;
+  handleMessageClick: (event: ReactMouseEvent<HTMLDivElement>) => void;
+  handleMessageKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
+  handleMessageDoubleClick: (event: ReactMouseEvent<HTMLDivElement>) => void;
 }
 
 export function formatGenerationDuration(durationMs: number): string {
-  const totalSeconds = Math.max(0, durationMs / 1000);
-  if (totalSeconds < 60) return `${totalSeconds.toFixed(1)}s`;
-  const roundedSeconds = Math.round(totalSeconds);
-  const minutes = Math.floor(roundedSeconds / 60);
-  const seconds = roundedSeconds % 60;
-  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
+  const totalSeconds = Math.max(0, durationMs) / 1000;
+  if (totalSeconds < 60) {
+    return `${totalSeconds.toFixed(1)}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = Math.round(totalSeconds % 60);
+  if (seconds === 60) {
+    return `${minutes + 1}m 00s`;
+  }
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 export function readGenerationDurationMs(generationInfo: unknown): number | null {
-  if (!generationInfo || typeof generationInfo !== "object") return null;
-  const record = generationInfo as { duration?: unknown; durationMs?: unknown };
-  if (typeof record.durationMs === "number" && record.durationMs > 0) return record.durationMs;
-  if (typeof record.duration === "number" && record.duration > 0) return record.duration * 1000;
+  if (!generationInfo || typeof generationInfo !== "object" || Array.isArray(generationInfo)) return null;
+  const record = generationInfo as Record<string, unknown>;
+  const durationMs = record.durationMs ?? record.duration_ms;
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
+    return durationMs;
+  }
+  const durationSec = record.duration;
+  if (typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0) {
+    return durationSec * 1000;
+  }
   return null;
 }
 
 export function resolveConversationAvatar(
-  info: { conversationAvatar?: ConversationAvatarOverride; conversationAvatarSrc?: string | null } | null | undefined,
+  info:
+    | {
+        conversationAvatar?: ConversationAvatarOverride;
+        conversationAvatarSrc?: string | null;
+      }
+    | undefined,
   fallbackUrl: string | null,
 ): ConversationAvatarRender {
   const override = info?.conversationAvatar;
   if (!override || override.mode === "default") {
-    return { hide: false, emoji: null, url: fallbackUrl, isOverride: false };
+    return { mode: "default", src: fallbackUrl };
   }
-  if (override.mode === "hide") return { hide: true, emoji: null, url: null, isOverride: true };
+  if (override.mode === "hide") {
+    return { mode: "hide" };
+  }
   if (override.mode === "emoji") {
-    return { hide: false, emoji: override.value?.trim() || null, url: null, isOverride: true };
+    const emoji = override.value?.trim();
+    return emoji ? { mode: "emoji", emoji } : { mode: "default", src: fallbackUrl };
   }
-  const resolved = info?.conversationAvatarSrc ?? null;
-  return { hide: false, emoji: null, url: resolved ?? fallbackUrl, isOverride: !!resolved };
-}
-
-function formatTimestamp(dateStr: string): string {
-  try {
-    const date = new Date(dateStr);
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
-    const diffDays = Math.floor(diffMs / 86_400_000);
-    const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-
-    if (diffDays === 0 && date.getDate() === now.getDate()) return `Today at ${time}`;
-    const yesterday = new Date(now);
-    yesterday.setDate(yesterday.getDate() - 1);
-    if (diffDays <= 1 && date.getDate() === yesterday.getDate()) return `Yesterday at ${time}`;
-    return `${date.toLocaleDateString()} ${time}`;
-  } catch {
-    return "";
+  if (override.mode === "sprite" || override.mode === "gallery") {
+    const src = info?.conversationAvatarSrc;
+    return src ? { mode: "image", src } : { mode: "default", src: fallbackUrl };
   }
+  return { mode: "default", src: fallbackUrl };
 }
-
-function highlightMentions(nodes: ReactNode[], names: string[], keyPrefix: string): ReactNode[] {
-  if (names.length === 0) return nodes;
-  const sorted = [...names].sort((a, b) => b.length - a.length);
-  const pattern = new RegExp(
-    `(@(?:${sorted.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}))(\\b|(?=[^\\w])|$)`,
-    "gi",
-  );
-  let key = 0;
-  return nodes.flatMap((node) => {
-    if (typeof node !== "string") return [node];
-    const parts: ReactNode[] = [];
-    let lastIdx = 0;
-    let m: RegExpExecArray | null;
-    pattern.lastIndex = 0;
-    while ((m = pattern.exec(node)) !== null) {
-      if (m.index > lastIdx) parts.push(node.slice(lastIdx, m.index));
-      parts.push(
-        <span
-          key={`${keyPrefix}at${key++}`}
-          className="mention-highlight rounded-[3px] bg-[var(--primary)]/15 px-px text-[var(--primary)] font-medium hover:bg-[var(--primary)]/25 cursor-default"
-        >
-          {m[1]}
-        </span>,
-      );
-      lastIdx = m.index + m[1]!.length;
-      pattern.lastIndex = lastIdx;
-    }
-    if (lastIdx < node.length) parts.push(node.slice(lastIdx));
-    return parts.length > 0 ? parts : [node];
-  });
-}
-
-function renderInlineMessageTextSegment(
-  content: string,
-  mentionNames: string[],
-  keyPrefix: string,
-  blockExternalImages = false,
-): ReactNode[] {
-  const options = blockExternalImages ? { blockExternalImages: true } : undefined;
-  return mentionNames.length
-    ? highlightMentions(applyInlineMarkdown(content, keyPrefix, 0, options), mentionNames, keyPrefix)
-    : applyInlineMarkdown(content, keyPrefix, 0, options);
-}
-
-function renderInlineMessageText(
-  content: string,
-  mentionNames: string[],
-  keyPrefix: string,
-  quoteFormat: QuoteFormat = "straight",
-  blockExternalImages = false,
-): ReactNode[] {
-  return renderInlineMessageTextSegment(
-    formatTextQuotes(content, quoteFormat),
-    mentionNames,
-    keyPrefix,
-    blockExternalImages,
-  );
-}
-
-const MessageContent = memo(function MessageContent({
-  content,
-  mentionNames,
-  onImageOpen,
-  quoteFormat,
-  blockExternalImages = false,
-  isStreaming = false,
-}: {
-  content: string;
-  mentionNames?: string[];
-  onImageOpen: (url: string) => void;
-  quoteFormat: QuoteFormat;
-  blockExternalImages?: boolean;
-  isStreaming?: boolean;
-}) {
-  const trimmed = content.trim();
-  const isImage = IMAGE_URL_RE.test(trimmed);
-
-  const rendered = useMemo(() => {
-    if (isImage) return null;
-    const compacted = content.replace(/\n{3,}/g, "\n\n");
-    const stabilized = isStreaming ? stabilizeStreamingMarkdown(compacted) : compacted;
-    const renderInline = (text: string, kp: string) =>
-      renderInlineMessageText(text, mentionNames ?? [], kp, quoteFormat, blockExternalImages);
-    return renderMarkdownBlocks(
-      stabilized,
-      renderInline,
-      "md",
-      blockExternalImages ? { blockExternalImages: true } : undefined,
-    );
-  }, [blockExternalImages, content, isImage, isStreaming, mentionNames, quoteFormat]);
-
-  if (isImage) {
-    if (blockExternalImages) {
-      return (
-        <a
-          href={trimmed}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-blue-400 underline hover:text-blue-300"
-        >
-          [External image]
-        </a>
-      );
-    }
-    return (
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onImageOpen(trimmed);
-        }}
-        className="block cursor-zoom-in rounded-lg text-left"
-        title="Open image"
-      >
-        <img src={trimmed} alt="GIF" className="max-h-48 max-w-full sm:max-w-xs rounded-lg" loading="lazy" />
-      </button>
-    );
-  }
-
-  return <>{rendered}</>;
-});
 
 export function HiddenFromAIConversationButton({
-  canCollapse,
-  isExpanded,
-  onToggle,
+  isHiddenFromAI,
+  collapseHiddenMessages,
+  isHiddenCollapsed,
+  onToggleExpand,
 }: {
-  canCollapse: boolean;
-  isExpanded: boolean;
-  onToggle: () => void;
+  isHiddenFromAI: boolean;
+  collapseHiddenMessages: boolean;
+  isHiddenCollapsed: boolean;
+  onToggleExpand: () => void;
 }) {
-  const className = "inline-flex items-center gap-1 rounded px-1 py-0.5 text-[0.625rem] font-medium text-amber-500/80";
-  if (!canCollapse) {
+  if (!isHiddenFromAI) return null;
+
+  if (!collapseHiddenMessages) {
     return (
-      <span className={className} title="Hidden from AI">
-        <EyeOff size="0.7rem" />
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-500"
+        title="Hidden from AI"
+      >
+        <EyeOff size="0.65rem" aria-hidden="true" />
+        <span>Hidden from AI</span>
       </span>
     );
   }
+
   return (
     <button
       type="button"
       onClick={(event) => {
         event.stopPropagation();
-        onToggle();
+        onToggleExpand();
       }}
-      className={`${className} transition-colors hover:bg-amber-500/10 hover:text-amber-400`}
-      title={isExpanded ? "Collapse hidden from AI message" : "Expand hidden from AI message"}
-      aria-label={isExpanded ? "Collapse hidden from AI message" : "Expand hidden from AI message"}
+      aria-label={isHiddenCollapsed ? "Expand hidden from AI message" : "Collapse hidden from AI message"}
+      aria-expanded={!isHiddenCollapsed}
+      className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[0.625rem] font-medium text-amber-500 transition-colors hover:bg-amber-500/20"
     >
-      <ChevronRight size="0.7rem" className={cn("transition-transform", isExpanded && "rotate-90")} />
-      <EyeOff size="0.7rem" />
+      {isHiddenCollapsed ? <Eye size="0.65rem" aria-hidden="true" /> : <EyeOff size="0.65rem" aria-hidden="true" />}
+      <span>{isHiddenCollapsed ? "Hidden from AI · Show" : "Hidden from AI · Hide"}</span>
     </button>
   );
 }
@@ -432,28 +303,29 @@ export function MsgAction({
   onClick,
   title,
   className,
-  tabIndex,
   disabled,
+  tabIndex,
 }: {
   icon: ReactNode;
   onClick: () => void;
   title: string;
   className?: string;
-  tabIndex?: number;
   disabled?: boolean;
+  tabIndex?: number;
 }) {
   return (
     <button
       type="button"
-      onClick={(e) => {
-        e.stopPropagation();
+      onClick={(event) => {
+        event.stopPropagation();
         onClick();
       }}
       title={title}
-      tabIndex={tabIndex}
+      aria-label={title}
       disabled={disabled}
+      tabIndex={tabIndex}
       className={cn(
-        "hit-slop rounded p-1 text-foreground/70 transition-colors duration-100 hover:bg-foreground/20 hover:text-foreground active:scale-[0.95] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-30",
+        "rounded p-1 text-foreground/70 transition-colors hover:bg-foreground/20 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45",
         className,
       )}
     >
@@ -462,59 +334,162 @@ export function MsgAction({
   );
 }
 
-export function MessageSelectCheckbox({ isSelected }: { isSelected?: boolean }) {
+export function MessageSelectCheckbox({ isSelected }: { isSelected: boolean }) {
   return (
-    <div
+    <span
       className={cn(
-        "h-5 w-5 rounded border-2 flex items-center justify-center transition-colors cursor-pointer",
+        "flex h-4 w-4 items-center justify-center rounded border transition-colors",
         isSelected
-          ? "border-[var(--destructive)] bg-[var(--destructive)]"
-          : "border-[var(--muted-foreground)]/40 bg-[var(--secondary)]",
+          ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
+          : "border-[var(--border)] bg-[var(--background)]",
       )}
     >
-      {isSelected && <span className="text-white text-xs font-bold">✓</span>}
+      {isSelected && <Check size="0.7rem" aria-hidden="true" />}
+    </span>
+  );
+}
+
+function ConversationMessageEditForm({
+  initialContent,
+  quoteFormat,
+  isUser,
+  onCancel,
+  onSave,
+  onSaveAndResend,
+}: {
+  initialContent: string;
+  quoteFormat: QuoteFormat;
+  isUser: boolean;
+  onCancel: () => void;
+  onSave: (nextContent: string) => Promise<void>;
+  onSaveAndResend?: (nextContent: string) => Promise<void>;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [submitting, setSubmitting] = useState<"save" | "resend" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const formattedInitial = formatTextQuotes(initialContent, quoteFormat);
+
+  const autoResize = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(el.scrollHeight, 56)}px`;
+  };
+
+  useLayoutEffect(() => {
+    autoResize();
+  }, []);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    const length = el.value.length;
+    el.setSelectionRange(length, length);
+  }, []);
+
+  const submit = async (mode: "save" | "resend") => {
+    const el = textareaRef.current;
+    if (!el || submitting) return;
+    const formatted = applyTextareaQuoteFormat(el, quoteFormat);
+    setSubmitting(mode);
+    setError(null);
+    try {
+      if (mode === "resend" && onSaveAndResend) {
+        await onSaveAndResend(formatted);
+      } else {
+        await onSave(formatted);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save edit.");
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  return (
+    <div className="w-full min-w-[14rem] space-y-2" onClick={(event) => event.stopPropagation()}>
+      <textarea
+        ref={textareaRef}
+        defaultValue={formattedInitial}
+        disabled={submitting !== null}
+        aria-label="Edit message"
+        className="w-full resize-none overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--background)]/95 px-3 py-2 text-inherit leading-relaxed text-[var(--foreground)] outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)]/40"
+        onInput={(event) => {
+          applyTextareaQuoteFormat(event.currentTarget, quoteFormat);
+          autoResize();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && submitting === null) {
+            event.preventDefault();
+            event.stopPropagation();
+            onCancel();
+            return;
+          }
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            void submit("save");
+          }
+        }}
+      />
+      {error && <p className="text-xs text-[var(--destructive)]">{error}</p>}
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={submitting !== null}
+          className="rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-1 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)] disabled:opacity-50"
+        >
+          cancel
+        </button>
+        <button
+          type="button"
+          onClick={() => void submit("save")}
+          disabled={submitting !== null}
+          className="rounded-md bg-[var(--primary)] px-2.5 py-1 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+        >
+          {submitting === "save" ? "saving…" : "save"}
+        </button>
+        {isUser && onSaveAndResend && (
+          <button
+            type="button"
+            onClick={() => void submit("resend")}
+            disabled={submitting !== null}
+            className="rounded-md border border-[var(--primary)]/50 bg-[var(--primary)]/15 px-2.5 py-1 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/25 disabled:opacity-50"
+          >
+            {submitting === "resend" ? "resending…" : "save & resend"}
+          </button>
+        )}
+      </div>
     </div>
   );
 }
 
-function StreamingPendingIndicator({
-  chatId,
-  label,
-  displayName,
-  className,
-}: {
-  chatId: string;
-  label?: string;
-  displayName?: string;
-  className?: string;
-}) {
-  // Counts the current generation step only; a character's deliberate "away" delay clears it.
-  const startedAt = useChatStore((s) => s.generationPhaseStartedAtByChatId.get(chatId) ?? null);
-  const wait = useReplyWait(startedAt);
+function ConversationStreamingPending({ chatId, typingLabel }: { chatId: string; typingLabel?: string }) {
+  const phase = useChatStore((state) => state.generationPhaseByChatId.get(chatId) ?? null);
+  const startedAt = useChatStore((state) => state.generationPhaseStartedAtByChatId.get(chatId) ?? null);
+  const label = phase ?? typingLabel ?? null;
+  const wait = useReplyWait(label ? startedAt : null);
+
   return (
     <>
       <div
-        className={cn(
-          "mari-streaming-pending inline-flex items-center gap-2 py-0.5",
-          label && "mari-typing-indicator",
-          className,
-        )}
-        data-typing-name={label ? displayName : undefined}
+        className="mari-streaming-pending mari-message-typing inline-flex items-center gap-2 py-0.5"
+        role="status"
         aria-label={label ?? "Assistant response is starting"}
       >
         <span className="mari-streaming-pending-glow" aria-hidden="true" />
         <span className="mari-streaming-pending-line" aria-hidden="true" />
         {label && (
-          <span className="mari-typing-text text-[0.8125rem] italic text-[var(--text-secondary)]">{label}</span>
-        )}
-        {wait.elapsed && (
-          <span className="tabular-nums text-[0.8125rem] text-[var(--text-secondary)]" aria-hidden="true">
-            {wait.elapsed}
+          <span className="mari-streaming-pending-phase" aria-hidden="true">
+            {label}
+            {wait.elapsed && <span className="tabular-nums"> · {wait.elapsed}</span>}
           </span>
         )}
       </div>
       {wait.slow && (
-        <p className="mt-1 text-xs text-[var(--muted-foreground)]" aria-live="polite">
+        <p className="mari-streaming-pending-hint mt-1 text-xs text-[var(--muted-foreground)]" aria-live="polite">
           {SLOW_REPLY_HINT}
         </p>
       )}
@@ -522,181 +497,162 @@ function StreamingPendingIndicator({
   );
 }
 
-function StreamingReveal({ children }: { children: ReactNode }) {
-  return <div className="mari-streaming-reveal">{children}</div>;
+function highlightMentionsInNodes(nodes: ReactNode[], keyPrefix: string): ReactNode[] {
+  const result: ReactNode[] = [];
+  let keyCounter = 0;
+
+  for (const node of nodes) {
+    if (typeof node !== "string" || !node.includes("@")) {
+      result.push(node);
+      continue;
+    }
+
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    MENTION_TOKEN_RE.lastIndex = 0;
+    while ((match = MENTION_TOKEN_RE.exec(node)) !== null) {
+      const start = match.index;
+      const prevChar = start > 0 ? node[start - 1] : "";
+      if (prevChar && /[\p{L}\p{N}._%+-]/u.test(prevChar)) {
+        continue;
+      }
+      if (start > lastIndex) {
+        result.push(node.slice(lastIndex, start));
+      }
+      result.push(
+        <span
+          key={`${keyPrefix}m${keyCounter++}`}
+          className="mari-mention rounded bg-[var(--primary)]/15 px-1 font-medium text-[var(--primary)]"
+        >
+          {match[1]}
+        </span>,
+      );
+      lastIndex = start + match[0].length;
+    }
+
+    if (lastIndex < node.length) {
+      result.push(node.slice(lastIndex));
+    }
+  }
+
+  return result;
 }
-function ConversationMessageEditForm({ context }: { context: ConversationMessageRenderContext }) {
-  return (
-    <div className="space-y-2">
-      <textarea
-        ref={context.editRef}
-        value={context.editValue}
-        onChange={(e) => {
-          const el = e.currentTarget;
-          context.setEditValue(applyTextareaQuoteFormat(el, context.quoteFormat));
-          el.style.height = "auto";
-          el.style.height = `${Math.min(el.scrollHeight, 300)}px`;
-        }}
-        className="w-full resize-none rounded-lg border border-[var(--border)] bg-[var(--secondary)] p-2.5 text-[0.9375rem] leading-relaxed outline-none"
-        rows={1}
-        style={{ overflow: "auto", ...context.messageTextStyle }}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            if (!context.editSaving) context.onCancelEdit();
-          }
-        }}
-        disabled={context.editSaving}
-      />
-      {context.editError && <div className="text-[0.6875rem] text-red-300/90">{context.editError}</div>}
-      <div className="flex items-center gap-2 text-[0.6875rem] text-[var(--muted-foreground)]">
-        <button
-          onClick={() => {
-            if (!context.editSaving) context.onCancelEdit();
-          }}
-          disabled={context.editSaving}
-          className="text-foreground/70 hover:underline hover:text-foreground"
+
+function renderConversationTextSegment({
+  text,
+  keyBase,
+  isStreaming,
+  blockExternalImages,
+  onOpenLightbox,
+}: {
+  text: string;
+  keyBase: string;
+  isStreaming: boolean;
+  blockExternalImages: boolean;
+  onOpenLightbox: (src: string, prompt: string | null) => void;
+}): ReactNode {
+  const trimmed = text.trim();
+  if (!isStreaming && DIRECT_IMAGE_URL_RE.test(trimmed)) {
+    if (blockExternalImages) {
+      return (
+        <a
+          href={trimmed}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(event) => event.stopPropagation()}
+          className="text-blue-400 underline hover:text-blue-300"
         >
-          cancel
-        </button>
-        <span>·</span>
-        <button
-          onClick={() => void context.onSaveEdit()}
-          disabled={context.editSaving}
-          className="text-foreground/70 hover:underline hover:text-foreground"
-        >
-          {context.editSaving ? "saving" : "save"}
-        </button>
-        {context.onSaveAndResend && (
-          <>
-            <span>·</span>
-            <button
-              onClick={() => void context.onSaveAndResend?.()}
-              disabled={context.editSaving}
-              title="Keep your old text as a previous version and get a new reply"
-              className="font-semibold text-[var(--primary)] hover:underline"
-            >
-              save & resend
-            </button>
-          </>
-        )}
-      </div>
-    </div>
+          [External image]
+        </a>
+      );
+    }
+    return (
+      <button
+        type="button"
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpenLightbox(trimmed, null);
+        }}
+        className="my-1 block cursor-zoom-in overflow-hidden rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--primary)]"
+        aria-label="Open image"
+      >
+        <img
+          src={trimmed}
+          alt="Shared image"
+          className="max-h-64 max-w-full rounded-lg object-contain sm:max-w-sm"
+          loading="lazy"
+          decoding="async"
+        />
+      </button>
+    );
+  }
+
+  const stabilized = isStreaming ? stabilizeStreamingMarkdown(text) : text;
+  return renderMarkdownBlocks(
+    stabilized,
+    (segment, kp) => highlightMentionsInNodes(applyInlineMarkdown(segment, kp, 0, { blockExternalImages }), kp),
+    keyBase,
+    { blockExternalImages },
   );
 }
 
-export function ConversationMessageBodyContent({
-  context,
-  groupedBubbleContent,
-}: {
-  context: ConversationMessageRenderContext;
-  groupedBubbleContent?: ReactNode;
-}) {
-  if (context.isHiddenCollapsed) return null;
-  if (context.editing) return <ConversationMessageEditForm context={context} />;
-  // A voice note shows its player; the message text is its transcript.
-  const voiceNote = context.isStreaming ? undefined : context.attachments.find(isVoiceNoteAttachment);
+function bubbleCornerClasses(position: BubbleGroupPosition, isUser: boolean): string {
+  if (position === "single") return "rounded-2xl";
+  if (isUser) {
+    if (position === "first") return "rounded-2xl rounded-br-md";
+    if (position === "middle") return "rounded-2xl rounded-r-md";
+    return "rounded-2xl rounded-tr-md";
+  }
+  if (position === "first") return "rounded-2xl rounded-bl-md";
+  if (position === "middle") return "rounded-2xl rounded-l-md";
+  return "rounded-2xl rounded-tl-md";
+}
 
-  return (
+function resolvePartPosition(
+  partIndex: number,
+  partCount: number,
+  basePosition: BubbleGroupPosition,
+): BubbleGroupPosition {
+  if (partCount <= 1) return basePosition;
+  if (partIndex === 0) {
+    return basePosition === "middle" || basePosition === "last" ? "middle" : "first";
+  }
+  if (partIndex === partCount - 1) {
+    return basePosition === "first" || basePosition === "middle" ? "middle" : "last";
+  }
+  return "middle";
+}
+
+export function ConversationMessageBodyContent({ context }: { context: ConversationMessageRenderContext }) {
+  if (context.isHiddenCollapsed) {
+    return null;
+  }
+
+  const contentStyle = { fontSize: `${context.chatFontSize}px` };
+
+  const renderEditForm = () => (
+    <ConversationMessageEditForm
+      initialContent={context.editInitialContent}
+      quoteFormat={context.quoteFormat}
+      isUser={context.isUser}
+      onCancel={context.onCancelEdit}
+      onSave={context.onSaveEdit}
+      onSaveAndResend={context.onEditAndResend}
+    />
+  );
+
+  const renderSupplementalBlocks = () => (
     <>
-      <div
-        className={cn(
-          "mari-message-content text-[0.9375rem] leading-relaxed break-words whitespace-pre-wrap",
-          context.isBubbleStyle &&
-            "mari-message-bubble texting-bubble relative min-w-0 max-w-full px-3.5 py-2 shadow-sm",
-          context.isBubbleStyle && (context.isUser ? "texting-bubble-user" : "texting-bubble-other"),
-          context.isBubbleStyle && context.bubbleCornerClass,
-          (context.isStreaming || context.typingLabel) &&
-            !context.hasRenderedContent &&
-            (context.isBubbleStyle ? "py-2.5" : "py-1"),
-        )}
-        style={context.messageTextStyle}
-      >
-        {!context.hasRenderedContent && context.typingLabel ? (
-          <StreamingPendingIndicator
-            chatId={context.message.chatId}
-            label={context.typingLabel}
-            displayName={context.displayName}
-          />
-        ) : context.isStreaming && !context.hasRenderedContent ? (
-          <StreamingPendingIndicator chatId={context.message.chatId} />
-        ) : (
-          <>
-            {context.isStreaming ? (
-              <StreamingReveal>
-                {groupedBubbleContent ? (
-                  groupedBubbleContent
-                ) : context.renderedContentParts ? (
-                  <div className="space-y-1.5">
-                    {context.renderedContentParts.map((part, index) => (
-                      <div key={index} className="animate-[fadeSlideIn_0.4s_ease-out]">
-                        <MessageContent
-                          content={part}
-                          mentionNames={context.mentionNames}
-                          onImageOpen={context.onImageOpen}
-                          quoteFormat={context.quoteFormat}
-                          blockExternalImages={context.blockExternalImages}
-                          isStreaming={index === context.renderedContentParts!.length - 1}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <MessageContent
-                    content={context.renderedContent}
-                    mentionNames={context.mentionNames}
-                    onImageOpen={context.onImageOpen}
-                    quoteFormat={context.quoteFormat}
-                    blockExternalImages={context.blockExternalImages}
-                    isStreaming
-                  />
-                )}
-              </StreamingReveal>
-            ) : voiceNote ? (
-              <VoiceNotePlayer
-                chatId={context.message.chatId}
-                filename={voiceNote.filename}
-                url={voiceNote.url}
-                transcript={context.renderedContent}
-              />
-            ) : groupedBubbleContent ? (
-              groupedBubbleContent
-            ) : context.renderedContentParts ? (
-              <div className="space-y-1.5">
-                {context.renderedContentParts.map((part, index) => (
-                  <div key={index} className="animate-[fadeSlideIn_0.4s_ease-out]">
-                    <MessageContent
-                      content={part}
-                      mentionNames={context.mentionNames}
-                      onImageOpen={context.onImageOpen}
-                      quoteFormat={context.quoteFormat}
-                      blockExternalImages={context.blockExternalImages}
-                    />
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <MessageContent
-                content={context.renderedContent}
-                mentionNames={context.mentionNames}
-                onImageOpen={context.onImageOpen}
-                quoteFormat={context.quoteFormat}
-                blockExternalImages={context.blockExternalImages}
-              />
-            )}
-          </>
-        )}
-      </div>
       {context.showInlineReasoning && !context.isUser && <MessageReasoningPanel reasoning={context.thinking} />}
-      {!context.isUser && context.characterWebResearchRequest && (
+      {!context.isUser && context.webResearchRequest && (
         <CharacterWebResearchCard
           chatId={context.message.chatId}
           messageId={context.message.id}
-          request={context.characterWebResearchRequest}
+          request={context.webResearchRequest}
           onRegenerate={context.onRegenerate}
         />
       )}
-      {!context.isUser && (
+      {!context.isUser && context.generationInterrupted && (
         <GenerationInterruptedStatus
           interruption={context.generationInterrupted}
           messageId={context.message.id}
@@ -704,31 +660,163 @@ export function ConversationMessageBodyContent({
           onRegenerate={context.onRegenerate}
         />
       )}
-      {!context.isUser && <CharacterWebResearchSources sources={context.characterWebResearchSources} />}
+      {!context.isUser && context.webResearchSources && (
+        <CharacterWebResearchSources sources={context.webResearchSources} />
+      )}
+    </>
+  );
+
+  if (context.editing) {
+    return (
+      <div
+        className={cn(
+          "mari-message-content w-full",
+          context.isBubbleStyle &&
+            "texting-bubble rounded-2xl border border-[var(--border)] bg-[var(--card)] px-3 py-2",
+        )}
+        style={contentStyle}
+      >
+        {renderEditForm()}
+      </div>
+    );
+  }
+
+  if (!context.isStreaming && context.voiceNoteAttachment) {
+    return (
+      <div className="mari-message-content max-w-full" style={contentStyle}>
+        <VoiceNotePlayer
+          chatId={context.message.chatId}
+          filename={context.voiceNoteAttachment.filename ?? context.voiceNoteAttachment.name ?? null}
+          url={context.voiceNoteAttachment.url ?? null}
+          transcript={context.renderedContent}
+        />
+        {renderSupplementalBlocks()}
+      </div>
+    );
+  }
+
+  if (context.isStreaming && !context.renderedContent.trim()) {
+    return (
+      <div
+        className={cn(
+          "mari-message-content break-words",
+          context.isBubbleStyle &&
+            cn(
+              "texting-bubble px-3.5 py-2",
+              bubbleCornerClasses(context.bubbleGroupPosition, context.isUser),
+              context.isUser ? "texting-bubble-user" : "texting-bubble-other",
+            ),
+        )}
+        style={contentStyle}
+      >
+        <ConversationStreamingPending chatId={context.message.chatId} typingLabel={context.typingLabel} />
+      </div>
+    );
+  }
+
+  const parts =
+    context.visibleParts && context.visibleParts.length > 1 ? context.visibleParts : [context.renderedContent];
+
+  if (context.isBubbleStyle) {
+    return (
+      <>
+        <div className={cn("flex max-w-full flex-col gap-1", context.isUser ? "items-end" : "items-start")}>
+          {parts.map((part, idx) => {
+            const partPos = resolvePartPosition(idx, parts.length, context.bubbleGroupPosition);
+            const isLastPart = idx === parts.length - 1;
+            const rendered = renderConversationTextSegment({
+              text: part,
+              keyBase: `${context.message.id}-p${idx}`,
+              isStreaming: context.isStreaming && isLastPart,
+              blockExternalImages: context.blockExternalImages,
+              onOpenLightbox: context.onOpenLightbox,
+            });
+            return (
+              <div
+                key={`${context.message.id}-part-${idx}`}
+                className={cn(
+                  "mari-message-content texting-bubble max-w-full break-words whitespace-pre-wrap px-3.5 py-2 leading-relaxed",
+                  bubbleCornerClasses(partPos, context.isUser),
+                  context.isUser ? "texting-bubble-user" : "texting-bubble-other",
+                )}
+                style={contentStyle}
+              >
+                {context.isStreaming && isLastPart ? <div className="mari-streaming-reveal">{rendered}</div> : rendered}
+              </div>
+            );
+          })}
+        </div>
+        {renderSupplementalBlocks()}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div
+        className={cn(
+          "mari-message-content break-words whitespace-pre-wrap leading-relaxed",
+          parts.length > 1 && "space-y-1.5",
+        )}
+        style={contentStyle}
+      >
+        {parts.map((part, idx) => {
+          const isLastPart = idx === parts.length - 1;
+          const rendered = renderConversationTextSegment({
+            text: part,
+            keyBase: `${context.message.id}-p${idx}`,
+            isStreaming: context.isStreaming && isLastPart,
+            blockExternalImages: context.blockExternalImages,
+            onOpenLightbox: context.onOpenLightbox,
+          });
+          if (parts.length === 1) {
+            return context.isStreaming ? (
+              <div key="single" className="mari-streaming-reveal">
+                {rendered}
+              </div>
+            ) : (
+              rendered
+            );
+          }
+          return (
+            <div key={`${context.message.id}-part-${idx}`}>
+              {context.isStreaming && isLastPart ? <div className="mari-streaming-reveal">{rendered}</div> : rendered}
+            </div>
+          );
+        })}
+      </div>
+      {renderSupplementalBlocks()}
     </>
   );
 }
 
 export function ConversationMessageTranslation({ context }: { context: ConversationMessageRenderContext }) {
-  if (context.isHiddenCollapsed || (!context.translatedText && !context.isTranslating)) return null;
+  if (context.isHiddenCollapsed || context.editing) return null;
+
+  if (context.isTranslating) {
+    return (
+      <div className="mt-1.5 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
+        <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+        <span>Translating…</span>
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            context.onCancelTranslation();
+          }}
+          className="rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+        >
+          Cancel
+        </button>
+      </div>
+    );
+  }
+
+  if (!context.translatedText) return null;
+
   return (
-    <div className="mt-1.5 border-t border-[var(--border)] pt-1.5">
-      {context.isTranslating ? (
-        <div className="flex items-center gap-2">
-          <span className="text-[0.75rem] italic text-[var(--muted-foreground)]">Translating…</span>
-          <button
-            type="button"
-            onClick={context.onCancelTranslation}
-            className="text-[0.6875rem] font-medium text-[var(--primary)] hover:underline"
-          >
-            Cancel
-          </button>
-        </div>
-      ) : (
-        <div className="whitespace-pre-wrap text-[0.8125rem] leading-relaxed text-[var(--muted-foreground)]">
-          {context.translatedText}
-        </div>
-      )}
+    <div className="mt-1.5 rounded-lg border border-[var(--border)]/60 bg-[var(--secondary)]/45 px-3 py-1.5 text-sm leading-relaxed whitespace-pre-wrap text-[var(--muted-foreground)]">
+      {context.translatedText}
     </div>
   );
 }
@@ -738,60 +826,73 @@ export function ConversationMessageAttachments({
   className,
 }: {
   context: ConversationMessageRenderContext;
-  className: string;
+  className?: string;
 }) {
   if (
+    context.editing ||
     context.isHiddenCollapsed ||
-    context.attachments.length === 0 ||
-    IMAGE_URL_RE.test(context.renderedContent.trim())
+    context.imageAttachments.length === 0 ||
+    DIRECT_IMAGE_URL_RE.test(context.renderedContent.trim())
   ) {
     return null;
   }
 
   return (
     <div className={className}>
-      {context.attachments.map((att, i) =>
-        isImageMessageAttachment(att) ? (
+      {context.imageAttachments.map(({ attachment, index }) => {
+        const attachmentKey = `${attachment.galleryId ?? attachment.filename ?? attachment.url ?? "img"}-${index}`;
+        const canRegenerate = context.canRegenerateAttachment(attachment);
+        const isRegeneratingThis = context.regeneratingAttachmentKey === attachmentKey;
+
+        return (
           <MessageAttachmentImagePreview
-            key={i}
-            attachment={att}
-            className="group/att relative inline-block"
-            buttonClassName="block cursor-zoom-in rounded-lg text-left"
-            imageClassName="max-h-80 max-w-full rounded-lg"
-            onOpen={(imageSource, event) => {
+            key={attachmentKey}
+            attachment={attachment}
+            className="group/att relative inline-block overflow-hidden rounded-lg border border-[var(--border)]/60 bg-black/10"
+            buttonClassName="block cursor-zoom-in overflow-hidden focus:outline-none focus:ring-2 focus:ring-[var(--primary)]"
+            imageClassName="max-h-64 max-w-full rounded-lg object-contain sm:max-w-sm"
+            onOpen={(src, event) => {
               event.stopPropagation();
-              context.onImageOpen(imageSource, att.prompt);
+              context.onOpenLightbox(src, attachment.prompt ?? null);
             }}
           >
-            {context.onRegenerateAttachment && (
+            <div className="absolute top-1.5 right-1.5 flex items-center gap-1 transition-opacity sm:opacity-0 sm:group-hover/att:opacity-100 sm:group-focus-within/att:opacity-100">
+              {canRegenerate && (
+                <button
+                  type="button"
+                  aria-label="Regenerate image"
+                  title="Regenerate image"
+                  disabled={isRegeneratingThis}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    context.onRegenerateAttachment(attachment, index);
+                  }}
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-black/70 text-white/90 transition-colors hover:bg-black/90 disabled:opacity-50"
+                >
+                  {isRegeneratingThis ? (
+                    <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw size="0.75rem" aria-hidden="true" />
+                  )}
+                </button>
+              )}
               <button
                 type="button"
+                aria-label="Remove image"
+                title="Remove image"
+                disabled={isRegeneratingThis}
                 onClick={(event) => {
                   event.stopPropagation();
-                  void context.onRegenerateAttachment?.(i);
+                  context.onRemoveAttachment(index);
                 }}
-                aria-label="Regenerate image"
-                title="Regenerate image"
-                className="absolute top-1.5 right-9 rounded-full bg-black/60 p-1 text-white/80 transition-opacity hover:bg-black/80 hover:text-white sm:opacity-0 sm:group-hover/att:opacity-100"
+                className="flex h-6 w-6 items-center justify-center rounded-full bg-black/70 text-white/90 transition-colors hover:bg-red-600/90 disabled:opacity-50"
               >
-                <RefreshCw size="0.875rem" />
+                <X size="0.75rem" aria-hidden="true" />
               </button>
-            )}
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                void context.onRemoveAttachment(i);
-              }}
-              aria-label="Remove image"
-              title="Remove image"
-              className="absolute top-1.5 right-1.5 rounded-full bg-black/60 p-1 text-white/80 transition-opacity hover:bg-black/80 hover:text-white sm:opacity-0 sm:group-hover/att:opacity-100"
-            >
-              <X size="0.875rem" />
-            </button>
+            </div>
           </MessageAttachmentImagePreview>
-        ) : null,
-      )}
+        );
+      })}
     </div>
   );
 }
@@ -801,140 +902,169 @@ export function ConversationMessageSwipeControl({
   variant,
 }: {
   context: ConversationMessageRenderContext;
-  variant: "grouped" | "line" | "bubble";
+  variant: "bubble" | "line";
 }) {
-  if (context.hideActions || !context.hasSwipes) return null;
-
-  const className =
-    variant === "grouped"
-      ? "ml-14 mt-2 px-1 text-[0.6875rem] text-[var(--muted-foreground)]"
-      : variant === "line"
-        ? "mt-1.5 text-[0.6875rem] text-[var(--muted-foreground)]"
-        : "rounded-full bg-[var(--card)]/70 px-2 py-1 text-[0.6875rem] text-[var(--muted-foreground)] shadow-sm ring-1 ring-[var(--border)]/70";
-  const inputClassName =
-    variant === "bubble"
-      ? "h-[1.375rem] w-[2.75rem] rounded-full text-[0.6875rem]"
-      : "h-[1.5rem] w-[3rem] text-[0.6875rem]";
-  const buttonClassName =
-    variant === "bubble"
-      ? "rounded-full p-0.5 transition-colors hover:bg-[var(--accent)] disabled:opacity-30"
-      : "rounded p-0.5 transition-colors hover:bg-[var(--accent)] disabled:opacity-30";
+  if (context.hideActions || !context.hasSwipes || !context.onSetActiveSwipe) return null;
 
   return (
     <SwipeJumpControl
+      className={cn("text-xs text-[var(--muted-foreground)]", variant === "line" ? "mt-1.5" : "mt-0.5")}
       activeSwipeIndex={context.message.activeSwipeIndex}
-      swipeCount={context.swipeCount}
+      swipeCount={context.message.swipeCount ?? 1}
       onSetActiveSwipe={(index) => context.onSetActiveSwipe?.(context.message.id, index)}
-      onCreateNextSwipe={context.onRegenerate ? () => context.onRegenerate?.(context.message.id) : undefined}
-      className={className}
-      buttonClassName={buttonClassName}
-      inputClassName={inputClassName}
+      onCreateNextSwipe={context.onCreateNextSwipe}
     />
   );
 }
 
 export function ConversationMessageAvatarColumn({ context }: { context: ConversationMessageRenderContext }) {
-  return (
-    <div
-      className={cn(
-        "mari-message-avatar flex-shrink-0",
-        context.isBubbleStyle ? "w-8 self-end" : "w-10",
-        context.shouldHideAvatarColumn && "hidden",
-      )}
-    >
-      {!context.isGrouped && (
-        <>
-          {!context.conversationAvatar.hide && !context.shouldHideUserAvatarGraphic && (
-            <div
-              className={cn(
-                "relative overflow-hidden rounded-full bg-[var(--accent)]",
-                context.isBubbleStyle ? "h-8 w-8" : "h-10 w-10",
-              )}
-            >
-              {context.conversationAvatar.emoji ? (
-                <div className="flex h-full w-full items-center justify-center text-2xl leading-none">
-                  {context.conversationAvatar.emoji}
-                </div>
-              ) : context.conversationAvatar.isOverride && context.conversationAvatar.url ? (
-                <img
-                  src={context.conversationAvatar.url}
-                  alt={context.displayName}
-                  loading="lazy"
-                  decoding="async"
-                  className="h-full w-full object-cover"
-                />
-              ) : context.avatarUrl ? (
-                <ResolvedAvatarImage
-                  src={context.avatarUrl}
-                  avatarFilePath={context.avatarFilePath}
-                  avatarFilename={context.avatarFilename}
-                  alt={context.displayName}
-                  loading="lazy"
-                  decoding="async"
-                  thumbnailSize={128}
-                  className="h-full w-full object-cover"
-                  crop={context.avatarCrop}
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-sm font-bold text-[var(--muted-foreground)]">
-                  {context.isUser ? <User size="1.125rem" /> : context.displayName[0]?.toUpperCase()}
-                </div>
-              )}
-            </div>
+  if (context.avatarRender.mode === "hide") return null;
+  if (context.isBubbleStyle && context.isUser) return null;
+
+  const sizeClass = context.isBubbleStyle ? "h-8 w-8" : "h-9 w-9";
+  if (context.isGrouped) {
+    return <div className={cn("shrink-0", sizeClass)} aria-hidden="true" />;
+  }
+
+  const initial = (context.displayName.trim()[0] ?? "?").toUpperCase();
+  const hasImage =
+    (context.avatarRender.mode === "image" && Boolean(context.avatarRender.src)) ||
+    (context.avatarRender.mode === "default" &&
+      Boolean(context.avatarRender.src || context.avatarFilePath || context.avatarFilename));
+
+  const renderAvatarVisual = () => {
+    if (context.avatarRender.mode === "emoji") {
+      return (
+        <span
+          className={cn(
+            "flex items-center justify-center rounded-full border border-[var(--border)] bg-[var(--secondary)] text-base leading-none",
+            sizeClass,
           )}
-          {context.shouldShowMessageNumber && (
-            <span className="mt-0.5 block text-center text-[0.5625rem] font-medium text-[var(--muted-foreground)] select-none">
-              #{context.messageIndex}
-            </span>
-          )}
-        </>
-      )}
-    </div>
-  );
+          aria-hidden="true"
+        >
+          {context.avatarRender.emoji}
+        </span>
+      );
+    }
+
+    if (context.avatarRender.mode === "image" && context.avatarRender.src) {
+      return (
+        <span className={cn("relative block overflow-hidden rounded-full bg-[var(--secondary)]", sizeClass)}>
+          <img
+            src={context.avatarRender.src}
+            alt={context.displayName}
+            className="h-full w-full object-cover"
+            loading="lazy"
+            decoding="async"
+          />
+        </span>
+      );
+    }
+
+    if (hasImage) {
+      return (
+        <span className={cn("relative block overflow-hidden rounded-full bg-[var(--secondary)]", sizeClass)}>
+          <ResolvedAvatarImage
+            src={context.avatarRender.src}
+            avatarFilePath={context.avatarFilePath}
+            avatarFilename={context.avatarFilename}
+            alt={context.displayName}
+            crop={context.avatarCrop}
+            thumbnailSize={128}
+            className="h-full w-full object-cover"
+          />
+        </span>
+      );
+    }
+
+    return (
+      <span
+        className={cn(
+          "flex items-center justify-center rounded-full border border-[var(--border)] bg-[var(--secondary)] text-xs font-semibold text-[var(--foreground)]",
+          sizeClass,
+        )}
+        aria-hidden="true"
+      >
+        {initial}
+      </span>
+    );
+  };
+
+  if (context.canOpenCharacterProfile && context.message.characterId && context.onOpenCharacterProfile) {
+    const characterId = context.message.characterId;
+    return (
+      <div className="shrink-0">
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            context.onOpenCharacterProfile?.(characterId, event.currentTarget.getBoundingClientRect());
+          }}
+          aria-label={`Open ${context.displayName} profile`}
+          className="block rounded-full transition-transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-[var(--primary)]"
+        >
+          {renderAvatarVisual()}
+        </button>
+      </div>
+    );
+  }
+
+  return <div className="shrink-0">{renderAvatarVisual()}</div>;
 }
 
 export function ConversationMessageMeta({ context }: { context: ConversationMessageRenderContext }) {
-  const showName = !context.isGrouped && !(context.isBubbleStyle && context.isUser && !context.hiddenFromAIHeader);
-  if (!showName && context.hideTimestamp && !context.hiddenFromAIHeader) return null;
+  const showName = !context.isGrouped && !(context.isBubbleStyle && context.isUser);
+  const showNumber = context.showMessageNumbers && context.messageIndex != null;
+  const nameStyle = context.nameColor ? { color: context.nameColor } : undefined;
+
+  const renderName = () => {
+    if (!showName) return null;
+    if (context.canOpenCharacterProfile && context.message.characterId && context.onOpenCharacterProfile) {
+      const characterId = context.message.characterId;
+      return (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            context.onOpenCharacterProfile?.(characterId, event.currentTarget.getBoundingClientRect());
+          }}
+          aria-label={`Open ${context.displayName} profile`}
+          className="mari-message-name cursor-pointer text-xs font-semibold text-[var(--foreground)] hover:underline"
+          style={nameStyle}
+        >
+          {context.displayName}
+        </button>
+      );
+    }
+
+    return (
+      <span className="mari-message-name text-xs font-semibold text-[var(--foreground)]" style={nameStyle}>
+        {context.displayName}
+      </span>
+    );
+  };
+
   return (
     <div
       className={cn(
-        "mari-message-meta flex min-w-0 flex-wrap items-baseline gap-2 mb-0.5",
-        context.isBubbleStyle && "px-2",
+        "mari-message-meta mb-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs",
+        context.isBubbleStyle && context.isUser && "justify-end",
       )}
     >
-      {context.hiddenFromAIHeader}
-      {showName &&
-        (context.canOpenCharacterProfile && context.onOpenCharacterProfile && context.message.characterId ? (
-          <button
-            type="button"
-            className="mari-message-name cursor-pointer border-0 bg-transparent p-0 text-left text-[0.9375rem] font-semibold leading-tight hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/60"
-            style={nameColorStyle(context.nameColor)}
-            aria-label={`Open ${context.displayName} profile`}
-            onClick={(event) => {
-              event.stopPropagation();
-              context.onOpenCharacterProfile?.(
-                context.message.characterId!,
-                event.currentTarget.getBoundingClientRect(),
-              );
-            }}
-          >
-            {context.displayName}
-          </button>
-        ) : (
-          <span
-            className="mari-message-name text-[0.9375rem] font-semibold leading-tight hover:underline cursor-default"
-            style={nameColorStyle(context.nameColor)}
-          >
-            {context.displayName}
-          </span>
-        ))}
-      {!context.hideTimestamp && (
-        <span className="mari-message-timestamp text-[0.6875rem] text-[var(--muted-foreground)]">
-          {formatTimestamp(context.message.createdAt)}
+      {renderName()}
+      {context.timeLabel && (
+        <span className="mari-message-timestamp text-[0.6875rem] text-[var(--muted-foreground)]/80">
+          {context.timeLabel}
         </span>
       )}
-      <MessageMemoryIndicators isUser={context.isUser} memoryCapture={context.memoryCapture ?? null} />
+      {context.genLabel && (
+        <span className="text-[0.6875rem] text-[var(--muted-foreground)]/75">{context.genLabel}</span>
+      )}
+      <MessageMemoryIndicators isUser={context.isUser} memoryCapture={context.extra.memoryCapture ?? null} />
+      {showNumber && (
+        <span className="text-[0.625rem] tabular-nums text-[var(--muted-foreground)]/70">#{context.messageIndex}</span>
+      )}
+      {context.hiddenFromAIHeader}
     </div>
   );
 }
@@ -943,77 +1073,105 @@ export function ConversationMessageSystem({ context }: { context: ConversationMe
   return (
     <div
       className={cn(
-        "group flex justify-center py-1",
+        "mari-message mari-message-system group relative my-2 flex items-center justify-center gap-2 px-4 py-1 text-center text-xs text-[var(--muted-foreground)]",
         context.multiSelectMode && context.isSelected && "rounded-lg bg-[var(--destructive)]/10",
       )}
+      data-message-id={context.message.id}
+      data-message-role={context.message.role}
       onClick={context.handleMessageClick}
-      onDoubleClick={context.handleMessageDoubleClick}
+      onKeyDown={context.handleMessageKeyDown}
     >
-      <div className="relative">
-        {!context.multiSelectMode && context.onDelete && (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              context.onDelete?.(context.message.id);
-            }}
-            className={cn(
-              "absolute -right-1 -top-1 rounded-md p-1 text-[var(--muted-foreground)]/30 opacity-0 transition-all hover:bg-red-500/20 hover:text-red-400 group-hover:opacity-100",
-              context.showActions && "opacity-100",
-            )}
-            title="Delete"
-          >
-            <Trash2 size="0.75rem" />
-          </button>
-        )}
-        <span className="rounded-full bg-[var(--secondary)] px-3 py-1 text-[0.6875rem] text-[var(--muted-foreground)]">
-          {context.message.content}
-        </span>
-      </div>
+      {context.multiSelectMode && (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={context.isSelected}
+          aria-label={context.isSelected ? "Deselect message" : "Select message"}
+          className="border-0 bg-transparent p-0 text-inherit"
+          onClick={(event) => {
+            event.stopPropagation();
+            context.onToggleSelect?.(event.shiftKey);
+          }}
+        >
+          <MessageSelectCheckbox isSelected={context.isSelected} />
+        </button>
+      )}
+      <span className="max-w-xl whitespace-pre-wrap rounded-full border border-[var(--border)]/60 bg-[var(--card)]/70 px-3 py-1">
+        {context.renderedContent}
+      </span>
+      {!context.hideActions && context.onDelete && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            context.onDelete?.(context.message.id);
+          }}
+          title="Delete"
+          aria-label="Delete"
+          className="rounded p-1 text-[var(--muted-foreground)] opacity-0 transition-opacity hover:text-[var(--destructive)] group-hover:opacity-100 focus-visible:opacity-100"
+        >
+          <Trash2 size="0.75rem" aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 }
 
-export function ConversationMessageOverlays({
-  context,
-  includeImageLightbox = true,
-}: {
-  context: ConversationMessageRenderContext;
-  includeImageLightbox?: boolean;
-}) {
+export function ConversationMessageOverlays({ context }: { context: ConversationMessageRenderContext }) {
+  const { showThinking, lightboxSrc, onCloseLightbox, onCloseThinking } = context;
+
+  useEffect(() => {
+    if (!showThinking && !lightboxSrc) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (lightboxSrc) onCloseLightbox();
+      else if (showThinking) onCloseThinking();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [lightboxSrc, onCloseLightbox, onCloseThinking, showThinking]);
+
+  const portalTarget = typeof document !== "undefined" ? document.body : null;
+
   return (
     <>
       {context.showThinking &&
         context.thinking &&
+        portalTarget &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs max-md:pt-[env(safe-area-inset-top)]"
             onClick={context.onCloseThinking}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Model Thoughts"
           >
             <div
-              className="relative mx-4 flex max-h-[70vh] w-full max-w-xl flex-col rounded-xl bg-[var(--card)] shadow-2xl ring-1 ring-[var(--border)]"
-              onClick={(e) => e.stopPropagation()}
+              className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl"
+              onClick={(event) => event.stopPropagation()}
             >
               <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
-                <div className="flex items-center gap-2 text-sm font-semibold">
-                  <Brain size="0.875rem" className="text-[var(--muted-foreground)]" />
-                  Model Thoughts
+                <div className="flex items-center gap-2 text-sm font-semibold text-[var(--foreground)]">
+                  <Brain size="1rem" className="text-[var(--primary)]" aria-hidden="true" />
+                  <span>Model Thoughts</span>
                 </div>
                 <button
+                  type="button"
                   onClick={context.onCloseThinking}
-                  className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+                  aria-label="Close thoughts"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
                 >
-                  <X size="0.875rem" />
+                  <X size="1rem" aria-hidden="true" />
                 </button>
               </div>
-              <div className="overflow-y-auto px-4 py-3">
-                <pre className="whitespace-pre-wrap break-words text-[0.8125rem] leading-relaxed text-[var(--muted-foreground)]">
-                  {context.thinking}
-                </pre>
+              <div className="overflow-y-auto px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap text-[var(--muted-foreground)]">
+                {context.thinking}
               </div>
             </div>
           </div>,
-          document.body,
+          portalTarget,
         )}
+
       {context.generationReplay && (
         <GenerationReplayDetailsModal
           open={context.showGenerationReplay}
@@ -1021,37 +1179,38 @@ export function ConversationMessageOverlays({
           onClose={context.onCloseGenerationReplay}
         />
       )}
-      {includeImageLightbox &&
-        context.imageLightbox &&
+
+      {context.lightboxSrc &&
+        portalTarget &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]"
-            onClick={context.onCloseImageLightbox}
+            className="fixed inset-0 z-[100] flex flex-col items-center justify-center gap-3 bg-black/85 p-4 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]"
+            onClick={context.onCloseLightbox}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Image preview"
           >
-            <div
-              className="flex max-h-[90vh] w-[min(90vw,64rem)] max-w-[90vw] flex-col items-center gap-2"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <img
-                src={context.imageLightbox.url}
-                alt="Expanded image"
-                className={
-                  context.imageLightbox.prompt?.trim()
-                    ? "max-h-[calc(90vh-9rem)] max-w-full rounded-lg object-contain shadow-2xl"
-                    : "max-h-[90vh] max-w-full rounded-lg object-contain shadow-2xl"
-                }
-              />
-              <ImagePromptPanel prompt={context.imageLightbox.prompt} className="w-full max-w-3xl" />
-            </div>
             <button
-              onClick={context.onCloseImageLightbox}
-              className="absolute right-4 top-4 rounded-full bg-black/50 p-2 text-white/80 transition-colors hover:bg-black/70 hover:text-white"
+              type="button"
+              onClick={context.onCloseLightbox}
               aria-label="Close image"
+              className="absolute top-4 right-4 inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white/90 transition-colors hover:bg-black/80"
             >
-              <X size="1.125rem" />
+              <X size="1.125rem" aria-hidden="true" />
             </button>
+            <img
+              src={context.lightboxSrc}
+              alt=""
+              className="max-h-[82vh] max-w-[92vw] rounded-lg object-contain shadow-2xl"
+              onClick={(event) => event.stopPropagation()}
+            />
+            {context.lightboxPrompt && (
+              <div className="w-full max-w-2xl" onClick={(event) => event.stopPropagation()}>
+                <ImagePromptPanel prompt={context.lightboxPrompt} />
+              </div>
+            )}
           </div>,
-          document.body,
+          portalTarget,
         )}
     </>
   );

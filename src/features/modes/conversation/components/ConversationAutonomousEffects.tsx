@@ -1,21 +1,22 @@
-﻿import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { Message } from "../../../../engine/contracts/types/chat";
+import { playNotificationPing } from "../../../../shared/lib/notification-sound";
 import { useChatStore } from "../../../../shared/stores/chat.store";
 import { useUIStore } from "../../../../shared/stores/ui.store";
-import { playNotificationPing } from "../../../../shared/lib/notification-sound";
-import { generateClientId } from "../../../../shared/lib/utils";
-import { useAutonomousMessaging } from "../hooks/autonomous/use-autonomous-messaging";
 import type { CharacterMap } from "../../shared/chat-ui/types";
+import { useAutonomousMessaging } from "../hooks/autonomous/use-autonomous-messaging";
 
-type ConversationAutonomousEffectsProps = {
+const NOTIFICATION_TOAST_DURATION_MS = 5_000;
+
+interface ConversationAutonomousEffectsProps {
   chatId: string;
   messages: Message[] | undefined;
   characterMap: CharacterMap;
   autonomousEnabled: boolean;
   exchangesEnabled: boolean;
   conversationStatusMessagesEnabled: boolean;
-};
+}
 
 export function ConversationAutonomousEffects({
   chatId,
@@ -25,28 +26,54 @@ export function ConversationAutonomousEffects({
   exchangesEnabled,
   conversationStatusMessagesEnabled,
 }: ConversationAutonomousEffectsProps) {
-  const [notification, setNotification] = useState<{ name: string; id: string } | null>(null);
-  const notificationTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevUserMessageCountRef = useRef<number | null>(null);
+  const characterMapRef = useRef(characterMap);
+  characterMapRef.current = characterMap;
+
+  const clearToastTimer = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    clearToastTimer();
+    setToastMessage(null);
+  }, [clearToastTimer]);
+
+  useEffect(() => {
+    prevUserMessageCountRef.current = null;
+    dismissToast();
+    return () => {
+      clearToastTimer();
+    };
+  }, [chatId, clearToastTimer, dismissToast]);
 
   const handleAutonomousMessage = useCallback(
     (characterId: string) => {
-      const charInfo = characterMap.get(characterId);
-      const name = charInfo?.name ?? "Someone";
-
       const uiState = useUIStore.getState();
       if (uiState.convoNotificationSound) {
         playNotificationPing(uiState.notificationSound, uiState.customNotificationSound);
       }
 
-      if (useChatStore.getState().activeChatId !== chatId) {
-        useChatStore.getState().incrementUnread(chatId);
+      const chatState = useChatStore.getState();
+      const isInactive = chatState.activeChatId !== chatId || (typeof document !== "undefined" && document.hidden);
+      if (isInactive) {
+        chatState.incrementUnread(chatId);
       }
 
-      clearTimeout(notificationTimerRef.current);
-      setNotification({ name, id: generateClientId() });
-      notificationTimerRef.current = setTimeout(() => setNotification(null), 5000);
+      const name = characterMapRef.current.get(characterId)?.name?.trim() || "Someone";
+      setToastMessage(`${name} messaged you!`);
+      clearToastTimer();
+      toastTimerRef.current = setTimeout(() => {
+        toastTimerRef.current = null;
+        setToastMessage(null);
+      }, NOTIFICATION_TOAST_DURATION_MS);
     },
-    [characterMap, chatId],
+    [chatId, clearToastTimer],
   );
 
   const { recordUserActivity } = useAutonomousMessaging(
@@ -57,57 +84,40 @@ export function ConversationAutonomousEffects({
     handleAutonomousMessage,
   );
 
-  const prevMsgCountRef = useRef<number | undefined>(undefined);
-
   useEffect(() => {
-    prevMsgCountRef.current = undefined;
-  }, [chatId]);
-
-  useEffect(() => {
-    if (!messages) return;
-    const count = messages.length;
-
-    // The first hydrated history load is not new activity and must not reset timers.
-    if (prevMsgCountRef.current === undefined) {
-      prevMsgCountRef.current = count;
+    if (messages === undefined) return;
+    let userCount = 0;
+    for (const message of messages) {
+      if (message.role === "user") userCount += 1;
+    }
+    if (prevUserMessageCountRef.current === null) {
+      // Skip initial history hydration count.
+      prevUserMessageCountRef.current = userCount;
       return;
     }
-
-    if (count > prevMsgCountRef.current) {
-      const newest = messages[count - 1];
-      if (newest?.role === "user") {
-        recordUserActivity();
-      }
+    if (userCount > prevUserMessageCountRef.current) {
+      recordUserActivity();
     }
-    prevMsgCountRef.current = count;
+    prevUserMessageCountRef.current = userCount;
   }, [messages, recordUserActivity]);
 
-  useEffect(() => {
-    return () => {
-      clearTimeout(notificationTimerRef.current);
-    };
-  }, []);
-
-  if (!autonomousEnabled && !exchangesEnabled && !notification) {
-    return null;
-  }
+  if (!toastMessage) return null;
 
   return (
-    <>
-      {notification && (
-        <div
-          key={notification.id}
-          className="pointer-events-auto absolute right-4 top-14 z-20 flex animate-slide-in-right items-center gap-2 rounded-lg bg-[var(--primary)] px-3 py-2 text-sm font-medium text-white shadow-lg"
-        >
-          <span>{notification.name} messaged you!</span>
-          <button
-            onClick={() => setNotification(null)}
-            className="ml-1 rounded p-0.5 transition-colors hover:bg-foreground/20"
-          >
-            <X size="0.75rem" />
-          </button>
-        </div>
-      )}
-    </>
+    <div
+      role="status"
+      aria-live="polite"
+      className="absolute right-4 top-14 z-20 flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 px-3.5 py-2 text-xs font-medium text-[var(--foreground)] shadow-lg backdrop-blur-md"
+    >
+      <span>{toastMessage}</span>
+      <button
+        type="button"
+        onClick={dismissToast}
+        aria-label="Dismiss notification"
+        className="rounded p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+      >
+        <X size="0.75rem" aria-hidden="true" />
+      </button>
+    </div>
   );
 }

@@ -1,10 +1,8 @@
-import "../../../../styles/globals/06-chat-mode-themes.css";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import { toast } from "sonner";
-import { toUserMessage } from "../../../../shared/lib/error-message";
+import "../../../../styles/globals/06-chat-mode-themes.css";
 import { enabledChatAgentIds } from "../../../../engine/contracts/types/agent";
-import { extractCreatorNotesCss } from "../../../../shared/lib/creator-notes-css";
 import { cssTargetsTypingIndicator, filterCssByMode } from "../../../../shared/lib/chat-css";
+import { extractCreatorNotesCss } from "../../../../shared/lib/creator-notes-css";
 import {
   dispatchMusicPlaybackEvent,
   handleMusicAiPickRequest,
@@ -13,6 +11,8 @@ import {
 import { useChatStore } from "../../../../shared/stores/chat.store";
 import { useUIStore } from "../../../../shared/stores/ui.store";
 import {
+  CreatorNotesCssInjector,
+  isAbandonedChatDraft,
   NewChatConnectionGate,
   useChatMetadataSync,
   useChatOverlays,
@@ -21,76 +21,77 @@ import {
   useChatTranscriptShortcuts,
   useChatTtsAutoplay,
   useEditAndResend,
-  useSpriteMetadataState,
-  isAbandonedChatDraft,
   useNewChatDraft,
+  useSpriteMetadataState,
 } from "../../shared/chat-ui/index";
-import { ChatConversationSurface } from "./ChatConversationSurface";
 import { activeSceneOfOrigin } from "../../shared/scene-ui/SceneInProgressCard";
-import { CreatorNotesCssInjector } from "../../shared/chat-ui/index";
 import { useConversationAvatarOverrides } from "../hooks/use-conversation-avatar-overrides";
 import { buildConversationMusicContext } from "../lib/music-dj-conversation-context";
+import { ChatConversationSurface } from "./ChatConversationSurface";
 
-type ConversationModeRouteProps = {
+interface ConversationModeRouteProps {
   activeChatId: string;
-};
+}
 
 export function ConversationModeRoute({ activeChatId }: ConversationModeRouteProps) {
   const messagesPerPage = useUIStore((state) => state.messagesPerPage);
-  const setActiveChatId = useChatStore((state) => state.setActiveChatId);
   const pendingNewChatMode = useChatStore((state) => state.pendingNewChatMode);
+  const setActiveChatId = useChatStore((state) => state.setActiveChatId);
+
+  const overlays = useChatOverlays(activeChatId);
   const data = useChatSurfaceData({
     activeChatId,
     messagePageSize: messagesPerPage,
     fallbackChatMode: "conversation",
     personaFallback: "active-persona",
   });
-  const conversationCharacterMap = useConversationAvatarOverrides(data.characterMap);
-  const { chatBackground } = useChatMetadataSync({
+  const characterMap = useConversationAvatarOverrides(data.characterMap);
+
+  useChatMetadataSync({
     chat: data.chat,
     chatMeta: data.chatMeta,
     messages: data.messages,
     messagePageCount: data.pageCount,
   });
-  void chatBackground;
 
-  const overlays = useChatOverlays(activeChatId);
-  const spriteState = useSpriteMetadataState({ chat: data.chat, chatMeta: data.chatMeta, messages: data.messages });
-  const { agentsEnabled, enabledAgentTypes, agentThoughtBubbleTypes } = useMemo(() => {
-    const activeAgentIds = enabledChatAgentIds(data.chatMeta, "conversation");
+  const enabledAgentTypes = useMemo(() => {
+    const ids = enabledChatAgentIds(data.chatMeta, "conversation");
     const set = new Set<string>();
-    for (const id of activeAgentIds) set.add(id.trim());
-    const agentsEnabled = activeAgentIds.length > 0;
-    return {
-      agentsEnabled,
-      enabledAgentTypes: agentsEnabled ? set : new Set<string>(),
-      agentThoughtBubbleTypes: set,
-    };
+    for (const id of ids) {
+      const trimmed = id.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    return set;
   }, [data.chatMeta]);
+
+  const spriteState = useSpriteMetadataState({
+    chat: data.chat,
+    chatMeta: data.chatMeta,
+    messages: data.messages,
+  });
+
   const timeline = useChatTimelineActions({
     activeChatId,
     messages: data.messages,
     messageIdByOrderIndex: data.messageIdByOrderIndex,
     enabledAgentTypes,
-    refreshWorldStateOnTimelineChange: agentsEnabled,
+    refreshWorldStateOnTimelineChange: false,
   });
-  const editResend = useEditAndResend({
+
+  const { handleEditAndResend, pairReplyWithUserVersion } = useEditAndResend({
     activeChatId,
     messages: data.messages,
     setActiveSwipe: timeline.handleSetActiveSwipe,
   });
-  const { handleSetActiveSwipe } = timeline;
-  const { pairReplyWithUserVersion } = editResend;
-  // Switching a version of your message also shows the reply version that answered it.
-  const handleSetActiveSwipeWithReply = useCallback(
+
+  const handleSetActiveSwipe = useCallback(
     (messageId: string, index: number) => {
-      handleSetActiveSwipe(messageId, index);
-      pairReplyWithUserVersion(messageId, index).catch((error: unknown) => {
-        toast.error(toUserMessage(error, { fallback: "Couldn't switch the reply to match. Try again." }));
-      });
+      timeline.handleSetActiveSwipe(messageId, index);
+      void pairReplyWithUserVersion(messageId, index);
     },
-    [handleSetActiveSwipe, pairReplyWithUserVersion],
+    [pairReplyWithUserVersion, timeline],
   );
+
   const shortcutsBlocked =
     overlays.settingsOpen ||
     overlays.filesOpen ||
@@ -100,6 +101,7 @@ export function ConversationModeRoute({ activeChatId }: ConversationModeRoutePro
     timeline.multiSelectMode ||
     Boolean(timeline.deleteDialogMessageId) ||
     Boolean(timeline.peekPromptData);
+
   useChatTranscriptShortcuts({
     activeChatId,
     blocked: shortcutsBlocked,
@@ -107,24 +109,24 @@ export function ConversationModeRoute({ activeChatId }: ConversationModeRoutePro
     agentProcessing: timeline.agentProcessing,
     latestAssistantMessageForSwipes: timeline.latestAssistantMessageForSwipes,
     latestMessageForEdit: timeline.latestMessageForEdit,
-    onSetActiveSwipe: handleSetActiveSwipeWithReply,
+    onSetActiveSwipe: handleSetActiveSwipe,
     onRegenerate: timeline.handleRegenerate,
   });
+
   useChatTtsAutoplay({
     chatId: activeChatId,
     mode: "conversation",
     messages: data.messages,
-    characterMap: conversationCharacterMap,
+    characterMap,
     isStreaming: timeline.isStreaming,
   });
 
-  const musicCharacterProfiles = useMemo(
+  const characterProfiles = useMemo(
     () =>
-      data.chatCharIds.flatMap((id) => {
-        const profile = data.characterMap.get(id);
-        return profile ? [profile] : [];
-      }),
-    [data.characterMap, data.chatCharIds],
+      data.chatCharIds
+        .map((id) => characterMap.get(id))
+        .filter((profile): profile is NonNullable<typeof profile> => Boolean(profile)),
+    [characterMap, data.chatCharIds],
   );
 
   const musicDjContext = useMemo(
@@ -133,95 +135,112 @@ export function ConversationModeRoute({ activeChatId }: ConversationModeRoutePro
         chatName: data.chat?.name,
         chatMeta: data.chatMeta,
         characterNames: data.characterNames,
-        characterProfiles: musicCharacterProfiles,
-        personaName: data.personaInfo?.name,
-        personaProfile: data.personaInfo,
+        characterProfiles,
+        personaName: data.personaInfo?.name ?? null,
+        personaProfile: data.personaInfo ?? null,
         messages: data.messages,
       }),
-    [data.chat?.name, data.chatMeta, data.characterNames, musicCharacterProfiles, data.personaInfo, data.messages],
+    [characterProfiles, data.characterNames, data.chat?.name, data.chatMeta, data.messages, data.personaInfo],
   );
-  const musicAiPickInFlightRef = useRef(false);
 
   useEffect(() => {
-    if (data.chatMode !== "conversation") return;
     dispatchMusicPlaybackEvent({
       type: "context",
       query: musicDjContext?.query ?? null,
       intent: musicDjContext?.intent ?? null,
     });
-  }, [data.chatMode, musicDjContext]);
+  }, [musicDjContext]);
 
-  const {
-    agentProcessing: timelineAgentProcessing,
-    handleRetryAgent: retryTimelineAgent,
-    isStreaming: timelineStreaming,
-  } = timeline;
+  const musicPickInFlightRef = useRef(false);
   useEffect(() => {
-    if (data.chatMode !== "conversation") return;
-    function onMusicAiPickRequest(event: Event) {
-      const blocked = (timelineAgentProcessing && !timelineStreaming) || musicAiPickInFlightRef.current;
-      if (!blocked) musicAiPickInFlightRef.current = true;
+    const handlePickRequest = (event: Event) => {
+      const blocked = (timeline.agentProcessing && !timeline.isStreaming) || musicPickInFlightRef.current;
       handleMusicAiPickRequest(event, {
         blocked,
         run: async (detail) => {
+          musicPickInFlightRef.current = true;
           try {
-            return await retryTimelineAgent("music-dj", {
+            await timeline.handleRetryAgent("music-dj", {
               allowDuringGeneration: true,
-              requestedMusicVolume: detail.volume ?? undefined,
+              requestedMusicVolume: detail.volume,
             });
           } finally {
-            musicAiPickInFlightRef.current = false;
+            musicPickInFlightRef.current = false;
           }
         },
       });
+    };
+
+    window.addEventListener(MUSIC_AI_PICK_REQUEST_EVENT, handlePickRequest);
+    return () => window.removeEventListener(MUSIC_AI_PICK_REQUEST_EVENT, handlePickRequest);
+  }, [timeline]);
+
+  const cardCssMode =
+    data.chatMeta.cardCssMode === "disabled" || data.chatMeta.cardCssMode === "exclusive"
+      ? data.chatMeta.cardCssMode
+      : "chat";
+
+  const typingStyledCharacterIds = useMemo(() => {
+    const styled = new Set<string>();
+    if (cardCssMode !== "exclusive" || !data.allCharacters?.length || data.chatCharIds.length === 0) {
+      return styled;
     }
-    window.addEventListener(MUSIC_AI_PICK_REQUEST_EVENT, onMusicAiPickRequest);
-    return () => window.removeEventListener(MUSIC_AI_PICK_REQUEST_EVENT, onMusicAiPickRequest);
-  }, [data.chatMode, retryTimelineAgent, timelineAgentProcessing, timelineStreaming]);
-  const connectedChatId = (data.chat as unknown as { connectedChatId?: string | null } | null | undefined)
-    ?.connectedChatId;
-  const activeOriginScene = activeSceneOfOrigin(data.chatMeta, data.chatList);
+
+    const rowById = new Map(data.allCharacters.map((row) => [row.id, row]));
+    for (const charId of data.chatCharIds) {
+      const row = rowById.get(charId);
+      if (!row) continue;
+
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = typeof row.data === "string" ? (JSON.parse(row.data) as Record<string, unknown>) : row.data;
+      } catch {
+        continue;
+      }
+
+      const creatorNotes = typeof parsed.creator_notes === "string" ? parsed.creator_notes : "";
+      if (!creatorNotes) continue;
+
+      const { css: rawCss } = extractCreatorNotesCss(creatorNotes);
+      if (!rawCss) continue;
+
+      const filteredCss = filterCssByMode(rawCss, "conversation");
+      if (filteredCss.trim() && cssTargetsTypingIndicator(filteredCss)) {
+        styled.add(charId);
+      }
+    }
+
+    return styled;
+  }, [cardCssMode, data.allCharacters, data.chatCharIds]);
+
+  const activeOriginScene = useMemo(
+    () => activeSceneOfOrigin(data.chatMeta, data.chatList),
+    [data.chatList, data.chatMeta],
+  );
+
+  const connectedChatId = data.chat?.connectedChatId ?? null;
+  const handleSwitchChat = useMemo(() => {
+    if (!connectedChatId) return undefined;
+    return () => setActiveChatId(connectedChatId);
+  }, [connectedChatId, setActiveChatId]);
+
+  const messagesLoaded = data.messages !== undefined;
   const newChatDraft = useNewChatDraft({
     activeChatId,
     overlays,
     chatCharIds: data.chatCharIds,
     totalMessageCount: data.totalMessageCount,
-    messagesLoaded: data.messages !== undefined,
+    messagesLoaded,
   });
 
-  const cardCssMode = (() => {
-    const mode = data.chatMeta.cardCssMode;
-    if (mode === "disabled" || mode === "exclusive") return mode;
-    return "chat" as const;
-  })();
-
-  // Which active characters carry card CSS that targets the typing indicator? Their typing
-  // row is rendered separately (so per-character text/styling applies in isolation) instead
-  // of being merged into the combined "A, B are typing…" row. This only differentiates in
-  // exclusive mode — chat mode scopes all card CSS to the shared `.mari-card-css`, so a typing
-  // rule would apply to every row identically and splitting would be meaningless.
-  const typingStyledCharacterIds = useMemo(() => {
-    const set = new Set<string>();
-    if (cardCssMode !== "exclusive" || !data.allCharacters) return set;
-    const byId = new Map(data.allCharacters.map((c) => [c.id, c]));
-    for (const id of data.chatCharIds) {
-      const row = byId.get(id);
-      if (!row) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        const raw = typeof row.data === "string" ? JSON.parse(row.data) : row.data;
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-        parsed = raw as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      const notes = parsed.creator_notes;
-      if (typeof notes !== "string" || !notes) continue;
-      const { css } = extractCreatorNotesCss(notes);
-      if (css && cssTargetsTypingIndicator(filterCssByMode(css, "conversation"))) set.add(id);
-    }
-    return set;
-  }, [cardCssMode, data.allCharacters, data.chatCharIds]);
+  const showResumeSetup = isAbandonedChatDraft({
+    activeChatId,
+    setupChatId: overlays.newChatSetupChatId,
+    chatCharIds: data.chatCharIds,
+    totalMessageCount: data.totalMessageCount,
+    messagesLoaded,
+    wizardOpen: overlays.wizardOpen,
+  });
 
   return (
     <>
@@ -234,71 +253,64 @@ export function ConversationModeRoute({ activeChatId }: ConversationModeRoutePro
       <ChatConversationSurface
         activeChatId={activeChatId}
         chat={data.chat}
+        enabledAgentTypes={enabledAgentTypes}
         messages={data.messages}
         isLoading={data.isLoading}
-        hasNextPage={!!data.hasNextPage}
+        hasNextPage={data.hasNextPage}
         isFetchingNextPage={data.isFetchingNextPage}
         fetchNextPage={data.fetchNextPage}
         pageCount={data.pageCount}
         totalMessageCount={data.totalMessageCount}
-        characterMap={conversationCharacterMap}
+        characterMap={characterMap}
         characterNames={data.characterNames}
         personaInfo={data.personaInfo}
         chatMeta={data.chatMeta}
+        chatName={data.chat?.name}
+        chatGroupId={data.chat?.groupId ?? null}
         chatCharIds={data.chatCharIds}
         allCharacters={data.allCharacters}
         typingStyledCharacterIds={typingStyledCharacterIds}
-        enabledAgentTypes={agentThoughtBubbleTypes}
+        onDelete={timeline.handleDelete}
+        onRegenerate={timeline.handleRegenerate}
+        onEdit={timeline.handleEdit}
+        onEditAndResend={handleEditAndResend}
+        onSetActiveSwipe={handleSetActiveSwipe}
+        onPeekPrompt={timeline.handlePeekPrompt}
+        onToggleHiddenFromAI={timeline.handleToggleHiddenFromAI}
+        onBranch={timeline.handleBranch}
+        onIllustrate={timeline.handleIllustrate}
+        lastAssistantMessageId={timeline.lastAssistantMessageId}
+        onOpenSettings={overlays.openSettings}
+        onOpenFiles={overlays.openFiles}
+        onOpenGallery={overlays.openGallery}
+        multiSelectMode={timeline.multiSelectMode}
+        selectedMessageIds={timeline.selectedMessageIds}
+        onToggleSelectMessage={timeline.handleToggleSelectMessage}
         connectedChatName={data.connectedChatName}
+        onSwitchChat={handleSwitchChat}
         activeOriginScene={activeOriginScene}
         onGoToScene={setActiveChatId}
         settingsOpen={overlays.settingsOpen}
+        settingsDestination={overlays.pendingDiscoverySection}
         filesOpen={overlays.filesOpen}
         galleryOpen={overlays.galleryOpen}
         wizardOpen={overlays.wizardOpen}
+        spriteArrangeMode={overlays.spriteArrangeMode}
         peekPromptData={timeline.peekPromptData}
         deleteDialogMessageId={timeline.deleteDialogMessageId}
         deleteDialogCanDeleteSwipe={timeline.deleteDialogCanDeleteSwipe}
         deleteDialogActiveSwipeIndex={timeline.deleteDialogActiveSwipeIndex}
         deleteDialogSwipeCount={timeline.deleteDialogSwipeCount}
-        multiSelectMode={timeline.multiSelectMode}
-        selectedMessageIds={timeline.selectedMessageIds}
-        spriteArrangeMode={overlays.spriteArrangeMode}
-        onDelete={timeline.handleDelete}
-        onRegenerate={timeline.handleRegenerate}
-        onEdit={timeline.handleEdit}
-        onEditAndResend={editResend.handleEditAndResend}
-        onSetActiveSwipe={handleSetActiveSwipeWithReply}
-        onPeekPrompt={timeline.handlePeekPrompt}
-        onToggleHiddenFromAI={timeline.handleToggleHiddenFromAI}
-        onBranch={timeline.handleBranch}
-        onToggleSelectMessage={timeline.handleToggleSelectMessage}
-        onSwitchChat={connectedChatId ? () => setActiveChatId(connectedChatId) : undefined}
-        onOpenSettings={overlays.openSettings}
-        onOpenFiles={overlays.openFiles}
-        onOpenGallery={overlays.openGallery}
         onCloseSettings={overlays.closeSettings}
         onCloseFiles={overlays.closeFiles}
         onCloseGallery={overlays.closeGallery}
-        onIllustrate={timeline.handleIllustrate}
         onWizardFinish={newChatDraft.finish}
-        onResumeSetup={
-          isAbandonedChatDraft({
-            activeChatId,
-            setupChatId: overlays.newChatSetupChatId,
-            chatCharIds: data.chatCharIds,
-            totalMessageCount: data.totalMessageCount,
-            messagesLoaded: data.messages !== undefined,
-            wizardOpen: overlays.wizardOpen,
-          })
-            ? overlays.resumeSetup
-            : undefined
-        }
         onWizardCancel={newChatDraft.cancel}
+        onResumeSetup={showResumeSetup ? overlays.resumeSetup : undefined}
         onClosePeekPrompt={timeline.closePeekPrompt}
+        onToggleSpriteArrange={overlays.toggleSpriteArrange}
         onResetSpritePlacements={spriteState.handleResetSpritePlacements}
         onSpriteSideChange={spriteState.handleSetSpritePosition}
-        onToggleSpriteArrange={overlays.toggleSpriteArrange}
         onDeleteConfirm={timeline.handleDeleteConfirm}
         onDeleteSwipe={timeline.handleDeleteSwipe}
         onDeleteMore={timeline.handleDeleteMore}
@@ -308,7 +320,6 @@ export function ConversationModeRoute({ activeChatId }: ConversationModeRoutePro
         onUnselectAllMessages={timeline.handleUnselectAllMessages}
         onSelectAllAboveSelection={timeline.handleSelectAllAboveSelection}
         onSelectAllBelowSelection={timeline.handleSelectAllBelowSelection}
-        lastAssistantMessageId={timeline.lastAssistantMessageId}
       />
       {pendingNewChatMode && (
         <NewChatConnectionGate

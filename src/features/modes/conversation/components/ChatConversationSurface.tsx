@@ -1,80 +1,43 @@
-import { useState, type ComponentProps } from "react";
-import type { Message, SpriteSide } from "../../../../engine/contracts/types/chat";
-import { ConversationView } from "./conversation-view";
+import { useCallback, useEffect, useState, type ComponentProps } from "react";
+import type { SpriteSide } from "../../../../engine/contracts/types/chat";
 import { AgentThoughtBubbles } from "../../../catalog/agents/activity";
-import { buildSaveMomentSummaryDraft, ChatCommonOverlays } from "../../shared/chat-ui/index";
-import type {
-  CharacterMap,
-  MessageSelectionToggle,
-  PeekPromptData,
-  PeekPromptOptions,
-  PersonaInfo,
-} from "../../shared/chat-ui/types";
-import type { SaveMomentSource, SaveMomentSummaryDraft } from "../../shared/chat-ui/index";
+import {
+  buildSaveMomentSummaryDraft,
+  ChatCommonOverlays,
+  type PeekPromptData,
+  type SaveMomentSource,
+  type SaveMomentSummaryDraft,
+} from "../../shared/chat-ui/index";
+import { ConversationView } from "./conversation-view";
+import type { ConversationViewProps } from "./conversation-view/types";
 
-type ConversationSurfaceProps = {
+type ChatData = ComponentProps<typeof ChatCommonOverlays>["chat"];
+
+interface ChatConversationSurfaceProps extends Omit<ConversationViewProps, "chatId" | "onSaveMomentSummary"> {
   activeChatId: string;
-  chat: ComponentProps<typeof ChatCommonOverlays>["chat"];
-  messages: Message[] | undefined;
-  isLoading: boolean;
-  hasNextPage: boolean;
-  isFetchingNextPage: boolean;
-  fetchNextPage: () => void;
-  pageCount: number;
-  totalMessageCount: number;
-  characterMap: CharacterMap;
-  characterNames: string[];
-  personaInfo?: PersonaInfo;
-  chatMeta: Record<string, unknown>;
-  chatCharIds: string[];
-  allCharacters?: Array<{
-    id: string;
-    data: Record<string, unknown>;
-    comment?: string | null;
-    avatarPath?: string | null;
-  }>;
-  typingStyledCharacterIds?: Set<string>;
+  chat: ChatData;
   enabledAgentTypes?: Set<string>;
-  connectedChatName?: string;
-  /** This chat's scene being played, for the "A scene is in progress" card. */
-  activeOriginScene?: { chatId: string; name: string } | null;
-  onGoToScene?: (sceneChatId: string) => void;
   settingsOpen: boolean;
+  settingsDestination?: string | null;
   filesOpen: boolean;
   galleryOpen: boolean;
   wizardOpen: boolean;
+  spriteArrangeMode: boolean;
   peekPromptData: PeekPromptData | null;
   deleteDialogMessageId: string | null;
   deleteDialogCanDeleteSwipe: boolean;
   deleteDialogActiveSwipeIndex: number;
   deleteDialogSwipeCount: number;
-  multiSelectMode: boolean;
-  selectedMessageIds: Set<string>;
-  spriteArrangeMode: boolean;
-  onDelete: (messageId: string) => void;
-  onRegenerate: (messageId: string) => void;
-  onEdit: (messageId: string, content: string) => void | Promise<void>;
-  onEditAndResend?: (messageId: string, content: string) => Promise<void>;
-  onSetActiveSwipe: (messageId: string, index: number) => void;
-  onPeekPrompt: (options?: PeekPromptOptions) => void;
-  onToggleHiddenFromAI: (messageId: string, current: boolean) => void;
-  onBranch: (messageId: string) => void;
-  onToggleSelectMessage: (toggle: MessageSelectionToggle) => void;
-  onSwitchChat?: () => void;
-  onOpenSettings: () => void;
-  onOpenFiles: () => void;
-  onOpenGallery: () => void;
   onCloseSettings: () => void;
   onCloseFiles: () => void;
   onCloseGallery: () => void;
-  onIllustrate?: ComponentProps<typeof ChatCommonOverlays>["onIllustrate"];
   onWizardFinish: () => void;
-  onWizardCancel: () => void;
+  onWizardCancel?: () => void;
   onResumeSetup?: () => void;
   onClosePeekPrompt: () => void;
+  onToggleSpriteArrange: () => void;
   onResetSpritePlacements: () => void;
   onSpriteSideChange: (side: SpriteSide) => void;
-  onToggleSpriteArrange: () => void;
   onDeleteConfirm: () => void;
   onDeleteSwipe: () => void;
   onDeleteMore: () => void;
@@ -84,66 +47,33 @@ type ConversationSurfaceProps = {
   onUnselectAllMessages: () => void;
   onSelectAllAboveSelection: () => void;
   onSelectAllBelowSelection: () => void;
-  lastAssistantMessageId: string | null;
-};
+}
 
 export function ChatConversationSurface({
   activeChatId,
   chat,
-  messages,
-  isLoading,
-  hasNextPage,
-  isFetchingNextPage,
-  fetchNextPage,
-  pageCount,
-  totalMessageCount,
-  characterMap,
-  characterNames,
-  personaInfo,
-  chatMeta,
-  chatCharIds,
-  allCharacters,
-  typingStyledCharacterIds,
   enabledAgentTypes,
-  connectedChatName,
-  activeOriginScene,
-  onGoToScene,
   settingsOpen,
+  settingsDestination,
   filesOpen,
   galleryOpen,
   wizardOpen,
+  spriteArrangeMode,
   peekPromptData,
   deleteDialogMessageId,
   deleteDialogCanDeleteSwipe,
   deleteDialogActiveSwipeIndex,
   deleteDialogSwipeCount,
-  multiSelectMode,
-  selectedMessageIds,
-  spriteArrangeMode,
-  onDelete,
-  onRegenerate,
-  onEdit,
-  onEditAndResend,
-  onSetActiveSwipe,
-  onPeekPrompt,
-  onToggleHiddenFromAI,
-  onBranch,
-  onToggleSelectMessage,
-  onSwitchChat,
-  onOpenSettings,
-  onOpenFiles,
-  onOpenGallery,
   onCloseSettings,
   onCloseFiles,
   onCloseGallery,
-  onIllustrate,
   onWizardFinish,
   onWizardCancel,
   onResumeSetup,
   onClosePeekPrompt,
+  onToggleSpriteArrange,
   onResetSpritePlacements,
   onSpriteSideChange,
-  onToggleSpriteArrange,
   onDeleteConfirm,
   onDeleteSwipe,
   onDeleteMore,
@@ -153,62 +83,40 @@ export function ChatConversationSurface({
   onUnselectAllMessages,
   onSelectAllAboveSelection,
   onSelectAllBelowSelection,
-  lastAssistantMessageId,
-}: ConversationSurfaceProps) {
+  multiSelectMode = false,
+  selectedMessageIds,
+  onIllustrate,
+  ...conversationViewProps
+}: ChatConversationSurfaceProps) {
   const [summaryDraft, setSummaryDraft] = useState<SaveMomentSummaryDraft | null>(null);
-  const handleSaveMomentSummary = (source: SaveMomentSource) => {
+
+  useEffect(() => {
+    setSummaryDraft(null);
+  }, [activeChatId]);
+
+  const handleSaveMomentSummary = useCallback((source: SaveMomentSource) => {
     setSummaryDraft(buildSaveMomentSummaryDraft(source));
-  };
+  }, []);
+
+  const handleCloseSummaryDraft = useCallback(() => {
+    setSummaryDraft(null);
+  }, []);
 
   return (
     <div data-component="ChatArea.Conversation" className="flex flex-1 overflow-hidden">
-      <div className="relative flex flex-1 flex-col overflow-hidden">
-        <ConversationView
-          chatId={activeChatId}
-          messages={messages}
-          isLoading={isLoading}
-          hasNextPage={hasNextPage}
-          isFetchingNextPage={isFetchingNextPage}
-          fetchNextPage={fetchNextPage}
-          pageCount={pageCount}
-          totalMessageCount={totalMessageCount}
-          characterMap={characterMap}
-          characterNames={characterNames}
-          personaInfo={personaInfo}
-          chatMeta={chatMeta}
-          chatName={chat?.name}
-          chatGroupId={chat?.groupId ?? null}
-          chatCharIds={chatCharIds}
-          allCharacters={allCharacters}
-          typingStyledCharacterIds={typingStyledCharacterIds}
-          onDelete={onDelete}
-          onRegenerate={onRegenerate}
-          onEdit={onEdit}
-          onEditAndResend={onEditAndResend}
-          onSetActiveSwipe={onSetActiveSwipe}
-          onPeekPrompt={onPeekPrompt}
-          onToggleHiddenFromAI={onToggleHiddenFromAI}
-          onBranch={onBranch}
-          onSaveMomentSummary={handleSaveMomentSummary}
-          onIllustrate={onIllustrate}
-          lastAssistantMessageId={lastAssistantMessageId}
-          onOpenSettings={onOpenSettings}
-          onOpenFiles={onOpenFiles}
-          onOpenGallery={onOpenGallery}
-          multiSelectMode={multiSelectMode}
-          selectedMessageIds={selectedMessageIds}
-          onToggleSelectMessage={onToggleSelectMessage}
-          connectedChatName={connectedChatName}
-          onSwitchChat={onSwitchChat}
-          activeOriginScene={activeOriginScene}
-          onGoToScene={onGoToScene}
-        />
-      </div>
-
+      <ConversationView
+        {...conversationViewProps}
+        chatId={activeChatId}
+        multiSelectMode={multiSelectMode}
+        selectedMessageIds={selectedMessageIds}
+        onSaveMomentSummary={handleSaveMomentSummary}
+        onIllustrate={onIllustrate}
+      />
       <ChatCommonOverlays
         chat={chat}
         activeChatId={activeChatId}
         settingsOpen={settingsOpen}
+        settingsDestination={settingsDestination}
         filesOpen={filesOpen}
         galleryOpen={galleryOpen}
         wizardOpen={wizardOpen}
@@ -219,7 +127,7 @@ export function ChatConversationSurface({
         deleteDialogActiveSwipeIndex={deleteDialogActiveSwipeIndex}
         deleteDialogSwipeCount={deleteDialogSwipeCount}
         multiSelectMode={multiSelectMode}
-        selectedMessageCount={selectedMessageIds.size}
+        selectedMessageCount={selectedMessageIds?.size ?? 0}
         sceneSettings={{
           spriteArrangeMode,
           onToggleSpriteArrange,
@@ -234,7 +142,7 @@ export function ChatConversationSurface({
         onWizardCancel={onWizardCancel}
         onResumeSetup={onResumeSetup}
         onClosePeekPrompt={onClosePeekPrompt}
-        onCloseSummaryDraft={() => setSummaryDraft(null)}
+        onCloseSummaryDraft={handleCloseSummaryDraft}
         onDeleteConfirm={onDeleteConfirm}
         onDeleteSwipe={onDeleteSwipe}
         onDeleteMore={onDeleteMore}

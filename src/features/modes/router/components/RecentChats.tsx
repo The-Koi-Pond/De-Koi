@@ -1,206 +1,206 @@
-import { useEffect, useMemo, useState } from "react";
-import { MessageSquare, BookOpen, Feather, Orbit } from "lucide-react";
-import { useRecentChatSummaries, type ChatListItem } from "../../../catalog/chats/index";
+import { useMemo, useState } from "react";
+import { BookOpen, Feather, MessageSquare, Orbit } from "lucide-react";
+
+import type { ChatMode } from "../../../catalog/chats";
+import { ModeIcon, useIsPondTheme } from "../../../../shared/components/ModeIcon";
+import { getChatDisplayName, normalizeChatCharacterIds } from "../../../../shared/lib/chat-display";
+import { cn } from "../../../../shared/lib/utils";
+import { useChatStore } from "../../../../shared/stores/chat.store";
 import {
   CharacterAvatarImage,
   characterAvatarUrl,
   useCharacterSummariesByIds,
+  type CharacterSummary,
 } from "../../../catalog/characters/index";
-import { ModeIcon, useIsPondTheme } from "../../../../shared/components/ModeIcon";
-import { useChatStore } from "../../../../shared/stores/chat.store";
-import { normalizeChatCharacterIds } from "../../../../shared/lib/chat-display";
-import { normalizeAvatarCropValue, type AvatarCropValue } from "../../../../shared/lib/utils";
+import { useRecentChatSummaries, type ChatListItem } from "../../../catalog/chats/index";
 
-const MODE_BADGE: Record<string, { icon: React.ReactNode; bg: string; label: string }> = {
-  conversation: {
-    icon: <MessageSquare size="0.75rem" />,
-    bg: "linear-gradient(135deg, #4de5dd, #3ab8b1)",
-    label: "Conversation",
-  },
-  roleplay: { icon: <BookOpen size="0.75rem" />, bg: "linear-gradient(135deg, #eb8951, #d97530)", label: "Roleplay" },
-  fanfic: { icon: <Feather size="0.75rem" />, bg: "linear-gradient(135deg, #e0607e, #7a2a40)", label: "Fanfic" },
-  trance: { icon: <Orbit size="0.75rem" />, bg: "linear-gradient(135deg, #8065f0, #33246e)", label: "Scripts" },
+const RECENT_CHAT_LIMIT = 3;
+
+const MODE_LABELS: Record<ChatMode, string> = {
+  conversation: "Conversation",
+  roleplay: "Roleplay",
+  fanfic: "Fanfic",
+  trance: "Scripts",
 };
 
-function readAvatarCrop(value: unknown): AvatarCropValue | null {
-  return normalizeAvatarCropValue(value);
+function ModeFallbackIcon({ mode }: { mode: ChatMode }) {
+  switch (mode) {
+    case "conversation":
+      return <MessageSquare size="0.875rem" aria-hidden="true" />;
+    case "fanfic":
+      return <Feather size="0.875rem" aria-hidden="true" />;
+    case "trance":
+      return <Orbit size="0.875rem" aria-hidden="true" />;
+    default:
+      return <BookOpen size="0.875rem" aria-hidden="true" />;
+  }
 }
 
-export function RecentChats() {
-  const { data: recentChats } = useRecentChatSummaries(3);
-  const setActiveChatId = useChatStore((s) => s.setActiveChatId);
+function readCharacterInitial(name: string): string {
+  const trimmed = name.trim();
+  return trimmed ? trimmed.slice(0, 1).toUpperCase() : "?";
+}
 
-  const recentCharacterIds = useMemo(
-    () => Array.from(new Set((recentChats ?? []).flatMap((chat) => normalizeChatCharacterIds(chat.characterIds)))),
-    [recentChats],
-  );
-  const { data: recentCharacters } = useCharacterSummariesByIds(recentCharacterIds, recentCharacterIds.length > 0);
-
-  const charLookup = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        name: string;
-        avatarUrl: string | null;
-        avatarFilePath?: string | null;
-        avatarFilename?: string | null;
-        avatarCrop?: AvatarCropValue | null;
-      }
-    >();
-    if (!recentCharacters) return map;
-    for (const char of recentCharacters as Array<{
-      id: string;
-      data: Record<string, unknown>;
-      avatarPath?: string | null;
-      avatarFilePath?: string | null;
-      avatarFilename?: string | null;
-    }>) {
-      const extensions =
-        char.data?.extensions && typeof char.data.extensions === "object" && !Array.isArray(char.data.extensions)
-          ? (char.data.extensions as Record<string, unknown>)
-          : {};
-      map.set(char.id, {
-        name: typeof char.data?.name === "string" ? char.data.name : "Unknown",
-        avatarUrl: characterAvatarUrl(char),
-        avatarFilePath: char.avatarFilePath,
-        avatarFilename: char.avatarFilename,
-        avatarCrop: readAvatarCrop(extensions.avatarCrop),
-      });
-    }
-    return map;
-  }, [recentCharacters]);
-
-  // A first-run Home has nothing to resume, so it shows no Recent row at all.
-  if (!recentChats || recentChats.length === 0) return null;
-
-  return (
-    <div className="flex w-full flex-col gap-1.5 px-3 pt-3">
-      <p className="text-center text-[0.625rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]/50">
-        Recent
-      </p>
-      <div className="flex w-full flex-col gap-1.5 sm:flex-row">
-        {recentChats.map((chat) => (
-          <RecentChatCard key={chat.id} chat={chat} charLookup={charLookup} onClick={() => setActiveChatId(chat.id)} />
-        ))}
-      </div>
-    </div>
-  );
+function formatUpdatedLabel(updatedAt: string | undefined): string | null {
+  if (!updatedAt) return null;
+  const parsed = Date.parse(updatedAt);
+  if (!Number.isFinite(parsed)) return null;
+  const deltaMs = Math.max(0, Date.now() - parsed);
+  const minutes = Math.floor(deltaMs / 60_000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(parsed).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 function RecentChatCard({
   chat,
-  charLookup,
-  onClick,
+  primaryCharacter,
+  avatarFailed,
+  isPond,
+  onSelect,
+  onAvatarError,
 }: {
   chat: ChatListItem;
-  charLookup: Map<
-    string,
-    {
-      name: string;
-      avatarUrl: string | null;
-      avatarFilePath?: string | null;
-      avatarFilename?: string | null;
-      avatarCrop?: AvatarCropValue | null;
-    }
-  >;
-  onClick: () => void;
+  primaryCharacter: CharacterSummary | undefined;
+  avatarFailed: boolean;
+  isPond: boolean;
+  onSelect: (chatId: string) => void;
+  onAvatarError: (chatId: string) => void;
 }) {
-  const mode = MODE_BADGE[chat.mode] ?? MODE_BADGE.conversation;
-  const isPond = useIsPondTheme();
-
-  const characterIds = normalizeChatCharacterIds(chat.characterIds);
-  const firstAvatar = characterIds.map((id) => charLookup.get(id)).find(Boolean) ?? null;
+  const mode: ChatMode = chat.mode ?? "roleplay";
+  const title = getChatDisplayName(chat) || "Untitled chat";
+  const characterName =
+    typeof primaryCharacter?.data?.name === "string" && primaryCharacter.data.name.trim()
+      ? primaryCharacter.data.name.trim()
+      : title;
+  const avatarSrc = characterAvatarUrl(primaryCharacter);
+  const avatarCrop = primaryCharacter?.data?.extensions?.avatarCrop;
+  const showAvatar = Boolean(avatarSrc) && !avatarFailed;
+  const updatedLabel = formatUpdatedLabel(chat.updatedAt);
 
   return (
     <button
-      onClick={onClick}
-      className="group flex flex-1 min-w-0 items-center gap-3 rounded-xl border border-[var(--border)]/50 bg-[var(--card)]/50 px-3 py-2.5 text-left transition-all duration-150 hover:border-[var(--primary)]/40 hover:bg-[var(--card)] hover:shadow-sm"
+      type="button"
+      onClick={() => onSelect(chat.id)}
+      className={cn(
+        "group flex min-w-0 items-center gap-3 rounded-xl border border-[var(--border)] px-3 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]",
+        isPond
+          ? "bg-[var(--card)] hover:border-[var(--primary)]/60 hover:bg-[var(--card)]/85"
+          : "bg-[var(--card)]/90 hover:border-[var(--primary)]/50 hover:bg-[var(--accent)]/40",
+      )}
     >
-      <div className="relative flex-shrink-0">
-        {/* Pond, no character: the picture itself is the mode's own icon, so no badge on top. */}
-        {isPond && !firstAvatar ? (
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--secondary)] text-[var(--muted-foreground)]">
-            <ModeIcon mode={chat.mode} size="1.375rem" fallback={mode.icon} />
-          </div>
-        ) : (
-          <RecentChatAvatar avatar={firstAvatar} mode={mode} />
-        )}
-        {isPond ? (
-          // Pond's mode icons are drawn for 18px and up: a bigger badge on the water colour, not a gradient dot.
-          firstAvatar && (
-            <div
-              className="absolute -bottom-1.5 -right-1.5 flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--background)] text-[var(--foreground)] ring-1 ring-[var(--border)]"
-              title={mode.label}
-            >
-              <ModeIcon mode={chat.mode} fallback={mode.icon} />
-            </div>
-          )
+      <div className="relative h-9 w-9 shrink-0">
+        {showAvatar ? (
+          <CharacterAvatarImage
+            src={avatarSrc}
+            avatarFilePath={primaryCharacter?.avatarFilePath}
+            avatarFilename={primaryCharacter?.avatarFilename}
+            alt={characterName}
+            crop={avatarCrop}
+            thumbnailSize={96}
+            className="h-9 w-9 rounded-full border border-[var(--border)] object-cover"
+            onError={() => onAvatarError(chat.id)}
+          />
         ) : (
           <div
-            className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full text-white ring-1 ring-[var(--card)]"
-            style={{ background: mode.bg }}
-            title={mode.label}
+            aria-hidden="true"
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--secondary)] text-xs font-semibold text-[var(--foreground)]"
           >
-            {mode.icon}
+            {readCharacterInitial(characterName)}
           </div>
         )}
+        <span
+          aria-hidden="true"
+          className={cn(
+            "absolute -bottom-1 -right-1 flex items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] shadow-xs",
+            isPond ? "h-5 w-5 text-[var(--foreground)]" : "h-4.5 w-4.5",
+          )}
+        >
+          <ModeIcon mode={mode} size={isPond ? "0.875rem" : "0.75rem"} fallback={<ModeFallbackIcon mode={mode} />} />
+        </span>
       </div>
-      <div className="min-w-0">
-        <p className="truncate text-sm font-medium text-[var(--foreground)]">{chat.name}</p>
-        <p className="text-xs text-[var(--muted-foreground)]">{mode.label}</p>
+
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium text-[var(--foreground)] group-hover:text-[var(--primary)]">
+          {title}
+        </p>
+        <p className="truncate text-xs text-[var(--muted-foreground)]">
+          {MODE_LABELS[mode]}
+          {updatedLabel ? ` · ${updatedLabel}` : ""}
+        </p>
       </div>
     </button>
   );
 }
 
-function RecentChatAvatar({
-  avatar,
-  mode,
-}: {
-  avatar: {
-    name: string;
-    avatarUrl: string | null;
-    avatarFilePath?: string | null;
-    avatarFilename?: string | null;
-    avatarCrop?: AvatarCropValue | null;
-  } | null;
-  mode: { bg: string; icon: React.ReactNode; label: string };
-}) {
-  const [imageFailed, setImageFailed] = useState(false);
-  const hasAvatarSource = Boolean(avatar?.avatarUrl || avatar?.avatarFilePath || avatar?.avatarFilename);
+export function RecentChats() {
+  const isPond = useIsPondTheme();
+  const setActiveChatId = useChatStore((state) => state.setActiveChatId);
+  const { data: recentChats } = useRecentChatSummaries(RECENT_CHAT_LIMIT);
+  const [failedAvatarChatIds, setFailedAvatarChatIds] = useState<Set<string>>(() => new Set());
 
-  useEffect(() => {
-    setImageFailed(false);
-  }, [avatar?.avatarUrl, avatar?.avatarFilePath, avatar?.avatarFilename]);
+  const primaryCharacterIds = useMemo(() => {
+    if (!recentChats?.length) return [] as string[];
+    const ids: string[] = [];
+    for (const chat of recentChats) {
+      const firstId = normalizeChatCharacterIds(chat.characterIds)[0];
+      if (firstId) ids.push(firstId);
+    }
+    return ids;
+  }, [recentChats]);
 
-  if (!avatar) {
-    return (
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl text-white" style={{ background: mode.bg }}>
-        {mode.icon}
-      </div>
-    );
-  }
+  const { data: characterSummaries } = useCharacterSummariesByIds(primaryCharacterIds, primaryCharacterIds.length > 0);
 
-  if (!hasAvatarSource || imageFailed) {
-    return (
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--secondary)] text-sm font-bold text-[var(--muted-foreground)]">
-        {avatar.name[0]}
-      </div>
-    );
+  const characterById = useMemo(() => {
+    const map = new Map<string, CharacterSummary>();
+    for (const character of characterSummaries) {
+      map.set(character.id, character);
+    }
+    return map;
+  }, [characterSummaries]);
+
+  if (!recentChats || recentChats.length === 0) {
+    return null;
   }
 
   return (
-    <span className="relative block h-10 w-10 overflow-hidden rounded-xl">
-      <CharacterAvatarImage
-        src={avatar.avatarUrl}
-        avatarFilePath={avatar.avatarFilePath}
-        avatarFilename={avatar.avatarFilename}
-        alt={avatar.name}
-        className="h-full w-full object-cover"
-        crop={avatar.avatarCrop}
-        thumbnailSize={96}
-        onError={() => setImageFailed(true)}
-      />
-    </span>
+    <section aria-label="Recent chats" className="w-full space-y-2.5">
+      <h2
+        className={cn(
+          "text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]",
+          isPond && "text-center",
+        )}
+      >
+        Recent
+      </h2>
+      <div className="grid grid-cols-1 gap-2 @md:grid-cols-3">
+        {recentChats.map((chat) => {
+          const firstCharacterId = normalizeChatCharacterIds(chat.characterIds)[0];
+          const primaryCharacter = firstCharacterId ? characterById.get(firstCharacterId) : undefined;
+          return (
+            <RecentChatCard
+              key={chat.id}
+              chat={chat}
+              primaryCharacter={primaryCharacter}
+              avatarFailed={failedAvatarChatIds.has(chat.id)}
+              isPond={isPond}
+              onSelect={setActiveChatId}
+              onAvatarError={(chatId) => {
+                setFailedAvatarChatIds((previous) => {
+                  if (previous.has(chatId)) return previous;
+                  const next = new Set(previous);
+                  next.add(chatId);
+                  return next;
+                });
+              }}
+            />
+          );
+        })}
+      </div>
+    </section>
   );
 }

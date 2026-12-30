@@ -1,87 +1,97 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
+
 import { spriteApi } from "../../../../shared/api/image-generation-api";
+import { resolveGalleryFileUrl } from "../../../../shared/api/local-file-api";
 import { storageApi } from "../../../../shared/api/storage-api";
 import type { CharacterMap } from "../../shared/chat-ui/types";
 
-type AvatarOverrideRef = { charId: string; mode: "sprite" | "gallery"; value: string };
-type SpriteRow = { expression: string; url: string };
-type GalleryRow = { id: string; url?: string | null; filePath?: string | null };
-
-function collectAvatarOverrideRefs(characterMap: CharacterMap): AvatarOverrideRef[] {
-  const refs: AvatarOverrideRef[] = [];
-  characterMap.forEach((info, id) => {
-    const override = info.conversationAvatar;
-    if (override && (override.mode === "sprite" || override.mode === "gallery") && override.value) {
-      refs.push({ charId: id, mode: override.mode, value: override.value });
-    }
-  });
-  return refs;
+interface AvatarOverrideRef {
+  characterId: string;
+  mode: "sprite" | "gallery";
+  value: string;
 }
 
+interface SpriteListEntry {
+  expression?: string;
+  url?: string;
+}
+
+interface GalleryListEntry {
+  id?: string;
+  filename?: string | null;
+  filePath?: string | null;
+  url?: string | null;
+}
+
+function trimmedNonEmpty(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+async function resolveAvatarOverrideUrl(ref: AvatarOverrideRef): Promise<string | null> {
+  if (ref.mode === "sprite") {
+    const sprites = await spriteApi.list<SpriteListEntry[]>(ref.characterId).catch(() => []);
+    if (!Array.isArray(sprites)) return null;
+    const matched = sprites.find((sprite) => sprite.expression === ref.value);
+    return trimmedNonEmpty(matched?.url);
+  }
+
+  const galleryItems = await storageApi
+    .list<GalleryListEntry>("character-gallery", { filters: { characterId: ref.characterId } })
+    .catch(() => []);
+  if (!Array.isArray(galleryItems)) return null;
+  const matched = galleryItems.find((item) => item.id === ref.value);
+  if (!matched) return null;
+
+  const managedUrl = await resolveGalleryFileUrl(matched.filename, matched.filePath).catch(() => null);
+  return managedUrl || trimmedNonEmpty(matched.url) || trimmedNonEmpty(matched.filePath);
+}
+
+/**
+ * Resolve sprite/gallery conversation avatar overrides for characters in the active chat.
+ * Populates `conversationAvatarSrc` on matching entries without mutating `baseCharacterMap`.
+ */
 export function useConversationAvatarOverrides(baseCharacterMap: CharacterMap): CharacterMap {
-  const avatarOverrideRefs = useMemo(() => collectAvatarOverrideRefs(baseCharacterMap), [baseCharacterMap]);
-  const { data: resolvedAvatarOverrides } = useQuery({
+  const avatarOverrideRefs = useMemo<AvatarOverrideRef[]>(() => {
+    const refs: AvatarOverrideRef[] = [];
+    for (const [characterId, info] of baseCharacterMap.entries()) {
+      const override = info.conversationAvatar;
+      if (!override || (override.mode !== "sprite" && override.mode !== "gallery")) continue;
+      const value = trimmedNonEmpty(override.value);
+      if (!value) continue;
+      refs.push({ characterId, mode: override.mode, value });
+    }
+    return refs;
+  }, [baseCharacterMap]);
+
+  const { data: resolvedUrls } = useQuery({
     queryKey: ["conversation-avatar-override", avatarOverrideRefs],
     enabled: avatarOverrideRefs.length > 0,
-    // Keep this always-stale rather than caching for minutes: the queryFn degrades sprite/gallery
-    // lookup failures into empty results, and a sprite/gallery asset can change in place without
-    // altering {charId, mode, value}. A non-zero staleTime would pin a transient fallback or a
-    // stale URL; staleTime 0 lets a remount/refocus re-resolve.
     staleTime: 0,
     queryFn: async () => {
-      const result: Record<string, string> = {};
-      const spriteCharIds = Array.from(
-        new Set(avatarOverrideRefs.filter((ref) => ref.mode === "sprite").map((ref) => ref.charId)),
+      const entries = await Promise.all(
+        avatarOverrideRefs.map(async (ref) => [ref.characterId, await resolveAvatarOverrideUrl(ref)] as const),
       );
-      const galleryCharIds = Array.from(
-        new Set(avatarOverrideRefs.filter((ref) => ref.mode === "gallery").map((ref) => ref.charId)),
-      );
-      const spriteLists = new Map<string, SpriteRow[]>();
-      const galleryLists = new Map<string, GalleryRow[]>();
-
-      await Promise.all([
-        ...spriteCharIds.map(async (characterId) => {
-          try {
-            spriteLists.set(characterId, await spriteApi.list<SpriteRow[]>(characterId, { ownerType: "character" }));
-          } catch {
-            spriteLists.set(characterId, []);
-          }
-        }),
-        ...galleryCharIds.map(async (characterId) => {
-          try {
-            galleryLists.set(
-              characterId,
-              await storageApi.list<GalleryRow>("character-gallery", { filters: { characterId } }),
-            );
-          } catch {
-            galleryLists.set(characterId, []);
-          }
-        }),
-      ]);
-
-      for (const ref of avatarOverrideRefs) {
-        if (ref.mode === "sprite") {
-          const src = spriteLists.get(ref.charId)?.find((sprite) => sprite.expression === ref.value)?.url;
-          if (src) result[ref.charId] = src;
-          continue;
-        }
-        const image = galleryLists.get(ref.charId)?.find((galleryImage) => galleryImage.id === ref.value);
-        const src = (image?.url || image?.filePath || "").trim();
-        if (src) result[ref.charId] = src;
-      }
-
-      return result;
+      return new Map<string, string | null>(entries);
     },
   });
 
   return useMemo(() => {
-    if (!resolvedAvatarOverrides || Object.keys(resolvedAvatarOverrides).length === 0) return baseCharacterMap;
+    if (avatarOverrideRefs.length === 0 || !resolvedUrls || resolvedUrls.size === 0) {
+      return baseCharacterMap;
+    }
     const next: CharacterMap = new Map(baseCharacterMap);
-    for (const [characterId, src] of Object.entries(resolvedAvatarOverrides)) {
-      const info = next.get(characterId);
-      if (info) next.set(characterId, { ...info, conversationAvatarSrc: src });
+    for (const [characterId, src] of resolvedUrls.entries()) {
+      const existing = next.get(characterId);
+      if (existing) {
+        next.set(characterId, {
+          ...existing,
+          conversationAvatarSrc: src,
+        });
+      }
     }
     return next;
-  }, [baseCharacterMap, resolvedAvatarOverrides]);
+  }, [avatarOverrideRefs.length, baseCharacterMap, resolvedUrls]);
 }
