@@ -1,19 +1,22 @@
+const DEFAULT_NEAR_BOTTOM_THRESHOLD_PX = 150;
+const DEFAULT_UPWARD_SCROLL_THRESHOLD_PX = 10;
+const DEFAULT_REENGAGE_DELAY_MS = 300;
+const DEFAULT_BOTTOM_LOCK_FRAME_COUNT = 2;
+
 export type TranscriptScrollMetrics = {
   scrollHeight: number;
   scrollTop: number;
   clientHeight: number;
 };
 
-export function readTranscriptScrollMetrics(element: HTMLElement): TranscriptScrollMetrics {
+export function readTranscriptScrollMetrics(
+  element: Pick<HTMLElement, "scrollHeight" | "scrollTop" | "clientHeight">,
+): TranscriptScrollMetrics {
   return {
     scrollHeight: element.scrollHeight,
     scrollTop: element.scrollTop,
     clientHeight: element.clientHeight,
   };
-}
-
-function isNearTranscriptBottom(metrics: TranscriptScrollMetrics, thresholdPx = 150): boolean {
-  return metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight < thresholdPx;
 }
 
 export type TranscriptScrollStateInput = {
@@ -42,28 +45,33 @@ export function resolveTranscriptScrollState({
   userScrolledAt,
   isStreaming,
   now = Date.now(),
-  nearBottomThresholdPx = 150,
-  upwardScrollThresholdPx = 10,
-  reengageDelayMs = 300,
+  nearBottomThresholdPx = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX,
+  upwardScrollThresholdPx = DEFAULT_UPWARD_SCROLL_THRESHOLD_PX,
+  reengageDelayMs = DEFAULT_REENGAGE_DELAY_MS,
 }: TranscriptScrollStateInput): TranscriptScrollState {
-  const isNearBottom = isNearTranscriptBottom(metrics, nearBottomThresholdPx);
-  const scrolledUp = metrics.scrollTop < lastScrollTop - upwardScrollThresholdPx;
-  let nextUserScrolledAway = wasUserScrolledAway;
+  const distanceFromBottom = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
+  const isNearBottom = distanceFromBottom <= nearBottomThresholdPx;
+  const scrolledUp = lastScrollTop - metrics.scrollTop > upwardScrollThresholdPx;
+  const scrolledDown = metrics.scrollTop > lastScrollTop;
+
+  let userScrolledAway = wasUserScrolledAway;
   let nextUserScrolledAt = userScrolledAt;
 
-  const scrolledTowardBottomDuringStreaming =
-    isStreaming && metrics.scrollTop > lastScrollTop + upwardScrollThresholdPx;
-
   if (scrolledUp) {
-    nextUserScrolledAway = true;
+    userScrolledAway = true;
     nextUserScrolledAt = now;
-  } else if (isNearBottom && scrolledTowardBottomDuringStreaming && now - userScrolledAt > reengageDelayMs) {
-    nextUserScrolledAway = false;
+  } else if (wasUserScrolledAway) {
+    if (isNearBottom && scrolledDown && now - userScrolledAt >= reengageDelayMs) {
+      userScrolledAway = false;
+    }
+  } else if (!isNearBottom && !isStreaming) {
+    userScrolledAway = true;
+    nextUserScrolledAt = now;
   }
 
   return {
     isNearBottom,
-    userScrolledAway: nextUserScrolledAway,
+    userScrolledAway,
     userScrolledAt: nextUserScrolledAt,
     lastScrollTop: metrics.scrollTop,
   };
@@ -86,9 +94,13 @@ export function shouldFollowTranscriptBottom({
   tailMessageChanged = false,
   userScrolledAway,
 }: TranscriptFollowBottomInput): boolean {
-  if (hasFreshForcedBottomScroll || isOptimisticTail || tailMessageChanged) return true;
-  if (userScrolledAway) return false;
-  return isStreamingWithUserTail || isNearBottom;
+  if (hasFreshForcedBottomScroll || isOptimisticTail || tailMessageChanged) {
+    return true;
+  }
+  if (userScrolledAway) {
+    return false;
+  }
+  return isNearBottom || isStreamingWithUserTail;
 }
 
 export type TranscriptWindowRevealInput = {
@@ -110,74 +122,89 @@ export function shouldRevealLatestTranscriptWindow({
   hasFreshForcedBottomScroll,
   userScrolledAway,
 }: TranscriptWindowRevealInput): boolean {
-  if (!hasOlderWindow || isLoadingMore) return false;
-  if (isOptimisticTail || hasFreshForcedBottomScroll || tailMessageChanged) return true;
-  if (userScrolledAway) return false;
-  return streamingStarted;
+  if (!hasOlderWindow || isLoadingMore) {
+    return false;
+  }
+  if (hasFreshForcedBottomScroll || isOptimisticTail || tailMessageChanged) {
+    return true;
+  }
+  return streamingStarted && !userScrolledAway;
 }
 
 export function scheduleTranscriptScrollWrite(write: () => void): () => void {
-  if (typeof window === "undefined") {
+  let cancelled = false;
+  const frameId = window.requestAnimationFrame(() => {
+    if (cancelled) return;
     write();
-    return () => {};
-  }
-
-  const frame = window.requestAnimationFrame(write);
-  return () => window.cancelAnimationFrame(frame);
+  });
+  return () => {
+    cancelled = true;
+    window.cancelAnimationFrame(frameId);
+  };
 }
 
-export function scheduleTranscriptBottomLock(writeBottom: () => boolean | void, frameCount = 2): () => void {
-  if (writeBottom() === false) {
-    return () => {};
-  }
-
-  if (typeof window === "undefined") {
-    return () => {};
-  }
-
+export function scheduleTranscriptBottomLock(
+  writeBottom: () => boolean | void,
+  frameCount = DEFAULT_BOTTOM_LOCK_FRAME_COUNT,
+): () => void {
   let cancelled = false;
-  const frames: number[] = [];
+  const frameIds: number[] = [];
 
-  const scheduleNextFrame = (remainingFrames: number) => {
-    if (remainingFrames <= 0) return;
-    const frame = window.requestAnimationFrame(() => {
+  if (writeBottom() === false) {
+    return () => {
+      cancelled = true;
+    };
+  }
+
+  const remainingFrames = Math.max(0, Math.floor(frameCount));
+  const queueNext = (remaining: number) => {
+    if (cancelled || remaining <= 0) return;
+    const frameId = window.requestAnimationFrame(() => {
       if (cancelled) return;
       if (writeBottom() === false) return;
-      scheduleNextFrame(remainingFrames - 1);
+      queueNext(remaining - 1);
     });
-    frames.push(frame);
+    frameIds.push(frameId);
   };
 
-  scheduleNextFrame(frameCount);
+  queueNext(remainingFrames);
 
   return () => {
     cancelled = true;
-    frames.forEach((frame) => window.cancelAnimationFrame(frame));
+    for (const frameId of frameIds) {
+      window.cancelAnimationFrame(frameId);
+    }
   };
 }
 
-export function scrollTranscriptToBottom(element: HTMLElement): number {
+export function scrollTranscriptToBottom(element: Pick<HTMLElement, "scrollHeight" | "scrollTop">): number {
   element.scrollTop = element.scrollHeight;
   return element.scrollTop;
 }
 
-/**
- * When the chrome over the bottom of the transcript grows (a card or bar opens above the message box), the
- * transcript's bottom padding grows with it but its scroll position doesn't, so the newest messages slide
- * under the chrome. A reader who was at the bottom before the growth stays there: returns the scrollTop that
- * keeps them there, or null to leave the scroll alone. `metrics` are read after the padding grew.
- */
 export function transcriptScrollTopAfterBottomInsetGrowth(
   metrics: TranscriptScrollMetrics,
   growthPx: number,
-  thresholdPx = 150,
+  nearBottomThresholdPx = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX,
 ): number | null {
-  if (growthPx <= 0) return null;
-  const distanceBefore = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight - growthPx;
-  return distanceBefore < thresholdPx ? metrics.scrollTop + growthPx : null;
+  if (!Number.isFinite(growthPx) || growthPx <= 0) {
+    return null;
+  }
+  const previousScrollHeight = metrics.scrollHeight - growthPx;
+  const previousDistanceFromBottom = previousScrollHeight - metrics.scrollTop - metrics.clientHeight;
+  if (previousDistanceFromBottom > nearBottomThresholdPx) {
+    return null;
+  }
+  return metrics.scrollTop + growthPx;
 }
 
-export function preserveTranscriptScrollAfterPrepend(element: HTMLElement, previousScrollHeight: number): void {
-  const nextScrollHeight = element.scrollHeight;
-  element.scrollTop += nextScrollHeight - previousScrollHeight;
+export function preserveTranscriptScrollAfterPrepend(
+  element: Pick<HTMLElement, "scrollHeight" | "scrollTop">,
+  previousScrollHeight: number,
+): number {
+  const delta = element.scrollHeight - previousScrollHeight;
+  if (delta > 0) {
+    element.scrollTop += delta;
+  }
+  return element.scrollTop;
 }

@@ -1,32 +1,29 @@
 export type ChoiceSelections = Record<string, string | string[]>;
-export type TranslationProvider = "ai" | "deeplx" | "deepl" | "google";
+
+export type TranslationProvider = "google" | "deepl" | "deeplx" | "ai";
+
 export type ScopedRegexModeValue = "disabled" | "exclusive" | "chat";
-const SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+
 export interface ScheduleBlock {
   time: string;
   activity: string;
   status: "online" | "idle" | "dnd" | "offline";
 }
 
-type RoutineBusyAvailability = "available" | "delayed" | "busy" | "unavailable";
-type RoutineSocialEnergyLevel = "low" | "medium" | "high";
-
-interface ConversationRoutineBusyPeriod {
-  when: string;
-  summary: string;
-  availability: RoutineBusyAvailability;
-}
-
 export interface ConversationRoutine {
   weekStart: string;
   generatedAt: string;
   sleep: string;
-  busy: ConversationRoutineBusyPeriod[];
+  busy: Array<{
+    when: string;
+    summary: string;
+    availability: "available" | "delayed" | "busy" | "unavailable";
+  }>;
   freeish: string[];
   replyStyle: string;
   checkInStyle: string;
   socialEnergy: {
-    level: RoutineSocialEnergyLevel;
+    level: "low" | "medium" | "high";
     reason: string;
   };
   inactivityThresholdMinutes: number;
@@ -35,7 +32,82 @@ export interface ConversationRoutine {
   talkativeness: number;
 }
 
-type CharacterScheduleMap = Record<
+export type CharacterRoutineMap = Record<string, ConversationRoutine>;
+
+const STANDARD_SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+
+const VALID_SCHEDULE_STATUSES = new Set<ScheduleBlock["status"]>(["online", "idle", "dnd", "offline"]);
+const VALID_ROUTINE_AVAILABILITIES = new Set<ConversationRoutine["busy"][number]["availability"]>([
+  "available",
+  "delayed",
+  "busy",
+  "unavailable",
+]);
+const VALID_SOCIAL_ENERGY_LEVELS = new Set<ConversationRoutine["socialEnergy"]["level"]>(["low", "medium", "high"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function parseFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function parseClampedRequired(value: unknown, fallback: number, min: number, max: number): number {
+  const parsed = parseFiniteNumber(value);
+  return clampNumber(parsed ?? fallback, min, max);
+}
+
+function parseClampedOptional(value: unknown, min: number, max: number): number | undefined {
+  const parsed = parseFiniteNumber(value);
+  if (parsed === undefined) return undefined;
+  return clampNumber(parsed, min, max);
+}
+
+export function metadataString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+export function metadataStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+export function metadataNumber(value: unknown, fallback: number): number {
+  return parseFiniteNumber(value) ?? fallback;
+}
+
+export function normalizeScheduleBlocks(value: unknown): ScheduleBlock[] {
+  if (!Array.isArray(value)) return [];
+  const blocks: ScheduleBlock[] = [];
+  for (const item of value) {
+    if (!isPlainRecord(item)) continue;
+    const time = typeof item.time === "string" ? item.time.trim() : "";
+    const activity = typeof item.activity === "string" ? item.activity.trim() : "";
+    if (!time || !activity) continue;
+    const status: ScheduleBlock["status"] =
+      typeof item.status === "string" && VALID_SCHEDULE_STATUSES.has(item.status as ScheduleBlock["status"])
+        ? (item.status as ScheduleBlock["status"])
+        : "online";
+    blocks.push({ time, activity, status });
+  }
+  return blocks;
+}
+
+export function metadataCharacterSchedules(value: unknown): Record<
   string,
   {
     weekStart: string;
@@ -45,173 +117,144 @@ type CharacterScheduleMap = Record<
     dndResponseDelayMinutes?: number;
     talkativeness: number;
   }
->;
+> {
+  if (!isPlainRecord(value)) return {};
+  const result: Record<
+    string,
+    {
+      weekStart: string;
+      days: Record<string, ScheduleBlock[]>;
+      inactivityThresholdMinutes: number;
+      idleResponseDelayMinutes?: number;
+      dndResponseDelayMinutes?: number;
+      talkativeness: number;
+    }
+  > = {};
 
-export type CharacterRoutineMap = Record<string, ConversationRoutine>;
+  for (const [rawId, rawSchedule] of Object.entries(value)) {
+    const characterId = rawId.trim();
+    if (!characterId || !isPlainRecord(rawSchedule) || !isPlainRecord(rawSchedule.days)) continue;
 
-export function metadataString(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-export function metadataStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function metadataRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-export function metadataNumber(value: unknown, fallback = 0): number {
-  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function metadataClampedNumber(value: unknown, fallback: number, min: number, max: number): number {
-  const parsed = metadataNumber(value, fallback);
-  return Math.max(min, Math.min(max, parsed));
-}
-
-function metadataOptionalNumber(value: unknown, min: number, max: number): number | undefined {
-  const parsed = metadataNumber(value, NaN);
-  return Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : undefined;
-}
-
-function metadataScheduleStatus(value: unknown): ScheduleBlock["status"] {
-  return value === "online" || value === "idle" || value === "dnd" || value === "offline" ? value : "online";
-}
-
-function metadataRoutineAvailability(value: unknown): RoutineBusyAvailability {
-  return value === "available" || value === "delayed" || value === "busy" || value === "unavailable"
-    ? value
-    : "delayed";
-}
-
-function metadataSocialEnergyLevel(value: unknown): RoutineSocialEnergyLevel {
-  return value === "low" || value === "medium" || value === "high" ? value : "medium";
-}
-
-export function normalizeScheduleBlocks(value: unknown): ScheduleBlock[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item): ScheduleBlock[] => {
-    const block = metadataRecord(item);
-    const time = metadataString(block.time).trim();
-    const activity = metadataString(block.activity).trim();
-    if (!time || !activity) return [];
-    return [{ time, activity, status: metadataScheduleStatus(block.status) }];
-  });
-}
-
-export function metadataCharacterSchedules(value: unknown): CharacterScheduleMap {
-  const rawSchedules = metadataRecord(value);
-  const characterSchedules: CharacterScheduleMap = {};
-  for (const [characterId, rawSchedule] of Object.entries(rawSchedules)) {
-    if (!characterId.trim()) continue;
-    const schedule = metadataRecord(rawSchedule);
-    const weekStart = metadataString(schedule.weekStart);
-    if (!weekStart) continue;
-    const rawDays = metadataRecord(schedule.days);
     const days: Record<string, ScheduleBlock[]> = {};
-    for (const day of SCHEDULE_DAYS) {
-      days[day] = normalizeScheduleBlocks(rawDays[day]);
+    for (const standardDay of STANDARD_SCHEDULE_DAYS) {
+      days[standardDay] = [];
     }
-    for (const [day, blocks] of Object.entries(rawDays)) {
-      if (!(day in days)) days[day] = normalizeScheduleBlocks(blocks);
+    for (const [dayKey, dayBlocks] of Object.entries(rawSchedule.days)) {
+      days[dayKey] = normalizeScheduleBlocks(dayBlocks);
     }
-    characterSchedules[characterId] = {
-      weekStart,
-      days,
-      inactivityThresholdMinutes: metadataClampedNumber(schedule.inactivityThresholdMinutes, 120, 15, 360),
-      talkativeness: metadataClampedNumber(schedule.talkativeness, 50, 0, 100),
-    };
-    const idleResponseDelayMinutes = metadataOptionalNumber(schedule.idleResponseDelayMinutes, 0, 120);
-    if (idleResponseDelayMinutes !== undefined) {
-      characterSchedules[characterId].idleResponseDelayMinutes = idleResponseDelayMinutes;
-    }
-    const dndResponseDelayMinutes = metadataOptionalNumber(schedule.dndResponseDelayMinutes, 0, 120);
-    if (dndResponseDelayMinutes !== undefined) {
-      characterSchedules[characterId].dndResponseDelayMinutes = dndResponseDelayMinutes;
-    }
-  }
-  return characterSchedules;
-}
 
-function metadataRoutineBusyPeriods(value: unknown): ConversationRoutineBusyPeriod[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item): ConversationRoutineBusyPeriod[] => {
-    const period = metadataRecord(item);
-    const when = metadataString(period.when).trim();
-    const summary = metadataString(period.summary).trim();
-    if (!when || !summary) return [];
-    return [{ when, summary, availability: metadataRoutineAvailability(period.availability) }];
-  });
+    const idleResponseDelayMinutes = parseClampedOptional(rawSchedule.idleResponseDelayMinutes, 0, 120);
+    const dndResponseDelayMinutes = parseClampedOptional(rawSchedule.dndResponseDelayMinutes, 0, 120);
+
+    result[characterId] = {
+      weekStart: typeof rawSchedule.weekStart === "string" ? rawSchedule.weekStart : "",
+      days,
+      inactivityThresholdMinutes: parseClampedRequired(rawSchedule.inactivityThresholdMinutes, 120, 15, 360),
+      ...(idleResponseDelayMinutes !== undefined ? { idleResponseDelayMinutes } : {}),
+      ...(dndResponseDelayMinutes !== undefined ? { dndResponseDelayMinutes } : {}),
+      talkativeness: parseClampedRequired(rawSchedule.talkativeness, 50, 0, 100),
+    };
+  }
+
+  return result;
 }
 
 export function metadataCharacterRoutines(value: unknown): CharacterRoutineMap {
-  const rawRoutines = metadataRecord(value);
-  const characterRoutines: CharacterRoutineMap = {};
-  for (const [characterId, rawRoutine] of Object.entries(rawRoutines)) {
-    if (!characterId.trim()) continue;
-    const routine = metadataRecord(rawRoutine);
-    const weekStart = metadataString(routine.weekStart).trim();
-    const generatedAt = metadataString(routine.generatedAt).trim();
-    const sleep = metadataString(routine.sleep).trim();
-    const busy = metadataRoutineBusyPeriods(routine.busy);
-    const freeish = metadataStringArray(routine.freeish)
-      .map((item) => item.trim())
-      .filter(Boolean);
-    const replyStyle = metadataString(routine.replyStyle).trim();
-    const checkInStyle = metadataString(routine.checkInStyle).trim();
-    const socialEnergyRaw = metadataRecord(routine.socialEnergy);
-    const socialEnergy = {
-      level: metadataSocialEnergyLevel(socialEnergyRaw.level),
-      reason: metadataString(socialEnergyRaw.reason).trim(),
-    };
-    const hasRoutineSignal =
-      sleep.length > 0 ||
-      busy.length > 0 ||
-      freeish.length > 0 ||
-      replyStyle.length > 0 ||
-      checkInStyle.length > 0 ||
-      socialEnergy.reason.length > 0;
-    if (!weekStart || !generatedAt || !hasRoutineSignal) continue;
-    characterRoutines[characterId] = {
-      weekStart,
-      generatedAt,
+  if (!isPlainRecord(value)) return {};
+  const result: CharacterRoutineMap = {};
+
+  for (const [rawId, rawRoutine] of Object.entries(value)) {
+    const characterId = rawId.trim();
+    if (!characterId || !isPlainRecord(rawRoutine)) continue;
+
+    const sleep = typeof rawRoutine.sleep === "string" ? rawRoutine.sleep.trim() : "";
+    const replyStyle = typeof rawRoutine.replyStyle === "string" ? rawRoutine.replyStyle.trim() : "";
+    const checkInStyle = typeof rawRoutine.checkInStyle === "string" ? rawRoutine.checkInStyle.trim() : "";
+
+    const busy: ConversationRoutine["busy"] = [];
+    if (Array.isArray(rawRoutine.busy)) {
+      for (const item of rawRoutine.busy) {
+        if (!isPlainRecord(item)) continue;
+        const when = typeof item.when === "string" ? item.when.trim() : "";
+        const summary = typeof item.summary === "string" ? item.summary.trim() : "";
+        if (!when || !summary) continue;
+        const availability: ConversationRoutine["busy"][number]["availability"] =
+          typeof item.availability === "string" &&
+          VALID_ROUTINE_AVAILABILITIES.has(item.availability as ConversationRoutine["busy"][number]["availability"])
+            ? (item.availability as ConversationRoutine["busy"][number]["availability"])
+            : "busy";
+        busy.push({ when, summary, availability });
+      }
+    }
+
+    const freeish = Array.isArray(rawRoutine.freeish)
+      ? rawRoutine.freeish
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : [];
+
+    const rawSocialEnergy = isPlainRecord(rawRoutine.socialEnergy) ? rawRoutine.socialEnergy : null;
+    const rawLevel = rawSocialEnergy?.level;
+    const hasValidEnergyLevel =
+      typeof rawLevel === "string" &&
+      VALID_SOCIAL_ENERGY_LEVELS.has(rawLevel as ConversationRoutine["socialEnergy"]["level"]);
+    const socialEnergyReason = typeof rawSocialEnergy?.reason === "string" ? rawSocialEnergy.reason.trim() : "";
+
+    const hasHabitContent = Boolean(
+      sleep || busy.length > 0 || freeish.length > 0 || replyStyle || checkInStyle || socialEnergyReason,
+    );
+    if (!hasHabitContent && !hasValidEnergyLevel) continue;
+    if (!hasHabitContent) continue;
+
+    const idleResponseDelayMinutes = parseClampedOptional(rawRoutine.idleResponseDelayMinutes, 0, 120);
+    const dndResponseDelayMinutes = parseClampedOptional(rawRoutine.dndResponseDelayMinutes, 0, 120);
+
+    result[characterId] = {
+      weekStart: typeof rawRoutine.weekStart === "string" ? rawRoutine.weekStart : "",
+      generatedAt: typeof rawRoutine.generatedAt === "string" ? rawRoutine.generatedAt : "",
       sleep,
       busy,
       freeish,
       replyStyle,
       checkInStyle,
-      socialEnergy,
-      inactivityThresholdMinutes: metadataClampedNumber(routine.inactivityThresholdMinutes, 120, 15, 360),
-      talkativeness: metadataClampedNumber(routine.talkativeness, 50, 0, 100),
+      socialEnergy: {
+        level: hasValidEnergyLevel ? (rawLevel as ConversationRoutine["socialEnergy"]["level"]) : "medium",
+        reason: socialEnergyReason,
+      },
+      inactivityThresholdMinutes: parseClampedRequired(rawRoutine.inactivityThresholdMinutes, 120, 15, 360),
+      ...(idleResponseDelayMinutes !== undefined ? { idleResponseDelayMinutes } : {}),
+      ...(dndResponseDelayMinutes !== undefined ? { dndResponseDelayMinutes } : {}),
+      talkativeness: parseClampedRequired(rawRoutine.talkativeness, 50, 0, 100),
     };
-    const idleResponseDelayMinutes = metadataOptionalNumber(routine.idleResponseDelayMinutes, 0, 120);
-    if (idleResponseDelayMinutes !== undefined) {
-      characterRoutines[characterId].idleResponseDelayMinutes = idleResponseDelayMinutes;
-    }
-    const dndResponseDelayMinutes = metadataOptionalNumber(routine.dndResponseDelayMinutes, 0, 120);
-    if (dndResponseDelayMinutes !== undefined) {
-      characterRoutines[characterId].dndResponseDelayMinutes = dndResponseDelayMinutes;
-    }
   }
-  return characterRoutines;
+
+  return result;
 }
 
 export function metadataChoiceSelections(value: unknown): ChoiceSelections {
-  const record = metadataRecord(value);
-  return Object.fromEntries(
-    Object.entries(record).filter(
-      (entry): entry is [string, string | string[]] =>
-        typeof entry[1] === "string" || (Array.isArray(entry[1]) && entry[1].every((item) => typeof item === "string")),
-    ),
-  );
+  if (!isPlainRecord(value)) return {};
+  const result: ChoiceSelections = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string") {
+      result[key] = entry;
+    } else if (Array.isArray(entry) && entry.every((item): item is string => typeof item === "string")) {
+      result[key] = [...entry];
+    }
+  }
+  return result;
 }
 
 export function metadataTranslationProvider(value: unknown): TranslationProvider {
-  return value === "ai" || value === "deeplx" || value === "deepl" || value === "google" ? value : "google";
+  if (value === "google" || value === "deepl" || value === "deeplx" || value === "ai") {
+    return value;
+  }
+  return "google";
 }
 
 export function metadataScopedRegexMode(value: unknown): ScopedRegexModeValue {
-  return value === "disabled" || value === "exclusive" || value === "chat" ? value : "chat";
+  if (value === "disabled" || value === "exclusive" || value === "chat") {
+    return value;
+  }
+  return "chat";
 }
