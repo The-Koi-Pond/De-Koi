@@ -1,9 +1,7 @@
 import { collapseExcessBlankLines } from "./newlines";
 
-const PROMPT_COMMENT_RE = /\{\{\s*\/\/[\s\S]*?\}\}/g;
-
 export function stripPromptComments(text: string): string {
-  return text.replace(PROMPT_COMMENT_RE, "");
+  return text.replace(/\{\{\s*\/\/[\s\S]*?\}\}/g, "");
 }
 
 export function cleanPromptText(text: string): string {

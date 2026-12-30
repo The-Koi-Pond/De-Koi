@@ -22,7 +22,7 @@ pub fn background_upload(state: State<'_, AppState>, body: Value) -> Result<Valu
 
 #[tauri::command]
 pub fn background_delete(state: State<'_, AppState>, filename: String) -> Result<Value, AppError> {
-    backgrounds::backgrounds_call(&state, "DELETE", &[filename.as_str()], Value::Null)
+    backgrounds::backgrounds_call(&state, "DELETE", &[&filename], Value::Null)
 }
 
 #[tauri::command]
@@ -34,7 +34,7 @@ pub fn background_tags_update(
     backgrounds::backgrounds_call(
         &state,
         "PATCH",
-        &[filename.as_str(), "tags"],
+        &[&filename, "tags"],
         json!({ "tags": tags }),
     )
 }
@@ -48,7 +48,7 @@ pub fn background_rename(
     backgrounds::backgrounds_call(
         &state,
         "PATCH",
-        &[filename.as_str(), "rename"],
+        &[&filename, "rename"],
         json!({ "name": name }),
     )
 }
@@ -87,7 +87,7 @@ pub fn background_file_path(
     state: State<'_, AppState>,
     filename: String,
 ) -> Result<Value, AppError> {
-    Ok(json!({ "path": state.background_path(&filename)?.to_string_lossy() }))
+    backgrounds::backgrounds_call(&state, "GET", &["file-path", &filename], Value::Null)
 }
 
 #[tauri::command]
@@ -126,13 +126,13 @@ pub async fn gif_search(
     pos: Option<String>,
 ) -> Result<Value, AppError> {
     let mut query = HashMap::new();
-    if let Some(q) = q {
+    if let Some(q) = q.filter(|value| !value.trim().is_empty()) {
         query.insert("q".to_string(), q);
     }
     if let Some(limit) = limit {
         query.insert("limit".to_string(), limit.to_string());
     }
-    if let Some(pos) = pos {
+    if let Some(pos) = pos.filter(|value| !value.trim().is_empty()) {
         query.insert("pos".to_string(), pos);
     }
     http::gifs_search(

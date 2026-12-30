@@ -7,90 +7,80 @@ import {
   type LorebookSemanticScanStatus,
 } from "./active-lorebook-scanner";
 import { loadChatMessages, requireRecord } from "./context";
+import { resolveVisibleTrackerStateAnchor } from "./generate-route-utils";
 import { loadCharacters, loadPersona } from "./prompt-assembly";
-import { hiddenFromAi, readString, type JsonRecord } from "./runtime-records";
+import { hiddenFromAi, isRecord, oldestFirst, readString, type JsonRecord } from "./runtime-records";
+import { selectTrackerSnapshotForGeneration } from "./tracker-snapshots";
 
 export interface ActiveLorebookScanResult {
-  entries: Array<{
-    id: string;
-    name: string;
-    content: string;
-    keys: string[];
-    lorebookId: string;
-    order: number;
-    constant: boolean;
-  }>;
-  budgetSkippedEntries: BudgetSkippedLorebookEntry[];
+  entries: Array<ReturnType<typeof lorebookActivatedEntryForEvent>>;
   totalTokens: number;
-  totalEntries: number;
-  semanticStatus: LorebookSemanticScanStatus;
+  budgetSkippedEntries: BudgetSkippedLorebookEntry[];
   activationTrace: LorebookActivationTrace;
-}
-
-interface ActiveLorebookScanOptions {
-  includeTestScanTrigger?: boolean;
-}
-
-function selectMessagesForLastGenerationScan(messages: JsonRecord[]): JsonRecord[] {
-  const visibleMessages = messages.filter((message) => !hiddenFromAi(message));
-  let lastGeneratedIndex = -1;
-  for (let index = visibleMessages.length - 1; index >= 0; index--) {
-    const role = readString(visibleMessages[index]?.role);
-    if (role === "assistant" || role === "narrator") {
-      lastGeneratedIndex = index;
-      break;
-    }
-  }
-  return lastGeneratedIndex >= 0 ? visibleMessages.slice(0, lastGeneratedIndex) : visibleMessages;
-}
-
-function activeInfoGenerationTriggers(chat: JsonRecord, options: ActiveLorebookScanOptions): string[] {
-  const mode = readString(chat.mode || chat.chatMode).trim();
-  const modeTrigger = mode || "roleplay";
-  const triggers = options.includeTestScanTrigger ? ["test_scan", modeTrigger, "chat"] : [modeTrigger, "chat"];
-  return Array.from(new Set(triggers));
+  semanticStatus: LorebookSemanticScanStatus;
 }
 
 export async function scanActiveLorebookEntries(
   storage: StorageGateway,
   chatId: string,
-  options: ActiveLorebookScanOptions = {},
+  options: { includeTestScanTrigger?: boolean } = {},
 ): Promise<ActiveLorebookScanResult> {
-  const rawChat = requireRecord(await storage.get("chats", chatId), "Chat");
-  const storedMessages = await loadChatMessages(storage, chatId);
-  const chat = rawChat;
+  const chat = requireRecord(await storage.get<unknown>("chats", chatId), "Chat");
+  const [rawMessages, characters, persona] = await Promise.all([
+    loadChatMessages(storage, chatId),
+    loadCharacters(storage, chat),
+    loadPersona(storage, chat),
+  ]);
 
-  const characters = await loadCharacters(storage, chat);
-  const persona = await loadPersona(storage, chat);
+  const orderedMessages = oldestFirst(rawMessages.filter(isRecord));
+  const mode = readString(chat.mode || chat.chatMode, "roleplay");
+
+  let effectiveChat: JsonRecord = chat;
+  if (mode === "game") {
+    const visibleAnchor = resolveVisibleTrackerStateAnchor(orderedMessages);
+    if (visibleAnchor) {
+      const snapshot = await selectTrackerSnapshotForGeneration(storage, chatId, {
+        preferLatestVisible: true,
+        visibleAnchor,
+      });
+      if (snapshot) {
+        effectiveChat = { ...chat, gameState: snapshot };
+      }
+    }
+  }
+
+  let scanMessages = orderedMessages;
+  for (let index = orderedMessages.length - 1; index >= 0; index -= 1) {
+    const message = orderedMessages[index]!;
+    if (hiddenFromAi(message)) continue;
+    const role = readString(message.role).trim().toLowerCase();
+    if ((role === "assistant" || role === "narrator") && index > 0) {
+      scanMessages = orderedMessages.slice(0, index);
+    }
+    break;
+  }
+
+  const generationTriggers = [...(options.includeTestScanTrigger ? ["test_scan"] : []), mode || "roleplay", "chat"];
+
   const scan = await scanActiveLorebooks({
     storage,
-    chat,
+    chat: effectiveChat,
     characters,
     persona,
-    storedMessages: selectMessagesForLastGenerationScan(storedMessages),
-    request: {},
-    latestUserInput: "",
-    generationTriggers: activeInfoGenerationTriggers(chat, options),
+    storedMessages: scanMessages,
+    generationTriggers,
     embeddingSource: null,
+    ignoreTiming: true,
   });
-  const entries = scan.processedLore.includedEntries.map((entry) => {
-    const event = lorebookActivatedEntryForEvent(entry);
-    return {
-      id: event.id,
-      name: event.name,
-      content: event.content,
-      keys: event.matchedKeys,
-      lorebookId: event.lorebookId,
-      order: event.order,
-      constant: event.constant,
-    };
-  });
+
+  const entries = scan.processedLore.includedEntries.map(lorebookActivatedEntryForEvent);
+  const totalChars = entries.reduce((sum, entry) => sum + entry.content.length, 0);
+
   return {
     entries,
+    totalTokens: Math.ceil(totalChars / 4),
     budgetSkippedEntries: scan.budgetSkippedLorebookEntries,
-    totalTokens: Math.ceil(entries.reduce((sum, entry) => sum + entry.content.length, 0) / 4),
-    totalEntries: entries.length,
+    activationTrace: scan.activationTrace ?? { entries: [] },
     semanticStatus: scan.semanticStatus,
-    activationTrace: scan.activationTrace,
   };
 }

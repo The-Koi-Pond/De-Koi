@@ -1,8 +1,20 @@
-/** What an export packaged and what it could not represent, per character. */
-type ExportReport = {
-  included: Array<{ character: string; asset: string }>;
-  skipped: Array<{ character: string; asset: string; reason: string }>;
-};
+import { isRecord } from "../../engine/shared/value-readers";
+
+interface ExportReportIncludedItem {
+  character: string;
+  asset: string;
+}
+
+interface ExportReportSkippedItem {
+  character: string;
+  asset: string;
+  reason: string;
+}
+
+interface ExportReport {
+  included: ExportReportIncludedItem[];
+  skipped: ExportReportSkippedItem[];
+}
 
 export interface DownloadPayload {
   blob: Blob;
@@ -10,87 +22,117 @@ export interface DownloadPayload {
   report?: ExportReport;
 }
 
-function readText(value: unknown): string {
-  return typeof value === "string" ? value : "";
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
 }
 
 function normalizeExportReport(value: unknown): ExportReport | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as { included?: unknown; skipped?: unknown };
-  const rows = (items: unknown) =>
-    (Array.isArray(items) ? items : []).filter(
-      (item): item is Record<string, unknown> => !!item && typeof item === "object",
-    );
-  return {
-    included: rows(record.included).map((item) => ({
-      character: readText(item.character),
-      asset: readText(item.asset),
-    })),
-    skipped: rows(record.skipped).map((item) => ({
-      character: readText(item.character),
-      asset: readText(item.asset),
-      reason: readText(item.reason),
-    })),
-  };
-}
+  if (!isRecord(value)) return undefined;
+  const rawIncluded = Array.isArray(value.included) ? value.included : null;
+  const rawSkipped = Array.isArray(value.skipped) ? value.skipped : null;
+  if (!rawIncluded && !rawSkipped) return undefined;
 
-function jsonBlob(value: unknown, type = "application/json") {
-  return new Blob([JSON.stringify(value, null, 2)], { type });
-}
+  const included: ExportReportIncludedItem[] = [];
+  for (const item of rawIncluded ?? []) {
+    if (isRecord(item) && typeof item.character === "string" && typeof item.asset === "string") {
+      included.push({ character: item.character, asset: item.asset });
+    }
+  }
 
-function base64ToBlob(base64: string, contentType: string) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type: contentType });
+  const skipped: ExportReportSkippedItem[] = [];
+  for (const item of rawSkipped ?? []) {
+    if (
+      isRecord(item) &&
+      typeof item.character === "string" &&
+      typeof item.asset === "string" &&
+      typeof item.reason === "string"
+    ) {
+      skipped.push({ character: item.character, asset: item.asset, reason: item.reason });
+    }
+  }
+
+  return { included, skipped };
 }
 
 export function downloadPayloadFromApiValue(
   value: unknown,
   fallbackFilename: string,
-  fallbackType = "application/json",
+  fallbackContentType?: string,
 ): DownloadPayload {
-  if (value && typeof value === "object") {
-    const record = value as {
-      base64?: unknown;
-      data?: unknown;
-      body?: unknown;
-      contentType?: unknown;
-      mimeType?: unknown;
-      filename?: unknown;
-      report?: unknown;
-    };
-    const base64 =
-      typeof record.base64 === "string"
-        ? record.base64
-        : typeof record.data === "string"
-          ? record.data
-          : typeof record.body === "string"
-            ? record.body
-            : null;
-    if (base64) {
+  if (isRecord(value)) {
+    const filename = readNonEmptyString(value.filename) ?? fallbackFilename;
+    const contentType =
+      readNonEmptyString(value.contentType) ??
+      readNonEmptyString(value.mimeType) ??
+      readNonEmptyString(fallbackContentType);
+    const report = normalizeExportReport(value.report);
+    const reportField = report ? { report } : {};
+
+    if (typeof value.base64 === "string") {
       return {
-        blob: base64ToBlob(
-          base64,
-          typeof record.contentType === "string"
-            ? record.contentType
-            : typeof record.mimeType === "string"
-              ? record.mimeType
-              : fallbackType,
-        ),
-        filename: typeof record.filename === "string" && record.filename.trim() ? record.filename : fallbackFilename,
-        ...(normalizeExportReport(record.report) ? { report: normalizeExportReport(record.report) } : {}),
+        blob: new Blob([base64ToUint8Array(value.base64)], {
+          type: contentType ?? "application/octet-stream",
+        }),
+        filename,
+        ...reportField,
       };
     }
+
+    if (typeof value.body === "string") {
+      return {
+        blob: new Blob([value.body], { type: contentType ?? "text/plain;charset=utf-8" }),
+        filename,
+        ...reportField,
+      };
+    }
+
+    if (typeof value.data === "string") {
+      return {
+        blob: new Blob([value.data], { type: contentType ?? "text/plain;charset=utf-8" }),
+        filename,
+        ...reportField,
+      };
+    }
+
+    return {
+      blob: new Blob([JSON.stringify(value, null, 2)], { type: contentType ?? "application/json" }),
+      filename,
+      ...reportField,
+    };
   }
-  return { blob: jsonBlob(value, fallbackType), filename: fallbackFilename };
+
+  if (typeof value === "string") {
+    return {
+      blob: new Blob([value], { type: readNonEmptyString(fallbackContentType) ?? "text/plain;charset=utf-8" }),
+      filename: fallbackFilename,
+    };
+  }
+
+  return {
+    blob: new Blob([JSON.stringify(value ?? null, null, 2)], {
+      type: readNonEmptyString(fallbackContentType) ?? "application/json",
+    }),
+    filename: fallbackFilename,
+  };
 }
 
-export function triggerDownload({ blob, filename }: DownloadPayload) {
-  const url = URL.createObjectURL(blob);
+export function triggerDownload(payload: DownloadPayload): void {
+  const objectUrl = URL.createObjectURL(payload.blob);
   const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
+  anchor.href = objectUrl;
+  anchor.download = payload.filename;
+  document.body.appendChild(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
 }

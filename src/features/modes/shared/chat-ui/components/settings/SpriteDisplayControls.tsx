@@ -1,44 +1,45 @@
-import { Image } from "lucide-react";
 import { cn } from "../../../../../../shared/lib/utils";
 import { hasSpriteDisplayMode, type SpriteDisplayMode } from "../../../../../runtime/visuals/sprite-display-modes";
+
+const DISPLAY_MODE_OPTIONS: ReadonlyArray<{ mode: SpriteDisplayMode; label: string }> = [
+  { mode: "expressions", label: "Expressions" },
+  { mode: "full-body", label: "Full-body" },
+];
 
 export function SpriteDisplayModeToggle({
   modes,
   onToggle,
 }: {
-  modes: readonly SpriteDisplayMode[];
+  modes: SpriteDisplayMode[];
   onToggle: (mode: SpriteDisplayMode) => void;
 }) {
-  const options: Array<{ id: SpriteDisplayMode; label: string }> = [
-    { id: "expressions", label: "Expressions" },
-    { id: "full-body", label: "Full-body" },
-  ];
-
   return (
-    <div className="space-y-1.5 rounded-lg bg-[var(--background)]/75 px-3 py-2 ring-1 ring-[var(--border)]">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">Sprite Source</span>
-        <span className="text-[0.5625rem] text-[var(--muted-foreground)]">choose one or both</span>
-      </div>
-      <div className="grid grid-cols-2 overflow-hidden rounded-md ring-1 ring-[var(--border)]">
-        {options.map((option, index) => {
-          const active = hasSpriteDisplayMode(modes, option.id);
-          const isLastActive = active && modes.length === 1;
+    <div className="space-y-1">
+      <span className="block text-[0.625rem] text-[var(--muted-foreground)]">Sprite Types</span>
+      <div
+        role="group"
+        aria-label="Sprite display modes"
+        className="grid grid-cols-2 overflow-hidden rounded-md ring-1 ring-[var(--border)]"
+      >
+        {DISPLAY_MODE_OPTIONS.map((option, index) => {
+          const active = hasSpriteDisplayMode(modes, option.mode);
+          const lockedLastActive = active && modes.length <= 1;
           return (
             <button
-              key={option.id}
+              key={option.mode}
               type="button"
-              onClick={() => onToggle(option.id)}
-              disabled={isLastActive}
+              aria-pressed={active}
+              disabled={lockedLastActive}
+              onClick={() => {
+                if (!lockedLastActive) onToggle(option.mode);
+              }}
               className={cn(
-                "min-w-0 px-2.5 py-1.5 text-[0.625rem] font-medium transition-colors",
+                "px-2.5 py-1.5 text-[0.625rem] font-medium transition-colors disabled:cursor-not-allowed",
                 index > 0 && "border-l border-[var(--border)]",
                 active
                   ? "bg-[var(--primary)] text-[var(--primary-foreground)]"
-                  : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
-                isLastActive && "cursor-not-allowed",
+                  : "bg-[var(--background)] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
               )}
-              title={isLastActive ? "At least one sprite source must stay enabled" : `${option.label} sprites`}
             >
               {option.label}
             </button>
@@ -49,34 +50,29 @@ export function SpriteDisplayModeToggle({
   );
 }
 
-// ── Sprite toggle button (per character) ──
 export function SpriteToggleButton({
   active,
-  disabled,
+  disabled = false,
   onToggle,
 }: {
   active: boolean;
-  disabled: boolean;
+  disabled?: boolean;
   onToggle: () => void;
 }) {
   return (
     <button
       type="button"
-      onClick={onToggle}
+      aria-pressed={active}
       disabled={disabled}
+      onClick={onToggle}
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[0.625rem] font-medium transition-colors ring-1",
+        "shrink-0 rounded-md px-2 py-1 text-[0.625rem] font-medium ring-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40",
         active
-          ? "bg-[var(--primary)]/10 text-[var(--primary)] ring-[var(--primary)]/30 hover:bg-[var(--primary)]/15"
-          : "text-[var(--muted-foreground)] ring-[var(--border)] hover:bg-[var(--accent)]",
-        disabled && "opacity-30 cursor-not-allowed",
+          ? "bg-[var(--primary)] text-[var(--primary-foreground)] ring-[var(--primary)]"
+          : "bg-[var(--secondary)] text-[var(--foreground)] ring-[var(--border)] hover:bg-[var(--accent)]",
       )}
-      title={active ? "Disable sprite" : disabled ? "Max 3 sprites" : "Enable sprite"}
     >
-      <Image size="0.6875rem" />
-      <span>{active ? "Enabled" : "Enable"}</span>
+      {active ? "Enabled" : "Enable"}
     </button>
   );
 }
-
-// ── Schedule Editor ──

@@ -1,7 +1,7 @@
 import { Channel } from "@tauri-apps/api/core";
-import { invokeTauri } from "./tauri-client";
 import { ApiError } from "./api-errors";
 import { downloadPayloadFromApiValue, type DownloadPayload } from "./download-payload";
+import { fileToUploadPayload } from "./file-payload";
 import { invalidateRemoteManagedAssetObjectUrlsAfter, type RemoteManagedAssetKind } from "./local-file-api";
 import {
   readRemoteError,
@@ -9,18 +9,31 @@ import {
   remotePrivilegedHeaders,
   remoteRuntimeTarget,
   streamRemoteFormEvents,
-  type RuntimeTarget,
 } from "./remote-runtime";
+import { invokeTauri } from "./tauri-client";
 
 export type ProfileExportFormat = "native" | "compatible" | "zip";
 
-const PROFILE_EXPORT_FALLBACKS: Record<ProfileExportFormat, { filename: string; contentType: string }> = {
-  native: { filename: "de-koi-profile.json", contentType: "application/json" },
-  compatible: { filename: "de-koi-compatible-export.zip", contentType: "application/zip" },
-  zip: { filename: "de-koi-profile.zip", contentType: "application/zip" },
-};
+export interface ProfileImportProgressEvent {
+  type: string;
+  data?: unknown;
+}
 
-const PROFILE_IMPORT_MANAGED_ASSET_KINDS: RemoteManagedAssetKind[] = [
+export interface ManagedBackup {
+  name: string;
+  createdAt: string;
+}
+
+interface ProfileImportFileOptions {
+  previewFingerprint?: string;
+  onProgress?: (event: ProfileImportProgressEvent) => void;
+}
+
+interface ProfileImportUploadOptions {
+  onProgress?: (event: ProfileImportProgressEvent) => void;
+}
+
+const PROFILE_IMPORT_ASSET_KINDS: RemoteManagedAssetKind[] = [
   "avatar",
   "avatar-thumbnail",
   "background",
@@ -29,326 +42,214 @@ const PROFILE_IMPORT_MANAGED_ASSET_KINDS: RemoteManagedAssetKind[] = [
   "sprite",
 ];
 
-export type ProfileImportProgressEvent = { type: string; data: unknown };
-type ProfileImportProgressHandler = (event: ProfileImportProgressEvent) => void;
-type ProfileImportFileOptions = {
-  previewFingerprint?: string | null;
-  onProgress?: ProfileImportProgressHandler;
-};
-type ProfileImportUploadOptions = {
-  onProgress?: ProfileImportProgressHandler;
-};
-type RawProfileImportEvent = { type?: unknown; data?: unknown; text?: unknown; [key: string]: unknown };
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error ?? new Error("Could not read profile file"));
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      resolve(result.split(",", 2)[1] ?? result);
-    };
-    reader.readAsDataURL(file);
-  });
+function fallbackProfileExportFilename(format: ProfileExportFormat): string {
+  if (format === "compatible") return "de-koi-compatible-export.zip";
+  if (format === "zip") return "de-koi-profile.zip";
+  return "de-koi-profile.json";
 }
 
-function profileExportUrl(target: RuntimeTarget, format: ProfileExportFormat) {
-  const params = new URLSearchParams({ format });
-  return `${target.baseUrl}/api/profile/export?${params.toString()}`;
-}
-
-function filenameFromContentDisposition(value: string | null, fallback: string) {
-  if (!value) return fallback;
-  const encoded = value.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  if (encoded) {
+function filenameFromContentDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
     try {
-      const decoded = decodeURIComponent(encoded.trim().replace(/^"|"$/g, ""));
+      const decoded = decodeURIComponent(utf8Match[1].trim());
       if (decoded) return decoded;
     } catch {
-      // Fall back to plain filename parsing below.
+      // Fall through to standard filename parsing.
     }
   }
-  const plain = value.match(/filename="?([^";]+)"?/i)?.[1]?.trim();
-  return plain || fallback;
+  const plainMatch = header.match(/filename\s*=\s*"?([^";]+)"?/i);
+  const name = plainMatch?.[1]?.trim();
+  return name || fallback;
 }
 
-async function exportRemoteProfile(target: RuntimeTarget, format: ProfileExportFormat): Promise<DownloadPayload> {
-  const fallback = PROFILE_EXPORT_FALLBACKS[format];
-  const response = await fetch(
-    profileExportUrl(target, format),
-    remoteFetchInit({
-      method: "GET",
-      headers: remotePrivilegedHeaders(target, { accept: fallback.contentType }),
-    }),
-  );
-  if (!response.ok) throw await readRemoteError(response);
+function assertLocalProfilePathSupported(): void {
+  if (remoteRuntimeTarget()) {
+    throw new ApiError("Importing from a local file path is only available in the desktop app.", 400, {
+      code: "remote_local_path_unsupported",
+    });
+  }
+}
+
+function normalizeProgressEvent(event: unknown): ProfileImportProgressEvent | null {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return null;
+  const record = event as { type?: unknown; data?: unknown };
+  if (typeof record.type !== "string" || !record.type) return null;
   return {
-    blob: await response.blob(),
-    filename: filenameFromContentDisposition(response.headers.get("content-disposition"), fallback.filename),
+    type: record.type,
+    ...(record.data !== undefined ? { data: record.data } : {}),
   };
 }
 
-async function exportProfile(format: ProfileExportFormat = "native"): Promise<DownloadPayload> {
-  const target = remoteRuntimeTarget();
-  if (target) return exportRemoteProfile(target, format);
-  const value = await invokeTauri("profile_export", { format });
-  const fallback = PROFILE_EXPORT_FALLBACKS[format];
-  return downloadPayloadFromApiValue(value, fallback.filename, fallback.contentType);
-}
-
-async function importProfile<T>(envelope: unknown): Promise<T> {
-  return invalidateRemoteManagedAssetObjectUrlsAfter(
-    invokeTauri<T>("profile_import", { envelope }, { timeoutMs: null }),
-    PROFILE_IMPORT_MANAGED_ASSET_KINDS,
-  );
-}
-
-async function importProfileFile<T>(path: string, options?: ProfileImportFileOptions): Promise<T> {
-  return importProfileFileWithProgress<T>(path, options, options?.onProgress);
-}
-
-function normalizeProfileImportEvent(event: RawProfileImportEvent): ProfileImportProgressEvent {
-  const type = typeof event.type === "string" ? event.type : "message";
-  return { type, data: "data" in event ? event.data : "text" in event ? event.text : event };
-}
-
-function isProfileImportEventRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function profileImportEventError(event: ProfileImportProgressEvent): ApiError {
-  const record = isProfileImportEventRecord(event.data) ? event.data : {};
-  const originalError = isProfileImportEventRecord(record.error) ? record.error : undefined;
-  const code =
-    typeof record.code === "string"
-      ? record.code
-      : typeof originalError?.code === "string"
-        ? originalError.code
-        : undefined;
-  const message =
-    typeof record.message === "string"
-      ? record.message
-      : typeof record.error === "string"
-        ? record.error
-        : typeof originalError?.message === "string"
-          ? originalError.message
-          : "Profile import failed";
-  return new ApiError(message, 500, {
-    ...(code ? { code } : {}),
-    event,
-    ...(originalError ? { originalError } : {}),
-  });
-}
-
-async function runTauriProfileFileImportWithProgress<T>(
+async function importProfileFileWithProgress<T = unknown>(
   path: string,
-  options: ProfileImportFileOptions | undefined,
-  onProgress?: ProfileImportProgressHandler,
+  onProgress?: (event: ProfileImportProgressEvent) => void,
+  previewFingerprint?: string,
 ): Promise<T> {
-  const queue: RawProfileImportEvent[] = [];
-  let completed = false;
-  let failure: unknown = null;
-  let streamedFailure: ApiError | null = null;
-  let wake: (() => void) | null = null;
-  let doneData: T | null = null;
-  let hasDone = false;
-  const notify = () => {
-    wake?.();
-    wake = null;
-  };
-  const onEvent = new Channel<RawProfileImportEvent>((event) => {
-    queue.push(event);
-    if (event.type === "done" || event.type === "error") completed = true;
-    notify();
+  assertLocalProfilePathSupported();
+  const channel = new Channel<unknown>((event) => {
+    const normalized = normalizeProgressEvent(event);
+    if (normalized) onProgress?.(normalized);
   });
-  const command = invokeTauri<T>("profile_import_file_events", {
-    path,
-    previewFingerprint: options?.previewFingerprint ?? null,
-    onEvent,
-  }).then(
-    (value) => {
-      if (!hasDone && !failure) {
-        doneData = value;
-        hasDone = true;
-      }
-      completed = true;
-      notify();
-    },
-    (error) => {
-      if (!failure) failure = error;
-      completed = true;
-      notify();
-    },
-  );
-
-  while (!completed || queue.length > 0) {
-    if (queue.length === 0) {
-      if (failure) break;
-      await new Promise<void>((resolve) => {
-        wake = resolve;
-      });
-      continue;
-    }
-    const event = normalizeProfileImportEvent(queue.shift()!);
-    if (event.type === "progress") {
-      onProgress?.(event);
-      continue;
-    }
-    if (event.type === "done") {
-      doneData = event.data as T;
-      hasDone = true;
-      completed = true;
-      continue;
-    }
-    if (event.type === "error") {
-      streamedFailure = profileImportEventError(event);
-      completed = true;
-    }
-  }
-  await command;
-  if (failure) throw failure;
-  if (streamedFailure) throw streamedFailure;
-  if (!hasDone) throw new ApiError("Profile import stream ended before completion", 500);
-  return doneData as T;
-}
-
-async function importProfileFileWithProgress<T>(
-  path: string,
-  options?: ProfileImportFileOptions,
-  onProgress?: ProfileImportProgressHandler,
-): Promise<T> {
-  const progressHandler = onProgress ?? options?.onProgress;
-  if (remoteRuntimeTarget()) {
-    throw new ApiError(
-      "Profile import from a local file path is not available while Remote Runtime is configured.",
-      400,
-      { code: "remote_local_path_unsupported" },
-    );
-  }
   return invalidateRemoteManagedAssetObjectUrlsAfter(
-    runTauriProfileFileImportWithProgress<T>(path, options, progressHandler),
-    PROFILE_IMPORT_MANAGED_ASSET_KINDS,
+    invokeTauri<T>(
+      "profile_import_file_events",
+      {
+        path,
+        ...(previewFingerprint !== undefined ? { previewFingerprint } : {}),
+        onEvent: channel,
+      },
+      { timeoutMs: null },
+    ),
+    PROFILE_IMPORT_ASSET_KINDS,
   );
 }
 
-async function previewProfileFile<T>(path: string): Promise<T> {
-  if (remoteRuntimeTarget()) {
-    throw new ApiError(
-      "Profile preview from a local file path is not available while Remote Runtime is configured.",
-      400,
-      { code: "remote_local_path_unsupported" },
-    );
-  }
-  return invokeTauri<T>("profile_import_preview_file", { path });
-}
-
-async function previewRemoteProfileUpload<T>(target: RuntimeTarget, file: File): Promise<T> {
-  const form = new FormData();
-  form.append("file", file, file.name);
-  const response = await fetch(
-    `${target.baseUrl}/api/profile/import/preview`,
-    remoteFetchInit({
-      method: "POST",
-      headers: remotePrivilegedHeaders(target, { accept: "application/json" }),
-      body: form,
-    }),
-  );
-  if (!response.ok) throw await readRemoteError(response);
-  return (await response.json()) as T;
-}
-
-async function previewProfileUpload<T>(file: File): Promise<T> {
-  const target = remoteRuntimeTarget();
-  return target
-    ? previewRemoteProfileUpload<T>(target, file)
-    : invokeTauri<T>("profile_import_preview_upload", {
-        filename: file.name,
-        base64: await readFileAsBase64(file),
-      });
-}
-
-async function importRemoteProfileUploadWithProgress<T>(
+async function importProfileUploadWithProgress<T = unknown>(
   file: File,
-  onProgress?: ProfileImportProgressHandler,
+  onProgress?: (event: ProfileImportProgressEvent) => void,
 ): Promise<T> {
-  const form = new FormData();
-  form.append("file", file, file.name);
-  let doneData: T | null = null;
-  let hasDone = false;
-  for await (const event of streamRemoteFormEvents("/api/profile/import/events", form, { privileged: true })) {
-    if (event.type === "progress") {
-      onProgress?.(event);
-      continue;
-    }
-    if (event.type === "done") {
-      doneData = event.data as T;
-      hasDone = true;
-    }
-  }
-  if (!hasDone) throw new ApiError("Profile import stream ended before completion", 500);
-  return doneData as T;
-}
-
-async function importProfileUpload<T>(file: File, options?: ProfileImportUploadOptions): Promise<T> {
-  return importProfileUploadWithProgress<T>(file, options?.onProgress);
-}
-
-async function importProfileUploadWithProgress<T>(file: File, onProgress?: ProfileImportProgressHandler): Promise<T> {
   const target = remoteRuntimeTarget();
-  if (!target) {
-    // Embedded upload buffers through FileReader before Rust receives the file,
-    // so this compatibility path cannot emit real import progress. The local
-    // UI uses file-path import for progress.
+  if (target) {
+    const form = new FormData();
+    form.append("file", file, file.name);
     return invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<T>("profile_import_upload", {
-        filename: file.name,
-        base64: await readFileAsBase64(file),
-      }),
-      PROFILE_IMPORT_MANAGED_ASSET_KINDS,
+      (async () => {
+        let doneData: T | undefined;
+        for await (const raw of streamRemoteFormEvents("/api/profile/import/events", form, { privileged: true })) {
+          const event = normalizeProgressEvent(raw);
+          if (!event) continue;
+          onProgress?.(event);
+          if (event.type === "done") {
+            doneData = event.data as T;
+          }
+        }
+        if (doneData === undefined) {
+          throw new ApiError("Profile import finished without a final result.", 500);
+        }
+        return doneData;
+      })(),
+      PROFILE_IMPORT_ASSET_KINDS,
     );
   }
+
+  const uploaded = await fileToUploadPayload(file);
   return invalidateRemoteManagedAssetObjectUrlsAfter(
-    importRemoteProfileUploadWithProgress<T>(file, onProgress),
-    PROFILE_IMPORT_MANAGED_ASSET_KINDS,
+    invokeTauri<T>("profile_import_upload", { filename: uploaded.name, base64: uploaded.base64 }, { timeoutMs: null }),
+    PROFILE_IMPORT_ASSET_KINDS,
   );
-}
-
-export type ManagedBackup = {
-  name: string;
-  createdAt: string;
-};
-
-async function createBackup(): Promise<{ success: boolean; backupName: string }> {
-  return invokeTauri("backup_create", undefined, { timeoutMs: null });
-}
-
-async function listBackups(): Promise<ManagedBackup[]> {
-  return invokeTauri("backup_list");
-}
-
-async function deleteBackup(name: string): Promise<{ success: boolean; deleted: boolean }> {
-  return invokeTauri("backup_delete", { name });
-}
-
-async function downloadBackup(name?: string): Promise<DownloadPayload> {
-  const value = await invokeTauri("backup_download", name ? { name } : undefined, { timeoutMs: null });
-  return downloadPayloadFromApiValue(value, "de-koi-backup.zip", "application/zip");
 }
 
 export const profileApi = {
-  exportProfile,
-  importProfile,
-  previewProfileFile,
-  previewProfileUpload,
-  importProfileFile,
+  exportProfile: async (format: ProfileExportFormat = "native"): Promise<DownloadPayload> => {
+    const fallbackFilename = fallbackProfileExportFilename(format);
+    const target = remoteRuntimeTarget();
+    if (target) {
+      const response = await fetch(
+        `${target.baseUrl}/api/profile/export?format=${encodeURIComponent(format)}`,
+        remoteFetchInit({
+          method: "GET",
+          headers: remotePrivilegedHeaders(target),
+        }),
+      );
+      if (!response.ok) {
+        throw await readRemoteError(response);
+      }
+      const filename = filenameFromContentDisposition(response.headers.get("content-disposition"), fallbackFilename);
+      const blob = await response.blob();
+      return { blob, filename };
+    }
+
+    const value = await invokeTauri<unknown>("profile_export", { format });
+    return downloadPayloadFromApiValue(value, fallbackFilename);
+  },
+
+  importProfile: <T = unknown>(envelope: unknown): Promise<T> =>
+    invalidateRemoteManagedAssetObjectUrlsAfter(
+      invokeTauri<T>("profile_import", { envelope }, { timeoutMs: null }),
+      PROFILE_IMPORT_ASSET_KINDS,
+    ),
+
+  previewProfileFile: <T = unknown>(path: string): Promise<T> => {
+    assertLocalProfilePathSupported();
+    return invokeTauri<T>("profile_import_preview_file", { path }, { timeoutMs: null });
+  },
+
   importProfileFileWithProgress,
-  importProfileUpload,
+
+  importProfileFile: <T = unknown>(path: string, options?: ProfileImportFileOptions): Promise<T> =>
+    importProfileFileWithProgress<T>(path, options?.onProgress, options?.previewFingerprint),
+
+  previewProfileUpload: async <T = unknown>(file: File): Promise<T> => {
+    const target = remoteRuntimeTarget();
+    if (target) {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await fetch(
+        `${target.baseUrl}/api/profile/import/preview`,
+        remoteFetchInit({
+          method: "POST",
+          headers: remotePrivilegedHeaders(target),
+          body: form,
+        }),
+      );
+      if (!response.ok) {
+        throw await readRemoteError(response);
+      }
+      return (await response.json()) as T;
+    }
+
+    const uploaded = await fileToUploadPayload(file);
+    return invokeTauri<T>(
+      "profile_import_preview_upload",
+      { filename: uploaded.name, base64: uploaded.base64 },
+      { timeoutMs: null },
+    );
+  },
+
   importProfileUploadWithProgress,
+
+  importProfileUpload: <T = unknown>(file: File, options?: ProfileImportUploadOptions): Promise<T> => {
+    if (options?.onProgress) {
+      return importProfileUploadWithProgress<T>(file, options.onProgress);
+    }
+    const target = remoteRuntimeTarget();
+    if (target) {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      return invalidateRemoteManagedAssetObjectUrlsAfter(
+        (async () => {
+          const response = await fetch(
+            `${target.baseUrl}/api/profile/import`,
+            remoteFetchInit({
+              method: "POST",
+              headers: remotePrivilegedHeaders(target),
+              body: form,
+            }),
+          );
+          if (!response.ok) {
+            throw await readRemoteError(response);
+          }
+          return (await response.json()) as T;
+        })(),
+        PROFILE_IMPORT_ASSET_KINDS,
+      );
+    }
+    return importProfileUploadWithProgress<T>(file);
+  },
 };
 
 export const backupApi = {
-  createBackup,
-  listBackups,
-  deleteBackup,
-  downloadBackup,
+  createBackup: () =>
+    invokeTauri<{ success: boolean; backupName: string }>("backup_create", undefined, { timeoutMs: null }),
+
+  listBackups: () => invokeTauri<ManagedBackup[]>("backup_list"),
+
+  deleteBackup: (name: string) => invokeTauri<{ success: boolean; deleted: boolean }>("backup_delete", { name }),
+
+  downloadBackup: async (name?: string): Promise<DownloadPayload> => {
+    const value = await invokeTauri<unknown>("backup_download", name ? { name } : undefined, { timeoutMs: null });
+    return downloadPayloadFromApiValue(value, "de-koi-backup.zip");
+  },
 };

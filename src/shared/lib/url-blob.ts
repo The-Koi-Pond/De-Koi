@@ -1,60 +1,66 @@
 import { bytesToBase64 } from "../api/file-payload";
 import { urlBinaryApi } from "../api/url-binary-api";
 
-function base64ToBytes(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
+interface LoadUrlBlobOptions {
+  errorMessage?: string;
+  fallbackMimeType?: string;
+}
+
+function decodeDataUrlToBlob(dataUrl: string, fallbackMimeType: string): Blob {
+  const commaIndex = dataUrl.indexOf(",");
+  if (commaIndex === -1) {
+    throw new Error("Invalid data URL");
   }
-  return bytes;
-}
 
-function bytesToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
-}
+  const header = dataUrl.slice(0, commaIndex);
+  const payload = dataUrl.slice(commaIndex + 1);
+  const mimeMatch = /^data:([^;,]+)/i.exec(header);
+  const mimeType = mimeMatch?.[1]?.trim() || fallbackMimeType;
 
-function dataUrlToBlob(url: string, fallbackMimeType = "application/octet-stream"): Blob {
-  const [header, data = ""] = url.split(",", 2);
-  const mimeType = header.match(/^data:([^;]+)/)?.[1] ?? fallbackMimeType;
-  return new Blob([bytesToArrayBuffer(base64ToBytes(data))], { type: mimeType });
-}
-
-async function loadRemoteBlob(url: string, fallbackMimeType: string): Promise<Blob> {
-  return urlBinaryApi.load(url, fallbackMimeType);
-}
-
-export async function loadUrlBlob(
-  url: string,
-  options: { init?: RequestInit; errorMessage?: string } = {},
-): Promise<Blob> {
-  if (options.init?.method && options.init.method.toUpperCase() !== "GET") {
-    throw new Error(options.errorMessage ?? "Only GET binary loading is supported.");
+  if (/;base64$/i.test(header)) {
+    const binary = atob(payload.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType });
   }
-  if (url.startsWith("data:")) return dataUrlToBlob(url);
+
+  return new Blob([decodeURIComponent(payload)], { type: mimeType });
+}
+
+export async function loadUrlBlob(url: string, options: LoadUrlBlobOptions = {}): Promise<Blob> {
+  const fallbackMimeType = options.fallbackMimeType ?? "application/octet-stream";
   try {
-    return await loadRemoteBlob(url, "application/octet-stream");
+    if (url.startsWith("data:")) {
+      return decodeDataUrlToBlob(url, fallbackMimeType);
+    }
+    return await urlBinaryApi.load(url, fallbackMimeType);
   } catch (error) {
-    throw new Error(options.errorMessage ?? (error instanceof Error ? error.message : `Failed to load ${url}`));
+    if (options.errorMessage) {
+      throw new Error(options.errorMessage, { cause: error });
+    }
+    throw error;
   }
 }
 
-// Encodes from the blob's bytes instead of FileReader, which Node (the hosted runner) does not have.
-export async function blobToDataUrl(blob: Blob, errorMessage = "Failed to convert file."): Promise<string> {
-  let bytes: Uint8Array;
+export async function blobToDataUrl(blob: Blob, errorMessage = "Failed to read file"): Promise<string> {
   try {
-    bytes = new Uint8Array(await blob.arrayBuffer());
+    const buffer = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const mimeType = blob.type || "application/octet-stream";
+    return `data:${mimeType};base64,${bytesToBase64(bytes)}`;
   } catch (error) {
     throw new Error(errorMessage, { cause: error });
   }
-  return `data:${blob.type || "application/octet-stream"};base64,${bytesToBase64(bytes)}`;
 }
 
-export async function urlToDataUrl(url: string, errorMessage = "Failed to read file."): Promise<string> {
-  if (url.startsWith("data:")) return url;
-  return blobToDataUrl(await loadUrlBlob(url, { errorMessage }), errorMessage);
+export async function urlToDataUrl(url: string, errorMessage?: string): Promise<string> {
+  if (url.startsWith("data:")) {
+    return url;
+  }
+  const blob = await loadUrlBlob(url, errorMessage ? { errorMessage } : undefined);
+  return blobToDataUrl(blob, errorMessage);
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -62,8 +68,12 @@ export function downloadBlob(blob: Blob, filename: string): void {
   const anchor = document.createElement("a");
   anchor.href = objectUrl;
   anchor.download = filename;
+  anchor.style.display = "none";
   document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(objectUrl);
+  try {
+    anchor.click();
+  } finally {
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(objectUrl);
+  }
 }

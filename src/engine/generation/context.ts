@@ -1,99 +1,135 @@
-import type { ChatMessageListOptions, ChatTranscriptPort, StorageGateway } from "../capabilities/storage";
+import type {
+  ChatMessageListOptions,
+  ChatMessageReadOptions,
+  ChatTranscriptPort,
+  StorageGateway,
+} from "../capabilities/storage";
+import { withFanficCommentReplyBudget } from "../modes/fanfic/comment-thread";
 import { generationParameterSources, mergeStoredGenerationParameters } from "./generate-route-utils";
 import { loadConnectionRow } from "./helper-connection";
 import { boolish, isRecord, readString, type JsonRecord } from "./runtime-records";
-import { withFanficCommentReplyBudget } from "../modes/fanfic/comment-thread";
 
 const GENERATION_MESSAGE_FIELDS = [
   "id",
   "chatId",
   "role",
-  "content",
   "characterId",
-  "name",
-  "displayName",
-  "characterName",
+  "content",
   "activeSwipeIndex",
   "swipeCount",
-  "images",
-  "extra",
+  "swipes",
+  "rowid",
   "createdAt",
+  "extra",
 ];
 
 const GENERATION_MESSAGE_EXTRA_FIELDS = [
   "hiddenFromAI",
   "hiddenFromAi",
+  "hiddenFromUser",
+  "contextInjections",
+  "isConversationStart",
+  "attachments",
+  "mentionedCharacterNames",
+  "generationReplay",
+  "generationInfo",
   "thinking",
   "reasoning",
   "reasoning_content",
   "providerMetadata",
   "provider_metadata",
+  "personaSnapshot",
+  "spriteExpressions",
+  "cyoaChoices",
+  "chatSummaryFingerprint",
+  "reactions",
   "answersUserVersion",
   "fanficExtra",
-  "personaSnapshot",
-  "attachments",
-  "contextInjections",
-  "cyoaChoices",
-  "spriteExpressions",
-  "isConversationStart",
+  "fanficVersion",
+  "fanficPolish",
+  "sceneChatId",
   "postReplyAgents",
-  "reactions",
+  "characterWebResearchRequest",
+  "characterWebResearchSources",
+  "generationInterrupted",
+  "memoryCapture",
+  "roleplayQualityCorrection",
 ];
 
-function uniqueStrings(values: readonly string[]): string[] {
-  return Array.from(new Set(values.filter((value) => value.trim().length > 0)));
-}
-
-function withGenerationMessageProjection(options?: ChatMessageListOptions): ChatMessageListOptions {
-  const fieldSelections = options?.fieldSelections ?? {};
-  const extraFields = fieldSelections.extra ?? [];
+function mergeMessageReadOptions(options?: ChatMessageReadOptions): ChatMessageReadOptions {
+  const fields = options?.fields
+    ? Array.from(new Set([...GENERATION_MESSAGE_FIELDS, ...options.fields]))
+    : [...GENERATION_MESSAGE_FIELDS];
+  const callerExtra = options?.fieldSelections?.extra;
+  const extra = callerExtra
+    ? Array.from(new Set([...GENERATION_MESSAGE_EXTRA_FIELDS, ...callerExtra]))
+    : [...GENERATION_MESSAGE_EXTRA_FIELDS];
   return {
     ...options,
-    fields: uniqueStrings([...(options?.fields ?? []), ...GENERATION_MESSAGE_FIELDS]),
+    fields,
     fieldSelections: {
-      ...fieldSelections,
-      extra: uniqueStrings([...extraFields, ...GENERATION_MESSAGE_EXTRA_FIELDS]),
+      ...options?.fieldSelections,
+      extra,
     },
   };
 }
 
+function mergeMessageListOptions(options?: ChatMessageListOptions): ChatMessageListOptions {
+  return {
+    ...options,
+    ...mergeMessageReadOptions(options),
+  };
+}
+
+async function resolveRandomPoolConnection(storage: StorageGateway, random: () => number): Promise<JsonRecord> {
+  const connections = (await storage.list<JsonRecord>("connections")).filter(isRecord);
+  const pool = connections.filter(
+    (connection) => boolish(connection.enabled, true) && boolish(connection.useForRandom, false),
+  );
+  if (pool.length === 0) {
+    throw new Error("No connections are marked for the random pool");
+  }
+  const index = Math.min(pool.length - 1, Math.max(0, Math.floor(random() * pool.length)));
+  return pool[index]!;
+}
+
 export function requireRecord(value: unknown, label: string): JsonRecord {
-  if (isRecord(value)) return value;
-  throw new Error(`${label} was not found`);
+  if (!isRecord(value)) {
+    throw new Error(`${label} was not found`);
+  }
+  return value;
 }
 
 export async function resolveGenerationConnection(
   storage: StorageGateway,
   chat: JsonRecord,
-  input: { connectionId?: string | null },
-  options: { random?: () => number } = {},
+  input: { connectionId?: string | null } | Record<string, unknown>,
+  { random = Math.random }: { random?: () => number } = {},
 ): Promise<JsonRecord> {
-  async function enabledConnections(): Promise<JsonRecord[]> {
-    return (await storage.list<JsonRecord>("connections")).filter(
-      (connection) => readString(connection.id).trim() && boolish(connection.enabled, true),
-    );
+  const requestedConnectionId = readString(input.connectionId).trim();
+  if (requestedConnectionId === "random") {
+    return resolveRandomPoolConnection(storage, random);
+  }
+  if (requestedConnectionId) {
+    return requireRecord(await loadConnectionRow(storage, requestedConnectionId), "Connection");
   }
 
-  async function randomConnection(): Promise<JsonRecord> {
-    const pool = (await enabledConnections()).filter((connection) => boolish(connection.useForRandom, false));
-    const selected = pool[Math.floor((options.random ?? Math.random)() * pool.length)];
-    if (!selected) throw new Error("No connections are marked for the random pool");
-    return selected;
+  const chatConnectionId = readString(chat.connectionId).trim();
+  if (chatConnectionId === "random") {
+    return resolveRandomPoolConnection(storage, random);
+  }
+  if (chatConnectionId) {
+    return requireRecord(await loadConnectionRow(storage, chatConnectionId), "Chat connection");
   }
 
-  const requested = readString(input.connectionId).trim();
-  if (requested === "random") return randomConnection();
-  if (requested) return requireRecord(await loadConnectionRow(storage, requested), "Connection");
-
-  const chatConnection = readString(chat.connectionId).trim();
-  if (chatConnection === "random") return randomConnection();
-  if (chatConnection) return requireRecord(await loadConnectionRow(storage, chatConnection), "Chat connection");
-
-  const connections = await enabledConnections();
-  const selected =
+  const connections = (await storage.list<JsonRecord>("connections"))
+    .filter(isRecord)
+    .filter((connection) => boolish(connection.enabled, true));
+  const preferred =
     connections.find((connection) => boolish(connection.isDefault, false) || boolish(connection.default, false)) ??
-    connections[0];
-  return requireRecord(selected, "API connection");
+    connections[0] ??
+    null;
+  return requireRecord(preferred, "API connection");
 }
 
 export async function loadChatMessages(
@@ -101,25 +137,30 @@ export async function loadChatMessages(
   chatId: string,
   options?: ChatMessageListOptions,
 ): Promise<JsonRecord[]> {
-  const messages = await storage.listChatMessages<unknown>(chatId, withGenerationMessageProjection(options));
-  return Array.isArray(messages) ? messages.filter(isRecord) : [];
+  return storage.listChatMessages<JsonRecord>(chatId, mergeMessageListOptions(options));
 }
 
-export async function loadChatMessage(storage: ChatTranscriptPort, messageId: string): Promise<JsonRecord | null> {
-  const message = await storage.getChatMessage<unknown>(messageId, withGenerationMessageProjection());
-  return isRecord(message) ? message : null;
+export async function loadChatMessage(
+  storage: ChatTranscriptPort,
+  messageId: string,
+  options?: ChatMessageReadOptions,
+): Promise<JsonRecord | null> {
+  return storage.getChatMessage<JsonRecord>(messageId, mergeMessageReadOptions(options));
 }
 
 export function llmParameters(
-  connection: JsonRecord,
-  input: {
-    parameters?: Record<string, unknown> | null;
-    generationProfileMode?: "structured" | "agent";
-  },
+  connection: JsonRecord | null | undefined,
+  input: Record<string, unknown> | null | undefined,
   chat?: JsonRecord | null,
   promptPresetParameters?: unknown,
 ): Record<string, unknown> {
-  const sources = generationParameterSources(connection, input, chat, promptPresetParameters);
-  const merged = mergeStoredGenerationParameters(...sources) ?? {};
-  return input.generationProfileMode ? merged : withFanficCommentReplyBudget(merged, chat);
+  const merged: Record<string, unknown> = {
+    ...(mergeStoredGenerationParameters(
+      ...generationParameterSources(connection, input, chat, promptPresetParameters),
+    ) ?? {}),
+  };
+  if (!readString(input?.generationProfileMode).trim()) {
+    return withFanficCommentReplyBudget(merged, chat);
+  }
+  return merged;
 }

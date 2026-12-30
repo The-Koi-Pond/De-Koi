@@ -2,9 +2,10 @@ export function getFiniteNumberInputValue(
   value: number,
   fallback: number,
   options: { min?: number; max?: number } = {},
-) {
-  const finiteFallback = Number.isFinite(fallback) ? fallback : (options.min ?? 0);
-  const finiteValue = Number.isFinite(value) ? value : finiteFallback;
-  const minBounded = options.min === undefined ? finiteValue : Math.max(options.min, finiteValue);
-  return options.max === undefined ? minBounded : Math.min(options.max, minBounded);
+): number {
+  if (!Number.isFinite(value)) return fallback;
+  let next = value;
+  if (options.min !== undefined) next = Math.max(options.min, next);
+  if (options.max !== undefined) next = Math.min(options.max, next);
+  return next;
 }

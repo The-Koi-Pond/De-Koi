@@ -1,203 +1,169 @@
-import type { SelectiveLogic } from "../../contracts/types/lorebook.js";
-import { isPatternSafe } from "./regex-safety.js";
-
-/** Pluggable executor for compiled regex test calls. Runtime-specific callers can add extra guards. */
-type RegexExecutor = (regex: RegExp, text: string) => boolean;
-type AsyncRegexExecutor = (regex: RegExp, text: string) => boolean | Promise<boolean>;
-
-const defaultRegexExecutor: RegexExecutor = (regex, text) => regex.test(text);
+import { isPatternSafe } from "./regex-safety";
 
 export interface KeywordMatchOptions {
   useRegex: boolean;
   matchWholeWords: boolean;
   caseSensitive: boolean;
-  /** Optional override for executing user-supplied regex patterns. Only applied
-   *  to the `useRegex` path; the matchWholeWords branch builds its regex from
-   *  escaped-literal text and skips the executor. */
-  regexExecutor?: RegexExecutor;
 }
 
-type KeywordMatchBaseOptions = Pick<KeywordMatchOptions, "caseSensitive">;
-type KeywordMatcherOptions = Pick<KeywordMatchOptions, "useRegex" | "matchWholeWords" | "caseSensitive">;
 export interface PreparedKeywordMatchOptions {
-  regexExecutor?: AsyncRegexExecutor;
+  regexExecutor?: (regex: RegExp, text: string) => boolean | Promise<boolean>;
 }
 
-type PreparedKeyword = {
-  keyword: string;
-  test(text: string, options?: PreparedKeywordMatchOptions): Promise<boolean>;
-};
+interface PreparedKeywordEntry {
+  key: string;
+  regex: RegExp | null;
+  literal: string | null;
+  caseSensitive: boolean;
+}
 
 export interface PreparedKeywordMatcher {
-  keywords: string[];
-  options: KeywordMatcherOptions;
-  matchers: PreparedKeyword[];
+  entries: PreparedKeywordEntry[];
+  needsLowerText: boolean;
 }
 
-function literalMatch(keyword: string, text: string, options: KeywordMatchBaseOptions): boolean {
-  const needle = options.caseSensitive ? keyword : keyword.toLowerCase();
-  const haystack = options.caseSensitive ? text : text.toLowerCase();
-  return haystack.includes(needle);
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function literalPreparedKeyword(keyword: string, options: KeywordMatchBaseOptions): PreparedKeyword {
-  const needle = options.caseSensitive ? keyword : keyword.toLowerCase();
-  return {
-    keyword,
-    async test(text) {
-      const haystack = options.caseSensitive ? text : text.toLowerCase();
-      return haystack.includes(needle);
-    },
-  };
-}
-
-function regexPreparedKeyword(
-  keyword: string,
-  regex: RegExp,
-  fallback: PreparedKeyword,
-  useExecutor: boolean,
-): PreparedKeyword {
-  return {
-    keyword,
-    async test(text, options = {}) {
-      try {
-        regex.lastIndex = 0;
-        const matched = useExecutor
-          ? await (options.regexExecutor ?? defaultRegexExecutor)(regex, text)
-          : regex.test(text);
-        regex.lastIndex = 0;
-        return matched;
-      } catch {
-        regex.lastIndex = 0;
-        return fallback.test(text, options);
-      }
-    },
-  };
-}
-
-function prepareKeyword(keyword: string, options: KeywordMatcherOptions): PreparedKeyword {
-  const fallback = literalPreparedKeyword(keyword, options);
-  if (!keyword) {
+function compileLiteralEntry(key: string, options: KeywordMatchOptions): PreparedKeywordEntry {
+  if (options.matchWholeWords) {
+    const escaped = escapeRegExpLiteral(key);
     return {
-      keyword,
-      async test() {
-        return false;
-      },
+      key,
+      regex: new RegExp(`\\b${escaped}\\b`, options.caseSensitive ? "" : "i"),
+      literal: null,
+      caseSensitive: options.caseSensitive,
     };
   }
-
-  try {
-    if (options.useRegex) {
-      if (!isPatternSafe(keyword)) return fallback;
-      const flags = options.caseSensitive ? "g" : "gi";
-      return regexPreparedKeyword(keyword, new RegExp(keyword, flags), fallback, true);
-    }
-
-    if (options.matchWholeWords) {
-      const needle = options.caseSensitive ? keyword : keyword.toLowerCase();
-      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const flags = options.caseSensitive ? "g" : "gi";
-      return regexPreparedKeyword(keyword, new RegExp(`\\b${escaped}\\b`, flags), fallback, false);
-    }
-
-    return fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-export function prepareKeywordMatcher(keywords: string[], options: KeywordMatcherOptions): PreparedKeywordMatcher {
   return {
-    keywords: [...keywords],
-    options,
-    matchers: keywords.map((keyword) => prepareKeyword(keyword, options)),
+    key,
+    regex: null,
+    literal: options.caseSensitive ? key : key.toLowerCase(),
+    caseSensitive: options.caseSensitive,
   };
 }
 
-/** Test whether a single keyword would match the given text under the given options. */
-function testKeyword(keyword: string, text: string, options: KeywordMatchOptions): boolean {
-  if (!keyword) return false;
+export function prepareKeywordMatcher(keys: readonly string[], options: KeywordMatchOptions): PreparedKeywordMatcher {
+  const entries: PreparedKeywordEntry[] = [];
+  let needsLowerText = false;
 
-  try {
-    if (options.useRegex) {
-      if (!isPatternSafe(keyword)) {
-        return literalMatch(keyword, text, options);
+  for (const rawKey of keys) {
+    const key = rawKey.trim();
+    if (!key) continue;
+
+    if (options.useRegex && isPatternSafe(key)) {
+      try {
+        const regex = new RegExp(key, options.caseSensitive ? "" : "i");
+        entries.push({ key, regex, literal: null, caseSensitive: options.caseSensitive });
+        continue;
+      } catch {
+        // Fall back to literal matching when regex is invalid.
       }
-      const flags = options.caseSensitive ? "g" : "gi";
-      const regex = new RegExp(keyword, flags);
-      const exec = options.regexExecutor ?? defaultRegexExecutor;
-      return exec(regex, text);
     }
 
-    if (options.matchWholeWords) {
-      const needle = options.caseSensitive ? keyword : keyword.toLowerCase();
-      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const flags = options.caseSensitive ? "g" : "gi";
-      const regex = new RegExp(`\\b${escaped}\\b`, flags);
-      return regex.test(text);
+    const literalEntry = compileLiteralEntry(key, options);
+    if (literalEntry.literal !== null && !literalEntry.caseSensitive) {
+      needsLowerText = true;
     }
-
-    return literalMatch(keyword, text, options);
-  } catch {
-    return literalMatch(keyword, text, options);
+    entries.push(literalEntry);
   }
+
+  return { entries, needsLowerText };
 }
 
-/** Primary key set: any single key matching counts as a match. */
+function testEntrySync(entry: PreparedKeywordEntry, text: string, lowerText: string): boolean {
+  if (entry.regex) {
+    entry.regex.lastIndex = 0;
+    return entry.regex.test(text);
+  }
+  if (entry.literal === null) return false;
+  return entry.caseSensitive ? text.includes(entry.literal) : lowerText.includes(entry.literal);
+}
+
+async function testEntryAsync(
+  entry: PreparedKeywordEntry,
+  text: string,
+  lowerText: string,
+  regexExecutor?: (regex: RegExp, text: string) => boolean | Promise<boolean>,
+): Promise<boolean> {
+  if (entry.regex) {
+    entry.regex.lastIndex = 0;
+    if (regexExecutor) {
+      return Boolean(await regexExecutor(entry.regex, text));
+    }
+    return entry.regex.test(text);
+  }
+  if (entry.literal === null) return false;
+  return entry.caseSensitive ? text.includes(entry.literal) : lowerText.includes(entry.literal);
+}
+
 export function testPrimaryKeys(
-  keys: string[],
+  keys: readonly string[],
   text: string,
   options: KeywordMatchOptions,
 ): { matched: boolean; matchedKeys: string[] } {
+  const matcher = prepareKeywordMatcher(keys, options);
+  const lowerText = matcher.needsLowerText ? text.toLowerCase() : "";
   const matchedKeys: string[] = [];
-  for (const key of keys) {
-    if (testKeyword(key, text, options)) {
-      matchedKeys.push(key);
+
+  for (const entry of matcher.entries) {
+    if (testEntrySync(entry, text, lowerText)) {
+      matchedKeys.push(entry.key);
     }
   }
+
   return { matched: matchedKeys.length > 0, matchedKeys };
 }
 
 export async function testPreparedPrimaryKeysAsync(
   matcher: PreparedKeywordMatcher,
   text: string,
-  options: PreparedKeywordMatchOptions = {},
+  options?: PreparedKeywordMatchOptions,
 ): Promise<{ matched: boolean; matchedKeys: string[] }> {
+  const lowerText = matcher.needsLowerText ? text.toLowerCase() : "";
   const matchedKeys: string[] = [];
-  for (const prepared of matcher.matchers) {
-    if (await prepared.test(text, options)) {
-      matchedKeys.push(prepared.keyword);
+
+  for (const entry of matcher.entries) {
+    if (await testEntryAsync(entry, text, lowerText, options?.regexExecutor)) {
+      matchedKeys.push(entry.key);
     }
   }
+
   return { matched: matchedKeys.length > 0, matchedKeys };
 }
 
 export async function testPreparedSecondaryKeysAsync(
   matcher: PreparedKeywordMatcher,
   text: string,
-  logic: SelectiveLogic,
-  options: PreparedKeywordMatchOptions = {},
+  logic: "and" | "or" | "and_all" | "not" | "not_all" | string,
+  options?: PreparedKeywordMatchOptions,
 ): Promise<boolean> {
-  if (matcher.matchers.length === 0) return true;
+  if (matcher.entries.length === 0) return true;
 
+  const lowerText = matcher.needsLowerText ? text.toLowerCase() : "";
   let anyMatched = false;
   let allMatched = true;
-  for (const prepared of matcher.matchers) {
-    if (await prepared.test(text, options)) anyMatched = true;
-    else allMatched = false;
+
+  for (const entry of matcher.entries) {
+    const matched = await testEntryAsync(entry, text, lowerText, options?.regexExecutor);
+    if (matched) {
+      anyMatched = true;
+    } else {
+      allMatched = false;
+    }
   }
 
   switch (logic) {
-    case "and":
-    case "or":
-      return anyMatched;
     case "and_all":
       return allMatched;
     case "not":
       return !anyMatched;
     case "not_all":
       return !allMatched;
+    case "and":
+    case "or":
     default:
-      return true;
+      return anyMatched;
   }
 }

@@ -1,13 +1,11 @@
-import { useCallback, useRef, useState } from "react";
-import type { ChangeEvent } from "react";
+import { useCallback, useRef, type ChangeEvent } from "react";
 import type {
   CharacterStat,
+  CustomTrackerField,
   InventoryItem,
   PresentCharacter,
   QuestProgress,
 } from "../../../../engine/contracts/types/tracker-state";
-import type { TrackerStateController } from "../../world-state/types";
-import { useTrackerCharacterAvatarActions } from "../../world-state/index";
 import {
   appendTrackerListItem,
   createManualCharacterStat,
@@ -22,49 +20,51 @@ import {
   removeInventoryItemListItem,
   removePresentCharacterListItem,
   removeQuestProgressListItem,
+  removeTrackerListItem,
+  replaceTrackerListItem,
+  useTrackerCharacterAvatarActions,
+  type TrackerStateController,
+  type TrackerStateSnapshot,
 } from "../../world-state/index";
 import { getCharacterFeatureKey } from "../components/tracker-character.helpers";
 
-function getQuestIndexByEntryId(quests: readonly QuestProgress[], questEntryId: string) {
-  return quests.findIndex((quest) => quest.questEntryId === questEntryId);
+export interface UseTrackerMutationsOptions {
+  activeChatId: string | null;
+  characterTrackerEnabled?: boolean;
+  presentCharacters: PresentCharacter[];
+  inventory: InventoryItem[];
+  quests: QuestProgress[];
+  personaStats: CharacterStat[];
+  customTrackerFields: CustomTrackerField[];
+  getSnapshot: () => TrackerStateSnapshot;
+  patchField: TrackerStateController["patchField"];
+  patchPlayerStats: TrackerStateController["patchPlayerStats"];
+  removeFeaturedCharacterCard: (key: string) => void;
 }
 
 export function useTrackerMutations({
   activeChatId,
-  agentConfigLookupEnabled,
-  getSnapshot,
-  customTrackerFields,
-  inventory,
-  personaStats,
+  characterTrackerEnabled = true,
   presentCharacters,
+  inventory,
   quests,
+  personaStats,
+  customTrackerFields,
+  getSnapshot,
   patchField,
   patchPlayerStats,
   removeFeaturedCharacterCard,
-}: {
-  activeChatId: string | null;
-  agentConfigLookupEnabled: boolean;
-  getSnapshot: TrackerStateController["getSnapshot"];
-  customTrackerFields: TrackerStateController["customTrackerFields"];
-  inventory: InventoryItem[];
-  personaStats: TrackerStateController["personaStats"];
-  presentCharacters: PresentCharacter[];
-  quests: QuestProgress[];
-  patchField: TrackerStateController["patchField"];
-  patchPlayerStats: TrackerStateController["patchPlayerStats"];
-  removeFeaturedCharacterCard: (key: string) => void;
-}) {
-  const [avatarUploadIndex, setAvatarUploadIndex] = useState<number | null>(null);
-  const avatarFileInputRef = useRef<HTMLInputElement>(null);
-  const updatePresentCharacters = useCallback(
-    (characters: PresentCharacter[]) => patchField("presentCharacters", characters),
+}: UseTrackerMutationsOptions) {
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAvatarUploadIndexRef = useRef<number | null>(null);
+
+  const handleUpdateCharacters = useCallback(
+    (characters: PresentCharacter[]) => {
+      patchField("presentCharacters", characters);
+    },
     [patchField],
   );
-  const getLatestPresentCharacters = useCallback(() => getSnapshot().presentCharacters, [getSnapshot]);
-  const getLatestInventory = useCallback(() => getSnapshot().inventory, [getSnapshot]);
-  const getLatestPersonaStats = useCallback(() => getSnapshot().personaStats, [getSnapshot]);
-  const getLatestCustomTrackerFields = useCallback(() => getSnapshot().customTrackerFields, [getSnapshot]);
-  const getLatestQuests = useCallback(() => getSnapshot().quests, [getSnapshot]);
+
   const {
     autoGenerateCharacterAvatars,
     canToggleAutoGenerateCharacterAvatars,
@@ -74,146 +74,165 @@ export function useTrackerMutations({
   } = useTrackerCharacterAvatarActions({
     chatId: activeChatId,
     characters: presentCharacters,
-    onUpdateCharacters: updatePresentCharacters,
-    agentConfigLookupEnabled,
+    onUpdateCharacters: handleUpdateCharacters,
+    agentConfigLookupEnabled: characterTrackerEnabled,
   });
 
   const openAvatarUpload = useCallback((index: number) => {
-    setAvatarUploadIndex(index);
+    pendingAvatarUploadIndexRef.current = index;
     avatarFileInputRef.current?.click();
   }, []);
 
   const handleAvatarFileInputChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
-      const index = avatarUploadIndex;
-      setAvatarUploadIndex(null);
-      if (file && index !== null) {
-        void uploadCharacterAvatar(index, file);
-      }
       event.target.value = "";
+      const targetIndex = pendingAvatarUploadIndexRef.current;
+      pendingAvatarUploadIndexRef.current = null;
+      if (file && targetIndex !== null) {
+        void uploadCharacterAvatar(targetIndex, file);
+      }
     },
-    [avatarUploadIndex, uploadCharacterAvatar],
+    [uploadCharacterAvatar],
   );
 
   const updateCharacter = useCallback(
     (index: number, character: PresentCharacter) => {
-      updatePresentCharacters(
-        mergePresentCharacterListItemUpdate(presentCharacters, getLatestPresentCharacters(), index, character),
+      const latestCharacters = getSnapshot().presentCharacters;
+      patchField(
+        "presentCharacters",
+        mergePresentCharacterListItemUpdate(presentCharacters, latestCharacters, index, character),
       );
     },
-    [getLatestPresentCharacters, presentCharacters, updatePresentCharacters],
+    [getSnapshot, patchField, presentCharacters],
   );
 
   const removeCharacter = useCallback(
     (index: number) => {
-      const latestCharacters = getLatestPresentCharacters();
-      const removed = latestCharacters[index] ?? presentCharacters[index];
-      if (removed) removeFeaturedCharacterCard(getCharacterFeatureKey(removed, index));
-      updatePresentCharacters(removePresentCharacterListItem(presentCharacters, latestCharacters, index));
+      const removed = presentCharacters[index];
+      if (removed) {
+        removeFeaturedCharacterCard(getCharacterFeatureKey(removed, index));
+      }
+      const latestCharacters = getSnapshot().presentCharacters;
+      patchField("presentCharacters", removePresentCharacterListItem(presentCharacters, latestCharacters, index));
     },
-    [getLatestPresentCharacters, presentCharacters, removeFeaturedCharacterCard, updatePresentCharacters],
+    [getSnapshot, patchField, presentCharacters, removeFeaturedCharacterCard],
   );
 
   const addCharacter = useCallback(() => {
-    updatePresentCharacters(appendTrackerListItem(getLatestPresentCharacters(), createManualPresentCharacter()));
-  }, [getLatestPresentCharacters, updatePresentCharacters]);
-
-  const updateInventory = useCallback(
-    (items: InventoryItem[]) => patchPlayerStats("inventory", items),
-    [patchPlayerStats],
-  );
+    const latestCharacters = getSnapshot().presentCharacters;
+    patchField("presentCharacters", appendTrackerListItem(latestCharacters, createManualPresentCharacter()));
+  }, [getSnapshot, patchField]);
 
   const updateInventoryItem = useCallback(
     (index: number, item: InventoryItem) => {
-      updateInventory(mergeInventoryItemListItemUpdate(inventory, getLatestInventory(), index, item));
+      const latestInventory = getSnapshot().inventory;
+      patchPlayerStats("inventory", mergeInventoryItemListItemUpdate(inventory, latestInventory, index, item));
     },
-    [getLatestInventory, inventory, updateInventory],
+    [getSnapshot, inventory, patchPlayerStats],
   );
 
   const removeInventoryItem = useCallback(
     (index: number) => {
-      updateInventory(removeInventoryItemListItem(inventory, getLatestInventory(), index));
+      const latestInventory = getSnapshot().inventory;
+      patchPlayerStats("inventory", removeInventoryItemListItem(inventory, latestInventory, index));
     },
-    [getLatestInventory, inventory, updateInventory],
+    [getSnapshot, inventory, patchPlayerStats],
   );
 
   const addInventoryItem = useCallback(() => {
-    updateInventory(appendTrackerListItem(getLatestInventory(), createManualInventoryItem()));
-  }, [getLatestInventory, updateInventory]);
-
-  const updateQuests = useCallback(
-    (nextQuests: QuestProgress[]) => patchPlayerStats("activeQuests", nextQuests),
-    [patchPlayerStats],
-  );
+    const latestInventory = getSnapshot().inventory;
+    patchPlayerStats("inventory", appendTrackerListItem(latestInventory, createManualInventoryItem()));
+  }, [getSnapshot, patchPlayerStats]);
 
   const updateQuest = useCallback(
     (questEntryId: string, quest: QuestProgress) => {
-      const latestQuests = getLatestQuests();
-      const index = getQuestIndexByEntryId(quests, questEntryId);
+      const latestQuests = getSnapshot().quests;
+      const index = quests.findIndex((item) => item.questEntryId === questEntryId);
       if (index !== -1) {
-        updateQuests(mergeQuestProgressListItemUpdate(quests, latestQuests, index, quest));
+        patchPlayerStats("activeQuests", mergeQuestProgressListItemUpdate(quests, latestQuests, index, quest));
         return;
       }
-      if (getQuestIndexByEntryId(latestQuests, questEntryId) === -1) return;
-      updateQuests(latestQuests.map((current) => (current.questEntryId === questEntryId ? quest : current)));
+      const latestIndex = latestQuests.findIndex((item) => item.questEntryId === questEntryId);
+      if (latestIndex !== -1) {
+        patchPlayerStats("activeQuests", replaceTrackerListItem(latestQuests, latestIndex, quest));
+      }
     },
-    [getLatestQuests, quests, updateQuests],
+    [getSnapshot, patchPlayerStats, quests],
   );
 
   const removeQuest = useCallback(
     (questEntryId: string) => {
-      const latestQuests = getLatestQuests();
-      const index = getQuestIndexByEntryId(quests, questEntryId);
+      const latestQuests = getSnapshot().quests;
+      const index = quests.findIndex((item) => item.questEntryId === questEntryId);
       if (index !== -1) {
-        updateQuests(removeQuestProgressListItem(quests, latestQuests, index));
+        patchPlayerStats("activeQuests", removeQuestProgressListItem(quests, latestQuests, index));
         return;
       }
-      if (getQuestIndexByEntryId(latestQuests, questEntryId) === -1) return;
-      updateQuests(latestQuests.filter((current) => current.questEntryId !== questEntryId));
+      const latestIndex = latestQuests.findIndex((item) => item.questEntryId === questEntryId);
+      if (latestIndex !== -1) {
+        patchPlayerStats("activeQuests", removeTrackerListItem(latestQuests, latestIndex));
+      }
     },
-    [getLatestQuests, quests, updateQuests],
+    [getSnapshot, patchPlayerStats, quests],
   );
 
   const addQuest = useCallback(() => {
-    updateQuests(appendTrackerListItem(getLatestQuests(), createManualQuest()));
-  }, [getLatestQuests, updateQuests]);
+    const latestQuests = getSnapshot().quests;
+    patchPlayerStats("activeQuests", appendTrackerListItem(latestQuests, createManualQuest()));
+  }, [getSnapshot, patchPlayerStats]);
 
   const addPersonaStat = useCallback(() => {
-    patchField("personaStats", appendTrackerListItem(getLatestPersonaStats(), createManualCharacterStat()));
-  }, [getLatestPersonaStats, patchField]);
+    const latestStats = getSnapshot().personaStats;
+    patchField("personaStats", appendTrackerListItem(latestStats, createManualCharacterStat()));
+  }, [getSnapshot, patchField]);
 
   const updatePersonaStats = useCallback(
     (stats: CharacterStat[]) => {
-      patchField("personaStats", mergeCharacterStatListUpdate(personaStats, getLatestPersonaStats(), stats));
+      const latestStats = getSnapshot().personaStats;
+      patchField("personaStats", mergeCharacterStatListUpdate(personaStats, latestStats, stats));
     },
-    [getLatestPersonaStats, patchField, personaStats],
+    [getSnapshot, patchField, personaStats],
+  );
+
+  const savePersonaStatus = useCallback(
+    (status: string) => {
+      patchPlayerStats("status", status);
+    },
+    [patchPlayerStats],
+  );
+
+  const updateCustomFields = useCallback(
+    (fields: CustomTrackerField[]) => {
+      const latestFields = getSnapshot().customTrackerFields;
+      patchPlayerStats(
+        "customTrackerFields",
+        mergeCustomTrackerFieldListUpdate(customTrackerFields, latestFields, fields),
+      );
+    },
+    [customTrackerFields, getSnapshot, patchPlayerStats],
   );
 
   return {
-    addCharacter,
-    addInventoryItem,
-    addPersonaStat,
-    addQuest,
     autoGenerateCharacterAvatars,
-    avatarFileInputRef,
     canToggleAutoGenerateCharacterAvatars,
-    handleAvatarFileInputChange,
     isUpdatingAutoGenerateCharacterAvatars,
-    openAvatarUpload,
-    removeCharacter,
-    removeInventoryItem,
-    removeQuest,
     toggleAutoGenerateCharacterAvatars,
+    avatarFileInputRef,
+    openAvatarUpload,
+    handleAvatarFileInputChange,
     updateCharacter,
-    updateCustomFields: (fields: TrackerStateController["customTrackerFields"]) =>
-      patchPlayerStats(
-        "customTrackerFields",
-        mergeCustomTrackerFieldListUpdate(customTrackerFields, getLatestCustomTrackerFields(), fields),
-      ),
+    removeCharacter,
+    addCharacter,
     updateInventoryItem,
-    updatePersonaStats,
+    removeInventoryItem,
+    addInventoryItem,
     updateQuest,
-    savePersonaStatus: (status: string) => patchPlayerStats("status", status),
+    removeQuest,
+    addQuest,
+    addPersonaStat,
+    updatePersonaStats,
+    savePersonaStatus,
+    updateCustomFields,
   };
 }

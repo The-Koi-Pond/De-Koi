@@ -7,20 +7,20 @@ import {
 } from "../../../../shared/lib/tracker-card-colors";
 import type { TrackerProfilePalette } from "./tracker-profile-colors";
 
-type TrackerProfileStyle = CSSProperties & TrackerCardCssVariableStyle;
-
 export function withTrackerProfileStyle(palette: TrackerProfilePalette, background?: string): CSSProperties {
   const vars = getTrackerCardStyleVars({ palette, background });
-  const style = getTrackerCardCssVariableStyle({ vars, prefix: "--tracker-profile" }) as TrackerProfileStyle;
-  style["--tracker-profile-dialogue"] = vars.accent;
-  style["--tracker-inline-foreground"] = "var(--tracker-profile-text)";
-  style["--tracker-inline-muted"] = "var(--tracker-profile-muted-text)";
-  style["--tracker-inline-number"] = "var(--tracker-profile-number-text)";
-  style["--tracker-inline-rule"] = "var(--tracker-profile-row-rule)";
+  const style: TrackerCardCssVariableStyle = {
+    ...getTrackerCardCssVariableStyle({ vars, prefix: "--tracker-profile" }),
+    "--tracker-profile-dialogue": vars.accent,
+    "--tracker-inline-foreground": vars.text,
+    "--tracker-inline-muted": vars.mutedText,
+    "--tracker-inline-number": vars.numberText,
+    "--tracker-inline-rule": vars.rowRule,
+  };
 
   if (palette.accent !== DEFAULT_TRACKER_CARD_ACCENT) {
-    style["--primary"] = vars.accent;
+    style["--primary"] = palette.accent;
   }
 
-  return style;
+  return style as CSSProperties;
 }

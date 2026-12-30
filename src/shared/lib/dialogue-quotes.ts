@@ -1,117 +1,89 @@
-const DIALOGUE_QUOTE_PAIRS = [
+export const QUOTE_FORMATS = ["straight", "typographic"] as const;
+
+export type QuoteFormat = (typeof QUOTE_FORMATS)[number];
+
+export const DIALOGUE_QUOTE_PATTERN_SOURCE =
+  '(?:""(?:(?!"")[^\\r\\n])+?""|"[^"\\r\\n]+"|\\u201c[^\\u201d\\r\\n]+\\u201d|\\u00ab[^\\u00bb\\r\\n]+\\u00bb|\\u300c[^\\u300d\\r\\n]+\\u300d|\\u300e[^\\u300f\\r\\n]+\\u300f)';
+
+export const DIALOGUE_QUOTE_CAPTURE_GROUP_PATTERN_SOURCE =
+  '""((?:(?!"")[^\\r\\n])+?)""|"([^"\\r\\n]+)"|\\u201c([^\\u201d\\r\\n]+)\\u201d|\\u00ab([^\\u00bb\\r\\n]+)\\u00bb|\\u300c([^\\u300d\\r\\n]+)\\u300d|\\u300e([^\\u300f\\r\\n]+)\\u300f';
+
+const PROTECTED_SPAN_RE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|(`+)[^`\n]*\2|<\/?[a-zA-Z][^>]*>)/g;
+const OPENING_PRECEDER_RE = /[\s([{<>:\u2014\u2013\-/*_~"\u201c'\u2018]/;
+
+const SURROUNDING_QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['""', '""'],
   ['"', '"'],
   ["\u201c", "\u201d"],
   ["\u00ab", "\u00bb"],
   ["\u300c", "\u300d"],
   ["\u300e", "\u300f"],
-] as const;
-
-export const QUOTE_FORMATS = ["straight", "typographic"] as const;
-export type QuoteFormat = (typeof QUOTE_FORMATS)[number];
-
-const STRAIGHT_DOUBLE_QUOTE = '"';
-const STRAIGHT_SINGLE_QUOTE = "'";
-const LEFT_DOUBLE_QUOTE = "\u201c";
-const RIGHT_DOUBLE_QUOTE = "\u201d";
-const LEFT_SINGLE_QUOTE = "\u2018";
-const RIGHT_SINGLE_QUOTE = "\u2019";
-const DOUBLE_QUOTE_RE = /["\u201c\u201d\u201e\u201f]/g;
-const SINGLE_QUOTE_RE = /['\u2018\u2019\u201a\u201b]/g;
-const QUOTE_RE = /["'\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f]/;
-const PROTECTED_TEXT_RE = /```[\s\S]*?```|`[^`\n]*`|<\/?[A-Za-z][^<>]*>/g;
-
-const DIALOGUE_QUOTE_OPEN_BOUNDARY_PATTERN_SOURCE = String.raw`(?<![=\w])`;
-
-const DIALOGUE_QUOTE_PATTERN_BODY_SOURCE =
-  '""[^"]+""|"[^"]+"|\u201c[^\u201d]+\u201d|\u00ab[^\u00bb]+\u00bb|\u300c[^\u300d]+\u300d|\u300e[^\u300f]+\u300f';
-
-const DIALOGUE_QUOTE_CAPTURE_GROUP_PATTERN_BODY_SOURCE =
-  '""([^"]+)""|"([^"]+)"|\u201c([^\u201d]+)\u201d|\u00ab([^\u00bb]+)\u00bb|\u300c([^\u300d]+)\u300d|\u300e([^\u300f]+)\u300f';
-
-export const DIALOGUE_QUOTE_PATTERN_SOURCE = `${DIALOGUE_QUOTE_OPEN_BOUNDARY_PATTERN_SOURCE}(?:${DIALOGUE_QUOTE_PATTERN_BODY_SOURCE})`;
-
-export const DIALOGUE_QUOTE_CAPTURE_GROUP_PATTERN_SOURCE = `${DIALOGUE_QUOTE_OPEN_BOUNDARY_PATTERN_SOURCE}(?:${DIALOGUE_QUOTE_CAPTURE_GROUP_PATTERN_BODY_SOURCE})`;
+];
 
 export function normalizeQuoteFormat(value: unknown): QuoteFormat {
   return value === "typographic" ? "typographic" : "straight";
 }
 
-function isLetterOrNumber(value?: string): boolean {
-  return !!value && /[\p{L}\p{N}]/u.test(value);
-}
+function formatPlainSegment(fullText: string, start: number, end: number, format: QuoteFormat): string {
+  const segment = fullText.slice(start, end);
+  if (!segment) return segment;
 
-function isOpeningContext(previous?: string): boolean {
-  return !previous || /[\s([{<]/.test(previous) || previous === "\u2014" || previous === "\u2013";
-}
-
-function formatDoubleQuote(previous?: string, next?: string): string {
-  if (!next) return previous ? RIGHT_DOUBLE_QUOTE : LEFT_DOUBLE_QUOTE;
-  if (/\s/.test(next)) return RIGHT_DOUBLE_QUOTE;
-  return isOpeningContext(previous) ? LEFT_DOUBLE_QUOTE : RIGHT_DOUBLE_QUOTE;
-}
-
-function formatSingleQuote(previous?: string, next?: string): string {
-  if (isLetterOrNumber(previous) && isLetterOrNumber(next)) return RIGHT_SINGLE_QUOTE;
-  if (!next) return previous ? RIGHT_SINGLE_QUOTE : LEFT_SINGLE_QUOTE;
-  if (/\s/.test(next)) return RIGHT_SINGLE_QUOTE;
-  return isOpeningContext(previous) ? LEFT_SINGLE_QUOTE : RIGHT_SINGLE_QUOTE;
-}
-
-function toStraightQuotes(value: string): string {
-  return value.replace(DOUBLE_QUOTE_RE, STRAIGHT_DOUBLE_QUOTE).replace(SINGLE_QUOTE_RE, STRAIGHT_SINGLE_QUOTE);
-}
-
-function toTypographicQuotes(value: string): string {
-  const straight = toStraightQuotes(value);
-  let result = "";
-
-  for (let index = 0; index < straight.length; index++) {
-    const current = straight[index];
-    if (current === STRAIGHT_DOUBLE_QUOTE) {
-      result += formatDoubleQuote(straight[index - 1], straight[index + 1]);
-      continue;
-    }
-    if (current === STRAIGHT_SINGLE_QUOTE) {
-      result += formatSingleQuote(straight[index - 1], straight[index + 1]);
-      continue;
-    }
-    result += current ?? "";
+  if (format === "straight") {
+    return segment.replace(/[\u201c\u201d]/g, '"').replace(/[\u2018\u2019]/g, "'");
   }
 
-  return result;
+  let output = "";
+  for (let offset = 0; offset < segment.length; offset += 1) {
+    const ch = segment[offset]!;
+    if (ch !== '"' && ch !== "'" && ch !== "\u201c" && ch !== "\u201d" && ch !== "\u2018" && ch !== "\u2019") {
+      output += ch;
+      continue;
+    }
+
+    const index = start + offset;
+    const prev = index > 0 ? fullText[index - 1] : undefined;
+    const next = index + 1 < fullText.length ? fullText[index + 1] : undefined;
+    const isOpening = prev === undefined || (next !== undefined && !/\s/.test(next) && OPENING_PRECEDER_RE.test(prev));
+
+    if (ch === '"' || ch === "\u201c" || ch === "\u201d") {
+      output += isOpening ? "\u201c" : "\u201d";
+    } else {
+      output += isOpening ? "\u2018" : "\u2019";
+    }
+  }
+
+  return output;
 }
 
-function formatUnprotectedText(value: string, format: QuoteFormat): string {
-  return format === "typographic" ? toTypographicQuotes(value) : toStraightQuotes(value);
-}
+export function formatTextQuotes(text: string, format: QuoteFormat): string {
+  if (!text) return text;
 
-export function formatTextQuotes(value: string, format: QuoteFormat): string {
-  if (!QUOTE_RE.test(value)) return value;
-
+  PROTECTED_SPAN_RE.lastIndex = 0;
   let result = "";
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  PROTECTED_TEXT_RE.lastIndex = 0;
 
-  while ((match = PROTECTED_TEXT_RE.exec(value)) !== null) {
-    result += formatUnprotectedText(value.slice(lastIndex, match.index), format);
+  while ((match = PROTECTED_SPAN_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      result += formatPlainSegment(text, lastIndex, match.index, format);
+    }
     result += match[0];
     lastIndex = match.index + match[0].length;
   }
 
-  result += formatUnprotectedText(value.slice(lastIndex), format);
+  if (lastIndex < text.length) {
+    result += formatPlainSegment(text, lastIndex, text.length, format);
+  }
+
   return result;
 }
 
-export function stripSurroundingDialogueQuotes(content: string): string {
-  if (content.length < 2) return content;
-
-  for (const [open, close] of DIALOGUE_QUOTE_PAIRS) {
-    if (content.startsWith(open) && content.endsWith(close)) {
-      return content.slice(open.length, content.length - close.length);
+export function stripSurroundingDialogueQuotes(text: string): string {
+  const trimmed = text.trim();
+  for (const [open, close] of SURROUNDING_QUOTE_PAIRS) {
+    if (trimmed.length >= open.length + close.length && trimmed.startsWith(open) && trimmed.endsWith(close)) {
+      return trimmed.slice(open.length, trimmed.length - close.length).trim();
     }
   }
-
-  return content;
+  return trimmed;
 }

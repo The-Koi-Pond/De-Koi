@@ -1,71 +1,50 @@
 import type { WrapFormat } from "../../contracts/types/prompt";
 import { nameToXmlTag } from "../../shared/text/xml-wrapper";
 
-/**
- * Convert a display name to a Markdown heading slug.
- * "World Info (Before)" → "World Info Before"
- */
-function nameToMarkdownHeading(name: string): string {
-  return name.replace(/[^a-zA-Z0-9\s_-]/g, "").trim();
-}
-
-/**
- * Indent every line of a block by a given level of whitespace.
- */
-function indent(text: string, level: number): string {
-  if (level <= 0) return text;
-  const pad = "    ".repeat(level);
+function indentXmlBody(text: string): string {
   return text
     .split("\n")
-    .map((line) => (line.trim() ? pad + line : line))
+    .map((line) => (line.length > 0 ? `    ${line}` : ""))
     .join("\n");
 }
 
-/**
- * Wrap a section's content in the preset's chosen format.
- *
- * XML:      <section_name>\n    content\n</section_name>
- * Markdown: ## Section Name\ncontent
- *
- * If the content is empty (after trimming), returns empty string.
- */
-export function wrapContent(content: string, sectionName: string, format: WrapFormat, depth: number = 0): string {
+function wrapXml(trimmed: string, name: string): string {
+  const tag = nameToXmlTag(name);
+  if (!tag) return trimmed;
+  return `<${tag}>\n${indentXmlBody(trimmed)}\n</${tag}>`;
+}
+
+export function wrapContent(content: string, sectionName: string, format: WrapFormat, depth = 0): string {
   const trimmed = content.trim();
   if (!trimmed) return "";
 
-  if (format === "none") return trimmed;
-
-  if (format === "xml") {
-    const tag = nameToXmlTag(sectionName);
-    const indented = indent(trimmed, 1);
-    return `<${tag}>\n${indented}\n</${tag}>`;
+  if (format === "none") {
+    return trimmed;
   }
 
-  // Markdown — depth determines heading level: 0 → ##, 1 → ###, 2 → ####
-  const heading = nameToMarkdownHeading(sectionName);
-  const hashes = "#".repeat(Math.min(depth + 2, 6));
-  return `${hashes} ${heading}\n${trimmed}`;
+  if (format === "xml") {
+    return wrapXml(trimmed, sectionName);
+  }
+
+  const heading = sectionName.trim();
+  if (!heading) return trimmed;
+  const level = Math.min(Math.max(0, Math.floor(depth)) + 2, 6);
+  return `${"#".repeat(level)} ${heading}\n${trimmed}`;
 }
 
-/**
- * Wrap a group (container) around multiple children's content.
- *
- * XML:      <group_name>\n    ...children...\n</group_name>
- * Markdown: # Group Name\n...children...
- * None:     Raw content with no wrapping
- */
 export function wrapGroup(childrenContent: string, groupName: string, format: WrapFormat): string {
   const trimmed = childrenContent.trim();
   if (!trimmed) return "";
 
-  if (format === "none") return trimmed;
-
-  if (format === "xml") {
-    const tag = nameToXmlTag(groupName);
-    const indented = indent(trimmed, 1);
-    return `<${tag}>\n${indented}\n</${tag}>`;
+  if (format === "none") {
+    return trimmed;
   }
 
-  const heading = nameToMarkdownHeading(groupName);
+  if (format === "xml") {
+    return wrapXml(trimmed, groupName);
+  }
+
+  const heading = groupName.trim();
+  if (!heading) return trimmed;
   return `# ${heading}\n${trimmed}`;
 }

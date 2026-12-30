@@ -1,80 +1,79 @@
-export type AgentRunIntervalMeta = {
+export interface AgentRunIntervalMeta {
   label: string;
   unit: string;
   help: string;
   defaultValue: number;
   max: number;
+}
+
+const CUSTOM_AGENT_CADENCE_META: AgentRunIntervalMeta = {
+  label: "Trigger Cadence",
+  unit: "user messages",
+  help: "How many user messages should pass since this custom agent last ran before it triggers again. Set to 1 to run whenever its phase runs.",
+  defaultValue: 1,
+  max: 200,
 };
 
-const EVERY_RUN_LABEL = "Every run";
+const BUILT_IN_RUN_INTERVAL_META: Readonly<Record<string, AgentRunIntervalMeta>> = {
+  illustrator: {
+    label: "Run Interval",
+    unit: "assistant messages",
+    help: "How many assistant messages should pass before the Illustrator is allowed to create another image.",
+    defaultValue: 5,
+    max: 100,
+  },
+  "lorebook-keeper": {
+    label: "Run Interval",
+    unit: "assistant messages",
+    help: "How many assistant messages should pass between Lorebook Keeper updates.",
+    defaultValue: 8,
+    max: 100,
+  },
+  "card-evolution-auditor": {
+    label: "Run Interval",
+    unit: "assistant messages",
+    help: "How many assistant messages should pass between Card Evolution Auditor runs.",
+    defaultValue: 8,
+    max: 100,
+  },
+  "chat-summary": {
+    label: "Triggers After",
+    unit: "user messages",
+    help: "How many user messages should pass before the Automated Chat Summary updates again.",
+    defaultValue: 5,
+    max: 200,
+  },
+};
 
 export function getAgentRunIntervalMeta(agentType: string, isBuiltIn = true): AgentRunIntervalMeta | null {
-  switch (agentType) {
-    case "illustrator":
-      return {
-        label: "Run Interval",
-        unit: "assistant messages",
-        help: "How many assistant messages should pass before the Illustrator is allowed to create another image.",
-        defaultValue: 5,
-        max: 100,
-      };
-    case "lorebook-keeper":
-      return {
-        label: "Run Interval",
-        unit: "assistant messages",
-        help: "How many assistant messages should pass between Lorebook Keeper updates.",
-        defaultValue: 8,
-        max: 100,
-      };
-    case "card-evolution-auditor":
-      return {
-        label: "Run Interval",
-        unit: "assistant messages",
-        help: "How many assistant messages should pass between Card Evolution Auditor checks.",
-        defaultValue: 8,
-        max: 100,
-      };
-    case "chat-summary":
-      return {
-        label: "Triggers After",
-        unit: "user messages",
-        help: "How many user messages should pass before the Automated Chat Summary updates again.",
-        defaultValue: 5,
-        max: 200,
-      };
-    default:
-      if (!isBuiltIn) {
-        return {
-          label: "Trigger Cadence",
-          unit: "user messages",
-          help: "How many user messages should pass since this custom agent last ran before it triggers again. Set to 1 to run whenever its phase runs.",
-          defaultValue: 1,
-          max: 200,
-        };
-      }
-      return null;
-  }
+  const builtInMeta = BUILT_IN_RUN_INTERVAL_META[agentType];
+  if (builtInMeta) return builtInMeta;
+  if (!isBuiltIn) return CUSTOM_AGENT_CADENCE_META;
+  return null;
 }
 
 export function getCadenceInputValue(value: number | ""): string {
-  return value === 1 ? EVERY_RUN_LABEL : String(value);
+  if (value === "") return "";
+  if (value === 1) return "Every run";
+  return String(value);
 }
 
-export function parseOptionalCadenceInputValue(value: string, max: number): number | "" {
-  const trimmed = value.trim();
-  if (trimmed === "") return "";
-  if (EVERY_RUN_LABEL.toLowerCase().startsWith(trimmed.toLowerCase())) return 1;
-
-  const parsed = parseInt(trimmed, 10);
-  return Number.isFinite(parsed) ? Math.max(1, Math.min(max, parsed)) : 1;
+export function parseCadenceInputValue(raw: string, fallback: number, max: number): number {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return fallback;
+  if (normalized === "every" || normalized === "every run") return 1;
+  const parsed = parseInt(normalized, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(1, Math.min(max, parsed));
 }
 
-export function parseCadenceInputValue(value: string, fallback: number, max: number): number {
-  const parsed = parseOptionalCadenceInputValue(value, max);
-  return parsed === "" ? fallback : parsed;
+export function parseOptionalCadenceInputValue(raw: string, max: number): number | "" {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return parseCadenceInputValue(trimmed, 1, max);
 }
 
-export function stepCadenceValue(value: number | "", delta: number, max: number): number {
-  const current = value === "" ? 1 : value;
-  return Math.max(1, Math.min(max, current + delta));
+export function stepCadenceValue(current: number | "", delta: number, max: number): number {
+  const base = current === "" ? 1 : current;
+  return Math.max(1, Math.min(max, base + delta));
 }

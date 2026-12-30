@@ -1,4 +1,3 @@
-import { isRecord } from "../../engine/shared/value-readers";
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -9,17 +8,11 @@ export class ApiError extends Error {
     this.name = "ApiError";
   }
 
-  get payload() {
+  get payload(): unknown {
     return this.details;
   }
 }
 
-/**
- * Storage rejected creating `entity/id` because that exact row already exists.
- * Matches the storage owner's message for that record only, so validation and
- * other 400 errors still propagate. Checked by shape, not class identity, so it
- * also matches an ApiError thrown by a separately loaded copy of this module.
- */
 export function isDuplicateCreateError(error: unknown, entity: string, id: string): boolean {
   return (
     error instanceof Error &&
@@ -29,22 +22,27 @@ export function isDuplicateCreateError(error: unknown, entity: string, id: strin
   );
 }
 
-export function parseRetryAfterMs(value: string | null): number | null {
+export function parseRetryAfterMs(value: string | null | undefined): number | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
-
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds)) {
     return Math.max(0, Math.ceil(seconds * 1000));
   }
-
   const retryAt = Date.parse(trimmed);
-  if (!Number.isFinite(retryAt)) return null;
-  return Math.max(0, retryAt - Date.now());
+  if (Number.isFinite(retryAt)) {
+    return Math.max(0, retryAt - Date.now());
+  }
+  return null;
 }
 
 export function getApiErrorRetryAfterMs(error: unknown): number | null {
-  if (!(error instanceof ApiError) || !isRecord(error.details)) return null;
-  const retryAfterMs = error.details.retryAfterMs;
-  return typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : null;
+  if (!(error instanceof ApiError) || !error.details || typeof error.details !== "object") {
+    return null;
+  }
+  const retryAfterMs = (error.details as { retryAfterMs?: unknown }).retryAfterMs;
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs)) {
+    return Math.max(0, retryAfterMs);
+  }
+  return null;
 }

@@ -1,8 +1,8 @@
 import { resolveMacros, type MacroContext } from "../../engine/shared/macros/macro-engine";
+import { normalizeChatCharacterIds } from "./chat-display";
 
-export interface MacroCharacterData {
-  id?: string;
-  name: string;
+interface MacroCharacterData {
+  name?: string;
   description?: string;
   personality?: string;
   backstory?: string;
@@ -13,9 +13,10 @@ export interface MacroCharacterData {
   postHistoryInstructions?: string;
 }
 
-export interface MacroPersonaData {
+interface MacroPersonaData {
+  id?: string;
   personaId?: string;
-  name: string;
+  name?: string;
   description?: string;
   personality?: string;
   backstory?: string;
@@ -23,201 +24,227 @@ export interface MacroPersonaData {
   scenario?: string;
 }
 
-function getString(value: unknown): string {
-  return typeof value === "string" ? value : "";
+interface MessageMacroContextInput {
+  userName?: string;
+  persona?: MacroPersonaData | null;
+  primaryCharacter?: MacroCharacterData | null;
+  characters?: readonly MacroCharacterData[];
+  lastInput?: string;
+  chatId?: string;
+  variables?: Record<string, string>;
 }
 
-function getRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+interface ChatMacroSource {
+  id?: string;
+  characterIds?: unknown;
+  personaId?: string | null;
+  mode?: string;
 }
 
-function appendActivePersonaAltDescriptions(description: string, altDescriptions: unknown): string {
-  const parsed = Array.isArray(altDescriptions)
-    ? (altDescriptions as Array<{ active?: boolean; content?: string }>)
-    : [];
-  const activeDescriptions = parsed
-    .filter((item) => item?.active && typeof item.content === "string" && item.content.trim().length > 0)
-    .map((item) => item.content!.trim());
-  if (activeDescriptions.length === 0) return description;
-  return [description, ...activeDescriptions].filter((part) => part.trim().length > 0).join("\n");
+interface CharacterRowLike {
+  id: string;
+  data: unknown;
 }
 
-export function getChatCharacterIds(chat: { characterIds?: unknown } | null | undefined): string[] {
-  if (!chat) return [];
+const PROMPT_PREVIEW_MACRO_RE = /^\{\{\s*(?:prompt|prompt_preview|preview_prompt)\s*\}\}$/i;
 
-  const raw = chat.characterIds;
-  if (Array.isArray(raw)) {
-    return raw.filter((value): value is string => typeof value === "string" && value.length > 0);
+function asRecord(value: unknown): Record<string, unknown> {
+  if (!value) return {};
+  if (typeof value === "string") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function readOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function isTruthyFlag(value: unknown): boolean {
+  return value === true || value === "true";
+}
+
+function appendActivePersonaAltDescriptions(
+  baseDescription: string | undefined,
+  rawAltDescriptions: unknown,
+): string | undefined {
+  const parts: string[] = [];
+  if (typeof baseDescription === "string" && baseDescription.length > 0) {
+    parts.push(baseDescription);
   }
 
-  if (typeof raw === "string") {
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed)
-        ? parsed.filter((value): value is string => typeof value === "string" && value.length > 0)
-        : [];
-    } catch {
-      return [];
+  if (Array.isArray(rawAltDescriptions)) {
+    for (const entry of rawAltDescriptions) {
+      const record = asRecord(entry);
+      if (!isTruthyFlag(record.active)) continue;
+      const content = typeof record.content === "string" ? record.content.trim() : "";
+      if (content) {
+        parts.push(content);
+      }
     }
   }
 
-  return [];
+  return parts.length > 0 ? parts.join("\n") : baseDescription;
 }
 
-function parseCharacterMacroData(raw: { id?: string; data: unknown } | null | undefined): MacroCharacterData | null {
-  if (!raw) return null;
-
-  try {
-    const data = getRecord(raw.data);
-    if (!data) return { id: raw.id, name: "Unknown" };
-    const extensions = getRecord(data.extensions);
-    return {
-      id: raw.id,
-      name: getString(data.name) || "Unknown",
-      description: getString(data.description),
-      personality: getString(data.personality),
-      backstory: getString(extensions?.backstory),
-      appearance: getString(extensions?.appearance),
-      scenario: getString(data.scenario),
-      example: getString(data.mes_example),
-      systemPrompt: getString(data.system_prompt) || getString(data.systemPrompt),
-      postHistoryInstructions: getString(data.post_history_instructions) || getString(data.postHistoryInstructions),
-    };
-  } catch {
-    return { id: raw.id, name: "Unknown" };
-  }
-}
-
-function parsePersonaMacroData(raw: Record<string, unknown> | null | undefined): MacroPersonaData | null {
-  if (!raw) return null;
+function extractCharacterData(row: CharacterRowLike): MacroCharacterData {
+  const data = asRecord(row.data);
+  const extensions = asRecord(data.extensions);
 
   return {
-    personaId: getString(raw.id),
-    name: getString(raw.name) || "User",
-    description: appendActivePersonaAltDescriptions(getString(raw.description), raw.altDescriptions),
-    personality: getString(raw.personality),
-    backstory: getString(raw.backstory),
-    appearance: getString(raw.appearance),
-    scenario: getString(raw.scenario),
+    name: readOptionalString(data.name),
+    description: readOptionalString(data.description),
+    personality: readOptionalString(data.personality),
+    backstory: readOptionalString(extensions.backstory) ?? readOptionalString(data.backstory),
+    appearance: readOptionalString(extensions.appearance) ?? readOptionalString(data.appearance),
+    scenario: readOptionalString(data.scenario),
+    example: readOptionalString(data.mes_example) ?? readOptionalString(data.example),
+    systemPrompt: readOptionalString(data.system_prompt) ?? readOptionalString(data.systemPrompt),
+    postHistoryInstructions:
+      readOptionalString(data.post_history_instructions) ?? readOptionalString(data.postHistoryInstructions),
   };
 }
 
-function selectChatCharacters(
-  chat: { characterIds?: unknown } | null | undefined,
-  characters: Array<{ id: string; data: unknown }> | undefined,
-): MacroCharacterData[] {
-  const chatCharacterIds = getChatCharacterIds(chat);
-  if (chatCharacterIds.length === 0 || !characters?.length) return [];
-
-  const byId = new Map<string, MacroCharacterData>();
-  for (const character of characters) {
-    const parsed = parseCharacterMacroData(character);
-    if (parsed) byId.set(character.id, parsed);
-  }
-
-  return chatCharacterIds.map((id) => byId.get(id)).filter((value): value is MacroCharacterData => !!value);
-}
-
-function selectActivePersona(
-  chat: { personaId?: string | null; mode?: string | null } | null | undefined,
-  personas: Array<Record<string, unknown>> | undefined,
-): MacroPersonaData | undefined {
-  if (!personas?.length) return undefined;
-
-  const chatPersonaId = typeof chat?.personaId === "string" ? chat.personaId : null;
-  const selectedPersona =
-    (chatPersonaId ? personas.find((persona) => getString(persona.id) === chatPersonaId) : null) ??
-    personas.find((persona) => persona.isActive === true || persona.isActive === "true");
-
-  return parsePersonaMacroData(selectedPersona ?? null) ?? undefined;
-}
-
-export function buildMessageMacroContext({
-  persona,
-  primaryCharacter,
-  characters = [],
-  userName,
-  variables = {},
-  lastInput,
-}: {
-  persona?: MacroPersonaData | null;
-  primaryCharacter?: MacroCharacterData | null;
-  characters?: MacroCharacterData[];
-  userName?: string;
-  variables?: Record<string, string>;
-  lastInput?: string;
-}): MacroContext {
-  const fallbackCharacter = primaryCharacter ?? characters[0] ?? null;
+function extractPersonaData(raw: Record<string, unknown>): MacroPersonaData {
+  const nested = asRecord(raw.data);
+  const extensions = asRecord(nested.extensions ?? raw.extensions);
+  const baseDescription = readOptionalString(nested.description) ?? readOptionalString(raw.description);
+  const altSource = nested.altDescriptions ?? raw.altDescriptions ?? extensions.altDescriptions;
 
   return {
-    user: userName ?? persona?.name ?? "User",
-    char: fallbackCharacter?.name ?? "Character",
-    characters: characters.map((character) => character.name).filter((name) => name.trim().length > 0),
-    characterProfiles: characters.map((character) => ({
-      name: character.name,
-      description: character.description ?? "",
-      personality: character.personality ?? "",
-      backstory: character.backstory ?? "",
-      appearance: character.appearance ?? "",
-      scenario: character.scenario ?? "",
-      example: character.example ?? "",
-      systemPrompt: character.systemPrompt ?? "",
-      postHistoryInstructions: character.postHistoryInstructions ?? "",
-    })),
-    variables,
-    lastInput,
-    characterFields: fallbackCharacter
+    id: readOptionalString(raw.id),
+    name: readOptionalString(nested.name) ?? readOptionalString(raw.name),
+    description: appendActivePersonaAltDescriptions(baseDescription, altSource),
+    personality: readOptionalString(nested.personality) ?? readOptionalString(raw.personality),
+    backstory: readOptionalString(nested.backstory) ?? readOptionalString(raw.backstory),
+    appearance: readOptionalString(nested.appearance) ?? readOptionalString(raw.appearance),
+    scenario: readOptionalString(nested.scenario) ?? readOptionalString(raw.scenario),
+  };
+}
+
+export function getChatCharacterIds(chat: { characterIds?: unknown } | null | undefined): string[] {
+  return normalizeChatCharacterIds(chat?.characterIds);
+}
+
+export function buildMessageMacroContext(input: MessageMacroContextInput): MacroContext {
+  const primaryCharacter = input.primaryCharacter ?? input.characters?.[0] ?? null;
+  const characterList =
+    input.characters && input.characters.length > 0 ? input.characters : primaryCharacter ? [primaryCharacter] : [];
+
+  const user = input.persona?.name?.trim() || input.userName?.trim() || "User";
+  const char = primaryCharacter?.name?.trim() || "";
+
+  const characterProfiles = characterList
+    .filter((entry) => Boolean(entry.name?.trim()))
+    .map((entry) => ({
+      name: entry.name!.trim(),
+      description: entry.description,
+      personality: entry.personality,
+      backstory: entry.backstory,
+      appearance: entry.appearance,
+      scenario: entry.scenario,
+      example: entry.example,
+      systemPrompt: entry.systemPrompt,
+      postHistoryInstructions: entry.postHistoryInstructions,
+    }));
+
+  return {
+    user,
+    char,
+    characters: characterProfiles.map((profile) => profile.name),
+    characterProfiles: characterProfiles.length > 0 ? characterProfiles : undefined,
+    variables: input.variables ? { ...input.variables } : {},
+    lastInput: input.lastInput,
+    chatId: input.chatId,
+    characterFields: primaryCharacter
       ? {
-          description: fallbackCharacter.description ?? "",
-          personality: fallbackCharacter.personality ?? "",
-          backstory: fallbackCharacter.backstory ?? "",
-          appearance: fallbackCharacter.appearance ?? "",
-          scenario: fallbackCharacter.scenario ?? "",
-          example: fallbackCharacter.example ?? "",
-          systemPrompt: fallbackCharacter.systemPrompt ?? "",
-          postHistoryInstructions: fallbackCharacter.postHistoryInstructions ?? "",
+          description: primaryCharacter.description,
+          personality: primaryCharacter.personality,
+          backstory: primaryCharacter.backstory,
+          appearance: primaryCharacter.appearance,
+          scenario: primaryCharacter.scenario,
+          example: primaryCharacter.example,
+          systemPrompt: primaryCharacter.systemPrompt,
+          postHistoryInstructions: primaryCharacter.postHistoryInstructions,
         }
       : undefined,
-    personaFields: persona
+    personaFields: input.persona
       ? {
-          description: persona.description ?? "",
-          personality: persona.personality ?? "",
-          backstory: persona.backstory ?? "",
-          appearance: persona.appearance ?? "",
-          scenario: persona.scenario ?? "",
+          description: input.persona.description,
+          personality: input.persona.personality,
+          backstory: input.persona.backstory,
+          appearance: input.persona.appearance,
+          scenario: input.persona.scenario,
         }
       : undefined,
   };
 }
 
-export function resolveMessageMacros(
-  template: string,
-  context: Parameters<typeof buildMessageMacroContext>[0],
-): string {
-  return createMessageMacroResolver(context)(template);
+export function resolveMessageMacros(template: string, input: MessageMacroContextInput): string {
+  if (!template || !template.includes("{{")) {
+    return template;
+  }
+  return resolveMacros(template, buildMessageMacroContext(input), { trimResult: false });
 }
 
-export function createMessageMacroResolver(context: Parameters<typeof buildMessageMacroContext>[0]) {
-  const macroContext = buildMessageMacroContext(context);
-  return (template: string) => resolveMacros(template, macroContext, { trimResult: false });
+export function createMessageMacroResolver(input: MessageMacroContextInput): (template: string) => string {
+  const baseContext = buildMessageMacroContext(input);
+  return (template: string): string => {
+    if (!template || !template.includes("{{")) {
+      return template;
+    }
+    return resolveMacros(template, { ...baseContext, variables: { ...baseContext.variables } }, { trimResult: false });
+  };
 }
 
-export function isPromptPreviewMacro(input: string): boolean {
-  return /^\{\{\s*(?:prompt|prompt_preview|preview_prompt)\s*\}\}$/i.test(input.trim());
+export function isPromptPreviewMacro(text: string): boolean {
+  return PROMPT_PREVIEW_MACRO_RE.test(text.trim());
 }
 
 export function createInputMacroResolverForChat(
-  chat: { characterIds?: unknown; personaId?: string | null; mode?: string | null } | null | undefined,
-  characters: Array<{ id: string; data: unknown }> | undefined,
-  personas: Array<Record<string, unknown>> | undefined,
+  chat: ChatMacroSource | null | undefined,
+  characters: readonly CharacterRowLike[] | undefined,
+  personas: readonly Record<string, unknown>[] | undefined,
   lastInput?: string,
-) {
-  const chatCharacters = selectChatCharacters(chat, characters);
-  const activePersona = selectActivePersona(chat, personas);
+): (template: string) => string {
+  const charIds = getChatCharacterIds(chat);
+  const characterById = new Map<string, CharacterRowLike>();
+  if (characters) {
+    for (const row of characters) {
+      characterById.set(row.id, row);
+    }
+  }
+
+  const selectedCharacters: MacroCharacterData[] = [];
+  for (const id of charIds) {
+    const row = characterById.get(id);
+    if (row) {
+      selectedCharacters.push(extractCharacterData(row));
+    }
+  }
+
+  let matchedPersonaRow: Record<string, unknown> | undefined;
+  if (personas && personas.length > 0) {
+    if (chat?.personaId) {
+      matchedPersonaRow = personas.find((entry) => entry.id === chat.personaId);
+    }
+    if (!matchedPersonaRow) {
+      matchedPersonaRow = personas.find((entry) => isTruthyFlag(entry.isActive));
+    }
+  }
+
+  const persona = matchedPersonaRow ? extractPersonaData(matchedPersonaRow) : null;
+
   return createMessageMacroResolver({
-    persona: activePersona,
-    primaryCharacter: chatCharacters[0] ?? null,
-    characters: chatCharacters,
+    chatId: chat?.id,
+    persona,
+    primaryCharacter: selectedCharacters[0] ?? null,
+    characters: selectedCharacters,
     lastInput,
   });
 }

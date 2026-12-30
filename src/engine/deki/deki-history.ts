@@ -3,12 +3,6 @@ import { extractLeadingThinkingBlocks } from "../generation-core/llm/inline-thin
 import type { DekiMessage } from "./deki-entry";
 
 export const DEKI_CHAT_ID = "deki";
-const DEKI_COMPACTION_THRESHOLD = 0.8;
-const DEFAULT_MAX_CONTEXT = 128_000;
-const COMPACTION_TAIL_CONTEXT_SHARE = 0.25;
-const COMPACTION_TAIL_MIN_MESSAGES = 16;
-const COMPACTION_TAIL_MAX_MESSAGES = 48;
-const COMPACTION_RESPONSE_TOKENS = 2048;
 
 export type DekiCompactionState = {
   compactedSummary: string | null;
@@ -16,10 +10,17 @@ export type DekiCompactionState = {
   compactedThroughMessageId: string | null;
 };
 
+export const EMPTY_DEKI_COMPACTION: DekiCompactionState = {
+  compactedSummary: null,
+  compactedAt: null,
+  compactedThroughMessageId: null,
+};
+
 export type DekiCompactionConnection = {
   id?: string | null;
+  provider?: string | null;
   model?: string | null;
-  maxContext?: unknown;
+  maxContext?: number | null;
 };
 
 export type DekiSession = {
@@ -29,59 +30,49 @@ export type DekiSession = {
   compaction: DekiCompactionState;
   createdAt: string;
   updatedAt: string;
-  /**
-   * For a summary row whose `messages` were not loaded: the stored message
-   * count, or null when the record predates stored counts. Absent whenever
-   * `messages` holds the session's real messages.
-   */
   messageCount?: number | null;
 };
-
-/**
- * How many messages a session has, whether or not its messages are loaded.
- * Null means unknown: an older summary row that has not been saved since
- * counts were stored.
- */
-export function dekiSessionMessageCount(session: DekiSession): number | null {
-  // Loaded messages are the truth; a stored count only stands in for them.
-  if (session.messages.length > 0 || session.messageCount === undefined) return session.messages.length;
-  return session.messageCount;
-}
 
 export type DekiSessionsState = {
   activeSessionId: string;
   sessions: DekiSession[];
 };
 
-export const EMPTY_DEKI_COMPACTION: DekiCompactionState = {
-  compactedSummary: null,
-  compactedAt: null,
-  compactedThroughMessageId: null,
-};
+const DEFAULT_MAX_CONTEXT = 128_000;
+const COMPACTION_TAIL_MIN_MESSAGES = 16;
+const COMPACTION_TAIL_MAX_MESSAGES = 48;
+const COMPACTION_OVERHEAD_TOKENS = 512;
+const COMPACTION_MESSAGE_OVERHEAD_TOKENS = 8;
+const COMPACTION_MIN_INPUT_CHARS = 12_000;
+const COMPACTION_MAX_INPUT_CHARS = 96_000;
+const COMPACTION_OMISSION_MARKER = "\n\n[Transcript middle omitted during compaction input trimming.]\n\n";
+
+export function dekiSessionMessageCount(session: Pick<DekiSession, "messages" | "messageCount">): number | null {
+  if (session.messages.length > 0 || session.messageCount === undefined) {
+    return session.messages.length;
+  }
+  return session.messageCount;
+}
 
 export function isDekiResetCommand(value: string): boolean {
   return value.trim().toLowerCase() === "/reset";
 }
 
-export function createDekiSession({
-  id,
-  title,
-  messages = [],
-  compaction = EMPTY_DEKI_COMPACTION,
-  now = new Date().toISOString(),
-}: {
+export function createDekiSession(options: {
   id: string;
   title?: string | null;
   messages?: DekiMessage[];
   compaction?: DekiCompactionState;
   now?: string;
 }): DekiSession {
-  const trimmedTitle = typeof title === "string" ? title.trim() : "";
+  const messages = options.messages ?? [];
+  const now = options.now ?? new Date().toISOString();
+  const trimmedTitle = typeof options.title === "string" ? options.title.trim() : "";
   return {
-    id,
+    id: options.id,
     title: trimmedTitle || "New Deki Chat",
     messages,
-    compaction,
+    compaction: options.compaction ?? { ...EMPTY_DEKI_COMPACTION },
     createdAt: now,
     updatedAt: messages.at(-1)?.createdAt ?? now,
   };
@@ -91,99 +82,42 @@ export function getActiveDekiSession(state: DekiSessionsState): DekiSession {
   return state.sessions.find((session) => session.id === state.activeSessionId) ?? state.sessions[0]!;
 }
 
-function estimateDekiTextTokens(text: string): number {
-  const trimmed = text.trim();
-  return trimmed ? Math.max(1, Math.ceil(trimmed.length / 4)) : 0;
-}
-
-function messageTokens(message: DekiMessage): number {
-  return estimateDekiTextTokens(message.content) + 8;
-}
-
-function readPositiveInteger(value: unknown): number | null {
-  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return Math.floor(parsed);
-}
-
-function dekiConnectionMaxContext(connection: DekiCompactionConnection | null | undefined): number {
-  return readPositiveInteger(connection?.maxContext) ?? DEFAULT_MAX_CONTEXT;
-}
-
-function compactedThroughIndex(messages: DekiMessage[], compaction: DekiCompactionState): number {
-  const id = compaction.compactedThroughMessageId;
-  if (!id) return -1;
-  return messages.findIndex((message) => message.id === id);
-}
-
 export function dekiContextMessages(messages: DekiMessage[], compaction: DekiCompactionState): DekiMessage[] {
-  const index = compactedThroughIndex(messages, compaction);
-  return index >= 0 ? messages.slice(index + 1) : messages;
+  const throughId = compaction.compactedThroughMessageId;
+  if (!throughId) return messages;
+  const index = messages.findIndex((message) => message.id === throughId);
+  if (index < 0) return messages;
+  return messages.slice(index + 1);
 }
 
-function estimateDekiContextTokens(messages: DekiMessage[], compaction: DekiCompactionState): number {
-  const summaryTokens = estimateDekiTextTokens(compaction.compactedSummary ?? "");
-  return (
-    summaryTokens +
-    dekiContextMessages(messages, compaction).reduce((total, message) => total + messageTokens(message), 0) +
-    512
-  );
+function estimateTextTokens(text: string | null | undefined): number {
+  const trimmed = text?.trim() ?? "";
+  return trimmed ? Math.ceil(trimmed.length / 4) : 0;
 }
 
-function shouldCompactDekiHistory(
-  messages: DekiMessage[],
-  compaction: DekiCompactionState,
-  connection: DekiCompactionConnection | null | undefined,
-): boolean {
-  const maxContext = dekiConnectionMaxContext(connection);
-  const threshold = Math.floor(maxContext * DEKI_COMPACTION_THRESHOLD);
-  if (estimateDekiContextTokens(messages, compaction) < threshold) return false;
-  return messages.length - compactedThroughIndex(messages, compaction) > COMPACTION_TAIL_MIN_MESSAGES + 2;
+function estimateMessageTokens(message: DekiMessage): number {
+  return estimateTextTokens(message.content) + COMPACTION_MESSAGE_OVERHEAD_TOKENS;
 }
 
-function selectRecentTail(messages: DekiMessage[], maxContext: number): DekiMessage[] {
-  const tokenBudget = Math.max(1024, Math.floor(maxContext * COMPACTION_TAIL_CONTEXT_SHARE));
-  const tail: DekiMessage[] = [];
-  let tokens = 0;
-
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    const nextTokens = tokens + messageTokens(message);
-    if (
-      tail.length >= COMPACTION_TAIL_MIN_MESSAGES &&
-      (nextTokens > tokenBudget || tail.length >= COMPACTION_TAIL_MAX_MESSAGES)
-    ) {
-      break;
-    }
-    tail.unshift(message);
-    tokens = nextTokens;
+function resolveMaxContext(connection: DekiCompactionConnection): number {
+  const raw = connection.maxContext;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
   }
-
-  return tail;
+  return DEFAULT_MAX_CONTEXT;
 }
 
-function fitCompactionTranscript(value: string, maxChars: number): string {
-  if (value.length <= maxChars) return value;
+function trimCompactionTranscript(transcript: string, maxChars: number): string {
+  if (transcript.length <= maxChars) return transcript;
   const headChars = Math.floor(maxChars * 0.35);
   const tailChars = Math.floor(maxChars * 0.6);
-  return `${value.slice(0, headChars)}\n\n[Transcript middle omitted during compaction input trimming.]\n\n${value.slice(-tailChars)}`;
+  return `${transcript.slice(0, headChars).trimEnd()}${COMPACTION_OMISSION_MARKER}${transcript.slice(transcript.length - tailChars).trimStart()}`;
 }
 
-function formatCompactionTranscript(messages: DekiMessage[], maxContext: number): string {
-  const transcript = messages
-    .map((message) => `${message.role === "assistant" ? "Deki-senpai" : "User"}: ${message.content.trim()}`)
-    .filter((line) => line.trim().length > 0)
-    .join("\n\n");
-  const maxChars = Math.max(12_000, Math.min(96_000, Math.floor(maxContext * 2.4)));
-  return fitCompactionTranscript(transcript, maxChars);
-}
-
-function normalizeDekiCompactionSummary(value: string): string {
-  return extractLeadingThinkingBlocks(value)
-    .cleanText.trim()
-    .replace(/^```(?:markdown|md|text)?\s*/i, "")
-    .replace(/```$/i, "")
-    .trim();
+function stripOuterMarkdownFence(text: string): string {
+  const trimmed = text.trim();
+  const match = trimmed.match(/^```[^\n]*\n([\s\S]*?)\n```$/);
+  return match ? match[1]!.trim() : trimmed;
 }
 
 export async function compactDekiHistory({
@@ -197,62 +131,94 @@ export async function compactDekiHistory({
   connection: DekiCompactionConnection;
   llm: LlmGateway;
 }): Promise<{ compacted: boolean; compaction: DekiCompactionState }> {
-  if (!shouldCompactDekiHistory(messages, compaction, connection)) {
+  const maxContext = resolveMaxContext(connection);
+  const throughId = compaction.compactedThroughMessageId;
+  const foundIndex = throughId ? messages.findIndex((message) => message.id === throughId) : -1;
+  const compactedCount = foundIndex >= 0 ? foundIndex + 1 : 0;
+  const uncompacted = messages.slice(compactedCount);
+
+  if (uncompacted.length <= COMPACTION_TAIL_MIN_MESSAGES + 2) {
     return { compacted: false, compaction };
   }
 
-  const maxContext = dekiConnectionMaxContext(connection);
-  const recentTail = selectRecentTail(messages, maxContext);
-  const tailStartId = recentTail[0]?.id;
-  const tailStartIndex = tailStartId ? messages.findIndex((message) => message.id === tailStartId) : messages.length;
-  const firstUncompactedIndex = compactedThroughIndex(messages, compaction) + 1;
-  const messagesToCompact = messages.slice(firstUncompactedIndex, Math.max(firstUncompactedIndex, tailStartIndex));
-  const compactedThroughMessageId = messagesToCompact.at(-1)?.id ?? compaction.compactedThroughMessageId;
+  let estimatedTokens = COMPACTION_OVERHEAD_TOKENS + estimateTextTokens(compaction.compactedSummary);
+  for (const message of uncompacted) {
+    estimatedTokens += estimateMessageTokens(message);
+  }
 
-  if (!messagesToCompact.length || !compactedThroughMessageId) {
+  if (estimatedTokens < Math.floor(maxContext * 0.8)) {
     return { compacted: false, compaction };
   }
 
-  const previousSummary = compaction.compactedSummary?.trim()
-    ? `Existing compact summary:\n${compaction.compactedSummary.trim()}`
-    : "Existing compact summary: none";
-  const transcript = formatCompactionTranscript(messagesToCompact, maxContext);
-  const summary = normalizeDekiCompactionSummary(
-    await llm.complete({
-      connectionId: connection.id ?? null,
-      model: connection.model ?? undefined,
-      messages: [
-        {
-          role: "system",
-          content: [
-            "You compact Deki-senpai's conversation history for future turns.",
-            "Preserve durable user preferences, implementation decisions, unresolved tasks, important discoveries, and the latest project state.",
-            "Discard greetings, filler, repeated status updates, and details superseded by later messages.",
-            "Write concise but specific notes that Deki-senpai can rely on as memory. Do not answer the user.",
-          ].join("\n"),
-        },
-        {
-          role: "user",
-          content: `${previousSummary}\n\nTranscript to merge into the compact summary:\n${transcript}`,
-        },
-      ],
-      parameters: {
-        temperature: 0.2,
-        maxTokens: COMPACTION_RESPONSE_TOKENS,
-      },
-    }),
+  const tailTokenBudget = Math.max(1024, Math.floor(maxContext * 0.25));
+  let tailCount = 0;
+  let tailTokens = 0;
+  for (let index = uncompacted.length - 1; index >= 0; index -= 1) {
+    const tokens = estimateMessageTokens(uncompacted[index]!);
+    if (tailCount >= COMPACTION_TAIL_MIN_MESSAGES) {
+      if (tailCount >= COMPACTION_TAIL_MAX_MESSAGES) break;
+      if (tailTokens + tokens > tailTokenBudget) break;
+    }
+    tailCount += 1;
+    tailTokens += tokens;
+  }
+
+  const splitIndex = uncompacted.length - tailCount;
+  if (splitIndex <= 0) {
+    return { compacted: false, compaction };
+  }
+
+  const toCompact = uncompacted.slice(0, splitIndex);
+  const rawTranscript = toCompact
+    .map((message) => `${message.role === "assistant" ? "Deki-senpai" : "User"}: ${message.content.trim()}`)
+    .join("\n\n");
+
+  const maxInputChars = Math.max(
+    COMPACTION_MIN_INPUT_CHARS,
+    Math.min(COMPACTION_MAX_INPUT_CHARS, Math.floor(maxContext * 2.4)),
   );
+  const transcript = trimCompactionTranscript(rawTranscript, maxInputChars);
 
-  if (!summary) {
+  const userParts: string[] = [];
+  if (compaction.compactedSummary?.trim()) {
+    userParts.push(`Prior compacted summary:\n${compaction.compactedSummary.trim()}`);
+  }
+  userParts.push(`Conversation turns to compact:\n${transcript}`);
+
+  const rawSummary = await llm.complete({
+    connectionId: connection.id ?? null,
+    provider: connection.provider ?? null,
+    model: connection.model ?? null,
+    messages: [
+      {
+        role: "system",
+        content:
+          "Compact the earlier Deki-senpai conversation into concise, accurate notes. Preserve key facts, user preferences, decisions, library items discussed, and open tasks. Return plain markdown notes only.",
+      },
+      {
+        role: "user",
+        content: userParts.join("\n\n"),
+      },
+    ],
+    parameters: {
+      temperature: 0.2,
+      maxTokens: 2048,
+    },
+  });
+
+  const { cleanText } = extractLeadingThinkingBlocks(rawSummary);
+  const compactedSummary = stripOuterMarkdownFence(cleanText);
+  if (!compactedSummary) {
     return { compacted: false, compaction };
   }
 
+  const lastCompacted = toCompact.at(-1)!;
   return {
     compacted: true,
     compaction: {
-      compactedSummary: summary,
+      compactedSummary,
       compactedAt: new Date().toISOString(),
-      compactedThroughMessageId,
+      compactedThroughMessageId: lastCompacted.id,
     },
   };
 }

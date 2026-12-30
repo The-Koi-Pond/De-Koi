@@ -105,8 +105,8 @@ pub fn agent_runs_clear_for_chat(
 pub fn agent_runs_list_for_chat(
     state: State<'_, AppState>,
     chat_id: String,
-) -> Result<Vec<Value>, AppError> {
-    agents::list_agent_runs_for_chat(&state, &chat_id)
+) -> Result<Value, AppError> {
+    agents::list_agent_runs_for_chat(&state, &chat_id).map(Value::Array)
 }
 
 #[tauri::command]

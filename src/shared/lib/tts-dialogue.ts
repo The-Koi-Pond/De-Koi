@@ -6,29 +6,13 @@ import {
   stripSurroundingDialogueQuotes,
 } from "./dialogue-quotes";
 
-export function clientSidePlaybackRate(cfg: TTSConfig | null | undefined): number {
-  if (!cfg || cfg.source !== "openai") return 1;
-
-  const baseUrl = (cfg.baseUrl || "").toLowerCase();
-  if (baseUrl.includes("api.openai.com")) return 1;
-
-  return Number.isFinite(cfg.speed) && cfg.speed > 0 ? cfg.speed : 1;
-}
-
-interface TTSUtterance {
-  text: string;
-  speaker?: string;
-  tone?: string;
-}
-
 export interface TTSVoiceRequest {
   text: string;
   speaker?: string;
   tone?: string;
   voice?: string;
-  /** "sound_effect" plays a generated sound described by `text` instead of speaking it. */
   kind?: TtsAudioKind;
-  /** Silence before this part when it's played in a sequence, in milliseconds. Not part of the audio. */
+  durationSeconds?: number;
   pauseBeforeMs?: number;
 }
 
@@ -37,105 +21,133 @@ export interface CachedTTSVoiceRequest extends TTSVoiceRequest {
   cacheAliases?: string[];
 }
 
-const TTS_NARRATOR_SPEAKER = "__tts_narrator__";
+const SYNTHETIC_NARRATOR_SPEAKER = "__narrator__";
+const MAX_TTS_CHUNK_LENGTH = 900;
 
-function isSyntheticTTSNarrator(speaker?: string | null): boolean {
-  return speaker === TTS_NARRATOR_SPEAKER;
+const THINKING_BLOCK_RE = /<(think|thinking|thought)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const SPEAKER_TAG_RE = /<speaker(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\s+([^>]*))>([\s\S]*?)<\/speaker>/gi;
+const VN_LINE_RE = /^\s*\[([^\]]+)\](?:\[([^\]]+)\])?\s*:\s*(.+)$/;
+const DIALOGUE_QUOTE_SPAN_RE = new RegExp(DIALOGUE_QUOTE_PATTERN_SOURCE, "g");
+const DIALOGUE_QUOTE_CAPTURE_RE = new RegExp(DIALOGUE_QUOTE_CAPTURE_GROUP_PATTERN_SOURCE, "g");
+
+const MALE_NPC_HINTS = new Set([
+  "mr",
+  "sir",
+  "lord",
+  "king",
+  "prince",
+  "duke",
+  "baron",
+  "count",
+  "man",
+  "boy",
+  "father",
+  "dad",
+  "brother",
+  "son",
+  "husband",
+  "uncle",
+  "guy",
+  "gentleman",
+  "male",
+  "fellow",
+  "lad",
+  "waiter",
+  "butler",
+  "priest",
+  "monk",
+]);
+
+const FEMALE_NPC_HINTS = new Set([
+  "ms",
+  "mrs",
+  "miss",
+  "lady",
+  "queen",
+  "princess",
+  "duchess",
+  "baroness",
+  "countess",
+  "woman",
+  "girl",
+  "mother",
+  "mom",
+  "sister",
+  "daughter",
+  "wife",
+  "aunt",
+  "gal",
+  "female",
+  "maiden",
+  "madam",
+  "madame",
+  "mistress",
+  "lass",
+  "waitress",
+  "maid",
+  "nun",
+  "priestess",
+]);
+
+export function clientSidePlaybackRate(config?: Pick<TTSConfig, "source" | "baseUrl" | "speed"> | null): number {
+  if (!config || config.source !== "openai") return 1;
+  const baseUrl = (config.baseUrl ?? "").toLowerCase();
+  if (baseUrl.includes("api.openai.com")) return 1;
+  const speed = config.speed;
+  return typeof speed === "number" && Number.isFinite(speed) && speed > 0 ? speed : 1;
 }
 
-export function normalizeTTSCharacterName(value?: string | null): string {
-  return (value ?? "").toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+export function normalizeTTSCharacterName(name?: string | null): string {
+  if (!name) return "";
+  return name.toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-function normalizeTTSCharacterBaseName(value?: string | null): string {
-  let normalized = normalizeTTSCharacterName(value);
-  let previous = "";
-  while (normalized && normalized !== previous) {
-    previous = normalized;
-    normalized = normalized.replace(/\s*(?:\([^()]*\)|\[[^\]]*\]|\{[^{}]*})\s*$/g, "").trim();
-  }
-
-  const separatedVariant = normalized.match(/^(.+?)\s+(?:[-–—:|])\s+[^-–—:|]+$/);
-  const base = separatedVariant?.[1]?.trim();
-  return base && base.length > 0 ? base : normalized;
-}
-
-function ttsConfigMatchesSpeaker(
-  _config: Pick<TTSConfig, "dialogueScope" | "dialogueCharacterName">,
-  _speaker?: string | null,
-) {
-  return true;
-}
-
-type TTSNpcVoiceGender = "male" | "female" | "unknown";
-
-interface TTSNpcVoiceHint {
-  name: string;
-  description?: string | null;
-  gender?: string | null;
-  pronouns?: string | null;
-  notes?: string[] | null;
-}
-
-const MALE_NPC_HINTS =
-  /\b(he|him|his|himself|man|male|boy|father|brother|son|husband|king|prince|lord|sir|gentleman|waiter|barman|guard|soldier|wizard|priest)\b/i;
-const FEMALE_NPC_HINTS =
-  /\b(she|her|hers|herself|woman|female|girl|mother|sister|daughter|wife|queen|princess|lady|madam|waitress|barmaid|maid|witch|priestess)\b/i;
-
-function stableTTSIndex(seed: string, length: number): number {
-  if (length <= 0) return 0;
-  let hash = 0;
-  for (let index = 0; index < seed.length; index += 1) {
-    hash = (hash << 5) - hash + seed.charCodeAt(index);
-    hash |= 0;
-  }
-  return Math.abs(hash) % length;
-}
-
-export function hashTTSCacheKey(value: string): string {
+function hashDjb2Unsigned(input: string): number {
   let hash = 5381;
-  for (let index = 0; index < value.length; index += 1) {
-    hash = (hash * 33) ^ value.charCodeAt(index);
+  for (let index = 0; index < input.length; index += 1) {
+    hash = ((hash * 33) ^ input.charCodeAt(index)) >>> 0;
   }
-  return (hash >>> 0).toString(36);
+  return hash >>> 0;
 }
 
-function buildTTSConfigCacheSignature(config: TTSConfig): string {
-  return [
-    config.source,
-    config.baseUrl,
-    config.model,
-    config.audioFormat,
-    config.speed,
-    config.elevenLabsStability,
-    config.elevenLabsLanguageCode,
-    config.voice,
-    config.narratorVoiceEnabled ? "narrator-voice" : "narrator-global",
-    config.narratorVoice,
-    config.voiceMode,
-    JSON.stringify(config.voiceAssignments ?? []),
-    config.npcDefaultVoicesEnabled ? "npc-defaults" : "npc-global",
-    JSON.stringify(config.npcDefaultMaleVoices ?? []),
-    JSON.stringify(config.npcDefaultFemaleVoices ?? []),
-  ].join("\n");
+export function hashTTSCacheKey(input: string): string {
+  return hashDjb2Unsigned(input).toString(36);
+}
+
+function buildConfigSignature(config: Partial<TTSConfig>): string {
+  return JSON.stringify([
+    config.source ?? "",
+    (config.baseUrl ?? "").trim().toLowerCase(),
+    config.model ?? "",
+    config.audioFormat ?? "",
+    config.voice ?? "",
+    config.speed ?? 1,
+    config.elevenLabsStability ?? 0.5,
+    config.elevenLabsLanguageCode ?? "",
+    config.voiceMode ?? "single",
+    Boolean(config.narratorVoiceEnabled),
+    config.narratorVoice ?? "",
+  ]);
 }
 
 export function withTTSVoiceRequestCacheKeys(
-  requests: TTSVoiceRequest[],
-  config: TTSConfig,
+  requests: readonly TTSVoiceRequest[],
+  config: Partial<TTSConfig>,
   messageId: string,
 ): CachedTTSVoiceRequest[] {
-  const configSignature = buildTTSConfigCacheSignature(config);
+  const configSignature = buildConfigSignature(config);
   return requests.map((request, index) => {
-    const requestSignature = [
+    const textSignature = JSON.stringify([
       configSignature,
+      request.kind ?? "speech",
+      request.durationSeconds ?? "",
       request.voice ?? "",
       request.speaker ?? "",
       request.tone ?? "",
       request.text,
-    ].join("\n");
-    const textHash = hashTTSCacheKey(requestSignature);
-    const messageHash = hashTTSCacheKey(`${messageId}\n${index}\n${requestSignature}`);
+    ]);
+    const textHash = hashTTSCacheKey(textSignature);
+    const messageHash = hashTTSCacheKey(`${messageId}|${index}|${textSignature}`);
     return {
       ...request,
       cacheKey: `chat-voice-line-v1:${messageId}:${index}:${messageHash}`,
@@ -144,364 +156,381 @@ export function withTTSVoiceRequestCacheKeys(
   });
 }
 
-function inferTTSNpcVoiceGender(hint?: TTSNpcVoiceHint | null): TTSNpcVoiceGender {
-  const explicitText = [hint?.gender, hint?.pronouns].filter(Boolean).join(" ");
-  if (/\b(she|her|hers|female|feminine|woman|girl)\b/i.test(explicitText)) return "female";
-  if (/\b(he|him|his|male|masculine|man|boy)\b/i.test(explicitText)) return "male";
-  if (/\b(they|them|their|nonbinary|non-binary|neutral|unknown)\b/i.test(explicitText)) return "unknown";
-
-  const text = [hint?.name, hint?.description, ...(hint?.notes ?? [])].filter(Boolean).join(" ");
-  if (!text.trim()) return "unknown";
-
-  const female = FEMALE_NPC_HINTS.test(text);
-  const male = MALE_NPC_HINTS.test(text);
-  if (female && !male) return "female";
-  if (male && !female) return "male";
-  return "unknown";
-}
-
-function sameVoicePool(left: string[], right: string[]): boolean {
-  if (left.length === 0 || right.length === 0 || left.length !== right.length) return false;
-  const rightSet = new Set(right);
-  return left.every((voice) => rightSet.has(voice));
-}
-
-function resolveNpcDefaultVoice(
-  config: Partial<
-    Pick<TTSConfig, "source" | "npcDefaultVoicesEnabled" | "npcDefaultMaleVoices" | "npcDefaultFemaleVoices">
-  >,
-  npcHint?: TTSNpcVoiceHint | null,
+export function resolveTTSNarratorVoice(
+  config: Pick<TTSConfig, "voice" | "narratorVoiceEnabled" | "narratorVoice">,
 ): string {
-  if (config.source !== "elevenlabs" || !config.npcDefaultVoicesEnabled || !npcHint) return "";
+  if (config.narratorVoiceEnabled) {
+    const dedicated = (config.narratorVoice ?? "").trim();
+    if (dedicated) return dedicated;
+  }
+  return (config.voice ?? "").trim();
+}
 
-  const maleVoices = (config.npcDefaultMaleVoices ?? []).filter(Boolean);
-  const femaleVoices = (config.npcDefaultFemaleVoices ?? []).filter(Boolean);
-  const gender = inferTTSNpcVoiceGender(npcHint);
-  const poolsAreUnpartitioned = sameVoicePool(maleVoices, femaleVoices);
+function stripSpeakerBaseName(name: string): string {
+  const stripped = name
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/\s*\[[^\]]*\]/g, "")
+    .replace(/\s+[-–—:]\s+.*$/, "");
+  return normalizeTTSCharacterName(stripped);
+}
+
+function inferNpcGender(speaker: string): "male" | "female" | "neutral" {
+  const tokens = normalizeTTSCharacterName(speaker)
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  for (const token of tokens) {
+    if (FEMALE_NPC_HINTS.has(token)) return "female";
+    if (MALE_NPC_HINTS.has(token)) return "male";
+  }
+  return "neutral";
+}
+
+function pickNpcDefaultVoice(config: TTSConfig, normalizedSpeaker: string): string {
+  const malePool = (config.npcDefaultMaleVoices ?? []).map((voice) => voice.trim()).filter(Boolean);
+  const femalePool = (config.npcDefaultFemaleVoices ?? []).map((voice) => voice.trim()).filter(Boolean);
+  const combinedPool = Array.from(new Set([...malePool, ...femalePool]));
+  if (combinedPool.length === 0) return "";
+
+  const gender = inferNpcGender(normalizedSpeaker);
   const pool =
-    gender === "female"
-      ? !poolsAreUnpartitioned && femaleVoices.length > 0
-        ? femaleVoices
-        : []
-      : gender === "male"
-        ? !poolsAreUnpartitioned && maleVoices.length > 0
-          ? maleVoices
-          : []
-        : [...new Set([...femaleVoices, ...maleVoices])];
+    gender === "male" && malePool.length > 0
+      ? malePool
+      : gender === "female" && femalePool.length > 0
+        ? femalePool
+        : combinedPool;
 
-  if (pool.length === 0) return "";
-  const seed = normalizeTTSCharacterName(npcHint.name) || npcHint.name;
-  return pool[stableTTSIndex(seed, pool.length)] ?? "";
+  return pool[hashDjb2Unsigned(normalizedSpeaker) % pool.length] ?? "";
 }
 
 export function resolveTTSVoiceForSpeaker(
-  config: Pick<TTSConfig, "voice"> &
-    Partial<
-      Pick<
-        TTSConfig,
-        | "source"
-        | "voiceMode"
-        | "voiceAssignments"
-        | "narratorVoiceEnabled"
-        | "narratorVoice"
-        | "npcDefaultVoicesEnabled"
-        | "npcDefaultMaleVoices"
-        | "npcDefaultFemaleVoices"
-      >
-    >,
+  config: TTSConfig,
   speaker?: string | null,
   characterId?: string | null,
-  npcHint?: TTSNpcVoiceHint | null,
 ): string {
-  const fallbackVoice = config.voice ?? "";
-  if (config.narratorVoiceEnabled && isSyntheticTTSNarrator(speaker) && (config.voiceMode ?? "single") === "single") {
-    return config.narratorVoice || fallbackVoice;
+  const rawSpeaker = (speaker ?? "").trim();
+  const isSyntheticNarrator = rawSpeaker === SYNTHETIC_NARRATOR_SPEAKER;
+  const normalizedSpeaker = isSyntheticNarrator ? "narrator" : normalizeTTSCharacterName(rawSpeaker);
+
+  if (isSyntheticNarrator && config.voiceMode === "single" && config.narratorVoiceEnabled) {
+    return resolveTTSNarratorVoice(config);
   }
 
   if (config.voiceMode === "per-character") {
-    const assignments = Array.isArray(config.voiceAssignments) ? config.voiceAssignments : [];
-    const normalizedSpeaker = normalizeTTSCharacterName(speaker);
-    const exactAssignment = assignments.find((entry) => {
-      if (!entry.voice) return false;
-      if (characterId && entry.characterId === characterId) return true;
-      return normalizedSpeaker.length > 0 && normalizeTTSCharacterName(entry.characterName) === normalizedSpeaker;
-    });
-    if (exactAssignment?.voice) return exactAssignment.voice;
+    const validAssignments = (config.voiceAssignments ?? []).filter((entry) => (entry.voice ?? "").trim().length > 0);
+    const trimmedCharId = (characterId ?? "").trim();
 
-    const normalizedSpeakerBase = normalizeTTSCharacterBaseName(speaker);
-    if (normalizedSpeakerBase) {
-      const baseMatchedVoices = new Set<string>();
-      for (const entry of assignments) {
-        if (!entry.voice || !entry.characterName) continue;
-        if (normalizeTTSCharacterBaseName(entry.characterName) === normalizedSpeakerBase) {
-          baseMatchedVoices.add(entry.voice);
+    if (trimmedCharId) {
+      const byId = validAssignments.find((entry) => entry.characterId.trim() === trimmedCharId);
+      if (byId) return byId.voice.trim();
+    }
+
+    if (normalizedSpeaker) {
+      const byExactName = validAssignments.find(
+        (entry) => normalizeTTSCharacterName(entry.characterName) === normalizedSpeaker,
+      );
+      if (byExactName) return byExactName.voice.trim();
+
+      const targetBase = stripSpeakerBaseName(rawSpeaker);
+      if (targetBase) {
+        const baseMatches = validAssignments.filter(
+          (entry) => stripSpeakerBaseName(entry.characterName) === targetBase,
+        );
+        const uniqueVoices = new Set(baseMatches.map((entry) => entry.voice.trim()));
+        if (uniqueVoices.size === 1) {
+          return baseMatches[0]!.voice.trim();
         }
       }
-      if (baseMatchedVoices.size === 1) return [...baseMatchedVoices][0] ?? "";
     }
+
+    if ((isSyntheticNarrator || normalizedSpeaker === "narrator") && config.narratorVoiceEnabled) {
+      return resolveTTSNarratorVoice(config);
+    }
+  } else if (normalizedSpeaker === "narrator" && config.narratorVoiceEnabled) {
+    return resolveTTSNarratorVoice(config);
   }
 
-  const npcDefaultVoice = resolveNpcDefaultVoice(config, npcHint);
-  if (npcDefaultVoice) return npcDefaultVoice;
-  if (config.source === "elevenlabs" && config.npcDefaultVoicesEnabled && npcHint) return "";
-  return fallbackVoice;
+  if (
+    config.source === "elevenlabs" &&
+    config.npcDefaultVoicesEnabled &&
+    normalizedSpeaker &&
+    !isSyntheticNarrator &&
+    normalizedSpeaker !== "narrator"
+  ) {
+    const npcVoice = pickNpcDefaultVoice(config, normalizedSpeaker);
+    if (npcVoice) return npcVoice;
+  }
+
+  return (config.voice ?? "").trim();
 }
 
-export function resolveTTSNarratorVoice(
-  config: Pick<TTSConfig, "voice"> & Partial<Pick<TTSConfig, "narratorVoiceEnabled" | "narratorVoice">>,
-): string {
-  const fallbackVoice = config.voice ?? "";
-  return config.narratorVoiceEnabled ? config.narratorVoice || fallbackVoice : fallbackVoice;
+function cleanTTSText(text: string): string {
+  let cleaned = text.replace(THINKING_BLOCK_RE, " ");
+  let previous = "";
+  while (cleaned !== previous) {
+    previous = cleaned;
+    cleaned = cleaned.replace(/\{[A-Za-z0-9_-]+\s*:\s*([^{}]*)\}/g, "$1");
+  }
+  cleaned = cleaned.replace(/\[[A-Za-z0-9_-]+\s*:[^\]]*\]/g, " ");
+  cleaned = cleaned.replace(/<[^>]+>/g, " ");
+  return cleaned.replace(/\s+/g, " ").trim();
 }
 
-function cleanTTSInputText(value: string): string {
-  return value
-    .replace(/\{(shake|shout|whisper|glow|pulse|wave|flicker|drip|bounce|tremble|glitch|expand):([^}]+)\}/gi, "$2")
-    .replace(/\[[a-z_]+:[^\]]*\]/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+function findLastBoundary(slice: string, pattern: RegExp): number {
+  let lastEnd = -1;
+  pattern.lastIndex = 0;
+  let match = pattern.exec(slice);
+  while (match !== null) {
+    const end = match.index + match[0].length;
+    if (end > 0) {
+      lastEnd = end;
+    }
+    if (match[0].length === 0) {
+      pattern.lastIndex += 1;
+    }
+    match = pattern.exec(slice);
+  }
+  return lastEnd;
 }
 
-const DEFAULT_TTS_CHUNK_CHAR_LIMIT = 900;
-
-function splitOversizedTTSPiece(value: string, maxChars: number): string[] {
+function splitLongChunk(text: string, maxLength: number): string[] {
   const chunks: string[] = [];
-  let current = "";
-  const words = value.split(/\s+/).filter(Boolean);
+  let remaining = text.trim();
 
-  for (const word of words) {
-    if (word.length > maxChars) {
-      if (current) {
-        chunks.push(current);
-        current = "";
-      }
-      for (let index = 0; index < word.length; index += maxChars) {
-        chunks.push(word.slice(index, index + maxChars));
-      }
-      continue;
+  while (remaining.length > maxLength) {
+    const slice = remaining.slice(0, maxLength);
+    let splitAt = findLastBoundary(
+      slice,
+      /[.!?\u2026\u3002\uff01\uff1f]+(?:["'\u201d\u2019\u00bb\u300d\u300f)\]}]+)?(?=\s|$)/g,
+    );
+    if (splitAt <= 0) {
+      splitAt = findLastBoundary(slice, /[,;:\u2014\u2013]+(?=\s|$)/g);
+    }
+    if (splitAt <= 0) {
+      splitAt = slice.lastIndexOf(" ");
+    }
+    if (splitAt <= 0) {
+      splitAt = maxLength;
     }
 
-    const next = current ? `${current} ${word}` : word;
-    if (next.length <= maxChars) {
-      current = next;
-    } else {
-      if (current) chunks.push(current);
-      current = word;
-    }
+    const head = remaining.slice(0, splitAt).trim();
+    if (head) chunks.push(head);
+    remaining = remaining.slice(splitAt).trim();
   }
 
-  if (current) chunks.push(current);
+  if (remaining) chunks.push(remaining);
   return chunks;
 }
 
-function packTTSChunkPieces(pieces: string[], maxChars: number): string[] {
-  const chunks: string[] = [];
-  let current = "";
+export function splitTTSChunks(text: string, maxChunkLength = MAX_TTS_CHUNK_LENGTH): string[] {
+  const limit = Math.max(1, Math.floor(maxChunkLength));
+  const paragraphs = text.split(/\r?\n\s*\r?\n/);
+  const result: string[] = [];
 
-  for (const piece of pieces.map((part) => part.trim()).filter(Boolean)) {
-    if (piece.length > maxChars) {
-      if (current) {
-        chunks.push(current);
-        current = "";
-      }
-      const clausePieces = piece.match(/[^,;:]+[,;:]?|[,;:]+/g)?.filter((part) => part.trim()) ?? [];
-      if (clausePieces.length > 1 && clausePieces.every((part) => part.trim().length < piece.length)) {
-        chunks.push(...packTTSChunkPieces(clausePieces, maxChars));
-      } else {
-        chunks.push(...splitOversizedTTSPiece(piece, maxChars));
-      }
-      continue;
-    }
-
-    const next = current ? `${current} ${piece}` : piece;
-    if (next.length <= maxChars) {
-      current = next;
+  for (const paragraph of paragraphs) {
+    const cleaned = cleanTTSText(paragraph);
+    if (!cleaned) continue;
+    if (cleaned.length <= limit) {
+      result.push(cleaned);
     } else {
-      if (current) chunks.push(current);
-      current = piece;
+      result.push(...splitLongChunk(cleaned, limit));
     }
   }
 
-  if (current) chunks.push(current);
-  return chunks;
+  return result;
 }
 
-function splitCleanTTSInputIntoChunks(value: string, maxChars = DEFAULT_TTS_CHUNK_CHAR_LIMIT): string[] {
-  if (value.length <= maxChars) return [value];
-  const sentencePieces = value.match(/[^.!?…。！？]+(?:[.!?…。！？]+["')\]}»”’]*)?|[.!?…。！？]+["')\]}»”’]*|.+/g) ?? [
-    value,
-  ];
-  return packTTSChunkPieces(sentencePieces, maxChars);
+function parseSpeakerTagAttributes(rawAttrs: string): { speaker: string; tone?: string } {
+  const nameMatch = rawAttrs.match(/(?:name|speaker)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+  const toneMatch = rawAttrs.match(/tone\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+  return {
+    speaker: (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? "").trim(),
+    tone: (toneMatch?.[1] ?? toneMatch?.[2] ?? toneMatch?.[3] ?? "").trim() || undefined,
+  };
 }
 
-export function splitTTSChunks(value: string): string[] {
-  return value
-    .split(/\r?\n+/)
-    .map(cleanTTSInputText)
-    .filter(Boolean)
-    .flatMap((chunk) => splitCleanTTSInputIntoChunks(chunk));
-}
-
-function splitQuotedDialogueAndNarration(text: string, fallbackSpeaker?: string | null): TTSUtterance[] {
-  const quoteRe = new RegExp(DIALOGUE_QUOTE_PATTERN_SOURCE, "g");
-  const utterances: TTSUtterance[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = quoteRe.exec(text)) !== null) {
-    const narrationBefore = cleanTTSInputText(text.slice(lastIndex, match.index));
-    if (narrationBefore) {
-      utterances.push({ text: narrationBefore, speaker: TTS_NARRATOR_SPEAKER });
-    }
-
-    const dialogue = cleanTTSInputText(stripSurroundingDialogueQuotes(match[0]));
-    if (dialogue) {
-      utterances.push({ text: dialogue, speaker: fallbackSpeaker || undefined });
-    }
-
-    lastIndex = match.index + match[0].length;
-  }
-
-  const narrationAfter = cleanTTSInputText(text.slice(lastIndex));
-  if (narrationAfter) {
-    utterances.push({ text: narrationAfter, speaker: TTS_NARRATOR_SPEAKER });
-  }
-
-  return utterances;
+function stripOuterQuotes(text: string): string {
+  return stripSurroundingDialogueQuotes(text.trim()).trim();
 }
 
 export function buildTTSVoiceRequests(
-  text: string,
+  content: string,
   config: TTSConfig,
   fallbackSpeaker?: string | null,
   fallbackCharacterId?: string | null,
   resolveCharacterIdForSpeaker?: (speaker?: string | null) => string | null | undefined,
 ): TTSVoiceRequest[] {
-  const hasSpeakerTags = /<speaker="[^"]*">/i.test(text);
-  const shouldExtractUtterances = config.dialogueOnly || hasSpeakerTags;
-  const shouldAutoSplitForNarrator =
-    !hasSpeakerTags &&
-    !config.dialogueOnly &&
-    config.narratorVoiceEnabled &&
-    (config.voiceMode ?? "single") === "single";
-  const utterances =
-    hasSpeakerTags && !config.dialogueOnly
-      ? extractSpeakerTaggedUtterances(text, config, fallbackSpeaker, true)
-      : shouldExtractUtterances
-        ? extractDialogueUtterances(text, config, fallbackSpeaker)
-        : shouldAutoSplitForNarrator
-          ? splitQuotedDialogueAndNarration(text, fallbackSpeaker)
-          : [{ text: cleanTTSInputText(text), speaker: fallbackSpeaker || undefined } satisfies TTSUtterance];
+  const withoutThinking = content.replace(THINKING_BLOCK_RE, "").trim();
+  if (!withoutThinking) return [];
 
-  const fallbackSpeakerKey = normalizeTTSCharacterName(fallbackSpeaker);
-  return utterances.flatMap((utterance) => {
-    const speaker = utterance.speaker || fallbackSpeaker || undefined;
-    const isSyntheticNarrator = isSyntheticTTSNarrator(speaker);
-    const speakerKey = normalizeTTSCharacterName(speaker);
-    const resolvedCharacterId = isSyntheticNarrator
-      ? undefined
-      : speaker
-        ? (resolveCharacterIdForSpeaker?.(speaker) ??
-          (speakerKey && speakerKey === fallbackSpeakerKey ? fallbackCharacterId : undefined))
-        : fallbackCharacterId;
-    const voice = resolveTTSVoiceForSpeaker(config, speaker, resolvedCharacterId);
-    if (config.source === "elevenlabs" && !voice) return [];
-    const requestSpeaker = isSyntheticNarrator ? "Narrator" : speaker;
+  const normalizedFallback = normalizeTTSCharacterName(fallbackSpeaker);
+  const targetDialogueName =
+    config.dialogueScope === "character" ? normalizeTTSCharacterName(config.dialogueCharacterName) : "";
+  const requests: TTSVoiceRequest[] = [];
 
-    return splitTTSChunks(utterance.text).map((chunk) => ({
-      text: chunk,
-      speaker: requestSpeaker,
-      tone: utterance.tone,
-      voice,
-    }));
-  });
-}
-
-function extractDialogueUtterances(
-  text: string,
-  config: Pick<TTSConfig, "dialogueScope" | "dialogueCharacterName">,
-  fallbackSpeaker?: string | null,
-): TTSUtterance[] {
-  const utterances: TTSUtterance[] = [];
-  utterances.push(...extractSpeakerTaggedUtterances(text, config, fallbackSpeaker, false));
-
-  const vnLineRe = /^\s*(?:Dialogue\s*)?\[([^\]]+)\]\s*(?:\[([^\]]+)\])?\s*(?:\[([^\]]+)\])?\s*:\s*(.+)$/i;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    const match = line.match(vnLineRe);
-    if (!match) continue;
-
-    const speaker = match[1]?.trim() || fallbackSpeaker || undefined;
-    const firstTag = match[2]?.trim();
-    const secondTag = match[3]?.trim();
-    const tone =
-      secondTag ||
-      (firstTag && !/^(main|side|extra|thought|action|whisper(?::.+)?)$/i.test(firstTag) ? firstTag : undefined);
-    const spoken = cleanTTSInputText(stripSurroundingDialogueQuotes((match[4] ?? "").trim()));
-    if (spoken && ttsConfigMatchesSpeaker(config, speaker)) {
-      utterances.push({ text: spoken, speaker, tone });
-    }
-  }
-
-  if (utterances.length > 0) {
-    return dedupeUtterances(utterances);
-  }
-
-  const quoteRe = new RegExp(DIALOGUE_QUOTE_CAPTURE_GROUP_PATTERN_SOURCE, "g");
-  let quoteMatch: RegExpExecArray | null;
-  while ((quoteMatch = quoteRe.exec(text)) !== null) {
-    const spoken = cleanTTSInputText(
-      quoteMatch.slice(1).find((group) => typeof group === "string" && group.length > 0) ?? "",
-    );
-    if (spoken && ttsConfigMatchesSpeaker(config, fallbackSpeaker)) {
-      utterances.push({ text: spoken, speaker: fallbackSpeaker || undefined });
-    }
-  }
-
-  return dedupeUtterances(utterances);
-}
-
-function extractSpeakerTaggedUtterances(
-  text: string,
-  config: Pick<TTSConfig, "dialogueScope" | "dialogueCharacterName">,
-  fallbackSpeaker?: string | null,
-  includeNarration = false,
-): TTSUtterance[] {
-  const utterances: TTSUtterance[] = [];
-  const speakerTagRe = /<speaker="([^"]*)">([\s\S]*?)<\/speaker>/gi;
-  let speakerTagMatch: RegExpExecArray | null;
-  let lastIndex = 0;
-
-  const addNarration = (value: string) => {
-    if (!includeNarration) return;
-    const spoken = cleanTTSInputText(value);
-    if (spoken) utterances.push({ text: spoken, speaker: TTS_NARRATOR_SPEAKER });
+  const matchesScope = (speaker?: string | null): boolean => {
+    if (!targetDialogueName) return true;
+    return normalizeTTSCharacterName(speaker) === targetDialogueName;
   };
 
-  while ((speakerTagMatch = speakerTagRe.exec(text)) !== null) {
-    addNarration(text.slice(lastIndex, speakerTagMatch.index));
-
-    const speaker = speakerTagMatch[1]?.trim() || fallbackSpeaker || undefined;
-    const spoken = cleanTTSInputText(stripSurroundingDialogueQuotes((speakerTagMatch[2] ?? "").trim()));
-    if (spoken && ttsConfigMatchesSpeaker(config, speaker)) {
-      utterances.push({ text: spoken, speaker });
+  const resolveCharId = (speaker?: string | null): string | null => {
+    const normalized = normalizeTTSCharacterName(speaker);
+    if (normalized && normalized === normalizedFallback && fallbackCharacterId) {
+      return fallbackCharacterId;
     }
-    lastIndex = speakerTagRe.lastIndex;
+    if (resolveCharacterIdForSpeaker) {
+      return resolveCharacterIdForSpeaker(speaker) ?? null;
+    }
+    return !normalized && fallbackCharacterId ? fallbackCharacterId : null;
+  };
+
+  const pushSegment = (
+    rawText: string,
+    speaker: string | null | undefined,
+    tone?: string,
+    isSyntheticNarrator = false,
+  ): void => {
+    const chunks = splitTTSChunks(rawText);
+    if (chunks.length === 0) return;
+
+    const effectiveSpeaker = isSyntheticNarrator ? SYNTHETIC_NARRATOR_SPEAKER : speaker;
+    const voice = resolveTTSVoiceForSpeaker(
+      config,
+      effectiveSpeaker,
+      isSyntheticNarrator ? null : resolveCharId(speaker),
+    );
+    if (config.source === "elevenlabs" && !voice) return;
+
+    const mappedSpeaker = isSyntheticNarrator ? "Narrator" : (speaker ?? "").trim() || undefined;
+    const trimmedTone = tone?.trim() || undefined;
+
+    for (const chunk of chunks) {
+      requests.push({
+        text: chunk,
+        ...(mappedSpeaker ? { speaker: mappedSpeaker } : {}),
+        ...(trimmedTone ? { tone: trimmedTone } : {}),
+        ...(voice ? { voice } : {}),
+      });
+    }
+  };
+
+  const splitSingleNarratorAndDialogue = (segmentText: string): void => {
+    DIALOGUE_QUOTE_SPAN_RE.lastIndex = 0;
+    let cursor = 0;
+    let match = DIALOGUE_QUOTE_SPAN_RE.exec(segmentText);
+    while (match !== null) {
+      const narration = segmentText.slice(cursor, match.index);
+      if (narration.trim()) {
+        pushSegment(narration, null, undefined, true);
+      }
+      const quoted = stripOuterQuotes(match[0]);
+      if (quoted) {
+        pushSegment(quoted, fallbackSpeaker, undefined, false);
+      }
+      cursor = match.index + match[0].length;
+      match = DIALOGUE_QUOTE_SPAN_RE.exec(segmentText);
+    }
+    const tail = segmentText.slice(cursor);
+    if (tail.trim()) {
+      pushSegment(tail, null, undefined, true);
+    }
+  };
+
+  SPEAKER_TAG_RE.lastIndex = 0;
+  if (SPEAKER_TAG_RE.test(withoutThinking)) {
+    SPEAKER_TAG_RE.lastIndex = 0;
+    let cursor = 0;
+    let match = SPEAKER_TAG_RE.exec(withoutThinking);
+    const useNarratorSplit = config.voiceMode === "single" && config.narratorVoiceEnabled;
+
+    while (match !== null) {
+      const before = withoutThinking.slice(cursor, match.index);
+      if (!config.dialogueOnly && before.trim()) {
+        if (useNarratorSplit) {
+          pushSegment(before, null, undefined, true);
+        } else {
+          pushSegment(before, fallbackSpeaker, undefined, false);
+        }
+      }
+
+      const shorthandSpeaker = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+      const attrParsed = match[4] ? parseSpeakerTagAttributes(match[4]) : { speaker: shorthandSpeaker };
+      const tagSpeaker = attrParsed.speaker || shorthandSpeaker || fallbackSpeaker || "";
+      const innerText = match[5] ?? "";
+
+      if (!config.dialogueOnly || matchesScope(tagSpeaker)) {
+        pushSegment(innerText, tagSpeaker, attrParsed.tone, false);
+      }
+
+      cursor = match.index + match[0].length;
+      match = SPEAKER_TAG_RE.exec(withoutThinking);
+    }
+
+    const tail = withoutThinking.slice(cursor);
+    if (!config.dialogueOnly && tail.trim()) {
+      if (useNarratorSplit) {
+        pushSegment(tail, null, undefined, true);
+      } else {
+        pushSegment(tail, fallbackSpeaker, undefined, false);
+      }
+    }
+    return requests;
   }
 
-  addNarration(text.slice(lastIndex));
-  return utterances;
-}
+  if (config.dialogueOnly) {
+    const lines = withoutThinking.split(/\r?\n/);
+    for (const line of lines) {
+      const vnMatch = line.match(VN_LINE_RE);
+      if (vnMatch) {
+        const vnSpeaker = vnMatch[1]!.trim();
+        const vnTone = vnMatch[2]?.trim() || undefined;
+        const vnText = stripOuterQuotes(vnMatch[3]!);
+        if (matchesScope(vnSpeaker)) {
+          pushSegment(vnText, vnSpeaker, vnTone, false);
+        }
+        continue;
+      }
 
-function dedupeUtterances(utterances: TTSUtterance[]): TTSUtterance[] {
-  const seen = new Set<string>();
-  const result: TTSUtterance[] = [];
-  for (const utterance of utterances) {
-    const key = `${normalizeTTSCharacterName(utterance.speaker)}\n${utterance.text.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(utterance);
+      DIALOGUE_QUOTE_CAPTURE_RE.lastIndex = 0;
+      let match = DIALOGUE_QUOTE_CAPTURE_RE.exec(line);
+      while (match !== null) {
+        const quoted = match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? "";
+        if (quoted.trim() && matchesScope(fallbackSpeaker)) {
+          pushSegment(quoted, fallbackSpeaker, undefined, false);
+        }
+        match = DIALOGUE_QUOTE_CAPTURE_RE.exec(line);
+      }
+    }
+    return requests;
   }
-  return result;
+
+  if (config.voiceMode === "single" && config.narratorVoiceEnabled) {
+    splitSingleNarratorAndDialogue(withoutThinking);
+    return requests;
+  }
+
+  const lines = withoutThinking.split(/\r?\n/);
+  const hasVnLines = lines.some((line) => VN_LINE_RE.test(line));
+  if (hasVnLines) {
+    const proseBuffer: string[] = [];
+    const flushProse = () => {
+      if (proseBuffer.length === 0) return;
+      pushSegment(proseBuffer.join("\n"), fallbackSpeaker, undefined, false);
+      proseBuffer.length = 0;
+    };
+
+    for (const line of lines) {
+      const vnMatch = line.match(VN_LINE_RE);
+      if (vnMatch) {
+        flushProse();
+        pushSegment(stripOuterQuotes(vnMatch[3]!), vnMatch[1]!.trim(), vnMatch[2]?.trim() || undefined, false);
+      } else {
+        proseBuffer.push(line);
+      }
+    }
+    flushProse();
+    return requests;
+  }
+
+  pushSegment(withoutThinking, fallbackSpeaker, undefined, false);
+  return requests;
 }
