@@ -5,7 +5,7 @@ import {
   type CreateAgentConfigInput,
 } from "../../../../engine/contracts/schemas/agent.schema";
 import { BUILT_IN_AGENTS, type AgentResultType } from "../../../../engine/contracts/types/agent";
-import { boolish, isRecord, parseRecord, readNumber, readString } from "../../../../engine/generation/runtime-records";
+import { boolish, isRecord, readNumber, readString } from "../../../../engine/generation/runtime-records";
 import { agentApi } from "../../../../shared/api/agent-api";
 import { storageApi } from "../../../../shared/api/storage-api";
 import { useMutation } from "../../../../shared/hooks/use-mutation";
@@ -156,7 +156,7 @@ export function agentCreditLabel(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function agentEnabledFlag(value: unknown, fallback = false): boolean {
+export function agentEnabledFlag(value: unknown, fallback = true): boolean {
   return boolish(value, fallback);
 }
 
@@ -176,6 +176,7 @@ export function useAgentConfigs(enabled = true) {
     queryKey: agentKeys.all,
     queryFn: () => storageApi.list<AgentConfigRow>("agents"),
     enabled,
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -185,14 +186,18 @@ export function useCustomAgentRuns(chatId: string | null | undefined, enabled = 
   return useQuery({
     queryKey: agentKeys.customRuns(normalizedChatId),
     queryFn: async () => {
-      const rows = await agentApi.listRunsForChat<Record<string, unknown>>(normalizedChatId);
       const cachedAgents = qc.getQueryData<AgentConfigRow[]>(agentKeys.all);
-      const configsById = cachedAgents ? new Map(cachedAgents.map((agent) => [agent.id, agent])) : undefined;
+      const [rows, agents] = await Promise.all([
+        agentApi.listRunsForChat<Record<string, unknown>>(normalizedChatId),
+        cachedAgents ? Promise.resolve(cachedAgents) : storageApi.list<AgentConfigRow>("agents"),
+      ]);
+      const configsById = new Map(agents.map((agent) => [agent.id, agent]));
       return rows
         .map((row) => normalizeAgentRunRow(row, configsById))
         .filter((row): row is AgentRunRow => row !== null && isCustomAgentConfig({ type: row.agentType }));
     },
     enabled: Boolean(normalizedChatId) && enabled,
+    staleTime: 15_000,
   });
 }
 
@@ -205,7 +210,9 @@ export function useUpdateAgent() {
       const patch = updateAgentConfigSchema.parse(rawPatch);
       return storageApi.update<AgentConfigRow>("agents", id, patch);
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: agentKeys.all });
+    },
   });
 }
 
@@ -227,7 +234,9 @@ export function useUploadAgentImage() {
       if (agentType) return agentApi.uploadImageByType<AgentConfigRow>(agentType, image, filename);
       throw new Error("An agent id or type is required to upload an image.");
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: agentKeys.all });
+    },
   });
 }
 
@@ -247,7 +256,9 @@ export function useCreateAgent() {
       const parsed = createAgentConfigSchema.parse(data);
       return storageApi.create<AgentConfigRow>("agents", parsed);
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: agentKeys.all });
+    },
   });
 }
 
@@ -255,12 +266,13 @@ export function useUpdateAgentRunData() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ id, resultData }: { id: string; chatId?: string; resultData: unknown }) =>
-      storageApi.update("agent-runs", id, { resultData: parseRecord(resultData) }),
+      storageApi.update("agent-runs", id, { resultData }),
     onSuccess: (_data, variables) => {
       if (variables.chatId) {
-        return qc.invalidateQueries({ queryKey: agentKeys.customRuns(variables.chatId) });
+        void qc.invalidateQueries({ queryKey: agentKeys.customRuns(variables.chatId) });
+        return;
       }
-      return qc.invalidateQueries({ queryKey: ["agents", "runs"] });
+      void qc.invalidateQueries({ queryKey: ["agents", "runs"] });
     },
   });
 }
@@ -269,6 +281,8 @@ export function useDeleteAgent() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => storageApi.delete("agents", id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: agentKeys.all });
+    },
   });
 }
