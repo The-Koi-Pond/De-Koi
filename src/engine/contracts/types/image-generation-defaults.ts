@@ -3,44 +3,43 @@ export type ImageDefaultsService = "automatic1111" | "comfyui" | "novelai";
 export type ImagePromptWording = "tags" | "descriptive";
 
 export interface Automatic1111Defaults {
-  promptPrefix: string;
-  negativePromptPrefix: string;
-  sampler: string;
-  scheduler: string;
   steps: number;
   cfgScale: number;
+  sampler: string;
+  scheduler: string;
   clipSkip: number | null;
-  restoreFaces: boolean;
   denoisingStrength: number;
+  restoreFaces: boolean;
+  promptPrefix: string;
+  negativePromptPrefix: string;
 }
 
 export interface ComfyUiDefaults {
-  promptPrefix: string;
-  negativePromptPrefix: string;
-  sampler: string;
-  scheduler: string;
   steps: number;
   cfgScale: number;
-  denoisingStrength: number;
+  sampler: string;
+  scheduler: string;
   clipSkip: number | null;
+  denoisingStrength: number;
+  promptPrefix: string;
+  negativePromptPrefix: string;
   uploadPlaceholderOnMissingReference: boolean;
 }
 
 export interface NovelAiDefaults {
-  promptPrefix: string;
-  negativePromptPrefix: string;
-  sampler: string;
-  noiseSchedule: string;
   steps: number;
   promptGuidance: number;
   promptGuidanceRescale: number;
+  sampler: string;
+  noiseSchedule: string;
   undesiredContentPreset: number;
   referenceStrength: number;
   referenceFidelity: number;
+  promptPrefix: string;
+  negativePromptPrefix: string;
 }
 
 export interface ImageGenerationDefaultsProfile {
-  version: 1;
   service: ImageDefaultsService;
   seed: number;
   styleProfileId: string | null;

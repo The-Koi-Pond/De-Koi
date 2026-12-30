@@ -5,99 +5,148 @@ import type {
   ImageGenerationDefaultsProfile,
   ImagePromptWording,
   NovelAiDefaults,
-} from "../types/image-generation-defaults.js";
-import { isRecord, readString } from "../../shared/value-readers";
+} from "../types/image-generation-defaults";
 
 export const IMAGE_DEFAULTS_STORAGE_KEY = "imageGeneration";
 
-export const SD_WEBUI_SAMPLER_OPTIONS = [
-  { value: "", label: "Automatic / backend default" },
+interface SelectOption {
+  value: string;
+  label: string;
+}
+
+export const SD_WEBUI_SAMPLER_OPTIONS: readonly SelectOption[] = [
   { value: "Euler a", label: "Euler a" },
   { value: "Euler", label: "Euler" },
   { value: "DPM++ 2M", label: "DPM++ 2M" },
-  { value: "DPM++ 2M Karras", label: "DPM++ 2M Karras" },
-  { value: "DPM++ SDE", label: "DPM++ SDE" },
-  { value: "DPM++ SDE Karras", label: "DPM++ SDE Karras" },
   { value: "DPM++ 2M SDE", label: "DPM++ 2M SDE" },
-  { value: "UniPC", label: "UniPC" },
+  { value: "DPM++ SDE", label: "DPM++ SDE" },
+  { value: "DPM++ 2S a", label: "DPM++ 2S a" },
   { value: "DDIM", label: "DDIM" },
-  { value: "LMS", label: "LMS" },
+  { value: "UniPC", label: "UniPC" },
   { value: "Heun", label: "Heun" },
-  { value: "DPM2", label: "DPM2" },
-  { value: "DPM2 a", label: "DPM2 a" },
-] as const;
+  { value: "LMS", label: "LMS" },
+];
 
-export const SD_WEBUI_SCHEDULER_OPTIONS = [
-  { value: "", label: "Automatic / backend default" },
-  { value: "Automatic", label: "Automatic" },
-  { value: "Uniform", label: "Uniform" },
+export const SD_WEBUI_SCHEDULER_OPTIONS: readonly SelectOption[] = [
+  { value: "", label: "Automatic" },
   { value: "Karras", label: "Karras" },
   { value: "Exponential", label: "Exponential" },
-  { value: "Polyexponential", label: "Polyexponential" },
   { value: "SGM Uniform", label: "SGM Uniform" },
-  { value: "KL Optimal", label: "KL Optimal" },
-] as const;
+  { value: "Simple", label: "Simple" },
+  { value: "Normal", label: "Normal" },
+  { value: "Beta", label: "Beta" },
+  { value: "Uniform", label: "Uniform" },
+  { value: "Polyexponential", label: "Polyexponential" },
+];
 
-export const COMFYUI_SAMPLER_OPTIONS = [
-  { value: "", label: "Automatic / backend default" },
-  { value: "euler_ancestral", label: "Euler ancestral" },
+export const COMFYUI_SAMPLER_OPTIONS: readonly SelectOption[] = [
+  { value: "euler_ancestral", label: "Euler Ancestral" },
   { value: "euler", label: "Euler" },
-  { value: "dpmpp_2m", label: "DPM++ 2M" },
+  { value: "heun", label: "Heun" },
+  { value: "dpm_2", label: "DPM 2" },
+  { value: "dpm_2_ancestral", label: "DPM 2 Ancestral" },
+  { value: "lms", label: "LMS" },
+  { value: "dpmpp_2s_ancestral", label: "DPM++ 2S Ancestral" },
   { value: "dpmpp_sde", label: "DPM++ SDE" },
+  { value: "dpmpp_2m", label: "DPM++ 2M" },
   { value: "dpmpp_2m_sde", label: "DPM++ 2M SDE" },
+  { value: "dpmpp_3m_sde", label: "DPM++ 3M SDE" },
   { value: "ddim", label: "DDIM" },
   { value: "uni_pc", label: "UniPC" },
-  { value: "lms", label: "LMS" },
-  { value: "heun", label: "Heun" },
-] as const;
+  { value: "uni_pc_bh2", label: "UniPC BH2" },
+  { value: "res_multistep", label: "Res Multistep" },
+];
 
-export const COMFYUI_SCHEDULER_OPTIONS = [
-  { value: "", label: "Automatic / backend default" },
+export const COMFYUI_SCHEDULER_OPTIONS: readonly SelectOption[] = [
   { value: "normal", label: "Normal" },
   { value: "karras", label: "Karras" },
   { value: "exponential", label: "Exponential" },
   { value: "sgm_uniform", label: "SGM Uniform" },
   { value: "simple", label: "Simple" },
-  { value: "ddim_uniform", label: "DDIM uniform" },
-] as const;
+  { value: "ddim_uniform", label: "DDIM Uniform" },
+  { value: "beta", label: "Beta" },
+  { value: "linear_quadratic", label: "Linear Quadratic" },
+  { value: "kl_optimal", label: "KL Optimal" },
+];
 
-export const NOVELAI_SAMPLER_OPTIONS = [
-  { value: "k_euler_ancestral", label: "Euler ancestral" },
+export const NOVELAI_SAMPLER_OPTIONS: readonly SelectOption[] = [
+  { value: "k_euler_ancestral", label: "Euler Ancestral" },
   { value: "k_euler", label: "Euler" },
+  { value: "k_dpmpp_2s_ancestral", label: "DPM++ 2S Ancestral" },
+  { value: "k_dpmpp_2m_sde", label: "DPM++ 2M SDE" },
   { value: "k_dpmpp_2m", label: "DPM++ 2M" },
   { value: "k_dpmpp_sde", label: "DPM++ SDE" },
-  { value: "ddim", label: "DDIM" },
-] as const;
+  { value: "ddim_v3", label: "DDIM v3" },
+];
 
-export const NOVELAI_NOISE_SCHEDULE_OPTIONS = [
+export const NOVELAI_NOISE_SCHEDULE_OPTIONS: readonly SelectOption[] = [
   { value: "karras", label: "Karras" },
-  { value: "native", label: "Native" },
   { value: "exponential", label: "Exponential" },
   { value: "polyexponential", label: "Polyexponential" },
-] as const;
+  { value: "native", label: "Native" },
+];
 
-export interface NormalizeImageGenerationProfileResult {
+interface NormalizeImageGenerationProfileResult {
   profile: ImageGenerationDefaultsProfile;
   changed: boolean;
 }
 
 const MAX_SEED = 4_294_967_295;
 
-function createDefaultAutomatic1111Defaults(): Automatic1111Defaults {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readTrimmedString(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value.trim() : fallback;
+}
+
+function readNonEmptyString(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : fallback;
+}
+
+function clampFloat(value: unknown, fallback: number, min: number, max: number): number {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(num)));
+}
+
+function normalizeNullableClipSkip(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(num)) return null;
+  const truncated = Math.trunc(num);
+  if (truncated <= 0) return null;
+  return Math.max(1, Math.min(12, truncated));
+}
+
+function readPromptWording(value: unknown): ImagePromptWording | undefined {
+  return value === "tags" || value === "descriptive" ? value : undefined;
+}
+
+function defaultAutomatic1111(): Automatic1111Defaults {
   return {
     promptPrefix: "",
     negativePromptPrefix: "",
-    sampler: "Euler a",
-    scheduler: "",
     steps: 20,
     cfgScale: 7,
-    clipSkip: null,
+    sampler: "Euler a",
+    scheduler: "",
     restoreFaces: false,
-    denoisingStrength: 0.6,
+    denoisingStrength: 0.55,
+    clipSkip: null,
   };
 }
 
-function createDefaultComfyUiDefaults(): ComfyUiDefaults {
+function defaultComfyUi(): ComfyUiDefaults {
   return {
     promptPrefix: "",
     negativePromptPrefix: "",
@@ -111,7 +160,7 @@ function createDefaultComfyUiDefaults(): ComfyUiDefaults {
   };
 }
 
-function createDefaultNovelAiDefaults(): NovelAiDefaults {
+function defaultNovelAi(): NovelAiDefaults {
   return {
     promptPrefix: "",
     negativePromptPrefix: "",
@@ -126,187 +175,142 @@ function createDefaultNovelAiDefaults(): NovelAiDefaults {
   };
 }
 
-function parseFiniteNumber(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : null;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function clampInt(value: unknown, min: number, max: number, fallback: number): number {
-  const parsed = parseFiniteNumber(value);
-  if (parsed === null) return fallback;
-  return Math.min(max, Math.max(min, Math.round(parsed)));
-}
-
-function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
-  const parsed = parseFiniteNumber(value);
-  if (parsed === null) return fallback;
-  return Math.min(max, Math.max(min, parsed));
-}
-
-function clampNullableInt(value: unknown, min: number, max: number, fallback: number | null): number | null {
-  if (value === null || value === undefined) return fallback;
-  if (typeof value === "string" && value.trim() === "") return fallback;
-  const parsed = parseFiniteNumber(value);
-  if (parsed === null) return fallback;
-  return Math.min(max, Math.max(min, Math.round(parsed)));
-}
-
-function readBoolean(value: unknown, fallback: boolean): boolean {
-  return typeof value === "boolean" ? value : fallback;
-}
-
-function readTrimmedOrNull(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function readPromptWording(value: unknown): ImagePromptWording | null {
-  return value === "tags" || value === "descriptive" ? value : null;
-}
-
-function normalizeAutomatic1111Block(raw: unknown): Automatic1111Defaults {
-  const defaults = createDefaultAutomatic1111Defaults();
-  if (!isRecord(raw)) return defaults;
-
-  return {
-    promptPrefix: readString(raw.promptPrefix, defaults.promptPrefix),
-    negativePromptPrefix: readString(raw.negativePromptPrefix, defaults.negativePromptPrefix),
-    sampler: readString(raw.sampler, defaults.sampler).trim(),
-    scheduler: readString(raw.scheduler, defaults.scheduler).trim(),
-    steps: clampInt(raw.steps, 1, 150, defaults.steps),
-    cfgScale: clampNumber(raw.cfgScale, 0, 30, defaults.cfgScale),
-    clipSkip: clampNullableInt(raw.clipSkip, 1, 12, defaults.clipSkip),
-    restoreFaces: readBoolean(raw.restoreFaces, defaults.restoreFaces),
-    denoisingStrength: clampNumber(raw.denoisingStrength, 0, 1, defaults.denoisingStrength),
-  };
-}
-
-function normalizeComfyUiBlock(raw: unknown): ComfyUiDefaults {
-  const defaults = createDefaultComfyUiDefaults();
-  if (!isRecord(raw)) return defaults;
-
-  return {
-    promptPrefix: readString(raw.promptPrefix, defaults.promptPrefix),
-    negativePromptPrefix: readString(raw.negativePromptPrefix, defaults.negativePromptPrefix),
-    sampler: readString(raw.sampler, defaults.sampler).trim(),
-    scheduler: readString(raw.scheduler, defaults.scheduler).trim(),
-    steps: clampInt(raw.steps, 1, 150, defaults.steps),
-    cfgScale: clampNumber(raw.cfgScale, 0, 30, defaults.cfgScale),
-    denoisingStrength: clampNumber(raw.denoisingStrength, 0, 1, defaults.denoisingStrength),
-    clipSkip: clampNullableInt(raw.clipSkip, 1, 12, defaults.clipSkip),
-    uploadPlaceholderOnMissingReference: readBoolean(
-      raw.uploadPlaceholderOnMissingReference,
-      defaults.uploadPlaceholderOnMissingReference,
-    ),
-  };
-}
-
-function normalizeNovelAiBlock(raw: unknown): NovelAiDefaults {
-  const defaults = createDefaultNovelAiDefaults();
-  if (!isRecord(raw)) return defaults;
-
-  const sampler = readString(raw.sampler, defaults.sampler).trim();
-  const noiseSchedule = readString(raw.noiseSchedule, defaults.noiseSchedule).trim();
-
-  return {
-    promptPrefix: readString(raw.promptPrefix, defaults.promptPrefix),
-    negativePromptPrefix: readString(raw.negativePromptPrefix, defaults.negativePromptPrefix),
-    sampler: sampler || defaults.sampler,
-    noiseSchedule: noiseSchedule || defaults.noiseSchedule,
-    steps: clampInt(raw.steps, 1, 150, defaults.steps),
-    promptGuidance: clampNumber(raw.promptGuidance, 0, 30, defaults.promptGuidance),
-    promptGuidanceRescale: clampNumber(raw.promptGuidanceRescale, 0, 1, defaults.promptGuidanceRescale),
-    undesiredContentPreset: clampInt(raw.undesiredContentPreset, 0, 4, defaults.undesiredContentPreset),
-    referenceStrength: clampNumber(raw.referenceStrength, 0, 1, defaults.referenceStrength),
-    referenceFidelity: clampNumber(raw.referenceFidelity, 0, 1, defaults.referenceFidelity),
-  };
-}
-
-export function imageSourceToDefaultsService(value: unknown): ImageDefaultsService | null {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "drawthings") return "automatic1111";
-  if (normalized === "automatic1111" || normalized === "comfyui" || normalized === "novelai") {
-    return normalized;
-  }
+export function imageSourceToDefaultsService(source: string | null | undefined): ImageDefaultsService | null {
+  const normalized = typeof source === "string" ? source.trim().toLowerCase() : "";
+  if (normalized === "automatic1111" || normalized === "drawthings") return "automatic1111";
+  if (normalized === "comfyui") return "comfyui";
+  if (normalized === "novelai") return "novelai";
   return null;
 }
 
 export function createDefaultImageGenerationProfile(service: ImageDefaultsService): ImageGenerationDefaultsProfile {
-  const base: ImageGenerationDefaultsProfile = {
-    version: 1,
+  if (service === "automatic1111") {
+    return {
+      service,
+      seed: -1,
+      styleProfileId: null,
+      automatic1111: defaultAutomatic1111(),
+    };
+  }
+  if (service === "comfyui") {
+    return {
+      service,
+      seed: -1,
+      styleProfileId: null,
+      comfyui: defaultComfyUi(),
+    };
+  }
+  return {
     service,
     seed: -1,
     styleProfileId: null,
+    novelai: defaultNovelAi(),
   };
+}
 
-  if (service === "automatic1111") {
-    return { ...base, automatic1111: createDefaultAutomatic1111Defaults() };
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => deepEqual(item, b[idx]));
   }
-  if (service === "comfyui") {
-    return { ...base, comfyui: createDefaultComfyUiDefaults() };
+  if (typeof a === "object" && typeof b === "object") {
+    const recordA = a as Record<string, unknown>;
+    const recordB = b as Record<string, unknown>;
+    const keysA = Object.keys(recordA);
+    const keysB = Object.keys(recordB);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(
+      (key) => Object.prototype.hasOwnProperty.call(recordB, key) && deepEqual(recordA[key], recordB[key]),
+    );
   }
-  return { ...base, novelai: createDefaultNovelAiDefaults() };
+  return false;
 }
 
 export function normalizeImageGenerationProfile(
-  rawProfile: unknown,
+  raw: unknown,
   service: ImageDefaultsService,
 ): NormalizeImageGenerationProfileResult {
-  if (!isRecord(rawProfile)) {
-    return {
-      profile: createDefaultImageGenerationProfile(service),
-      changed: true,
-    };
-  }
+  const input = isPlainRecord(raw) ? raw : {};
+  const seed = clampInt(input.seed, -1, -1, MAX_SEED);
+  const rawStyleId = typeof input.styleProfileId === "string" ? input.styleProfileId.trim() : "";
+  const styleProfileId = rawStyleId ? rawStyleId : null;
+  const promptWording = readPromptWording(input.promptWording);
 
-  const promptWording = readPromptWording(rawProfile.promptWording);
-  const base: ImageGenerationDefaultsProfile = {
-    version: 1,
+  const profile: ImageGenerationDefaultsProfile = {
     service,
-    seed: clampInt(rawProfile.seed, -1, MAX_SEED, -1),
-    styleProfileId: readTrimmedOrNull(rawProfile.styleProfileId),
+    seed,
+    styleProfileId,
+    ...(promptWording ? { promptWording } : {}),
   };
 
-  if (promptWording !== null) {
-    base.promptWording = promptWording;
-  }
-
-  let profile: ImageGenerationDefaultsProfile;
   if (service === "automatic1111") {
-    profile = { ...base, automatic1111: normalizeAutomatic1111Block(rawProfile.automatic1111) };
+    const base = defaultAutomatic1111();
+    const cfg = isPlainRecord(input.automatic1111) ? input.automatic1111 : {};
+    profile.automatic1111 = {
+      promptPrefix: readTrimmedString(cfg.promptPrefix, base.promptPrefix),
+      negativePromptPrefix: readTrimmedString(cfg.negativePromptPrefix, base.negativePromptPrefix),
+      steps: clampInt(cfg.steps, base.steps, 1, 150),
+      cfgScale: clampFloat(cfg.cfgScale, base.cfgScale, 0, 30),
+      sampler: readNonEmptyString(cfg.sampler, base.sampler),
+      scheduler: readTrimmedString(cfg.scheduler, base.scheduler),
+      restoreFaces: typeof cfg.restoreFaces === "boolean" ? cfg.restoreFaces : base.restoreFaces,
+      denoisingStrength: clampFloat(cfg.denoisingStrength, base.denoisingStrength, 0, 1),
+      clipSkip: normalizeNullableClipSkip(cfg.clipSkip),
+    };
   } else if (service === "comfyui") {
-    profile = { ...base, comfyui: normalizeComfyUiBlock(rawProfile.comfyui) };
+    const base = defaultComfyUi();
+    const cfg = isPlainRecord(input.comfyui) ? input.comfyui : {};
+    profile.comfyui = {
+      promptPrefix: readTrimmedString(cfg.promptPrefix, base.promptPrefix),
+      negativePromptPrefix: readTrimmedString(cfg.negativePromptPrefix, base.negativePromptPrefix),
+      sampler: readNonEmptyString(cfg.sampler, base.sampler),
+      scheduler: readNonEmptyString(cfg.scheduler, base.scheduler),
+      steps: clampInt(cfg.steps, base.steps, 1, 150),
+      cfgScale: clampFloat(cfg.cfgScale, base.cfgScale, 0, 30),
+      denoisingStrength: clampFloat(cfg.denoisingStrength, base.denoisingStrength, 0, 1),
+      clipSkip: normalizeNullableClipSkip(cfg.clipSkip),
+      uploadPlaceholderOnMissingReference:
+        typeof cfg.uploadPlaceholderOnMissingReference === "boolean"
+          ? cfg.uploadPlaceholderOnMissingReference
+          : base.uploadPlaceholderOnMissingReference,
+    };
   } else {
-    profile = { ...base, novelai: normalizeNovelAiBlock(rawProfile.novelai) };
+    const base = defaultNovelAi();
+    const cfg = isPlainRecord(input.novelai) ? input.novelai : {};
+    profile.novelai = {
+      promptPrefix: readTrimmedString(cfg.promptPrefix, base.promptPrefix),
+      negativePromptPrefix: readTrimmedString(cfg.negativePromptPrefix, base.negativePromptPrefix),
+      sampler: readNonEmptyString(cfg.sampler, base.sampler),
+      noiseSchedule: readTrimmedString(cfg.noiseSchedule, base.noiseSchedule),
+      steps: clampInt(cfg.steps, base.steps, 1, 150),
+      promptGuidance: clampFloat(cfg.promptGuidance, base.promptGuidance, 0, 30),
+      promptGuidanceRescale: clampFloat(cfg.promptGuidanceRescale, base.promptGuidanceRescale, 0, 1),
+      undesiredContentPreset: clampInt(cfg.undesiredContentPreset, base.undesiredContentPreset, 0, 4),
+      referenceStrength: clampFloat(cfg.referenceStrength, base.referenceStrength, 0, 1),
+      referenceFidelity: clampFloat(cfg.referenceFidelity, base.referenceFidelity, 0, 1),
+    };
   }
 
   return {
     profile,
-    changed: JSON.stringify(profile) !== JSON.stringify(rawProfile),
+    changed: !deepEqual(raw, profile),
   };
 }
 
 export function sanitizeImageGenerationProfile(
-  profile: unknown,
+  raw: unknown,
   service: ImageDefaultsService,
 ): ImageGenerationDefaultsProfile {
-  return normalizeImageGenerationProfile(profile, service).profile;
+  return normalizeImageGenerationProfile(raw, service).profile;
 }
 
-export function connectionImagePromptWording(connection: unknown): ImagePromptWording | null {
-  if (!isRecord(connection)) return null;
-
-  let params: unknown = connection.defaultParameters;
+export function connectionImagePromptWording(
+  connection: { defaultParameters?: unknown } | null | undefined,
+): ImagePromptWording | null {
+  if (!connection) return null;
+  let params = connection.defaultParameters;
   if (typeof params === "string") {
     try {
       params = JSON.parse(params);
@@ -314,11 +318,8 @@ export function connectionImagePromptWording(connection: unknown): ImagePromptWo
       return null;
     }
   }
-
-  if (!isRecord(params)) return null;
-
+  if (!isPlainRecord(params)) return null;
   const stored = params[IMAGE_DEFAULTS_STORAGE_KEY];
-  if (!isRecord(stored)) return null;
-
-  return readPromptWording(stored.promptWording);
+  if (!isPlainRecord(stored)) return null;
+  return readPromptWording(stored.promptWording) ?? null;
 }

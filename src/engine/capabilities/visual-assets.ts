@@ -8,10 +8,7 @@ export type SpriteOwnerType = "character" | "persona";
 interface BackgroundAssetInfo {
   filename?: string | null;
   name?: string | null;
-  path?: string | null;
-  originalName?: string | null;
-  tags?: unknown;
-  source?: string | null;
+  tags?: string[] | null;
   [key: string]: unknown;
 }
 
@@ -26,9 +23,8 @@ interface VisualReferenceImageSource {
 
 interface NpcAvatarUploadResult {
   avatarPath: string;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  [key: string]: unknown;
+  avatarFilePath?: string;
+  avatarFilename?: string;
 }
 
 export interface VisualAssetGateway {
@@ -36,8 +32,6 @@ export interface VisualAssetGateway {
   listBackgrounds(): Promise<BackgroundAssetInfo[]>;
   resolveReferenceImage?(source: VisualReferenceImageSource): Promise<string | null>;
   uploadNpcAvatar?(chatId: string, name: string, avatar: string): Promise<NpcAvatarUploadResult>;
-  /** Add a generated image (a `data:` URL) to the background library; resolves with the upload record (its `filename`). */
   uploadBackground?(image: { filename: string; dataUrl: string; mimeType: string }): Promise<unknown>;
-  /** Remove a background from the library by its stored filename. */
   deleteBackground?(filename: string): Promise<unknown>;
 }

@@ -13,6 +13,7 @@ export interface TrackerCardColorConfig {
   surfaceEnabled?: boolean;
   boxColor?: string;
   boxColorOpacity?: number;
+  /** Legacy tint slider preserved for migration into boxColorOpacity. */
   tintIntensity?: number;
   materialBrightness?: number;
   glowIntensity?: number;
@@ -53,29 +54,38 @@ export interface PersonaStatBar {
   color: string;
 }
 
+export interface RPGStatsConfig {
+  enabled: boolean;
+  attributes: Array<{ name: string; value: number }>;
+  hp: { value: number; max: number };
+}
+
 export interface PersonaStatsConfig {
   enabled: boolean;
   bars: PersonaStatBar[];
+  rpgStats?: RPGStatsConfig;
 }
 
 export interface Persona {
   id: string;
   name: string;
-  comment: string;
+  comment?: string | null;
   description: string;
-  personality: string;
-  scenario: string;
-  backstory: string;
-  appearance: string;
-  avatarPath: string | null;
-  avatarCrop?: PersonaAvatarCropValue | null;
-  isActive: boolean;
-  nameColor: string;
-  dialogueColor: string;
-  boxColor: string;
-  trackerCardColors?: TrackerCardColorConfig | string;
-  personaStats?: PersonaStatsConfig;
-  altDescriptions?: AltDescription[];
+  personality?: string;
+  scenario?: string;
+  backstory?: string;
+  appearance?: string;
+  avatarPath?: string | null;
+  avatarFilePath?: string | null;
+  avatarFilename?: string | null;
+  avatarCrop?: PersonaAvatarCropValue | string | null;
+  isActive?: boolean;
+  nameColor?: string | null;
+  dialogueColor?: string | null;
+  boxColor?: string | null;
+  trackerCardColors?: TrackerCardColorConfig | string | null;
+  personaStats?: PersonaStatsConfig | string | null;
+  altDescriptions?: AltDescription[] | string | null;
   tags?: string[];
   createdAt: string;
   updatedAt: string;

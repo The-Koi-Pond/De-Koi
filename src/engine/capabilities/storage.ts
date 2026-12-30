@@ -1,5 +1,6 @@
 import type { BackgroundJobsGateway } from "./background-jobs";
 import type { StorageEntity } from "./storage-collections";
+import type { ChatMemoryChunk } from "../contracts/types/chat";
 import type {
   CanonicalMemoryInput,
   CanonicalMemoryPatch,
@@ -10,10 +11,10 @@ import type {
   KnowledgeEdge,
   KnowledgeEdgeInput,
   KnowledgeEdgeQuery,
-  MemoryLexicalRebuildResult,
   MemoryIndexHealth,
+  MemoryLexicalRebuildResult,
+  StoryProjectionJob,
 } from "../contracts/types/memory";
-import type { ChatMemoryChunk, DaySummaryEntry, WeekSummaryEntry } from "../contracts/types/chat";
 
 export type { StorageEntity } from "./storage-collections";
 
@@ -21,25 +22,25 @@ export interface StorageListBaseOptions {
   orderBy?: string;
   descending?: boolean;
   limit?: number;
+  offset?: number;
   before?: string;
   fields?: string[];
   fieldSelections?: Record<string, string[]>;
-  search?: string;
 }
 
-type StorageListSelector =
-  | { filters?: Record<string, unknown>; whereIn?: never }
-  | { whereIn?: { field: string; values: string[] }; filters?: never }
-  | { filters?: undefined; whereIn?: undefined };
+export type StorageListOptions = StorageListBaseOptions &
+  (
+    | { filters?: Record<string, unknown>; whereIn?: undefined }
+    | { filters?: undefined; whereIn: { field: string; values: readonly unknown[] } }
+  );
 
-export type StorageListOptions = StorageListBaseOptions & StorageListSelector;
+export type StorageReadOptions = Pick<StorageListBaseOptions, "fields" | "fieldSelections">;
 
-export type StorageReadOptions = Pick<StorageListOptions, "fields" | "fieldSelections">;
-export type ChatMessageListOptions = StorageListBaseOptions & {
+export interface ChatMessageListOptions extends StorageListBaseOptions {
   role?: string;
   characterId?: string;
-  rawOffset?: number;
-};
+}
+
 export type ChatMessageReadOptions = StorageReadOptions;
 
 export type ChatMemoryListOrder = "stored" | "recent";
@@ -48,7 +49,7 @@ export interface ListChatMemoriesOptions {
   limit?: number;
   order?: ChatMemoryListOrder;
   excludeRecentMessageIds?: string[];
-  excludeRecentStartAt?: string;
+  excludeRecentStartAt?: string | null;
 }
 
 export interface RefreshChatMemoriesOptions {
@@ -72,8 +73,8 @@ export interface CommitChatMemoryCaptureInput {
 }
 
 export interface CommitChatMemoryCaptureResult {
-  operation: "created" | "updated";
-  memory: ChatMemoryChunk;
+  operation: "created" | "updated" | "unchanged" | "skipped" | (string & {});
+  memory?: ChatMemoryChunk | null;
 }
 
 export interface AddChatMessageSwipeOptions {
@@ -85,31 +86,30 @@ export interface AddChatMessageSwipeOptions {
 export interface SiblingConversationContextQuery {
   chatId: string;
   characterIds: string[];
-  candidateLimit: number;
-  maxChats: number;
-  messagesPerChat: number;
+  candidateLimit?: number;
+  maxChats?: number;
+  messagesPerChat?: number;
 }
 
-export interface SiblingConversationContextRecord {
-  chat: Record<string, unknown>;
-  messages: Record<string, unknown>[];
+export interface SiblingConversationContextRecord<TChat = Record<string, unknown>, TMessage = Record<string, unknown>> {
+  chat: TChat;
+  messages: TMessage[];
 }
 
 export interface StorageImageAttachmentReference {
-  type?: string | null;
-  url?: string | null;
-  data?: string | null;
-  imageUrl?: string | null;
-  filename?: string | null;
   name?: string | null;
-  filePath?: string | null;
+  data?: string | null;
+  url?: string | null;
+  imageUrl?: string | null;
   galleryId?: string | null;
+  filename?: string | null;
+  filePath?: string | null;
 }
 
-export type StorageDeleteOptions = {
+export interface StorageDeleteOptions {
   force?: boolean;
   deleteMemories?: boolean;
-};
+}
 
 export interface MemoryCleanupResult {
   requested: boolean;
@@ -148,26 +148,22 @@ export interface ChatTranscriptPort {
   bulkDeleteChatMessages?(chatId: string, messageIds: string[]): Promise<{ deleted: number }>;
   patchChatMessageExtra<T = unknown>(messageId: string, patch: Record<string, unknown>): Promise<T>;
   resolveImageAttachmentDataUrl?(attachment: StorageImageAttachmentReference): Promise<string | null>;
-  /**
-   * Evict saved generation prompt snapshots from older assistant messages,
-   * keeping only the most recent `keepLast` (default 2, matching v1.6.1). Bounds
-   * per-chat storage growth; non-destructive to other message data. Optional so
-   * lightweight/mock gateways need not implement it.
-   */
-  evictPromptSnapshots?(chatId: string, keepLast?: number): Promise<{ evicted: number }>;
   addChatMessageSwipe<T = unknown>(
     chatId: string,
     messageId: string,
     content: string,
     options?: AddChatMessageSwipeOptions,
   ): Promise<T>;
-  /** Removes one version; a later displayed version moves down one index, and the message's last version can't go. */
   deleteChatMessageSwipe?<T = unknown>(chatId: string, messageId: string, index: number): Promise<T>;
-  /** Shows the message's version at `index`. */
   setChatMessageActiveSwipe?<T = unknown>(chatId: string, messageId: string, index: number): Promise<T>;
-  listSiblingConversationContext?<T = SiblingConversationContextRecord>(
-    query: SiblingConversationContextQuery,
-  ): Promise<T[]>;
+  evictPromptSnapshots?(chatId: string, keepLast: number): Promise<{ evicted: number }>;
+}
+
+export interface ChatSummaryMapsPatch {
+  daySummaries?: Record<string, unknown>;
+  weekSummaries?: Record<string, unknown>;
+  deleteDayKeys?: string[];
+  deleteWeekKeys?: string[];
 }
 
 export interface ChatMetadataPort {
@@ -177,13 +173,7 @@ export interface ChatMetadataPort {
     expected: Record<string, unknown>,
     patch: Record<string, unknown>,
   ): Promise<{ updated: boolean; chat: T }>;
-  /** Atomically merge typed day/week summary deltas; the runtime rejects every other field or entry shape. */
   patchChatSummaries<T = unknown>(chatId: string, patch: ChatSummaryMapsPatch): Promise<T>;
-}
-
-export interface ChatSummaryMapsPatch {
-  daySummaries?: Record<string, DaySummaryEntry>;
-  weekSummaries?: Record<string, WeekSummaryEntry>;
 }
 
 export interface TrackerSnapshotTargetQuery {
@@ -194,23 +184,20 @@ export interface TrackerSnapshotTargetQuery {
 export interface TrackerSnapshotSelectionQuery {
   preferLatestVisible?: boolean;
   visibleAnchor?: TrackerSnapshotTargetQuery | null;
+  fallbackTargets?: readonly TrackerSnapshotTargetQuery[] | null;
   excludeMessageId?: string | null;
-  fallbackTargets?: TrackerSnapshotTargetQuery[] | null;
 }
 
 export interface StorageGateway extends GenericStorageGateway, ChatTranscriptPort, ChatMetadataPort {
-  /**
-   * Replaces an app-settings row's `value` only if it still equals `expectedValue`
-   * (compared atomically by the runtime). When another write landed first,
-   * resolves `updated: false` with the current record so the caller can re-apply.
-   */
   updateAppSettingsIfUnchanged?<T = Record<string, unknown>>(
     id: string,
     expectedValue: unknown,
     value: unknown,
   ): Promise<{ updated: boolean; record: T }>;
-  /** Durable post-reply work (Director refreshes and similar) that outlives the tab. */
   backgroundJobs?: BackgroundJobsGateway;
+  listSiblingConversationContext?<T = SiblingConversationContextRecord>(
+    query: SiblingConversationContextQuery,
+  ): Promise<T[]>;
   acquireMemoryCaptureWorker?(workerId: string, leaseId?: string): Promise<string | null>;
   releaseMemoryCaptureWorker?(workerId: string, leaseId: string): Promise<void>;
   updateMemoryCaptureJob?(
@@ -234,6 +221,18 @@ export interface StorageGateway extends GenericStorageGateway, ChatTranscriptPor
     messageId: string,
     patch: Record<string, unknown>,
   ): Promise<T>;
+  acquireStoryConsolidationWorker?(workerId: string, leaseId?: string): Promise<string | null>;
+  releaseStoryConsolidationWorker?(workerId: string, leaseId: string): Promise<void>;
+  updateStoryConsolidationJob?(
+    leaseId: string,
+    jobId: string,
+    patch: Record<string, unknown>,
+  ): Promise<StoryProjectionJob>;
+  commitStoryProjection?(
+    leaseId: string,
+    jobId: string,
+    body: CanonicalMemoryInput,
+  ): Promise<{ memory: CanonicalMemoryRecord; job: StoryProjectionJob }>;
   createMemory?(body: CanonicalMemoryInput): Promise<CanonicalMemoryRecord>;
   updateMemory?(memoryId: string, patch: CanonicalMemoryPatch): Promise<CanonicalMemoryRecord>;
   queryMemories?(body?: CanonicalMemoryQuery): Promise<CanonicalMemoryRecord[]>;
@@ -248,18 +247,6 @@ export interface StorageGateway extends GenericStorageGateway, ChatTranscriptPor
   queryMemoryIndexBatch?(queries: CanonicalMemoryQuery[]): Promise<CanonicalMemoryRecord[]>;
   rebuildMemoryIndex?(body?: CanonicalMemoryQuery): Promise<MemoryLexicalRebuildResult>;
   memoryIndexHealth?(): Promise<MemoryIndexHealth>;
-  acquireStoryConsolidationWorker?(workerId: string, leaseId?: string): Promise<string | null>;
-  releaseStoryConsolidationWorker?(workerId: string, leaseId: string): Promise<void>;
-  updateStoryConsolidationJob?(
-    leaseId: string,
-    jobId: string,
-    patch: Record<string, unknown>,
-  ): Promise<Record<string, unknown>>;
-  commitStoryProjection?(
-    leaseId: string,
-    jobId: string,
-    body: CanonicalMemoryInput,
-  ): Promise<{ memory: CanonicalMemoryRecord; job: Record<string, unknown> }>;
   listChatMemories<T = unknown>(chatId: string, options?: ListChatMemoriesOptions): Promise<T[]>;
   refreshChatMemories?<T = unknown>(chatId: string, options?: RefreshChatMemoriesOptions): Promise<T>;
   previewChatMemoryCapture?(chatId: string, sourceMessageIds: string[]): Promise<ChatMemoryCapturePreview>;

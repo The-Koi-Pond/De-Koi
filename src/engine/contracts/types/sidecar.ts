@@ -1,74 +1,28 @@
 export const LOCAL_SIDECAR_CONNECTION_ID = "sidecar:local";
 export const LOCAL_SIDECAR_MODEL = "local-sidecar";
 
-export type LocalSidecarLogTail = {
+export interface LocalSidecarLogTail {
   available: boolean;
   path: string | null;
   lines: string[];
   truncated: boolean;
   error?: string;
-};
-type LocalSidecarStatus =
-  | "not_configured"
-  | "downloading_runtime"
-  | "downloading_model"
-  | "downloaded"
-  | "stopped"
-  | "starting"
-  | "ready"
-  | "server_error";
+}
 
 export type LocalSidecarQuantization = "q8_0" | "q4_k_m" | "embed_bge_small_q8";
+
 export type LocalSidecarRuntimePreference = "auto" | "nvidia" | "amd" | "intel" | "vulkan" | "cpu" | "system";
 
-const EMBEDDING_MODEL_HINT_PATTERNS = [
-  "bge-small",
-  "bge-base",
-  "bge-large",
-  "bge-m3",
-  "nomic-embed",
-  "mxbai-embed",
-  "snowflake-arctic-embed",
-  "all-minilm",
-  "embedding",
-  "-embed-",
-  "_embed_",
-];
-
-/** Returns true when the configured local sidecar model is an embeddings-only GGUF (not a chat/tracker LLM). */
-export function isLocalSidecarEmbeddingModel(
-  status: Pick<LocalSidecarStatusResponse, "config" | "modelDisplayName"> | null | undefined,
-): boolean {
-  if (!status) return false;
-  if (status.config.quantization === "embed_bge_small_q8") return true;
-  const candidate =
-    `${status.config.modelPath ?? ""} ${status.modelDisplayName ?? ""} ${status.config.model ?? ""}`.toLowerCase();
-  return EMBEDDING_MODEL_HINT_PATTERNS.some((hint) => candidate.includes(hint));
+export interface LocalSidecarCustomModelEntry {
+  path: string;
+  filename: string;
+  sizeBytes?: number | null;
+  downloadUrl: string;
 }
 
-interface LocalSidecarDownloadProgress {
-  phase: "runtime" | "model";
-  status: "downloading" | "complete" | "error";
-  downloaded: number;
-  total: number;
-  speed: number;
-  label: string | null;
-  error: string | null;
-}
-
-interface LocalSidecarRuntimeInfo {
-  installed: boolean;
-  build: string | null;
-  variant: string | null;
-  backend: "llama_cpp" | null;
-  source: "bundled" | "system" | null;
-  systemPath: string | null;
-  serverPath: string | null;
-}
-
-interface LocalSidecarModelInfo {
+interface LocalSidecarCuratedModel {
   quantization: LocalSidecarQuantization;
-  backend: "llama_cpp";
+  backend?: string;
   label: string;
   filename: string;
   sizeBytes: number;
@@ -76,12 +30,24 @@ interface LocalSidecarModelInfo {
   downloadUrl: string;
 }
 
-export interface LocalSidecarCustomModelEntry {
-  path: string;
-  filename: string;
-  sizeBytes: number | null;
-  quantizationLabel: string | null;
-  downloadUrl: string;
+interface LocalSidecarDownloadProgress {
+  phase: string;
+  status: string;
+  downloaded: number;
+  total: number;
+  speed: number;
+  label?: string | null;
+  error?: string | null;
+}
+
+interface LocalSidecarRuntimeInfo {
+  installed: boolean;
+  build: string | null;
+  variant: string | null;
+  backend?: string | null;
+  source: string | null;
+  systemPath: string | null;
+  serverPath: string | null;
 }
 
 interface LocalSidecarConfig {
@@ -101,8 +67,8 @@ interface LocalSidecarConfig {
 }
 
 export interface LocalSidecarStatusResponse {
-  id: typeof LOCAL_SIDECAR_CONNECTION_ID;
-  status: LocalSidecarStatus;
+  id: string;
+  status: string;
   configured: boolean;
   enabled: boolean;
   config: LocalSidecarConfig;
@@ -116,23 +82,11 @@ export interface LocalSidecarStatusResponse {
   runtime: LocalSidecarRuntimeInfo;
   platform: string;
   arch: string;
-  curatedModels: LocalSidecarModelInfo[];
+  curatedModels: LocalSidecarCuratedModel[];
   download: LocalSidecarDownloadProgress | null;
 }
 
-export interface LocalSidecarConfigPatch {
-  enabled?: boolean;
-  executablePath?: string | null;
-  modelPath?: string | null;
-  model?: string;
-  contextSize?: number;
-  maxTokens?: number;
-  temperature?: number;
-  topP?: number;
-  topK?: number;
-  gpuLayers?: number;
-  runtimePreference?: LocalSidecarRuntimePreference;
-}
+export type LocalSidecarConfigPatch = Partial<LocalSidecarConfig>;
 
 export interface LocalSidecarTestMessageResult {
   success: boolean;
@@ -140,12 +94,29 @@ export interface LocalSidecarTestMessageResult {
   messageContent?: string;
   reasoningContent?: string;
   nonce?: string | null;
-  nonceVerified: boolean;
+  nonceVerified?: boolean;
   latencyMs: number;
-  timings?: unknown;
   usage?: unknown;
-  error?: string;
-  errorCode?: string;
+  timings?: unknown;
+  error?: string | null;
+  errorCode?: string | null;
   details?: unknown;
   failedRuntimeVariant?: string | null;
+}
+
+export function isLocalSidecarEmbeddingModel(
+  status: Pick<LocalSidecarStatusResponse, "config" | "modelDisplayName"> | null | undefined,
+): boolean {
+  if (!status) return false;
+  if (status.config?.quantization === "embed_bge_small_q8") return true;
+  const candidates = [status.config?.modelPath, status.modelDisplayName, status.config?.model];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue;
+    const filename = candidate.replace(/\\/g, "/").split("/").pop() ?? candidate;
+    const lower = filename.toLowerCase();
+    if (lower.includes("embed") || lower.includes("bge-") || lower.includes("gte-") || lower.includes("e5-")) {
+      return true;
+    }
+  }
+  return false;
 }

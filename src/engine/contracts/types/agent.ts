@@ -1,6 +1,12 @@
-import type { TrackerState } from "./tracker-state.js";
+import type { RPGStatsConfig } from "./character";
+import type { PersonaStatsConfig } from "./persona";
+import type { TrackerState } from "./tracker-state";
 
 export type AgentPhase = "pre_generation" | "parallel" | "post_processing";
+
+export type AgentCategory = "writer" | "tracker" | "misc";
+
+export type AgentChatMode = "conversation" | "roleplay" | "fanfic" | "trance" | "visual_novel" | "game";
 
 export type AgentResultType =
   | "game_state_update"
@@ -25,20 +31,20 @@ export type AgentResultType =
   | "secret_plot";
 
 export interface ToolParameterProperty {
-  type: "string" | "number" | "boolean" | "array" | "object";
+  type: "string" | "number" | "integer" | "boolean" | "array" | "object";
   description?: string;
   enum?: string[];
   items?: ToolParameterProperty;
+  properties?: Record<string, ToolParameterProperty>;
+  required?: string[];
   default?: unknown;
 }
 
-export interface ToolParameterSchema {
-  type: "object" | "string" | "number" | "boolean" | "array";
-  description?: string;
-  properties?: Record<string, ToolParameterProperty>;
+export type ToolParameterSchema = {
+  type: "object";
+  properties: Record<string, ToolParameterProperty>;
   required?: string[];
-  items?: ToolParameterProperty;
-}
+};
 
 export interface ToolDefinition {
   name: string;
@@ -47,78 +53,104 @@ export interface ToolDefinition {
 }
 
 export interface ToolCall {
-  id: string;
+  id?: string;
   name: string;
-  arguments: Record<string, unknown>;
+  arguments: string;
+  allowed?: boolean;
 }
 
 export interface ToolResult {
-  toolCallId: string;
+  toolCallId?: string;
   name: string;
   result: string;
-  success: boolean;
+  success?: boolean;
+  error?: string;
 }
 
 export interface CustomTool {
   id: string;
   name: string;
   description: string;
-  parametersSchema: ToolParameterSchema;
-  executionType: "webhook" | "static";
-  webhookUrl: string | null;
-  staticResult: string | null;
-  enabled: boolean;
-  createdAt: string;
-  updatedAt: string;
+  parameters: ToolParameterSchema;
+  handlerType?: "javascript" | "http" | "prompt" | string;
+  handlerCode?: string;
+  endpointUrl?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface AgentToolConfig {
-  tools: ToolDefinition[];
-  maxCallsPerTurn: number;
-  parallelCalls: boolean;
+  enabledTools?: string[];
+  maxToolCalls?: number;
+  allowCustomTools?: boolean;
 }
 
 export interface AgentConfig {
   id: string;
-  type: string;
   name: string;
-  description: string;
-  credit: string;
-  imagePath?: string | null;
+  type: string;
+  description?: string;
   phase: AgentPhase;
   enabled: boolean;
-  connectionId: string | null;
-  resultType?: AgentResultType;
-  promptTemplate: string;
-  settings: Record<string, unknown>;
-  tools: ToolDefinition[];
-  toolConfig: AgentToolConfig | null;
-  createdAt: string;
-  updatedAt: string;
+  isBuiltIn?: boolean;
+  connectionId?: string | null;
+  model?: string | null;
+  systemPrompt?: string;
+  contextSize?: number;
+  maxTokens?: number;
+  temperature?: number | null;
+  runInterval?: number;
+  tools?: string[];
+  toolConfig?: AgentToolConfig;
+  settings?: Record<string, unknown>;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface AgentResult {
   agentId: string;
   agentType: string;
+  agentName?: string;
   type: AgentResultType;
   data: unknown;
   tokensUsed: number;
   durationMs: number;
   success: boolean;
-  error: string | null;
+  error?: string | null;
+  skipped?: boolean;
+  skipReason?: string;
+  toolCalls?: ToolCall[];
+  toolResults?: ToolResult[];
 }
 
 export interface AgentDebugEntry {
-  level?: "debug" | "info" | "warn" | "error";
-  phase: string;
+  timestamp: number;
+  level: "debug" | "info" | "warn" | "error";
+  phase?: string;
+  agentId?: string;
+  agentType?: string;
+  agentName?: string;
+  event?: string;
   message?: string;
   args?: unknown[];
-  agents?: Array<{ type: string; name: string; model: string; maxTokens: number }>;
+  agents?: Array<{
+    id?: string;
+    name?: string;
+    type?: string;
+    phase?: string;
+    model?: string;
+    maxTokens?: number;
+  }>;
   results?: AgentResult[];
-  toolCall?: { name: string; arguments: string; allowed: boolean };
-  toolResult?: { name: string; result: string; success: boolean };
+  toolCall?: ToolCall;
+  toolResult?: ToolResult;
+  durationMs?: number;
+  tokensUsed?: number;
   batchMaxTokens?: number;
-  timestamp: number;
 }
 
 export interface AgentContext {
@@ -128,6 +160,8 @@ export interface AgentContext {
     role: string;
     content: string;
     characterId?: string;
+    name?: string;
+    createdAt?: string;
     gameState?: TrackerState | null;
   }>;
   mainResponse: string | null;
@@ -136,10 +170,10 @@ export interface AgentContext {
   characters: Array<{
     id: string;
     name: string;
-    description: string;
-    avatarUrl?: string;
-    avatarFilePath?: string;
-    avatarFilename?: string;
+    description?: string;
+    avatarUrl?: string | null;
+    avatarFilePath?: string | null;
+    avatarFilename?: string | null;
     personality?: string;
     scenario?: string;
     creatorNotes?: string;
@@ -150,44 +184,105 @@ export interface AgentContext {
     firstMes?: string;
     postHistoryInstructions?: string;
   }>;
-  persona: {
+  persona?: {
+    id?: string;
     name: string;
-    description: string;
-    avatarUrl?: string;
-    avatarFilePath?: string;
-    avatarFilename?: string;
+    description?: string;
     personality?: string;
+    scenario?: string;
     backstory?: string;
     appearance?: string;
-    scenario?: string;
-    personaStats?: {
-      enabled: boolean;
-      bars: Array<{ name: string; value: number; max: number; color: string }>;
-    };
-    rpgStats?: {
-      enabled: boolean;
-      attributes: Array<{ name: string; value: number }>;
-      hp: { value: number; max: number };
-    };
+    avatarUrl?: string | null;
+    avatarFilePath?: string | null;
+    avatarFilename?: string | null;
+    personaStats?: PersonaStatsConfig | null;
+    rpgStats?: RPGStatsConfig | null;
   } | null;
   memory: Record<string, unknown>;
-  debugSink?: (entry: Omit<AgentDebugEntry, "timestamp"> & { timestamp?: number }) => void;
-  activatedLorebookEntries: Array<{
+  activatedLorebookEntries?: Array<{
     id: string;
     name: string;
     content: string;
-    tag: string;
-    matchedKeys?: string[];
     keys?: string[];
-    secondaryKeys?: string[];
+    tag?: string;
   }> | null;
-  writableLorebookIds: string[] | null;
-  chatSummary: string | null;
+  writableLorebookIds?: string[] | null;
+  chatSummary?: string | null;
   preGenInjections?: Array<{ agentType: string; agentName?: string; text: string }>;
   parallelResults?: AgentResult[];
-  streaming?: boolean;
+  availableSprites?: Array<{
+    characterId: string;
+    characterName: string;
+    expressions: string[];
+  }>;
+  availableBackgrounds?: Array<{
+    id?: string;
+    label: string;
+    url?: string;
+    filePath?: string;
+    tags?: string[];
+  }>;
+  currentBackground?: string | null;
   debugMode?: boolean;
+  debugSink?: (entry: AgentDebugEntry) => void;
+  streaming?: boolean;
   signal?: AbortSignal;
+}
+
+export interface BuiltInAgentMeta {
+  id: string;
+  name: string;
+  description: string;
+  phase: AgentPhase;
+  category: AgentCategory;
+  credit: string;
+  enabledByDefault: boolean;
+  modeAllowlist?: AgentChatMode[];
+}
+
+export const EDITABLE_CHARACTER_CARD_FIELDS = [
+  "description",
+  "personality",
+  "scenario",
+  "first_mes",
+  "mes_example",
+  "creator_notes",
+  "system_prompt",
+  "post_history_instructions",
+  "backstory",
+  "appearance",
+] as const;
+
+export type EditableCharacterCardField = (typeof EDITABLE_CHARACTER_CARD_FIELDS)[number];
+
+export interface CharacterCardFieldUpdate {
+  characterId: string;
+  characterName?: string;
+  action: "update";
+  field: EditableCharacterCardField;
+  oldText: string;
+  newText: string;
+  reason: string;
+  reviewStatus?: "pending" | "applying" | "applied" | "rejected";
+}
+
+export interface CharacterCardUpdateResult {
+  updates: CharacterCardFieldUpdate[];
+  summary?: string;
+}
+
+export interface LorebookUpdateResult {
+  lorebookId?: string | null;
+  entries: Array<{
+    id?: string;
+    name: string;
+    content: string;
+    keys?: string[];
+    tag?: string;
+    mode?: "create" | "update" | "append";
+    reason?: string;
+  }>;
+  summary?: string;
 }
 
 export const BUILT_IN_AGENT_IDS = {
@@ -217,215 +312,194 @@ export const BUILT_IN_AGENT_IDS = {
   CYOA: "cyoa",
 } as const;
 
-export type AgentCategory = "writer" | "tracker" | "misc";
-
-export type AgentChatMode = "conversation" | "roleplay" | "visual_novel";
-
-export interface BuiltInAgentMeta {
-  id: string;
-  name: string;
-  description: string;
-  credit: string;
-  phase: AgentPhase;
-  category: AgentCategory;
-  enabledByDefault: boolean;
-  defaultInjectAsSection?: boolean;
-  modeAllowlist?: AgentChatMode[];
-}
-
 export const BUILT_IN_AGENTS: BuiltInAgentMeta[] = [
   {
     id: BUILT_IN_AGENT_IDS.CONTINUITY,
     name: "Continuity Checker",
     description: "Checks replies against established canon, lore, and recent scene details.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "writer",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.ECHO_CHAMBER,
     name: "Echo Chamber",
     description: "Produces in-world echo commentary or parallel side reactions.",
-    credit: "Marinara Dev Team",
     phase: "parallel",
     category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.PROMPT_REVIEWER,
     name: "Prompt Reviewer",
     description: "Reviews assembled prompt context before generation.",
-    credit: "Marinara Dev Team",
     phase: "pre_generation",
     category: "writer",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.WORLD_STATE,
     name: "World State",
     description: "Tracks date, time, location, weather, temperature, and recent scene events.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
-    defaultInjectAsSection: true,
   },
   {
     id: BUILT_IN_AGENT_IDS.EXPRESSION,
     name: "Expression Engine",
     description: "Selects character sprite expressions matching each reply.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.QUEST,
     name: "Quest Tracker",
     description: "Tracks active quests, stage progression, objectives, and rewards.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
-    defaultInjectAsSection: true,
   },
   {
     id: BUILT_IN_AGENT_IDS.BACKGROUND,
     name: "Background",
     description: "Selects matching scene backgrounds based on narrative location changes.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.CHARACTER_TRACKER,
     name: "Character Tracker",
     description: "Tracks present characters, moods, outfits, stats, and inner thoughts.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
-    defaultInjectAsSection: true,
   },
   {
     id: BUILT_IN_AGENT_IDS.PERSONA_STATS,
     name: "Persona Stats",
     description: "Tracks persona stat bars and status changes over time.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
-    defaultInjectAsSection: true,
   },
   {
     id: BUILT_IN_AGENT_IDS.CUSTOM_TRACKER,
     name: "Custom Tracker",
     description: "Tracks user-defined custom tracker fields and values.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
-    defaultInjectAsSection: true,
   },
   {
     id: BUILT_IN_AGENT_IDS.ILLUSTRATOR,
     name: "Illustrator",
     description: "Generates scene illustrations and visual prompts from the narrative.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.LOREBOOK_KEEPER,
     name: "Lorebook Keeper",
     description: "Extracts new world facts and updates lorebook entries from the story.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.CARD_EVOLUTION_AUDITOR,
     name: "Card Evolution Auditor",
     description: "Suggests updates to character card fields as relationships and events evolve.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
-    category: "tracker",
+    category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.COMBAT,
     name: "Combat",
     description: "Resolves combat mechanics, dice rolls, and HP/stat changes.",
-    credit: "Marinara Dev Team",
     phase: "parallel",
-    category: "misc",
+    category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.HTML,
     name: "Immersive HTML",
     description: "Injects formatting guidance for rich interactive HTML elements in replies.",
-    credit: "Marinara Dev Team",
     phase: "pre_generation",
-    category: "misc",
+    category: "writer",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.CHAT_SUMMARY,
     name: "Automated Chat Summary",
     description: "Maintains rolling summaries of the conversation for long-term context.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.MUSIC_DJ,
     name: "Music Player",
     description: "Selects and controls background music tracks matching the scene mood.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.EDITOR,
     name: "Consistency Editor",
     description: "Revises generated replies to fix consistency and prose issues.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "writer",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.KNOWLEDGE_RETRIEVAL,
     name: "Knowledge Retrieval",
     description: "Retrieves relevant lorebook entries and canon context before generation.",
-    credit: "Marinara Dev Team",
     phase: "pre_generation",
     category: "writer",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.KNOWLEDGE_ROUTER,
     name: "Knowledge Router",
     description: "Selects and routes relevant lorebook context for the current turn.",
-    credit: "Marinara Dev Team",
     phase: "pre_generation",
     category: "writer",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
   },
   {
     id: BUILT_IN_AGENT_IDS.SCHEDULE_PLANNER,
     name: "Schedule Planner",
     description: "Plans character daily schedules and availability in Conversation mode.",
-    credit: "Marinara Dev Team",
     phase: "pre_generation",
     category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
     modeAllowlist: ["conversation"],
   },
@@ -433,9 +507,9 @@ export const BUILT_IN_AGENTS: BuiltInAgentMeta[] = [
     id: BUILT_IN_AGENT_IDS.RESPONSE_ORCHESTRATOR,
     name: "Response Orchestrator",
     description: "Coordinates typing cadence, delays, and multi-character replies in Conversation mode.",
-    credit: "Marinara Dev Team",
     phase: "pre_generation",
-    category: "misc",
+    category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
     modeAllowlist: ["conversation"],
   },
@@ -443,9 +517,9 @@ export const BUILT_IN_AGENTS: BuiltInAgentMeta[] = [
     id: BUILT_IN_AGENT_IDS.AUTONOMOUS_MESSENGER,
     name: "Autonomous Messenger",
     description: "Generates unprompted follow-up messages from characters in Conversation mode.",
-    credit: "Marinara Dev Team",
     phase: "parallel",
-    category: "misc",
+    category: "tracker",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
     modeAllowlist: ["conversation"],
   },
@@ -453,179 +527,18 @@ export const BUILT_IN_AGENTS: BuiltInAgentMeta[] = [
     id: BUILT_IN_AGENT_IDS.CYOA,
     name: "CYOA Choices",
     description: "Generates suggested next-action choices for roleplay turns.",
-    credit: "Marinara Dev Team",
     phase: "post_processing",
     category: "misc",
+    credit: "Marinara Dev Team",
     enabledByDefault: false,
-    modeAllowlist: ["roleplay", "visual_novel"],
   },
 ];
 
-const RETIRED_NARRATIVE_AGENT_IDS = new Set(["narrative-craft", "prose-guardian", "director", "secret-plot-driver"]);
-
-const AGENT_FREE_CHAT_MODES = new Set(["fanfic", "trance"]);
-
-const CONVERSATION_ALLOWED_BUILT_IN_AGENT_IDS = new Set<string>([
-  BUILT_IN_AGENT_IDS.SCHEDULE_PLANNER,
-  BUILT_IN_AGENT_IDS.RESPONSE_ORCHESTRATOR,
-  BUILT_IN_AGENT_IDS.AUTONOMOUS_MESSENGER,
-  BUILT_IN_AGENT_IDS.ILLUSTRATOR,
-  BUILT_IN_AGENT_IDS.MUSIC_DJ,
-]);
-
-const ROLEPLAY_PICKER_HIDDEN_BUILT_IN_AGENT_IDS = new Set<string>([
-  BUILT_IN_AGENT_IDS.PROMPT_REVIEWER,
-  BUILT_IN_AGENT_IDS.SCHEDULE_PLANNER,
-  BUILT_IN_AGENT_IDS.RESPONSE_ORCHESTRATOR,
-  BUILT_IN_AGENT_IDS.AUTONOMOUS_MESSENGER,
-]);
-
-const BUILT_IN_AGENT_META_BY_ID = new Map<string, BuiltInAgentMeta>(BUILT_IN_AGENTS.map((agent) => [agent.id, agent]));
-
-function stripBuiltInPrefix(agentId: string): string {
-  const trimmed = agentId.trim();
-  return trimmed.startsWith("builtin:") ? trimmed.slice("builtin:".length) : trimmed;
-}
-
-function canonicalizeActiveAgentId(agentId: string): string {
-  const stripped = stripBuiltInPrefix(agentId);
-  if (stripped === "spotify") {
-    return BUILT_IN_AGENT_IDS.MUSIC_DJ;
-  }
-  return stripped;
-}
-
-function parseChatMetadataObject(metadata: unknown): Record<string, unknown> | null {
-  if (!metadata) return null;
-  if (typeof metadata === "string") {
-    try {
-      const parsed: unknown = JSON.parse(metadata);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  if (typeof metadata === "object" && !Array.isArray(metadata)) {
-    return metadata as Record<string, unknown>;
-  }
-  return null;
-}
-
-export function chatAgentsEnabled(metadata: Record<string, unknown> | string | null | undefined): boolean {
-  const parsed = parseChatMetadataObject(metadata);
-  if (!parsed) return true;
-  const flag = parsed.enableAgents;
-  if (flag === false) return false;
-  if (typeof flag === "string") {
-    const normalized = flag.trim().toLowerCase();
-    if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off") {
-      return false;
-    }
-  }
-  return true;
-}
-
-function normalizeChatMode(mode: unknown): string | null {
-  if (typeof mode !== "string") return null;
-  const trimmed = mode.trim();
-  if (!trimmed) return null;
-  return trimmed === "visual_novel" ? "roleplay" : trimmed;
-}
-
-export function isBuiltInAgentAvailableInChatMode(mode: unknown, agentId: string): boolean {
-  const id = stripBuiltInPrefix(agentId);
-  if (!id || RETIRED_NARRATIVE_AGENT_IDS.has(id)) {
-    return false;
-  }
-  const normalizedMode = normalizeChatMode(mode);
-  if (normalizedMode && AGENT_FREE_CHAT_MODES.has(normalizedMode)) {
-    return false;
-  }
-
-  const meta = BUILT_IN_AGENT_META_BY_ID.get(id);
-  if (!meta) {
-    return true;
-  }
-
-  if (normalizedMode === "conversation") {
-    return CONVERSATION_ALLOWED_BUILT_IN_AGENT_IDS.has(id);
-  }
-
-  if (meta.modeAllowlist && normalizedMode) {
-    return meta.modeAllowlist.includes(normalizedMode as AgentChatMode);
-  }
-
-  return true;
-}
-
-export function isBuiltInAgentHiddenFromChatSettingsPicker(mode: unknown, agentId: string): boolean {
-  if (!isBuiltInAgentAvailableInChatMode(mode, agentId)) {
-    return true;
-  }
-  const id = stripBuiltInPrefix(agentId);
-  const normalizedMode = normalizeChatMode(mode);
-  if (normalizedMode === "roleplay" && ROLEPLAY_PICKER_HIDDEN_BUILT_IN_AGENT_IDS.has(id)) {
-    return true;
-  }
-  return false;
-}
-
-export function filterAgentIdsForChatMode(agentIds: Iterable<string> | null | undefined, mode?: unknown): Set<string> {
-  const result = new Set<string>();
-  if (!agentIds) return result;
-  const normalizedMode = normalizeChatMode(mode);
-  if (normalizedMode && AGENT_FREE_CHAT_MODES.has(normalizedMode)) {
-    return result;
-  }
-  for (const rawId of agentIds) {
-    if (typeof rawId !== "string") continue;
-    const id = canonicalizeActiveAgentId(rawId);
-    if (!id) continue;
-    if (isBuiltInAgentAvailableInChatMode(mode, id)) {
-      result.add(id);
-    }
-  }
-  return result;
-}
-
-export function enabledChatAgentIds(
-  metadata: Record<string, unknown> | string | null | undefined,
-  mode?: unknown,
-): string[] {
-  const normalizedMode = normalizeChatMode(mode);
-  if (normalizedMode && AGENT_FREE_CHAT_MODES.has(normalizedMode)) {
-    return [];
-  }
-  const parsed = parseChatMetadataObject(metadata);
-  if (!chatAgentsEnabled(parsed)) {
-    return [];
-  }
-  const rawActiveIds = parsed?.activeAgentIds;
-  if (!Array.isArray(rawActiveIds)) {
-    return [];
-  }
-  return [
-    ...filterAgentIdsForChatMode(
-      rawActiveIds.filter((item): item is string => typeof item === "string"),
-      mode,
-    ),
-  ];
-}
-
-export function enabledChatAgentIdSet(
-  metadata: Record<string, unknown> | string | null | undefined,
-  mode?: unknown,
-): Set<string> {
-  return new Set(enabledChatAgentIds(metadata, mode));
-}
-
 export const BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS: Record<string, number> = {
-  illustrator: 5,
-  "lorebook-keeper": 8,
-  "card-evolution-auditor": 8,
-  "chat-summary": 5,
+  [BUILT_IN_AGENT_IDS.ILLUSTRATOR]: 5,
+  [BUILT_IN_AGENT_IDS.LOREBOOK_KEEPER]: 8,
+  [BUILT_IN_AGENT_IDS.CARD_EVOLUTION_AUDITOR]: 8,
+  [BUILT_IN_AGENT_IDS.CHAT_SUMMARY]: 5,
 };
 
 export const DEFAULT_AGENT_CONTEXT_SIZE = 5;
@@ -633,40 +546,16 @@ export const DEFAULT_AGENT_MAX_TOKENS = 4096;
 export const MIN_AGENT_MAX_TOKENS = 128;
 export const MAX_AGENT_MAX_TOKENS = 32768;
 
-export function getDefaultBuiltInAgentSettings(agentType: string): Record<string, unknown> {
-  const id = stripBuiltInPrefix(agentType);
-  const settings: Record<string, unknown> = {
-    maxTokens: DEFAULT_AGENT_MAX_TOKENS,
-  };
-  const meta = BUILT_IN_AGENT_META_BY_ID.get(id);
-  if (meta?.defaultInjectAsSection) {
-    settings.injectAsSection = true;
-  }
-  if (id in BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS) {
-    settings.runInterval = BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS[id];
-  }
-  if (id === BUILT_IN_AGENT_IDS.KNOWLEDGE_RETRIEVAL || id === BUILT_IN_AGENT_IDS.KNOWLEDGE_ROUTER) {
-    settings.useChatActiveLorebooks = true;
-  }
-  return settings;
-}
-
 export const DEFAULT_AGENT_TOOLS: Record<string, string[]> = {
-  [BUILT_IN_AGENT_IDS.WORLD_STATE]: ["update_game_state"],
   [BUILT_IN_AGENT_IDS.CONTINUITY]: ["search_lorebook"],
+  [BUILT_IN_AGENT_IDS.WORLD_STATE]: ["update_game_state"],
   [BUILT_IN_AGENT_IDS.EXPRESSION]: ["set_expression"],
-  [BUILT_IN_AGENT_IDS.ECHO_CHAMBER]: [],
   [BUILT_IN_AGENT_IDS.QUEST]: ["update_game_state"],
-  [BUILT_IN_AGENT_IDS.ILLUSTRATOR]: [],
-  [BUILT_IN_AGENT_IDS.LOREBOOK_KEEPER]: ["search_lorebook"],
-  [BUILT_IN_AGENT_IDS.CARD_EVOLUTION_AUDITOR]: [],
-  [BUILT_IN_AGENT_IDS.PROMPT_REVIEWER]: [],
-  [BUILT_IN_AGENT_IDS.COMBAT]: ["roll_dice", "update_game_state"],
-  [BUILT_IN_AGENT_IDS.BACKGROUND]: [],
   [BUILT_IN_AGENT_IDS.CHARACTER_TRACKER]: ["update_game_state"],
   [BUILT_IN_AGENT_IDS.PERSONA_STATS]: ["update_game_state"],
-  [BUILT_IN_AGENT_IDS.HTML]: [],
-  [BUILT_IN_AGENT_IDS.CHAT_SUMMARY]: [],
+  [BUILT_IN_AGENT_IDS.CUSTOM_TRACKER]: ["update_game_state"],
+  [BUILT_IN_AGENT_IDS.LOREBOOK_KEEPER]: ["search_lorebook"],
+  [BUILT_IN_AGENT_IDS.COMBAT]: ["roll_dice", "update_game_state"],
   [BUILT_IN_AGENT_IDS.MUSIC_DJ]: [
     "music_get_current_playback",
     "music_resolve_candidates",
@@ -674,55 +563,8 @@ export const DEFAULT_AGENT_TOOLS: Record<string, string[]> = {
     "music_set_volume",
     "music_feedback",
   ],
-  [BUILT_IN_AGENT_IDS.EDITOR]: [],
   [BUILT_IN_AGENT_IDS.KNOWLEDGE_RETRIEVAL]: ["search_lorebook"],
-  [BUILT_IN_AGENT_IDS.KNOWLEDGE_ROUTER]: [],
-  [BUILT_IN_AGENT_IDS.SCHEDULE_PLANNER]: [],
-  [BUILT_IN_AGENT_IDS.RESPONSE_ORCHESTRATOR]: [],
-  [BUILT_IN_AGENT_IDS.AUTONOMOUS_MESSENGER]: [],
-  [BUILT_IN_AGENT_IDS.CUSTOM_TRACKER]: ["update_game_state"],
-  [BUILT_IN_AGENT_IDS.CYOA]: [],
 };
-
-export const EDITABLE_CHARACTER_CARD_FIELDS = [
-  "description",
-  "personality",
-  "scenario",
-  "first_mes",
-  "mes_example",
-  "creator_notes",
-  "system_prompt",
-  "post_history_instructions",
-  "backstory",
-  "appearance",
-] as const;
-
-export type EditableCharacterCardField = (typeof EDITABLE_CHARACTER_CARD_FIELDS)[number];
-
-export interface CharacterCardFieldUpdate {
-  characterId: string;
-  action: "update";
-  field: EditableCharacterCardField;
-  oldText: string;
-  newText: string;
-  reason: string;
-}
-
-export interface CharacterCardUpdateResult {
-  updates: CharacterCardFieldUpdate[];
-}
-
-export interface LorebookUpdateResult {
-  action: "create" | "update" | "delete";
-  lorebookId: string;
-  entryId?: string;
-  entry?: {
-    name: string;
-    content: string;
-    keys: string[];
-    tag?: string;
-  };
-}
 
 export const BUILT_IN_TOOLS: ToolDefinition[] = [
   {
@@ -813,23 +655,23 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
   },
   {
     name: "save_lorebook_entry",
-    description: "Create, replace, or append to a lorebook entry.",
+    description: "Create or update an entry in the configured writable lorebook.",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Entry name." },
-        content: { type: "string", description: "Entry content body." },
-        description: { type: "string", description: "Optional short description of the entry." },
+        name: { type: "string", description: "Title of the lorebook entry." },
+        content: { type: "string", description: "Body text of the lorebook entry." },
+        description: { type: "string", description: "Optional brief summary of the entry." },
         keys: {
           type: "array",
-          description: "Activation keywords for the entry.",
+          description: "Trigger keywords for the entry.",
           items: { type: "string" },
         },
-        tag: { type: "string", description: "Optional tag for categorizing the entry." },
+        tag: { type: "string", description: "Optional category tag." },
         mode: {
           type: "string",
-          description: "How to apply the update when an entry already exists.",
-          enum: ["create", "replace", "append"],
+          description: "Write mode: create, update, or append.",
+          enum: ["create", "update", "append"],
         },
       },
       required: ["name", "content"],
@@ -952,3 +794,148 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     },
   },
 ];
+
+const RETIRED_AGENT_IDS = new Set(["narrative-craft", "prose-guardian", "director", "secret-plot-driver"]);
+
+const CONVERSATION_ALLOWED_BUILT_IN_AGENT_IDS = new Set<string>([
+  BUILT_IN_AGENT_IDS.SCHEDULE_PLANNER,
+  BUILT_IN_AGENT_IDS.RESPONSE_ORCHESTRATOR,
+  BUILT_IN_AGENT_IDS.AUTONOMOUS_MESSENGER,
+  BUILT_IN_AGENT_IDS.ILLUSTRATOR,
+  BUILT_IN_AGENT_IDS.MUSIC_DJ,
+]);
+
+const ROLEPLAY_PICKER_HIDDEN_BUILT_IN_AGENT_IDS = new Set<string>([
+  BUILT_IN_AGENT_IDS.PROMPT_REVIEWER,
+  BUILT_IN_AGENT_IDS.SCHEDULE_PLANNER,
+  BUILT_IN_AGENT_IDS.RESPONSE_ORCHESTRATOR,
+  BUILT_IN_AGENT_IDS.AUTONOMOUS_MESSENGER,
+]);
+
+const INJECT_AS_SECTION_AGENT_IDS = new Set<string>([
+  BUILT_IN_AGENT_IDS.WORLD_STATE,
+  BUILT_IN_AGENT_IDS.QUEST,
+  BUILT_IN_AGENT_IDS.CHARACTER_TRACKER,
+  BUILT_IN_AGENT_IDS.PERSONA_STATS,
+  BUILT_IN_AGENT_IDS.CUSTOM_TRACKER,
+]);
+
+const ACTIVE_LOREBOOK_AGENT_IDS = new Set<string>([
+  BUILT_IN_AGENT_IDS.KNOWLEDGE_RETRIEVAL,
+  BUILT_IN_AGENT_IDS.KNOWLEDGE_ROUTER,
+]);
+
+const BUILT_IN_AGENT_BY_ID = new Map<string, BuiltInAgentMeta>(BUILT_IN_AGENTS.map((agent) => [agent.id, agent]));
+
+function normalizeAgentId(agentId: string): string {
+  const trimmed = agentId.trim();
+  const stripped = trimmed.startsWith("builtin:") ? trimmed.slice("builtin:".length) : trimmed;
+  if (stripped === "spotify") return BUILT_IN_AGENT_IDS.MUSIC_DJ;
+  return stripped;
+}
+
+function normalizeAgentChatMode(mode: unknown): string {
+  const normalized = typeof mode === "string" ? mode.trim().toLowerCase() : "";
+  if (normalized === "visual_novel") return "roleplay";
+  return normalized || "roleplay";
+}
+
+export function chatAgentsEnabled(metadata?: { enableAgents?: unknown } | Record<string, unknown> | null): boolean {
+  const raw = metadata?.enableAgents;
+  if (raw === false) return false;
+  if (typeof raw === "string" && raw.trim().toLowerCase() === "false") return false;
+  return true;
+}
+
+export function isBuiltInAgentAvailableInChatMode(chatMode: unknown, agentId: string): boolean {
+  const normalizedId = normalizeAgentId(agentId);
+  if (!normalizedId || RETIRED_AGENT_IDS.has(normalizedId)) return false;
+
+  const mode = normalizeAgentChatMode(chatMode);
+  if (mode === "fanfic" || mode === "trance") return false;
+
+  const meta = BUILT_IN_AGENT_BY_ID.get(normalizedId);
+  if (!meta) return true;
+
+  if (mode === "conversation") {
+    return CONVERSATION_ALLOWED_BUILT_IN_AGENT_IDS.has(normalizedId);
+  }
+
+  if (meta.modeAllowlist && meta.modeAllowlist.length > 0) {
+    return meta.modeAllowlist.includes(mode as AgentChatMode);
+  }
+
+  return true;
+}
+
+export function isBuiltInAgentHiddenFromChatSettingsPicker(chatMode: unknown, agentId: string): boolean {
+  const normalizedId = normalizeAgentId(agentId);
+  if (!isBuiltInAgentAvailableInChatMode(chatMode, normalizedId)) return true;
+
+  const mode = normalizeAgentChatMode(chatMode);
+  if (mode === "roleplay" && ROLEPLAY_PICKER_HIDDEN_BUILT_IN_AGENT_IDS.has(normalizedId)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function filterAgentIdsForChatMode(
+  agentIds: Iterable<string> | null | undefined,
+  chatMode: unknown,
+): Set<string> {
+  const result = new Set<string>();
+  if (!agentIds) return result;
+
+  const mode = normalizeAgentChatMode(chatMode);
+  if (mode === "fanfic" || mode === "trance") return result;
+
+  for (const rawId of agentIds) {
+    if (typeof rawId !== "string") continue;
+    const normalizedId = normalizeAgentId(rawId);
+    if (!normalizedId || !isBuiltInAgentAvailableInChatMode(mode, normalizedId)) continue;
+    result.add(normalizedId);
+  }
+
+  return result;
+}
+
+export function enabledChatAgentIds(
+  metadata: { enableAgents?: unknown; activeAgentIds?: unknown } | Record<string, unknown> | null | undefined,
+  chatMode?: unknown,
+): string[] {
+  if (!chatAgentsEnabled(metadata)) return [];
+  const rawIds = metadata?.activeAgentIds;
+  if (!Array.isArray(rawIds)) return [];
+  const stringIds = rawIds.filter((id): id is string => typeof id === "string");
+  return Array.from(filterAgentIdsForChatMode(stringIds, chatMode));
+}
+
+export function enabledChatAgentIdSet(
+  metadata: { enableAgents?: unknown; activeAgentIds?: unknown } | Record<string, unknown> | null | undefined,
+  chatMode?: unknown,
+): Set<string> {
+  return new Set(enabledChatAgentIds(metadata, chatMode));
+}
+
+export function getDefaultBuiltInAgentSettings(agentType: string): Record<string, unknown> {
+  const normalizedType = normalizeAgentId(agentType);
+  const settings: Record<string, unknown> = {
+    maxTokens: DEFAULT_AGENT_MAX_TOKENS,
+  };
+
+  const runInterval = BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS[normalizedType];
+  if (runInterval !== undefined) {
+    settings.runInterval = runInterval;
+  }
+
+  if (INJECT_AS_SECTION_AGENT_IDS.has(normalizedType)) {
+    settings.injectAsSection = true;
+  }
+
+  if (ACTIVE_LOREBOOK_AGENT_IDS.has(normalizedType)) {
+    settings.useChatActiveLorebooks = true;
+  }
+
+  return settings;
+}

@@ -1,53 +1,20 @@
-export interface CharacterCardV2 {
-  spec: "chara_card_v2";
-  spec_version: "2.0";
-  data: CharacterData;
-}
+import type { PersonaAvatarCropValue, RPGStatsConfig, TrackerCardColorConfig } from "./persona";
 
-export interface CharacterData {
-  name: string;
-  description: string;
-  personality: string;
-  scenario: string;
-  first_mes: string;
-  mes_example: string;
-  creator_notes: string;
-  system_prompt: string;
-  post_history_instructions: string;
-  tags: string[];
-  creator: string;
-  character_version: string;
-  alternate_greetings: string[];
-  extensions: CharacterExtensions;
-  character_book: CharacterBook | null;
-}
+export type { RPGStatsConfig } from "./persona";
 
-export interface CharacterExtensions {
-  talkativeness: number;
-  fav: boolean;
-  world: string;
-  depth_prompt: DepthPrompt;
-  publicProfile?: CharacterPublicProfile;
-  musicProfile?: CharacterMusicProfile;
-  sceneBackgrounds?: CharacterSceneBackground[];
-  startsStaged?: boolean;
-  backstory: string;
-  appearance: string;
-  nameColor?: string;
-  dialogueColor?: string;
-  speakerAliases?: string[];
-  boxColor?: string;
-  rpgStats?: RPGStatsConfig;
-  conversationStatus?: "online" | "idle" | "dnd" | "offline";
-  conversationAvatar?: ConversationAvatarOverride | null;
-  [key: string]: unknown;
+export type CharacterMemoryPersistence = "chat" | "character";
+
+export interface DepthPrompt {
+  prompt: string;
+  depth: number;
+  role: "system" | "user" | "assistant";
 }
 
 export interface CharacterPublicProfile {
   displayName?: string;
   handle?: string;
   bio?: string;
-  bannerImage?: string;
+  bannerImage?: string | null;
 }
 
 export interface CharacterSceneBackground {
@@ -76,47 +43,6 @@ export interface ConversationAvatarOverride {
   mode: ConversationAvatarMode;
   value?: string | null;
 }
-
-export interface RPGStatsConfig {
-  enabled: boolean;
-  attributes: Array<{ name: string; value: number }>;
-  hp: { value: number; max: number };
-}
-
-export interface DepthPrompt {
-  prompt: string;
-  depth: number;
-  role: "system" | "user" | "assistant";
-}
-
-export interface CharacterBook {
-  name: string;
-  description: string;
-  scan_depth: number;
-  token_budget: number;
-  recursive_scanning: boolean;
-  extensions: Record<string, unknown>;
-  entries: CharacterBookEntry[];
-}
-
-export interface CharacterBookEntry {
-  keys: string[];
-  content: string;
-  extensions: Record<string, unknown>;
-  enabled: boolean;
-  insertion_order: number;
-  case_sensitive: boolean;
-  name: string;
-  priority: number;
-  id: number;
-  comment: string;
-  selective: boolean;
-  secondary_keys: string[];
-  constant: boolean;
-  position: "before_char" | "after_char";
-}
-
-export type CharacterMemoryPersistence = "character" | "chat";
 
 export type BehavioralEvidenceClass = "explicit" | "strongly_implied" | "tentative";
 
@@ -148,23 +74,99 @@ export interface CharacterBehavioralClaim {
 export interface CharacterBehavioralInterpretation {
   version: number;
   sourceHash: string;
-  status: "ready" | "pending" | "stale" | "failed";
-  enabled: boolean;
+  status: "ready" | "pending" | "failed" | "stale";
+  enabled?: boolean;
   claims: CharacterBehavioralClaim[];
+  updatedAt?: string;
+  generatedAt?: string | null;
+  generatorConnectionId?: string | null;
+  lastError?: string | null;
   regenerationRequested?: boolean;
-  generatedAt?: string;
-  generatorConnectionId?: string;
-  lastError?: string;
+  model?: string | null;
+}
+
+export interface CharacterBookEntry {
+  id?: number;
+  keys: string[];
+  secondary_keys?: string[];
+  comment?: string;
+  content: string;
+  constant?: boolean;
+  selective?: boolean;
+  insertion_order: number;
+  enabled: boolean;
+  position?: "before_char" | "after_char" | string;
+  priority: number;
+  name?: string;
+  case_sensitive?: boolean;
+  extensions?: Record<string, unknown>;
+}
+
+export interface CharacterBook {
+  name?: string;
+  description?: string;
+  scan_depth?: number;
+  token_budget?: number;
+  recursive_scanning?: boolean;
+  extensions?: Record<string, unknown>;
+  entries: CharacterBookEntry[];
+}
+
+export interface CharacterExtensions {
+  talkativeness: number;
+  fav: boolean;
+  world: string;
+  depth_prompt: DepthPrompt;
+  backstory: string;
+  appearance: string;
+  nameColor?: string;
+  dialogueColor?: string;
+  boxColor?: string;
+  trackerCardColors?: TrackerCardColorConfig | string | null;
+  avatarCrop?: PersonaAvatarCropValue | string | null;
+  conversationAvatar?: ConversationAvatarOverride | null;
+  publicProfile?: CharacterPublicProfile | null;
+  musicProfile?: CharacterMusicProfile | null;
+  sceneBackgrounds?: CharacterSceneBackground[];
+  rpgStats?: RPGStatsConfig;
+  behavioralInterpretation?: CharacterBehavioralInterpretation;
+  [key: string]: unknown;
+}
+
+export interface CharacterData {
+  name: string;
+  description: string;
+  personality: string;
+  scenario: string;
+  first_mes: string;
+  mes_example: string;
+  creator_notes: string;
+  system_prompt: string;
+  post_history_instructions: string;
+  alternate_greetings: string[];
+  tags: string[];
+  creator: string;
+  character_version: string;
+  extensions: CharacterExtensions;
+  character_book?: CharacterBook | null;
+}
+
+export interface CharacterCardV2 {
+  spec: "chara_card_v2";
+  spec_version: "2.0";
+  data: CharacterData;
 }
 
 export interface Character {
   id: string;
-  data: CharacterData;
-  comment: string;
-  avatarPath: string | null;
-  spriteFolderPath: string | null;
   memoryPersistence?: CharacterMemoryPersistence;
   behavioralInterpretation?: CharacterBehavioralInterpretation;
+  data: CharacterData;
+  comment?: string | null;
+  avatarPath?: string | null;
+  avatarFilePath?: string | null;
+  avatarFilename?: string | null;
+  spriteFolderPath?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -172,33 +174,36 @@ export interface Character {
 export interface CharacterCardVersion {
   id: string;
   characterId: string;
+  version?: string | null;
+  versionNumber?: number;
   data: CharacterData;
-  comment: string;
-  avatarPath: string | null;
-  avatarFilePath?: string | null;
-  avatarFilename?: string | null;
-  version: string;
-  source: "manual" | "agent" | "command" | "restore" | string;
-  reason: string;
+  comment?: string | null;
+  avatarPath?: string | null;
+  pinned: boolean;
+  source?: string | null;
+  reason?: string | null;
   createdAt: string;
-  pinned?: boolean;
 }
 
 export interface CharacterGroup {
   id: string;
   name: string;
-  description: string;
-  avatarPath: string | null;
+  description?: string;
+  avatarPath?: string | null;
   characterIds: string[];
-  createdAt: string;
-  updatedAt: string;
+  collapsed?: boolean;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface PersonaGroup {
   id: string;
   name: string;
-  description: string;
+  description?: string;
   personaIds: string[];
-  createdAt: string;
-  updatedAt: string;
+  collapsed?: boolean;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }

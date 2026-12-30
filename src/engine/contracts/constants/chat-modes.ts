@@ -1,6 +1,6 @@
-import type { ChatMode } from "../types/chat.js";
+import type { ChatMode } from "../types/chat";
 
-export interface ChatModeDefinition {
+interface ChatModeDefinition {
   id: ChatMode;
   name: string;
   description: string;
@@ -8,8 +8,7 @@ export interface ChatModeDefinition {
   defaultAgents: string[];
 }
 
-export function defaultBackgroundAgentIdsForNewChat(mode: ChatMode): string[] {
-  void mode;
+export function defaultBackgroundAgentIdsForNewChat(_mode: ChatMode): string[] {
   return [];
 }
 
@@ -17,28 +16,28 @@ export const CHAT_MODES: Record<ChatMode, ChatModeDefinition> = {
   conversation: {
     id: "conversation",
     name: "Conversation",
-    description: "A straightforward AI conversation — no roleplay elements.",
+    description: "Casual messaging and group chats with schedules, autonomy, and ongoing continuity.",
     icon: "💬",
     defaultAgents: ["schedule-planner", "response-orchestrator", "autonomous-messenger"],
   },
   roleplay: {
     id: "roleplay",
     name: "Roleplay",
-    description: "Immersive roleplay with characters, story state tracking, and world simulation.",
+    description: "Interactive storytelling with world state tracking, continuity, sprites, and scene visuals.",
     icon: "🎭",
     defaultAgents: ["world-state", "continuity", "expression"],
   },
   fanfic: {
     id: "fanfic",
     name: "Fanfic",
-    description: "Request a fanfic: pick the fandom, ships, rating, and tropes, then read it chapter by chapter.",
+    description: "Long-form story drafting with outlines, chapters, and character canon notes.",
     icon: "📖",
     defaultAgents: [],
   },
   trance: {
     id: "trance",
     name: "Scripts",
-    description: "Direct-to-you character scripts: scenes, wind-downs, or trance, read beat by beat.",
+    description: "Guided scripts with structured pacing, tone, and delivery controls.",
     icon: "🌀",
     defaultAgents: [],
   },

@@ -1,5 +1,4 @@
 import { z } from "zod";
-
 import { patchSchema } from "./patch-schema";
 
 export const createCustomToolSchema = z.object({
@@ -7,16 +6,16 @@ export const createCustomToolSchema = z.object({
     .string()
     .min(1)
     .max(100)
-    .regex(/^[a-z][a-z0-9_]*$/, "Tool name must be lowercase snake_case"),
+    .regex(/^[a-z][a-z0-9_]*$/),
   description: z.string().min(1).max(500),
-  parametersSchema: z.record(z.string(), z.unknown()).prefault({}),
+  parametersSchema: z.record(z.string(), z.unknown()).default({}),
   executionType: z.enum(["webhook", "static"]).default("static"),
-  webhookUrl: z.string().url().nullable().default(null),
-  staticResult: z.string().nullable().default(null),
+  webhookUrl: z.string().url().nullable().optional(),
+  staticResult: z.string().nullable().optional(),
   enabled: z.boolean().default(true),
 });
 
 export const updateCustomToolSchema = patchSchema(createCustomToolSchema);
 
-export type CreateCustomToolInput = z.infer<typeof createCustomToolSchema>;
+export type CreateCustomToolInput = z.input<typeof createCustomToolSchema>;
 export type UpdateCustomToolInput = z.infer<typeof updateCustomToolSchema>;

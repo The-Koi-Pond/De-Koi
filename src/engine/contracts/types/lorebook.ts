@@ -1,6 +1,6 @@
 export type LorebookCategory = "world" | "character" | "npc" | "spellbook" | "uncategorized";
 
-export type SelectiveLogic = "and" | "and_all" | "or" | "not" | "not_all";
+export type SelectiveLogic = "and" | "and_all" | "not" | "not_all" | "or";
 
 export type LorebookRole = "system" | "user" | "assistant";
 
@@ -27,40 +27,39 @@ export interface Lorebook {
   name: string;
   description: string;
   category: LorebookCategory;
-  imagePath: string | null;
+  characterId: string | null;
+  characterIds?: string[];
+  personaId: string | null;
+  personaIds?: string[];
+  isGlobal: boolean;
+  enabled?: boolean;
+  scope?: LorebookScope;
   scanDepth: number;
   tokenBudget: number;
   recursiveScanning: boolean;
   maxRecursionDepth: number;
-  characterId: string | null;
-  characterIds: string[];
-  personaId: string | null;
-  personaIds: string[];
-  chatId: string | null;
-  scope: LorebookScope;
-  isGlobal: boolean;
-  enabled: boolean;
   excludeFromVectorization?: boolean;
-  tags: string[];
-  folderId: string | null;
-  generatedBy: "user" | "agent" | "import" | "lorebook-maker" | "game-session" | null;
-  sourceAgentId: string | null;
-  entries?: LorebookEntry[];
-  folders?: LorebookFolder[];
+  tags?: string[];
+  folderId?: string | null;
+  chatId?: string | null;
+  imagePath?: string | null;
+  generatedBy?: string | null;
+  sourceAgentId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface LorebookFolder {
   id: string;
-  lorebookId: string;
+  lorebookId?: string;
   name: string;
-  enabled: boolean;
   parentFolderId: string | null;
+  enabled?: boolean;
+  collapsed?: boolean;
   order: number;
   sortOrder?: number;
-  createdAt: string;
-  updatedAt: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface ActivationCondition {
@@ -70,9 +69,9 @@ export interface ActivationCondition {
 }
 
 export interface LorebookSchedule {
-  activeTimes: string[];
-  activeDates: string[];
-  activeLocations: string[];
+  activeTimes?: string[];
+  activeDates?: string[];
+  activeLocations?: string[];
 }
 
 export interface LorebookEntry {
@@ -81,54 +80,54 @@ export interface LorebookEntry {
   name: string;
   content: string;
   description: string;
-  sourceChatId?: string | null;
-  sourceMessageId?: string | null;
   keys: string[];
   secondaryKeys: string[];
-  enabled: boolean;
-  constant: boolean;
   selective: boolean;
   selectiveLogic: SelectiveLogic;
+  constant: boolean;
+  enabled: boolean;
+  position: number;
+  role: LorebookRole;
+  depth: number;
+  order: number;
+  sortOrder?: number;
   probability: number | null;
-  scanDepth: number | null;
+  useRegex: boolean;
   matchWholeWords: boolean;
   caseSensitive: boolean;
-  useRegex: boolean;
+  ephemeral: number | null;
+  group: string;
+  groupWeight: number | null;
+  folderId: string | null;
+  locked: boolean;
+  preventRecursion: boolean;
+  excludeRecursion: boolean;
+  delayUntilRecursion: boolean;
+  groupOverride: boolean;
+  useGroupScoring: boolean;
+  tag: string;
+  relationships: Record<string, string>;
+  dynamicState: Record<string, unknown>;
+  scanDepth: number | null;
+  sticky: number | null;
+  cooldown: number | null;
+  delay: number | null;
+  activationConditions: ActivationCondition[];
+  schedule: LorebookSchedule | null;
+  excludeFromVectorization: boolean;
+  embedding: number[] | null;
+  embeddingModel?: string | null;
+  embeddingConnectionId?: string | null;
+  embeddingUpdatedAt?: string | null;
+  additionalMatchingSources: LorebookMatchingSource[];
   characterFilterMode: LorebookFilterMode;
   characterFilterIds: string[];
   characterTagFilterMode: LorebookFilterMode;
   characterTagFilters: string[];
   generationTriggerFilterMode: LorebookFilterMode;
   generationTriggerFilters: string[];
-  additionalMatchingSources: LorebookMatchingSource[];
-  position: number;
-  depth: number;
-  order: number;
-  sortOrder?: number;
-  role: LorebookRole;
-  sticky: number | null;
-  cooldown: number | null;
-  delay: number | null;
-  ephemeral: number | null;
-  preventRecursion: boolean;
-  excludeRecursion: boolean;
-  delayUntilRecursion: boolean;
-  group: string;
-  groupWeight: number | null;
-  groupOverride: boolean;
-  useGroupScoring: boolean;
-  folderId: string | null;
-  locked: boolean;
-  excludeFromVectorization?: boolean;
-  tag: string;
-  relationships: Record<string, string>;
-  dynamicState: Record<string, unknown>;
-  activationConditions: ActivationCondition[];
-  schedule: LorebookSchedule | null;
-  embedding?: number[] | null;
-  embeddingModel?: string | null;
-  embeddingConnectionId?: string | null;
-  embeddingUpdatedAt?: string | null;
+  sourceChatId?: string | null;
+  sourceMessageId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -188,7 +187,11 @@ export interface LorebookActivationTraceEntry {
     roll: number | null;
     passed: boolean;
   };
-  semanticScore?: number;
+  semantic?: {
+    similarity: number;
+    threshold: number;
+  };
+  semanticScore?: number | null;
   recursive?: {
     depth: number;
     preventedByEntry: boolean;
@@ -200,20 +203,23 @@ export interface LorebookActivationTrace {
 }
 
 export interface QuestObjective {
+  id?: string;
   text: string;
   completed: boolean;
 }
 
 export interface QuestStage {
-  name: string;
-  description: string;
+  index: number;
+  title: string;
+  description?: string;
   objectives: QuestObjective[];
-  completionTrigger: string;
 }
 
 export interface QuestData {
+  id: string;
+  name: string;
+  description?: string;
   stages: QuestStage[];
-  currentStageIndex: number;
-  completed: boolean;
-  rewards: string[];
+  rewards?: string[];
+  notes?: string;
 }

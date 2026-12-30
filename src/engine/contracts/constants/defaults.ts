@@ -1,4 +1,4 @@
-import type { GenerationParameters } from "../types/prompt.js";
+import type { GenerationParameters } from "../types/prompt";
 
 export const APP_VERSION = "1.15.0";
 

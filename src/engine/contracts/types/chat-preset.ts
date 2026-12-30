@@ -1,4 +1,4 @@
-import type { ChatMetadata, ChatMode } from "./chat.js";
+import type { ChatMetadata, ChatMode } from "./chat";
 
 export interface ChatPresetSettings {
   connectionId?: string | null;
@@ -19,38 +19,37 @@ export interface ChatPreset {
   updatedAt: string;
 }
 
-export const CHAT_PRESET_EXCLUDED_METADATA_KEYS: readonly string[] = [
-  "roleplayWorkflowApplication",
-  "roleplayContinuityDirector",
+export const CHAT_PRESET_EXCLUDED_METADATA_KEYS = [
   "summary",
   "summaryEntries",
-  "summaryPromptTemplates",
-  "activeSummaryPromptTemplateId",
-  "conversationSummary",
   "daySummaries",
   "weekSummaries",
-  "lastRoleplaySceneSummary",
-  "chatSummaryFingerprint",
   "tags",
-  "spriteCharacterIds",
-  "spritePlacements",
-  "entryStateOverrides",
-  "groupScenarioOverride",
-  "groupScenarioText",
-  "sceneOriginChatId",
-  "sceneInitiatorCharId",
-  "sceneDescription",
-  "sceneScenario",
-  "sceneSystemPrompt",
-  "sceneRating",
-  "sceneStatus",
-  "sceneConversationContext",
-  "sceneRelationshipHistory",
-  "sceneBackground",
-  "activeSceneChatId",
-  "sceneBusyCharIds",
-  "scenePreviousConnectedChatId",
+  "presetChoices",
   "activeLorebookIds",
+  "spriteCharacterIds",
+  "spriteDisplayModes",
+  "entryTimingStates",
+  "entryStateOverrides",
+  "agentExpressions",
+  "agentEvents",
+  "agentVariables",
+  "agentGameStateUpdates",
+  "characterWebResearchGrant",
+  "roleplayWorkflowApplication",
+  "roleplayContinuityDirector",
+  "roleplayCampaign",
+  "roleplayWorldTick",
+  "fanfic",
+  "fanficQuality",
+  "fanficLedger",
+  "fanficComment",
+  "fanficEditor",
+  "trance",
+  "background",
+  "autonomousUnreadCount",
+  "lastAutonomousMessageAt",
+  "connectedChatId",
 ] as const;
 
-export const CHAT_PRESET_INCLUDED_CHAT_KEYS: readonly string[] = ["connectionId", "promptPresetId"] as const;
+export const CHAT_PRESET_INCLUDED_CHAT_KEYS = ["connectionId", "promptPresetId"] as const;

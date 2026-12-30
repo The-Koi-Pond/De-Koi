@@ -1,80 +1,32 @@
-import type { GenerationGuideSource } from "../../shared/text/generation-guide.js";
-import type { FanficCommentThread, FanficState } from "./fanfic.js";
-import type { GenerationEvent, LegacyStreamProtocolEvent } from "./generation.js";
-import type { LorebookActivationTrace, LorebookEntryTimingState } from "./lorebook.js";
-import type { MemoryKind, MemoryStatus } from "./memory.js";
-import type { RoleplayCampaignState } from "./roleplay-campaign.js";
-import type { RoleplayContinuityDirectorState } from "./roleplay-continuity-director.js";
-import type { RoleplayWorldTickState } from "./roleplay-world-tick.js";
-import type { TranceState } from "./trance.js";
+import type { AgentResult } from "./agent";
+import type { FanficState } from "./fanfic";
+import type { GenerationEvent, LegacyStreamProtocolEvent } from "./generation";
+import type { LorebookActivationTrace } from "./lorebook";
+import type { PersonaAvatarCropValue } from "./persona";
+import type { RoleplayContinuityDirectorState } from "./roleplay-continuity-director";
+import type { RoleplayWorldTickState } from "./roleplay-world-tick";
+import type { TrackerState } from "./tracker-state";
+import type { TranceState } from "./trance";
 
 export type ChatMode = "conversation" | "roleplay" | "fanfic" | "trance";
 
 export type LegacyChatMode = "visual_novel";
-
-export type GroupChatMode = "merged" | "individual";
-
-export type GroupResponseOrder = "sequential" | "smart" | "manual";
-
-export type MessageRole = "user" | "assistant" | "system" | "narrator";
 
 export type SpriteSide = "left" | "right";
 
 export interface SpritePlacement {
   x: number;
   y: number;
-}
-
-export interface Chat {
-  id: string;
-  name: string;
-  mode: ChatMode;
-  characterIds: string[];
-  groupId: string | null;
-  personaId: string | null;
-  promptPresetId: string | null;
-  connectionId: string | null;
-  connectedChatId: string | null;
-  ownerChatId?: string | null;
-  folderId: string | null;
-  sortOrder: number;
-  createdAt: string;
-  updatedAt: string;
-  metadata: ChatMetadata;
-  memories?: ChatMemoryChunk[];
-}
-
-export interface ChatFolder {
-  id: string;
-  name: string;
-  mode: ChatMode;
-  color: string;
-  sortOrder: number;
-  collapsed: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DaySummaryEntry {
-  summary: string;
-  keyDetails: string[];
-}
-
-export interface WeekSummaryEntry {
-  summary: string;
-  keyDetails: string[];
-}
-
-export interface ChatSummaryPromptTemplate {
-  id: string;
-  name: string;
-  prompt: string;
+  scale?: number;
+  side?: SpriteSide;
+  flipX?: boolean;
+  visible?: boolean;
+  zIndex?: number;
+  [key: string]: unknown;
 }
 
 export type ChatSummaryEntryKind = "rolling";
-
 export type ChatSummaryEntryOrigin = "manual" | "automated" | "legacy";
-
 export type ChatSummaryEntrySource = "all" | "last" | "range" | "agent";
 
 export interface ChatSummaryEntry {
@@ -85,33 +37,52 @@ export interface ChatSummaryEntry {
   content: string;
   enabled: boolean;
   sourceMode: ChatSummaryEntrySource;
+  tokenEstimate: number;
+  createdAt: string;
+  updatedAt: string;
   messageCount?: number;
   rangeStartIndex?: number;
   rangeEndIndex?: number;
   messageIds?: string[];
   promptTemplateId?: string | null;
-  tokenEstimate: number;
-  createdAt: string;
-  updatedAt: string;
 }
 
-export type RoleplayWorkflowApplicationFieldValue =
-  string | number | boolean | null | undefined | string[] | Record<string, string | null> | Record<string, number>;
+export interface ChatSummaryPromptTemplate {
+  id: string;
+  name: string;
+  prompt: string;
+  description?: string;
+  isDefault?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface DaySummaryEntry {
+  summary: string;
+  keyDetails: string[];
+  messageCount?: number;
+  generatedAt?: string;
+  mood?: string;
+  topics?: string[];
+  [key: string]: unknown;
+}
+
+export interface WeekSummaryEntry {
+  summary: string;
+  keyDetails: string[];
+  days?: string[];
+  messageCount?: number;
+  generatedAt?: string;
+  [key: string]: unknown;
+}
 
 export interface RoleplayWorkflowApplicationChange {
   itemIds: string[];
-  field:
-    | "promptPresetId"
-    | "metadata.enableMemoryRecall"
-    | "metadata.enableAgents"
-    | "metadata.activeAgentIds"
-    | "metadata.agentConnectionOverrides"
-    | "metadata.agentRunIntervalOverrides"
-    | "metadata.roleplayContinuityDirector.enabled"
-    | "metadata.roleplayContinuityDirector.refreshMode"
-    | "metadata.roleplayContinuityDirector.refreshEveryAssistantTurns";
-  before: RoleplayWorkflowApplicationFieldValue;
-  after: RoleplayWorkflowApplicationFieldValue;
+  field: string;
+  before: unknown;
+  after: unknown;
+  label?: string;
+  summary?: string;
 }
 
 export interface RoleplayWorkflowApplicationReceipt {
@@ -122,197 +93,242 @@ export interface RoleplayWorkflowApplicationReceipt {
   changes: RoleplayWorkflowApplicationChange[];
 }
 
+export type ChatMemoryStatus = "active" | "deleted" | "wrong" | "superseded";
+
 export type ChatMemoryKind =
-  | "episode"
   | "transcript"
   | "manual"
   | "imported"
   | "command"
+  | "correction"
   | "character"
-  | "scene_event"
   | "scene_summary"
   | "summary"
-  | "correction";
-
-export type ChatMemoryScopeType = "chat" | "character" | "scene";
-
-export type ChatMemoryStatus = "active" | "deleted" | "wrong" | "superseded";
+  | "episode"
+  | "scene_event";
 
 export interface ChatMemoryChunk {
   id: string;
   chatId: string;
+  characterId?: string | null;
+  sourceMessageId?: string | null;
   content: string;
-  messageCount: number;
-  firstMessageAt: string;
-  lastMessageAt: string;
-  createdAt: string;
-  hasEmbedding: boolean;
-  canonicalMemoryVersion?: number;
+  kind?: ChatMemoryKind | string;
   memoryKind?: ChatMemoryKind;
-  scopeType?: ChatMemoryScopeType;
-  scopeId?: string | null;
-  legacySourceLane?: string | null;
-  legacySourceId?: string | null;
-  migratedAt?: string | null;
-  sceneChatId?: string | null;
   status?: ChatMemoryStatus;
+  confidence?: number | null;
+  importance?: number;
+  source?: string;
+  sourceChatId?: string | null;
+  scopeType?: "chat" | "scene" | "character" | string;
+  scopeId?: string | null;
+  messageIds?: string[];
+  messageCount: number;
+  firstMessageId?: string | null;
+  lastMessageId?: string | null;
+  firstMessageAt?: string | null;
+  lastMessageAt?: string | null;
+  hasEmbedding?: boolean;
+  embedding?: number[] | null;
+  embeddingStatus?: string | null;
+  embeddingModel?: string | null;
+  embeddingConnectionId?: string | null;
+  embeddingSource?: string | null;
   pinned?: boolean;
+  archived?: boolean;
   userEdited?: boolean;
-  correctedByMemoryId?: string | null;
-  correctionOfMemoryId?: string | null;
-  deletedAt?: string | null;
-  restoredAt?: string | null;
-  correctedAt?: string | null;
+  automaticLineage?: boolean;
+  supersededById?: string | null;
+  supersedesId?: string | null;
   supersededAt?: string | null;
-  supersededByMemoryId?: string | null;
+  correctionOfMemoryId?: string | null;
+  correctedByMemoryId?: string | null;
+  correctedAt?: string | null;
+  commandMemoryKey?: string | null;
+  creationReason?: string | null;
+  deletedAt?: string | null;
+  legacySourceId?: string | null;
+  legacySourceLane?: string | null;
+  canonicalMemoryVersion?: number | null;
+  target?: string | null;
+  targetCharacterId?: string | null;
+  targetCharacterName?: string | null;
   lastRecalledAt?: string | null;
   lastUsedAt?: string | null;
   recallCount?: number;
-  confidence?: number | null;
-  creationReason?: string | null;
-  messageIds?: string[];
-  firstMessageId?: string | null;
-  lastMessageId?: string | null;
-  updatedAt?: string | null;
-  cleanupBatchId?: string | null;
-  cleanupSourceIds?: string[];
-  cleanupAppliedAt?: string | null;
-  automaticLineage?: boolean;
-  cleanupPreviousStatus?: ChatMemoryStatus | null;
-  cleanupPreviousUpdatedAt?: string | null;
-  cleanupSupersededByBatchId?: string | null;
-  source?: string;
-  sourceChatId?: string | null;
-  commandMemoryKey?: string;
-  target?: string;
-  targetCharacterName?: string;
-  targetCharacterId?: string | null;
-  embedding?: number[] | null;
-  embeddingStatus?: "vectorized" | "pending" | "missing" | "unavailable";
-  embeddingSource?: "provider" | "lexical" | string;
-  embeddingConnectionId?: string | null;
-  embeddingModel?: string | null;
+  evidenceMessageIds?: string[];
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt?: string;
 }
 
-export interface ChatMetadata {
-  summary: string | null;
-  tags: string[];
-  agentOverrides: Record<string, boolean>;
-  activeAgentIds: string[];
-  activeToolIds: string[];
-  presetChoices: Record<string, string | string[]>;
-  characterWebAccessEnabled?: boolean;
-  characterWebResearchPolicy?: "ask" | "always";
-  characterWebResearchPresentation?: "quiet" | "visible";
-  characterWebResearchGrant?: CharacterWebResearchGrant | null;
-  visionConnectionId?: string | null;
-  summaryEntries?: ChatSummaryEntry[];
-  summaryContextSize?: number;
-  summaryPromptTemplates?: ChatSummaryPromptTemplate[];
-  activeSummaryPromptTemplateId?: string | null;
-  generationProfileMode?: "recommended" | "custom";
-  pinned?: boolean;
-  agentConnectionOverrides?: Record<string, string | null>;
-  agentRunIntervalOverrides?: Record<string, number>;
-  roleplayWorkflowApplication?: RoleplayWorkflowApplicationReceipt | null;
-  enableAgents?: boolean;
-  lorebookKeeperTargetLorebookId?: string | null;
-  lorebookKeeperReadBehindMessages?: number;
-  lorebookKeeperReviewRequired?: boolean;
-  toolSelectionMode?: "explicit" | "all";
-  agentVariables?: Record<string, string>;
-  groupChatMode?: GroupChatMode;
-  groupSpeakerNamesInHistory?: boolean;
-  groupResponseOrder?: GroupResponseOrder;
-  inactiveCharacterIds?: string[];
-  groupTurnPromptEnabled?: boolean;
-  spriteCharacterIds?: string[];
-  spriteDisplayModes?: Array<"expressions" | "full-body">;
-  expressionAvatarsEnabled?: boolean;
-  spritePosition?: SpriteSide;
-  spriteScale?: number;
-  spriteOpacity?: number;
-  spritePlacements?: Record<string, SpritePlacement>;
-  groupScenarioOverride?: boolean;
-  groupScenarioText?: string;
-  showInjectionsPanel?: boolean;
-  manualTrackers?: boolean;
-  enableMemoryRecall?: boolean;
-  enableCanonicalMemoryRecall?: boolean;
-  enableStoryConsolidation?: boolean;
-  automaticRoleplayQualityCorrection?: boolean;
-  roleplayContinuityDirector?: RoleplayContinuityDirectorState;
-  roleplayCampaign?: RoleplayCampaignState;
-  roleplayWorldTick?: RoleplayWorldTickState;
-  canonicalMemoryRecallTokenBudget?: number | null;
-  memoryRecallTokenBudget?: number | null;
-  memoryRecallReadBehindMessages?: number;
-  discordWebhookUrl?: string;
-  entryStateOverrides?: Record<string, { ephemeral?: number | null; enabled?: boolean }>;
-  entryTimingStates?: Record<string, LorebookEntryTimingState>;
-  lorebookTokenBudget?: number | null;
-  excludePastReasoning?: boolean;
-  showInlineReasoning?: boolean;
-  appliedChatPresetId?: string | null;
-  impersonatePrompt?: string | null;
-  showInputTranslateButton?: boolean;
-  roleplayDmCommandsEnabled?: boolean;
-  roleplayDmThread?: boolean;
-  dmOriginChatId?: string | null;
-  dmTargetCharacterId?: string | null;
-  narratorStyleInstructions?: string | null;
-  autonomousUnreadCount?: number;
-  autonomousUnreadCharacterIds?: string[];
-  autonomousUnreadAt?: string | null;
-  conversationSchedulesEnabled?: boolean;
-  characterCommands?: boolean;
-  characterSchedules?: Record<string, unknown>;
-  scheduleWeekStart?: string;
-  customSystemPrompt?: string | null;
-  selfiePrompt?: string | null;
-  selfiePositivePrompt?: string;
-  selfieNegativePrompt?: string;
-  selfieUseAvatarReferences?: boolean;
-  unpromptedPhotoFrequency?: Record<string, "never" | "rare" | "sometimes">;
-  voiceNoteFrequency?: Record<string, "never" | "rare" | "sometimes">;
-  fanfic?: FanficState | null;
-  fanficComment?: FanficCommentThread;
-  trance?: TranceState | null;
-  daySummaries?: Record<string, DaySummaryEntry>;
-  weekSummaries?: Record<string, WeekSummaryEntry>;
-  dayRolloverHour?: number;
-  summaryTailMessages?: number;
-  scopedRegexMode?: "disabled" | "exclusive" | "chat";
-  cardCssMode?: "disabled" | "exclusive" | "chat";
+export interface ChatFolder {
+  id: string;
+  name: string;
+  mode?: ChatMode;
+  color: string | null;
+  collapsed?: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CharacterWebResearchGrant {
+  id: string;
+  query: string;
+  allowedDomains: string[];
+  requestMessageId: string;
+  grantedAt: string;
+  expiresAt: string;
+}
+
+export interface CharacterWebResearchRequest {
+  id?: string;
+  query: string;
+  reason: string;
+  allowedDomains: string[];
+  presentation?: "visible" | "quiet";
+  status?: "pending" | "approved" | "declined" | "denied" | "researching" | "completed" | "failed" | "expired";
+  failureMessage?: string | null;
+  characterId?: string | null;
+  characterName?: string | null;
+  requestedAt?: string;
+}
+
+export interface OocInfluence {
+  id: string;
+  content: string;
+  characterId?: string | null;
+  characterName?: string | null;
+  sourceChatId?: string | null;
+  createdAt: string;
+  consumedAt?: string | null;
   [key: string]: unknown;
 }
 
-export interface Message {
+export interface ConversationNote {
   id: string;
-  chatId: string;
-  role: MessageRole;
-  characterId: string | null;
+  chatId?: string;
+  characterId?: string | null;
   content: string;
-  activeSwipeIndex: number;
-  swipeCount?: number;
-  rowid?: number;
   createdAt: string;
-  extra: MessageExtra;
+  updatedAt?: string;
 }
+
+export interface ChatMetadata {
+  enableAgents?: boolean;
+  activeAgentIds?: string[];
+  agentConnectionOverrides?: Record<string, string | null>;
+  agentRunIntervalOverrides?: Record<string, number>;
+  enableMemoryRecall?: boolean;
+  memoryRecallTopK?: number;
+  memoryRecallMinScore?: number;
+  enableAutoMemoryCapture?: boolean;
+  memoryCaptureConnectionId?: string | null;
+  sceneStatus?: "setup" | "active" | "paused" | "ended" | string;
+  summary?: string | null;
+  summaryEntries?: ChatSummaryEntry[];
+  summaryPromptTemplateId?: string | null;
+  daySummaries?: Record<string, DaySummaryEntry>;
+  weekSummaries?: Record<string, WeekSummaryEntry>;
+  activeLorebookIds?: string[];
+  disabledLorebookIds?: string[];
+  backgroundUrl?: string | null;
+  backgroundFilePath?: string | null;
+  backgroundLabel?: string | null;
+  sceneBackgrounds?: unknown[];
+  spriteCharacterIds?: string[];
+  spriteSide?: SpriteSide;
+  spritePlacements?: Record<string, SpritePlacement>;
+  activeExpressions?: Record<string, string>;
+  chatVariables?: Record<string, string>;
+  authorNote?: string;
+  authorNoteDepth?: number;
+  authorNoteRole?: "system" | "user" | "assistant";
+  scenarioOverride?: string | null;
+  systemPromptOverride?: string | null;
+  connectedChatId?: string | null;
+  connectedRoleplayChatId?: string | null;
+  connectedConversationChatId?: string | null;
+  pendingOocInfluences?: OocInfluence[];
+  characterWebResearchPolicy?: "ask" | "always";
+  characterWebResearchGrant?: CharacterWebResearchGrant | null;
+  illustratorUseAvatarReferences?: boolean;
+  tags?: string[];
+  pinned?: boolean;
+  branchName?: string | null;
+  autonomousMessages?: boolean;
+  autonomousUnreadAt?: string | null;
+  autonomousUnreadCharacterIds?: string[];
+  autonomousUnreadCount?: number;
+  groupChatMode?: string;
+  gameId?: string | null;
+  fanfic?: FanficState;
+  trance?: TranceState;
+  roleplayContinuityDirector?: RoleplayContinuityDirectorState;
+  roleplayWorldTick?: RoleplayWorldTickState;
+  roleplayWorkflowApplication?: RoleplayWorkflowApplicationReceipt | null;
+  roleplayWorkflowReceipts?: RoleplayWorkflowApplicationReceipt[];
+  starterStagingApplied?: boolean;
+  chatPresetId?: string | null;
+  impersonate?: boolean;
+  impersonateBlockAgents?: boolean;
+  impersonateConnectionId?: string | null;
+  impersonatePresetId?: string | null;
+  impersonatePromptTemplate?: string | null;
+  [key: string]: unknown;
+}
+
+export interface Chat {
+  id: string;
+  name: string;
+  title?: string;
+  mode: ChatMode;
+  chatMode?: ChatMode;
+  characterIds: string[];
+  groupId: string | null;
+  personaId: string | null;
+  connectionId: string | null;
+  promptPresetId: string | null;
+  connectedChatId?: string | null;
+  folderId?: string | null;
+  sortOrder?: number;
+  pinned?: boolean;
+  archived?: boolean;
+  isGroup?: boolean;
+  gameState?: TrackerState | null;
+  metadata: ChatMetadata;
+  lastMessageAt?: string | null;
+  messageCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MessageRole = "system" | "user" | "assistant" | "narrator";
 
 export type MessageAttachmentExtraValue = string | number | boolean | null | undefined;
 
 export interface MessageAttachment {
-  type?: string | null;
-  url?: string | null;
-  data?: string | null;
-  imageUrl?: string | null;
-  filePath?: string | null;
-  filename?: string | null;
-  name?: string | null;
-  prompt?: string | null;
+  id?: string;
+  type: "image" | "audio" | "file" | string;
+  name?: string;
+  data?: string;
+  url?: string;
+  imageUrl?: string;
+  dataUrl?: string;
+  filePath?: string;
+  filename?: string;
+  mimeType?: string;
+  contentType?: string;
+  size?: number;
+  width?: number;
+  height?: number;
+  alt?: string;
+  caption?: string;
+  prompt?: string;
   galleryId?: string | null;
-  [key: string]: MessageAttachmentExtraValue;
+  voiceNote?: boolean;
+  extra?: Record<string, MessageAttachmentExtraValue>;
 }
 
 export type MessageMemoryCaptureStatus = "processing" | "retryable" | "failed" | "completed" | "skipped";
@@ -337,13 +353,6 @@ export type MemoryCaptureSkipReason =
   | "low_value"
   | "duplicate";
 
-export interface MemoryCaptureSkip {
-  reason: MemoryCaptureSkipReason;
-  kind?: string;
-  content?: string;
-  afterCorrection?: boolean;
-}
-
 export type MemoryCaptureNotCheckedReason =
   | "no_reply_text"
   | "enqueue_failed"
@@ -359,142 +368,80 @@ export type MemoryCaptureNotCheckedReason =
   | "route_unavailable"
   | "provider_error";
 
+export interface MemoryCaptureSkip {
+  reason: MemoryCaptureSkipReason;
+  kind?: string;
+  content?: string;
+  afterCorrection?: boolean;
+  detail?: string;
+}
+
 export interface MemoryCaptureReport {
-  version: 1;
+  version: number;
   proposed: number;
   saved: number;
   savedInactive: number;
   corrected: number;
   skippedTotal: number;
   skipped: MemoryCaptureSkip[];
-  transcript: "saved" | "low_value" | "none";
+  transcript: "none" | "saved" | "low_value" | string;
 }
 
 export interface MessageMemoryCaptureExtra {
   status: MessageMemoryCaptureStatus;
-  jobId: string;
-  sourceMessageIds: string[];
-  attempts?: number;
-  nextAttemptAt?: string | null;
-  failureCategory?: "capture_unavailable";
-  notCheckedReason?: MemoryCaptureNotCheckedReason | null;
-  report?: MemoryCaptureReport | null;
+  savedCount?: number;
+  skippedCount?: number;
+  savedIds?: string[];
+  skips?: MemoryCaptureSkip[];
+  notCheckedReason?: MemoryCaptureNotCheckedReason;
+  error?: string | null;
+  checkedAt?: string;
   updatedAt?: string;
-  completedAt?: string;
+  durationMs?: number;
   capture?: {
-    operation: "created" | "updated";
+    operation?: string;
     memory: {
       id: string;
+      kind?: string;
+      status?: string;
       content: string;
+      [key: string]: unknown;
     };
-  };
+    [key: string]: unknown;
+  } | null;
   consequences?: {
-    status?: "completed" | "skipped";
-    skipReason?: "llm_gateway_unavailable";
+    status?: string;
     affected: Array<{
-      operation: "created" | "updated" | "superseded";
+      operation: string;
       memory: {
         id: string;
-        kind: MemoryKind;
-        status: MemoryStatus;
+        kind: string;
+        status: string;
         content: string;
+        [key: string]: unknown;
       };
     }>;
-  };
+    [key: string]: unknown;
+  } | null;
+  report?: MemoryCaptureReport | null;
+  [key: string]: unknown;
 }
 
+export type RoleplayQualityCorrectionReason = "agency" | "repetition" | "continuity" | "pacing" | "malformed";
+
 export interface RoleplayQualityCorrectionExtra {
-  source: "focused_editor_audit" | "deterministic_craft_repair";
-  reasons: Array<"agency" | "continuity" | "repetition" | "pacing" | "malformed">;
+  source: string;
+  reasons: RoleplayQualityCorrectionReason[];
   evidence: string[];
-  durationMs: number;
+  durationMs?: number;
   originalContent?: string;
   correctedContent?: string;
   edits?: Array<{
     before: string;
     after: string;
-    reason: "agency" | "continuity" | "repetition" | "pacing" | "malformed";
+    reason?: RoleplayQualityCorrectionReason | string;
   }>;
-}
-
-export interface MessageExtra {
-  displayText: string | null;
-  isGenerated: boolean;
-  tokenCount: number | null;
-  generationInfo: GenerationInfo | null;
-  generationInterrupted?: {
-    reason: "idle_timeout" | "incomplete_stream" | "length" | "transport";
-    message: string;
-  } | null;
-  characterWebResearchRequest?: CharacterWebResearchRequest | null;
-  characterWebResearchSources?: Array<{ title: string; url: string }> | null;
-  isConversationStart?: boolean;
-  thinking?: string | null;
-  reasoning?: string | null;
-  reasoning_content?: string | null;
-  attachments?: MessageAttachment[] | null;
-  memoryCapture?: MessageMemoryCaptureExtra | null;
-  roleplayQualityCorrection?: RoleplayQualityCorrectionExtra | null;
-  spriteExpressions?: Record<string, string> | null;
-  cyoaChoices?: Array<{ label: string; text: string }> | null;
-  personaSnapshot?: {
-    personaId: string;
-    name: string;
-    avatarUrl?: string | null;
-    avatarFilePath?: string | null;
-    avatarFilename?: string | null;
-    avatarCrop?: string | null;
-    nameColor?: string | null;
-    dialogueColor?: string | null;
-    boxColor?: string | null;
-  } | null;
-  hiddenFromUser?: boolean;
-  hiddenFromAI?: boolean;
-  contextInjections?: Array<{ agentType: string; agentName?: string; text: string }> | null;
-  chatSummaryFingerprint?: string | null;
-  generationReplay?: {
-    impersonate?: true;
-    userMessage?: string | null;
-    generationGuide?: string | null;
-    generationGuideSource?: GenerationGuideSource | null;
-    impersonatePresetId?: string | null;
-    impersonateConnectionId?: string | null;
-    impersonateBlockAgents?: boolean;
-    impersonatePromptTemplate?: string | null;
-  } | null;
-  generationPromptSnapshot?: GenerationPromptSnapshot | null;
-  generationPromptSnapshotsBySwipe?: Record<string, GenerationPromptSnapshot>;
   [key: string]: unknown;
-}
-
-export interface CharacterWebResearchGrant {
-  id: string;
-  query: string;
-  allowedDomains: string[];
-  requestMessageId: string;
-  grantedAt: string;
-  expiresAt: string;
-}
-
-export interface CharacterWebResearchRequest {
-  query: string;
-  reason: string;
-  allowedDomains: string[];
-  status?: "pending" | "approved" | "researching" | "completed" | "failed" | "declined";
-  failureMessage?: string | null;
-}
-
-export interface GenerationInfo {
-  model: string;
-  provider: string;
-  temperature: number | null;
-  tokensPrompt: number | null;
-  tokensCompletion: number | null;
-  tokensCachedPrompt?: number | null;
-  tokensCacheWritePrompt?: number | null;
-  durationMs: number | null;
-  finishReason: string | null;
-  turnUsage?: GenerationTurnUsage | null;
 }
 
 export interface NormalizedTokenUsage {
@@ -514,13 +461,32 @@ export interface GenerationTurnUsage {
   totalTokens: number | null;
 }
 
-export interface GenerationPromptSnapshotMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string;
-  name?: string;
-  images?: string[];
-  tool_call_id?: string;
-  tool_calls?: unknown;
+export interface GenerationInfo {
+  connectionId?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  temperature?: number | null;
+  maxTokens?: number | null;
+  topP?: number | null;
+  topK?: number | null;
+  frequencyPenalty?: number | null;
+  presencePenalty?: number | null;
+  showThoughts?: boolean | null;
+  reasoningEffort?: string | null;
+  verbosity?: string | null;
+  serviceTier?: string | null;
+  assistantPrefill?: string | null;
+  tokensPrompt?: number | null;
+  tokensCompletion?: number | null;
+  tokensCachedPrompt?: number | null;
+  tokensCacheWritePrompt?: number | null;
+  durationMs?: number | null;
+  firstTokenMs?: number | null;
+  finishReason?: string | null;
+  usage?: Record<string, unknown> | null;
+  turnUsage?: GenerationTurnUsage | null;
+  agentResults?: number;
+  notes?: number;
   [key: string]: unknown;
 }
 
@@ -546,7 +512,19 @@ export interface GenerationPromptSnapshotInfo {
   finishReason?: string | null;
 }
 
-export type GenerationContextAttributionSource = "saved_snapshot" | "best_effort_reconstruction";
+export interface GenerationPromptSnapshotMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  name?: string;
+  images?: string[];
+  toolCallId?: string;
+  tool_call_id?: string;
+  toolCalls?: unknown[];
+  tool_calls?: unknown[];
+  providerMetadata?: unknown;
+  contextKind?: string;
+  displayName?: string;
+}
 
 export type GenerationContextAttributionKind =
   | "chat_history"
@@ -561,7 +539,7 @@ export type GenerationContextAttributionKind =
   | "knowledge_router"
   | "agent_injection";
 
-export type GenerationContextAttributionStatus = "considered" | "injected" | "redacted" | "skipped";
+export type GenerationContextAttributionStatus = "injected" | "skipped" | "redacted" | "truncated" | "considered";
 
 export interface GenerationContextAttributionItem {
   kind: GenerationContextAttributionKind;
@@ -571,95 +549,179 @@ export interface GenerationContextAttributionItem {
   sourceCollection?: string | null;
   parentSourceId?: string | null;
   snippet?: string | null;
-  metadata?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface GenerationContextAttribution {
-  source: GenerationContextAttributionSource;
+  source: "saved_snapshot" | "preview" | string;
   items: GenerationContextAttributionItem[];
 }
 
 export interface GenerationPromptSnapshot {
   messages: GenerationPromptSnapshotMessage[];
   previewMessages?: GenerationPromptSnapshotMessage[];
-  previewMessageRefs?: Array<{ messageIndex: number } | { message: GenerationPromptSnapshotMessage }>;
+  previewMessageRefs?: Array<
+    number | { messageIndex: number } | { message: GenerationPromptSnapshotMessage } | GenerationPromptSnapshotMessage
+  >;
   parameters: Record<string, unknown>;
-  generationProfile?: {
-    profileId: string;
-    profileVersion: number;
-    source: "recommended" | "provider-neutral-fallback";
-    rationale: string;
-    effectiveValues: Record<string, unknown>;
-  } | null;
+  generationProfile?: Record<string, unknown> | null;
   tools?: unknown[] | null;
-  generationInfo?: GenerationPromptSnapshotInfo | null;
   promptPresetId?: string | null;
-  lorebookActivationTrace?: LorebookActivationTrace;
+  lorebookActivationTrace?: LorebookActivationTrace | null;
   contextAttribution?: GenerationContextAttribution | null;
-  contextFitDecision?: {
-    removedMessages: Array<{ contextKind: string; displayName?: string; estimatedTokens: number }>;
-    truncatedMessages: Array<{ contextKind: string; removedEstimatedTokens: number }>;
-    originalEstimatedTokens: number;
-    fittedEstimatedTokens: number;
-    inputBudgetTokens: number;
-    softLimitTokens?: number;
-    softLimitFallbackUsed?: boolean;
-  } | null;
+  contextFitDecision?: unknown;
+  generationInfo?: GenerationPromptSnapshotInfo | null;
   createdAt?: string;
 }
 
-export type MessageSwipeExtra = Partial<MessageExtra> & Record<string, unknown>;
+export interface MessageExtra {
+  thinking?: string | null;
+  reasoning?: string | null;
+  reasoning_content?: string | null;
+  attachments?: MessageAttachment[] | null;
+  images?: string[];
+  hiddenFromAi?: boolean;
+  hiddenFromAI?: boolean;
+  hiddenFromUser?: boolean;
+  isHidden?: boolean;
+  isGreeting?: boolean;
+  isOoc?: boolean;
+  isAutoMessage?: boolean;
+  isProactive?: boolean;
+  isGenerated?: boolean;
+  isConversationStart?: boolean;
+  displayText?: string | null;
+  tokenCount?: number | null;
+  generationInfo?: GenerationInfo | null;
+  promptSnapshot?: GenerationPromptSnapshot | null;
+  generationPromptSnapshot?: GenerationPromptSnapshot | null;
+  generationReplay?: {
+    impersonate?: boolean;
+    userMessage?: string | null;
+    generationGuide?: string | null;
+    generationGuideSource?: "narrator" | "guide" | "amend" | "fanfic_chapter" | "fanfic_revise" | null;
+    impersonatePresetId?: string | null;
+    impersonateConnectionId?: string | null;
+    impersonateBlockAgents?: boolean;
+    impersonatePromptTemplate?: string | null;
+  } | null;
+  agentResults?: AgentResult[];
+  contextInjections?: unknown[];
+  chatSummaryFingerprint?: string | null;
+  expression?: string | null;
+  spriteExpressions?: Record<string, string>;
+  backgroundUrl?: string | null;
+  cyoaChoices?: string[];
+  reactions?: unknown[];
+  personaSnapshot?: {
+    personaId?: string;
+    name?: string;
+    description?: string;
+    personality?: string;
+    backstory?: string;
+    appearance?: string;
+    scenario?: string;
+    avatarUrl?: string | null;
+    avatarFilePath?: string | null;
+    avatarFilename?: string | null;
+    avatarCrop?: PersonaAvatarCropValue | string | null;
+    nameColor?: string | null;
+    dialogueColor?: string | null;
+    boxColor?: string | null;
+  } | null;
+  translation?: Record<string, unknown> | null;
+  generationError?: boolean | string | Record<string, unknown> | null;
+  fanficVersion?: unknown;
+  fanficExtra?: Record<string, unknown> | null;
+  fanficPolish?: Record<string, unknown> | null;
+  echoMessages?: Array<{
+    characterId?: string | null;
+    characterName?: string;
+    content: string;
+    [key: string]: unknown;
+  }>;
+  memoryCapture?: MessageMemoryCaptureExtra | null;
+  roleplayQualityCorrection?: RoleplayQualityCorrectionExtra | null;
+  characterWebResearchRequest?: CharacterWebResearchRequest | null;
+  characterWebResearchSources?: Array<{ title: string; url: string }>;
+  generationInterrupted?: {
+    reason?: string;
+    phase?: string;
+    recoverable?: boolean;
+    interruptedAt?: string;
+    message?: string;
+    [key: string]: unknown;
+  } | null;
+  ttsAudioUrl?: string | null;
+  editedAt?: string | null;
+  [key: string]: unknown;
+}
 
 export interface MessageSwipe {
+  id?: string;
+  content: string;
+  extra?: MessageExtra | null;
+  characterId?: string | null;
+  createdAt?: string;
+  generationInfo?: GenerationInfo | null;
+}
+
+export interface Message {
   id: string;
-  messageId: string;
-  index: number;
+  chatId: string;
+  role: MessageRole;
   content: string;
   characterId?: string | null;
+  personaId?: string | null;
+  name?: string;
+  displayName?: string;
+  characterName?: string;
+  swipeExtras?: Array<MessageExtra | null>;
+  swipePreviews?: Array<Pick<MessageSwipe, "content" | "characterId"> & { id?: string; extra?: MessageExtra | null }>;
+  activeSwipe?: number;
+  activeSwipeIndex: number;
+  swipeCount?: number;
+  rowid?: number;
+  extra: MessageExtra;
+  generationInfo?: GenerationInfo | null;
+  hiddenFromAi?: boolean;
   createdAt: string;
-  extra?: MessageSwipeExtra;
+  updatedAt?: string;
 }
 
 export interface GenerateRequest {
   chatId: string;
-  userMessage: string | null;
-  regenerateMessageId: string | null;
-  connectionId: string | null;
+  message?: string;
+  attachments?: MessageAttachment[];
+  regenerateMessageId?: string;
+  continueMessageId?: string;
+  forCharacterId?: string | null;
+  connectionId?: string | null;
+  promptPresetId?: string | null;
+  agentTypes?: string[];
+  debugMode?: boolean;
+  dryRun?: boolean;
+  isImpersonate?: boolean;
+  [key: string]: unknown;
 }
 
 export type StreamEvent = GenerationEvent | LegacyStreamProtocolEvent;
 
-export interface OocInfluence {
-  id: string;
-  sourceChatId: string;
-  targetChatId: string;
-  content: string;
-  anchorMessageId: string;
-  consumed: boolean;
-  createdAt: string;
-}
-
-export interface ConversationNote {
-  id: string;
-  sourceChatId: string;
-  targetChatId: string;
-  content: string;
-  anchorMessageId: string;
-  createdAt: string;
-}
-
 export function getEffectiveMemoryRecallEnabled(
-  chatMode: ChatMode | LegacyChatMode | string | null | undefined,
+  chatMode: string | null | undefined,
   metadata?: Partial<ChatMetadata> | Record<string, unknown> | null,
 ): boolean {
   if (chatMode === "fanfic" || chatMode === "trance") {
     return false;
   }
-  if (typeof metadata?.enableMemoryRecall === "boolean") {
+
+  if (metadata && typeof metadata.enableMemoryRecall === "boolean") {
     return metadata.enableMemoryRecall;
   }
+
   if (chatMode === "conversation" || chatMode === "roleplay" || chatMode === "visual_novel") {
     return true;
   }
+
   return metadata?.sceneStatus === "active";
 }

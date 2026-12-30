@@ -6,16 +6,14 @@ export type TTSVoiceMode = "single" | "per-character";
 
 export type TTSAudioFormat = "mp3" | "wav";
 
-const ttsVoiceAssignmentSchema = z.object({
-  characterId: z.string().default(""),
-  characterName: z.string().default(""),
-  voice: z.string().default(""),
-  deliveryTag: z.string().max(80).default(""),
-});
+export interface TTSVoiceAssignment {
+  characterId: string;
+  characterName: string;
+  voice: string;
+  deliveryTag?: string;
+}
 
-export type TTSVoiceAssignment = z.infer<typeof ttsVoiceAssignmentSchema>;
-
-export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
+export const ELEVENLABS_TTS_LANGUAGE_OPTIONS: ReadonlyArray<{ code: string; label: string }> = [
   { code: "", label: "Auto detect" },
   { code: "af", label: "Afrikaans" },
   { code: "ar", label: "Arabic" },
@@ -29,6 +27,7 @@ export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
   { code: "ca", label: "Catalan" },
   { code: "ceb", label: "Cebuano" },
   { code: "ny", label: "Chichewa" },
+  { code: "zh", label: "Chinese" },
   { code: "hr", label: "Croatian" },
   { code: "cs", label: "Czech" },
   { code: "da", label: "Danish" },
@@ -55,7 +54,7 @@ export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
   { code: "jv", label: "Javanese" },
   { code: "kn", label: "Kannada" },
   { code: "kk", label: "Kazakh" },
-  { code: "ky", label: "Kirghiz" },
+  { code: "ky", label: "Kyrgyz" },
   { code: "ko", label: "Korean" },
   { code: "lv", label: "Latvian" },
   { code: "ln", label: "Lingala" },
@@ -64,7 +63,6 @@ export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
   { code: "mk", label: "Macedonian" },
   { code: "ms", label: "Malay" },
   { code: "ml", label: "Malayalam" },
-  { code: "zh", label: "Mandarin Chinese" },
   { code: "mr", label: "Marathi" },
   { code: "ne", label: "Nepali" },
   { code: "no", label: "Norwegian" },
@@ -91,39 +89,46 @@ export const ELEVENLABS_TTS_LANGUAGE_OPTIONS = [
   { code: "ur", label: "Urdu" },
   { code: "vi", label: "Vietnamese" },
   { code: "cy", label: "Welsh" },
-] as const;
+];
+
+const ttsVoiceAssignmentSchema = z.object({
+  characterId: z.string(),
+  characterName: z.string(),
+  voice: z.string(),
+  deliveryTag: z.string().optional(),
+});
 
 export const ttsConfigSchema = z.object({
   enabled: z.boolean().default(false),
   source: z.enum(["openai", "elevenlabs", "pockettts"]).default("openai"),
   baseUrl: z.string().default("https://api.openai.com/v1"),
   voicesPath: z.string().default(""),
-  speechInputProvider: z.boolean().default(false),
-  voiceCallThinkingSounds: z.boolean().default(true),
-  sttModel: z.string().default(""),
   apiKey: z.string().default(""),
+  model: z.string().default("tts-1"),
   voice: z.string().default("alloy"),
+  audioFormat: z.enum(["mp3", "wav"]).default("mp3"),
   narratorVoiceEnabled: z.boolean().default(false),
   narratorVoice: z.string().default(""),
-  model: z.string().default("tts-1"),
-  audioFormat: z.enum(["mp3", "wav"]).default("mp3"),
-  requestTimeoutMs: z.number().int().min(1000).max(1_800_000).default(60_000),
-  speed: z.number().min(0.25).max(4.0).default(1.0),
-  elevenLabsStability: z.number().min(0).max(1).default(0.5),
-  elevenLabsLanguageCode: z.string().max(8).default(""),
   voiceMode: z.enum(["single", "per-character"]).default("single"),
-  voiceAssignments: z.array(ttsVoiceAssignmentSchema).prefault([]),
+  voiceAssignments: z.array(ttsVoiceAssignmentSchema).default([]),
   npcDefaultVoicesEnabled: z.boolean().default(false),
-  npcDefaultMaleVoices: z.array(z.string()).prefault([]),
-  npcDefaultFemaleVoices: z.array(z.string()).prefault([]),
+  npcDefaultMaleVoices: z.array(z.string()).default([]),
+  npcDefaultFemaleVoices: z.array(z.string()).default([]),
+  requestTimeoutMs: z.number().min(1_000).max(1_800_000).default(60_000),
+  speed: z.number().min(0.25).max(4).default(1),
+  elevenLabsStability: z.number().min(0).max(1).default(0.5),
+  elevenLabsLanguageCode: z.string().default(""),
   autoplayRP: z.boolean().default(false),
   autoplayConvo: z.boolean().default(false),
   autoplayGame: z.boolean().default(false),
   autoplayStreaming: z.boolean().default(false),
   dialogueOnly: z.boolean().default(false),
-  fanficSoundEffects: z.boolean().default(false),
   dialogueScope: z.enum(["all", "character"]).default("all"),
   dialogueCharacterName: z.string().default(""),
+  fanficSoundEffects: z.boolean().default(false),
+  speechInputProvider: z.boolean().default(false),
+  voiceCallThinkingSounds: z.boolean().default(true),
+  sttModel: z.string().default(""),
 });
 
 export type TTSConfig = z.infer<typeof ttsConfigSchema>;
@@ -136,13 +141,10 @@ export interface TTSVoicesResponse {
     id: string;
     name: string;
     description?: string | null;
-    previewUrl?: string | null;
     category?: string | null;
-    labels?: Record<string, string | number | boolean | null> | null;
+    labels?: Record<string, string | null | undefined> | null;
   }>;
-  fromProvider: boolean;
-  fallback?: boolean;
+  fromProvider?: boolean;
   providerError?: string;
-  providerErrorCode?: string;
-  source: TTSSource;
+  source?: TTSSource;
 }

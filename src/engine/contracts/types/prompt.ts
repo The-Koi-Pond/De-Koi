@@ -1,6 +1,6 @@
 export type PromptRole = "system" | "user" | "assistant";
 
-export type InjectionPosition = "ordered" | "depth";
+export type InjectionPosition = "relative" | "in_chat";
 
 export type WrapFormat = "xml" | "markdown" | "none";
 
@@ -17,13 +17,9 @@ export type MarkerType =
 
 export interface MarkerConfig {
   type: MarkerType;
+  agentType?: string | null;
   characterFields?: string[];
-  lorebookFormat?: "full" | "worldbook_only" | "character_only";
-  chatHistoryOptions?: {
-    maxMessages?: number;
-    includeSystemMessages?: boolean;
-  };
-  agentType?: string;
+  [key: string]: unknown;
 }
 
 export interface CustomThinkingTagPair {
@@ -32,13 +28,16 @@ export interface CustomThinkingTagPair {
 }
 
 export interface PromptVariableOption {
+  id: string;
   label: string;
   value: string;
+  description?: string;
+  isDefault?: boolean;
 }
 
 export interface PromptVariableGroup {
+  id: string;
   name: string;
-  label: string;
   options: PromptVariableOption[];
 }
 
@@ -51,12 +50,12 @@ export interface GenerationParameters {
   maxContext: number;
   frequencyPenalty: number;
   presencePenalty: number;
+  seed?: number | null;
   reasoningEffort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "maximum" | null;
   verbosity: "low" | "medium" | "high" | null;
   serviceTier: "auto" | "default" | "flex" | "scale" | "priority" | "standard_only" | null;
   assistantPrefill: string;
   customThinkingTags: CustomThinkingTagPair[];
-  seed?: number;
   customParameters: Record<string, unknown>;
   custom_params?: Record<string, unknown>;
   squashSystemMessages: boolean;
@@ -65,6 +64,7 @@ export interface GenerationParameters {
   stopSequences: string[];
   strictRoleFormatting: boolean;
   singleUserMessage: boolean;
+  responseFormat?: string | Record<string, unknown>;
 }
 
 export interface ChoiceVisibilityRule {
@@ -75,8 +75,9 @@ export interface ChoiceVisibilityRule {
 export interface ChoiceOption {
   id: string;
   label: string;
-  description?: string;
   value: string;
+  description?: string;
+  isDefault?: boolean;
 }
 
 export interface ChoiceBlock {
@@ -85,104 +86,93 @@ export interface ChoiceBlock {
   variableName: string;
   question: string;
   options: ChoiceOption[];
-  visibilityRule?: ChoiceVisibilityRule | null;
   multiSelect: boolean;
-  separator: string;
-  randomPick: boolean;
-  createdAt: string;
+  randomPick?: boolean;
+  separator?: string;
+  visibilityRule?: ChoiceVisibilityRule | null;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface PromptGroup {
   id: string;
   presetId: string;
   name: string;
-  parentGroupId: string | null;
-  order: number;
-  enabled: boolean;
-  createdAt: string;
+  description?: string;
+  collapsed?: boolean;
+  enabled?: boolean;
+  color?: string | null;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface PromptSection {
   id: string;
   presetId: string;
-  identifier: string;
+  identifier?: string;
   name: string;
   content: string;
   role: PromptRole;
   enabled: boolean;
   isMarker: boolean;
+  forbidOverrides?: boolean;
   groupId: string | null;
   markerConfig: MarkerConfig | null;
   injectionPosition: InjectionPosition;
   injectionDepth: number;
   injectionOrder: number;
-  forbidOverrides: boolean;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface PromptPreset {
   id: string;
   name: string;
   description: string;
-  sectionOrder: string[];
-  groupOrder: string[];
-  variableGroups: PromptVariableGroup[];
-  variableValues: Record<string, string>;
-  parameters: GenerationParameters;
   wrapFormat: WrapFormat;
-  defaultChoices: Record<string, string | string[]>;
   isDefault: boolean;
-  author: string;
-  folderId: string | null;
+  default?: boolean;
+  author?: string;
+  folderId?: string | null;
+  parameters: Partial<GenerationParameters>;
+  sectionOrder: string[];
+  groupOrder?: string[];
+  variableOrder?: string[];
   createdAt: string;
   updatedAt: string;
 }
 
-export const BUILTIN_MARKERS = {
-  MAIN: "main",
-  NSFW: "nsfw",
-  JAILBREAK: "jailbreak",
-  ENHANCE_DEFINITIONS: "enhanceDefinitions",
-  CHAR_DESCRIPTION: "charDescription",
-  CHAR_PERSONALITY: "charPersonality",
-  SCENARIO: "scenario",
-  PERSONA_DESCRIPTION: "personaDescription",
-  DIALOGUE_EXAMPLES: "dialogueExamples",
-  CHAT_HISTORY: "chatHistory",
-  WORLD_INFO_BEFORE: "worldInfoBefore",
-  WORLD_INFO_AFTER: "worldInfoAfter",
-} as const;
+export const BUILTIN_MARKERS: ReadonlyArray<{ type: MarkerType; name: string }> = [
+  { type: "character", name: "Character Info" },
+  { type: "lorebook", name: "Lorebook Marker (All)" },
+  { type: "persona", name: "Persona" },
+  { type: "chat_history", name: "Chat History" },
+  { type: "chat_summary", name: "Chat Summary" },
+  { type: "world_info_before", name: "Lorebook Marker (Before)" },
+  { type: "world_info_after", name: "Lorebook Marker (After)" },
+  { type: "dialogue_examples", name: "Dialogue Examples" },
+  { type: "agent_data", name: "Agent Data" },
+];
 
 export interface ChatMLMessage {
   role: PromptRole;
   content: string;
-  contextKind?:
-    | "prompt"
-    | "history"
-    | "injection"
-    | "summary"
-    | "canonical_memory"
-    | "story_projection"
-    | "continuity_director"
-    | "campaign"
-    | "memory"
-    | "memory_recall"
-    | "lorebook"
-    | "character"
-    | "agent"
-    | "directive"
-    | "optional";
-  contextPriority?: number;
-  contextSegments?: Array<{
-    role?: PromptRole;
-    content: string;
-    images?: string[];
-    contextKind?: ChatMLMessage["contextKind"];
-    contextPriority?: number;
-    displayName?: string;
-  }>;
-  displayName?: string;
   name?: string;
   characterId?: string;
   images?: string[];
   providerMetadata?: Record<string, unknown>;
+  contextKind?: "prompt" | "history" | "injection" | string;
+  contextPriority?: number;
+  displayName?: string;
+  contextSegments?: Array<{
+    role?: PromptRole;
+    content: string;
+    images?: string[];
+    contextKind?: "prompt" | "history" | "injection" | string;
+    contextPriority?: number;
+    displayName?: string;
+  }>;
 }

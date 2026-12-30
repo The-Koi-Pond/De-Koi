@@ -1,5 +1,4 @@
 import { z } from "zod";
-
 import {
   MAX_CUSTOM_AGENT_ACTIVATION_SCAN_DEPTH,
   normalizeCustomAgentActivationKeywords,
@@ -7,55 +6,30 @@ import {
 } from "../constants/agent-activation";
 import { patchSchema } from "./patch-schema";
 
-const agentPhaseSchema = z.enum(["pre_generation", "parallel", "post_processing"]);
+const activationKeywordsSchema = z.preprocess(normalizeCustomAgentActivationKeywords, z.array(z.string()));
 
-const agentResultTypeSchema = z.enum([
-  "game_state_update",
-  "text_rewrite",
-  "sprite_change",
-  "echo_message",
-  "quest_update",
-  "image_prompt",
-  "context_injection",
-  "continuity_check",
-  "director_event",
-  "lorebook_update",
-  "character_card_update",
-  "prompt_review",
-  "background_change",
-  "character_tracker_update",
-  "persona_stats_update",
-  "custom_tracker_update",
-  "chat_summary",
-  "music_control",
-  "cyoa_choices",
-  "secret_plot",
-]);
+const activationScanDepthSchema = z.preprocess(
+  normalizeCustomAgentActivationScanDepth,
+  z.number().int().min(1).max(MAX_CUSTOM_AGENT_ACTIVATION_SCAN_DEPTH),
+);
 
 const agentSettingsSchema = z
   .object({
-    activationKeywords: z
-      .preprocess(normalizeCustomAgentActivationKeywords, z.array(z.string().trim().min(1)).max(100))
-      .optional(),
-    activationScanDepth: z
-      .preprocess(
-        normalizeCustomAgentActivationScanDepth,
-        z.number().int().min(1).max(MAX_CUSTOM_AGENT_ACTIVATION_SCAN_DEPTH),
-      )
-      .optional(),
+    activationKeywords: activationKeywordsSchema.optional(),
+    activationScanDepth: activationScanDepthSchema.optional(),
   })
-  .catchall(z.unknown());
+  .passthrough();
 
 export const createAgentConfigSchema = z.object({
-  type: z.string().min(1),
+  type: z.string().min(1).max(120),
   name: z.string().min(1).max(200),
   description: z.string().default(""),
   credit: z.string().default(""),
   imagePath: z.string().nullable().default(null),
-  phase: agentPhaseSchema,
+  phase: z.enum(["pre_generation", "parallel", "post_processing"]),
   enabled: z.boolean().default(true),
   connectionId: z.string().nullable().default(null),
-  resultType: agentResultTypeSchema.optional(),
+  resultType: z.string().optional(),
   promptTemplate: z.string().default(""),
   settings: agentSettingsSchema.prefault({}),
 });

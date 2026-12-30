@@ -1,20 +1,15 @@
-export interface TrackerState {
-  id: string;
-  chatId: string;
-  messageId: string;
-  swipeIndex: number;
-  date: string | null;
-  time: string | null;
-  location: string | null;
-  weather: string | null;
-  temperature: string | null;
-  presentCharacters: PresentCharacter[];
-  recentEvents: string[];
-  playerStats: PlayerStats | null;
-  personaStats: CharacterStat[] | null;
-  committed?: boolean;
-  manualOverrides?: Record<string, string> | null;
-  createdAt: string;
+export interface CharacterStat {
+  statId?: string;
+  name: string;
+  value: number;
+  max: number;
+  color: string;
+}
+
+export interface CustomTrackerField {
+  customFieldId: string;
+  name: string;
+  value: string;
 }
 
 export interface PresentCharacter {
@@ -33,30 +28,6 @@ export interface PresentCharacter {
   thoughts: string | null;
 }
 
-export interface CharacterStat {
-  statId: string;
-  name: string;
-  value: number;
-  max: number;
-  color: string;
-}
-
-export interface CustomTrackerField {
-  customFieldId: string;
-  name: string;
-  value: string;
-}
-
-export interface PlayerStats {
-  stats: CharacterStat[];
-  attributes: RPGAttributes | null;
-  skills: Record<string, number>;
-  inventory: InventoryItem[];
-  activeQuests: QuestProgress[];
-  status: string;
-  customTrackerFields?: CustomTrackerField[];
-}
-
 export interface RPGAttributes {
   str: number;
   dex: number;
@@ -67,7 +38,7 @@ export interface RPGAttributes {
 }
 
 export interface InventoryItem {
-  inventoryItemId: string;
+  inventoryItemId?: string;
   name: string;
   description: string;
   quantity: number;
@@ -75,7 +46,7 @@ export interface InventoryItem {
 }
 
 export interface QuestObjective {
-  objectiveId: string;
+  objectiveId?: string;
   text: string;
   completed: boolean;
 }
@@ -89,4 +60,33 @@ export interface QuestProgress {
   rewards?: string[];
   notes?: string;
   completed: boolean;
+}
+
+export interface PlayerStats {
+  stats: CharacterStat[];
+  attributes: RPGAttributes | null;
+  skills: Record<string, number>;
+  inventory: InventoryItem[];
+  activeQuests: QuestProgress[];
+  customTrackerFields?: CustomTrackerField[];
+  status: string;
+}
+
+export interface TrackerState {
+  id: string;
+  chatId: string;
+  messageId: string;
+  swipeIndex: number;
+  date: string | null;
+  time: string | null;
+  location: string | null;
+  weather: string | null;
+  temperature: string | null;
+  presentCharacters: PresentCharacter[];
+  recentEvents: string[];
+  playerStats: PlayerStats | null;
+  personaStats: CharacterStat[] | null;
+  committed?: boolean;
+  manualOverrides?: Record<string, string> | null;
+  createdAt: string;
 }
