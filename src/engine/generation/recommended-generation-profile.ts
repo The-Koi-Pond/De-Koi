@@ -146,8 +146,8 @@ function isGlm52Model(model: string): boolean {
   return /(?:^|[/:\s-])glm[-_.]?5[._-]?2(?:$|[/:\s-])/.test(model);
 }
 
-function isGemini35Model(model: string): boolean {
-  return /(?:^|[/:\s-])gemini[-_.]?3[._-]?5(?:$|[/:\s-])/.test(model);
+function isMaintainedGeminiModel(model: string): boolean {
+  return /(?:^|[/:\s\]-])gemini[-_.]?(?:3[._-]?[58]|4|helium|neon|hydrogen|argon)(?:$|[/:\s._-])/.test(model);
 }
 
 function modelMatchesMaintainedFamily(provider: string, model: string): boolean {
@@ -161,6 +161,7 @@ function modelMatchesMaintainedFamily(provider: string, model: string): boolean 
       return model.includes("claude");
     case "google":
     case "google_vertex":
+    case "google_ai_plan":
       return model.includes("gemini");
     case "mistral":
       return /(?:mistral|mixtral|codestral|ministral)/.test(model);
@@ -182,18 +183,25 @@ function isSupportedNanoGlm52Mode(input: RecommendedGenerationProfileInput): boo
   return isNanoGlm52(input) && (mode === "conversation" || mode === "roleplay" || mode === "visual_novel");
 }
 
-function isLinkApiGemini35(input: RecommendedGenerationProfileInput): boolean {
-  const baseUrl = normalized(input.baseUrl);
-  return (
-    normalized(input.provider) === "custom" &&
-    /^(?:https?:\/\/)?(?:www\.)?linkapi\.ai(?::|\/|$)/.test(baseUrl) &&
-    isGemini35Model(normalized(input.model))
-  );
+function isNanoGemini(input: RecommendedGenerationProfileInput): boolean {
+  return normalized(input.provider) === "nanogpt" && isMaintainedGeminiModel(normalized(input.model));
+}
+
+function isSupportedNanoGeminiMode(input: RecommendedGenerationProfileInput): boolean {
+  const mode = normalized(input.mode);
+  return isNanoGemini(input) && (mode === "conversation" || mode === "roleplay" || mode === "visual_novel");
 }
 
 function isLinkApi(input: RecommendedGenerationProfileInput): boolean {
   const baseUrl = normalized(input.baseUrl);
-  return normalized(input.provider) === "custom" && /^(?:https?:\/\/)?(?:www\.)?linkapi\.ai(?::|\/|$)/.test(baseUrl);
+  return (
+    normalized(input.provider) === "custom" &&
+    /^(?:https?:\/\/)?(?:(?:www|api|home)\.)?linkapi\.ai(?::|\/|$)/.test(baseUrl)
+  );
+}
+
+function isLinkApiGemini(input: RecommendedGenerationProfileInput): boolean {
+  return isLinkApi(input) && isMaintainedGeminiModel(normalized(input.model));
 }
 
 function isLinkApiClaude(input: RecommendedGenerationProfileInput): boolean {
@@ -208,9 +216,9 @@ function isLinkApiClaude(input: RecommendedGenerationProfileInput): boolean {
   return new RegExp(`^claude-(?:${family}-\\d+(?:-\\d+)*|\\d+(?:-\\d+)*-${family})(?:$|[-\\[])`).test(modelId);
 }
 
-function isSupportedLinkApiGemini35Mode(input: RecommendedGenerationProfileInput): boolean {
+function isSupportedLinkApiGeminiMode(input: RecommendedGenerationProfileInput): boolean {
   const mode = normalized(input.mode);
-  return isLinkApiGemini35(input) && (mode === "conversation" || mode === "roleplay" || mode === "visual_novel");
+  return isLinkApiGemini(input) && (mode === "conversation" || mode === "roleplay" || mode === "visual_novel");
 }
 
 function isSupportedLinkApiClaudeMode(input: RecommendedGenerationProfileInput): boolean {
@@ -227,8 +235,14 @@ function reasoningCapable(input: RecommendedGenerationProfileInput): boolean {
   if (provider === "openai" || provider === "openai_chatgpt") {
     return /(?:^|[/:\s-])(?:gpt-5|o[1-9])/.test(model);
   }
-  if (provider === "google" || provider === "google_vertex" || provider === "google_ai_plan") {
-    return /gemini-(?:2\.5|3|4)/.test(model);
+  if (
+    provider === "google" ||
+    provider === "google_vertex" ||
+    provider === "google_ai_plan" ||
+    provider === "nanogpt" ||
+    isLinkApi(input)
+  ) {
+    return /gemini-(?:2\.5|3|4|helium|neon|hydrogen|argon)(?:$|[/:\s._-])/.test(model);
   }
   if (provider === "xai") return /(?:^|\/)grok-4/.test(model);
   return false;
@@ -249,7 +263,8 @@ function knownModelMetadata(input: RecommendedGenerationProfileInput): boolean {
     hasAdvertisedModelMetadata(input.capabilities) ||
     modelMatchesMaintainedFamily(provider, model) ||
     isSupportedNanoGlm52Mode(input) ||
-    isSupportedLinkApiGemini35Mode(input) ||
+    isSupportedNanoGeminiMode(input) ||
+    isSupportedLinkApiGeminiMode(input) ||
     isSupportedLinkApiClaudeMode(input)
   );
 }
@@ -308,7 +323,7 @@ export function resolveRecommendedGenerationProfile(
 
   const mode = normalized(input.mode);
   if (mode === "roleplay" || mode === "visual_novel") {
-    if (isLinkApiGemini35(input)) {
+    if (isLinkApiGemini(input)) {
       return {
         profileId: "roleplay-expressive",
         profileVersion: RECOMMENDED_GENERATION_PROFILE_VERSION,
@@ -320,6 +335,22 @@ export function resolveRecommendedGenerationProfile(
           verbosity: "medium",
         },
         suppressedParameters: ["temperature", "topP"],
+        promptBudgetGuidance: {},
+      };
+    }
+    if (isNanoGemini(input)) {
+      return {
+        profileId: "roleplay-expressive",
+        profileVersion: RECOMMENDED_GENERATION_PROFILE_VERSION,
+        source: "recommended",
+        rationale: "Uses Gemini-native sampling and low reasoning for natural NanoGPT roleplay output.",
+        parameters: {
+          temperature: 1,
+          topP: 1,
+          maxTokens: boundedOutputTokens(8192, maxContext),
+          reasoningEffort: "low",
+          verbosity: "medium",
+        },
         promptBudgetGuidance: {},
       };
     }
@@ -387,7 +418,7 @@ export function resolveRecommendedGenerationProfile(
     };
   }
 
-  if (isLinkApiGemini35(input)) {
+  if (isLinkApiGemini(input)) {
     return {
       profileId: "conversation-balanced",
       profileVersion: RECOMMENDED_GENERATION_PROFILE_VERSION,
@@ -399,6 +430,23 @@ export function resolveRecommendedGenerationProfile(
         verbosity: "medium",
       },
       suppressedParameters: ["temperature", "topP"],
+      promptBudgetGuidance: {},
+    };
+  }
+
+  if (isNanoGemini(input)) {
+    return {
+      profileId: "conversation-balanced",
+      profileVersion: RECOMMENDED_GENERATION_PROFILE_VERSION,
+      source: "recommended",
+      rationale: "Uses Gemini-native sampling and low reasoning for natural NanoGPT conversation output.",
+      parameters: {
+        temperature: 1,
+        topP: 1,
+        maxTokens: boundedOutputTokens(8192, maxContext),
+        reasoningEffort: "low",
+        verbosity: "medium",
+      },
       promptBudgetGuidance: {},
     };
   }

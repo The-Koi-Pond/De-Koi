@@ -184,6 +184,7 @@ export function fanficGenerationInput(
   state: FanficState,
   messages: readonly JsonRecord[],
   input: StartFanficGenerationInput,
+  maxContext?: number | null,
 ): StartGenerationInput {
   const { guide, source } = fanficGuide(state, messages, input);
   const {
@@ -198,6 +199,11 @@ export function fanficGenerationInput(
   // A fic without extras leaves its history to the shared engine, exactly as before extras existed.
   const ordered = target.kind === "extra" || layout.chains.size > 0 || layout.orphans.length > 0;
   const history = ordered ? fanficWriteContext(messages, target) : null;
+  const inputParameters = parseRecord(input.parameters);
+  const requestedMaxTokens =
+    typeof inputParameters.maxTokens === "number" && Number.isFinite(inputParameters.maxTokens)
+      ? Math.trunc(inputParameters.maxTokens)
+      : 0;
   return {
     ...generationInput,
     ...(history ? { historyMessageIds: history.map((message) => readString(message.id)) } : {}),
@@ -206,7 +212,10 @@ export function fanficGenerationInput(
     connectionId: readString(input.connectionId).trim() || null,
     generationGuide: guide,
     generationGuideSource: source,
-    parameters: { ...parseRecord(input.parameters), maxTokens: fanficChapterMaxTokens(state.request) },
+    parameters: {
+      ...inputParameters,
+      maxTokens: Math.max(requestedMaxTokens, fanficChapterMaxTokens(state.request, maxContext)),
+    },
   };
 }
 
@@ -302,9 +311,16 @@ export async function* startFanficGeneration(
     const full = await deps.storage.getChatMessage<JsonRecord>(rewrites);
     messages = messages.map((message) => (message.id === rewrites && isRecord(full) ? full : message));
   }
-  const generationInput = fanficGenerationInput(state, messages, input);
-  // The same lookup the shared pipeline makes, so the record names the connection that actually writes.
-  const connection = await resolveGenerationConnection(deps.storage, chat, generationInput);
+  // The same lookup the shared pipeline makes, so the record names the connection that actually writes
+  // and chapter maxTokens respects a small context window.
+  const connection = await resolveGenerationConnection(deps.storage, chat, {
+    connectionId: readString(input.connectionId).trim() || null,
+  });
+  const connectionMaxContext =
+    typeof connection.maxContext === "number" && Number.isFinite(connection.maxContext) && connection.maxContext > 0
+      ? connection.maxContext
+      : null;
+  const generationInput = fanficGenerationInput(state, messages, input, connectionMaxContext);
   // Born unfinished in the same write as the text, so a version is never read as finished before it is settled.
   const version: FanficVersion = {
     ...(input.fanficKind === "continue"

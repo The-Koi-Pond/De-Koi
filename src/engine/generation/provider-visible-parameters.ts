@@ -393,20 +393,11 @@ function claudeSubscriptionEffort(model: string, parameters: JsonRecord): string
 // ── Google / Gemini helpers ──
 
 function isGeminiModel(model: string): boolean {
-  const normalized = model.toLowerCase();
-  return normalized.startsWith("gemini-") || normalized.startsWith("google/gemini-") || normalized.includes("/gemini-");
+  return /(?:^|[/\]])gemini-/.test(model.toLowerCase());
 }
 
 function isGemini3Model(model: string): boolean {
-  const normalized = model.toLowerCase();
-  return (
-    normalized.startsWith("gemini-3") ||
-    normalized.startsWith("google/gemini-3") ||
-    normalized.includes("/gemini-3") ||
-    normalized.startsWith("gemini-4") ||
-    normalized.startsWith("google/gemini-4") ||
-    normalized.includes("/gemini-4")
-  );
+  return /(?:^|[/\]])gemini-(?:3|4|(?:helium|neon|hydrogen|argon)(?:$|[-_.:]))/.test(model.toLowerCase());
 }
 
 function isGemini3ProModel(model: string): boolean {
@@ -926,7 +917,7 @@ function normalizeNanogptNoReasoningEffort(body: JsonRecord, model: string, para
     return;
   }
   const major = geminiMajorVersion(model);
-  if (asksForNone && major !== null && major >= 3) {
+  if (asksForNone && (isGemini3Model(model) || (major !== null && major >= 3))) {
     delete body.reasoningEffort;
     body.reasoning_effort = "low";
   }
@@ -1394,7 +1385,8 @@ function buildOpenAiCompatibleVisible(
     if (reasoning) body.reasoning = reasoning;
     const promptCaching = nanogptPromptCachingConfig(parameters);
     if (promptCaching) body.prompt_caching = promptCaching;
-    const caching = paramBoolish(parameters, ["caching"], false) ?? (enableCaching ? true : null);
+    const caching =
+      paramBoolish(parameters, ["caching"], false) ?? (enableCaching && !isGeminiModel(model) ? true : null);
     if (caching !== null) body.caching = caching;
     const stickyProvider = paramBoolish(parameters, ["stickyProvider", "stickyprovider"], true);
     if (stickyProvider !== null) body.stickyProvider = stickyProvider;

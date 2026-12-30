@@ -82,7 +82,12 @@ function storySummaryParameters(maxTokens: number): Record<string, unknown> {
 function forcedReasoningResponse(value: unknown, seen = new Set<unknown>()): boolean {
   if (typeof value === "string") {
     const text = value.toLowerCase();
-    return text.includes("no final assistant text") || text.includes("does not support disabling reasoning");
+    return (
+      text.includes("no final assistant text") ||
+      text.includes("did not contain assistant text") ||
+      text.includes("returned no reply text") ||
+      text.includes("does not support disabling reasoning")
+    );
   }
   if (!value || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);

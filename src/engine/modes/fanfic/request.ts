@@ -305,7 +305,14 @@ export function fanficStage(state: FanficState | null): FanficStage {
   return state.outlineApproved ? "writing" : "outline_review";
 }
 
-/** Output budget for one chapter: room for the prose plus model overhead. */
-export function fanficChapterMaxTokens(request: FanficRequest): number {
-  return Math.min(32_000, Math.max(4096, Math.ceil(request.wordsPerChapter * 2) + 2048));
+/**
+ * Output budget for one chapter: room for the prose, natural overshoot, and model reasoning overhead,
+ * bounded so a small context window still keeps room for the prompt, ledger, and recent chapters.
+ */
+export function fanficChapterMaxTokens(request: FanficRequest, maxContext?: number | null): number {
+  const target = Math.min(32_000, Math.max(8192, Math.ceil(request.wordsPerChapter * 3) + 4096));
+  if (typeof maxContext === "number" && Number.isFinite(maxContext) && maxContext > 0) {
+    return Math.min(target, Math.max(2048, Math.floor(maxContext * 0.45)));
+  }
+  return target;
 }

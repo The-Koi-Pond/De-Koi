@@ -1504,21 +1504,40 @@ fn apply_custom_parameters_to_object(
     }
 }
 
+fn gemini_model_suffix(model: &str) -> Option<&str> {
+    let trimmed = model.trim();
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let tail = tail
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(_, after)| after))
+        .unwrap_or(tail);
+    let bytes = tail.as_bytes();
+    if bytes.len() >= "gemini-".len() && bytes[.."gemini-".len()].eq_ignore_ascii_case(b"gemini-") {
+        Some(&tail["gemini-".len()..])
+    } else {
+        None
+    }
+}
+
 fn is_gemini_model(model: &str) -> bool {
-    let normalized = model.to_ascii_lowercase();
-    normalized.starts_with("gemini-")
-        || normalized.starts_with("google/gemini-")
-        || normalized.contains("/gemini-")
+    gemini_model_suffix(model).is_some()
 }
 
 fn is_gemini_3_model(model: &str) -> bool {
-    let normalized = model.to_ascii_lowercase();
-    normalized.starts_with("gemini-3")
-        || normalized.starts_with("google/gemini-3")
-        || normalized.contains("/gemini-3")
-        || normalized.starts_with("gemini-4")
-        || normalized.starts_with("google/gemini-4")
-        || normalized.contains("/gemini-4")
+    let Some(suffix) = gemini_model_suffix(model) else {
+        return false;
+    };
+    let lower = suffix.to_ascii_lowercase();
+    if lower.starts_with('3') || lower.starts_with('4') {
+        return true;
+    }
+    ["helium", "neon", "hydrogen", "argon"]
+        .into_iter()
+        .any(|codename| {
+            lower.strip_prefix(codename).is_some_and(|rest| {
+                rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'_' | b'.' | b':')
+            })
+        })
 }
 
 fn is_gemini_3_pro_model(model: &str) -> bool {
@@ -2556,6 +2575,25 @@ fn assistant_message_text(message: &Value) -> String {
         .to_string()
 }
 
+fn positive_u64_at(value: &Value, pointer: &str) -> bool {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > 0)
+}
+
+pub(crate) fn response_usage_has_reasoning_tokens(json: &Value) -> bool {
+    [
+        "/usage/completion_tokens_details/reasoning_tokens",
+        "/usage/output_tokens_details/reasoning_tokens",
+        "/usage/reasoning_tokens",
+        "/usage/thoughtsTokenCount",
+        "/usageMetadata/thoughtsTokenCount",
+    ]
+    .into_iter()
+    .any(|pointer| positive_u64_at(json, pointer))
+}
+
 fn response_reasoning_text(choice: &Value, message: &Value) -> String {
     if let Some(content_reasoning) = message
         .get("content")
@@ -2632,6 +2670,10 @@ async fn parse_json_response_rich(response: reqwest::Response) -> AppResult<LlmC
     if !status.is_success() {
         return Err(provider_http_error(status, json));
     }
+    parse_openai_completion_json(json)
+}
+
+fn parse_openai_completion_json(json: Value) -> AppResult<LlmCompletion> {
     let choice = json
         .get("choices")
         .and_then(Value::as_array)
@@ -2671,7 +2713,7 @@ async fn parse_json_response_rich(response: reqwest::Response) -> AppResult<LlmC
     };
     if content.trim().is_empty() && tool_calls.is_empty() {
         let reasoning = response_reasoning_text(choice, message);
-        if !reasoning.trim().is_empty() {
+        if !reasoning.trim().is_empty() || response_usage_has_reasoning_tokens(&json) {
             return Err(AppError::with_details(
                 "llm_response_error",
                 "Provider returned reasoning but no final assistant text. Increase Max Output Tokens or lower Reasoning Effort in this connection's generation controls.",
@@ -4438,7 +4480,11 @@ data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":
 
     #[test]
     fn nanogpt_gemini_sends_low_instead_of_no_reasoning_effort() {
-        for model in ["google/gemini-4-argon", "google/gemini-3.8-flash"] {
+        for model in [
+            "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
+            "google/gemini-helium",
+        ] {
             let request = request_for("nanogpt", model, summary_style_no_reasoning_parameters());
             let mut body = json!({});
 
@@ -4447,6 +4493,21 @@ data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":
             assert_eq!(body["reasoning_effort"], json!("low"), "model {model}");
             assert!(body.get("reasoningEffort").is_none(), "model {model}");
         }
+    }
+
+    #[test]
+    fn nanogpt_enable_caching_skips_gemini_models() {
+        let mut gemini = request_for("nanogpt", "google/gemini-4-helium", json!({}));
+        gemini.connection.enable_caching = true;
+        let mut gemini_body = json!({});
+        apply_openai_parameters(&mut gemini_body, &gemini);
+        assert!(gemini_body.get("caching").is_none());
+
+        let mut claude = request_for("nanogpt", "anthropic/claude-opus-4.7", json!({}));
+        claude.connection.enable_caching = true;
+        let mut claude_body = json!({});
+        apply_openai_parameters(&mut claude_body, &claude);
+        assert_eq!(claude_body["caching"], json!(true));
     }
 
     #[test]
@@ -4996,8 +5057,23 @@ data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":
 
     #[test]
     fn gemini_35_flash_uses_gemini_3_rules() {
-        assert!(is_gemini_3_model("gemini-3.5-flash"));
-        assert!(is_gemini_3_model("google/gemini-3.5-flash"));
+        for model in [
+            "gemini-3.5-flash",
+            "google/gemini-3.5-flash",
+            "gemini-helium",
+            "gemini-neon",
+            "gemini-hydrogen",
+            "google/gemini-4-helium",
+            "[SP]gemini-helium",
+        ] {
+            assert!(is_gemini_model(model), "expected Gemini model: {model}");
+            assert!(
+                is_gemini_3_model(model),
+                "expected Gemini 3+ model: {model}"
+            );
+        }
+        assert!(!is_gemini_3_model("gemini-2.5-flash"));
+        assert!(!is_gemini_3_model("google/gemini-2.0-flash-001"));
     }
 
     #[test]
@@ -5264,6 +5340,48 @@ data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":
             google_candidate_text(&candidate).as_deref(),
             Some("visible answer")
         );
+    }
+
+    #[test]
+    fn empty_completion_with_hidden_reasoning_tokens_reports_reasoning_exhaustion() {
+        let openai_hidden = parse_openai_completion_json(json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "role": "assistant", "content": "" }
+            }],
+            "usage": {
+                "completion_tokens": 1800,
+                "completion_tokens_details": { "reasoning_tokens": 1800 }
+            }
+        }))
+        .expect_err("hidden reasoning exhaustion should return an error");
+        assert!(openai_hidden
+            .message
+            .contains("Provider returned reasoning but no final assistant text"));
+
+        let openai_empty = parse_openai_completion_json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "" }
+            }],
+            "usage": { "completion_tokens": 0 }
+        }))
+        .expect_err("empty reply without reasoning should return an error");
+        assert!(openai_empty
+            .message
+            .contains("Provider response did not contain assistant text or tool calls"));
+
+        let google_thoughts = parse_google_completion_json(json!({
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": { "parts": [{ "text": "thinking...", "thought": true }] }
+            }],
+            "usageMetadata": { "thoughtsTokenCount": 1800 }
+        }))
+        .expect_err("Gemini thoughts-only candidate should return an error");
+        assert!(google_thoughts
+            .message
+            .contains("Provider returned reasoning but no final assistant text"));
     }
 
     #[test]
