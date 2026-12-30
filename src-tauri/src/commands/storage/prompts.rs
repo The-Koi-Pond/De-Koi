@@ -1,11 +1,74 @@
-use super::shared::*;
+use super::connection_secrets;
+use super::shared::{
+    get_required, list_collection, normalize_legacy_text_bool_fields, prepare_created_record,
+    provider_local_urls_enabled, provider_url_not_allowed_error, validate_provider_url_resolution,
+};
 use super::sidecar;
-use super::*;
-use marinara_security::is_allowed_provider_url;
+use crate::state::AppState;
+use marinara_core::{ensure_object, now_iso, AppError, AppResult};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-const LEGACY_LOCAL_SIDECAR_CONNECTION_ID: &str = "__local_sidecar__";
+pub(crate) const EMBEDDING_BATCH_SIZE: usize = 50;
+
+const LEGACY_SIDECAR_CONNECTION_ID: &str = "__local_sidecar__";
 const EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG: &str = "EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED";
+const EMBEDDING_CONNECT_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+const DEFAULT_GOOGLE_VERTEX_BASE_URL: &str =
+    "https://us-central1-aiplatform.googleapis.com/v1/projects/YOUR_PROJECT_ID/locations/us-central1";
+const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+
+fn trimmed_non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn is_legacy_sidecar_connection(connection: &Value) -> bool {
+    trimmed_non_empty_str(connection.get("id")) == Some(LEGACY_SIDECAR_CONNECTION_ID)
+}
+
+fn is_default_connection(connection: &Value) -> bool {
+    connection
+        .get("isDefault")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn has_embedding_model(connection: &Value) -> bool {
+    !matches!(
+        connection.get("provider").and_then(Value::as_str),
+        Some("openai_chatgpt" | "claude_subscription" | "google_ai_plan")
+    ) && trimmed_non_empty_str(connection.get("embeddingModel")).is_some()
+}
+
+fn reject_legacy_sidecar_connection_id(connection_id: &str) -> AppResult<()> {
+    if connection_id.trim() == LEGACY_SIDECAR_CONNECTION_ID {
+        return Err(AppError::invalid_input(
+            "Local Model (sidecar) embeddings are retired in the refactor. Configure a normal embedding-capable connection.",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_unsupported_embedding_provider(connection: &Value) -> AppResult<()> {
+    match connection.get("provider").and_then(Value::as_str) {
+        Some("openai_chatgpt") => Err(AppError::invalid_input(
+            "OpenAI (ChatGPT) does not support embeddings through Codex auth. Configure a separate embedding connection.",
+        )),
+        Some("claude_subscription") => Err(AppError::invalid_input(
+            "Claude Subscription does not support embeddings through local subscription auth. Configure a separate embedding connection.",
+        )),
+        Some("google_ai_plan") => Err(AppError::invalid_input(
+            "Google AI Ultra plan does not support embeddings. Configure a separate embedding connection.",
+        )),
+        _ => Ok(()),
+    }
+}
 
 pub(crate) fn persist_prepared_prompt_tree(
     state: &AppState,
@@ -14,7 +77,6 @@ pub(crate) fn persist_prepared_prompt_tree(
     sections: Vec<Value>,
     variables: Vec<Value>,
 ) -> AppResult<Value> {
-    let response = preset.clone();
     state.storage.update_collections_atomically(
         vec![
             "prompts",
@@ -22,28 +84,101 @@ pub(crate) fn persist_prepared_prompt_tree(
             "prompt-sections",
             "prompt-variables",
         ],
-        |collections| {
-            collections[0].rows_mut().push(preset);
-            collections[1].rows_mut().extend(groups);
-            collections[2].rows_mut().extend(sections);
-            collections[3].rows_mut().extend(variables);
-            Ok(())
+        move |collections| {
+            let [prompt_rows, group_rows, section_rows, variable_rows] = collections else {
+                return Err(AppError::new(
+                    "storage_error",
+                    "Unexpected collection set while persisting prompt tree",
+                ));
+            };
+            prompt_rows.rows_mut().push(preset.clone());
+            group_rows.rows_mut().extend(groups);
+            section_rows.rows_mut().extend(sections);
+            variable_rows.rows_mut().extend(variables);
+            Ok(preset)
         },
-    )?;
-    Ok(response)
+    )
+}
+
+fn remap_child_order(
+    source_order: Option<&Value>,
+    id_map: &HashMap<String, String>,
+    fallback_order: &[String],
+) -> Vec<String> {
+    let mut remapped = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(items) = source_order.and_then(Value::as_array) {
+        for item in items {
+            let Some(old_id) = item.as_str() else {
+                continue;
+            };
+            if let Some(new_id) = id_map.get(old_id) {
+                if seen.insert(new_id.clone()) {
+                    remapped.push(new_id.clone());
+                }
+            }
+        }
+    }
+    for new_id in fallback_order {
+        if seen.insert(new_id.clone()) {
+            remapped.push(new_id.clone());
+        }
+    }
+    remapped
+}
+
+type DuplicatedChildren = (Vec<Value>, HashMap<String, String>, Vec<String>);
+
+fn duplicate_preset_children(
+    state: &AppState,
+    collection: &str,
+    source_preset_id: &str,
+    new_preset_id: &str,
+) -> AppResult<DuplicatedChildren> {
+    let rows = list_collection(state, collection, Some(("presetId", source_preset_id)))?
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut records = Vec::with_capacity(rows.len());
+    let mut id_map = HashMap::with_capacity(rows.len());
+    let mut created_order = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let old_id = row.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+        let mut object = ensure_object(row)?;
+        object.remove("id");
+        object.insert(
+            "presetId".to_string(),
+            Value::String(new_preset_id.to_string()),
+        );
+        let prepared = prepare_created_record(Value::Object(object))?;
+        let new_id = prepared
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::new("storage_error", "Prepared record is missing id"))?
+            .to_string();
+        if let Some(old_id) = old_id {
+            id_map.insert(old_id, new_id.clone());
+        }
+        created_order.push(new_id);
+        records.push(prepared);
+    }
+
+    Ok((records, id_map, created_order))
 }
 
 pub(crate) fn duplicate_prompt_preset(state: &AppState, preset_id: &str) -> AppResult<Value> {
-    let mut preset = get_required(state, "prompts", preset_id)?;
-    let source_preset = preset.clone();
-    let preset_object = preset
-        .as_object_mut()
-        .ok_or_else(|| AppError::invalid_input("Prompt preset is not an object"))?;
+    let source_preset = get_required(state, "prompts", preset_id)?;
+    let source_group_order = source_preset.get("groupOrder").cloned();
+    let source_section_order = source_preset.get("sectionOrder").cloned();
+    let source_variable_order = source_preset.get("variableOrder").cloned();
+
+    let mut preset_object = ensure_object(source_preset)?;
     preset_object.remove("id");
     if let Some(name) = preset_object
         .get("name")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(ToOwned::to_owned)
     {
         preset_object.insert("name".to_string(), Value::String(format!("{name} Copy")));
     }
@@ -52,158 +187,90 @@ pub(crate) fn duplicate_prompt_preset(state: &AppState, preset_id: &str) -> AppR
     preset_object.insert("groupOrder".to_string(), json!([]));
     preset_object.insert("sectionOrder".to_string(), json!([]));
     preset_object.insert("variableOrder".to_string(), json!([]));
-    let mut preset = prepare_created_record(preset)?;
-    let new_preset_id = value_id(&preset, "duplicated prompt preset")?;
 
-    let group_rows = prompt_child_rows(state, "prompt-groups", preset_id)?;
-    let PreparedPromptChildren {
-        id_map: group_id_map,
-        order: group_order,
-        records: groups,
-    } = prepare_duplicated_prompt_children("prompt-groups", group_rows, &new_preset_id, None)?;
-    let section_rows = prompt_child_rows(state, "prompt-sections", preset_id)?;
-    let PreparedPromptChildren {
-        id_map: section_id_map,
-        order: section_order,
-        records: sections,
-    } = prepare_duplicated_prompt_children(
-        "prompt-sections",
-        section_rows,
-        &new_preset_id,
-        Some(&group_id_map),
-    )?;
-    let variable_rows = prompt_child_rows(state, "prompt-variables", preset_id)?;
-    let PreparedPromptChildren {
-        id_map: variable_id_map,
-        order: variable_order,
-        records: variables,
-    } = prepare_duplicated_prompt_children(
-        "prompt-variables",
-        variable_rows,
-        &new_preset_id,
-        None,
-    )?;
+    let mut prepared_preset = prepare_created_record(Value::Object(preset_object))?;
+    let new_preset_id = prepared_preset
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::new("storage_error", "Prepared prompt preset is missing id"))?
+        .to_string();
 
-    let preset_object = preset
-        .as_object_mut()
-        .ok_or_else(|| AppError::invalid_input("Prepared prompt preset is not an object"))?;
-    preset_object.insert(
-        "groupOrder".to_string(),
-        json!(remap_prompt_order(
-            source_preset.get("groupOrder"),
-            &group_id_map,
-            &group_order,
-        )),
-    );
-    preset_object.insert(
-        "sectionOrder".to_string(),
-        json!(remap_prompt_order(
-            source_preset.get("sectionOrder"),
-            &section_id_map,
-            &section_order,
-        )),
-    );
-    preset_object.insert(
-        "variableOrder".to_string(),
-        json!(remap_prompt_order(
-            source_preset.get("variableOrder"),
-            &variable_id_map,
-            &variable_order,
-        )),
-    );
-    preset_object.insert("updatedAt".to_string(), Value::String(now_iso()));
+    let (mut groups, group_id_map, group_fallback_order) =
+        duplicate_preset_children(state, "prompt-groups", preset_id, &new_preset_id)?;
+    let (mut sections, section_id_map, section_fallback_order) =
+        duplicate_preset_children(state, "prompt-sections", preset_id, &new_preset_id)?;
+    let (variables, variable_id_map, variable_fallback_order) =
+        duplicate_preset_children(state, "prompt-variables", preset_id, &new_preset_id)?;
 
-    persist_prepared_prompt_tree(state, preset, groups, sections, variables)
-}
-
-fn prompt_child_rows(state: &AppState, collection: &str, preset_id: &str) -> AppResult<Vec<Value>> {
-    let Value::Array(rows) = list_collection(state, collection, Some(("presetId", preset_id)))?
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(rows)
-}
-
-struct PreparedPromptChildren {
-    id_map: HashMap<String, String>,
-    order: Vec<String>,
-    records: Vec<Value>,
-}
-fn prepare_duplicated_prompt_children(
-    collection: &str,
-    rows: Vec<Value>,
-    new_preset_id: &str,
-    group_id_map: Option<&HashMap<String, String>>,
-) -> AppResult<PreparedPromptChildren> {
-    let mut id_map = HashMap::new();
-    let mut created_order = Vec::new();
-    let mut prepared = Vec::with_capacity(rows.len());
-    let mut group_parents = Vec::new();
-
-    for row in rows {
-        let old_id = value_id(&row, collection)?;
-        let mut object = row.as_object().cloned().ok_or_else(|| {
-            AppError::invalid_input(format!("{collection} child is not an object"))
-        })?;
-        object.remove("id");
-        object.insert(
-            "presetId".to_string(),
-            Value::String(new_preset_id.to_string()),
-        );
-        if collection == "prompt-groups" {
-            group_parents.push(
-                object
-                    .get("parentGroupId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            );
-            object.insert("parentGroupId".to_string(), Value::Null);
-        } else if collection == "prompt-sections" {
-            if let Some(old_group_id) = object.get("groupId").and_then(Value::as_str) {
-                object.insert(
-                    "groupId".to_string(),
-                    group_id_map
-                        .and_then(|ids| ids.get(old_group_id))
-                        .cloned()
-                        .map(Value::String)
-                        .unwrap_or(Value::Null),
-                );
-            }
-        }
-        let record = prepare_created_record(Value::Object(object))?;
-        let new_id = value_id(&record, collection)?;
-        created_order.push(new_id.clone());
-        id_map.insert(old_id, new_id);
-        prepared.push(record);
-    }
-
-    if collection == "prompt-groups" {
-        for (record, old_parent) in prepared.iter_mut().zip(group_parents) {
-            let remapped = old_parent
-                .and_then(|parent_id| id_map.get(&parent_id).cloned())
+    let refreshed_at = now_iso();
+    for group in &mut groups {
+        if let Some(object) = group.as_object_mut() {
+            let remapped_parent = object
+                .get("parentGroupId")
+                .and_then(Value::as_str)
+                .and_then(|old_parent_id| group_id_map.get(old_parent_id))
+                .cloned()
                 .map(Value::String)
                 .unwrap_or(Value::Null);
-            let object = record
-                .as_object_mut()
-                .ok_or_else(|| AppError::invalid_input("Prepared prompt group is not an object"))?;
-            object.insert("parentGroupId".to_string(), remapped);
-            object.insert("updatedAt".to_string(), Value::String(now_iso()));
+            object.insert("parentGroupId".to_string(), remapped_parent);
+            object.insert("updatedAt".to_string(), Value::String(refreshed_at.clone()));
         }
     }
 
-    Ok(PreparedPromptChildren {
-        id_map,
-        order: created_order,
-        records: prepared,
-    })
+    for section in &mut sections {
+        if let Some(object) = section.as_object_mut() {
+            if let Some(old_group_id) = object
+                .get("groupId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            {
+                let remapped_group = group_id_map
+                    .get(&old_group_id)
+                    .cloned()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                object.insert("groupId".to_string(), remapped_group);
+            }
+        }
+    }
+
+    if let Some(object) = prepared_preset.as_object_mut() {
+        object.insert(
+            "groupOrder".to_string(),
+            json!(remap_child_order(
+                source_group_order.as_ref(),
+                &group_id_map,
+                &group_fallback_order,
+            )),
+        );
+        object.insert(
+            "sectionOrder".to_string(),
+            json!(remap_child_order(
+                source_section_order.as_ref(),
+                &section_id_map,
+                &section_fallback_order,
+            )),
+        );
+        object.insert(
+            "variableOrder".to_string(),
+            json!(remap_child_order(
+                source_variable_order.as_ref(),
+                &variable_id_map,
+                &variable_fallback_order,
+            )),
+        );
+        object.insert("updatedAt".to_string(), Value::String(now_iso()));
+    }
+
+    persist_prepared_prompt_tree(state, prepared_preset, groups, sections, variables)
 }
 
 pub(crate) fn delete_prompt_preset_children(state: &AppState, preset_id: &str) -> AppResult<()> {
     let mut filters = Map::new();
     filters.insert("presetId".to_string(), Value::String(preset_id.to_string()));
-    state.storage.delete_where("prompt-variables", &filters)?;
-    state.storage.delete_where("prompt-sections", &filters)?;
-    state.storage.delete_where("prompt-groups", &filters)?;
+    for collection in ["prompt-variables", "prompt-sections", "prompt-groups"] {
+        state.storage.delete_where(collection, &filters)?;
+    }
     Ok(())
 }
 
@@ -211,48 +278,72 @@ pub(crate) fn prompt_preset_bundle(state: &AppState, preset_id: &str) -> AppResu
     let Some(preset) = state.storage.get("prompts", preset_id)? else {
         return Ok(Value::Null);
     };
-
+    let sections = list_collection(state, "prompt-sections", Some(("presetId", preset_id)))?;
+    let groups = list_collection(state, "prompt-groups", Some(("presetId", preset_id)))?;
+    let choice_blocks = list_collection(state, "prompt-variables", Some(("presetId", preset_id)))?;
     Ok(json!({
         "preset": preset,
-        "sections": list_collection(state, "prompt-sections", Some(("presetId", preset_id)))?,
-        "groups": list_collection(state, "prompt-groups", Some(("presetId", preset_id)))?,
-        "choiceBlocks": list_collection(state, "prompt-variables", Some(("presetId", preset_id)))?
+        "sections": sections,
+        "groups": groups,
+        "choiceBlocks": choice_blocks
     }))
 }
 
-fn remap_prompt_order(
-    value: Option<&Value>,
-    id_map: &HashMap<String, String>,
-    fallback: &[String],
-) -> Vec<String> {
-    let mut ordered = Vec::new();
-    if let Some(items) = value.and_then(Value::as_array) {
-        for item in items {
-            let Some(old_id) = item.as_str() else {
-                continue;
-            };
-            let Some(new_id) = id_map.get(old_id) else {
-                continue;
-            };
-            if !ordered.iter().any(|id| id == new_id) {
-                ordered.push(new_id.clone());
+pub(crate) fn value_string_array(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect(),
+        Some(Value::String(raw)) => {
+            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw) {
+                return parsed;
+            }
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn lorebook_entry_embedding_text(entry: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(name) = trimmed_non_empty_str(entry.get("name")) {
+        parts.push(name.to_string());
+    }
+
+    let mut all_keys = Vec::new();
+    for key in value_string_array(entry.get("keys")) {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            all_keys.push(trimmed.to_string());
+        }
+    }
+    let mut seen_secondary = HashSet::new();
+    for field in ["secondaryKeys", "secondary_keys", "keysecondary"] {
+        for key in value_string_array(entry.get(field)) {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() && seen_secondary.insert(trimmed.to_string()) {
+                all_keys.push(trimmed.to_string());
             }
         }
     }
-    for new_id in fallback {
-        if !ordered.iter().any(|id| id == new_id) {
-            ordered.push(new_id.clone());
-        }
+    if !all_keys.is_empty() {
+        parts.push(all_keys.join(", "));
     }
-    ordered
-}
 
-fn value_id(value: &Value, label: &str) -> AppResult<String> {
-    value
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| AppError::invalid_input(format!("{label} is missing an id")))
+    if let Some(description) = trimmed_non_empty_str(entry.get("description")) {
+        parts.push(description.to_string());
+    }
+    if let Some(content) = trimmed_non_empty_str(entry.get("content")) {
+        parts.push(content.to_string());
+    }
+
+    parts.join("\n")
 }
 
 pub(crate) async fn vectorize_lorebook(
@@ -260,59 +351,76 @@ pub(crate) async fn vectorize_lorebook(
     lorebook_id: &str,
     body: Value,
 ) -> AppResult<Value> {
-    let requested_model = optional_body_string(&body, "model").map(ToOwned::to_owned);
-    let result_model = requested_model.clone().unwrap_or_default();
+    let requested_model = trimmed_non_empty_str(body.get("model")).map(ToOwned::to_owned);
     let only_missing = body
         .get("onlyMissing")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let mut entries =
-        match list_collection(state, "lorebook-entries", Some(("lorebookId", lorebook_id)))? {
-            Value::Array(rows) => rows,
-            _ => Vec::new(),
-        };
-    if let Some(entry_ids) = optional_body_string_set(&body, "entryIds") {
+    let entry_ids_filter = body.get("entryIds").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<HashSet<_>>()
+    });
+    let requested_connection_id = trimmed_non_empty_str(
+        body.get("connectionId")
+            .or_else(|| body.get("connection_id")),
+    )
+    .map(ToOwned::to_owned);
+
+    let mut lorebook = get_required(state, "lorebooks", lorebook_id)?;
+    normalize_legacy_text_bool_fields(&mut lorebook, &["excludeFromVectorization"]);
+
+    let mut filters = Map::new();
+    filters.insert(
+        "lorebookId".to_string(),
+        Value::String(lorebook_id.to_string()),
+    );
+    let mut entries = state.storage.list_where("lorebook-entries", &filters)?;
+    if let Some(filter_ids) = entry_ids_filter.as_ref() {
         entries.retain(|entry| {
             entry
                 .get("id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| entry_ids.contains(id))
+                .map(str::trim)
+                .is_some_and(|id| filter_ids.contains(id))
         });
     }
     for entry in &mut entries {
         normalize_legacy_text_bool_fields(entry, &["excludeFromVectorization"]);
     }
-    let mut lorebook = get_required(state, "lorebooks", lorebook_id)?;
-    normalize_legacy_text_bool_fields(&mut lorebook, &["excludeFromVectorization"]);
-    let lorebook_excluded = lorebook_excludes_vectorization(Some(&lorebook));
-    let total = if lorebook_excluded {
-        0
-    } else {
-        entries
-            .iter()
-            .filter(|entry| !is_excluded_from_vectorization(entry))
-            .count()
-    };
-    if lorebook_excluded {
+
+    if lorebook
+        .get("excludeFromVectorization")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         return Ok(json!({
             "success": true,
             "lorebookId": lorebook_id,
-            "model": result_model,
-            "total": total,
+            "model": requested_model.unwrap_or_default(),
+            "total": 0,
             "vectorized": 0,
             "skipped": entries.len()
         }));
     }
-    let mut vectorized = 0usize;
+
+    let mut total = 0usize;
     let mut skipped = 0usize;
-    // Collect the entries that actually need embedding so we can batch the
-    // provider calls instead of firing one HTTP round-trip per entry (#2285).
-    let mut pending: Vec<(String, String)> = Vec::new();
-    for entry in entries {
-        if is_excluded_from_vectorization(&entry) {
+    let mut pending = Vec::new();
+    for entry in &entries {
+        if entry
+            .get("excludeFromVectorization")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             skipped += 1;
             continue;
         }
+        total += 1;
         if only_missing
             && entry
                 .get("embedding")
@@ -322,43 +430,60 @@ pub(crate) async fn vectorize_lorebook(
             skipped += 1;
             continue;
         }
-        let Some(entry_id) = entry.get("id").and_then(Value::as_str) else {
+        let Some(entry_id) = trimmed_non_empty_str(entry.get("id")) else {
             skipped += 1;
             continue;
         };
-        let text = lorebook_entry_embedding_text(&entry);
+        let text = lorebook_entry_embedding_text(entry);
         if text.trim().is_empty() {
             skipped += 1;
             continue;
         }
         pending.push((entry_id.to_string(), text));
     }
+
     if pending.is_empty() {
         return Ok(json!({
             "success": true,
             "lorebookId": lorebook_id,
-            "model": result_model,
+            "model": requested_model.unwrap_or_default(),
             "total": total,
             "vectorized": 0,
             "skipped": skipped
         }));
     }
+
     let (embedding_connection_id, mut connection) =
-        if let Some(connection_id) = optional_body_string(&body, "connectionId") {
+        if let Some(connection_id) = requested_connection_id.as_deref() {
             resolve_embedding_connection_for_id_async(state, connection_id).await?
         } else {
             resolve_default_embedding_connection_async(state).await?
         };
+    let _sidecar_lease = if sidecar::is_sidecar_connection_id(&embedding_connection_id) {
+        Some(sidecar::begin_inference_request(state, true).await?)
+    } else {
+        None
+    };
+
     let model = embedding_model(&connection, requested_model.as_deref())?;
     if let Some(object) = connection.as_object_mut() {
         object.insert("model".to_string(), Value::String(model.clone()));
     }
+
+    let mut vectorized = 0usize;
     for chunk in pending.chunks(EMBEDDING_BATCH_SIZE) {
         let texts = chunk
             .iter()
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>();
         let embeddings = embed_texts(&connection, &model, &texts).await?;
+        if embeddings.len() != chunk.len() {
+            return Err(AppError::new(
+                "embedding_response_error",
+                "Embedding provider returned a mismatched vector count",
+            ));
+        }
+        let updated_at = now_iso();
         for ((entry_id, _), embedding) in chunk.iter().zip(embeddings) {
             state.storage.patch(
                 "lorebook-entries",
@@ -367,12 +492,13 @@ pub(crate) async fn vectorize_lorebook(
                     "embedding": embedding,
                     "embeddingModel": model,
                     "embeddingConnectionId": embedding_connection_id,
-                    "embeddingUpdatedAt": now_iso()
+                    "embeddingUpdatedAt": updated_at
                 }),
             )?;
             vectorized += 1;
         }
     }
+
     Ok(json!({
         "success": true,
         "lorebookId": lorebook_id,
@@ -383,59 +509,20 @@ pub(crate) async fn vectorize_lorebook(
     }))
 }
 
-fn optional_body_string<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
-    body.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn optional_body_string_set(body: &Value, key: &str) -> Option<HashSet<String>> {
-    let ids = body
-        .get(key)
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<HashSet<_>>();
-    Some(ids)
-}
-
 pub(crate) fn resolve_embedding_connection_for_id(
     state: &AppState,
     connection_id: &str,
 ) -> AppResult<(String, Value)> {
-    if is_legacy_local_sidecar_connection_id(connection_id) {
-        return Err(legacy_local_sidecar_embedding_error());
-    }
+    let connection_id = connection_id.trim();
+    reject_legacy_sidecar_connection_id(connection_id)?;
     let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    if let Some(embedding_connection_id) = connection
-        .get("embeddingConnectionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if is_legacy_local_sidecar_connection_id(embedding_connection_id) {
-            return Err(legacy_local_sidecar_embedding_error());
-        }
-        let embedding_connection =
-            connection_secrets::connection_for_runtime(state, embedding_connection_id)?;
-        if is_openai_chatgpt_connection(&embedding_connection) {
-            return Err(openai_chatgpt_embedding_error());
-        }
-        if is_claude_subscription_connection(&embedding_connection) {
-            return Err(claude_subscription_embedding_error());
-        }
-        return Ok((embedding_connection_id.to_string(), embedding_connection));
+    if let Some(dedicated_id) = trimmed_non_empty_str(connection.get("embeddingConnectionId")) {
+        reject_legacy_sidecar_connection_id(dedicated_id)?;
+        let dedicated = connection_secrets::connection_for_runtime(state, dedicated_id)?;
+        reject_unsupported_embedding_provider(&dedicated)?;
+        return Ok((dedicated_id.to_string(), dedicated));
     }
-    if is_openai_chatgpt_connection(&connection) {
-        return Err(openai_chatgpt_embedding_error());
-    }
-    if is_claude_subscription_connection(&connection) {
-        return Err(claude_subscription_embedding_error());
-    }
+    reject_unsupported_embedding_provider(&connection)?;
     Ok((connection_id.to_string(), connection))
 }
 
@@ -443,47 +530,28 @@ pub(crate) async fn resolve_embedding_connection_for_id_async(
     state: &AppState,
     connection_id: &str,
 ) -> AppResult<(String, Value)> {
+    let connection_id = connection_id.trim();
+    reject_legacy_sidecar_connection_id(connection_id)?;
     if sidecar::is_sidecar_connection_id(connection_id) {
         return Ok((
             sidecar::SIDECAR_CONNECTION_ID.to_string(),
             sidecar::runtime_connection_value(state, true).await?,
         ));
     }
-    if is_legacy_local_sidecar_connection_id(connection_id) {
-        return Err(legacy_local_sidecar_embedding_error());
-    }
     let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    if let Some(embedding_connection_id) = connection
-        .get("embeddingConnectionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if sidecar::is_sidecar_connection_id(embedding_connection_id) {
+    if let Some(dedicated_id) = trimmed_non_empty_str(connection.get("embeddingConnectionId")) {
+        reject_legacy_sidecar_connection_id(dedicated_id)?;
+        if sidecar::is_sidecar_connection_id(dedicated_id) {
             return Ok((
                 sidecar::SIDECAR_CONNECTION_ID.to_string(),
                 sidecar::runtime_connection_value(state, true).await?,
             ));
         }
-        if is_legacy_local_sidecar_connection_id(embedding_connection_id) {
-            return Err(legacy_local_sidecar_embedding_error());
-        }
-        let embedding_connection =
-            connection_secrets::connection_for_runtime(state, embedding_connection_id)?;
-        if is_openai_chatgpt_connection(&embedding_connection) {
-            return Err(openai_chatgpt_embedding_error());
-        }
-        if is_claude_subscription_connection(&embedding_connection) {
-            return Err(claude_subscription_embedding_error());
-        }
-        return Ok((embedding_connection_id.to_string(), embedding_connection));
+        let dedicated = connection_secrets::connection_for_runtime(state, dedicated_id)?;
+        reject_unsupported_embedding_provider(&dedicated)?;
+        return Ok((dedicated_id.to_string(), dedicated));
     }
-    if is_openai_chatgpt_connection(&connection) {
-        return Err(openai_chatgpt_embedding_error());
-    }
-    if is_claude_subscription_connection(&connection) {
-        return Err(claude_subscription_embedding_error());
-    }
+    reject_unsupported_embedding_provider(&connection)?;
     Ok((connection_id.to_string(), connection))
 }
 
@@ -491,104 +559,83 @@ pub(crate) async fn resolve_explicit_embedding_connection_async(
     state: &AppState,
     connection_id: &str,
 ) -> AppResult<(String, Value)> {
+    let connection_id = connection_id.trim();
+    reject_legacy_sidecar_connection_id(connection_id)?;
     if sidecar::is_sidecar_connection_id(connection_id) {
         return Ok((
             sidecar::SIDECAR_CONNECTION_ID.to_string(),
             sidecar::runtime_connection_value(state, true).await?,
         ));
     }
-    if is_legacy_local_sidecar_connection_id(connection_id) {
-        return Err(legacy_local_sidecar_embedding_error());
-    }
     let connection = connection_secrets::connection_for_runtime(state, connection_id)?;
-    if is_openai_chatgpt_connection(&connection) {
-        return Err(openai_chatgpt_embedding_error());
-    }
-    if is_claude_subscription_connection(&connection) {
-        return Err(claude_subscription_embedding_error());
-    }
+    reject_unsupported_embedding_provider(&connection)?;
     Ok((connection_id.to_string(), connection))
 }
 
 #[cfg(test)]
 pub(crate) fn resolve_default_embedding_connection(state: &AppState) -> AppResult<(String, Value)> {
-    let connections = connection_secrets::connections_for_runtime(state)?;
-    let embedding_candidates = connections
-        .iter()
-        .filter(|connection| !is_legacy_local_sidecar_connection(connection))
+    let connections = connection_secrets::connections_for_runtime(state)?
+        .into_iter()
+        .filter(|connection| !is_legacy_sidecar_connection(connection))
         .collect::<Vec<_>>();
-    let selected = embedding_candidates
+    let selected = connections
         .iter()
-        .copied()
-        .find(|connection| {
-            connection
-                .get("isDefault")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && has_embedding_model(connection)
-        })
+        .find(|connection| is_default_connection(connection) && has_embedding_model(connection))
         .or_else(|| {
-            embedding_candidates
+            connections
                 .iter()
-                .copied()
                 .find(|connection| has_embedding_model(connection))
         })
         .or_else(|| {
-            embedding_candidates.iter().copied().find(|connection| {
-                connection
-                    .get("isDefault")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
+            connections
+                .iter()
+                .find(|connection| is_default_connection(connection))
         })
-        .or_else(|| embedding_candidates.first().copied())
+        .or_else(|| connections.first())
         .ok_or_else(|| AppError::invalid_input("No embedding connection is configured"))?;
-    let connection_id = selected
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::invalid_input("Embedding connection is missing an id"))?;
+    let connection_id = trimmed_non_empty_str(selected.get("id"))
+        .ok_or_else(|| AppError::invalid_input("No embedding connection is configured"))?;
     resolve_embedding_connection_for_id(state, connection_id)
+}
+
+fn ranked_embedding_connection_candidates(state: &AppState) -> AppResult<Vec<Value>> {
+    let connections = connection_secrets::connections_for_runtime(state)?;
+    let mut ranked = Vec::with_capacity(connections.len());
+    for connection in connections
+        .iter()
+        .filter(|connection| !is_legacy_sidecar_connection(connection))
+        .filter(|connection| is_default_connection(connection))
+    {
+        ranked.push(connection.clone());
+    }
+    for connection in connections
+        .iter()
+        .filter(|connection| !is_legacy_sidecar_connection(connection))
+        .filter(|connection| !is_default_connection(connection))
+    {
+        ranked.push(connection.clone());
+    }
+    Ok(ranked)
 }
 
 pub(crate) async fn resolve_default_embedding_connection_async(
     state: &AppState,
 ) -> AppResult<(String, Value)> {
-    let connections = connection_secrets::connections_for_runtime(state)?;
-    let embedding_candidates = connections
-        .iter()
-        .filter(|connection| !is_legacy_local_sidecar_connection(connection))
-        .collect::<Vec<_>>();
-    let mut ranked = embedding_candidates
-        .iter()
-        .copied()
-        .filter(|connection| {
-            connection
-                .get("isDefault")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .chain(embedding_candidates.iter().copied().filter(|connection| {
-            !connection
-                .get("isDefault")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        }));
-    let mut last_error = None;
+    let candidates = ranked_embedding_connection_candidates(state)?;
+    let mut last_error: Option<AppError> = None;
 
-    for candidate in ranked.by_ref() {
-        let Some(connection_id) = candidate.get("id").and_then(Value::as_str) else {
+    for candidate in candidates {
+        let Some(connection_id) = trimmed_non_empty_str(candidate.get("id")) else {
             continue;
         };
         match resolve_embedding_connection_for_id_async(state, connection_id).await {
-            Ok((embedding_connection_id, embedding_connection))
-                if has_embedding_model(&embedding_connection) =>
-            {
-                return Ok((embedding_connection_id, embedding_connection));
+            Ok((resolved_id, resolved_connection)) => {
+                if has_embedding_model(&resolved_connection) {
+                    return Ok((resolved_id, resolved_connection));
+                }
             }
-            Ok(_) => continue,
             Err(error) => {
                 last_error = Some(error);
-                continue;
             }
         }
     }
@@ -602,59 +649,32 @@ pub(crate) async fn resolve_default_embedding_connection_for_request_model_async
     state: &AppState,
     explicit_model: Option<&str>,
 ) -> AppResult<(String, Value)> {
-    let Some(_) = explicit_model
+    if explicit_model
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    else {
+        .is_none()
+    {
         return resolve_default_embedding_connection_async(state).await;
-    };
+    }
 
-    let connections = connection_secrets::connections_for_runtime(state)?;
-    let embedding_candidates = connections
-        .iter()
-        .filter(|connection| !is_legacy_local_sidecar_connection(connection))
-        .collect::<Vec<_>>();
-    let mut ranked = embedding_candidates
-        .iter()
-        .copied()
-        .filter(|connection| {
-            connection
-                .get("isDefault")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .chain(embedding_candidates.iter().copied().filter(|connection| {
-            !connection
-                .get("isDefault")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        }));
-    let mut last_error = None;
+    let candidates = ranked_embedding_connection_candidates(state)?;
+    let mut last_error: Option<AppError> = None;
 
-    for candidate in ranked.by_ref() {
-        let Some(connection_id) = candidate.get("id").and_then(Value::as_str) else {
+    for candidate in candidates {
+        let Some(connection_id) = trimmed_non_empty_str(candidate.get("id")) else {
             continue;
         };
-        let has_dedicated_embedding_connection = candidate
-            .get("embeddingConnectionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|value| !value.is_empty());
-        let result = if sidecar::is_sidecar_connection_id(connection_id)
-            || has_dedicated_embedding_connection
-        {
+        let needs_async = sidecar::is_sidecar_connection_id(connection_id)
+            || trimmed_non_empty_str(candidate.get("embeddingConnectionId")).is_some();
+        let resolved = if needs_async {
             resolve_embedding_connection_for_id_async(state, connection_id).await
         } else {
             resolve_embedding_connection_for_id(state, connection_id)
         };
-
-        match result {
-            Ok((embedding_connection_id, embedding_connection)) => {
-                return Ok((embedding_connection_id, embedding_connection));
-            }
+        match resolved {
+            Ok(resolved) => return Ok(resolved),
             Err(error) => {
                 last_error = Some(error);
-                continue;
             }
         }
     }
@@ -667,199 +687,186 @@ pub(crate) fn embedding_model(connection: &Value, explicit: Option<&str>) -> App
     explicit
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .or_else(|| connection.get("embeddingModel").and_then(Value::as_str))
-        .or_else(|| connection.get("model").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .or_else(|| trimmed_non_empty_str(connection.get("embeddingModel")))
+        .or_else(|| trimmed_non_empty_str(connection.get("model")))
         .map(ToOwned::to_owned)
         .ok_or_else(|| AppError::invalid_input("Embedding model is required"))
 }
 
-fn has_embedding_model(connection: &Value) -> bool {
-    !is_openai_chatgpt_connection(connection)
-        && !is_claude_subscription_connection(connection)
-        && !is_legacy_local_sidecar_connection(connection)
-        && connection
-            .get("embeddingModel")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
+fn embedding_api_key(connection: &Value) -> Option<&str> {
+    trimmed_non_empty_str(connection.get("apiKey"))
 }
 
-fn is_legacy_local_sidecar_connection(connection: &Value) -> bool {
-    connection
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(is_legacy_local_sidecar_connection_id)
-}
-
-fn is_legacy_local_sidecar_connection_id(connection_id: &str) -> bool {
-    connection_id.trim() == LEGACY_LOCAL_SIDECAR_CONNECTION_ID
-}
-
-fn is_openai_chatgpt_connection(connection: &Value) -> bool {
-    connection
-        .get("provider")
-        .and_then(Value::as_str)
-        .is_some_and(|provider| provider == "openai_chatgpt")
-}
-
-fn is_claude_subscription_connection(connection: &Value) -> bool {
-    connection
-        .get("provider")
-        .and_then(Value::as_str)
-        .is_some_and(|provider| provider == "claude_subscription")
-}
-
-pub(crate) fn value_string_array(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect(),
-        Some(Value::String(raw)) => serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        }),
-        _ => Vec::new(),
-    }
-}
-
-fn lorebook_excludes_vectorization(lorebook: Option<&Value>) -> bool {
-    lorebook
-        .and_then(|book| book.get("excludeFromVectorization"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-fn lorebook_entry_secondary_keys(entry: &Value) -> Vec<String> {
-    let mut keys = Vec::new();
-    for field in ["secondaryKeys", "secondary_keys", "keysecondary"] {
-        for key in value_string_array(entry.get(field)) {
-            if !keys.iter().any(|existing| existing == &key) {
-                keys.push(key);
-            }
+fn embedding_base_url(connection: &Value, fallback: &str) -> String {
+    let raw = trimmed_non_empty_str(connection.get("embeddingBaseUrl"))
+        .or_else(|| trimmed_non_empty_str(connection.get("baseUrl")))
+        .unwrap_or(fallback);
+    let cleaned = match reqwest::Url::parse(raw) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
         }
+        Err(_) => raw.to_string(),
+    };
+    cleaned.trim_end_matches('/').to_string()
+}
+
+async fn embedding_http_client(raw_url: &str) -> AppResult<(reqwest::Client, reqwest::Url)> {
+    let url = reqwest::Url::parse(raw_url).map_err(|error| {
+        AppError::invalid_input(format!(
+            "Outbound URL is invalid: {}",
+            marinara_security::redact_sensitive_text(&error.to_string())
+        ))
+    })?;
+    let allow_private_or_reserved =
+        provider_local_urls_enabled(EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG);
+    if !marinara_security::is_allowed_provider_url(url.as_str(), allow_private_or_reserved) {
+        return Err(provider_url_not_allowed_error(
+            url.as_str(),
+            EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
+        ));
     }
-    keys
-}
+    let resolved = validate_provider_url_resolution(
+        &url,
+        allow_private_or_reserved,
+        EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
+    )
+    .await?;
 
-fn lorebook_entry_embedding_text(entry: &Value) -> String {
-    let keys = value_string_array(entry.get("keys"))
-        .into_iter()
-        .chain(lorebook_entry_secondary_keys(entry))
-        .collect::<Vec<_>>()
-        .join(", ");
-    [
-        entry.get("name").and_then(Value::as_str).unwrap_or(""),
-        keys.as_str(),
-        entry
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        entry.get("content").and_then(Value::as_str).unwrap_or(""),
-    ]
-    .into_iter()
-    .filter(|part| !part.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
-}
-
-fn is_excluded_from_vectorization(row: &Value) -> bool {
-    row.get("excludeFromVectorization")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-pub(crate) async fn embed_text(connection: &Value, model: &str, text: &str) -> AppResult<Vec<f64>> {
-    let provider = connection
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("openai");
-    match provider {
-        "openai_chatgpt" => Err(openai_chatgpt_embedding_error()),
-        "claude_subscription" => Err(claude_subscription_embedding_error()),
-        "google_ai_plan" => Err(google_ai_plan_embedding_error()),
-        "google" | "google_vertex" => embed_google(connection, model, text).await,
-        "ollama" => embed_ollama(connection, model, text).await,
-        _ => embed_openai_compatible(connection, model, text).await,
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(EMBEDDING_CONNECT_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none());
+    if let (Some(host), Some(addresses)) = (url.host_str(), resolved.as_deref()) {
+        let normalized_host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        builder = builder.resolve_to_addrs(normalized_host, addresses);
     }
+    let client = builder.build().map_err(|error| {
+        AppError::new(
+            "embedding_request_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
+    Ok((client, url))
 }
 
-/// Maximum number of texts sent in a single embeddings request, mirroring the
-/// web build's batch size so a large lorebook needs one HTTP round-trip per 50
-/// entries instead of one per entry (#2285).
-pub(crate) const EMBEDDING_BATCH_SIZE: usize = 50;
-
-/// Embed a batch of texts, returning one embedding per input in the same order.
-///
-/// OpenAI-compatible providers accept an `input` array and return `data[]`
-/// ordered by `index`, so they are batched in a single request. Google and
-/// Ollama embedding endpoints are single-input by protocol, so they fall back
-/// to one call per text.
-pub(crate) async fn embed_texts(
-    connection: &Value,
-    model: &str,
-    texts: &[&str],
-) -> AppResult<Vec<Vec<f64>>> {
-    let provider = connection
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("openai");
-    match provider {
-        "openai_chatgpt" => Err(openai_chatgpt_embedding_error()),
-        "claude_subscription" => Err(claude_subscription_embedding_error()),
-        "google_ai_plan" => Err(google_ai_plan_embedding_error()),
-        "google" | "google_vertex" | "ollama" => {
-            let mut out = Vec::with_capacity(texts.len());
-            for text in texts {
-                out.push(embed_text(connection, model, text).await?);
-            }
-            Ok(out)
-        }
-        _ => embed_openai_compatible_batch(connection, model, texts).await,
-    }
-}
-
-fn openai_chatgpt_embedding_error() -> AppError {
-    AppError::invalid_input(
-        "OpenAI (ChatGPT) does not support embeddings through Codex auth. Configure a separate embedding connection.",
-    )
-}
-
-fn google_ai_plan_embedding_error() -> AppError {
-    AppError::invalid_input(
-        "Google AI Ultra plan does not support embeddings. Configure a separate embedding connection.",
-    )
-}
-
-fn claude_subscription_embedding_error() -> AppError {
-    AppError::invalid_input(
-        "Claude Subscription does not support embeddings through local subscription auth. Configure a separate embedding connection.",
-    )
-}
-
-fn legacy_local_sidecar_embedding_error() -> AppError {
-    AppError::invalid_input(
-        "Local Model (sidecar) embeddings are retired in the refactor. Configure a normal embedding-capable connection.",
-    )
-}
-
-async fn embed_openai_compatible(
-    connection: &Value,
-    model: &str,
-    text: &str,
-) -> AppResult<Vec<f64>> {
-    let mut embeddings = embed_openai_compatible_batch(connection, model, &[text]).await?;
-    embeddings.pop().ok_or_else(|| {
+async fn execute_embedding_json_request(request: reqwest::RequestBuilder) -> AppResult<Value> {
+    let response = request.send().await.map_err(|error| {
+        AppError::new(
+            "embedding_request_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
+    let status = response.status();
+    let body_text = response.text().await.map_err(|error| {
         AppError::new(
             "embedding_response_error",
-            "Embedding response did not contain a numeric embedding",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })?;
+
+    if !status.is_success() {
+        let parsed = serde_json::from_str::<Value>(&body_text)
+            .unwrap_or_else(|_| Value::String(body_text.clone()));
+        return Err(AppError::with_details(
+            "embedding_provider_error",
+            format!("Embedding provider returned HTTP {status}"),
+            marinara_security::redact_sensitive_json(parsed),
+        ));
+    }
+
+    serde_json::from_str::<Value>(&body_text).map_err(|error| {
+        AppError::new(
+            "embedding_response_error",
+            format!(
+                "Embedding provider returned invalid JSON: {}",
+                marinara_security::redact_sensitive_text(&error.to_string())
+            ),
         )
     })
+}
+
+fn parse_embedding_vector(value: Option<&Value>) -> AppResult<Vec<f64>> {
+    let items = value.and_then(Value::as_array).ok_or_else(|| {
+        AppError::new(
+            "embedding_response_error",
+            "Embedding provider response is missing embedding vector",
+        )
+    })?;
+    if items.is_empty() {
+        return Err(AppError::new(
+            "embedding_response_error",
+            "Embedding provider returned an empty embedding vector",
+        ));
+    }
+    let mut vector = Vec::with_capacity(items.len());
+    for item in items {
+        let number = item
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| {
+                AppError::new(
+                    "embedding_response_error",
+                    "Embedding provider returned a non-numeric embedding value",
+                )
+            })?;
+        vector.push(number);
+    }
+    Ok(vector)
+}
+
+fn order_embeddings_by_index(json: &Value, expected: usize) -> AppResult<Vec<Vec<f64>>> {
+    let data = json.get("data").and_then(Value::as_array).ok_or_else(|| {
+        AppError::new(
+            "embedding_response_error",
+            "Embedding provider response is missing data array",
+        )
+    })?;
+    let mut slots: Vec<Option<Vec<f64>>> = vec![None; expected];
+    for (position, item) in data.iter().enumerate() {
+        let vector = parse_embedding_vector(item.get("embedding"))?;
+        match item.get("index") {
+            Some(raw_index) if !raw_index.is_null() => {
+                let index = raw_index
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .filter(|&value| value < expected)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "embedding_response_error",
+                            "Embedding provider returned an out-of-range embedding index",
+                        )
+                    })?;
+                if slots[index].is_some() {
+                    return Err(AppError::new(
+                        "embedding_response_error",
+                        format!("Embedding provider returned duplicate embedding index {index}"),
+                    ));
+                }
+                slots[index] = Some(vector);
+            }
+            _ => {
+                if let Some(slot) = slots.get_mut(position) {
+                    slot.get_or_insert(vector);
+                }
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(expected);
+    for (index, slot) in slots.into_iter().enumerate() {
+        let Some(vector) = slot else {
+            return Err(AppError::new(
+                "embedding_response_error",
+                format!("Embedding provider omitted embedding for index {index}"),
+            ));
+        };
+        ordered.push(vector);
+    }
+    Ok(ordered)
 }
 
 async fn embed_openai_compatible_batch(
@@ -867,315 +874,120 @@ async fn embed_openai_compatible_batch(
     model: &str,
     texts: &[&str],
 ) -> AppResult<Vec<Vec<f64>>> {
-    let base = embedding_base_url(connection, "https://api.openai.com/v1");
-    let url = format!("{base}/embeddings");
-    let mut request = embedding_http_client(&url)
-        .await?
-        .post(url)
-        .json(&json!({ "model": model, "input": texts }));
-    if let Some(api_key) = connection
-        .get("apiKey")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-    {
-        request = request.bearer_auth(api_key.trim());
+    let base = embedding_base_url(connection, DEFAULT_OPENAI_BASE_URL);
+    let endpoint = format!("{base}/embeddings");
+    let (client, url) = embedding_http_client(&endpoint).await?;
+    let mut request = client.post(url).json(&json!({
+        "model": model,
+        "input": texts
+    }));
+    if let Some(api_key) = embedding_api_key(connection) {
+        request = request.bearer_auth(api_key);
     }
-    let response = request.send().await.map_err(|error| {
-        AppError::new(
-            "embedding_network_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })?;
-    let expected = texts.len();
-    parse_embedding_batch_response(response, expected).await
+    let response = execute_embedding_json_request(request).await?;
+    order_embeddings_by_index(&response, texts.len())
 }
 
-async fn embed_google(connection: &Value, model: &str, text: &str) -> AppResult<Vec<f64>> {
-    let api_key = connection
-        .get("apiKey")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let provider = connection
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("google");
-    let base = embedding_base_url(
-        connection,
-        if provider == "google_vertex" {
-            "https://us-central1-aiplatform.googleapis.com/v1/projects/YOUR_PROJECT_ID/locations/us-central1"
-        } else {
-            "https://generativelanguage.googleapis.com"
-        },
-    );
-    let url = if provider == "google_vertex" {
-        let base = base.trim_end_matches("/publishers/google/models");
-        format!("{base}/publishers/google/models/{model}:embedContent")
+async fn embed_google_text(
+    connection: &Value,
+    model: &str,
+    text: &str,
+    is_vertex: bool,
+) -> AppResult<Vec<f64>> {
+    let model_name = model.strip_prefix("models/").unwrap_or(model);
+    let endpoint = if is_vertex {
+        let base = embedding_base_url(connection, DEFAULT_GOOGLE_VERTEX_BASE_URL);
+        let trimmed_base = base
+            .strip_suffix("/publishers/google/models")
+            .unwrap_or(&base);
+        format!("{trimmed_base}/publishers/google/models/{model_name}:embedContent")
     } else {
-        format!("{base}/v1beta/models/{model}:embedContent")
+        let base = embedding_base_url(connection, DEFAULT_GOOGLE_BASE_URL);
+        format!("{base}/v1beta/models/{model_name}:embedContent")
     };
-    let mut request = embedding_http_client(&url)
-        .await?
-        .post(url)
-        .json(&json!({ "content": { "parts": [{ "text": text }] } }));
-    if provider == "google_vertex" {
-        for (name, value) in
-            marinara_llm::google_vertex_auth_headers_for_credential(api_key).await?
-        {
-            request = request.header(name, value);
+    let (client, url) = embedding_http_client(&endpoint).await?;
+    let mut request = client.post(url).json(&json!({
+        "content": {
+            "parts": [{ "text": text }]
         }
-    } else if !api_key.is_empty() {
-        request = request.header("x-goog-api-key", api_key);
+    }));
+    if let Some(api_key) = embedding_api_key(connection) {
+        if is_vertex {
+            for (name, value) in
+                marinara_llm::google_vertex_auth_headers_for_credential(api_key).await?
+            {
+                request = request.header(name, value);
+            }
+        } else {
+            request = request.header("x-goog-api-key", api_key);
+        }
     }
-    let response = request.send().await.map_err(|error| {
-        AppError::new(
-            "embedding_network_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })?;
-    parse_embedding_response(response, |json| {
-        json.get("embedding")
-            .and_then(|embedding| embedding.get("values"))
-            .and_then(json_embedding_array)
-    })
-    .await
-}
-
-async fn embed_ollama(connection: &Value, model: &str, text: &str) -> AppResult<Vec<f64>> {
-    let base = embedding_base_url(connection, "http://127.0.0.1:11434");
-    let url = format!("{base}/api/embeddings");
-    let response = embedding_http_client(&url)
-        .await?
-        .post(url)
-        .json(&json!({ "model": model, "prompt": text }))
-        .send()
-        .await
-        .map_err(|error| {
-            AppError::new(
-                "embedding_network_error",
-                marinara_security::redact_sensitive_text(&error.to_string()),
-            )
-        })?;
-    parse_embedding_response(response, |json| {
-        json.get("embedding").and_then(json_embedding_array)
-    })
-    .await
-}
-
-async fn parse_embedding_response<F>(
-    response: reqwest::Response,
-    extractor: F,
-) -> AppResult<Vec<f64>>
-where
-    F: Fn(&Value) -> Option<Vec<f64>>,
-{
-    let status = response.status();
-    let json: Value = response.json().await.map_err(|error| {
-        AppError::new(
-            "embedding_response_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })?;
-    if !status.is_success() {
-        return Err(AppError::with_details(
-            "embedding_provider_error",
-            format!("Embedding provider returned HTTP {status}"),
-            marinara_security::redact_sensitive_json(json),
-        ));
-    }
-    extractor(&json)
-        .filter(|embedding| !embedding.is_empty())
-        .ok_or_else(|| {
-            AppError::with_details(
-                "embedding_response_error",
-                "Embedding response did not contain a numeric embedding",
-                marinara_security::redact_sensitive_json(json),
-            )
-        })
-}
-
-/// Parse an OpenAI-compatible batch embeddings response, returning embeddings
-/// ordered by each item's `index` (the API does not guarantee response order).
-async fn parse_embedding_batch_response(
-    response: reqwest::Response,
-    expected: usize,
-) -> AppResult<Vec<Vec<f64>>> {
-    let status = response.status();
-    let json: Value = response.json().await.map_err(|error| {
-        AppError::new(
-            "embedding_response_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })?;
-    if !status.is_success() {
-        return Err(AppError::with_details(
-            "embedding_provider_error",
-            format!("Embedding provider returned HTTP {status}"),
-            marinara_security::redact_sensitive_json(json),
-        ));
-    }
-    order_embeddings_by_index(&json, expected)
-}
-
-/// Order the `data[]` embeddings of an OpenAI-compatible response by each
-/// item's `index` field, falling back to array position when `index` is
-/// absent. Errors loudly if any input slot ends up unfilled, so a misordered
-/// or truncated provider response can never silently write the wrong vector to
-/// an entry.
-fn order_embeddings_by_index(json: &Value, expected: usize) -> AppResult<Vec<Vec<f64>>> {
-    let redacted_details = || marinara_security::redact_sensitive_json(json.clone());
-    let items = json.get("data").and_then(Value::as_array).ok_or_else(|| {
-        AppError::with_details(
-            "embedding_response_error",
-            "Embedding response did not contain a data array",
-            redacted_details(),
-        )
-    })?;
-    let mut ordered: Vec<Option<Vec<f64>>> = vec![None; expected];
-    let mut fallback = Vec::with_capacity(items.len());
-    for (position, item) in items.iter().enumerate() {
-        let embedding = item
+    let response = execute_embedding_json_request(request).await?;
+    parse_embedding_vector(
+        response
             .get("embedding")
-            .and_then(json_embedding_array)
-            .filter(|embedding| !embedding.is_empty())
-            .ok_or_else(|| {
-                AppError::with_details(
+            .and_then(|item| item.get("values")),
+    )
+}
+
+async fn embed_ollama_text(connection: &Value, model: &str, text: &str) -> AppResult<Vec<f64>> {
+    let base = embedding_base_url(connection, DEFAULT_OLLAMA_BASE_URL);
+    let endpoint = format!("{base}/api/embeddings");
+    let (client, url) = embedding_http_client(&endpoint).await?;
+    let request = client.post(url).json(&json!({
+        "model": model,
+        "prompt": text
+    }));
+    let response = execute_embedding_json_request(request).await?;
+    parse_embedding_vector(response.get("embedding"))
+}
+
+pub(crate) async fn embed_text(connection: &Value, model: &str, text: &str) -> AppResult<Vec<f64>> {
+    reject_unsupported_embedding_provider(connection)?;
+    match connection.get("provider").and_then(Value::as_str) {
+        Some("google") => embed_google_text(connection, model, text, false).await,
+        Some("google_vertex") => embed_google_text(connection, model, text, true).await,
+        Some("ollama") => embed_ollama_text(connection, model, text).await,
+        _ => {
+            let mut batch = embed_openai_compatible_batch(connection, model, &[text]).await?;
+            batch.pop().ok_or_else(|| {
+                AppError::new(
                     "embedding_response_error",
-                    "Embedding response did not contain a numeric embedding",
-                    redacted_details(),
+                    "Embedding provider returned no vectors",
                 )
-            })?;
-        let index = item
-            .get("index")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
-        match index {
-            // An explicit index is authoritative: an out-of-range or duplicate
-            // index is a malformed response, not a positional fallback. Treating
-            // it as positional would write the wrong input's vector to an entry,
-            // so fail loudly instead.
-            Some(index) if index >= expected => {
-                return Err(AppError::with_details(
-                    "embedding_response_error",
-                    format!("Embedding response returned an out-of-range index {index} for {expected} inputs"),
-                    redacted_details(),
-                ));
-            }
-            Some(index) if ordered[index].is_some() => {
-                return Err(AppError::with_details(
-                    "embedding_response_error",
-                    format!("Embedding response returned a duplicate index {index}"),
-                    redacted_details(),
-                ));
-            }
-            Some(index) => ordered[index] = Some(embedding),
-            // Only wholly-unindexed items fall back to array position.
-            None => fallback.push((position, embedding)),
+            })
         }
     }
-    for (position, embedding) in fallback {
-        if position < expected {
-            ordered[position].get_or_insert(embedding);
+}
+
+pub(crate) async fn embed_texts(
+    connection: &Value,
+    model: &str,
+    texts: &[&str],
+) -> AppResult<Vec<Vec<f64>>> {
+    reject_unsupported_embedding_provider(connection)?;
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    match connection.get("provider").and_then(Value::as_str) {
+        Some("google" | "google_vertex" | "ollama") => {
+            let mut results = Vec::with_capacity(texts.len());
+            for text in texts {
+                results.push(embed_text(connection, model, text).await?);
+            }
+            Ok(results)
         }
+        _ => embed_openai_compatible_batch(connection, model, texts).await,
     }
-    ordered
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .filter(|all| all.len() == expected)
-        .ok_or_else(|| {
-            AppError::with_details(
-                "embedding_response_error",
-                format!(
-                    "Embedding response returned fewer embeddings than the {expected} requested inputs"
-                ),
-                redacted_details(),
-            )
-        })
-}
-
-fn json_embedding_array(value: &Value) -> Option<Vec<f64>> {
-    Some(
-        value
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_f64)
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn embedding_base_url(connection: &Value, fallback: &str) -> String {
-    let raw = connection
-        .get("embeddingBaseUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            connection
-                .get("baseUrl")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or(fallback);
-    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        return parsed.to_string().trim_end_matches('/').to_string();
-    }
-    raw.trim_end_matches('/').to_string()
-}
-
-/// Mirrors the LLM provider client's connect timeout
-/// (PROVIDER_RESPONSE_HEADERS_TIMEOUT_SECS in the llm crate).
-const EMBEDDING_CONNECT_TIMEOUT_SECS: u64 = 5 * 60;
-
-/// Resolve and SSRF-screen an outbound embedding URL, then build a reqwest client pinned to
-/// the validated resolved addresses so a public-looking host cannot rebind to a private, LAN,
-/// metadata, or reserved IP between the allow-list check and the connect. Mirrors the LLM
-/// provider path (validate_provider_url_resolution + resolve_to_addrs pinning); private,
-/// LAN, or reserved targets require the EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED opt-in.
-async fn embedding_http_client(url: &str) -> AppResult<reqwest::Client> {
-    let parsed = reqwest::Url::parse(url).map_err(|error| {
-        AppError::invalid_input(format!(
-            "Outbound embedding URL is invalid: {}",
-            marinara_security::redact_sensitive_text(&error.to_string())
-        ))
-    })?;
-    let allow_private_or_reserved =
-        provider_local_urls_enabled(EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG);
-    if !is_allowed_provider_url(parsed.as_str(), allow_private_or_reserved) {
-        return Err(provider_url_not_allowed_error(
-            parsed.as_str(),
-            EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
-        ));
-    }
-    let resolved = validate_provider_url_resolution(
-        &parsed,
-        allow_private_or_reserved,
-        EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
-    )
-    .await?;
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(
-            EMBEDDING_CONNECT_TIMEOUT_SECS,
-        ))
-        .redirect(reqwest::redirect::Policy::none());
-    if let (Some(host), Some(addresses)) = (parsed.host_str(), resolved.as_deref()) {
-        builder = builder.resolve_to_addrs(host, addresses);
-    }
-    builder.build().map_err(|error| {
-        AppError::new(
-            "embedding_client_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn test_state(label: &str) -> AppState {
         let nonce = SystemTime::now()
@@ -1189,988 +1001,723 @@ mod tests {
         AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
     }
 
-    fn create_connection(state: &AppState) -> String {
-        let connection = state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "name": "Embeddings",
-                    "provider": "openai",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("connection should be created");
-        connection
-            .get("id")
-            .and_then(Value::as_str)
-            .expect("connection id should be assigned")
-            .to_string()
+    #[derive(Clone, Debug)]
+    struct CapturedHttpRequest {
+        path: String,
+        headers: HashMap<String, String>,
+        body: String,
     }
 
-    fn create_lorebook(state: &AppState, exclude: Value) -> String {
-        let lorebook = state
-            .storage
-            .create(
-                "lorebooks",
-                json!({
-                    "name": "Vector Test",
-                    "excludeFromVectorization": exclude
-                }),
-            )
-            .expect("lorebook should be created");
-        lorebook
-            .get("id")
-            .and_then(Value::as_str)
-            .expect("lorebook id should be assigned")
-            .to_string()
-    }
+    async fn spawn_mock_http_server(
+        responses: Vec<(u16, Value)>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<CapturedHttpRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener should bind");
+        let addr = listener.local_addr().expect("mock addr should resolve");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
 
-    fn create_entry(state: &AppState, lorebook_id: &str, exclude: Value, embedding: Value) {
-        state
-            .storage
-            .create(
-                "lorebook-entries",
-                json!({
-                    "lorebookId": lorebook_id,
-                    "name": "Entry",
-                    "keys": ["key"],
-                    "content": "entry content",
-                    "enabled": true,
-                    "excludeFromVectorization": exclude,
-                    "embedding": embedding
-                }),
-            )
-            .expect("entry should be created");
-    }
+        let handle = tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
 
-    #[test]
-    fn embedding_base_url_prefers_embedding_specific_url() {
-        let connection = json!({
-            "baseUrl": "https://chat.example/v1/",
-            "embeddingBaseUrl": "https://embeddings.example/v1/"
+                while header_end.is_none() || raw.len() < header_end.unwrap_or(0) + content_length {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in header_str.lines().skip(1) {
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = value.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let split = header_end.unwrap_or(raw.len());
+                let header_text = String::from_utf8_lossy(&raw[..split]).to_string();
+                let mut lines = header_text.lines();
+                let request_line = lines.next().unwrap_or_default();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                    }
+                }
+                let body_bytes = if split <= raw.len() {
+                    &raw[split..raw.len().min(split + content_length)]
+                } else {
+                    &[]
+                };
+                let body_str = String::from_utf8_lossy(body_bytes).to_string();
+
+                captured_clone
+                    .lock()
+                    .expect("captured lock")
+                    .push(CapturedHttpRequest {
+                        path,
+                        headers,
+                        body: body_str,
+                    });
+
+                let payload = body.to_string();
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
         });
 
-        assert_eq!(
-            embedding_base_url(&connection, "https://fallback.example/v1"),
-            "https://embeddings.example/v1"
-        );
+        (format!("http://{addr}"), captured, handle)
     }
 
     #[test]
-    fn lorebook_excludes_vectorization_only_for_boolean_true() {
-        assert!(lorebook_excludes_vectorization(Some(&json!({
-            "excludeFromVectorization": true
-        }))));
-        assert!(!lorebook_excludes_vectorization(Some(&json!({
-            "excludeFromVectorization": false
-        }))));
-        assert!(!lorebook_excludes_vectorization(Some(&json!({
-            "excludeFromVectorization": "true"
-        }))));
-        assert!(!lorebook_excludes_vectorization(None));
+    fn duplicate_prompt_preset_remaps_children_and_orders_atomically() {
+        let state = test_state("duplicate-preset");
+        persist_prepared_prompt_tree(
+            &state,
+            json!({
+                "id": "preset-1",
+                "name": "Story Preset",
+                "isDefault": true,
+                "default": true,
+                "groupOrder": ["g-child", "g-parent", "g-child"],
+                "sectionOrder": ["s-2", "s-1"],
+                "variableOrder": ["v-1"]
+            }),
+            vec![
+                json!({ "id": "g-parent", "presetId": "preset-1", "name": "Parent", "parentGroupId": null }),
+                json!({ "id": "g-child", "presetId": "preset-1", "name": "Child", "parentGroupId": "g-parent" }),
+                json!({ "id": "g-orphan", "presetId": "preset-1", "name": "Orphan", "parentGroupId": "missing-parent" }),
+            ],
+            vec![
+                json!({ "id": "s-1", "presetId": "preset-1", "name": "S1", "groupId": "g-parent", "sortOrder": 1 }),
+                json!({ "id": "s-2", "presetId": "preset-1", "name": "S2", "groupId": "missing-group", "sortOrder": 2 }),
+            ],
+            vec![
+                json!({ "id": "v-1", "presetId": "preset-1", "name": "Tone" }),
+                json!({ "id": "v-2", "presetId": "preset-1", "name": "Pacing" }),
+            ],
+        )
+        .expect("initial tree should persist");
+
+        let copy = duplicate_prompt_preset(&state, "preset-1").expect("duplicate should succeed");
+        let copy_id = copy["id"].as_str().expect("copy id should exist");
+        assert_ne!(copy_id, "preset-1");
+        assert_eq!(copy["name"], json!("Story Preset Copy"));
+        assert_eq!(copy["isDefault"], json!(false));
+        assert_eq!(copy["default"], json!(false));
+
+        let bundle = prompt_preset_bundle(&state, copy_id).expect("bundle should load");
+        let groups = bundle["groups"].as_array().expect("groups array");
+        let sections = bundle["sections"].as_array().expect("sections array");
+        let vars = bundle["choiceBlocks"].as_array().expect("variables array");
+        assert_eq!(groups.len(), 3);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(vars.len(), 2);
+
+        let parent_copy_id = groups
+            .iter()
+            .find(|g| g["name"] == "Parent")
+            .and_then(|g| g["id"].as_str())
+            .expect("parent group copy");
+        let child_copy = groups
+            .iter()
+            .find(|g| g["name"] == "Child")
+            .expect("child group copy");
+        let orphan_copy = groups
+            .iter()
+            .find(|g| g["name"] == "Orphan")
+            .expect("orphan group copy");
+        assert_eq!(child_copy["parentGroupId"], json!(parent_copy_id));
+        assert!(orphan_copy["parentGroupId"].is_null());
+
+        let s1_copy = sections.iter().find(|s| s["name"] == "S1").unwrap();
+        let s2_copy = sections.iter().find(|s| s["name"] == "S2").unwrap();
+        assert_eq!(s1_copy["groupId"], json!(parent_copy_id));
+        assert!(s2_copy["groupId"].is_null());
+
+        let group_order = copy["groupOrder"].as_array().unwrap();
+        assert_eq!(group_order.len(), 3);
+        assert_eq!(group_order[0], child_copy["id"]);
+        assert_eq!(group_order[1], json!(parent_copy_id));
+
+        let var_order = copy["variableOrder"].as_array().unwrap();
+        assert_eq!(var_order.len(), 2);
+
+        delete_prompt_preset_children(&state, copy_id).expect("children delete should succeed");
+        let after_delete = prompt_preset_bundle(&state, copy_id).unwrap();
+        assert_eq!(after_delete["groups"].as_array().unwrap().len(), 0);
+        assert_eq!(after_delete["sections"].as_array().unwrap().len(), 0);
+        assert_eq!(after_delete["choiceBlocks"].as_array().unwrap().len(), 0);
+
+        let original_bundle = prompt_preset_bundle(&state, "preset-1").unwrap();
+        assert_eq!(original_bundle["groups"].as_array().unwrap().len(), 3);
+        assert!(prompt_preset_bundle(&state, "missing").unwrap().is_null());
+    }
+
+    #[test]
+    fn value_string_array_and_embedding_model_handle_all_formats() {
+        assert_eq!(
+            value_string_array(Some(&json!(["a", "b", 123]))),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            value_string_array(Some(&json!("[\"x\",\"y\"]"))),
+            vec!["x", "y"]
+        );
+        assert_eq!(
+            value_string_array(Some(&json!(" alpha , , beta "))),
+            vec!["alpha", "beta"]
+        );
+        assert!(value_string_array(None).is_empty());
+
+        let conn = json!({ "embeddingModel": "emb-1", "model": "chat-1" });
+        assert_eq!(
+            embedding_model(&conn, Some(" explicit ")).unwrap(),
+            "explicit"
+        );
+        assert_eq!(embedding_model(&conn, None).unwrap(), "emb-1");
+        assert_eq!(
+            embedding_model(&json!({ "model": "chat-1" }), Some("  ")).unwrap(),
+            "chat-1"
+        );
+        assert_eq!(
+            embedding_model(&json!({}), None)
+                .expect_err("missing model should error")
+                .code,
+            "invalid_input"
+        );
     }
 
     #[tokio::test]
-    async fn vectorize_lorebook_skips_lorebook_level_exclusion_without_provider_call() {
-        let state = test_state("excluded-book");
+    async fn embedding_connection_resolution_enforces_redirects_and_rejections() {
+        let state = test_state("embedding-resolution");
         state
             .storage
             .create(
                 "connections",
                 json!({
-                    "id": "connection-1",
+                    "id": LEGACY_SIDECAR_CONNECTION_ID,
                     "provider": "openai",
-                    "embeddingModel": "text-embedding-test"
+                    "isDefault": true,
+                    "embeddingModel": "legacy-emb"
                 }),
             )
-            .expect("connection should be stored");
+            .unwrap();
         state
             .storage
             .create(
-                "lorebooks",
+                "connections",
                 json!({
-                    "id": "lorebook-1",
-                    "name": "Excluded book",
-                    "excludeFromVectorization": true
+                    "id": "conn-emb",
+                    "provider": "openai",
+                    "embeddingModel": "text-embedding-3-small",
+                    "model": "gpt-4o-mini"
                 }),
             )
-            .expect("lorebook should be stored");
+            .unwrap();
         state
             .storage
             .create(
-                "lorebook-entries",
+                "connections",
                 json!({
-                    "id": "entry-1",
-                    "lorebookId": "lorebook-1",
-                    "name": "Entry that would call the provider",
-                    "keys": ["dragon"],
-                    "secondaryKeys": ["wyrm"],
-                    "content": "Provider calls must be skipped."
+                    "id": "conn-codex-redirect",
+                    "provider": "openai_chatgpt",
+                    "isDefault": true,
+                    "embeddingConnectionId": "conn-emb"
                 }),
             )
-            .expect("entry should be stored");
+            .unwrap();
         state
             .storage
             .create(
-                "lorebook-entries",
+                "connections",
                 json!({
-                    "id": "entry-2",
-                    "lorebookId": "lorebook-1",
-                    "name": "Entry excluded at entry level",
-                    "excludeFromVectorization": true,
-                    "content": "This still counts in the book-level total."
+                    "id": "conn-claude",
+                    "provider": "claude_subscription"
                 }),
             )
-            .expect("excluded entry should be stored");
-
-        let result = vectorize_lorebook(
-            &state,
-            "lorebook-1",
-            json!({
-                "connectionId": "connection-1",
-                "model": "text-embedding-test",
-                "onlyMissing": false
-            }),
-        )
-        .await
-        .expect("excluded lorebook should return a successful no-op");
-
-        assert_eq!(result["success"], json!(true));
-        assert_eq!(result["total"], json!(0));
-        assert_eq!(result["vectorized"], json!(0));
-        assert_eq!(result["skipped"], json!(2));
-        let entry = state
+            .unwrap();
+        state
             .storage
-            .get("lorebook-entries", "entry-1")
-            .expect("entry lookup should succeed")
-            .expect("entry should still exist");
-        assert!(entry.get("embedding").is_none());
-    }
+            .create(
+                "connections",
+                json!({
+                    "id": "conn-google-plan",
+                    "provider": "google_ai_plan"
+                }),
+            )
+            .unwrap();
+        state
+            .storage
+            .create(
+                "connections",
+                json!({
+                    "id": "conn-chat-only",
+                    "provider": "openai",
+                    "model": "gpt-4o"
+                }),
+            )
+            .unwrap();
 
-    #[test]
-    fn lorebook_entry_embedding_text_includes_secondary_keys() {
-        let entry = json!({
-            "name": "Ancient beast",
-            "keys": ["dragon"],
-            "secondaryKeys": ["wyrm", "drake"],
-            "description": "Mythic creature",
-            "content": "Breathes fire."
-        });
-
-        assert_eq!(
-            lorebook_entry_embedding_text(&entry),
-            "Ancient beast\ndragon, wyrm, drake\nMythic creature\nBreathes fire."
+        assert!(
+            resolve_embedding_connection_for_id(&state, LEGACY_SIDECAR_CONNECTION_ID)
+                .expect_err("legacy sidecar must be rejected")
+                .message
+                .contains("retired")
         );
+        assert!(resolve_embedding_connection_for_id(&state, "conn-claude")
+            .expect_err("claude_subscription must be rejected")
+            .message
+            .contains("Claude Subscription"));
+        assert!(
+            resolve_embedding_connection_for_id(&state, "conn-google-plan")
+                .expect_err("google_ai_plan must be rejected")
+                .message
+                .contains("Google AI Ultra")
+        );
+
+        let (redirected_id, _) = resolve_embedding_connection_for_id(&state, "conn-codex-redirect")
+            .expect("redirect to dedicated embedding connection should succeed");
+        assert_eq!(redirected_id, "conn-emb");
+
+        assert!(
+            resolve_explicit_embedding_connection_async(&state, "conn-codex-redirect")
+                .await
+                .expect_err("explicit resolver must not follow embeddingConnectionId")
+                .message
+                .contains("OpenAI (ChatGPT)")
+        );
+
+        let (default_sync_id, _) =
+            resolve_default_embedding_connection(&state).expect("sync default should resolve");
+        assert_eq!(default_sync_id, "conn-emb");
+
+        let (default_async_id, _) = resolve_default_embedding_connection_async(&state)
+            .await
+            .expect("async default should resolve through default redirect");
+        assert_eq!(default_async_id, "conn-emb");
+
+        // When no connection has an embeddingModel, default_async errors,
+        // while request_model_async allows an explicit model on a chat-only connection.
+        let chat_only_state = test_state("embedding-chat-only");
+        chat_only_state
+            .storage
+            .create(
+                "connections",
+                json!({
+                    "id": "conn-plain",
+                    "provider": "openai",
+                    "isDefault": true,
+                    "model": "gpt-4o"
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_default_embedding_connection_async(&chat_only_state)
+                .await
+                .expect_err("missing embeddingModel should fail")
+                .code,
+            "invalid_input"
+        );
+        let (explicit_model_conn_id, _) =
+            resolve_default_embedding_connection_for_request_model_async(
+                &chat_only_state,
+                Some("text-embedding-3-large"),
+            )
+            .await
+            .expect("explicit model should allow connection without embeddingModel");
+        assert_eq!(explicit_model_conn_id, "conn-plain");
     }
 
     #[test]
-    fn lorebook_entry_embedding_text_uses_legacy_secondary_key_aliases() {
-        for (field, alias_value, expected_keys) in [
-            ("secondary_keys", "snake case", "primary, snake case"),
-            ("keysecondary", "silly tavern", "primary, silly tavern"),
-        ] {
-            let mut entry = json!({
-                "name": "Alias entry",
-                "keys": ["primary"],
-                "content": "Alias content."
-            });
-            entry
-                .as_object_mut()
-                .expect("entry should be an object")
-                .insert(field.to_string(), json!([alias_value]));
+    fn order_embeddings_by_index_validates_ordering_duplicates_and_bounds() {
+        let ordered = order_embeddings_by_index(
+            &json!({
+                "data": [
+                    { "index": 1, "embedding": [2.0, 2.5] },
+                    { "index": 0, "embedding": [1.0, 1.5] }
+                ]
+            }),
+            2,
+        )
+        .expect("out-of-order indices should reorder");
+        assert_eq!(ordered, vec![vec![1.0, 1.5], vec![2.0, 2.5]]);
 
+        let unindexed = order_embeddings_by_index(
+            &json!({
+                "data": [
+                    { "embedding": [3.0] },
+                    { "embedding": [4.0] }
+                ]
+            }),
+            2,
+        )
+        .expect("unindexed items should use array order");
+        assert_eq!(unindexed, vec![vec![3.0], vec![4.0]]);
+
+        for bad in [
+            json!({ "data": [{ "index": 2, "embedding": [1.0] }, { "index": 0, "embedding": [2.0] }] }),
+            json!({ "data": [{ "index": 0, "embedding": [1.0] }, { "index": 0, "embedding": [2.0] }] }),
+            json!({ "data": [{ "index": -1, "embedding": [1.0] }] }),
+            json!({ "data": [{ "index": 0, "embedding": [1.0] }] }),
+            json!({ "data": [{ "index": 0, "embedding": [] }] }),
+            json!({ "data": [{ "index": 0, "embedding": ["not-num"] }] }),
+            json!({ "missing": [] }),
+        ] {
+            let expected = if bad["data"].as_array().map(Vec::len).unwrap_or(0) == 1
+                && bad["data"][0]["index"] == json!(0)
+                && bad["data"][0]["embedding"] == json!([1.0])
+            {
+                2
+            } else {
+                bad["data"].as_array().map(Vec::len).unwrap_or(1).max(1)
+            };
             assert_eq!(
-                lorebook_entry_embedding_text(&entry),
-                format!("Alias entry\n{expected_keys}\nAlias content.")
+                order_embeddings_by_index(&bad, expected)
+                    .expect_err("malformed embedding response must fail")
+                    .code,
+                "embedding_response_error"
             );
         }
     }
 
-    #[test]
-    fn lorebook_entry_embedding_text_merges_secondary_key_aliases() {
-        let entry = json!({
-            "name": "Merged aliases",
-            "keys": ["primary"],
-            "secondaryKeys": ["canonical", "shared"],
-            "secondary_keys": ["snake case", "shared"],
-            "keysecondary": ["silly tavern"],
-            "content": "Alias content."
-        });
-
-        assert_eq!(
-            lorebook_entry_embedding_text(&entry),
-            "Merged aliases\nprimary, canonical, shared, snake case, silly tavern\nAlias content."
-        );
-    }
-
-    #[test]
-    fn lorebook_entry_embedding_text_parses_secondary_key_string() {
-        let entry = json!({
-            "name": "Hidden city",
-            "keys": "ruins",
-            "secondaryKeys": "[\"lost capital\", \"old empire\"]",
-            "content": "Buried below the salt flats."
-        });
-
-        assert_eq!(
-            lorebook_entry_embedding_text(&entry),
-            "Hidden city\nruins, lost capital, old empire\nBuried below the salt flats."
-        );
-    }
-
-    #[test]
-    fn lorebook_entry_embedding_text_omits_empty_key_section() {
-        let entry = json!({
-            "name": "Empty trigger entry",
-            "keys": [],
-            "secondaryKeys": [],
-            "content": "Constant lore content."
-        });
-
-        assert_eq!(
-            lorebook_entry_embedding_text(&entry),
-            "Empty trigger entry\nConstant lore content."
-        );
-    }
-
-    #[test]
-    fn resolve_embedding_connection_follows_dedicated_connection() {
-        let state = test_state("dedicated-embedding-connection");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "embeddingConnectionId": "embedding-connection"
-                }),
-            )
-            .expect("chat connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "embedding-connection",
-                    "name": "Embeddings",
-                    "provider": "custom",
-                    "model": "chat-model",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("embedding connection should insert");
-
-        let (id, connection) =
-            resolve_embedding_connection_for_id(&state, "chat-connection").unwrap();
-
-        assert_eq!(id, "embedding-connection");
-        assert_eq!(
-            embedding_model(&connection, None).unwrap(),
-            "text-embedding-3-small"
-        );
-    }
-
-    #[test]
-    fn resolve_embedding_connection_rejects_openai_chatgpt_without_dedicated_connection() {
-        let state = test_state("chatgpt-embedding-rejected");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chatgpt-connection",
-                    "name": "ChatGPT",
-                    "provider": "openai_chatgpt",
-                    "model": "gpt-5",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("chatgpt connection should insert");
-
-        let error = resolve_embedding_connection_for_id(&state, "chatgpt-connection")
-            .expect_err("chatgpt connection should not be used for embeddings");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-    }
-
-    #[test]
-    fn resolve_embedding_connection_rejects_openai_chatgpt_as_dedicated_connection() {
-        let state = test_state("chatgpt-dedicated-embedding-rejected");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "embeddingConnectionId": "chatgpt-connection"
-                }),
-            )
-            .expect("chat connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chatgpt-connection",
-                    "name": "ChatGPT",
-                    "provider": "openai_chatgpt",
-                    "model": "gpt-5",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("chatgpt connection should insert");
-
-        let error = resolve_embedding_connection_for_id(&state, "chat-connection")
-            .expect_err("chatgpt dedicated connection should not be used for embeddings");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-    }
-
-    #[test]
-    fn claude_subscription_embedding_connection_rejects_without_dedicated_connection() {
-        let state = test_state("claude-subscription-embedding-rejected");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "claude-subscription-connection",
-                    "name": "Claude Subscription",
-                    "provider": "claude_subscription",
-                    "model": "claude-sonnet-4-6",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("claude subscription connection should insert");
-
-        let error = resolve_embedding_connection_for_id(&state, "claude-subscription-connection")
-            .expect_err("claude subscription connection should not be used for embeddings");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-        assert!(error.message.contains("separate embedding"));
-    }
-
-    #[test]
-    fn claude_subscription_embedding_connection_rejects_as_dedicated_connection() {
-        let state = test_state("claude-subscription-dedicated-embedding-rejected");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "embeddingConnectionId": "claude-subscription-connection"
-                }),
-            )
-            .expect("chat connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "claude-subscription-connection",
-                    "name": "Claude Subscription",
-                    "provider": "claude_subscription",
-                    "model": "claude-sonnet-4-6",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("claude subscription connection should insert");
-
-        let error = resolve_embedding_connection_for_id(&state, "chat-connection").expect_err(
-            "claude subscription dedicated connection should not be used for embeddings",
-        );
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-        assert!(error.message.contains("separate embedding"));
-    }
-
-    #[test]
-    fn resolve_embedding_connection_rejects_legacy_local_sidecar_id() {
-        let state = test_state("legacy-sidecar-embedding-rejected");
-
-        let error = resolve_embedding_connection_for_id(&state, LEGACY_LOCAL_SIDECAR_CONNECTION_ID)
-            .expect_err("legacy sidecar should not be used for embeddings");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("retired in the refactor"));
-    }
-
-    #[test]
-    fn resolve_embedding_connection_rejects_legacy_local_sidecar_as_dedicated_connection() {
-        let state = test_state("legacy-sidecar-dedicated-embedding-rejected");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "embeddingConnectionId": LEGACY_LOCAL_SIDECAR_CONNECTION_ID
-                }),
-            )
-            .expect("chat connection should insert");
-
-        let error = resolve_embedding_connection_for_id(&state, "chat-connection")
-            .expect_err("legacy sidecar dedicated connection should not be used for embeddings");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("retired in the refactor"));
-    }
-
     #[tokio::test]
-    async fn embed_text_rejects_openai_chatgpt_before_provider_call() {
-        let connection = json!({
-            "provider": "openai_chatgpt",
-            "baseUrl": "https://api.example.com/v1",
-            "apiKey": "stale-key"
-        });
+    async fn embedding_http_client_blocks_private_and_metadata_urls() {
+        let _env_lock = super::super::shared::PROCESS_ENV_TEST_LOCK.lock().await;
+        std::env::remove_var(EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG);
 
-        let error = embed_text(&connection, "text-embedding-3-small", "hello")
-            .await
-            .expect_err("chatgpt embedding should be rejected");
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5:8080/v1/embeddings",
+            "http://internal.local/v1/embeddings",
+        ] {
+            let error = embedding_http_client(blocked)
+                .await
+                .expect_err("private/metadata URL must be blocked");
+            assert_eq!(error.code, "invalid_input");
+            assert!(error
+                .message
+                .contains(EMBEDDING_PROVIDER_LOCAL_URLS_ENABLED_FLAG));
+        }
 
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-    }
-
-    #[tokio::test]
-    async fn claude_subscription_embedding_text_rejects_before_provider_call() {
-        let connection = json!({
-            "provider": "claude_subscription",
-            "embeddingBaseUrl": "http://127.0.0.1:9/v1",
-            "apiKey": "unused"
-        });
-
-        let error = embed_text(&connection, "text-embedding-3-small", "hello")
-            .await
-            .expect_err("claude subscription embedding should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-        assert!(error.message.contains("separate embedding"));
-    }
-
-    #[test]
-    fn resolve_embedding_connection_allows_openai_chatgpt_with_dedicated_embedding_connection() {
-        let state = test_state("chatgpt-dedicated-embedding-allowed");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chatgpt-connection",
-                    "name": "ChatGPT",
-                    "provider": "openai_chatgpt",
-                    "model": "gpt-5",
-                    "embeddingConnectionId": "embedding-connection"
-                }),
-            )
-            .expect("chatgpt connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "embedding-connection",
-                    "name": "Embeddings",
-                    "provider": "custom",
-                    "model": "chat-model",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("embedding connection should insert");
-
-        let (id, connection) =
-            resolve_embedding_connection_for_id(&state, "chatgpt-connection").unwrap();
-
-        assert_eq!(id, "embedding-connection");
         assert_eq!(
-            embedding_model(&connection, None).unwrap(),
-            "text-embedding-3-small"
-        );
-    }
-
-    #[test]
-    fn resolve_default_embedding_connection_prefers_default_embedding_model() {
-        let state = test_state("default-embedding-connection");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "isDefault": true
-                }),
-            )
-            .expect("chat connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "embedding-connection",
-                    "name": "Embeddings",
-                    "provider": "custom",
-                    "model": "chat-model",
-                    "embeddingModel": "local-embedding"
-                }),
-            )
-            .expect("embedding connection should insert");
-
-        let (id, connection) = resolve_default_embedding_connection(&state).unwrap();
-
-        assert_eq!(id, "embedding-connection");
-        assert_eq!(
-            embedding_model(&connection, None).unwrap(),
-            "local-embedding"
-        );
-    }
-
-    #[test]
-    fn resolve_default_embedding_connection_skips_legacy_local_sidecar_candidate() {
-        let state = test_state("default-skips-legacy-sidecar");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": LEGACY_LOCAL_SIDECAR_CONNECTION_ID,
-                    "name": "Local Model (sidecar)",
-                    "provider": "custom",
-                    "model": "local-sidecar",
-                    "embeddingModel": "local-sidecar",
-                    "isDefault": true
-                }),
-            )
-            .expect("legacy sidecar connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "embedding-connection",
-                    "name": "Embeddings",
-                    "provider": "custom",
-                    "model": "chat-model",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("embedding connection should insert");
-
-        let (id, connection) = resolve_default_embedding_connection(&state).unwrap();
-
-        assert_eq!(id, "embedding-connection");
-        assert_eq!(
-            embedding_model(&connection, None).unwrap(),
-            "text-embedding-3-small"
+            embedding_base_url(
+                &json!({ "embeddingBaseUrl": "https://example.com/v1/?api_key=secret#frag" }),
+                DEFAULT_OPENAI_BASE_URL,
+            ),
+            "https://example.com/v1"
         );
     }
 
     #[tokio::test]
-    async fn resolve_default_embedding_connection_async_skips_invalid_default_target() {
-        let state = test_state("async-default-skips-invalid-target");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "embeddingConnectionId": "missing-embedding",
-                    "isDefault": true
-                }),
-            )
-            .expect("default chat connection should insert");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "embedding-connection",
-                    "name": "Embeddings",
-                    "provider": "custom",
-                    "model": "chat-model",
-                    "embeddingModel": "text-embedding-3-small"
-                }),
-            )
-            .expect("fallback embedding connection should insert");
-
-        let (id, connection) = resolve_default_embedding_connection_async(&state)
-            .await
-            .expect("valid fallback embedding connection should be selected");
-
-        assert_eq!(id, "embedding-connection");
-        assert_eq!(
-            embedding_model(&connection, None).unwrap(),
-            "text-embedding-3-small"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_default_embedding_connection_async_preserves_unsupported_provider_error() {
-        let state = test_state("async-default-unsupported-provider");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chatgpt-connection",
-                    "name": "ChatGPT",
-                    "provider": "openai_chatgpt",
-                    "model": "gpt-5",
-                    "embeddingModel": "text-embedding-3-small",
-                    "isDefault": true
-                }),
-            )
-            .expect("chatgpt connection should insert");
-
-        let error = resolve_default_embedding_connection_async(&state)
-            .await
-            .expect_err("unsupported provider should remain rejected when no fallback exists");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-    }
-
-    #[tokio::test]
-    async fn request_model_default_allows_supported_connection_without_embedding_model() {
-        let state = test_state("request-model-default-without-embedding-model");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
-                    "provider": "openai",
-                    "model": "gpt-4o",
-                    "isDefault": true
-                }),
-            )
-            .expect("default chat connection should insert");
-
-        let (id, connection) = resolve_default_embedding_connection_for_request_model_async(
-            &state,
-            Some("text-embedding-3-small"),
-        )
-        .await
-        .expect("explicit embedding model should allow a supported default connection");
-
-        assert_eq!(id, "chat-connection");
-        assert_eq!(
-            embedding_model(&connection, Some("text-embedding-3-small")).unwrap(),
-            "text-embedding-3-small"
-        );
-    }
-
-    #[tokio::test]
-    async fn request_model_default_embedding_connection_rejects_unsupported_default_provider() {
-        let state = test_state("request-model-unsupported-default-provider");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": "chatgpt-connection",
-                    "name": "ChatGPT",
-                    "provider": "openai_chatgpt",
-                    "model": "gpt-5",
-                    "isDefault": true
-                }),
-            )
-            .expect("chatgpt connection should insert");
-
-        let error = resolve_default_embedding_connection_for_request_model_async(
-            &state,
-            Some("text-embedding-3-small"),
-        )
-        .await
-        .expect_err("unsupported providers should remain rejected for explicit embedding models");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("does not support embeddings"));
-    }
-
-    #[test]
-    fn resolve_default_embedding_connection_rejects_only_legacy_local_sidecar() {
-        let state = test_state("default-only-legacy-sidecar");
-        state
-            .storage
-            .create(
-                "connections",
-                json!({
-                    "id": LEGACY_LOCAL_SIDECAR_CONNECTION_ID,
-                    "name": "Local Model (sidecar)",
-                    "provider": "custom",
-                    "model": "local-sidecar",
-                    "embeddingModel": "local-sidecar",
-                    "isDefault": true
-                }),
-            )
-            .expect("legacy sidecar connection should insert");
-
-        let error = resolve_default_embedding_connection(&state)
-            .expect_err("legacy sidecar should not be selected as default embedding connection");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("No embedding connection"));
-    }
-
-    #[tokio::test]
-    async fn vectorize_lorebook_no_vector_reports_all_entries_skipped() {
-        let state = test_state("no-vector");
-        let connection_id = create_connection(&state);
-        let lorebook_id = create_lorebook(&state, json!("true"));
-        create_entry(&state, &lorebook_id, json!(false), Value::Null);
-        create_entry(&state, &lorebook_id, json!(false), Value::Null);
-
-        let result = vectorize_lorebook(
-            &state,
-            &lorebook_id,
-            json!({ "connectionId": connection_id, "model": "text-embedding-3-small" }),
-        )
-        .await
-        .expect("no-vector lorebook should short-circuit before provider calls");
-
-        assert_eq!(result["total"], json!(0));
-        assert_eq!(result["vectorized"], json!(0));
-        assert_eq!(result["skipped"], json!(2));
-    }
-
-    #[tokio::test]
-    async fn vectorize_lorebook_total_counts_only_vectorizable_entries() {
-        let state = test_state("entry-exclusions");
-        let connection_id = create_connection(&state);
-        let lorebook_id = create_lorebook(&state, json!(false));
-        create_entry(&state, &lorebook_id, json!("true"), Value::Null);
-        create_entry(&state, &lorebook_id, json!("false"), json!([0.1, 0.2]));
-
-        let result = vectorize_lorebook(
-            &state,
-            &lorebook_id,
-            json!({ "connectionId": connection_id, "model": "text-embedding-3-small", "onlyMissing": true }),
-        )
-        .await
-        .expect("existing embeddings should avoid provider calls");
-
-        assert_eq!(result["total"], json!(1));
-        assert_eq!(result["vectorized"], json!(0));
-        assert_eq!(result["skipped"], json!(2));
-    }
-
-    #[tokio::test]
-    async fn vectorize_lorebook_does_not_start_sidecar_when_no_entries_need_embedding() {
-        let state = test_state("sidecar-no-pending-vectorization");
-        let lorebook_id = create_lorebook(&state, json!(false));
-        create_entry(&state, &lorebook_id, json!(false), json!([0.1, 0.2]));
-
-        let result = vectorize_lorebook(
-            &state,
-            &lorebook_id,
+    async fn embed_texts_supports_openai_ollama_google_vertex_and_redacts_errors() {
+        // OpenAI-compatible batched with out-of-order response
+        let (base_url, captured, handle) = spawn_mock_http_server(vec![(
+            200,
             json!({
-                "connectionId": sidecar::SIDECAR_CONNECTION_ID,
-                "model": "local-sidecar",
-                "onlyMissing": true
+                "data": [
+                    { "index": 1, "embedding": [0.2, 0.3] },
+                    { "index": 0, "embedding": [0.1, 0.4] }
+                ]
             }),
+        )])
+        .await;
+        let vectors = embed_texts(
+            &json!({
+                "provider": "openai",
+                "baseUrl": base_url,
+                "apiKey": "sk-test-openai"
+            }),
+            "text-embedding-3-small",
+            &["first", "second"],
         )
         .await
-        .expect("no pending entries should not start or validate the local sidecar");
+        .expect("openai batch should succeed");
+        handle.await.unwrap();
+        assert_eq!(vectors, vec![vec![0.1, 0.4], vec![0.2, 0.3]]);
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs[0].path, "/embeddings");
+            assert_eq!(
+                reqs[0].headers.get("authorization").map(String::as_str),
+                Some("Bearer sk-test-openai")
+            );
+        }
 
-        assert_eq!(result["model"], json!("local-sidecar"));
-        assert_eq!(result["total"], json!(1));
-        assert_eq!(result["vectorized"], json!(0));
-        assert_eq!(result["skipped"], json!(1));
-    }
+        // Ollama single-input
+        let (ollama_url, ollama_captured, ollama_handle) = spawn_mock_http_server(vec![
+            (200, json!({ "embedding": [1.0, 2.0] })),
+            (200, json!({ "embedding": [3.0, 4.0] })),
+        ])
+        .await;
+        let ollama_vectors = embed_texts(
+            &json!({ "provider": "ollama", "baseUrl": ollama_url }),
+            "nomic-embed-text",
+            &["a", "b"],
+        )
+        .await
+        .expect("ollama embed should succeed");
+        ollama_handle.await.unwrap();
+        assert_eq!(ollama_vectors, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(ollama_captured.lock().unwrap()[0].path, "/api/embeddings");
 
-    #[tokio::test]
-    async fn vectorize_lorebook_empty_entry_ids_do_not_start_sidecar() {
-        let state = test_state("sidecar-empty-entry-ids");
-        let lorebook_id = create_lorebook(&state, json!(false));
-        create_entry(&state, &lorebook_id, json!(false), Value::Null);
+        // Google & Google Vertex
+        let (google_url, google_captured, google_handle) = spawn_mock_http_server(vec![
+            (200, json!({ "embedding": { "values": [0.5, 0.6] } })),
+            (200, json!({ "embedding": { "values": [0.7, 0.8] } })),
+        ])
+        .await;
+        let g_vec = embed_text(
+            &json!({
+                "provider": "google",
+                "baseUrl": google_url,
+                "apiKey": "goog-key-123"
+            }),
+            "text-embedding-004",
+            "hello",
+        )
+        .await
+        .expect("google embed should succeed");
+        assert_eq!(g_vec, vec![0.5, 0.6]);
 
-        let result = vectorize_lorebook(
-            &state,
-            &lorebook_id,
+        let v_vec = embed_text(
+            &json!({
+                "provider": "google_vertex",
+                "baseUrl": format!("{google_url}/v1/projects/p/locations/us/publishers/google/models"),
+                "apiKey": "vertex-api-key"
+            }),
+            "text-embedding-005",
+            "hello",
+        )
+        .await
+        .expect("google_vertex embed should succeed");
+        google_handle.await.unwrap();
+        assert_eq!(v_vec, vec![0.7, 0.8]);
+        {
+            let g_reqs = google_captured.lock().unwrap();
+            assert_eq!(
+                g_reqs[0].path,
+                "/v1beta/models/text-embedding-004:embedContent"
+            );
+            assert_eq!(
+                g_reqs[0].headers.get("x-goog-api-key").map(String::as_str),
+                Some("goog-key-123")
+            );
+            assert_eq!(
+                g_reqs[1].path,
+                "/v1/projects/p/locations/us/publishers/google/models/text-embedding-005:embedContent"
+            );
+        }
+
+        // Non-2xx error redacts sensitive fields in details
+        let (err_url, _, err_handle) = spawn_mock_http_server(vec![(
+            401,
             json!({
-                "connectionId": sidecar::SIDECAR_CONNECTION_ID,
-                "model": "local-sidecar",
-                "entryIds": []
+                "error": {
+                    "message": "Invalid key",
+                    "apiKey": "sk-super-secret-value"
+                }
             }),
+        )])
+        .await;
+        let err = embed_texts(
+            &json!({ "provider": "openai", "baseUrl": err_url, "apiKey": "sk-super-secret-value" }),
+            "text-embedding-3-small",
+            &["hello"],
         )
         .await
-        .expect("empty entryIds should be a no-op before sidecar resolution");
-
-        assert_eq!(result["model"], json!("local-sidecar"));
-        assert_eq!(result["total"], json!(0));
-        assert_eq!(result["vectorized"], json!(0));
-        assert_eq!(result["skipped"], json!(0));
+        .expect_err("401 should fail");
+        err_handle.await.unwrap();
+        assert_eq!(err.code, "embedding_provider_error");
+        assert!(err.message.contains("401"));
+        assert!(!json!(err.details)
+            .to_string()
+            .contains("sk-super-secret-value"));
     }
 
     #[tokio::test]
-    async fn vectorize_lorebook_can_target_entry_ids_with_default_connection() {
-        let state = test_state("targeted-default-connection");
-        create_connection(&state);
-        let lorebook_id = create_lorebook(&state, json!(false));
+    async fn vectorize_lorebook_handles_exclusions_early_return_and_patching() {
+        let state = test_state("vectorize-lorebook");
+        state
+            .storage
+            .create(
+                "lorebooks",
+                json!({
+                    "id": "lb-excluded",
+                    "name": "Excluded Book",
+                    "excludeFromVectorization": "true"
+                }),
+            )
+            .unwrap();
+        state
+            .storage
+            .create(
+                "lorebook-entries",
+                json!({ "id": "e-ex", "lorebookId": "lb-excluded", "content": "Ignored" }),
+            )
+            .unwrap();
+
+        // Excluded lorebook returns immediately without any connection configured
+        let excluded_result = vectorize_lorebook(&state, "lb-excluded", json!({}))
+            .await
+            .expect("excluded lorebook should succeed without connection");
+        assert_eq!(excluded_result["total"], json!(0));
+        assert_eq!(excluded_result["vectorized"], json!(0));
+        assert_eq!(excluded_result["skipped"], json!(1));
+
+        // Active lorebook with mixed entries
+        state
+            .storage
+            .create("lorebooks", json!({ "id": "lb-1", "name": "World Lore" }))
+            .unwrap();
         state
             .storage
             .create(
                 "lorebook-entries",
                 json!({
-                    "id": "target-entry",
-                    "lorebookId": lorebook_id,
-                    "name": "Already vectorized target",
-                    "keys": ["target"],
-                    "content": "This should be counted and skipped.",
-                    "embedding": [0.1, 0.2]
+                    "id": "e-1",
+                    "lorebookId": "lb-1",
+                    "name": "Citadel",
+                    "keys": ["citadel"],
+                    "secondaryKeys": ["fortress", "keep"],
+                    "secondary_keys": ["keep", "tower"],
+                    "keysecondary": "tower, spire",
+                    "description": "High walls",
+                    "content": "Built on granite"
                 }),
             )
-            .expect("target entry should be stored");
+            .unwrap();
         state
             .storage
             .create(
                 "lorebook-entries",
                 json!({
-                    "id": "untouched-entry",
-                    "lorebookId": lorebook_id,
-                    "name": "Missing embedding outside target set",
-                    "keys": ["outside"],
-                    "content": "This would call the provider if not filtered.",
-                    "embedding": null
+                    "id": "e-existing",
+                    "lorebookId": "lb-1",
+                    "content": "Already embedded",
+                    "embedding": [0.9, 0.1]
                 }),
             )
-            .expect("untouched entry should be stored");
+            .unwrap();
+        state
+            .storage
+            .create(
+                "lorebook-entries",
+                json!({
+                    "id": "e-skip",
+                    "lorebookId": "lb-1",
+                    "content": "Excluded entry",
+                    "excludeFromVectorization": "true"
+                }),
+            )
+            .unwrap();
+        state
+            .storage
+            .create(
+                "lorebook-entries",
+                json!({
+                    "id": "e-blank",
+                    "lorebookId": "lb-1",
+                    "content": "   "
+                }),
+            )
+            .unwrap();
 
-        let result = vectorize_lorebook(
+        // When filtering only already-embedded entry with onlyMissing=true, returns early with no connection!
+        let early = vectorize_lorebook(
             &state,
-            &lorebook_id,
-            json!({
-                "onlyMissing": true,
-                "entryIds": ["target-entry"]
-            }),
+            "lb-1",
+            json!({ "entryIds": ["e-existing"], "onlyMissing": true }),
         )
         .await
-        .expect("targeted vectorization should use the configured default connection");
+        .expect("early return should not require connection");
+        assert_eq!(early["total"], json!(1));
+        assert_eq!(early["vectorized"], json!(0));
+        assert_eq!(early["skipped"], json!(1));
 
-        assert_eq!(result["total"], json!(1));
-        assert_eq!(result["vectorized"], json!(0));
-        assert_eq!(result["skipped"], json!(1));
-    }
-
-    #[tokio::test]
-    async fn vectorize_lorebook_default_connection_requires_embedding_model() {
-        let state = test_state("default-connection-without-embedding-model");
+        // Now configure mock embedding connection and run full vectorization
+        let (mock_url, captured, handle) = spawn_mock_http_server(vec![(
+            200,
+            json!({ "data": [{ "index": 0, "embedding": [0.25, 0.75] }] }),
+        )])
+        .await;
         state
             .storage
             .create(
                 "connections",
                 json!({
-                    "id": "chat-connection",
-                    "name": "Chat",
+                    "id": "conn-vec",
                     "provider": "openai",
-                    "model": "gpt-4o",
-                    "isDefault": true
+                    "baseUrl": mock_url,
+                    "isDefault": true,
+                    "embeddingModel": "text-embedding-3-small"
                 }),
             )
-            .expect("chat connection should be stored");
-        let lorebook_id = create_lorebook(&state, json!(false));
-        create_entry(&state, &lorebook_id, json!(false), Value::Null);
-
-        let error = vectorize_lorebook(
-            &state,
-            &lorebook_id,
-            json!({
-                "onlyMissing": true
-            }),
-        )
-        .await
-        .expect_err("auto/default vectorization should require an embedding model");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("embedding model is configured"));
-    }
-    #[test]
-    fn duplicate_prompt_preset_remaps_tree_relationships_atomically() {
-        let state = test_state("duplicate-tree");
-        state
-            .storage
-            .replace_all(
-                "prompts",
-                vec![json!({
-                    "id": "preset-source",
-                    "name": "Source",
-                    "groupOrder": ["group-root", "group-child"],
-                    "sectionOrder": ["section-1"],
-                    "variableOrder": ["variable-1"]
-                })],
-            )
-            .unwrap();
-        state.storage.replace_all("prompt-groups", vec![
-            json!({ "id": "group-root", "presetId": "preset-source", "name": "Root", "parentGroupId": null }),
-            json!({ "id": "group-child", "presetId": "preset-source", "name": "Child", "parentGroupId": "group-root" })
-        ]).unwrap();
-        state
-            .storage
-            .replace_all(
-                "prompt-sections",
-                vec![json!({
-                    "id": "section-1",
-                    "presetId": "preset-source",
-                    "name": "Section",
-                    "content": "Content",
-                    "groupId": "group-child"
-                })],
-            )
-            .unwrap();
-        state
-            .storage
-            .replace_all(
-                "prompt-variables",
-                vec![json!({
-                    "id": "variable-1",
-                    "presetId": "preset-source",
-                    "name": "Variable"
-                })],
-            )
             .unwrap();
 
-        let duplicated = duplicate_prompt_preset(&state, "preset-source").unwrap();
-        let duplicate_id = value_id(&duplicated, "duplicated preset").unwrap();
-        let bundle = prompt_preset_bundle(&state, &duplicate_id).unwrap();
-        let groups = bundle["groups"].as_array().unwrap();
-        let root = groups.iter().find(|row| row["name"] == "Root").unwrap();
-        let child = groups.iter().find(|row| row["name"] == "Child").unwrap();
-        let section = &bundle["sections"].as_array().unwrap()[0];
-        let variable = &bundle["choiceBlocks"].as_array().unwrap()[0];
+        let result = vectorize_lorebook(&state, "lb-1", json!({}))
+            .await
+            .expect("vectorization should succeed");
+        handle.await.unwrap();
 
-        assert_ne!(duplicate_id, "preset-source");
-        assert_eq!(child["parentGroupId"], root["id"]);
-        assert_eq!(section["groupId"], child["id"]);
-        assert_eq!(section["presetId"], duplicate_id);
-        assert_eq!(variable["presetId"], duplicate_id);
-        assert_eq!(duplicated["groupOrder"], json!([root["id"], child["id"]]));
-        assert_eq!(duplicated["sectionOrder"], json!([section["id"]]));
-        assert_eq!(duplicated["variableOrder"], json!([variable["id"]]));
+        assert_eq!(result["success"], json!(true));
+        assert_eq!(result["lorebookId"], json!("lb-1"));
+        assert_eq!(result["model"], json!("text-embedding-3-small"));
+        assert_eq!(result["total"], json!(3));
+        assert_eq!(result["vectorized"], json!(1));
+        assert_eq!(result["skipped"], json!(3));
+
+        let sent_body: Value = serde_json::from_str(&captured.lock().unwrap()[0].body).unwrap();
+        assert_eq!(
+            sent_body["input"],
+            json!(["Citadel\ncitadel, fortress, keep, tower, spire\nHigh walls\nBuilt on granite"])
+        );
+
+        let patched = state
+            .storage
+            .get("lorebook-entries", "e-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(patched["embedding"], json!([0.25, 0.75]));
+        assert_eq!(patched["embeddingModel"], json!("text-embedding-3-small"));
+        assert_eq!(patched["embeddingConnectionId"], json!("conn-vec"));
+        assert!(patched["embeddingUpdatedAt"].as_str().is_some());
     }
 }
