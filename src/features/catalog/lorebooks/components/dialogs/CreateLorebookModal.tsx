@@ -1,21 +1,15 @@
-// ──────────────────────────────────────────────
-// Modal: Create Lorebook
-// ──────────────────────────────────────────────
-import { useEffect, useState } from "react";
-import { Modal } from "../../../../../shared/components/ui/Modal";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../../shared/hooks/use-mutation";
-import { createLorebookSchema } from "../../../../../engine/contracts/schemas/lorebook.schema";
-import type { LorebookCategory, LorebookScope } from "../../../../../engine/contracts/types/lorebook";
-import { storageApi } from "../../../../../shared/api/storage-api";
-import { Loader2, BookOpen, AlertCircle } from "lucide-react";
-import { LOREBOOK_CATEGORY_OPTIONS } from "../../lib/lorebook-category-options";
+import { AlertCircle, Loader2 } from "lucide-react";
 
-type CreateLorebookForm = {
-  name: string;
-  description: string;
-  category: LorebookCategory;
-};
+import { createLorebookSchema } from "../../../../../engine/contracts/schemas/lorebook.schema";
+import type { Lorebook, LorebookCategory, LorebookScope } from "../../../../../engine/contracts/types/lorebook";
+import { storageApi } from "../../../../../shared/api/storage-api";
+import { Modal } from "../../../../../shared/components/ui/Modal";
+import { useMutation } from "../../../../../shared/hooks/use-mutation";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { LOREBOOK_CATEGORY_OPTIONS } from "../../lib/lorebook-category-options";
+import { lorebookKeys } from "../../query-keys";
 
 export type CreateLorebookModalDefaults = {
   defaultCategory?: LorebookCategory;
@@ -24,130 +18,156 @@ export type CreateLorebookModalDefaults = {
   defaultScope?: LorebookScope | null;
 };
 
-interface Props extends CreateLorebookModalDefaults {
+interface CreateLorebookModalProps extends CreateLorebookModalDefaults {
   open: boolean;
   onClose: () => void;
 }
 
-function createInitialForm(defaultCategory: LorebookCategory): CreateLorebookForm {
-  return { name: "", description: "", category: defaultCategory };
+interface CreateLorebookFormState {
+  name: string;
+  description: string;
+  category: LorebookCategory;
 }
 
 export function CreateLorebookModal({
   open,
   onClose,
-  defaultCategory = "uncategorized",
+  defaultCategory = "world",
   characterId = null,
   personaId = null,
   defaultScope = null,
-}: Props) {
-  const qc = useQueryClient();
-  const [form, setForm] = useState<CreateLorebookForm>(() => createInitialForm(defaultCategory));
+}: CreateLorebookModalProps) {
+  const queryClient = useQueryClient();
+  const nameId = useId();
+  const descriptionId = useId();
+  const categoryId = useId();
+
+  const [form, setForm] = useState<CreateLorebookFormState>({
+    name: "",
+    description: "",
+    category: defaultCategory,
+  });
 
   useEffect(() => {
     if (!open) return;
-    setForm((current) => ({ ...current, category: defaultCategory }));
-  }, [defaultCategory, open]);
+    setForm((prev) => ({ ...prev, category: defaultCategory }));
+  }, [open, defaultCategory]);
 
-  const createLorebook = useMutation({
-    mutationFn: (data: CreateLorebookForm) =>
-      storageApi.create(
+  const createMutation = useMutation({
+    mutationFn: (data: CreateLorebookFormState) =>
+      storageApi.create<Lorebook>(
         "lorebooks",
         createLorebookSchema.parse({
-          ...data,
+          name: data.name.trim(),
+          description: data.description.trim(),
+          category: data.category,
           ...(characterId ? { characterIds: [characterId] } : {}),
           ...(personaId ? { personaIds: [personaId] } : {}),
           ...(defaultScope ? { scope: defaultScope } : {}),
         }),
       ),
+    meta: { handlesOwnErrors: true },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["lorebooks"] });
+      void queryClient.invalidateQueries({ queryKey: lorebookKeys.all });
+      setForm({ name: "", description: "", category: defaultCategory });
       onClose();
-      setForm(createInitialForm(defaultCategory));
     },
   });
 
+  const handleClose = () => {
+    createMutation.reset();
+    onClose();
+  };
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!form.name.trim() || createMutation.isPending) return;
+    createMutation.mutate(form);
+  };
+
+  const errorMessage = createMutation.error
+    ? toUserMessage(createMutation.error, { fallback: "Couldn't create lorebook. Try again." })
+    : null;
+
   return (
-    <Modal open={open} onClose={onClose} title="Create Lorebook">
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 shadow-lg shadow-amber-400/20">
-            <BookOpen size="1.375rem" className="text-white" />
-          </div>
-          <div className="flex-1">
-            <p className="text-xs text-[var(--muted-foreground)]">
-              Lorebooks inject contextual world-building information into prompts based on keyword triggers.
-            </p>
-          </div>
+    <Modal open={open} onClose={handleClose} title="Create Lorebook">
+      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={nameId} className="text-xs font-medium text-[var(--foreground)]">
+            Name <span className="text-red-400">*</span>
+          </label>
+          <input
+            id={nameId}
+            type="text"
+            autoFocus
+            required
+            value={form.name}
+            onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
+            placeholder="e.g. Shattered Coast Atlas"
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+          />
         </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Name *</span>
-          <input
-            value={form.name}
-            onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-            autoFocus
-            placeholder="My World Lore..."
-            className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
-          />
-        </label>
-
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Description</span>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={descriptionId} className="text-xs font-medium text-[var(--foreground)]">
+            Description
+          </label>
           <textarea
-            value={form.description}
-            onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
-            placeholder="Brief description of this lorebook..."
+            id={descriptionId}
             rows={3}
-            className="resize-none rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm leading-relaxed outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
+            value={form.description}
+            onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))}
+            placeholder="What world, faction, or character details does this lorebook hold?"
+            className="w-full resize-none rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
-        </label>
+        </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Category</span>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={categoryId} className="text-xs font-medium text-[var(--foreground)]">
+            Category
+          </label>
           <select
+            id={categoryId}
             value={form.category}
-            onChange={(e) => setForm((f) => ({ ...f, category: e.target.value as LorebookCategory }))}
-            className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
+            onChange={(event) => setForm((prev) => ({ ...prev, category: event.target.value as LorebookCategory }))}
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           >
-            {LOREBOOK_CATEGORY_OPTIONS.map((category) => (
-              <option key={category.value} value={category.value}>
-                {category.label}
+            {LOREBOOK_CATEGORY_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
               </option>
             ))}
           </select>
-        </label>
+        </div>
 
-        {createLorebook.isError && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--destructive)]/10 p-2.5 text-xs text-[var(--destructive)]">
-            <AlertCircle size="0.75rem" className="shrink-0" />
-            {createLorebook.error instanceof Error ? createLorebook.error.message : "Failed to create lorebook"}
+        {errorMessage && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400"
+          >
+            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>{errorMessage}</span>
           </div>
         )}
 
-        <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
+        <div className="flex items-center justify-end gap-2 pt-1">
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+            onClick={handleClose}
+            className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
           >
             Cancel
           </button>
           <button
-            type="button"
-            onClick={() => createLorebook.mutate(form)}
-            disabled={!form.name.trim() || createLorebook.isPending}
-            className="flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-all hover:opacity-90 disabled:opacity-50"
+            type="submit"
+            disabled={!form.name.trim() || createMutation.isPending}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {createLorebook.isPending ? (
-              <Loader2 size="0.75rem" className="animate-spin" />
-            ) : (
-              <BookOpen size="0.75rem" />
-            )}
-            Create Lorebook
+            {createMutation.isPending && <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />}
+            <span>Create Lorebook</span>
           </button>
         </div>
-      </div>
+      </form>
     </Modal>
   );
 }

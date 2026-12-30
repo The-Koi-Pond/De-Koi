@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, BookOpen, Loader2 } from "lucide-react";
+import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { AlertCircle, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+
 import { Modal } from "../../../../../shared/components/ui/Modal";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import {
   buildSaveMomentLoreDraft,
   type SaveMomentLoreDraftSource,
 } from "../../../../../shared/lib/save-moment-lore-draft";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
 import { useCreateLorebookEntry, useLorebooks } from "../../hooks/use-lorebooks";
-import type { Lorebook } from "../../../../../engine/contracts/types/lorebook";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
 
 export interface SaveMomentLoreDraftModalProps {
   open: boolean;
@@ -17,165 +17,204 @@ export interface SaveMomentLoreDraftModalProps {
   source?: SaveMomentLoreDraftSource | null;
 }
 
-function parseKeys(value: string): string[] {
-  return Array.from(
-    new Set(
-      value
-        .split(",")
-        .map((key) => key.trim())
-        .filter(Boolean),
-    ),
-  );
+function parseCommaSeparatedKeys(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
 }
 
 export function SaveMomentLoreDraftModal({ open, onClose, source }: SaveMomentLoreDraftModalProps) {
-  const { data: rawLorebooks = [], isLoading } = useLorebooks();
+  const lorebooksQuery = useLorebooks();
   const createEntry = useCreateLorebookEntry();
   const openLorebookEntryDetail = useUIStore((state) => state.openLorebookEntryDetail);
-  const lorebooks = rawLorebooks as Lorebook[];
+
+  const lorebookSelectId = useId();
+  const nameId = useId();
+  const descriptionId = useId();
+  const keysId = useId();
+  const contentId = useId();
+
+  const lorebooks = useMemo(() => lorebooksQuery.data ?? [], [lorebooksQuery.data]);
   const draft = useMemo(() => (source ? buildSaveMomentLoreDraft(source) : null), [source]);
+
   const [targetLorebookId, setTargetLorebookId] = useState("");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [keysInput, setKeysInput] = useState("");
   const [content, setContent] = useState("");
-  const [keys, setKeys] = useState("");
-
-  useEffect(() => {
-    if (!open || !draft) return;
-    setName(draft.name);
-    setDescription(draft.description);
-    setContent(draft.content);
-    setKeys(draft.keys.join(", "));
-  }, [draft, open]);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setTargetLorebookId((current) => current || lorebooks[0]?.id || "");
-  }, [lorebooks, open]);
+    setName(draft?.name ?? "");
+    setDescription(draft?.description ?? "");
+    setKeysInput(draft?.keys.join(", ") ?? "");
+    setContent(draft?.content ?? "");
+    setError(null);
+  }, [open, draft]);
 
-  const canCreate = !!draft && !!targetLorebookId && !!name.trim() && !!content.trim() && !createEntry.isPending;
+  const effectiveTargetLorebookId = lorebooks.some((lb) => lb.id === targetLorebookId)
+    ? targetLorebookId
+    : (lorebooks[0]?.id ?? "");
 
-  const handleCreate = async () => {
-    if (!draft || !canCreate) return;
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (createEntry.isPending) return;
+    if (!effectiveTargetLorebookId) {
+      setError("Create a lorebook before saving a lore draft.");
+      return;
+    }
+    if (!name.trim()) {
+      setError("Enter a name for this lore draft.");
+      return;
+    }
+
+    setError(null);
     try {
-      const entry = await createEntry.mutateAsync({
-        lorebookId: targetLorebookId,
+      const created = await createEntry.mutateAsync({
+        lorebookId: effectiveTargetLorebookId,
         name: name.trim(),
         description: description.trim(),
         content: content.trim(),
-        keys: parseKeys(keys),
+        keys: parseCommaSeparatedKeys(keysInput),
         enabled: false,
-        sourceChatId: draft.sourceChatId,
-        sourceMessageId: draft.sourceMessageId,
+        sourceChatId: draft?.sourceChatId ?? null,
+        sourceMessageId: draft?.sourceMessageId ?? null,
       });
-      const entryId = entry && typeof entry === "object" && "id" in entry ? String(entry.id) : null;
-      onClose();
-      if (entryId) openLorebookEntryDetail(targetLorebookId, entryId);
+
       toast.success("Lore draft created");
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't create lore draft. Try again." }));
+      onClose();
+      if (created?.id) {
+        openLorebookEntryDetail(effectiveTargetLorebookId, created.id);
+      }
+    } catch (err) {
+      setError(toUserMessage(err, { fallback: "Couldn't create lore draft. Try again." }));
     }
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="Draft Lore Entry" width="max-w-2xl">
-      <div className="flex flex-col gap-3">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/25">
-            <BookOpen size="1.125rem" />
-          </div>
-          <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
-            Create a disabled lorebook entry draft from this message. Review and enable it in the lorebook editor when
-            it is ready for prompts.
-          </p>
-        </div>
+    <Modal open={open} onClose={onClose} title="Save Moment as Lore Draft" width="max-w-lg">
+      <form onSubmit={(event) => void handleSubmit(event)} className="flex flex-col gap-3.5">
+        <p className="text-xs text-[var(--muted-foreground)]">
+          Creates a disabled draft entry so you can refine its keywords and details before enabling it.
+        </p>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Target lorebook</span>
-          <select
-            value={targetLorebookId}
-            onChange={(event) => setTargetLorebookId(event.target.value)}
-            disabled={isLoading || lorebooks.length === 0}
-            className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm outline-none ring-1 ring-[var(--border)] transition-shadow focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-60"
-          >
-            {lorebooks.length === 0 ? (
-              <option value="">No lorebooks available</option>
-            ) : (
-              lorebooks.map((lorebook) => (
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={lorebookSelectId} className="text-xs font-medium text-[var(--foreground)]">
+            Lorebook
+          </label>
+          {lorebooks.length === 0 && !lorebooksQuery.isLoading ? (
+            <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              No lorebooks available yet. Create a lorebook first to save this draft.
+            </p>
+          ) : (
+            <select
+              id={lorebookSelectId}
+              value={effectiveTargetLorebookId}
+              onChange={(event) => setTargetLorebookId(event.target.value)}
+              disabled={lorebooks.length === 0}
+              className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            >
+              {lorebooks.map((lorebook) => (
                 <option key={lorebook.id} value={lorebook.id}>
                   {lorebook.name}
                 </option>
-              ))
-            )}
-          </select>
-        </label>
+              ))}
+            </select>
+          )}
+        </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Entry name</span>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={nameId} className="text-xs font-medium text-[var(--foreground)]">
+            Entry Name
+          </label>
           <input
+            id={nameId}
+            type="text"
+            required
             value={name}
             onChange={(event) => setName(event.target.value)}
-            autoFocus
-            className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm outline-none ring-1 ring-[var(--border)] transition-shadow focus:ring-2 focus:ring-[var(--ring)]"
+            placeholder="Entry title"
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
-        </label>
+        </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Description</span>
-          <textarea
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={descriptionId} className="text-xs font-medium text-[var(--foreground)]">
+            Description
+          </label>
+          <input
+            id={descriptionId}
+            type="text"
             value={description}
             onChange={(event) => setDescription(event.target.value)}
-            rows={2}
-            className="resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm leading-relaxed outline-none ring-1 ring-[var(--border)] transition-shadow focus:ring-2 focus:ring-[var(--ring)]"
+            placeholder="Short note about where this came from"
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
-        </label>
+        </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Primary keys</span>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={keysId} className="text-xs font-medium text-[var(--foreground)]">
+            Keywords (comma-separated)
+          </label>
           <input
-            value={keys}
-            onChange={(event) => setKeys(event.target.value)}
-            placeholder="Comma-separated trigger words"
-            className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm outline-none ring-1 ring-[var(--border)] transition-shadow focus:ring-2 focus:ring-[var(--ring)]"
+            id={keysId}
+            type="text"
+            value={keysInput}
+            onChange={(event) => setKeysInput(event.target.value)}
+            placeholder="e.g. lantern, harbor, old pact"
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
-        </label>
+        </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-[var(--muted-foreground)]">Content</span>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={contentId} className="text-xs font-medium text-[var(--foreground)]">
+            Content
+          </label>
           <textarea
+            id={contentId}
+            rows={5}
             value={content}
             onChange={(event) => setContent(event.target.value)}
-            rows={7}
-            className="resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 text-sm leading-relaxed outline-none ring-1 ring-[var(--border)] transition-shadow focus:ring-2 focus:ring-[var(--ring)]"
+            placeholder="Lore content…"
+            className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs leading-relaxed text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
-        </label>
+        </div>
 
-        {createEntry.isError && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--destructive)]/10 p-2.5 text-xs text-[var(--destructive)]">
-            <AlertCircle size="0.75rem" className="shrink-0" />
-            {createEntry.error instanceof Error ? createEntry.error.message : "Failed to create lore draft"}
+        {error && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400"
+          >
+            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
           </div>
         )}
 
-        <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
+        <div className="flex items-center justify-end gap-2 pt-1">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+            className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
           >
             Cancel
           </button>
           <button
-            type="button"
-            onClick={() => void handleCreate()}
-            disabled={!canCreate}
-            className="flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-all hover:opacity-90 disabled:opacity-50"
+            type="submit"
+            disabled={!effectiveTargetLorebookId || !name.trim() || createEntry.isPending}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {createEntry.isPending ? <Loader2 size="0.75rem" className="animate-spin" /> : <BookOpen size="0.75rem" />}
-            Create Draft
+            {createEntry.isPending && <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />}
+            <span>Save Draft</span>
           </button>
         </div>
-      </div>
+      </form>
     </Modal>
   );
 }

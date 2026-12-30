@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Loader2, Wand2 } from "lucide-react";
-import type { Lorebook } from "../../../../../../engine/contracts/types/lorebook";
+import { Loader2, Sparkles } from "lucide-react";
+
 import { generateLorebookMaker } from "../../../../../../engine/generation/makers";
 import { llmApi } from "../../../../../../shared/api/llm-api";
 import { storageApi } from "../../../../../../shared/api/storage-api";
@@ -10,9 +10,8 @@ import { Modal } from "../../../../../../shared/components/ui/Modal";
 import { filterLanguageGenerationConnections } from "../../../../../../shared/lib/connection-filters";
 import { toUserMessage } from "../../../../../../shared/lib/error-message";
 import { useUIStore } from "../../../../../../shared/stores/ui.store";
-import { useConnections, type ConnectionSummary } from "../../../../connections";
+import { useConnections } from "../../../../connections";
 import { lorebookKeys, useCreateLorebook, useLorebooks } from "../../../hooks/use-lorebooks";
-import { LorebookMakerPreview } from "./LorebookMakerPreview";
 import {
   buildValidatedLorebookEntry,
   clampEntryCount,
@@ -25,97 +24,100 @@ import {
   type BatchProgress,
   type GeneratedLorebookPayload,
 } from "./lorebook-maker-helpers";
-
-const EMPTY_LOREBOOKS: Lorebook[] = [];
-
-function isAbortError(error: unknown): boolean {
-  return (
-    (error instanceof Error || (typeof error === "object" && error !== null)) &&
-    (error as { name?: unknown }).name === "AbortError"
-  );
-}
+import { LorebookMakerPreview } from "./LorebookMakerPreview";
 
 interface LorebookMakerModalProps {
   open: boolean;
   onClose: () => void;
 }
 
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
 export function LorebookMakerModal({ open, onClose }: LorebookMakerModalProps) {
-  const qc = useQueryClient();
-  const openLorebookDetail = useUIStore((s) => s.openLorebookDetail);
-  const enableStreaming = useUIStore((s) => s.enableStreaming);
-
+  const queryClient = useQueryClient();
   const { data: connectionsData } = useConnections();
-  const connections = useMemo(
-    () => filterLanguageGenerationConnections(connectionsData) as ConnectionSummary[],
-    [connectionsData],
-  );
   const { data: lorebooksData } = useLorebooks();
-  const lorebooks = lorebooksData ?? EMPTY_LOREBOOKS;
   const createLorebook = useCreateLorebook();
+  const openLorebookDetail = useUIStore((state) => state.openLorebookDetail);
+  const enableStreaming = useUIStore((state) => state.enableStreaming);
 
+  const connectionSelectId = useId();
+  const targetSelectId = useId();
+  const entriesInputId = useId();
+  const promptInputId = useId();
+
+  const connections = useMemo(() => filterLanguageGenerationConnections(connectionsData), [connectionsData]);
+  const lorebooks = useMemo(() => lorebooksData ?? [], [lorebooksData]);
+
+  const [connectionId, setConnectionId] = useState("");
+  const [targetLorebookId, setTargetLorebookId] = useState<string>(NEW_LOREBOOK_TARGET);
+  const [entryCount, setEntryCount] = useState<number>(DEFAULT_ENTRY_COUNT);
   const [prompt, setPrompt] = useState("");
-  const [selectedConnectionId, setSelectedConnectionId] = useState("");
-  const [targetLorebookId, setTargetLorebookId] = useState(NEW_LOREBOOK_TARGET);
-  const [entryCount, setEntryCount] = useState(DEFAULT_ENTRY_COUNT);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
-  const [generated, setGenerated] = useState<GeneratedLorebookPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [generated, setGenerated] = useState<GeneratedLorebookPayload | null>(null);
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
 
-  const connectionSelectId = useId();
-  const targetLorebookSelectId = useId();
-  const entryCountInputId = useId();
-  const promptInputId = useId();
-
-  const effectiveConnectionId =
-    selectedConnectionId && connections.some((c) => c.id === selectedConnectionId)
-      ? selectedConnectionId
-      : (connections[0]?.id ?? "");
-
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    return () => {
       abortRef.current?.abort();
       abortRef.current = null;
-    },
-    [],
-  );
+    };
+  }, []);
+
+  const effectiveConnectionId = connections.some((conn) => conn.id === connectionId)
+    ? connectionId
+    : (connections[0]?.id ?? "");
+
+  const resetLocalState = () => {
+    setPrompt("");
+    setStreamText("");
+    setBatchProgress(null);
+    setError(null);
+    setGenerated(null);
+    setSaved(false);
+    setTargetLorebookId(NEW_LOREBOOK_TARGET);
+    setEntryCount(DEFAULT_ENTRY_COUNT);
+  };
 
   const handleClose = () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setBatchProgress(null);
     onClose();
   };
 
   const handleGenerate = async () => {
-    if (!prompt.trim() || !effectiveConnectionId) return;
+    if (streaming || saving || !prompt.trim() || !effectiveConnectionId) return;
 
-    setStreaming(true);
-    setStreamText("");
-    setGenerated(null);
-    setError(null);
-    setSaved(false);
-    setBatchProgress(null);
-
+    abortRef.current?.abort();
     const abort = new AbortController();
     abortRef.current = abort;
 
+    setStreaming(true);
+    setStreamText("");
+    setBatchProgress(null);
+    setError(null);
+    setGenerated(null);
+    setSaved(false);
+
     let fullText = "";
     let parsedPayload: GeneratedLorebookPayload | null = null;
-    let streamError: string | null = null;
+    let streamError = false;
 
     try {
-      const stream = generateLorebookMaker(
+      const events = generateLorebookMaker(
         { llm: llmApi, storage: storageApi },
         {
-          prompt,
+          prompt: prompt.trim(),
           connectionId: effectiveConnectionId,
           entryCount,
           streaming: enableStreaming,
@@ -124,7 +126,9 @@ export function LorebookMakerModal({ open, onClose }: LorebookMakerModalProps) {
         abort.signal,
       );
 
-      for await (const event of stream) {
+      for await (const event of events) {
+        if (abort.signal.aborted) break;
+
         switch (event.type) {
           case "token":
             fullText += event.data;
@@ -153,204 +157,185 @@ export function LorebookMakerModal({ open, onClose }: LorebookMakerModalProps) {
             break;
           case "saved":
             setSaved(true);
-            void qc.invalidateQueries({ queryKey: lorebookKeys.all });
+            void queryClient.invalidateQueries({ queryKey: lorebookKeys.all });
             break;
           case "done":
             parsedPayload = parseGeneratedLorebookPayload(event.data, fullText);
             break;
           case "error":
-            streamError = event.data;
-            setError(event.data);
+            streamError = true;
+            setError(event.data || "Generation failed.");
             break;
         }
       }
 
-      if (parsedPayload) {
-        setGenerated(parsedPayload);
-        if (targetLorebookId !== NEW_LOREBOOK_TARGET) {
-          setSaved(true);
+      if (!abort.signal.aborted) {
+        if (parsedPayload) {
+          setGenerated(parsedPayload);
+          if (targetLorebookId !== NEW_LOREBOOK_TARGET) {
+            setSaved(true);
+          }
+        } else if (!streamError) {
+          setError("Generated text wasn't valid JSON. You can try again.");
         }
-      } else if (!streamError) {
-        setError("Generated text wasn't valid JSON. You can try again.");
       }
     } catch (err) {
-      if (!isAbortError(err)) {
-        setError(toUserMessage(err, { fallback: "Generation failed. Try again." }));
+      if (!abort.signal.aborted && !isAbortError(err)) {
+        setError(toUserMessage(err, { fallback: "Couldn't generate lorebook. Try again." }));
       }
     } finally {
+      if (abortRef.current === abort) {
+        abortRef.current = null;
+      }
       setStreaming(false);
       setBatchProgress(null);
-      abortRef.current = null;
     }
   };
 
   const handleSaveNewLorebook = async () => {
-    if (!generated) return;
+    if (!generated || saving) return;
 
     setSaving(true);
     setError(null);
-
     try {
-      const category = normalizeLorebookCategory(generated.category);
       const created = await createLorebook.mutateAsync({
         name: generated.lorebook_name || "AI Generated Lorebook",
         description: generated.lorebook_description || "",
-        category,
+        category: normalizeLorebookCategory(generated.category),
         generatedBy: "lorebook-maker",
       });
-
-      const lbId = created?.id;
-      if (lbId && generated.entries?.length) {
-        const validatedEntries = generated.entries.map((entry) => buildValidatedLorebookEntry(lbId, entry));
-        await Promise.all(validatedEntries.map((entry) => storageApi.create("lorebook-entries", entry)));
-        await qc.invalidateQueries({ queryKey: lorebookKeys.entries(lbId) });
-      }
-
-      setSaved(true);
+      const lbId = created.id;
+      const entries = generated.entries ?? [];
+      await Promise.all(
+        entries.map((entry) => storageApi.create("lorebook-entries", buildValidatedLorebookEntry(lbId, entry))),
+      );
+      await queryClient.invalidateQueries({ queryKey: lorebookKeys.entries(lbId) });
       onClose();
-      setPrompt("");
-      setStreamText("");
-      setGenerated(null);
-      setError(null);
-      setSaved(false);
-      if (lbId) {
-        openLorebookDetail(lbId);
-      }
+      resetLocalState();
+      openLorebookDetail(lbId);
     } catch (err) {
-      setError(toUserMessage(err, { fallback: "Couldn't save lorebook. Try again." }));
+      setError(toUserMessage(err, { fallback: "Couldn't save generated lorebook. Try again." }));
     } finally {
       setSaving(false);
     }
   };
 
-  return (
-    <Modal open={open} onClose={handleClose} title="✦ AI Lorebook Maker" width="max-w-lg">
-      <DekiWorkingWindow visible={streaming || saving} />
+  const canGenerate = !streaming && !saving && prompt.trim().length > 0 && effectiveConnectionId.length > 0;
 
-      <div className="flex flex-col gap-3.5">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="flex flex-col gap-1">
-            <label htmlFor={connectionSelectId} className="text-xs font-medium text-[var(--muted-foreground)]">
-              API Connection
-            </label>
-            <div className="relative">
+  return (
+    <>
+      <Modal open={open} onClose={handleClose} title="✦ AI Lorebook Maker" width="max-w-lg">
+        <div className="flex flex-col gap-3.5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor={connectionSelectId} className="text-xs font-medium text-[var(--foreground)]">
+                API Connection
+              </label>
               <select
                 id={connectionSelectId}
                 value={effectiveConnectionId}
-                onChange={(e) => setSelectedConnectionId(e.target.value)}
+                onChange={(event) => setConnectionId(event.target.value)}
                 disabled={streaming || connections.length === 0}
-                className="w-full appearance-none rounded-lg bg-[var(--secondary)] py-2 pl-3 pr-8 text-xs text-[var(--foreground)] outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)] disabled:opacity-50"
+                className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
               >
                 {connections.length === 0 ? (
-                  <option value="">No connections available</option>
+                  <option value="">No language connections</option>
                 ) : (
-                  connections.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.model ?? ""})
+                  connections.map((conn) => (
+                    <option key={conn.id} value={conn.id}>
+                      {conn.name}
                     </option>
                   ))
                 )}
               </select>
-              <ChevronDown
-                size="0.875rem"
-                className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
-                aria-hidden="true"
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor={entriesInputId} className="text-xs font-medium text-[var(--foreground)]">
+                Entries
+              </label>
+              <input
+                id={entriesInputId}
+                type="number"
+                min={MIN_ENTRY_COUNT}
+                max={MAX_ENTRY_COUNT}
+                value={entryCount}
+                disabled={streaming}
+                onChange={(event) => setEntryCount(clampEntryCount(event.target.value))}
+                className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
               />
             </div>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <label htmlFor={targetLorebookSelectId} className="text-xs font-medium text-[var(--muted-foreground)]">
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={targetSelectId} className="text-xs font-medium text-[var(--foreground)]">
               Target Lorebook
             </label>
-            <div className="relative">
-              <select
-                id={targetLorebookSelectId}
-                value={targetLorebookId}
-                onChange={(e) => setTargetLorebookId(e.target.value)}
-                disabled={streaming}
-                className="w-full appearance-none rounded-lg bg-[var(--secondary)] py-2 pl-3 pr-8 text-xs text-[var(--foreground)] outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)] disabled:opacity-50"
-              >
-                <option value={NEW_LOREBOOK_TARGET}>✦ Create new lorebook</option>
-                {lorebooks.map((lb) => (
-                  <option key={lb.id} value={lb.id}>
-                    {lb.name}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown
-                size="0.875rem"
-                className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
-                aria-hidden="true"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[5.5rem_1fr]">
-          <div className="flex flex-col gap-1">
-            <label htmlFor={entryCountInputId} className="text-xs font-medium text-[var(--muted-foreground)]">
-              Entries
-            </label>
-            <input
-              id={entryCountInputId}
-              type="number"
-              min={MIN_ENTRY_COUNT}
-              max={MAX_ENTRY_COUNT}
-              value={entryCount}
-              onChange={(e) => setEntryCount(clampEntryCount(e.target.value))}
+            <select
+              id={targetSelectId}
+              value={targetLorebookId}
+              onChange={(event) => setTargetLorebookId(event.target.value)}
               disabled={streaming}
-              className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)] disabled:opacity-50"
-            />
+              className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
+            >
+              <option value={NEW_LOREBOOK_TARGET}>✦ Create new lorebook</option>
+              {lorebooks.map((lorebook) => (
+                <option key={lorebook.id} value={lorebook.id}>
+                  {lorebook.name}
+                </option>
+              ))}
+            </select>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <label htmlFor={promptInputId} className="text-xs font-medium text-[var(--muted-foreground)]">
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={promptInputId} className="text-xs font-medium text-[var(--foreground)]">
               World / Topic
             </label>
             <textarea
               id={promptInputId}
               rows={3}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
               disabled={streaming}
-              placeholder="Describe the world, factions, magic system, locations, or characters to generate entries for..."
-              className="w-full resize-none rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs leading-relaxed text-[var(--foreground)] outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)] disabled:opacity-50"
+              onChange={(event) => setPrompt(event.target.value)}
+              placeholder="Describe the setting, factions, locations, magic rules, or history you want generated…"
+              className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs leading-relaxed text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
             />
           </div>
+
+          <button
+            type="button"
+            disabled={!canGenerate}
+            onClick={() => void handleGenerate()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {streaming ? (
+              <>
+                <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+                <span>Generating…</span>
+              </>
+            ) : (
+              <>
+                <Sparkles size="0.875rem" aria-hidden="true" />
+                <span>Generate Lorebook</span>
+              </>
+            )}
+          </button>
+
+          <LorebookMakerPreview
+            streaming={streaming}
+            streamText={streamText}
+            batchProgress={batchProgress}
+            error={error}
+            generated={generated}
+            targetLorebookId={targetLorebookId}
+            saved={saved}
+            saving={saving}
+            onSaveNewLorebook={() => void handleSaveNewLorebook()}
+          />
         </div>
+      </Modal>
 
-        <button
-          type="button"
-          onClick={() => void handleGenerate()}
-          disabled={streaming || !prompt.trim() || !effectiveConnectionId}
-          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {streaming ? (
-            <>
-              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
-              <span>Generating…</span>
-            </>
-          ) : (
-            <>
-              <Wand2 size="0.875rem" aria-hidden="true" />
-              <span>Generate Lorebook</span>
-            </>
-          )}
-        </button>
-
-        <LorebookMakerPreview
-          streaming={streaming}
-          streamText={streamText}
-          batchProgress={batchProgress}
-          error={error}
-          generated={generated}
-          targetLorebookId={targetLorebookId}
-          saved={saved}
-          saving={saving}
-          onSaveNewLorebook={() => void handleSaveNewLorebook()}
-        />
-      </div>
-    </Modal>
+      <DekiWorkingWindow visible={streaming || saving} />
+    </>
   );
 }

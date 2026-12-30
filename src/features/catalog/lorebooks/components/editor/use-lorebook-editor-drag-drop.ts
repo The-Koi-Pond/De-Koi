@@ -1,374 +1,440 @@
-import { useCallback, useRef, useState, type DragEvent as ReactDragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from "react";
 import type { LorebookEntry, LorebookFolder } from "../../../../../engine/contracts/types/lorebook";
-import { canReparentFolder, type FolderForest } from "../../lib/lorebook-folder-tree";
+import { canReparentFolder } from "../../lib/lorebook-folder-tree";
 
-type ReorderEntriesInput = {
-  lorebookId: string;
-  entryIds: string[];
-  folderId: string | null;
+export type FolderDropTarget = {
+  id: string;
+  zone: "before" | "inside" | "after";
 };
 
-type ReorderFoldersInput = {
-  lorebookId: string;
-  folderIds: string[];
-  /** The listed folders adopt this parent; null moves them to root. */
-  parentFolderId: string | null;
+export type EntryDropTarget = {
+  id: string;
+  position: "before" | "after";
 };
 
-/** Folder row drop zone relative to the hovered folder. */
-type FolderDropZone = "before" | "inside" | "after";
-export type FolderDropTarget = { id: string; zone: FolderDropZone };
+interface UseLorebookEditorDragDropParams {
+  lorebookId: string | null;
+  entries: LorebookEntry[];
+  folders: LorebookFolder[];
+  showFolderGrouping: boolean;
+  reorderEntriesPending: boolean;
+  reorderFoldersPending: boolean;
+  onReorderEntries: (vars: { lorebookId: string; entryIds: string[]; folderId: string | null }) => void;
+  onReorderFolders: (vars: { lorebookId: string; folderIds: string[]; parentFolderId: string | null }) => void;
+}
+
+function getContainerEntryIds(entries: LorebookEntry[], folderId: string | null): string[] {
+  return entries
+    .filter((entry) => (entry.folderId ?? null) === folderId)
+    .sort((a, b) => a.order - b.order)
+    .map((entry) => entry.id);
+}
+
+function getSiblingFolderIds(folders: LorebookFolder[], parentFolderId: string | null): string[] {
+  return folders
+    .filter((folder) => (folder.parentFolderId ?? null) === parentFolderId)
+    .sort((a, b) => a.order - b.order)
+    .map((folder) => folder.id);
+}
+
+function insertRelativeToTarget(
+  orderedIds: string[],
+  draggedId: string,
+  targetId: string,
+  position: "before" | "after",
+): string[] {
+  const withoutDragged = orderedIds.filter((id) => id !== draggedId);
+  const targetIndex = withoutDragged.indexOf(targetId);
+  if (targetIndex === -1) {
+    return [...withoutDragged, draggedId];
+  }
+  const insertIndex = position === "before" ? targetIndex : targetIndex + 1;
+  return [...withoutDragged.slice(0, insertIndex), draggedId, ...withoutDragged.slice(insertIndex)];
+}
+
+function computeFolderZone(event: ReactDragEvent<HTMLDivElement>): FolderDropTarget["zone"] {
+  const rect = event.currentTarget.getBoundingClientRect();
+  if (rect.height <= 0) return "inside";
+  const ratio = (event.clientY - rect.top) / rect.height;
+  if (ratio < 0.28) return "before";
+  if (ratio > 0.72) return "after";
+  return "inside";
+}
 
 export function useLorebookEditorDragDrop({
   lorebookId,
   entries,
   folders,
-  folderForest,
-  entriesByContainer,
   showFolderGrouping,
   reorderEntriesPending,
   reorderFoldersPending,
   onReorderEntries,
   onReorderFolders,
-}: {
-  lorebookId: string | null;
-  entries: LorebookEntry[];
-  folders: LorebookFolder[];
-  folderForest: FolderForest<LorebookFolder>;
-  entriesByContainer: Map<string | null, LorebookEntry[]>;
-  showFolderGrouping: boolean;
-  reorderEntriesPending: boolean;
-  reorderFoldersPending: boolean;
-  onReorderEntries: (input: ReorderEntriesInput) => Promise<unknown> | void;
-  onReorderFolders: (input: ReorderFoldersInput) => void;
-}) {
-  const [draggingEntryIdx, setDraggingEntryIdx] = useState<number | null>(null);
-  const entryDragReadyRef = useRef<number | null>(null);
-  const [entryDropIdx, setEntryDropIdx] = useState<number | null>(null);
-  const [dragSourceContainer, setDragSourceContainer] = useState<string | null | undefined>(undefined);
-  const [dropTargetContainer, setDropTargetContainer] = useState<string | null | undefined>(undefined);
-  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
-  const folderDragReadyRef = useRef<string | null>(null);
+}: UseLorebookEditorDragDropParams) {
+  const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<EntryDropTarget | null>(null);
+  const [dropFolderId, setDropFolderId] = useState<string | null>(null);
+  const [dropRoot, setDropRoot] = useState(false);
+
+  const [draggedFolderId, setDraggedFolderId] = useState<string | null>(null);
   const [folderDropTarget, setFolderDropTarget] = useState<FolderDropTarget | null>(null);
-  const [folderRootDropActive, setFolderRootDropActive] = useState(false);
-  const entryListRef = useRef<HTMLDivElement | null>(null);
+  const [folderDropRoot, setFolderDropRoot] = useState(false);
+
+  const entryDragReadyRef = useRef(false);
+  const folderDragReadyRef = useRef(false);
+  const entryListRef = useRef<HTMLDivElement>(null);
 
   const canReorderEntries = showFolderGrouping && entries.length > 1 && !reorderEntriesPending;
   const canReorderFolders = showFolderGrouping && folders.length > 1 && !reorderFoldersPending;
 
-  const resetEntryDragState = useCallback(() => {
-    setDraggingEntryIdx(null);
-    entryDragReadyRef.current = null;
-    setEntryDropIdx(null);
-    setDragSourceContainer(undefined);
-    setDropTargetContainer(undefined);
+  const resetEntryDrag = useCallback(() => {
+    entryDragReadyRef.current = false;
+    setDraggedEntryId(null);
+    setDropTarget(null);
+    setDropFolderId(null);
+    setDropRoot(false);
   }, []);
 
-  const resetFolderDragState = useCallback(() => {
-    setDraggingFolderId(null);
-    folderDragReadyRef.current = null;
+  const resetFolderDrag = useCallback(() => {
+    folderDragReadyRef.current = false;
+    setDraggedFolderId(null);
     setFolderDropTarget(null);
-    setFolderRootDropActive(false);
+    setFolderDropRoot(false);
   }, []);
 
-  const calcEntryDropIdx = useCallback((cardIdx: number, event: ReactDragEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const midY = rect.top + rect.height / 2;
-    return event.clientY < midY ? cardIdx : cardIdx + 1;
+  useEffect(() => {
+    const clearReady = () => {
+      entryDragReadyRef.current = false;
+      folderDragReadyRef.current = false;
+    };
+    window.addEventListener("mouseup", clearReady);
+    return () => window.removeEventListener("mouseup", clearReady);
+  }, []);
+
+  const handleEntryDragHandleMouseDown = useCallback(() => {
+    entryDragReadyRef.current = true;
   }, []);
 
   const handleEntryDragStart = useCallback(
-    (containerId: string | null, idxInContainer: number, entryId: string, event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderEntries || entryDragReadyRef.current !== idxInContainer) {
+    (entryId: string, event: ReactDragEvent<HTMLDivElement>) => {
+      if (!canReorderEntries || !entryDragReadyRef.current) {
         event.preventDefault();
         return;
       }
-      setDraggingEntryIdx(idxInContainer);
-      setDragSourceContainer(containerId);
+      event.stopPropagation();
       event.dataTransfer.effectAllowed = "move";
       event.dataTransfer.setData("text/plain", entryId);
+      setDraggedEntryId(entryId);
     },
     [canReorderEntries],
   );
 
   const handleEntryDragOver = useCallback(
-    (containerId: string | null, idxInContainer: number, event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderEntries || draggingEntryIdx === null) return;
+    (targetEntryId: string, event: ReactDragEvent<HTMLDivElement>) => {
+      if (!draggedEntryId || draggedEntryId === targetEntryId) return;
       event.preventDefault();
+      event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      setEntryDropIdx(calcEntryDropIdx(idxInContainer, event));
-      setDropTargetContainer(containerId);
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position: EntryDropTarget["position"] = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+      setDropTarget((prev) =>
+        prev?.id === targetEntryId && prev.position === position ? prev : { id: targetEntryId, position },
+      );
+      setDropFolderId(null);
+      setDropRoot(false);
     },
-    [calcEntryDropIdx, canReorderEntries, draggingEntryIdx],
+    [draggedEntryId],
   );
 
-  const handleFolderHeaderDragOver = useCallback(
-    (folderId: string, event: ReactDragEvent<HTMLDivElement>) => {
-      if (draggingEntryIdx !== null) {
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        setDropTargetContainer(folderId);
-        setEntryDropIdx(0);
-      }
-    },
-    [draggingEntryIdx],
-  );
-
-  const handleFolderBodyDragOver = useCallback(
-    (folderId: string, event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderEntries || draggingEntryIdx === null) return;
+  const handleEntryDrop = useCallback(
+    (targetEntryId: string, targetFolderId: string | null, event: ReactDragEvent<HTMLDivElement>) => {
       event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      setDropTargetContainer(folderId);
-      const containerEntries = entriesByContainer.get(folderId) ?? [];
-      setEntryDropIdx(containerEntries.length);
+      event.stopPropagation();
+      if (!lorebookId || !draggedEntryId || draggedEntryId === targetEntryId) {
+        resetEntryDrag();
+        return;
+      }
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position: EntryDropTarget["position"] =
+        dropTarget?.id === targetEntryId
+          ? dropTarget.position
+          : event.clientY < rect.top + rect.height / 2
+            ? "before"
+            : "after";
+      const containerIds = getContainerEntryIds(entries, targetFolderId);
+      const nextIds = insertRelativeToTarget(containerIds, draggedEntryId, targetEntryId, position);
+      onReorderEntries({ lorebookId, entryIds: nextIds, folderId: targetFolderId });
+      resetEntryDrag();
     },
-    [canReorderEntries, draggingEntryIdx, entriesByContainer],
+    [draggedEntryId, dropTarget, entries, lorebookId, onReorderEntries, resetEntryDrag],
   );
 
-  const handleRootListDragOver = useCallback(
-    (event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderEntries || draggingEntryIdx === null) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
+  const handleEntryDragEnd = useCallback(() => {
+    resetEntryDrag();
+  }, [resetEntryDrag]);
 
-      const container = entryListRef.current;
-      const rootEntries = entriesByContainer.get(null) ?? [];
-      if (!container || rootEntries.length === 0) {
-        setDropTargetContainer(null);
-        setEntryDropIdx(rootEntries.length);
-        return;
-      }
-
-      const firstCard = container.firstElementChild as HTMLElement | null;
-      const lastCard = container.lastElementChild as HTMLElement | null;
-      if (!firstCard || !lastCard) return;
-
-      const firstRect = firstCard.getBoundingClientRect();
-      if (event.clientY < firstRect.top) {
-        setDropTargetContainer(null);
-        setEntryDropIdx(0);
-        return;
-      }
-
-      const lastRect = lastCard.getBoundingClientRect();
-      if (event.clientY > lastRect.bottom) {
-        setDropTargetContainer(null);
-        setEntryDropIdx(rootEntries.length);
-      }
-    },
-    [canReorderEntries, draggingEntryIdx, entriesByContainer],
-  );
-
-  const commitEntryDrop = useCallback(
-    (event: ReactDragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      const sourceIdx = draggingEntryIdx;
-      const targetIdx = entryDropIdx;
-      const sourceContainer = dragSourceContainer;
-      const targetContainer = dropTargetContainer;
-      resetEntryDragState();
-      if (
-        !lorebookId ||
-        !canReorderEntries ||
-        sourceIdx === null ||
-        targetIdx === null ||
-        sourceContainer === undefined ||
-        targetContainer === undefined
-      ) {
-        return;
-      }
-
-      const sourceList = (entriesByContainer.get(sourceContainer) ?? []).slice();
-      const moved = sourceList[sourceIdx];
-      if (!moved) return;
-
-      if (sourceContainer === targetContainer) {
-        let insertAt = targetIdx;
-        if (sourceIdx < insertAt) insertAt--;
-        if (sourceIdx === insertAt) return;
-        const ids = sourceList.map((entry) => entry.id);
-        ids.splice(sourceIdx, 1);
-        ids.splice(insertAt, 0, moved.id);
-        onReorderEntries({ lorebookId, entryIds: ids, folderId: sourceContainer });
-        return;
-      }
-
-      const targetIds = (entriesByContainer.get(targetContainer) ?? []).map((entry) => entry.id);
-      const insertAt = Math.max(0, Math.min(targetIdx, targetIds.length));
-      targetIds.splice(insertAt, 0, moved.id);
-      onReorderEntries({ lorebookId, entryIds: targetIds, folderId: targetContainer });
-    },
-    [
-      canReorderEntries,
-      draggingEntryIdx,
-      dragSourceContainer,
-      dropTargetContainer,
-      entriesByContainer,
-      entryDropIdx,
-      lorebookId,
-      onReorderEntries,
-      resetEntryDragState,
-    ],
-  );
+  const handleFolderDragHandleMouseDown = useCallback(() => {
+    folderDragReadyRef.current = true;
+  }, []);
 
   const handleFolderDragStart = useCallback(
     (folderId: string, event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderFolders || folderDragReadyRef.current !== folderId) {
+      if (!canReorderFolders || !folderDragReadyRef.current) {
         event.preventDefault();
         return;
       }
-      setDraggingFolderId(folderId);
+      event.stopPropagation();
       event.dataTransfer.effectAllowed = "move";
       event.dataTransfer.setData("text/plain", folderId);
+      setDraggedFolderId(folderId);
     },
     [canReorderFolders],
   );
 
-  // Header hover chooses before/inside/after; each zone validates its resulting parent.
-  const handleFolderDragOverRow = useCallback(
+  const handleFolderHeaderDragOver = useCallback(
     (targetFolderId: string, event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderFolders || draggingFolderId === null) return;
-      setFolderRootDropActive(false);
-      if (draggingFolderId === targetFolderId) {
+      if (draggedEntryId) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "move";
+        setDropFolderId(targetFolderId);
+        setDropTarget(null);
+        setDropRoot(false);
+        return;
+      }
+      if (!draggedFolderId || draggedFolderId === targetFolderId) return;
+      event.stopPropagation();
+      const targetFolder = folders.find((folder) => folder.id === targetFolderId);
+      if (!targetFolder) return;
+
+      const zone = computeFolderZone(event);
+      const newParentId = zone === "inside" ? targetFolderId : (targetFolder.parentFolderId ?? null);
+      if (!canReparentFolder(folders, draggedFolderId, newParentId).ok) {
         setFolderDropTarget(null);
         return;
       }
-      const target = folders.find((folder) => folder.id === targetFolderId);
-      if (!target) {
-        setFolderDropTarget(null);
-        return;
-      }
-      const rect = event.currentTarget.getBoundingClientRect();
-      const offset = event.clientY - rect.top;
-      const zone: FolderDropZone =
-        offset < rect.height * 0.28 ? "before" : offset > rect.height * 0.72 ? "after" : "inside";
-      const newParentId = zone === "inside" ? targetFolderId : target.parentFolderId;
-      if (!canReparentFolder(folders, draggingFolderId, newParentId).ok) {
-        setFolderDropTarget(null);
-        return;
-      }
+
       event.preventDefault();
       event.dataTransfer.dropEffect = "move";
-      setFolderDropTarget({ id: targetFolderId, zone });
+      setFolderDropTarget((prev) =>
+        prev?.id === targetFolderId && prev.zone === zone ? prev : { id: targetFolderId, zone },
+      );
+      setFolderDropRoot(false);
     },
-    [canReorderFolders, draggingFolderId, folders],
+    [draggedEntryId, draggedFolderId, folders],
   );
 
-  // Body hover nests into the hovered folder.
-  const handleFolderBodyNestDragOver = useCallback(
+  const handleFolderHeaderDrop = useCallback(
     (targetFolderId: string, event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderFolders || draggingFolderId === null) return;
-      setFolderRootDropActive(false);
-      if (draggingFolderId === targetFolderId) {
-        setFolderDropTarget(null);
-        return;
-      }
-      if (!canReparentFolder(folders, draggingFolderId, targetFolderId).ok) {
-        setFolderDropTarget(null);
-        return;
-      }
       event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      setFolderDropTarget({ id: targetFolderId, zone: "inside" });
-    },
-    [canReorderFolders, draggingFolderId, folders],
-  );
+      event.stopPropagation();
 
-  // Open root area un-nests the folder to top level.
-  const handleRootFolderDragOver = useCallback(
-    (event: ReactDragEvent<HTMLDivElement>) => {
-      if (!canReorderFolders || draggingFolderId === null) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      setFolderRootDropActive(true);
-      setFolderDropTarget(null);
-    },
-    [canReorderFolders, draggingFolderId],
-  );
-
-  const commitFolderDrop = useCallback(
-    (event: ReactDragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      const draggedId = draggingFolderId;
-      const drop = folderDropTarget;
-      const toRoot = folderRootDropActive;
-      resetFolderDragState();
-      if (!lorebookId || !canReorderFolders || !draggedId) return;
-
-      if (!drop) {
-        // Root drop appends the folder at top level.
-        if (!toRoot) return;
-        const rootIds = folderForest.roots.map((folder) => folder.id).filter((id) => id !== draggedId);
-        rootIds.push(draggedId);
-        onReorderFolders({ lorebookId, folderIds: rootIds, parentFolderId: null });
+      if (draggedEntryId && lorebookId) {
+        const currentIds = getContainerEntryIds(entries, targetFolderId).filter((id) => id !== draggedEntryId);
+        onReorderEntries({
+          lorebookId,
+          entryIds: [...currentIds, draggedEntryId],
+          folderId: targetFolderId,
+        });
+        resetEntryDrag();
         return;
       }
 
-      const target = folders.find((folder) => folder.id === drop.id);
-      if (!target) return;
-
-      if (drop.zone === "inside") {
-        if (!canReparentFolder(folders, draggedId, drop.id).ok) return;
-        // Nest drops append to the target's child list.
-        const childIds = (folderForest.childrenByParent.get(drop.id) ?? [])
-          .map((child) => child.id)
-          .filter((id) => id !== draggedId);
-        childIds.push(draggedId);
-        onReorderFolders({ lorebookId, folderIds: childIds, parentFolderId: drop.id });
+      if (!draggedFolderId || draggedFolderId === targetFolderId || !lorebookId) {
+        resetFolderDrag();
         return;
       }
 
-      // Before/after drops join the target's sibling group.
-      const newParentId = target.parentFolderId;
-      if (!canReparentFolder(folders, draggedId, newParentId).ok) return;
-      const siblings =
-        (newParentId === null ? folderForest.roots : folderForest.childrenByParent.get(newParentId)) ?? [];
-      const orderedIds = siblings.map((folder) => folder.id).filter((id) => id !== draggedId);
-      const targetIndex = orderedIds.indexOf(drop.id);
-      if (targetIndex === -1) orderedIds.push(draggedId);
-      else orderedIds.splice(drop.zone === "before" ? targetIndex : targetIndex + 1, 0, draggedId);
-      onReorderFolders({ lorebookId, folderIds: orderedIds, parentFolderId: newParentId });
+      const targetFolder = folders.find((folder) => folder.id === targetFolderId);
+      if (!targetFolder) {
+        resetFolderDrag();
+        return;
+      }
+
+      const zone = folderDropTarget?.id === targetFolderId ? folderDropTarget.zone : computeFolderZone(event);
+      const newParentId = zone === "inside" ? targetFolderId : (targetFolder.parentFolderId ?? null);
+      if (!canReparentFolder(folders, draggedFolderId, newParentId).ok) {
+        resetFolderDrag();
+        return;
+      }
+
+      const siblingIds = getSiblingFolderIds(folders, newParentId);
+      const nextIds =
+        zone === "inside"
+          ? [...siblingIds.filter((id) => id !== draggedFolderId), draggedFolderId]
+          : insertRelativeToTarget(siblingIds, draggedFolderId, targetFolderId, zone);
+      onReorderFolders({ lorebookId, folderIds: nextIds, parentFolderId: newParentId });
+      resetFolderDrag();
     },
     [
-      canReorderFolders,
-      draggingFolderId,
+      draggedEntryId,
+      draggedFolderId,
+      entries,
       folderDropTarget,
-      folderRootDropActive,
-      folderForest,
       folders,
       lorebookId,
+      onReorderEntries,
       onReorderFolders,
-      resetFolderDragState,
+      resetEntryDrag,
+      resetFolderDrag,
     ],
   );
+
+  const handleFolderBodyDragOver = useCallback(
+    (targetFolderId: string, event: ReactDragEvent<HTMLDivElement>) => {
+      if (draggedEntryId) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "move";
+        setDropFolderId(targetFolderId);
+        setDropRoot(false);
+        return;
+      }
+      if (!draggedFolderId || draggedFolderId === targetFolderId) return;
+      event.stopPropagation();
+      if (!canReparentFolder(folders, draggedFolderId, targetFolderId).ok) {
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      setFolderDropTarget((prev) =>
+        prev?.id === targetFolderId && prev.zone === "inside" ? prev : { id: targetFolderId, zone: "inside" },
+      );
+      setFolderDropRoot(false);
+    },
+    [draggedEntryId, draggedFolderId, folders],
+  );
+
+  const handleFolderBodyDrop = useCallback(
+    (targetFolderId: string, event: ReactDragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (draggedEntryId && lorebookId) {
+        const currentIds = getContainerEntryIds(entries, targetFolderId).filter((id) => id !== draggedEntryId);
+        onReorderEntries({
+          lorebookId,
+          entryIds: [...currentIds, draggedEntryId],
+          folderId: targetFolderId,
+        });
+        resetEntryDrag();
+        return;
+      }
+
+      if (draggedFolderId && draggedFolderId !== targetFolderId && lorebookId) {
+        if (canReparentFolder(folders, draggedFolderId, targetFolderId).ok) {
+          const childIds = getSiblingFolderIds(folders, targetFolderId).filter((id) => id !== draggedFolderId);
+          onReorderFolders({
+            lorebookId,
+            folderIds: [...childIds, draggedFolderId],
+            parentFolderId: targetFolderId,
+          });
+        }
+        resetFolderDrag();
+      }
+    },
+    [
+      draggedEntryId,
+      draggedFolderId,
+      entries,
+      folders,
+      lorebookId,
+      onReorderEntries,
+      onReorderFolders,
+      resetEntryDrag,
+      resetFolderDrag,
+    ],
+  );
+
+  const handleRootDragOver = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>) => {
+      if (draggedEntryId) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setDropRoot(true);
+        setDropFolderId(null);
+        return;
+      }
+      if (draggedFolderId && canReparentFolder(folders, draggedFolderId, null).ok) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setFolderDropRoot(true);
+        setFolderDropTarget(null);
+      }
+    },
+    [draggedEntryId, draggedFolderId, folders],
+  );
+
+  const handleRootDrop = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      if (draggedEntryId && lorebookId) {
+        const rootIds = getContainerEntryIds(entries, null).filter((id) => id !== draggedEntryId);
+        onReorderEntries({
+          lorebookId,
+          entryIds: [...rootIds, draggedEntryId],
+          folderId: null,
+        });
+        resetEntryDrag();
+        return;
+      }
+      if (draggedFolderId && lorebookId) {
+        if (canReparentFolder(folders, draggedFolderId, null).ok) {
+          const rootFolderIds = getSiblingFolderIds(folders, null).filter((id) => id !== draggedFolderId);
+          onReorderFolders({
+            lorebookId,
+            folderIds: [...rootFolderIds, draggedFolderId],
+            parentFolderId: null,
+          });
+        }
+        resetFolderDrag();
+      }
+    },
+    [
+      draggedEntryId,
+      draggedFolderId,
+      entries,
+      folders,
+      lorebookId,
+      onReorderEntries,
+      onReorderFolders,
+      resetEntryDrag,
+      resetFolderDrag,
+    ],
+  );
+
+  const handleFolderDragEnd = useCallback(() => {
+    resetFolderDrag();
+  }, [resetFolderDrag]);
 
   return {
     canReorderEntries,
     canReorderFolders,
-    draggingEntryIdx,
-    entryDragReadyRef,
-    entryDropIdx,
-    dragSourceContainer,
-    setDragSourceContainer,
-    dropTargetContainer,
-    draggingFolderId,
-    folderDragReadyRef,
+    draggedEntryId,
+    dropTarget,
+    dropFolderId,
+    dropRoot,
+    draggedFolderId,
     folderDropTarget,
-    folderRootDropActive,
+    folderDropRoot,
+    entryDragReadyRef,
+    folderDragReadyRef,
     entryListRef,
-    resetEntryDragState,
-    resetFolderDragState,
+    resetEntryDrag,
+    resetFolderDrag,
+    handleEntryDragHandleMouseDown,
     handleEntryDragStart,
     handleEntryDragOver,
-    handleFolderHeaderDragOver,
-    handleFolderBodyDragOver,
-    handleRootListDragOver,
-    commitEntryDrop,
+    handleEntryDrop,
+    handleEntryDragEnd,
+    handleFolderDragHandleMouseDown,
     handleFolderDragStart,
-    handleFolderDragOverRow,
-    handleFolderBodyNestDragOver,
-    handleRootFolderDragOver,
-    commitFolderDrop,
+    handleFolderHeaderDragOver,
+    handleFolderHeaderDrop,
+    handleFolderBodyDragOver,
+    handleFolderBodyDrop,
+    handleRootDragOver,
+    handleRootDrop,
+    handleFolderDragEnd,
   };
 }

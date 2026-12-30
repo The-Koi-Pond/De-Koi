@@ -1,13 +1,13 @@
 import { useMemo, useState } from "react";
-import { BookOpen, Check, Loader2, Plus, Search, Trash2, X } from "lucide-react";
+import { AlertCircle, BookOpen, Check, Link2, Loader2, Plus, Search, SlidersHorizontal, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import type { Lorebook, LorebookScope, LorebookScopeMode } from "../../../../../engine/contracts/types/lorebook";
 import { Modal } from "../../../../../shared/components/ui/Modal";
-import { normalizeChatCharacterIds } from "../../../../../shared/lib/chat-display";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { cn } from "../../../../../shared/lib/utils";
 import { useUIStore } from "../../../../../shared/stores/ui.store";
-import { useChatSummaries, type ChatListItem, type ChatMode } from "../../../chats/index";
+import { useChatSummaries } from "../../../chats";
 import { useLorebooks, useUpdateLorebook } from "../../hooks/use-lorebooks";
 import {
   DEFAULT_LOREBOOK_SCOPE,
@@ -17,116 +17,127 @@ import {
   uniqueIds,
   type LorebookOwnerType,
 } from "../../lib/lorebook-assignment-model";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { LOREBOOK_CATEGORY_OPTIONS } from "../../lib/lorebook-category-options";
 
-type AssignmentDraft = {
-  lorebookId: string | null;
-  mode: LorebookScopeMode;
-  chatIds: string[];
-  search: string;
-};
-
-type OwnerAssignmentPatch = { characterId: null; characterIds: string[] } | { personaId: null; personaIds: string[] };
-
-type LorebookAssignmentSectionProps = {
+interface LorebookAssignmentSectionProps {
   ownerType: LorebookOwnerType;
   ownerId: string | null;
   ownerName: string;
-};
+}
 
-const MODE_LABELS: Record<ChatMode, string> = {
-  conversation: "Conversation",
-  roleplay: "Roleplay",
-  fanfic: "Fanfic",
-  trance: "Scripts",
-};
+const SCOPE_OPTIONS: Array<{ value: LorebookScopeMode; label: string; description: string }> = [
+  { value: "all", label: "All chats", description: "Active in every chat featuring this owner." },
+  { value: "specific", label: "Specific chats", description: "Active only in selected chats." },
+  { value: "disabled", label: "Disabled", description: "Linked, but paused until enabled." },
+];
 
-function getOwnerIds(lorebook: Lorebook, ownerType: LorebookOwnerType): string[] {
+const CATEGORY_LABELS = new Map(LOREBOOK_CATEGORY_OPTIONS.map((option) => [option.value, option.label]));
+
+function ownerIdsOf(lorebook: Lorebook, ownerType: LorebookOwnerType): string[] {
   return ownerType === "character"
-    ? uniqueIds([lorebook.characterId, ...(Array.isArray(lorebook.characterIds) ? lorebook.characterIds : [])])
-    : uniqueIds([lorebook.personaId, ...(Array.isArray(lorebook.personaIds) ? lorebook.personaIds : [])]);
+    ? uniqueIds([...(lorebook.characterIds ?? []), lorebook.characterId])
+    : uniqueIds([...(lorebook.personaIds ?? []), lorebook.personaId]);
 }
 
-function isLorebookAssignedToOwner(lorebook: Lorebook, ownerType: LorebookOwnerType, ownerId: string | null): boolean {
-  return ownerId ? getOwnerIds(lorebook, ownerType).includes(ownerId) : false;
-}
-
-function ownerAssignmentPatch(ownerType: LorebookOwnerType, ownerIds: string[]): OwnerAssignmentPatch {
+function ownerPatchFor(ownerType: LorebookOwnerType, nextIds: string[]) {
   return ownerType === "character"
-    ? { characterId: null, characterIds: uniqueIds(ownerIds) }
-    : { personaId: null, personaIds: uniqueIds(ownerIds) };
+    ? { characterId: null, characterIds: nextIds }
+    : { personaId: null, personaIds: nextIds };
 }
 
-function getScopeLabel(scope: LorebookScope, chats: ChatListItem[]): string {
+function formatScopeLabel(lorebook: Lorebook): string {
+  const scope = normalizeLorebookScope(lorebook.scope);
   if (scope.mode === "disabled") return "Disabled";
   if (scope.mode === "specific") {
-    const eligibleIds = new Set(chats.map((chat) => chat.id));
-    const count = scope.chatIds.filter((id) => eligibleIds.has(id)).length;
+    const count = scope.chatIds.length;
     return count === 1 ? "1 chat" : `${count} chats`;
   }
   return "All chats";
 }
 
-function matchesOwnerChat(chat: ChatListItem, ownerType: LorebookOwnerType, ownerId: string | null): boolean {
-  if (!ownerId) return false;
-  if (ownerType === "character") return normalizeChatCharacterIds(chat.characterIds).includes(ownerId);
-  return chat.personaId === ownerId;
-}
-
-function chatModeLabel(mode: ChatMode): string {
-  return MODE_LABELS[mode] ?? mode;
-}
-
 export function LorebookAssignmentSection({ ownerType, ownerId, ownerName }: LorebookAssignmentSectionProps) {
+  const lorebooksQuery = useLorebooks();
+  const chatSummariesQuery = useChatSummaries();
+  const updateLorebook = useUpdateLorebook();
   const openModal = useUIStore((state) => state.openModal);
   const openLorebookDetail = useUIStore((state) => state.openLorebookDetail);
-  const { data: lorebooks = [], isLoading } = useLorebooks();
-  const { data: chats = [] } = useChatSummaries();
-  const updateLorebook = useUpdateLorebook();
-  const [draft, setDraft] = useState<AssignmentDraft | null>(null);
 
-  const assignableLorebooks = useMemo(() => lorebooks.filter((lorebook) => !lorebook.isGlobal), [lorebooks]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const [selectedLorebookId, setSelectedLorebookId] = useState<string | null>(null);
+  const [scopeMode, setScopeMode] = useState<LorebookScopeMode>("all");
+  const [selectedChatIds, setSelectedChatIds] = useState<string[]>([]);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
-  const eligibleChats = useMemo(
-    () =>
-      chats
-        .filter((chat) => matchesOwnerChat(chat, ownerType, ownerId))
-        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
-    [chats, ownerId, ownerType],
+  const assignableLorebooks = useMemo(
+    () => (lorebooksQuery.data ?? []).filter((lorebook) => !lorebook.isGlobal),
+    [lorebooksQuery.data],
   );
 
-  const assignedLorebooks = useMemo(
-    () => assignableLorebooks.filter((lorebook) => isLorebookAssignedToOwner(lorebook, ownerType, ownerId)),
-    [assignableLorebooks, ownerId, ownerType],
-  );
+  const assignedLorebooks = useMemo(() => {
+    if (!ownerId) return [];
+    return assignableLorebooks.filter((lorebook) => ownerIdsOf(lorebook, ownerType).includes(ownerId));
+  }, [assignableLorebooks, ownerId, ownerType]);
+
+  const allChats = useMemo(() => chatSummariesQuery.data ?? [], [chatSummariesQuery.data]);
+
+  const eligibleChats = useMemo(() => {
+    if (!ownerId) return [];
+    return allChats
+      .filter((chat) =>
+        ownerType === "character"
+          ? Array.isArray(chat.characterIds) && chat.characterIds.includes(ownerId)
+          : chat.personaId === ownerId,
+      )
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  }, [allChats, ownerId, ownerType]);
 
   const filteredLorebooks = useMemo(() => {
-    const query = draft?.search.trim().toLowerCase() ?? "";
+    const query = search.trim().toLowerCase();
+    if (!query) return assignableLorebooks;
     return assignableLorebooks.filter((lorebook) => {
-      if (!query) return true;
-      return `${lorebook.name} ${lorebook.description} ${lorebook.category}`.toLowerCase().includes(query);
+      const categoryLabel = CATEGORY_LABELS.get(lorebook.category) ?? lorebook.category;
+      return (
+        lorebook.name.toLowerCase().includes(query) ||
+        lorebook.description.toLowerCase().includes(query) ||
+        categoryLabel.toLowerCase().includes(query)
+      );
     });
-  }, [assignableLorebooks, draft?.search]);
+  }, [assignableLorebooks, search]);
 
-  const selectedLorebook = draft?.lorebookId
-    ? assignableLorebooks.find((lorebook) => lorebook.id === draft.lorebookId)
-    : null;
-  const draftEligibleChatIds = useMemo(
-    () => (draft ? eligibleScopeChatIds(draft.chatIds, eligibleChats) : []),
-    [draft, eligibleChats],
+  const selectedLorebook = useMemo(
+    () => assignableLorebooks.find((lorebook) => lorebook.id === selectedLorebookId) ?? null,
+    [assignableLorebooks, selectedLorebookId],
   );
 
-  const openAssignment = (lorebook?: Lorebook) => {
-    const scope = normalizeLorebookScope(lorebook?.scope);
-    setDraft({
-      lorebookId: lorebook?.id ?? null,
-      mode: scope.mode,
-      chatIds: scope.chatIds,
-      search: "",
-    });
+  const loadLorebookIntoDraft = (lorebook: Lorebook | null) => {
+    setSelectedLorebookId(lorebook?.id ?? null);
+    const normalized = lorebook ? normalizeLorebookScope(lorebook.scope) : DEFAULT_LOREBOOK_SCOPE;
+    setScopeMode(normalized.mode);
+    setSelectedChatIds(normalized.chatIds);
+    setValidationError(null);
   };
 
-  const handleCreateLorebook = () => {
+  const openAssignModal = (initialLorebook: Lorebook | null) => {
+    setSearch("");
+    if (initialLorebook) {
+      loadLorebookIntoDraft(initialLorebook);
+    } else {
+      const firstUnassigned =
+        assignableLorebooks.find((lb) => !ownerId || !ownerIdsOf(lb, ownerType).includes(ownerId)) ??
+        assignableLorebooks[0] ??
+        null;
+      loadLorebookIntoDraft(firstUnassigned);
+    }
+    setModalOpen(true);
+  };
+
+  const closeAssignModal = () => {
+    setModalOpen(false);
+    setValidationError(null);
+  };
+
+  const handleOpenCreateModal = () => {
     if (!ownerId) return;
     openModal("create-lorebook", {
       defaultCategory: ownerCreateDefaultCategory(ownerType),
@@ -135,321 +146,316 @@ export function LorebookAssignmentSection({ ownerType, ownerId, ownerName }: Lor
     });
   };
 
-  const saveAssignment = async () => {
-    if (!draft || !selectedLorebook || !ownerId) return;
-
-    if (draft.mode === "specific" && draftEligibleChatIds.length === 0) return;
-    const eligibleChatIdSet = new Set(eligibleChats.map((chat) => chat.id));
-    const untouchedOtherOwnerChatIds = normalizeLorebookScope(selectedLorebook.scope).chatIds.filter(
-      (chatId) => !eligibleChatIdSet.has(chatId),
-    );
-    const nextScope: LorebookScope = {
-      mode: draft.mode,
-      chatIds: draft.mode === "specific" ? uniqueIds([...untouchedOtherOwnerChatIds, ...draftEligibleChatIds]) : [],
-    };
-    const nextOwnerIds = uniqueIds([...getOwnerIds(selectedLorebook, ownerType), ownerId]);
-
-    try {
-      await updateLorebook.mutateAsync({
-        id: selectedLorebook.id,
-        scope: nextScope,
-        ...ownerAssignmentPatch(ownerType, nextOwnerIds),
-      });
-      toast.success(`Assigned ${selectedLorebook.name}.`);
-      setDraft(null);
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't assign lorebook. Try again." }));
-    }
-  };
-
-  const unassignLorebook = async (lorebook: Lorebook) => {
-    if (!ownerId) return;
-    const nextOwnerIds = getOwnerIds(lorebook, ownerType).filter((id) => id !== ownerId);
-
+  const handleRemoveLorebook = async (lorebook: Lorebook) => {
+    if (!ownerId || updateLorebook.isPending) return;
+    const nextIds = ownerIdsOf(lorebook, ownerType).filter((id) => id !== ownerId);
     try {
       await updateLorebook.mutateAsync({
         id: lorebook.id,
-        ...ownerAssignmentPatch(ownerType, nextOwnerIds),
+        ...ownerPatchFor(ownerType, nextIds),
       });
-      toast.success(`Removed ${lorebook.name}.`);
+      toast.success(`Unlinked "${lorebook.name}" from ${ownerName}.`);
     } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't remove lorebook. Try again." }));
+      toast.error(toUserMessage(error, { fallback: "Couldn't remove lorebook assignment. Try again." }));
     }
   };
 
-  const toggleDraftChat = (chatId: string) => {
-    setDraft((current) => {
-      if (!current) return current;
-      const currentIds = new Set(current.chatIds);
-      if (currentIds.has(chatId)) {
-        currentIds.delete(chatId);
-      } else {
-        currentIds.add(chatId);
-      }
-      return { ...current, chatIds: Array.from(currentIds) };
-    });
+  const toggleChatSelection = (chatId: string) => {
+    setValidationError(null);
+    setSelectedChatIds((prev) => (prev.includes(chatId) ? prev.filter((id) => id !== chatId) : [...prev, chatId]));
   };
 
-  const specificSelectionInvalid = draft?.mode === "specific" && draftEligibleChatIds.length === 0;
+  const handleSaveAssignment = async () => {
+    if (!ownerId || !selectedLorebook || updateLorebook.isPending) return;
+
+    let nextScope: LorebookScope;
+    if (scopeMode === "specific") {
+      const ownerSelectedChatIds = eligibleScopeChatIds(selectedChatIds, eligibleChats);
+      if (ownerSelectedChatIds.length === 0) {
+        setValidationError("Choose at least one chat or use a different scope.");
+        return;
+      }
+
+      const eligibleIdSet = new Set(eligibleChats.map((chat) => chat.id));
+      const allKnownChatIds = new Set(allChats.map((chat) => chat.id));
+      const storedChatIds = normalizeLorebookScope(selectedLorebook.scope).chatIds;
+      const untouchedOtherOwnerChatIds = storedChatIds.filter(
+        (chatId) => !eligibleIdSet.has(chatId) && allKnownChatIds.has(chatId),
+      );
+
+      nextScope = {
+        mode: "specific",
+        chatIds: uniqueIds([...untouchedOtherOwnerChatIds, ...ownerSelectedChatIds]),
+      };
+    } else {
+      nextScope = { mode: scopeMode, chatIds: [] };
+    }
+
+    const nextOwnerIds = uniqueIds([...ownerIdsOf(selectedLorebook, ownerType), ownerId]);
+
+    setValidationError(null);
+    try {
+      await updateLorebook.mutateAsync({
+        id: selectedLorebook.id,
+        ...ownerPatchFor(ownerType, nextOwnerIds),
+        scope: nextScope,
+      });
+      toast.success(`Updated assignment for "${selectedLorebook.name}".`);
+      closeAssignModal();
+    } catch (error) {
+      setValidationError(toUserMessage(error, { fallback: "Couldn't save lorebook assignment. Try again." }));
+    }
+  };
 
   return (
-    <div className="space-y-3">
+    <section className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-semibold">Assigned Lorebooks</h3>
-          <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-            Attach lorebooks to {ownerName || `this ${ownerType}`} and choose where they activate.
-          </p>
+        <div className="flex items-center gap-2">
+          <BookOpen size="0.9375rem" className="text-amber-400" aria-hidden="true" />
+          <h3 className="text-sm font-semibold text-[var(--foreground)]">Assigned Lorebooks</h3>
         </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={handleCreateLorebook}
             disabled={!ownerId}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--secondary-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
+            onClick={handleOpenCreateModal}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <Plus size="0.75rem" />
-            New
+            <Plus size="0.75rem" aria-hidden="true" />
+            <span>New</span>
           </button>
           <button
             type="button"
-            onClick={() => openAssignment()}
             disabled={!ownerId}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)]/15 px-3 py-1.5 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/25 disabled:opacity-50"
+            onClick={() => openAssignModal(null)}
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)]/15 px-2.5 py-1.5 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/25 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <BookOpen size="0.75rem" />
-            Assign
+            <Link2 size="0.75rem" aria-hidden="true" />
+            <span>Assign</span>
           </button>
         </div>
       </div>
 
-      {isLoading ? (
-        <div className="space-y-2">
-          <div className="shimmer h-12 rounded-xl" />
-          <div className="shimmer h-12 rounded-xl" />
-        </div>
-      ) : assignedLorebooks.length > 0 ? (
-        <div className="space-y-2">
-          {assignedLorebooks.map((lorebook) => {
-            const scope = normalizeLorebookScope(lorebook.scope);
-            return (
-              <div
-                key={lorebook.id}
-                className="flex items-center gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2.5"
-              >
-                <BookOpen size="0.875rem" className="shrink-0 text-amber-400" />
-                <button
-                  type="button"
-                  onClick={() => openLorebookDetail(lorebook.id)}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <span className="block truncate text-xs font-medium text-[var(--foreground)]">{lorebook.name}</span>
-                  <span className="block truncate text-[0.625rem] text-[var(--muted-foreground)]">
-                    {getScopeLabel(scope, eligibleChats)} · {lorebook.category}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openAssignment(lorebook)}
-                  className="rounded-lg px-2 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-                >
-                  Scope
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void unassignLorebook(lorebook)}
-                  disabled={updateLorebook.isPending}
-                  className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)] disabled:opacity-50"
-                  title="Remove lorebook"
-                >
-                  <Trash2 size="0.75rem" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
+      {!ownerId ? (
+        <p className="mt-3 text-xs text-[var(--muted-foreground)]">
+          Save {ownerName} first to create or assign lorebooks.
+        </p>
+      ) : assignedLorebooks.length === 0 ? (
+        <p className="mt-3 text-xs text-[var(--muted-foreground)]">
+          No lorebooks assigned to {ownerName} yet. Global lorebooks stay active automatically.
+        </p>
       ) : (
-        <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--muted-foreground)]">
-          No assigned lorebooks.
-        </div>
-      )}
-
-      <Modal open={draft !== null} onClose={() => setDraft(null)} title="Assign Lorebook" width="max-w-3xl">
-        {draft && (
-          <div className="flex max-h-[75vh] flex-col gap-4 overflow-y-auto">
-            <div className="relative">
-              <Search
-                size="0.875rem"
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
-              />
-              <input
-                value={draft.search}
-                onChange={(event) =>
-                  setDraft((current) => (current ? { ...current, search: event.target.value } : current))
-                }
-                placeholder="Search lorebooks..."
-                className="w-full rounded-lg bg-[var(--secondary)] py-2 pl-9 pr-3 text-sm outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]"
-              />
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(16rem,0.8fr)]">
-              <div className="min-h-0 space-y-2">
-                {filteredLorebooks.length > 0 ? (
-                  filteredLorebooks.map((lorebook) => {
-                    const selected = draft.lorebookId === lorebook.id;
-                    const assigned = isLorebookAssignedToOwner(lorebook, ownerType, ownerId);
-                    return (
-                      <button
-                        type="button"
-                        key={lorebook.id}
-                        onClick={() => {
-                          const scope = normalizeLorebookScope(lorebook.scope);
-                          setDraft((current) =>
-                            current
-                              ? {
-                                  ...current,
-                                  lorebookId: lorebook.id,
-                                  mode: scope.mode,
-                                  chatIds: scope.chatIds,
-                                }
-                              : current,
-                          );
-                        }}
-                        className={cn(
-                          "flex w-full items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors",
-                          selected
-                            ? "border-[var(--primary)] bg-[var(--primary)]/10"
-                            : "border-[var(--border)] bg-[var(--secondary)] hover:bg-[var(--accent)]",
-                        )}
-                      >
-                        <BookOpen size="0.875rem" className="shrink-0 text-amber-400" />
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-xs font-medium">{lorebook.name}</span>
-                          <span className="block truncate text-[0.625rem] text-[var(--muted-foreground)]">
-                            {lorebook.category}
-                            {assigned ? " · assigned" : ""}
-                          </span>
-                        </span>
-                        {selected && <Check size="0.875rem" className="shrink-0 text-[var(--primary)]" />}
-                      </button>
-                    );
-                  })
-                ) : (
-                  <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-8 text-center text-xs text-[var(--muted-foreground)]">
-                    No matching owner-scoped lorebooks.
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--secondary)] p-3">
-                <div>
-                  <p className="text-xs font-semibold text-[var(--foreground)]">Scope</p>
-                  <p className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">
-                    {selectedLorebook ? selectedLorebook.name : "Select a lorebook"} for {ownerName || ownerType}.
+        <ul className="mt-3 flex flex-col gap-2">
+          {assignedLorebooks.map((lorebook) => {
+            const categoryLabel = CATEGORY_LABELS.get(lorebook.category) ?? lorebook.category;
+            return (
+              <li
+                key={lorebook.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)]/70 bg-[var(--secondary)]/50 px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => openLorebookDetail(lorebook.id)}
+                    className="max-w-full truncate text-left text-xs font-medium text-[var(--foreground)] transition-colors hover:text-[var(--primary)]"
+                  >
+                    {lorebook.name}
+                  </button>
+                  <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
+                    {formatScopeLabel(lorebook)} · {categoryLabel}
                   </p>
                 </div>
 
-                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--background)] p-1 ring-1 ring-[var(--border)]">
-                  {(["all", "specific", "disabled"] as const).map((mode) => (
-                    <button
-                      type="button"
-                      key={mode}
-                      onClick={() =>
-                        setDraft((current) =>
-                          current ? { ...current, mode, chatIds: mode === "specific" ? current.chatIds : [] } : current,
-                        )
-                      }
-                      className={cn(
-                        "rounded-md px-2 py-1.5 text-[0.6875rem] font-medium capitalize transition-colors",
-                        draft.mode === mode
-                          ? "bg-[var(--primary)] text-[var(--primary-foreground)]"
-                          : "text-[var(--muted-foreground)] hover:bg-[var(--accent)]",
-                      )}
-                    >
-                      {mode}
-                    </button>
-                  ))}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openAssignModal(lorebook)}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--card)] px-2 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+                  >
+                    <SlidersHorizontal size="0.6875rem" aria-hidden="true" />
+                    <span>Scope</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={updateLorebook.isPending}
+                    onClick={() => void handleRemoveLorebook(lorebook)}
+                    aria-label="Remove lorebook"
+                    title="Remove lorebook"
+                    className="inline-flex items-center justify-center rounded-md border border-[var(--border)] bg-[var(--card)] p-1.5 text-[var(--muted-foreground)] transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Trash2 size="0.75rem" aria-hidden="true" />
+                  </button>
                 </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
-                {draft.mode === "specific" && (
-                  <div className="space-y-2">
-                    <p className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Eligible chats</p>
-                    {eligibleChats.length > 0 ? (
-                      <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
-                        {eligibleChats.map((chat) => {
-                          const checked = draft.chatIds.includes(chat.id);
-                          return (
-                            <button
-                              type="button"
-                              key={chat.id}
-                              onClick={() => toggleDraftChat(chat.id)}
-                              className={cn(
-                                "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors",
-                                checked ? "bg-[var(--primary)]/15 text-[var(--primary)]" : "hover:bg-[var(--accent)]",
-                              )}
-                            >
-                              <span
-                                className={cn(
-                                  "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                                  checked
-                                    ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
-                                    : "border-[var(--border)]",
-                                )}
-                              >
-                                {checked && <Check size="0.6875rem" />}
-                              </span>
-                              <span className="min-w-0 flex-1">
-                                <span className="block truncate">{chat.name}</span>
-                                <span className="block truncate text-[0.625rem] text-[var(--muted-foreground)]">
-                                  {chatModeLabel(chat.mode)}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
+      <Modal open={modalOpen} onClose={closeAssignModal} title="Assign Lorebook" width="max-w-3xl">
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="flex flex-col gap-2">
+              <div className="relative">
+                <Search
+                  size="0.8125rem"
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search lorebooks…"
+                  aria-label="Search lorebooks"
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] py-1.5 pl-8 pr-3 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                />
+              </div>
+
+              <div className="flex max-h-72 flex-col gap-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--secondary)]/30 p-1.5">
+                {filteredLorebooks.length === 0 ? (
+                  <p className="px-2 py-6 text-center text-xs text-[var(--muted-foreground)]">
+                    {assignableLorebooks.length === 0
+                      ? "No non-global lorebooks available."
+                      : "No lorebooks match your search."}
+                  </p>
+                ) : (
+                  filteredLorebooks.map((lorebook) => {
+                    const isSelected = lorebook.id === selectedLorebookId;
+                    const alreadyAssigned = !!ownerId && ownerIdsOf(lorebook, ownerType).includes(ownerId);
+                    const categoryLabel = CATEGORY_LABELS.get(lorebook.category) ?? lorebook.category;
+
+                    return (
+                      <button
+                        key={lorebook.id}
+                        type="button"
+                        onClick={() => loadLorebookIntoDraft(lorebook)}
+                        className={cn(
+                          "flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors",
+                          isSelected
+                            ? "bg-[var(--primary)]/15 text-[var(--foreground)] ring-1 ring-[var(--primary)]/40"
+                            : "hover:bg-[var(--accent)]",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium text-[var(--foreground)]">{lorebook.name}</p>
+                          <p className="truncate text-[0.6875rem] text-[var(--muted-foreground)]">
+                            {categoryLabel}
+                            {alreadyAssigned ? ` · ${formatScopeLabel(lorebook)}` : ""}
+                          </p>
+                        </div>
+                        {alreadyAssigned && (
+                          <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-300">
+                            Assigned
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <p className="text-xs font-medium text-[var(--foreground)]">Activation scope</p>
+                <div className="flex flex-col gap-1.5">
+                  {SCOPE_OPTIONS.map((option) => {
+                    const active = scopeMode === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => {
+                          setScopeMode(option.value);
+                          setValidationError(null);
+                        }}
+                        className={cn(
+                          "flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors",
+                          active
+                            ? "border-[var(--primary)]/50 bg-[var(--primary)]/10 text-[var(--foreground)]"
+                            : "border-[var(--border)] bg-[var(--secondary)]/40 text-[var(--muted-foreground)] hover:bg-[var(--accent)]",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-medium text-[var(--foreground)]">{option.label}</p>
+                          <p className="text-[0.6875rem] text-[var(--muted-foreground)]">{option.description}</p>
+                        </div>
+                        {active && <Check size="0.875rem" className="mt-0.5 shrink-0 text-[var(--primary)]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {scopeMode === "specific" && (
+                <div className="flex flex-col gap-1.5">
+                  <p className="text-xs font-medium text-[var(--foreground)]">Chats for {ownerName}</p>
+                  <div className="flex max-h-44 flex-col gap-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--secondary)]/30 p-1.5">
+                    {chatSummariesQuery.isLoading ? (
+                      <p className="px-2 py-4 text-center text-xs text-[var(--muted-foreground)]">Loading chats…</p>
+                    ) : eligibleChats.length === 0 ? (
+                      <p className="px-2 py-4 text-center text-xs text-[var(--muted-foreground)]">
+                        No chats found for {ownerName}.
+                      </p>
                     ) : (
-                      <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-[0.6875rem] text-[var(--muted-foreground)]">
-                        No chats are linked to this {ownerType}.
-                      </div>
+                      eligibleChats.map((chat) => {
+                        const checked = selectedChatIds.includes(chat.id);
+                        return (
+                          <label
+                            key={chat.id}
+                            className={cn(
+                              "flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors",
+                              checked ? "bg-[var(--primary)]/10 text-[var(--foreground)]" : "hover:bg-[var(--accent)]",
+                            )}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleChatSelection(chat.id)}
+                              className="h-3.5 w-3.5 rounded border-[var(--border)] accent-[var(--primary)]"
+                            />
+                            <span className="min-w-0 flex-1 truncate">{chat.name || "Untitled chat"}</span>
+                          </label>
+                        );
+                      })
                     )}
                   </div>
-                )}
-              </div>
-            </div>
-
-            {specificSelectionInvalid && (
-              <div className="rounded-lg bg-[var(--destructive)]/10 px-3 py-2 text-xs text-[var(--destructive)]">
-                Choose at least one chat or use a different scope.
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
-              <button
-                type="button"
-                onClick={() => setDraft(null)}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
-              >
-                <X size="0.75rem" />
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void saveAssignment()}
-                disabled={!selectedLorebook || specificSelectionInvalid || updateLorebook.isPending}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-colors hover:opacity-90 disabled:opacity-50"
-              >
-                {updateLorebook.isPending ? (
-                  <Loader2 size="0.75rem" className="animate-spin" />
-                ) : (
-                  <Check size="0.75rem" />
-                )}
-                Save Assignment
-              </button>
+                </div>
+              )}
             </div>
           </div>
-        )}
+
+          {validationError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400"
+            >
+              <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+              <span>{validationError}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--border)]/40 pt-3">
+            <button
+              type="button"
+              onClick={closeAssignModal}
+              className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!selectedLorebook || updateLorebook.isPending}
+              onClick={() => void handleSaveAssignment()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {updateLorebook.isPending && <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />}
+              <span>Save Assignment</span>
+            </button>
+          </div>
+        </div>
       </Modal>
-    </div>
+    </section>
   );
 }

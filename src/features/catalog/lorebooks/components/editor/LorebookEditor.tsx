@@ -1,475 +1,302 @@
-// ──────────────────────────────────────────────
-// Lorebook Editor — Full-page detail view
-// Replaces the chat area when editing a lorebook.
-// Tabs: Overview, Entries
-//
-// Entries use compact inline rows with an expandable drawer (see
-// LorebookEntryRow). The previous "click an entry → navigate to a sub-view"
-// flow has been replaced so users can edit row-level params without leaving
-// the list. Inspired by SillyTavern's World Info layout.
-// ──────────────────────────────────────────────
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import type { LorebookActivationTraceEntry, LorebookEntry } from "../../../../../engine/contracts/types/lorebook";
+import { resolveActiveLorebookScopeReasons } from "../../../../../engine/generation-core/lorebooks/active-lorebook-scope";
+import { scanForActivatedEntriesWithTrace } from "../../../../../engine/generation-core/lorebooks/keyword-scanner";
+import { exportApi } from "../../../../../shared/api/export-api";
+import { ExportFormatDialog, type ExportFormatChoice } from "../../../../../shared/components/ui/ExportFormatDialog";
+import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { toastExportError, triggerDownloadWithToast } from "../../../../shared/lib/export-feedback";
+import { useCharacterSummaries, useCharacterSummariesByIds, type CharacterSummary } from "../../../characters/index";
+import { usePersonas, type PersonaSummary } from "../../../personas/index";
 import {
-  useLorebook,
-  useLorebooks,
-  useUpdateLorebook,
-  useLorebookEntries,
+  useBulkUnvectorizeLorebookEntries,
   useCreateLorebookEntry,
-  useDeleteLorebook,
-  useReorderLorebookEntries,
-  useLorebookFolders,
   useCreateLorebookFolder,
+  useDeleteLorebook,
+  useLorebook,
+  useLorebookEntries,
+  useLorebookFolders,
+  useLorebooks,
+  useReorderLorebookEntries,
   useReorderLorebookFolders,
   useTransferLorebookEntries,
-  useBulkUnvectorizeLorebookEntries,
+  useUpdateLorebook,
 } from "../../hooks/use-lorebooks";
-import { buildFolderForest } from "../../lib/lorebook-folder-tree";
-import { useCharacterSummaries, useCharacterSummariesByIds } from "../../../characters/index";
-import { usePersonaSummaries } from "../../../personas/index";
-import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
-import { useUIStore } from "../../../../../shared/stores/ui.store";
-import { useChatStore } from "../../../../../shared/stores/chat.store";
-import { exportApi } from "../../../../../shared/api/export-api";
-import { toastExportError, triggerDownloadWithToast } from "../../../../shared/lib/export-feedback";
-import type {
-  Lorebook,
-  LorebookActivationTraceEntry,
-  LorebookEntry,
-  LorebookFolder,
-} from "../../../../../engine/contracts/types/lorebook";
-import { scanForActivatedEntriesWithTrace } from "../../../../../engine/generation-core/lorebooks/keyword-scanner";
+import { estimateTokens } from "../shared/LorebookFormFields";
+import type { LinkedResourceItem } from "./LinkedResourcePicker";
 import { LorebookEditorHeader } from "./LorebookEditorHeader";
 import { LorebookEditorTabs, type LorebookEditorTabId } from "./LorebookEditorTabs";
 import { LorebookEntriesTab } from "./LorebookEntriesTab";
-import { type EntrySortKey } from "./LorebookEntriesToolbar";
-import { LorebookOverviewTab } from "./LorebookOverviewTab";
+import type { EntrySortKey } from "./LorebookEntriesToolbar";
+import { LorebookOverviewTab, type LorebookOverviewScopeSummary } from "./LorebookOverviewTab";
 import { LorebookUnsavedWarning } from "./LorebookUnsavedWarning";
-import { estimateTokens } from "../shared/LorebookFormFields";
-import { ExportFormatDialog, type ExportFormatChoice } from "../../../../../shared/components/ui/ExportFormatDialog";
 import { useLorebookEditorDragDrop } from "./use-lorebook-editor-drag-drop";
 import { useLorebookEntrySelection } from "./use-lorebook-entry-selection";
 import { useLorebookOverviewForm } from "./use-lorebook-overview-form";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
 
-// ──────────────────────────────────────────────
-// Folder collapse state lives in localStorage — purely a UI preference, not
-// worth a native storage write on every toggle. Keyed per-lorebook so collapse
-// state is independent across books.
-// ──────────────────────────────────────────────
-const FOLDER_COLLAPSE_KEY_PREFIX = "lorebook-folder-collapsed:";
+const FOLDER_COLLAPSE_STORAGE_PREFIX = "lorebook-folder-collapsed:";
 
-function readCollapsedFolderIds(lorebookId: string | null): Set<string> {
-  if (!lorebookId || typeof window === "undefined") return new Set();
+function readCollapsedFolders(lorebookId: string): Set<string> {
   try {
-    const raw = window.localStorage.getItem(`${FOLDER_COLLAPSE_KEY_PREFIX}${lorebookId}`);
+    const raw = localStorage.getItem(`${FOLDER_COLLAPSE_STORAGE_PREFIX}${lorebookId}`);
     if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return new Set(parsed.filter((id): id is string => typeof id === "string"));
-    return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0));
   } catch {
     return new Set();
   }
 }
 
-function writeCollapsedFolderIds(lorebookId: string, ids: Set<string>) {
-  if (typeof window === "undefined") return;
+function writeCollapsedFolders(lorebookId: string, collapsedIds: ReadonlySet<string>): void {
   try {
-    window.localStorage.setItem(`${FOLDER_COLLAPSE_KEY_PREFIX}${lorebookId}`, JSON.stringify(Array.from(ids)));
+    const key = `${FOLDER_COLLAPSE_STORAGE_PREFIX}${lorebookId}`;
+    if (collapsedIds.size === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(Array.from(collapsedIds)));
+    }
   } catch {
-    /* localStorage unavailable / quota exceeded — silently degrade */
+    // Ignore storage quota or private-mode errors.
   }
 }
 
-function useDebouncedValue(value: string, delayMs: number): string {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    if (value === "") {
-      setDebounced("");
-      return;
-    }
-    const handle = window.setTimeout(() => setDebounced(value), delayMs);
-    return () => window.clearTimeout(handle);
-  }, [delayMs, value]);
-  return debounced;
+function readCharacterTags(character: CharacterSummary): string[] {
+  const raw = character.data?.tags;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((tag) => (typeof tag === "string" ? tag.trim() : "")).filter(Boolean);
+}
+
+function toCharacterResourceItem(character: CharacterSummary): LinkedResourceItem {
+  const name = character.data?.name?.trim() || "Unnamed Character";
+  const description = character.data?.description?.trim() || null;
+  const tags = readCharacterTags(character);
+  return {
+    id: character.id,
+    name,
+    description,
+    searchText: [name, description ?? "", ...tags],
+  };
+}
+
+function toPersonaResourceItem(raw: unknown): LinkedResourceItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const persona = raw as PersonaSummary;
+  if (typeof persona.id !== "string" || !persona.id.trim()) return null;
+  const name = persona.name?.trim() || "Unnamed Persona";
+  const description = persona.description?.trim() || null;
+  const tags = Array.isArray(persona.tags)
+    ? persona.tags.map((tag) => (typeof tag === "string" ? tag.trim() : "")).filter(Boolean)
+    : [];
+  return {
+    id: persona.id,
+    name,
+    description,
+    searchText: [name, description ?? "", ...tags],
+  };
+}
+
+function entryMatchesSearch(entry: LorebookEntry, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if ((entry.name ?? "").toLowerCase().includes(q)) return true;
+  if ((entry.description ?? "").toLowerCase().includes(q)) return true;
+  if ((entry.content ?? "").toLowerCase().includes(q)) return true;
+  if ((entry.tag ?? "").toLowerCase().includes(q)) return true;
+  if ((entry.group ?? "").toLowerCase().includes(q)) return true;
+  if ((entry.keys ?? []).some((key) => key.toLowerCase().includes(q))) return true;
+  if ((entry.secondaryKeys ?? []).some((key) => key.toLowerCase().includes(q))) return true;
+  return false;
+}
+
+function sortEntries(entries: LorebookEntry[], sort: EntrySortKey): LorebookEntry[] {
+  const copy = [...entries];
+  switch (sort) {
+    case "name-asc":
+      return copy.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
+    case "name-desc":
+      return copy.sort((a, b) => (b.name ?? "").localeCompare(a.name ?? ""));
+    case "tokens":
+      return copy.sort((a, b) => estimateTokens(b.content ?? "") - estimateTokens(a.content ?? ""));
+    case "keys":
+      return copy.sort((a, b) => (b.keys?.length ?? 0) - (a.keys?.length ?? 0));
+    case "newest":
+      return copy.sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || ""));
+    case "oldest":
+      return copy.sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || ""));
+    case "order":
+    default:
+      return copy.sort((a, b) => a.order - b.order);
+  }
 }
 
 export function LorebookEditor() {
   const lorebookId = useUIStore((s) => s.lorebookDetailId);
-  const focusEntryId = useUIStore((s) => s.lorebookEntryDetailId);
-  const closeDetail = useUIStore((s) => s.closeLorebookDetail);
+  const lorebookEntryDetailId = useUIStore((s) => s.lorebookEntryDetailId);
+  const closeLorebookDetail = useUIStore((s) => s.closeLorebookDetail);
   const clearLorebookEntryDetail = useUIStore((s) => s.clearLorebookEntryDetail);
+  const setEditorDirty = useUIStore((s) => s.setEditorDirty);
   const activeChat = useChatStore((s) => s.activeChat);
-  const { data: rawLorebook, isLoading, isError } = useLorebook(lorebookId);
-  const { data: rawLorebooks } = useLorebooks();
-  const { data: rawEntries } = useLorebookEntries(lorebookId);
-  const { data: rawFolders } = useLorebookFolders(lorebookId);
-  const { data: rawPersonas } = usePersonaSummaries();
+
+  const { data: lorebook, isLoading: lorebookLoading, isError: lorebookError } = useLorebook(lorebookId);
+  const { data: lorebooks = [] } = useLorebooks();
+  const { data: entries = [] } = useLorebookEntries(lorebookId);
+  const { data: folders = [] } = useLorebookFolders(lorebookId);
+  const { data: rawPersonas = [], isLoading: personasLoading, isError: personasError } = usePersonas(!!lorebookId);
+
   const updateLorebook = useUpdateLorebook();
   const deleteLorebook = useDeleteLorebook();
   const createEntry = useCreateLorebookEntry();
-  const reorderEntries = useReorderLorebookEntries();
   const createFolder = useCreateLorebookFolder();
+  const reorderEntries = useReorderLorebookEntries();
   const reorderFolders = useReorderLorebookFolders();
   const transferEntries = useTransferLorebookEntries();
   const unvectorizeEntries = useBulkUnvectorizeLorebookEntries();
 
-  const lorebook = rawLorebook as Lorebook | undefined;
-  const lorebooks = useMemo(() => (rawLorebooks ?? []) as Lorebook[], [rawLorebooks]);
-  const entries = useMemo(() => (rawEntries ?? []) as LorebookEntry[], [rawEntries]);
-  const folders = useMemo(() => (rawFolders ?? []) as LorebookFolder[], [rawFolders]);
-  const personas = useMemo(() => {
-    if (!rawPersonas) return [] as Array<{ id: string; name: string; comment?: string | null }>;
-    return rawPersonas.map((p) => ({
-      id: p.id,
-      name: p.name || "Unknown",
-      comment: p.comment ?? null,
-    }));
-  }, [rawPersonas]);
-  const activeChatLorebookIds = useMemo(() => {
-    if (!activeChat?.metadata) return [] as string[];
-    try {
-      const meta =
-        typeof activeChat.metadata === "string"
-          ? JSON.parse(activeChat.metadata)
-          : (activeChat.metadata as Record<string, unknown>);
-      return Array.isArray(meta.activeLorebookIds) ? meta.activeLorebookIds.map(String) : [];
-    } catch {
-      return [];
-    }
-  }, [activeChat?.metadata]);
-
   const [activeTab, setActiveTab] = useState<LorebookEditorTabId>("overview");
   const [expandedEntryId, setExpandedEntryId] = useState<string | null>(null);
-  const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const setEditorDirty = useUIStore((s) => s.setEditorDirty);
-  const [showUnsavedWarning, setShowUnsavedWarning] = useState(false);
   const [entrySearch, setEntrySearch] = useState("");
   const [entrySort, setEntrySort] = useState<EntrySortKey>("order");
-  // Keyword-test panel state. The panel is collapsed by default so it doesn't
-  // crowd the editor for users who don't need it. We debounce the text input
-  // so each keystroke doesn't re-run match computation against potentially
-  // hundreds of entries on every press.
-  const [keywordPreviewOpen, setKeywordPreviewOpen] = useState(false);
-  const [keywordPreviewText, setKeywordPreviewText] = useState("");
-  const [keywordPreviewDebounced, setKeywordPreviewDebounced] = useState("");
-  const [keywordPreviewTraceEntries, setKeywordPreviewTraceEntries] = useState<LorebookActivationTraceEntry[]>([]);
-  const keywordPreviewScanId = useRef(0);
-  useEffect(() => {
-    if (!focusEntryId) return;
-    if (!entries.some((entry) => entry.id === focusEntryId)) return;
-    setActiveTab("entries");
-    setExpandedEntryId(focusEntryId);
-    clearLorebookEntryDetail();
-  }, [clearLorebookEntryDetail, entries, focusEntryId]);
-  useEffect(() => {
-    const handle = window.setTimeout(() => setKeywordPreviewDebounced(keywordPreviewText), 150);
-    return () => window.clearTimeout(handle);
-  }, [keywordPreviewText]);
-  // ── Folder UI state ──
-  // Collapse state: persisted in localStorage, keyed per-lorebook. Loaded
-  // synchronously on mount so the initial render reflects the user's prior
-  // preference instead of a flash-of-everything-expanded.
-  const [collapsedFolderIds, setCollapsedFolderIds] = useState<Set<string>>(() => readCollapsedFolderIds(lorebookId));
-  // When the user opens a different lorebook, reload its collapse state.
-  useEffect(() => {
-    setCollapsedFolderIds(readCollapsedFolderIds(lorebookId));
-  }, [lorebookId]);
-  const toggleFolderCollapsed = useCallback(
-    (folderId: string) => {
-      if (!lorebookId) return;
-      setCollapsedFolderIds((prev) => {
-        const next = new Set<string>(prev);
-        if (next.has(folderId)) next.delete(folderId);
-        else next.add(folderId);
-        writeCollapsedFolderIds(lorebookId, next);
-        return next;
-      });
-    },
-    [lorebookId],
+  const [showUnsavedWarning, setShowUnsavedWarning] = useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [collapsedFolderIds, setCollapsedFolderIds] = useState<Set<string>>(() =>
+    lorebookId ? readCollapsedFolders(lorebookId) : new Set(),
   );
 
-  const {
-    lorebookDirty,
-    setLorebookDirty,
-    saving,
-    formName,
-    formDescription,
-    formCategory,
-    formEnabled,
-    formIsGlobal,
-    formExcludeFromVectorization,
-    formScanDepth,
-    formTokenBudget,
-    formRecursive,
-    formMaxRecursionDepth,
-    formCharacterIds,
-    formPersonaIds,
-    formTags,
-    newTag,
-    characterLinkSearch,
-    personaLinkSearch,
-    characterLinkPickerOpen,
-    personaLinkPickerOpen,
-    setFormName,
-    setFormDescription,
-    setFormCategory,
-    setFormEnabled,
-    setFormIsGlobal,
-    setFormExcludeFromVectorization,
-    setFormScanDepth,
-    setFormTokenBudget,
-    setFormRecursive,
-    setFormMaxRecursionDepth,
-    setFormCharacterIds,
-    setFormPersonaIds,
-    setFormTags,
-    setNewTag,
-    setCharacterLinkSearch,
-    setPersonaLinkSearch,
-    setCharacterLinkPickerOpen,
-    setPersonaLinkPickerOpen,
-    markLorebookDirty,
-    handleSaveLorebook,
-  } = useLorebookOverviewForm({
+  // Keyword test state
+  const [keywordTestOpen, setKeywordTestOpen] = useState(false);
+  const [keywordTestText, setKeywordTestText] = useState("");
+  const [previewMatches, setPreviewMatches] = useState<Map<string, "matched" | "constant">>(() => new Map());
+  const [traceEntries, setTraceEntries] = useState<LorebookActivationTraceEntry[]>([]);
+  const scanCounterRef = useRef(0);
+
+  const form = useLorebookOverviewForm({
     lorebook,
     lorebookId,
     onUpdateLorebook: updateLorebook.mutateAsync,
   });
+
+  // Debounce character picker search by 180ms.
+  const [debouncedCharacterSearch, setDebouncedCharacterSearch] = useState("");
   useEffect(() => {
-    setEditorDirty(lorebookDirty);
-  }, [lorebookDirty, setEditorDirty]);
+    const timer = setTimeout(() => {
+      setDebouncedCharacterSearch(form.characterLinkSearch.trim());
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [form.characterLinkSearch]);
 
-  const debouncedCharacterLinkSearch = useDebouncedValue(characterLinkSearch, 180);
-
-  const { data: linkedRawCharacters } = useCharacterSummariesByIds(formCharacterIds, formCharacterIds.length > 0);
-  const shouldLoadAllCharacters = characterLinkPickerOpen || activeTab === "entries";
+  const { data: linkedCharacters } = useCharacterSummariesByIds(form.formCharacterIds, !!lorebookId);
+  const shouldLoadAllCharacters = !!lorebookId && (form.characterLinkPickerOpen || activeTab === "entries");
   const {
-    data: allRawCharacters,
-    isFetching: allRawCharactersFetching,
-    isError: allRawCharactersError,
+    data: allCharacters = [],
+    isLoading: charactersLoading,
+    isError: charactersError,
   } = useCharacterSummaries(
     shouldLoadAllCharacters,
-    characterLinkPickerOpen ? debouncedCharacterLinkSearch : undefined,
-  );
-  const rawCharacters = useMemo(() => {
-    const byId = new Map<string, NonNullable<typeof linkedRawCharacters>[number]>();
-    for (const character of linkedRawCharacters ?? []) byId.set(character.id, character);
-    for (const character of allRawCharacters ?? []) byId.set(character.id, character);
-    return Array.from(byId.values());
-  }, [allRawCharacters, linkedRawCharacters]);
-  const characters = useMemo(() => {
-    return rawCharacters.map((c) => {
-      const parsed = c.data ?? {};
-      const tags = Array.isArray(parsed?.tags) ? parsed.tags.map(String).filter(Boolean) : [];
-      const name = typeof parsed?.name === "string" ? parsed.name : "Unknown";
-      const searchText = [
-        c.id,
-        name,
-        c.comment,
-        typeof parsed?.creator === "string" ? parsed.creator : null,
-        typeof parsed?.creator_notes === "string" ? parsed.creator_notes : null,
-        typeof parsed?.character_version === "string" ? parsed.character_version : null,
-        ...tags,
-      ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-      return { id: c.id, name, tags, searchText };
-    });
-  }, [rawCharacters]);
-  const characterTags = useMemo(
-    () => Array.from(new Set(characters.flatMap((character) => character.tags))).sort((a, b) => a.localeCompare(b)),
-    [characters],
+    form.characterLinkPickerOpen ? debouncedCharacterSearch : undefined,
   );
 
-  const characterNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const character of characters) map.set(character.id, character.name);
-    return map;
-  }, [characters]);
-  const personaNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const persona of personas)
-      map.set(persona.id, persona.comment ? `${persona.name} - ${persona.comment}` : persona.name);
-    return map;
-  }, [personas]);
-
-  const scopeSummary = useMemo(() => {
-    if (!formEnabled) return null;
-    if (formIsGlobal) return { text: "Global" };
-    if (lorebookId && activeChatLorebookIds.includes(lorebookId)) return { text: "Attached to this chat" };
-    if (formCharacterIds.length > 0 || formPersonaIds.length > 0) {
-      return {
-        characters:
-          formCharacterIds.length > 0
-            ? {
-                label: `${formCharacterIds.length} Character${formCharacterIds.length === 1 ? "" : "s"}:`,
-                names: formCharacterIds.map((id) => characterNameById.get(id) ?? id).join(", "),
-              }
-            : null,
-        personas:
-          formPersonaIds.length > 0
-            ? {
-                label: `${formPersonaIds.length} Persona${formPersonaIds.length === 1 ? "" : "s"}:`,
-                names: formPersonaIds.map((id) => personaNameById.get(id) ?? id).join(", "),
-              }
-            : null,
-      };
-    }
-    return { text: "Not active anywhere yet" };
-  }, [
-    activeChatLorebookIds,
-    characterNameById,
-    formCharacterIds,
-    formEnabled,
-    formIsGlobal,
-    formPersonaIds,
-    lorebookId,
-    personaNameById,
-  ]);
-
-  // Filtered + sorted entries (flat list — used when search is active or
-  // a non-Order sort is selected, both of which suppress folder grouping).
-  const filteredEntries = useMemo(() => {
-    let result = entries;
-    if (entrySearch) {
-      const q = entrySearch.toLowerCase();
-      result = result.filter(
-        (e) =>
-          e.name.toLowerCase().includes(q) ||
-          e.keys.some((k) => k.toLowerCase().includes(q)) ||
-          e.content.toLowerCase().includes(q),
-      );
-    }
-    switch (entrySort) {
-      case "name-asc":
-        return [...result].sort((a, b) => a.name.localeCompare(b.name));
-      case "name-desc":
-        return [...result].sort((a, b) => b.name.localeCompare(a.name));
-      case "tokens":
-        return [...result].sort((a, b) => estimateTokens(b.content) - estimateTokens(a.content));
-      case "keys":
-        return [...result].sort((a, b) => b.keys.length - a.keys.length);
-      case "newest":
-        return [...result].sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
-      case "oldest":
-        return [...result].sort((a, b) => (a.updatedAt ?? "").localeCompare(b.updatedAt ?? ""));
-      case "order":
-      default:
-        return [...result].sort((a, b) => a.order - b.order);
-    }
-  }, [entries, entrySearch, entrySort]);
-
-  // Folder grouping is only meaningful when the user is sorting by Order with
-  // no search — any other state would put entries out of their containers
-  // (e.g. "Name A→Z" interleaves entries from different folders).
-  const showFolderGrouping = entrySort === "order" && entrySearch.trim().length === 0;
-  /** Entries for a given container (null = root, string = folder.id), sorted by Order. */
-  const entriesByContainer = useMemo(() => {
-    const map = new Map<string | null, LorebookEntry[]>();
-    map.set(null, []);
-    for (const f of folders) map.set(f.id, []);
-    for (const e of entries) {
-      const key = e.folderId ?? null;
-      const list = map.get(key);
-      // If an entry's folderId points to a deleted folder, fall back to root.
-      if (list) list.push(e);
-      else map.get(null)!.push(e);
-    }
-    for (const list of map.values()) list.sort((a, b) => a.order - b.order);
-    return map;
-  }, [entries, folders]);
-
-  /** Folders grouped into a render-ready tree (roots + children-by-parent), each sorted by order. */
-  const folderForest = useMemo(() => buildFolderForest(folders), [folders]);
-
-  const {
-    canReorderEntries,
-    canReorderFolders,
-    draggingEntryIdx,
-    entryDragReadyRef,
-    entryDropIdx,
-    dragSourceContainer,
-    setDragSourceContainer,
-    dropTargetContainer,
-    draggingFolderId,
-    folderDragReadyRef,
-    folderDropTarget,
-    folderRootDropActive,
-    entryListRef,
-    resetEntryDragState,
-    resetFolderDragState,
-    handleEntryDragStart,
-    handleEntryDragOver,
-    handleFolderHeaderDragOver,
-    handleFolderBodyDragOver,
-    handleRootListDragOver,
-    commitEntryDrop,
-    handleFolderDragStart,
-    handleFolderDragOverRow,
-    handleFolderBodyNestDragOver,
-    handleRootFolderDragOver,
-    commitFolderDrop,
-  } = useLorebookEditorDragDrop({
-    lorebookId,
-    entries,
-    folders,
-    folderForest,
-    entriesByContainer,
-    showFolderGrouping,
-    reorderEntriesPending: reorderEntries.isPending,
-    reorderFoldersPending: reorderFolders.isPending,
-    onReorderEntries: reorderEntries.mutate,
-    onReorderFolders: reorderFolders.mutate,
-  });
-
-  // Keyword-test verdicts: for each entry, would the debounced preview text
-  // activate it? Honors useRegex / matchWholeWords / caseSensitive /
-  // secondaryKeys + selectiveLogic / enabled / constant. Skips runtime gates
-  // that have no meaning outside a live chat (timing, probability, character
-  // filters, semantic embeddings, recursive scan, group selection).
-  // Logic mirrors the original lorebook keyword scanner —
-  // both sides import the same shared helpers so the preview cannot drift.
+  // Sync editor dirty state to UI store.
   useEffect(() => {
-    const scanText = keywordPreviewDebounced;
-    const scanId = keywordPreviewScanId.current + 1;
-    keywordPreviewScanId.current = scanId;
-    if (!scanText.trim()) {
-      setKeywordPreviewTraceEntries([]);
+    setEditorDirty(form.lorebookDirty);
+    return () => {
+      setEditorDirty(false);
+    };
+  }, [form.lorebookDirty, setEditorDirty]);
+
+  // Reset per-lorebook UI state when switching lorebooks.
+  useEffect(() => {
+    setShowUnsavedWarning(false);
+    setExpandedEntryId(null);
+    setEntrySearch("");
+    setEntrySort("order");
+    setKeywordTestOpen(false);
+    setKeywordTestText("");
+    setPreviewMatches(new Map());
+    setTraceEntries([]);
+    setCollapsedFolderIds(lorebookId ? readCollapsedFolders(lorebookId) : new Set());
+  }, [lorebookId]);
+
+  // Close editor with a helpful toast if the lorebook was deleted or cannot be found.
+  const missingNotifiedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!lorebookId) {
+      missingNotifiedRef.current = null;
       return;
     }
-    void scanForActivatedEntriesWithTrace([{ role: "user", content: scanText }], entries, {
-      ignoreTiming: true,
-      generationTriggers: ["test_scan", "chat"],
-    }).then((result) => {
-      if (keywordPreviewScanId.current === scanId) setKeywordPreviewTraceEntries(result.trace.entries);
-    });
-  }, [entries, keywordPreviewDebounced]);
-
-  const previewMatches = useMemo(() => {
-    const result = new Map<string, "matched" | "constant">();
-    if (!keywordPreviewDebounced.trim()) return result;
-    for (const trace of keywordPreviewTraceEntries) {
-      if (trace.status !== "included") continue;
-      result.set(trace.entryId, trace.reason === "constant" ? "constant" : "matched");
+    if (lorebookError && missingNotifiedRef.current !== lorebookId) {
+      missingNotifiedRef.current = lorebookId;
+      toast.error("This lorebook no longer exists.");
+      setEditorDirty(false);
+      closeLorebookDetail();
     }
-    return result;
-  }, [keywordPreviewDebounced, keywordPreviewTraceEntries]);
+  }, [closeLorebookDetail, lorebookError, lorebookId, setEditorDirty]);
 
-  const previewActive = keywordPreviewDebounced.trim().length > 0;
-  const {
-    entrySelectionMode,
-    selectedEntryIds,
-    visibleEntryIds,
-    transferTargetLorebooks,
-    entryTransferTargetId,
-    setEntryTransferTargetId,
-    toggleEntrySelectionMode,
-    selectAllVisibleEntries,
-    clearEntrySelection,
-    exitEntrySelectionMode,
-    toggleEntrySelection,
-    transferSelectedEntries,
-    unvectorizeSelectedEntries,
-  } = useLorebookEntrySelection({
+  // Auto-open Entries tab and expand a targeted entry when opened via entry detail link.
+  useEffect(() => {
+    if (!lorebookEntryDetailId) return;
+    if (!entries.some((entry) => entry.id === lorebookEntryDetailId)) return;
+    setActiveTab("entries");
+    setExpandedEntryId(lorebookEntryDetailId);
+    clearLorebookEntryDetail();
+  }, [clearLorebookEntryDetail, entries, lorebookEntryDetailId]);
+
+  // Debounced (150ms) keyword preview scan with monotonic scan-id guard.
+  const keywordPreviewActive = keywordTestText.trim().length > 0;
+  useEffect(() => {
+    const scanText = keywordTestText.trim();
+    if (!scanText) {
+      scanCounterRef.current += 1;
+      setPreviewMatches(new Map());
+      setTraceEntries([]);
+      return;
+    }
+
+    const scanId = ++scanCounterRef.current;
+    const timer = setTimeout(() => {
+      void scanForActivatedEntriesWithTrace([{ role: "user", content: scanText }], entries, {
+        ignoreTiming: true,
+        generationTriggers: ["test_scan", "chat"],
+      })
+        .then((result) => {
+          if (scanCounterRef.current !== scanId) return;
+          const nextMatches = new Map<string, "matched" | "constant">();
+          for (const traceEntry of result.trace.entries) {
+            if (traceEntry.status === "included") {
+              nextMatches.set(traceEntry.entryId, traceEntry.reason === "constant" ? "constant" : "matched");
+            }
+          }
+          setPreviewMatches(nextMatches);
+          setTraceEntries(result.trace.entries);
+        })
+        .catch(() => {
+          if (scanCounterRef.current !== scanId) return;
+          setPreviewMatches(new Map());
+          setTraceEntries([]);
+        });
+    }, 150);
+
+    return () => clearTimeout(timer);
+  }, [entries, keywordTestText]);
+
+  const showFolderGrouping = entrySort === "order" && entrySearch.trim().length === 0;
+
+  const filteredEntries = useMemo(() => {
+    const matching = entrySearch.trim() ? entries.filter((entry) => entryMatchesSearch(entry, entrySearch)) : entries;
+    return sortEntries(matching, entrySort);
+  }, [entries, entrySearch, entrySort]);
+
+  const visibleTraceEntryIds = useMemo(() => filteredEntries.map((entry) => entry.id), [filteredEntries]);
+  const visibleEnabledEntryCount = useMemo(
+    () => filteredEntries.filter((entry) => entry.enabled).length,
+    [filteredEntries],
+  );
+
+  const selection = useLorebookEntrySelection({
     lorebookId,
     lorebooks,
     entries,
@@ -481,286 +308,403 @@ export function LorebookEditor() {
     onUnvectorizeEntries: unvectorizeEntries.mutateAsync,
   });
 
-  // Toggle the inline drawer for an entry. Single-expand keeps the page
-  // tidy; users can collapse the open one and click another to jump.
-  const visibleEntryIdSet = useMemo(() => new Set(visibleEntryIds), [visibleEntryIds]);
-  const visibleEnabledEntryCount = useMemo(
-    () => entries.filter((entry) => entry.enabled && visibleEntryIdSet.has(entry.id)).length,
-    [entries, visibleEntryIdSet],
+  const dragDrop = useLorebookEditorDragDrop({
+    lorebookId,
+    entries,
+    folders,
+    showFolderGrouping,
+    reorderEntriesPending: reorderEntries.isPending,
+    reorderFoldersPending: reorderFolders.isPending,
+    onReorderEntries: reorderEntries.mutate,
+    onReorderFolders: reorderFolders.mutate,
+  });
+
+  const toggleCollapseFolder = useCallback(
+    (folderId: string) => {
+      setCollapsedFolderIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(folderId)) next.delete(folderId);
+        else next.add(folderId);
+        if (lorebookId) writeCollapsedFolders(lorebookId, next);
+        return next;
+      });
+    },
+    [lorebookId],
   );
 
-  const toggleEntryExpanded = useCallback((entryId: string) => {
-    setExpandedEntryId((current) => (current === entryId ? null : entryId));
-  }, []);
-
-  const handleAddFolder = useCallback(async () => {
-    if (!lorebookId) return;
-    try {
-      await createFolder.mutateAsync({ lorebookId, name: "New Folder", enabled: true });
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't create folder. Try again." }));
+  const characterItems = useMemo<LinkedResourceItem[]>(() => {
+    const byId = new Map<string, LinkedResourceItem>();
+    for (const character of linkedCharacters) {
+      byId.set(character.id, toCharacterResourceItem(character));
     }
-  }, [lorebookId, createFolder]);
+    for (const character of allCharacters) {
+      byId.set(character.id, toCharacterResourceItem(character));
+    }
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [allCharacters, linkedCharacters]);
 
-  const handleAddEntry = useCallback(async () => {
-    if (!lorebookId) return;
-    try {
-      const result = await createEntry.mutateAsync({
-        lorebookId,
-        name: "New Entry",
-        content: "",
-        keys: [],
+  const personaItems = useMemo<LinkedResourceItem[]>(() => {
+    return rawPersonas
+      .map(toPersonaResourceItem)
+      .filter((item): item is LinkedResourceItem => item !== null)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [rawPersonas]);
+
+  const entryFilterCharacters = useMemo(() => {
+    const byId = new Map<string, { id: string; name: string; tags: string[] }>();
+    for (const character of [...linkedCharacters, ...allCharacters]) {
+      byId.set(character.id, {
+        id: character.id,
+        name: character.data?.name?.trim() || "Unnamed Character",
+        tags: readCharacterTags(character),
       });
-      if (result && typeof result === "object" && "id" in result) {
-        // Auto-expand the new entry's drawer so the user can fill it in.
-        setExpandedEntryId((result as LorebookEntry).id);
-        setActiveTab("entries");
-      }
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't create entry. Try again." }));
     }
-  }, [lorebookId, createEntry]);
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [allCharacters, linkedCharacters]);
+
+  const entryFilterCharacterTags = useMemo(() => {
+    const tagSet = new Set<string>();
+    for (const character of entryFilterCharacters) {
+      for (const tag of character.tags) tagSet.add(tag);
+    }
+    return Array.from(tagSet).sort((a, b) => a.localeCompare(b));
+  }, [entryFilterCharacters]);
+
+  const tagSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of lorebooks) {
+      if (Array.isArray(item.tags)) {
+        for (const tag of item.tags) {
+          if (typeof tag === "string" && tag.trim()) set.add(tag.trim());
+        }
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [lorebooks]);
+
+  const scopeSummary = useMemo<LorebookOverviewScopeSummary>(() => {
+    const activeInChat =
+      !!activeChat &&
+      !!lorebook &&
+      resolveActiveLorebookScopeReasons(
+        {
+          ...lorebook,
+          enabled: form.formEnabled,
+          isGlobal: form.formIsGlobal,
+          characterIds: form.formIsGlobal ? [] : form.formCharacterIds,
+          personaIds: form.formIsGlobal ? [] : form.formPersonaIds,
+        },
+        {
+          chat: activeChat,
+          characters: (activeChat.characterIds ?? []).map((id) => ({ id })),
+          persona: activeChat.personaId ? { id: activeChat.personaId } : null,
+        },
+      ).length > 0;
+
+    if (form.formIsGlobal) {
+      return {
+        label: "All chats (Global)",
+        detail: "Available across every conversation",
+        active: activeInChat,
+      };
+    }
+
+    const parts: string[] = [];
+    if (form.formCharacterIds.length > 0) {
+      parts.push(`${form.formCharacterIds.length} ${form.formCharacterIds.length === 1 ? "character" : "characters"}`);
+    }
+    if (form.formPersonaIds.length > 0) {
+      parts.push(`${form.formPersonaIds.length} ${form.formPersonaIds.length === 1 ? "persona" : "personas"}`);
+    }
+    if (lorebook?.chatId) {
+      parts.push("1 chat");
+    }
+
+    if (parts.length === 0) {
+      return {
+        label: "Manual / Chat selection",
+        detail: "Enable per chat or link to characters/personas",
+        active: activeInChat,
+      };
+    }
+
+    return {
+      label: parts.join(" • "),
+      detail: lorebook?.scope?.mode === "disabled" ? "Scope disabled" : "Auto-activates when linked owner is present",
+      active: activeInChat,
+    };
+  }, [activeChat, form.formCharacterIds, form.formEnabled, form.formIsGlobal, form.formPersonaIds, lorebook]);
 
   const handleClose = useCallback(() => {
-    if (lorebookDirty) {
+    if (form.lorebookDirty) {
       setShowUnsavedWarning(true);
-    } else {
-      closeDetail();
-    }
-  }, [lorebookDirty, closeDetail]);
-
-  // If the editor is opened with a `lorebookId` that no longer resolves on
-  // native storage (a stale pointer carried over from another Marinara
-  // instance's character export, or one that survived an auto-import that
-  // errored), the loading branch — `isLoading || !lorebook` — would render
-  // a shimmer forever. Detect the 404 explicitly and bail back to the
-  // previous view with a toast so the user is not stranded.
-  useEffect(() => {
-    if (!lorebookId) return;
-    if (isError) {
-      toast.error("This lorebook no longer exists. It may have been deleted; pick another from the Lorebooks list.");
-      closeDetail();
-    }
-  }, [lorebookId, isError, closeDetail]);
-
-  const handleDelete = useCallback(async () => {
-    if (!lorebookId) return;
-    if (
-      !(await showConfirmDialog({
-        title: "Delete Lorebook",
-        message: "Delete this lorebook? All entries will be lost.",
-        confirmLabel: "Delete",
-        tone: "destructive",
-      }))
-    ) {
       return;
     }
+    setEditorDirty(false);
+    closeLorebookDetail();
+  }, [closeLorebookDetail, form.lorebookDirty, setEditorDirty]);
+
+  const handleDiscardAndClose = useCallback(() => {
+    setShowUnsavedWarning(false);
+    form.setLorebookDirty(false);
+    setEditorDirty(false);
+    closeLorebookDetail();
+  }, [closeLorebookDetail, form, setEditorDirty]);
+
+  const handleSaveAndClose = useCallback(async () => {
+    const saved = await form.handleSaveLorebook();
+    if (!saved) return;
+    setShowUnsavedWarning(false);
+    setEditorDirty(false);
+    closeLorebookDetail();
+  }, [closeLorebookDetail, form, setEditorDirty]);
+
+  const handleDeleteLorebook = useCallback(async () => {
+    if (!lorebookId) return;
+    const confirmed = await showConfirmDialog({
+      title: "Delete Lorebook",
+      message: `Delete "${form.formName.trim() || lorebook?.name || "this lorebook"}" and all of its entries? This cannot be undone.`,
+      confirmLabel: "Delete",
+      tone: "destructive",
+    });
+    if (!confirmed) return;
+
     try {
       await deleteLorebook.mutateAsync(lorebookId);
-      closeDetail();
+      form.setLorebookDirty(false);
+      setEditorDirty(false);
+      closeLorebookDetail();
+      toast.success("Lorebook deleted.");
     } catch (error) {
       toast.error(toUserMessage(error, { fallback: "Couldn't delete lorebook. Try again." }));
     }
-  }, [lorebookId, deleteLorebook, closeDetail]);
+  }, [closeLorebookDetail, deleteLorebook, form, lorebook?.name, lorebookId, setEditorDirty]);
 
-  const handleExportLorebook = useCallback(
+  const handleExportSelect = useCallback(
     async (format: ExportFormatChoice) => {
       if (!lorebookId) return;
+      setExportDialogOpen(false);
       try {
-        const payload = await exportApi.lorebook(lorebookId, format);
+        const apiFormat = format === "compatible" ? "compatible" : "native";
+        const payload = await exportApi.lorebook(lorebookId, apiFormat);
         triggerDownloadWithToast(payload, "Lorebook exported.");
-        setExportDialogOpen(false);
       } catch (error) {
-        toastExportError(error, "Couldn't export the lorebook. Try again.");
+        toastExportError(error, "Couldn't export this lorebook. Try again.");
       }
     },
     [lorebookId],
   );
 
-  // ── Loading ──
-  if (isLoading || !lorebook) {
+  const handleAddFolder = useCallback(() => {
+    if (!lorebookId) return;
+    const nextOrder = folders.reduce((max, folder) => Math.max(max, folder.order), -1) + 1;
+    createFolder.mutate({
+      lorebookId,
+      name: "New Folder",
+      enabled: true,
+      order: nextOrder,
+    });
+  }, [createFolder, folders, lorebookId]);
+
+  const handleAddEntry = useCallback(async () => {
+    if (!lorebookId) return;
+    const nextOrder = entries.reduce((max, entry) => Math.max(max, entry.order), -1) + 1;
+    try {
+      const created = await createEntry.mutateAsync({
+        lorebookId,
+        name: "New Entry",
+        order: nextOrder,
+      });
+      setActiveTab("entries");
+      if (created?.id) {
+        setExpandedEntryId(created.id);
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Couldn't create entry. Try again." }));
+    }
+  }, [createEntry, entries, lorebookId]);
+
+  if (!lorebookId) return null;
+
+  if (lorebookLoading || !lorebook) {
     return (
-      <div className="flex flex-1 items-center justify-center">
-        <div className="shimmer h-8 w-48 rounded-xl" />
+      <div className="flex h-full flex-col bg-[var(--background)] p-6">
+        <div className="h-10 w-64 animate-pulse rounded-xl bg-[var(--secondary)]" />
+        <div className="mt-6 space-y-3">
+          <div className="h-12 animate-pulse rounded-xl bg-[var(--secondary)]" />
+          <div className="h-28 animate-pulse rounded-xl bg-[var(--secondary)]" />
+          <div className="h-20 animate-pulse rounded-xl bg-[var(--secondary)]" />
+        </div>
       </div>
     );
   }
 
-  // ── Main editor ──
   return (
-    <div className="flex flex-1 flex-col overflow-hidden">
-      <ExportFormatDialog
-        open={exportDialogOpen}
-        title="Export Lorebook"
-        description="Native keeps De-Koi folders and entry fields. Compatible exports a folderless World Info JSON for other roleplay tools."
-        onClose={() => setExportDialogOpen(false)}
-        onSelect={(format: ExportFormatChoice) => void handleExportLorebook(format)}
+    <div className="@container flex h-full min-h-0 flex-col bg-[var(--background)]">
+      <LorebookEditorHeader
+        name={form.formName || lorebook.name}
+        category={form.formCategory}
+        entryCount={entries.length}
+        dirty={form.lorebookDirty}
+        saving={form.saving}
+        onClose={handleClose}
+        onSave={() => void form.handleSaveLorebook()}
+        onExport={() => setExportDialogOpen(true)}
+        onDelete={() => void handleDeleteLorebook()}
       />
 
       {showUnsavedWarning && (
         <LorebookUnsavedWarning
           onKeepEditing={() => setShowUnsavedWarning(false)}
-          onDiscardAndClose={() => {
-            setShowUnsavedWarning(false);
-            setLorebookDirty(false);
-            closeDetail();
-          }}
-          onSaveAndClose={() => {
-            void (async () => {
-              if (await handleSaveLorebook()) {
-                setShowUnsavedWarning(false);
-                closeDetail();
-              }
-            })();
-          }}
+          onDiscardAndClose={handleDiscardAndClose}
+          onSaveAndClose={() => void handleSaveAndClose()}
         />
       )}
 
-      <LorebookEditorHeader
-        name={lorebook.name}
-        category={lorebook.category}
-        entryCount={entries.length}
-        dirty={lorebookDirty}
-        saving={saving}
-        onClose={handleClose}
-        onSave={handleSaveLorebook}
-        onExport={() => setExportDialogOpen(true)}
-        onDelete={handleDelete}
-      />
-
-      {/* Body: Side-tabs + Content */}
-      <div className="flex flex-1 overflow-hidden @max-5xl:flex-col">
+      <div className="flex min-h-0 flex-1 flex-row @max-5xl:flex-col">
         <LorebookEditorTabs activeTab={activeTab} entriesCount={entries.length} onChange={setActiveTab} />
 
-        {/* Tab Content */}
-        <div className="flex-1 overflow-y-auto p-6 @max-5xl:p-4">
-          <div className="mx-auto max-w-3xl">
-            {activeTab === "overview" && (
-              <LorebookOverviewTab
-                lorebookId={lorebookId!}
-                entries={entries}
-                persistedExcludeFromVectorization={lorebook.excludeFromVectorization}
-                name={formName}
-                description={formDescription}
-                tags={formTags}
-                newTag={newTag}
-                category={formCategory}
-                enabled={formEnabled}
-                global={formIsGlobal}
-                excludeFromVectorization={formExcludeFromVectorization}
-                scanDepth={formScanDepth}
-                tokenBudget={formTokenBudget}
-                recursive={formRecursive}
-                maxRecursionDepth={formMaxRecursionDepth}
-                characterIds={formCharacterIds}
-                personaIds={formPersonaIds}
-                characters={characters}
-                personas={personas}
-                scopeSummary={scopeSummary}
-                characterLinkSearch={characterLinkSearch}
-                debouncedCharacterLinkSearch={debouncedCharacterLinkSearch}
-                personaLinkSearch={personaLinkSearch}
-                characterLinkPickerOpen={characterLinkPickerOpen}
-                personaLinkPickerOpen={personaLinkPickerOpen}
-                allRawCharactersFetching={allRawCharactersFetching}
-                allRawCharactersError={allRawCharactersError}
-                onNameChange={setFormName}
-                onDescriptionChange={setFormDescription}
-                onTagsChange={setFormTags}
-                onNewTagChange={setNewTag}
-                onCategoryChange={setFormCategory}
-                onEnabledChange={setFormEnabled}
-                onGlobalChange={setFormIsGlobal}
-                onExcludeFromVectorizationChange={setFormExcludeFromVectorization}
-                onScanDepthChange={setFormScanDepth}
-                onTokenBudgetChange={setFormTokenBudget}
-                onRecursiveChange={setFormRecursive}
-                onMaxRecursionDepthChange={setFormMaxRecursionDepth}
-                onCharacterIdsChange={setFormCharacterIds}
-                onPersonaIdsChange={setFormPersonaIds}
-                onCharacterLinkSearchChange={setCharacterLinkSearch}
-                onPersonaLinkSearchChange={setPersonaLinkSearch}
-                onCharacterLinkPickerOpenChange={setCharacterLinkPickerOpen}
-                onPersonaLinkPickerOpenChange={setPersonaLinkPickerOpen}
-                onDirty={markLorebookDirty}
-              />
-            )}
-            {activeTab === "entries" && (
-              <LorebookEntriesTab
-                lorebookId={lorebookId}
-                entries={entries}
-                folders={folders}
-                folderForest={folderForest}
-                filteredEntries={filteredEntries}
-                entriesByContainer={entriesByContainer}
-                characters={characters}
-                characterTags={characterTags}
-                entrySearch={entrySearch}
-                entrySort={entrySort}
-                keywordPreviewOpen={keywordPreviewOpen}
-                keywordPreviewText={keywordPreviewText}
-                previewActive={previewActive}
-                traceEntries={keywordPreviewTraceEntries}
-                visibleTraceEntryIds={visibleEntryIds}
-                visibleEnabledEntryCount={visibleEnabledEntryCount}
-                entrySelectionMode={entrySelectionMode}
-                selectedEntryIds={selectedEntryIds}
-                visibleEntryIds={visibleEntryIds}
-                transferTargetLorebooks={transferTargetLorebooks}
-                entryTransferTargetId={entryTransferTargetId}
-                transferPending={transferEntries.isPending}
-                unvectorizePending={unvectorizeEntries.isPending}
-                showFolderGrouping={showFolderGrouping}
-                canReorderEntries={canReorderEntries}
-                canReorderFolders={canReorderFolders}
-                collapsedFolderIds={collapsedFolderIds}
-                draggingFolderId={draggingFolderId}
-                folderDropTarget={folderDropTarget}
-                folderRootDropActive={folderRootDropActive}
-                draggingEntryIdx={draggingEntryIdx}
-                entryDropIdx={entryDropIdx}
-                dragSourceContainer={dragSourceContainer}
-                dropTargetContainer={dropTargetContainer}
-                expandedEntryId={expandedEntryId}
-                previewMatches={previewMatches}
-                entryListRef={entryListRef}
-                entryDragReadyRef={entryDragReadyRef}
-                folderDragReadyRef={folderDragReadyRef}
-                onEntrySearchChange={setEntrySearch}
-                onEntrySortChange={setEntrySort}
-                onToggleSelectionMode={toggleEntrySelectionMode}
-                onSelectAllVisible={selectAllVisibleEntries}
-                onClearSelection={clearEntrySelection}
-                onTransferTargetChange={setEntryTransferTargetId}
-                onTransferEntries={(mode) => void transferSelectedEntries(mode)}
-                onUnvectorizeSelectedEntries={() => void unvectorizeSelectedEntries()}
-                onExitSelectionMode={exitEntrySelectionMode}
-                onAddFolder={handleAddFolder}
-                onAddEntry={handleAddEntry}
-                onKeywordPreviewOpenChange={setKeywordPreviewOpen}
-                onKeywordPreviewTextChange={setKeywordPreviewText}
-                onToggleFolderCollapsed={toggleFolderCollapsed}
-                onSetDragSourceContainer={setDragSourceContainer}
-                onFolderDragStart={handleFolderDragStart}
-                onFolderHeaderDragOver={handleFolderHeaderDragOver}
-                onFolderDragOverRow={handleFolderDragOverRow}
-                onFolderBodyNestDragOver={handleFolderBodyNestDragOver}
-                onCommitEntryDrop={commitEntryDrop}
-                onCommitFolderDrop={commitFolderDrop}
-                onResetFolderDragState={resetFolderDragState}
-                onResetEntryDragState={resetEntryDragState}
-                onFolderBodyDragOver={handleFolderBodyDragOver}
-                onRootListDragOver={handleRootListDragOver}
-                onRootFolderDragOver={handleRootFolderDragOver}
-                onEntryDragStart={handleEntryDragStart}
-                onEntryDragOver={handleEntryDragOver}
-                onToggleEntryExpanded={toggleEntryExpanded}
-                onToggleEntrySelection={toggleEntrySelection}
-              />
-            )}
-          </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          {activeTab === "overview" ? (
+            <LorebookOverviewTab
+              lorebookId={lorebook.id}
+              entries={entries}
+              name={form.formName}
+              onNameChange={form.setFormName}
+              description={form.formDescription}
+              onDescriptionChange={form.setFormDescription}
+              category={form.formCategory}
+              onCategoryChange={form.setFormCategory}
+              tags={form.formTags}
+              newTag={form.newTag}
+              tagSuggestions={tagSuggestions}
+              onNewTagChange={form.setNewTag}
+              onTagsChange={form.setFormTags}
+              enabled={form.formEnabled}
+              onEnabledChange={form.setFormEnabled}
+              isGlobal={form.formIsGlobal}
+              onIsGlobalChange={form.setFormIsGlobal}
+              scopeSummary={scopeSummary}
+              excludeFromVectorization={form.formExcludeFromVectorization}
+              persistedExcludeFromVectorization={lorebook.excludeFromVectorization}
+              onExcludeFromVectorizationChange={form.setFormExcludeFromVectorization}
+              scanDepth={form.formScanDepth}
+              onScanDepthChange={form.setFormScanDepth}
+              tokenBudget={form.formTokenBudget}
+              onTokenBudgetChange={form.setFormTokenBudget}
+              recursive={form.formRecursive}
+              onRecursiveChange={form.setFormRecursive}
+              maxRecursionDepth={form.formMaxRecursionDepth}
+              onMaxRecursionDepthChange={form.setFormMaxRecursionDepth}
+              characterItems={characterItems}
+              characterIds={form.formCharacterIds}
+              characterSearch={form.characterLinkSearch}
+              onCharacterSearchChange={form.setCharacterLinkSearch}
+              characterPickerOpen={form.characterLinkPickerOpen}
+              onCharacterPickerOpen={() => form.setCharacterLinkPickerOpen(true)}
+              onCharacterPickerClose={() => {
+                form.setCharacterLinkPickerOpen(false);
+                form.setCharacterLinkSearch("");
+              }}
+              onAddCharacter={(id) => form.setFormCharacterIds((prev) => (prev.includes(id) ? prev : [...prev, id]))}
+              onRemoveCharacter={(id) => form.setFormCharacterIds((prev) => prev.filter((item) => item !== id))}
+              charactersLoading={charactersLoading}
+              charactersError={charactersError}
+              personaItems={personaItems}
+              personaIds={form.formPersonaIds}
+              personaSearch={form.personaLinkSearch}
+              onPersonaSearchChange={form.setPersonaLinkSearch}
+              personaPickerOpen={form.personaLinkPickerOpen}
+              onPersonaPickerOpen={() => form.setPersonaLinkPickerOpen(true)}
+              onPersonaPickerClose={() => {
+                form.setPersonaLinkPickerOpen(false);
+                form.setPersonaLinkSearch("");
+              }}
+              onAddPersona={(id) => form.setFormPersonaIds((prev) => (prev.includes(id) ? prev : [...prev, id]))}
+              onRemovePersona={(id) => form.setFormPersonaIds((prev) => prev.filter((item) => item !== id))}
+              personasLoading={personasLoading}
+              personasError={personasError}
+              onDirty={form.markLorebookDirty}
+            />
+          ) : (
+            <LorebookEntriesTab
+              lorebookId={lorebook.id}
+              entries={entries}
+              filteredEntries={filteredEntries}
+              folders={folders}
+              characters={entryFilterCharacters}
+              characterTags={entryFilterCharacterTags}
+              expandedEntryId={expandedEntryId}
+              onToggleExpandEntry={(entryId) => setExpandedEntryId((prev) => (prev === entryId ? null : entryId))}
+              collapsedFolderIds={collapsedFolderIds}
+              onToggleCollapseFolder={toggleCollapseFolder}
+              search={entrySearch}
+              sort={entrySort}
+              showFolderGrouping={showFolderGrouping}
+              onSearchChange={setEntrySearch}
+              onSortChange={setEntrySort}
+              onAddFolder={handleAddFolder}
+              onAddEntry={() => void handleAddEntry()}
+              selectionMode={selection.entrySelectionMode}
+              selectedEntryIds={selection.selectedEntryIds}
+              visibleEntryCount={selection.visibleEntryIds.length}
+              transferTargetLorebooks={selection.transferTargetLorebooks}
+              transferTargetId={selection.entryTransferTargetId}
+              transferPending={transferEntries.isPending}
+              unvectorizePending={unvectorizeEntries.isPending}
+              onToggleSelectionMode={selection.toggleEntrySelectionMode}
+              onToggleEntrySelection={selection.toggleEntrySelection}
+              onSelectAllVisible={selection.selectAllVisibleEntries}
+              onClearSelection={selection.clearEntrySelection}
+              onTransferTargetChange={selection.setEntryTransferTargetId}
+              onCopySelected={() => void selection.transferSelectedEntries("copy")}
+              onMoveSelected={() => void selection.transferSelectedEntries("move")}
+              onUnvectorizeSelected={() => void selection.unvectorizeSelectedEntries()}
+              onExitSelectionMode={selection.exitEntrySelectionMode}
+              keywordTestOpen={keywordTestOpen}
+              keywordTestText={keywordTestText}
+              keywordPreviewActive={keywordPreviewActive}
+              previewMatches={previewMatches}
+              traceEntries={traceEntries}
+              visibleTraceEntryIds={visibleTraceEntryIds}
+              visibleEnabledEntryCount={visibleEnabledEntryCount}
+              onKeywordTestOpenChange={setKeywordTestOpen}
+              onKeywordTestTextChange={setKeywordTestText}
+              canReorderEntries={dragDrop.canReorderEntries}
+              canReorderFolders={dragDrop.canReorderFolders}
+              draggedEntryId={dragDrop.draggedEntryId}
+              dropTarget={dragDrop.dropTarget}
+              dropFolderId={dragDrop.dropFolderId}
+              dropRoot={dragDrop.dropRoot}
+              draggedFolderId={dragDrop.draggedFolderId}
+              folderDropTarget={dragDrop.folderDropTarget}
+              folderDropRoot={dragDrop.folderDropRoot}
+              entryListRef={dragDrop.entryListRef}
+              onEntryDragHandleMouseDown={dragDrop.handleEntryDragHandleMouseDown}
+              onEntryDragStart={dragDrop.handleEntryDragStart}
+              onEntryDragOver={dragDrop.handleEntryDragOver}
+              onEntryDrop={dragDrop.handleEntryDrop}
+              onEntryDragEnd={dragDrop.handleEntryDragEnd}
+              onFolderDragHandleMouseDown={dragDrop.handleFolderDragHandleMouseDown}
+              onFolderDragStart={dragDrop.handleFolderDragStart}
+              onFolderHeaderDragOver={dragDrop.handleFolderHeaderDragOver}
+              onFolderHeaderDrop={dragDrop.handleFolderHeaderDrop}
+              onFolderBodyDragOver={dragDrop.handleFolderBodyDragOver}
+              onFolderBodyDrop={dragDrop.handleFolderBodyDrop}
+              onRootDragOver={dragDrop.handleRootDragOver}
+              onRootDrop={dragDrop.handleRootDrop}
+              onFolderDragEnd={dragDrop.handleFolderDragEnd}
+            />
+          )}
         </div>
       </div>
+
+      <ExportFormatDialog
+        open={exportDialogOpen}
+        title="Export Lorebook"
+        onClose={() => setExportDialogOpen(false)}
+        onSelect={(format) => void handleExportSelect(format)}
+      />
     </div>
   );
 }

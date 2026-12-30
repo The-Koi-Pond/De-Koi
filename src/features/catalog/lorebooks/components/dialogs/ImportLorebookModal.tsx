@@ -1,184 +1,261 @@
-// ──────────────────────────────────────────────
-// Modal: Import Lorebook (JSON)
-// ──────────────────────────────────────────────
-import { useState, useRef } from "react";
-import { Modal } from "../../../../../shared/components/ui/Modal";
-import { Download, FileJson, CheckCircle, XCircle, Loader2 } from "lucide-react";
+import { useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { importApi } from "../../../../../shared/api/import-api";
+import { AlertCircle, CheckCircle2, FileJson, Loader2, Upload } from "lucide-react";
 
-interface Props {
+import { importApi } from "../../../../../shared/api/import-api";
+import { Modal } from "../../../../../shared/components/ui/Modal";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { cn } from "../../../../../shared/lib/utils";
+import { lorebookKeys } from "../../query-keys";
+
+interface ImportLorebookModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-export function ImportLorebookModal({ open, onClose }: Props) {
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [status, setStatus] = useState<"idle" | "loading" | "done">("idle");
-  const [results, setResults] = useState<Array<{ filename: string; success: boolean; message: string }>>([]);
-  const [dragOver, setDragOver] = useState(false);
-  const qc = useQueryClient();
+interface ImportFileResult {
+  filename: string;
+  success: boolean;
+  message: string;
+}
 
-  const handleFiles = async (files: File[]) => {
-    if (files.length === 0) return;
-    setStatus("loading");
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isMarinaraEnvelope(json: Record<string, unknown>): boolean {
+  return json.version === 1 && typeof json.type === "string" && json.type.startsWith("marinara_");
+}
+
+function describeImportSuccess(response: unknown): string {
+  if (isPlainRecord(response)) {
+    const name = typeof response.name === "string" && response.name.trim() ? response.name.trim() : null;
+    const entryCount =
+      typeof response.entriesImported === "number"
+        ? response.entriesImported
+        : typeof response.entryCount === "number"
+          ? response.entryCount
+          : null;
+    if (name && entryCount !== null) {
+      return `Imported "${name}" (${entryCount} ${entryCount === 1 ? "entry" : "entries"})`;
+    }
+    if (name) return `Imported "${name}"`;
+    if (entryCount !== null) return `Imported ${entryCount} ${entryCount === 1 ? "entry" : "entries"}`;
+  }
+  return "Imported successfully";
+}
+
+export function ImportLorebookModal({ open, onClose }: ImportLorebookModalProps) {
+  const queryClient = useQueryClient();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [dragging, setDragging] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [results, setResults] = useState<ImportFileResult[]>([]);
+
+  const handleClose = () => {
+    setDragging(false);
+    setImporting(false);
     setResults([]);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    onClose();
+  };
 
-    const nextResults: Array<{ filename: string; success: boolean; message: string }> = [];
+  const processFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0 || importing) return;
+
+    setImporting(true);
+    const nextResults: ImportFileResult[] = [];
+    let anySucceeded = false;
+
     for (const file of files) {
       try {
-        const text = await file.text();
-        const json = JSON.parse(text) as Record<string, unknown>;
+        const rawText = await file.text();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          nextResults.push({
+            filename: file.name,
+            success: false,
+            message: "Invalid JSON file.",
+          });
+          continue;
+        }
 
-        // Accept any `marinara_*` envelope so unsupported types route to the
-        // Marinara importer and surface a clear "Unknown Marinara import type"
-        // error instead of falling through to the permissive ST importer,
-        // which would silently create an empty lorebook.
-        const isMarinaraEnvelope =
-          json.version === 1 && typeof json.type === "string" && (json.type as string).startsWith("marinara_");
-        const payload = isMarinaraEnvelope
-          ? {
-              ...json,
-              timestampOverrides: {
-                createdAt: file.lastModified,
-                updatedAt: file.lastModified,
-              },
-            }
-          : {
-              ...json,
+        if (!isPlainRecord(parsed)) {
+          nextResults.push({
+            filename: file.name,
+            success: false,
+            message: "Expected a JSON object.",
+          });
+          continue;
+        }
+
+        const timestampOverrides = {
+          createdAt: file.lastModified,
+          updatedAt: file.lastModified,
+        };
+
+        const response = isMarinaraEnvelope(parsed)
+          ? await importApi.marinara<unknown>({
+              ...parsed,
+              timestampOverrides,
+            })
+          : await importApi.stLorebook<unknown>({
+              ...parsed,
               __filename: file.name.replace(/\.json$/i, ""),
-              timestampOverrides: {
-                createdAt: file.lastModified,
-                updatedAt: file.lastModified,
-              },
-            };
+              timestampOverrides,
+            });
 
-        const data = isMarinaraEnvelope
-          ? await importApi.marinara<{ success: boolean; error?: string }>(payload)
-          : await importApi.stLorebook<{ success: boolean; error?: string }>(payload);
+        anySucceeded = true;
         nextResults.push({
           filename: file.name,
-          success: data.success,
-          message: data.success ? "Imported lorebook" : (data.error ?? "Import failed"),
+          success: true,
+          message: describeImportSuccess(response),
         });
       } catch (error) {
         nextResults.push({
           filename: file.name,
           success: false,
-          message: error instanceof Error ? error.message : "Failed to parse file",
+          message: toUserMessage(error, { fallback: "Couldn't import lorebook file." }),
         });
       }
     }
 
+    if (anySucceeded) {
+      void queryClient.invalidateQueries({ queryKey: lorebookKeys.all });
+    }
+
     setResults(nextResults);
-    setStatus("done");
-    if (nextResults.some((result) => result.success)) {
-      qc.invalidateQueries({ queryKey: ["lorebooks"] });
+    setImporting(false);
+  };
+
+  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (files && files.length > 0) {
+      void processFiles(files);
+    }
+    event.target.value = "";
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    if (!dragging) setDragging(true);
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    setDragging(false);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    const files = event.dataTransfer.files;
+    if (files && files.length > 0) {
+      void processFiles(files);
     }
   };
 
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    handleFiles(Array.from(e.dataTransfer.files));
-  };
-
-  const reset = () => {
-    setStatus("idle");
-    setResults([]);
-  };
+  const succeededCount = results.filter((item) => item.success).length;
+  const failedCount = results.length - succeededCount;
 
   return (
-    <Modal
-      open={open}
-      onClose={() => {
-        reset();
-        onClose();
-      }}
-      title="Import Lorebook"
-    >
+    <Modal open={open} onClose={handleClose} title="Import Lorebook">
       <div className="flex flex-col gap-4">
-        <div
+        <input ref={fileInputRef} type="file" accept=".json" multiple onChange={handleFileChange} className="hidden" />
+
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onClick={() => fileRef.current?.click()}
-          className={`flex cursor-pointer flex-col items-center gap-3 rounded-xl border-2 border-dashed p-8 transition-all ${
-            dragOver
+          disabled={importing}
+          className={cn(
+            "flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors",
+            dragging
               ? "border-[var(--primary)] bg-[var(--primary)]/10"
-              : "border-[var(--border)] hover:border-[var(--muted-foreground)] hover:bg-[var(--secondary)]/50"
-          }`}
+              : "border-[var(--border)] bg-[var(--secondary)]/40 hover:border-[var(--primary)]/60 hover:bg-[var(--secondary)]/70",
+            importing && "cursor-wait opacity-70",
+          )}
         >
-          <Download size="2rem" className={dragOver ? "text-[var(--primary)]" : "text-[var(--muted-foreground)]"} />
-          <p className="text-sm font-medium">Drop one or more lorebook files here or click to browse</p>
-          <span className="flex items-center gap-1 rounded-full bg-[var(--secondary)] px-2.5 py-1 text-xs text-[var(--muted-foreground)]">
-            <FileJson size="0.75rem" /> .json
-          </span>
-        </div>
-
-        <input
-          ref={fileRef}
-          type="file"
-          accept=".json"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            handleFiles(Array.from(e.target.files ?? []));
-            e.target.value = "";
-          }}
-        />
-
-        {status === "loading" && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--secondary)] p-3 text-xs">
-            <Loader2 size="0.875rem" className="animate-spin text-[var(--primary)]" /> Importing...
+          {importing ? (
+            <Loader2 size="1.5rem" className="animate-spin text-[var(--primary)]" aria-hidden="true" />
+          ) : (
+            <Upload size="1.5rem" className="text-[var(--muted-foreground)]" aria-hidden="true" />
+          )}
+          <div className="flex flex-col gap-0.5">
+            <span className="text-xs font-medium text-[var(--foreground)]">
+              {importing ? "Importing lorebooks…" : "Drop JSON lorebooks here or click to browse"}
+            </span>
+            <span className="text-[0.6875rem] text-[var(--muted-foreground)]">
+              Supports SillyTavern World Info and De-Koi / Marinara JSON exports (multi-file supported)
+            </span>
           </div>
-        )}
-        {status === "done" && results.length > 0 && (
-          <div className="flex flex-col gap-2">
+        </button>
+
+        {results.length > 0 && (
+          <div className="flex flex-col gap-2.5">
             <div
-              className={`flex items-center gap-2 rounded-lg p-3 text-xs ${
-                results.some((result) => result.success)
-                  ? "bg-emerald-500/10 text-emerald-400"
-                  : "bg-[var(--destructive)]/10 text-[var(--destructive)]"
-              }`}
+              role="status"
+              className={cn(
+                "flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
+                failedCount === 0
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                  : succeededCount === 0
+                    ? "border-red-500/30 bg-red-500/10 text-red-400"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-300",
+              )}
             >
-              {results.some((result) => result.success) ? <CheckCircle size="0.875rem" /> : <XCircle size="0.875rem" />}
-              {results.filter((result) => result.success).length} succeeded,{" "}
-              {results.filter((result) => !result.success).length} failed
+              {failedCount === 0 ? (
+                <CheckCircle2 size="0.875rem" className="shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertCircle size="0.875rem" className="shrink-0" aria-hidden="true" />
+              )}
+              <span>
+                {succeededCount} imported
+                {failedCount > 0 ? `, ${failedCount} failed` : ""}
+              </span>
             </div>
-            <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border)]">
-              {results.map((result) => (
-                <div
-                  key={`${result.filename}-${result.message}`}
-                  className="flex items-start gap-2 border-b border-[var(--border)] px-3 py-2 text-xs last:border-b-0"
+
+            <ul className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-1">
+              {results.map((result, index) => (
+                <li
+                  key={`${result.filename}-${index}`}
+                  className="flex items-start gap-2 rounded-lg border border-[var(--border)]/60 bg-[var(--secondary)]/50 px-3 py-2"
                 >
                   {result.success ? (
-                    <CheckCircle size="0.8125rem" className="mt-0.5 shrink-0 text-emerald-400" />
+                    <FileJson size="0.875rem" className="mt-0.5 shrink-0 text-emerald-400" aria-hidden="true" />
                   ) : (
-                    <XCircle size="0.8125rem" className="mt-0.5 shrink-0 text-[var(--destructive)]" />
+                    <AlertCircle size="0.875rem" className="mt-0.5 shrink-0 text-red-400" aria-hidden="true" />
                   )}
-                  <div className="min-w-0">
-                    <div className="truncate font-medium">{result.filename}</div>
-                    <div className="text-[var(--muted-foreground)]">{result.message}</div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-medium text-[var(--foreground)]">{result.filename}</p>
+                    <p
+                      className={cn(
+                        "text-[0.6875rem]",
+                        result.success ? "text-[var(--muted-foreground)]" : "text-red-400",
+                      )}
+                    >
+                      {result.message}
+                    </p>
                   </div>
-                </div>
+                </li>
               ))}
-            </div>
+            </ul>
           </div>
         )}
 
-        <div className="flex justify-end border-t border-[var(--border)] pt-3">
+        <div className="flex items-center justify-end gap-2">
           <button
-            onClick={() => {
-              reset();
-              onClose();
-            }}
-            className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+            type="button"
+            onClick={handleClose}
+            className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
           >
-            Close
+            {results.length > 0 ? "Done" : "Cancel"}
           </button>
         </div>
       </div>

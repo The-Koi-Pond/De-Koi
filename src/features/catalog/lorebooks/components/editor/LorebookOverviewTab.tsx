@@ -1,15 +1,22 @@
-import { BookOpen, Plus, Globe, ToggleLeft, ToggleRight, Users, UserRound, Wand2 } from "lucide-react";
+import type { ComponentType } from "react";
+import { BookOpen, Globe, Settings2, ToggleLeft, ToggleRight, UserRound, Users, Wand2 } from "lucide-react";
 import type { LorebookCategory, LorebookEntry } from "../../../../../engine/contracts/types/lorebook";
 import { HelpTooltip } from "../../../../../shared/components/ui/HelpTooltip";
 import { TagInput } from "../../../../../shared/components/ui/TagInput";
 import { cn } from "../../../../../shared/lib/utils";
 import { LOREBOOK_CATEGORY_OPTIONS } from "../../lib/lorebook-category-options";
 import { ExpandableTextarea } from "../shared/LorebookFormFields";
-import { LinkedResourcePicker } from "./LinkedResourcePicker";
+import { LinkedResourcePicker, type LinkedResourceItem } from "./LinkedResourcePicker";
 import { LorebookVectorizeSection } from "./LorebookVectorizeSection";
 import { readBoolFlag } from "./lorebook-editor-utils";
 
-const CATEGORY_ICONS: Record<LorebookCategory, typeof Globe> = {
+export type LorebookOverviewScopeSummary = {
+  label: string;
+  detail?: string;
+  active?: boolean;
+};
+
+const CATEGORY_ICONS: Record<LorebookCategory, ComponentType<{ size?: string | number; className?: string }>> = {
   world: Globe,
   character: Users,
   npc: UserRound,
@@ -17,127 +24,139 @@ const CATEGORY_ICONS: Record<LorebookCategory, typeof Globe> = {
   uncategorized: BookOpen,
 };
 
-type ScopeSummaryLine = { label: string; names: string };
-
-export type LorebookOverviewScopeSummary =
-  | null
-  | { text: string }
-  | {
-      characters: ScopeSummaryLine | null;
-      personas: ScopeSummaryLine | null;
-    };
+interface LorebookOverviewTabProps {
+  lorebookId: string;
+  entries: LorebookEntry[];
+  name: string;
+  onNameChange: (value: string) => void;
+  description: string;
+  onDescriptionChange: (value: string) => void;
+  category: LorebookCategory;
+  onCategoryChange: (value: LorebookCategory) => void;
+  tags: string[];
+  newTag: string;
+  tagSuggestions: string[];
+  onNewTagChange: (value: string) => void;
+  onTagsChange: (tags: string[]) => void;
+  enabled: boolean;
+  onEnabledChange: (value: boolean) => void;
+  isGlobal: boolean;
+  onIsGlobalChange: (value: boolean) => void;
+  scopeSummary: LorebookOverviewScopeSummary;
+  excludeFromVectorization: boolean;
+  persistedExcludeFromVectorization: unknown;
+  onExcludeFromVectorizationChange: (value: boolean) => void;
+  scanDepth: number;
+  onScanDepthChange: (value: number) => void;
+  tokenBudget: number;
+  onTokenBudgetChange: (value: number) => void;
+  recursive: boolean;
+  onRecursiveChange: (value: boolean) => void;
+  maxRecursionDepth: number;
+  onMaxRecursionDepthChange: (value: number) => void;
+  characterItems: LinkedResourceItem[];
+  characterIds: string[];
+  characterSearch: string;
+  onCharacterSearchChange: (value: string) => void;
+  characterPickerOpen: boolean;
+  onCharacterPickerOpen: () => void;
+  onCharacterPickerClose: () => void;
+  onAddCharacter: (id: string) => void;
+  onRemoveCharacter: (id: string) => void;
+  charactersLoading?: boolean;
+  charactersError?: boolean;
+  personaItems: LinkedResourceItem[];
+  personaIds: string[];
+  personaSearch: string;
+  onPersonaSearchChange: (value: string) => void;
+  personaPickerOpen: boolean;
+  onPersonaPickerOpen: () => void;
+  onPersonaPickerClose: () => void;
+  onAddPersona: (id: string) => void;
+  onRemovePersona: (id: string) => void;
+  personasLoading?: boolean;
+  personasError?: boolean;
+  onDirty: () => void;
+}
 
 export function LorebookOverviewTab({
   lorebookId,
   entries,
-  persistedExcludeFromVectorization,
   name,
+  onNameChange,
   description,
+  onDescriptionChange,
+  category,
+  onCategoryChange,
   tags,
   newTag,
-  category,
-  enabled,
-  global,
-  excludeFromVectorization,
-  scanDepth,
-  tokenBudget,
-  recursive,
-  maxRecursionDepth,
-  characterIds,
-  personaIds,
-  characters,
-  personas,
-  scopeSummary,
-  characterLinkSearch,
-  debouncedCharacterLinkSearch,
-  personaLinkSearch,
-  characterLinkPickerOpen,
-  personaLinkPickerOpen,
-  allRawCharactersFetching,
-  allRawCharactersError,
-  onNameChange,
-  onDescriptionChange,
-  onTagsChange,
+  tagSuggestions,
   onNewTagChange,
-  onCategoryChange,
+  onTagsChange,
+  enabled,
   onEnabledChange,
-  onGlobalChange,
+  isGlobal,
+  onIsGlobalChange,
+  scopeSummary,
+  excludeFromVectorization,
+  persistedExcludeFromVectorization,
   onExcludeFromVectorizationChange,
+  scanDepth,
   onScanDepthChange,
+  tokenBudget,
   onTokenBudgetChange,
+  recursive,
   onRecursiveChange,
+  maxRecursionDepth,
   onMaxRecursionDepthChange,
-  onCharacterIdsChange,
-  onPersonaIdsChange,
-  onCharacterLinkSearchChange,
-  onPersonaLinkSearchChange,
-  onCharacterLinkPickerOpenChange,
-  onPersonaLinkPickerOpenChange,
+  characterItems,
+  characterIds,
+  characterSearch,
+  onCharacterSearchChange,
+  characterPickerOpen,
+  onCharacterPickerOpen,
+  onCharacterPickerClose,
+  onAddCharacter,
+  onRemoveCharacter,
+  charactersLoading = false,
+  charactersError = false,
+  personaItems,
+  personaIds,
+  personaSearch,
+  onPersonaSearchChange,
+  personaPickerOpen,
+  onPersonaPickerOpen,
+  onPersonaPickerClose,
+  onAddPersona,
+  onRemovePersona,
+  personasLoading = false,
+  personasError = false,
   onDirty,
-}: {
-  lorebookId: string;
-  entries: LorebookEntry[];
-  persistedExcludeFromVectorization: unknown;
-  name: string;
-  description: string;
-  tags: string[];
-  newTag: string;
-  category: LorebookCategory;
-  enabled: boolean;
-  global: boolean;
-  excludeFromVectorization: boolean;
-  scanDepth: number;
-  tokenBudget: number;
-  recursive: boolean;
-  maxRecursionDepth: number;
-  characterIds: string[];
-  personaIds: string[];
-  characters: Array<{ id: string; name: string; searchText?: string[] }>;
-  personas: Array<{ id: string; name: string; comment?: string | null }>;
-  scopeSummary: LorebookOverviewScopeSummary;
-  characterLinkSearch: string;
-  debouncedCharacterLinkSearch: string;
-  personaLinkSearch: string;
-  characterLinkPickerOpen: boolean;
-  personaLinkPickerOpen: boolean;
-  allRawCharactersFetching: boolean;
-  allRawCharactersError: boolean;
-  onNameChange: (value: string) => void;
-  onDescriptionChange: (value: string) => void;
-  onTagsChange: (value: string[]) => void;
-  onNewTagChange: (value: string) => void;
-  onCategoryChange: (value: LorebookCategory) => void;
-  onEnabledChange: (value: boolean) => void;
-  onGlobalChange: (value: boolean) => void;
-  onExcludeFromVectorizationChange: (value: boolean) => void;
-  onScanDepthChange: (value: number) => void;
-  onTokenBudgetChange: (value: number) => void;
-  onRecursiveChange: (value: boolean) => void;
-  onMaxRecursionDepthChange: (value: number) => void;
-  onCharacterIdsChange: (value: string[]) => void;
-  onPersonaIdsChange: (value: string[]) => void;
-  onCharacterLinkSearchChange: (value: string) => void;
-  onPersonaLinkSearchChange: (value: string) => void;
-  onCharacterLinkPickerOpenChange: (value: boolean) => void;
-  onPersonaLinkPickerOpenChange: (value: boolean) => void;
-  onDirty: () => void;
-}) {
+}: LorebookOverviewTabProps) {
+  const hasUnsavedVectorizationToggle = excludeFromVectorization !== readBoolFlag(persistedExcludeFromVectorization);
+
   return (
-    <div className="space-y-6">
-      <div>
-        <label className="mb-1.5 block text-xs font-medium">Name</label>
+    <div className="mx-auto max-w-3xl space-y-5">
+      {/* Name */}
+      <div className="space-y-1.5">
+        <label htmlFor="lorebook-name-input" className="block text-xs font-medium text-[var(--foreground)]">
+          Name
+        </label>
         <input
+          id="lorebook-name-input"
           value={name}
           onChange={(event) => {
             onNameChange(event.target.value);
             onDirty();
           }}
-          className="w-full rounded-xl bg-[var(--secondary)] px-3 py-2.5 text-sm ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+          placeholder="Lorebook name"
+          className="w-full rounded-xl bg-[var(--secondary)] px-3 py-2 text-sm text-[var(--foreground)] ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)]/65 focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
         />
       </div>
 
-      <div>
-        <label className="mb-1.5 block text-xs font-medium">Description</label>
+      {/* Description */}
+      <div className="space-y-1.5">
+        <span className="block text-xs font-medium text-[var(--foreground)]">Description</span>
         <ExpandableTextarea
           value={description}
           onChange={(value) => {
@@ -145,12 +164,15 @@ export function LorebookOverviewTab({
             onDirty();
           }}
           rows={3}
-          title="Edit lorebook description"
+          placeholder="What world, setting, or knowledge does this lorebook cover?"
+          title="Edit Lorebook Description"
         />
       </div>
 
+      {/* Tags */}
       <TagInput
         label="Tags"
+        tone="amber"
         tags={tags}
         inputValue={newTag}
         onInputChange={onNewTagChange}
@@ -158,292 +180,303 @@ export function LorebookOverviewTab({
           onTagsChange(nextTags);
           onDirty();
         }}
-        tone="amber"
-        addButtonLabel={<Plus size="0.75rem" />}
-        placeholder="Add tag..."
+        suggestions={tagSuggestions}
+        placeholder="Add tag…"
+        inputAriaLabel="Add lorebook tag"
       />
 
-      <div>
-        <label className="mb-1.5 block text-xs font-medium">Category</label>
-        <div className="flex flex-wrap gap-2">
+      {/* Category */}
+      <div className="space-y-1.5">
+        <span className="block text-xs font-medium text-[var(--foreground)]">Category</span>
+        <div className="flex flex-wrap gap-1.5">
           {LOREBOOK_CATEGORY_OPTIONS.map((option) => {
             const Icon = CATEGORY_ICONS[option.value];
+            const active = category === option.value;
             return (
               <button
                 key={option.value}
+                type="button"
+                aria-pressed={active}
                 onClick={() => {
                   onCategoryChange(option.value);
                   onDirty();
                 }}
                 className={cn(
-                  "flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition-all",
-                  category === option.value
-                    ? "bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30"
-                    : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] hover:bg-[var(--accent)]",
+                  "inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium ring-1 transition-all",
+                  active
+                    ? "bg-amber-400/15 text-amber-300 ring-amber-400/40"
+                    : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
                 )}
               >
                 <Icon size="0.8125rem" />
-                {option.label}
+                <span>{option.label}</span>
               </button>
             );
           })}
         </div>
       </div>
 
-      {!global && (
-        <div className="rounded-xl bg-[var(--secondary)]/60 p-4 ring-1 ring-[var(--border)]">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <LinkedResourcePicker
-              label="Linked Characters"
-              help="When linked to characters, this lorebook auto-activates in chats that include any of them."
-              emptyText="No characters selected"
-              addLabel="Add Character"
-              searchPlaceholder="Search characters..."
-              icon={<Users size="0.875rem" />}
-              items={characters}
-              selectedIds={characterIds}
-              search={characterLinkSearch}
-              onSearchChange={onCharacterLinkSearchChange}
-              isLoading={
-                characterLinkPickerOpen &&
-                (allRawCharactersFetching || characterLinkSearch.trim() !== debouncedCharacterLinkSearch.trim())
-              }
-              isError={characterLinkPickerOpen && allRawCharactersError}
-              isOpen={characterLinkPickerOpen}
-              onOpen={() => {
-                onCharacterLinkPickerOpenChange(true);
-                onCharacterLinkSearchChange("");
-              }}
-              onClose={() => onCharacterLinkPickerOpenChange(false)}
-              onAdd={(id) => {
-                onCharacterIdsChange(characterIds.includes(id) ? characterIds : [...characterIds, id]);
-                onDirty();
-              }}
-              onRemove={(id) => {
-                onCharacterIdsChange(characterIds.filter((characterId) => characterId !== id));
-                onDirty();
-              }}
-            />
+      {/* Enabled + Scope summary + Global */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <button
+          type="button"
+          onClick={() => {
+            onEnabledChange(!enabled);
+            onDirty();
+          }}
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-medium ring-1 transition-all",
+            enabled
+              ? "bg-amber-400/15 text-amber-300 ring-amber-400/35"
+              : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)]",
+          )}
+        >
+          <span>
+            <span className="block font-semibold">Enabled</span>
+            <span className="block text-[0.6875rem] opacity-80">
+              {enabled ? "Active when in scope" : "Switched off"}
+            </span>
+          </span>
+          {enabled ? (
+            <ToggleRight size="1.25rem" className="shrink-0" />
+          ) : (
+            <ToggleLeft size="1.25rem" className="shrink-0" />
+          )}
+        </button>
 
-            <LinkedResourcePicker
-              label="Linked Personas"
-              help="When linked to personas, this lorebook auto-activates in chats that use any of them."
-              emptyText="No personas selected"
-              addLabel="Add Persona"
-              searchPlaceholder="Search personas..."
-              icon={<UserRound size="0.875rem" />}
-              items={personas.map((persona) => ({
-                id: persona.id,
-                name: persona.name,
-                description: persona.comment,
-              }))}
-              selectedIds={personaIds}
-              search={personaLinkSearch}
-              onSearchChange={onPersonaLinkSearchChange}
-              isOpen={personaLinkPickerOpen}
-              onOpen={() => {
-                onPersonaLinkPickerOpenChange(true);
-                onPersonaLinkSearchChange("");
-              }}
-              onClose={() => onPersonaLinkPickerOpenChange(false)}
-              onAdd={(id) => {
-                onPersonaIdsChange(personaIds.includes(id) ? personaIds : [...personaIds, id]);
-                onDirty();
-              }}
-              onRemove={(id) => {
-                onPersonaIdsChange(personaIds.filter((personaId) => personaId !== id));
-                onDirty();
-              }}
-            />
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--secondary)]/55 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Linked To:</span>
+            {scopeSummary.active && (
+              <span className="rounded-full bg-emerald-400/15 px-2 py-0.5 text-[0.625rem] font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
+                Active in chat
+              </span>
+            )}
           </div>
+          <p className="mt-0.5 truncate text-xs font-semibold text-[var(--foreground)]">{scopeSummary.label}</p>
+          {scopeSummary.detail && (
+            <p className="truncate text-[0.6875rem] text-[var(--muted-foreground)]">{scopeSummary.detail}</p>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onIsGlobalChange(!isGlobal);
+            onDirty();
+          }}
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-medium ring-1 transition-all",
+            isGlobal
+              ? "bg-amber-400/15 text-amber-300 ring-amber-400/35"
+              : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)]",
+          )}
+        >
+          <span>
+            <span className="flex items-center gap-1 font-semibold">
+              Global
+              <HelpTooltip text="Global lorebooks apply to every chat automatically and cannot be restricted to specific characters or personas." />
+            </span>
+            <span className="block text-[0.6875rem] opacity-80">
+              {isGlobal ? "Active in all chats" : "Scoped by links or chat"}
+            </span>
+          </span>
+          {isGlobal ? (
+            <ToggleRight size="1.25rem" className="shrink-0" />
+          ) : (
+            <ToggleLeft size="1.25rem" className="shrink-0" />
+          )}
+        </button>
+      </div>
+
+      {/* Linked Characters & Personas */}
+      {!isGlobal && (
+        <div className="grid gap-3 md:grid-cols-2">
+          <LinkedResourcePicker
+            label="Characters"
+            help="Automatically activate this lorebook in chats featuring any of these characters."
+            emptyText="No characters linked."
+            addLabel="Add character"
+            searchPlaceholder="Search characters…"
+            icon={Users}
+            items={characterItems}
+            selectedIds={characterIds}
+            search={characterSearch}
+            onSearchChange={onCharacterSearchChange}
+            isLoading={charactersLoading}
+            isError={charactersError}
+            isOpen={characterPickerOpen}
+            onOpen={onCharacterPickerOpen}
+            onClose={onCharacterPickerClose}
+            onAdd={(id) => {
+              onAddCharacter(id);
+              onDirty();
+            }}
+            onRemove={(id) => {
+              onRemoveCharacter(id);
+              onDirty();
+            }}
+          />
+
+          <LinkedResourcePicker
+            label="Personas"
+            help="Automatically activate this lorebook whenever one of these personas is active."
+            emptyText="No personas linked."
+            addLabel="Add persona"
+            searchPlaceholder="Search personas…"
+            icon={UserRound}
+            items={personaItems}
+            selectedIds={personaIds}
+            search={personaSearch}
+            onSearchChange={onPersonaSearchChange}
+            isLoading={personasLoading}
+            isError={personasError}
+            isOpen={personaPickerOpen}
+            onOpen={onPersonaPickerOpen}
+            onClose={onPersonaPickerClose}
+            onAdd={(id) => {
+              onAddPersona(id);
+              onDirty();
+            }}
+            onRemove={(id) => {
+              onRemovePersona(id);
+              onDirty();
+            }}
+          />
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <div className="flex min-h-[4.75rem] items-center justify-between rounded-xl bg-[var(--secondary)] px-4 py-3 ring-1 ring-[var(--border)]">
-          <div>
-            <p className="text-xs font-medium">Enabled</p>
-            <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
-              When off, entries in this lorebook won't activate
-            </p>
-          </div>
-          <button
-            onClick={() => {
-              onEnabledChange(!enabled);
-              onDirty();
-            }}
-            className="transition-colors"
-            aria-label={enabled ? "Disable lorebook" : "Enable lorebook"}
-            aria-pressed={enabled}
-          >
-            {enabled ? (
-              <ToggleRight size="1.75rem" className="text-amber-400" />
-            ) : (
-              <ToggleLeft size="1.75rem" className="text-[var(--muted-foreground)]" />
-            )}
-          </button>
+      {/* Scanning & Injection Settings */}
+      <section className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/45 p-3.5">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--foreground)]">
+          <Settings2 size="0.875rem" className="text-amber-400" />
+          <span>Scanning &amp; Budget</span>
         </div>
 
-        {scopeSummary && (
-          <div className="flex h-[10.25rem] items-start overflow-hidden rounded-xl bg-[var(--secondary)] px-4 py-3 ring-1 ring-[var(--border)] md:row-span-2">
-            <div className="min-w-0 overflow-hidden">
-              <p className="mb-1 text-xs font-medium">Linked To:</p>
-              {"text" in scopeSummary ? (
-                <p className="text-[0.6875rem] text-[var(--muted-foreground)]">{scopeSummary.text}</p>
-              ) : (
-                <div
-                  className="space-y-1 overflow-hidden text-[0.6875rem] leading-snug text-[var(--muted-foreground)]"
-                  title={[scopeSummary.characters, scopeSummary.personas]
-                    .filter((line): line is ScopeSummaryLine => line !== null)
-                    .map((line) => `${line.label} ${line.names}`)
-                    .join("\n")}
-                >
-                  {scopeSummary.characters && (
-                    <p>
-                      <span className="font-medium text-[var(--foreground)]">{scopeSummary.characters.label}</span>{" "}
-                      {scopeSummary.characters.names}
-                    </p>
-                  )}
-                  {scopeSummary.personas && (
-                    <p>
-                      <span className="font-medium text-[var(--foreground)]">{scopeSummary.personas.label}</span>{" "}
-                      {scopeSummary.personas.names}
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label
+              htmlFor="lorebook-scan-depth"
+              className="flex items-center gap-1 text-[0.6875rem] font-medium text-[var(--muted-foreground)]"
+            >
+              <span>Scan Depth</span>
+              <HelpTooltip text="Number of recent messages scanned for entry keywords (0 scans the entire visible history)." />
+            </label>
+            <input
+              id="lorebook-scan-depth"
+              type="number"
+              min={0}
+              value={scanDepth}
+              onChange={(event) => {
+                onScanDepthChange(Math.max(0, Number.parseInt(event.target.value, 10) || 0));
+                onDirty();
+              }}
+              className="w-full rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            />
           </div>
-        )}
 
-        <div className="flex min-h-[4.75rem] items-center justify-between rounded-xl bg-[var(--secondary)] px-4 py-3 ring-1 ring-[var(--border)]">
-          <div>
-            <p className="text-xs font-medium">Global</p>
-            <p className="text-[0.6875rem] text-[var(--muted-foreground)]">
-              Active in every chat when this lorebook is enabled
-            </p>
+          <div className="space-y-1">
+            <label
+              htmlFor="lorebook-token-budget"
+              className="flex items-center gap-1 text-[0.6875rem] font-medium text-[var(--muted-foreground)]"
+            >
+              <span>Token Budget</span>
+              <HelpTooltip text="Maximum tokens this lorebook may inject per turn (0 means unlimited)." />
+            </label>
+            <input
+              id="lorebook-token-budget"
+              type="number"
+              min={0}
+              step={64}
+              value={tokenBudget}
+              onChange={(event) => {
+                onTokenBudgetChange(Math.max(0, Number.parseInt(event.target.value, 10) || 0));
+                onDirty();
+              }}
+              className="w-full rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            />
           </div>
-          <button
-            onClick={() => {
-              onGlobalChange(!global);
-              onDirty();
-            }}
-            className="transition-colors"
-            aria-label={global ? "Disable global lorebook" : "Enable global lorebook"}
-            aria-pressed={global}
-          >
-            {global ? (
-              <ToggleRight size="1.75rem" className="text-amber-400" />
-            ) : (
-              <ToggleLeft size="1.75rem" className="text-[var(--muted-foreground)]" />
-            )}
-          </button>
         </div>
-      </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-        <div>
-          <label className="mb-1.5 flex items-center gap-1 text-xs font-medium">
-            Scan Depth{" "}
-            <HelpTooltip text="How many recent messages to scan for keyword matches. Higher = searches further back in chat history, but uses more processing." />
-          </label>
-          <input
-            type="number"
-            value={scanDepth}
-            onChange={(event) => {
-              onScanDepthChange(Math.max(0, parseInt(event.target.value, 10) || 0));
-              onDirty();
-            }}
-            min={0}
-            className="w-full rounded-xl bg-[var(--secondary)] px-3 py-2.5 text-sm ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-          />
-        </div>
-        <div>
-          <label className="mb-1.5 flex items-center gap-1 text-xs font-medium">
-            Token Budget{" "}
-            <HelpTooltip text="Maximum number of tokens this lorebook can inject per generation. Prevents a lorebook from consuming too much of the context window." />
-          </label>
-          <input
-            type="number"
-            value={tokenBudget}
-            onChange={(event) => {
-              onTokenBudgetChange(Math.max(0, parseInt(event.target.value, 10) || 0));
-              onDirty();
-            }}
-            min={0}
-            className="w-full rounded-xl bg-[var(--secondary)] px-3 py-2.5 text-sm ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-          />
-        </div>
-        <div className="flex items-end gap-2">
-          <div className="flex items-center justify-between rounded-xl bg-[var(--secondary)] px-3 py-2.5 ring-1 ring-[var(--border)]">
-            <span className="mr-2 inline-flex items-center gap-1 text-xs">
-              Recursive
-              <HelpTooltip text="When enabled on any active lorebook, recursive scanning runs for the whole active lore set. Selected entries from any active book can seed later passes unless that entry has No Recursion enabled." />
-            </span>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-2">
             <button
+              type="button"
               onClick={() => {
                 onRecursiveChange(!recursive);
                 onDirty();
               }}
-              aria-label={recursive ? "Disable recursive scanning" : "Enable recursive scanning"}
-              aria-pressed={recursive}
-            >
-              {recursive ? (
-                <ToggleRight size="1.375rem" className="text-amber-400" />
-              ) : (
-                <ToggleLeft size="1.375rem" className="text-[var(--muted-foreground)]" />
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium ring-1 transition-all",
+                recursive
+                  ? "bg-amber-400/15 text-amber-300 ring-amber-400/35"
+                  : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)]",
               )}
+            >
+              <span className="flex items-center gap-1">
+                <span>Recursive</span>
+                <HelpTooltip text="Allow activated entries' content to trigger additional entries in subsequent passes." />
+              </span>
+              {recursive ? <ToggleRight size="1.125rem" /> : <ToggleLeft size="1.125rem" />}
             </button>
+
+            {recursive && (
+              <div className="space-y-1">
+                <label
+                  htmlFor="lorebook-max-recursion-depth"
+                  className="flex items-center gap-1 text-[0.6875rem] font-medium text-[var(--muted-foreground)]"
+                >
+                  <span>Max Depth</span>
+                  <HelpTooltip text="Maximum number of recursive scanning passes (1–10)." />
+                </label>
+                <input
+                  id="lorebook-max-recursion-depth"
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={maxRecursionDepth}
+                  onChange={(event) => {
+                    const parsed = Number.parseInt(event.target.value, 10);
+                    const next = Number.isFinite(parsed) ? Math.max(1, Math.min(10, parsed)) : 1;
+                    onMaxRecursionDepthChange(next);
+                    onDirty();
+                  }}
+                  className="w-full rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                />
+              </div>
+            )}
           </div>
-          {recursive && (
-            <div>
-              <label className="mb-1.5 flex items-center gap-1 text-xs font-medium">
-                Max Depth{" "}
-                <HelpTooltip text="Maximum recursive passes this lorebook contributes when it enables recursion. If multiple active lorebooks enable recursion, De-Koi uses the highest active depth." />
-              </label>
-              <input
-                type="number"
-                value={maxRecursionDepth}
-                onChange={(event) => {
-                  onMaxRecursionDepthChange(Math.max(1, Math.min(10, parseInt(event.target.value) || 3)));
-                  onDirty();
-                }}
-                min={1}
-                max={10}
-                className="w-20 rounded-xl bg-[var(--secondary)] px-3 py-2.5 text-sm ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-              />
-            </div>
-          )}
-        </div>
-        <div className="flex items-end">
-          <div className="flex w-full items-center justify-between rounded-xl bg-[var(--secondary)] px-3 py-2.5 ring-1 ring-[var(--border)]">
-            <span className="mr-2 inline-flex items-center gap-1 text-xs">
-              No Vector
-              <HelpTooltip text="Skip semantic embeddings for every entry in this lorebook. Keyword matching still works." />
-            </span>
+
+          <div>
             <button
+              type="button"
               onClick={() => {
                 onExcludeFromVectorizationChange(!excludeFromVectorization);
                 onDirty();
               }}
-              aria-label={excludeFromVectorization ? "Enable semantic vectorization" : "Disable semantic vectorization"}
-              aria-pressed={excludeFromVectorization}
-            >
-              {excludeFromVectorization ? (
-                <ToggleRight size="1.375rem" className="text-amber-400" />
-              ) : (
-                <ToggleLeft size="1.375rem" className="text-[var(--muted-foreground)]" />
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium ring-1 transition-all",
+                excludeFromVectorization
+                  ? "bg-rose-400/15 text-rose-300 ring-rose-400/35"
+                  : "bg-[var(--secondary)] text-[var(--muted-foreground)] ring-[var(--border)]",
               )}
+            >
+              <span className="flex items-center gap-1">
+                <span>No Vector</span>
+                <HelpTooltip text="Exclude this entire lorebook from semantic vectorization." />
+              </span>
+              {excludeFromVectorization ? <ToggleRight size="1.125rem" /> : <ToggleLeft size="1.125rem" />}
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
+      {/* Semantic Vectorization */}
       <LorebookVectorizeSection
         lorebookId={lorebookId}
         entries={entries}
         excludeFromVectorization={excludeFromVectorization}
-        hasUnsavedVectorizationToggle={excludeFromVectorization !== readBoolFlag(persistedExcludeFromVectorization)}
+        hasUnsavedVectorizationToggle={hasUnsavedVectorizationToggle}
       />
     </div>
   );

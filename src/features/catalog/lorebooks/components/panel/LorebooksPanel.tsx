@@ -1,36 +1,39 @@
-// ──────────────────────────────────────────────
-// Panel: Lorebooks
-// Action strip, search, All/Active + Type + Tags filters, folders, click-to-edit
-// ──────────────────────────────────────────────
-import { useEffect, useRef, useState, useMemo, useCallback, type ChangeEvent, type DragEvent } from "react";
-import { toast } from "sonner";
 import {
-  Upload,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type MouseEvent,
+} from "react";
+import {
   BookOpen,
-  Layers,
-  Star,
-  Tag,
   ChevronDown,
   ChevronRight,
   FolderOpen,
   FolderPlus,
+  Layers,
   Pencil,
+  Tag,
   Trash2,
+  Upload,
+  Zap,
 } from "lucide-react";
-import { useUIStore } from "../../../../../shared/stores/ui.store";
-import { useChatStore } from "../../../../../shared/stores/chat.store";
-import {
-  useLorebooks,
-  useDeleteLorebook,
-  useDuplicateLorebook,
-  useUpdateLorebook,
-  useUploadLorebookImage,
-} from "../../hooks/use-lorebooks";
-import { useCharacterSummariesByIds } from "../../../characters/index";
-import { usePersonaSummaries } from "../../../personas/index";
-import type { Lorebook } from "../../../../../engine/contracts/types/lorebook";
+import { toast } from "sonner";
+
+import type { Lorebook, LorebookCategory } from "../../../../../engine/contracts/types/lorebook";
+import type { ActiveLorebookScopeContext } from "../../../../../engine/generation-core/lorebooks/active-lorebook-scope";
+import { exportApi } from "../../../../../shared/api/export-api";
+import { ExportFormatDialog, type ExportFormatChoice } from "../../../../../shared/components/ui/ExportFormatDialog";
 import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
+import { parseCharacterDisplayData } from "../../../../../shared/lib/character-display";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { cn } from "../../../../../shared/lib/utils";
+import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { useUIStore } from "../../../../../shared/stores/ui.store";
+import { useCharacterSummaries } from "../../../characters/index";
 import {
   CatalogActionBar,
   CatalogFilterPill,
@@ -41,17 +44,6 @@ import {
   tagFilterSummary,
 } from "../../../components/CatalogPanelControls";
 import {
-  NO_TAG_FILTERS,
-  cycleTagFilter,
-  hasTagFilters,
-  keepExistingTagFilters,
-  withoutTagFilter,
-  type TagFilters,
-} from "../../../lib/tag-filters";
-import { exportApi } from "../../../../../shared/api/export-api";
-import { getChatCharacterIds } from "../../../../../shared/lib/chat-macros";
-import { ExportFormatDialog, type ExportFormatChoice } from "../../../../../shared/components/ui/ExportFormatDialog";
-import {
   getNextUnnamedLibraryFolderName,
   useCreateLibraryFolder,
   useDeleteLibraryFolder,
@@ -59,7 +51,26 @@ import {
   useMoveLibraryItem,
   useUpdateLibraryFolder,
 } from "../../../library-folders";
-import { LorebookRow } from "./LorebookRow";
+import {
+  NO_TAG_FILTERS,
+  cycleTagFilter,
+  hasTagFilters,
+  keepExistingTagFilters,
+  withoutTagFilter,
+  type TagFilters,
+} from "../../../lib/tag-filters";
+import { useEnabledToggleMutation } from "../../../lib/use-enabled-toggle-mutation";
+import { useActivePersonaSummary, usePersonaSummaries } from "../../../personas/index";
+import {
+  lorebookKeys,
+  useDeleteLorebook,
+  useDuplicateLorebook,
+  useLorebooks,
+  useUpdateLorebook,
+  useUploadLorebookImage,
+} from "../../hooks/use-lorebooks";
+import { uniqueIds } from "../../lib/lorebook-assignment-model";
+import { LOREBOOK_PANEL_CATEGORIES, type LorebookPanelCategoryMeta } from "./lorebook-panel-config";
 import {
   collectLorebookTags,
   filterLorebooksForPanel,
@@ -69,10 +80,10 @@ import {
   type LorebookPanelActiveFilter,
   type LorebookPanelSort,
 } from "./lorebook-panel-model";
-import { LOREBOOK_PANEL_CATEGORIES } from "./lorebook-panel-config";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { LorebookRow } from "./LorebookRow";
 
 const LOREBOOK_LIBRARY_DRAG_MIME = "application/x-de-koi-lorebook-id";
+const MOVE_TO_UNFILED = "__unfiled__";
 
 const SORT_OPTIONS: ReadonlyArray<{ value: LorebookPanelSort; label: string; short?: string }> = [
   { value: "name-asc", label: "A-Z" },
@@ -82,223 +93,199 @@ const SORT_OPTIONS: ReadonlyArray<{ value: LorebookPanelSort; label: string; sho
   { value: "tokens", label: "Token Budget", short: "Budget" },
 ];
 
-/** The lorebook types the Type filter offers (World … Other), without the All/Active views. */
-const LOREBOOK_TYPES = LOREBOOK_PANEL_CATEGORIES.filter(
-  (category) => category.id !== "all" && category.id !== "active",
-);
-
-// The selection toolbar's folder picker: "" is its prompt, this value means "out of any folder".
-const MOVE_TO_UNFILED = "__unfiled__";
+const TYPE_CATEGORIES: ReadonlyArray<LorebookPanelCategoryMeta & { id: LorebookCategory }> =
+  LOREBOOK_PANEL_CATEGORIES.filter(
+    (entry): entry is LorebookPanelCategoryMeta & { id: LorebookCategory } =>
+      entry.id !== "all" && entry.id !== "active",
+  );
 
 export function LorebooksPanel() {
+  const { data: lorebooks, isLoading } = useLorebooks();
+  const { data: characterSummaries } = useCharacterSummaries();
+  const { data: personaSummaries } = usePersonaSummaries();
+  const { data: activePersona } = useActivePersonaSummary();
+
+  const updateLorebook = useUpdateLorebook();
+  const deleteLorebook = useDeleteLorebook();
+  const duplicateLorebook = useDuplicateLorebook();
+  const uploadLorebookImage = useUploadLorebookImage();
+
+  const enabledToggle = useEnabledToggleMutation({
+    mutationKey: [...lorebookKeys.all, "toggle-enabled"],
+    queryKey: lorebookKeys.all,
+    update: (id, enabled) => updateLorebook.mutateAsync({ id, enabled }),
+    errorMessage: "Couldn't switch that lorebook. Try again.",
+  });
+
+  const {
+    data: libraryFolders,
+    isLoading: foldersLoading,
+    isError: foldersError,
+    refetch: refetchFolders,
+  } = useLibraryFolders("lorebooks");
+  const createFolder = useCreateLibraryFolder("lorebooks");
+  const updateFolder = useUpdateLibraryFolder("lorebooks");
+  const deleteFolder = useDeleteLibraryFolder("lorebooks");
+  const moveLorebookItem = useMoveLibraryItem("lorebooks");
+
+  const openModal = useUIStore((state) => state.openModal);
+  const openLorebookDetail = useUIStore((state) => state.openLorebookDetail);
+  const activeChat = useChatStore((state) => state.activeChat);
+
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const [imageTargetId, setImageTargetId] = useState<string | null>(null);
+
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<LorebookPanelSort>("name-asc");
   const [activeFilter, setActiveFilter] = useState<LorebookPanelActiveFilter>("all");
   const [typeFilters, setTypeFilters] = useState<TagFilters>(NO_TAG_FILTERS);
   const [typesExpanded, setTypesExpanded] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [sort, setSort] = useState<LorebookPanelSort>("name-asc");
   const [tagFilters, setTagFilters] = useState<TagFilters>(NO_TAG_FILTERS);
   const [tagsExpanded, setTagsExpanded] = useState(false);
+
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedLorebookIds, setSelectedLorebookIds] = useState<Set<string>>(new Set());
-  const [exportingSelected, setExportingSelected] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportingSelected, setExportingSelected] = useState(false);
+
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editFolderName, setEditFolderName] = useState("");
   const [draggedLorebookId, setDraggedLorebookId] = useState<string | null>(null);
-  const [lorebookDropTargetId, setLorebookDropTargetId] = useState<string | null | undefined>(undefined);
-  const lorebookImageInputRef = useRef<HTMLInputElement>(null);
-  const imageTargetLorebookIdRef = useRef<string | null>(null);
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | null | undefined>(undefined);
 
-  // Active chat context for the "Active" filter
-  const activeChat = useChatStore((s) => s.activeChat);
-  const activeCharacterIds = useMemo(() => getChatCharacterIds(activeChat), [activeChat]);
-  const activeLorebookScopeContext = useMemo(
-    () => ({
-      chat: activeChat,
-      characters: activeCharacterIds.map((id) => ({ id })),
-      persona: activeChat?.personaId ? { id: activeChat.personaId } : null,
-    }),
-    [activeChat, activeCharacterIds],
-  );
+  const rawLorebooks = useMemo(() => lorebooks ?? [], [lorebooks]);
+  const folderList = useMemo(() => libraryFolders ?? [], [libraryFolders]);
+  const folderIds = useMemo(() => new Set(folderList.map((folder) => folder.id)), [folderList]);
 
-  // All lorebooks; the Active, Type and Tags filters run client-side.
-  const { data: lorebooks, isLoading } = useLorebooks(undefined);
-  const lorebookCharacterIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const lorebook of (lorebooks ?? []) as Lorebook[]) {
-      if (Array.isArray(lorebook.characterIds)) {
-        for (const id of lorebook.characterIds) {
-          if (typeof id === "string" && id.trim()) ids.add(id.trim());
-        }
-      }
-      if (typeof lorebook.characterId === "string" && lorebook.characterId.trim()) {
-        ids.add(lorebook.characterId.trim());
-      }
-    }
-    return Array.from(ids);
-  }, [lorebooks]);
-  const { data: rawCharacters } = useCharacterSummariesByIds(lorebookCharacterIds, lorebookCharacterIds.length > 0);
-  const { data: rawPersonas } = usePersonaSummaries();
-  const deleteLorebook = useDeleteLorebook();
-  const duplicateLorebook = useDuplicateLorebook();
-  const updateLorebook = useUpdateLorebook();
-  const uploadLorebookImage = useUploadLorebookImage();
-  const {
-    data: lorebookFolders,
-    isLoading: lorebookFoldersLoading,
-    isError: lorebookFoldersError,
-    refetch: refetchLorebookFolders,
-  } = useLibraryFolders("lorebooks");
-  const createLorebookFolder = useCreateLibraryFolder("lorebooks");
-  const updateLorebookFolder = useUpdateLibraryFolder("lorebooks");
-  const deleteLorebookFolder = useDeleteLibraryFolder("lorebooks");
-  const moveLorebookItem = useMoveLibraryItem("lorebooks");
-  const openModal = useUIStore((s) => s.openModal);
-  const openLorebookDetail = useUIStore((s) => s.openLorebookDetail);
+  const allTags = useMemo(() => collectLorebookTags(rawLorebooks), [rawLorebooks]);
 
-  const characterNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    if (!rawCharacters) return map;
-    for (const c of rawCharacters) {
-      const d = c.data ?? {};
-      map.set(c.id, typeof d?.name === "string" ? d.name : "Unknown");
-    }
-    return map;
-  }, [rawCharacters]);
-  const personaNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    if (!rawPersonas) return map;
-    for (const p of rawPersonas) {
-      map.set(p.id, p.comment ? `${p.name} - ${p.comment}` : p.name || "Unknown");
-    }
-    return map;
-  }, [rawPersonas]);
-  const getCharacterNames = useCallback(
-    (lb: Lorebook) => {
-      const ids =
-        Array.isArray(lb.characterIds) && lb.characterIds.length > 0
-          ? lb.characterIds
-          : lb.characterId
-            ? [lb.characterId]
-            : [];
-      return ids.map((id) => characterNameById.get(id) ?? id);
-    },
-    [characterNameById],
-  );
-  const getPersonaNames = useCallback(
-    (lb: Lorebook) => {
-      const ids =
-        Array.isArray(lb.personaIds) && lb.personaIds.length > 0 ? lb.personaIds : lb.personaId ? [lb.personaId] : [];
-      return ids.map((id) => personaNameById.get(id) ?? id);
-    },
-    [personaNameById],
-  );
-
-  const allTags = useMemo(() => {
-    if (!lorebooks) return [] as string[];
-    return collectLorebookTags(lorebooks as Lorebook[]);
-  }, [lorebooks]);
-
-  // A filter on a tag no lorebook has any more would quietly hide the whole list. Wait for the list to load.
   useEffect(() => {
     if (!lorebooks) return;
     setTagFilters((filters) => keepExistingTagFilters(filters, allTags));
   }, [lorebooks, allTags]);
 
-  const handleDeleteTag = useCallback(
-    async (tag: string) => {
-      if (
-        !(await showConfirmDialog({
-          title: "Remove Tag",
-          message: `Remove tag "${tag}" from all lorebooks?`,
-          confirmLabel: "Remove",
-          tone: "destructive",
-        }))
-      ) {
-        return;
-      }
-      try {
-        if (!lorebooks) return;
-        const affected = (lorebooks as Lorebook[]).filter((lb) => parseLorebookTags(lb).includes(tag));
-        for (const lb of affected) {
-          const newTags = parseLorebookTags(lb).filter((t) => t !== tag);
-          await updateLorebook.mutateAsync({ id: lb.id, tags: newTags });
-        }
-        setTagFilters((filters) => withoutTagFilter(filters, tag));
-      } catch {
-        toast.error("Couldn't remove the tag from some lorebooks. Try again.");
-      }
+  const characterNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const character of characterSummaries ?? []) {
+      const display = parseCharacterDisplayData({ data: character.data, comment: character.comment });
+      map.set(character.id, display.name);
+    }
+    return map;
+  }, [characterSummaries]);
+
+  const personaNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const persona of personaSummaries ?? []) {
+      const name = typeof persona.name === "string" && persona.name.trim() ? persona.name.trim() : "Unnamed Persona";
+      map.set(persona.id, name);
+    }
+    return map;
+  }, [personaSummaries]);
+
+  const getCharacterNames = useCallback(
+    (lorebook: Lorebook): string[] => {
+      const ids = uniqueIds([
+        ...(Array.isArray(lorebook.characterIds) ? lorebook.characterIds : []),
+        lorebook.characterId,
+      ]);
+      return ids.map((id) => characterNameById.get(id)).filter((name): name is string => Boolean(name));
     },
-    [lorebooks, updateLorebook],
+    [characterNameById],
   );
 
-  // Filter by search
-  const filtered = useMemo(() => {
-    if (!lorebooks) return [];
-    return filterLorebooksForPanel({
-      lorebooks: lorebooks as Lorebook[],
+  const getPersonaNames = useCallback(
+    (lorebook: Lorebook): string[] => {
+      const ids = uniqueIds([...(Array.isArray(lorebook.personaIds) ? lorebook.personaIds : []), lorebook.personaId]);
+      return ids.map((id) => personaNameById.get(id)).filter((name): name is string => Boolean(name));
+    },
+    [personaNameById],
+  );
+
+  const getLinkedName = useCallback(
+    (lorebook: Lorebook): string | null => {
+      const names = [...getCharacterNames(lorebook), ...getPersonaNames(lorebook)];
+      return names.length > 0 ? names.join(", ") : null;
+    },
+    [getCharacterNames, getPersonaNames],
+  );
+
+  const activeScopeContext = useMemo<ActiveLorebookScopeContext>(() => {
+    const chatCharacterIds = Array.isArray(activeChat?.characterIds) ? activeChat.characterIds : [];
+    const resolvedPersona = activeChat?.personaId
+      ? (personaSummaries?.find((persona) => persona.id === activeChat.personaId) ?? activePersona ?? null)
+      : (activePersona ?? null);
+
+    return {
+      chat: activeChat
+        ? {
+            id: activeChat.id,
+            mode: activeChat.mode,
+            metadata: activeChat.metadata,
+            personaId: activeChat.personaId,
+          }
+        : null,
+      characters: chatCharacterIds.map((id) => ({ id })),
+      persona: resolvedPersona ? { id: resolvedPersona.id, name: resolvedPersona.name } : null,
+    };
+  }, [activeChat, activePersona, personaSummaries]);
+
+  const filteredLorebooks = useMemo(
+    () =>
+      filterLorebooksForPanel({
+        lorebooks: rawLorebooks,
+        activeFilter,
+        activeScopeContext,
+        typeFilters,
+        tagFilters,
+        searchQuery: search,
+        getCharacterNames,
+        getPersonaNames,
+      }),
+    [
+      rawLorebooks,
       activeFilter,
-      activeScopeContext: activeLorebookScopeContext,
+      activeScopeContext,
       typeFilters,
       tagFilters,
-      searchQuery,
+      search,
       getCharacterNames,
       getPersonaNames,
-    });
-  }, [
-    lorebooks,
-    activeFilter,
-    typeFilters,
-    activeLorebookScopeContext,
-    searchQuery,
-    tagFilters,
-    getCharacterNames,
-    getPersonaNames,
-  ]);
+    ],
+  );
 
-  const sorted = useMemo(() => {
-    return sortLorebooksForPanel(filtered, sort);
-  }, [filtered, sort]);
+  const sortedLorebooks = useMemo(() => sortLorebooksForPanel(filteredLorebooks, sort), [filteredLorebooks, sort]);
 
-  const lorebookFolderList = useMemo(() => lorebookFolders ?? [], [lorebookFolders]);
-  const lorebookLibraryLoading = isLoading || lorebookFoldersLoading;
-  const lorebookFolderDataReady = !lorebookFoldersLoading && !lorebookFoldersError;
-  const lorebookFiltersActive =
-    activeFilter === "active" ||
-    hasTagFilters(typeFilters) ||
-    hasTagFilters(tagFilters) ||
-    searchQuery.trim().length > 0;
-  // The "grouped by type" view shows only when nothing narrows the list by type or activity.
-  const showGroupedByType = activeFilter === "all" && !hasTagFilters(typeFilters);
-
-  const lorebookFolderIds = useMemo(() => new Set(lorebookFolderList.map((folder) => folder.id)), [lorebookFolderList]);
+  const libraryLoading = isLoading || foldersLoading;
+  const folderDataReady = !foldersLoading && !foldersError;
+  const filtersActive =
+    search.trim().length > 0 || activeFilter !== "all" || hasTagFilters(typeFilters) || hasTagFilters(tagFilters);
 
   const rootLorebooks = useMemo(
-    () => sorted.filter((lorebook) => !lorebook.folderId || !lorebookFolderIds.has(lorebook.folderId)),
-    [sorted, lorebookFolderIds],
+    () => sortedLorebooks.filter((lorebook) => !lorebook.folderId || !folderIds.has(lorebook.folderId)),
+    [sortedLorebooks, folderIds],
   );
 
   const lorebooksByFolder = useMemo(() => {
     const byFolder = new Map<string, Lorebook[]>();
-    for (const folder of lorebookFolderList) byFolder.set(folder.id, []);
-    for (const lorebook of sorted) {
+    for (const folder of folderList) byFolder.set(folder.id, []);
+    for (const lorebook of sortedLorebooks) {
       if (lorebook.folderId && byFolder.has(lorebook.folderId)) {
         byFolder.get(lorebook.folderId)?.push(lorebook);
       }
     }
     return byFolder;
-  }, [lorebookFolderList, sorted]);
+  }, [sortedLorebooks, folderList]);
 
-  const displayedLorebookFolders = useMemo(() => {
-    if (!lorebookFiltersActive) return lorebookFolderList;
-    return lorebookFolderList.filter((folder) => (lorebooksByFolder.get(folder.id)?.length ?? 0) > 0);
-  }, [lorebookFiltersActive, lorebookFolderList, lorebooksByFolder]);
+  const displayedFolders = useMemo(() => {
+    if (!filtersActive) return folderList;
+    return folderList.filter((folder) => (lorebooksByFolder.get(folder.id)?.length ?? 0) > 0);
+  }, [filtersActive, folderList, lorebooksByFolder]);
 
-  // Group root-level lorebooks by category for "all" view.
-  const grouped = useMemo(() => {
-    if (!showGroupedByType) return null;
-    return groupLorebooksByCategory(rootLorebooks);
-  }, [rootLorebooks, showGroupedByType]);
+  const groupedRootLorebooks = useMemo(() => groupLorebooksByCategory(rootLorebooks), [rootLorebooks]);
+  const shouldGroupRootByCategory = (sort === "name-asc" || sort === "name-desc") && groupedRootLorebooks.size > 1;
+
+  const canDragLorebooks = folderDataReady && folderList.length > 0 && !selectionMode;
+  const folderMoveOptions = folderDataReady ? folderList : [];
 
   const exitSelectionMode = useCallback(() => {
     setSelectionMode(false);
@@ -314,21 +301,105 @@ export function LorebooksPanel() {
     });
   }, []);
 
-  const handleExportSelected = useCallback(
-    async (format: ExportFormatChoice) => {
-      if (selectedLorebookIds.size === 0) return;
-      setExportingSelected(true);
-      setExportDialogOpen(false);
+  const handleImageClick = useCallback((event: MouseEvent<HTMLButtonElement>, lorebookId: string) => {
+    event.stopPropagation();
+    setImageTargetId(lorebookId);
+    imageInputRef.current?.click();
+  }, []);
+
+  const handleImageUpload = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file || !imageTargetId) return;
+      if (!file.type.startsWith("image/")) {
+        toast.error("Please choose an image file.");
+        return;
+      }
+      const targetId = imageTargetId;
+      const ext = file.name.split(".").pop() || "png";
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result !== "string") return;
+        uploadLorebookImage.mutate(
+          {
+            id: targetId,
+            image: reader.result,
+            filename: `lorebook-${targetId}-${Date.now()}.${ext}`,
+          },
+          {
+            onError: (error) => {
+              toast.error(toUserMessage(error, { fallback: "Couldn't upload lorebook image. Try again." }));
+            },
+          },
+        );
+      };
+      reader.readAsDataURL(file);
+    },
+    [imageTargetId, uploadLorebookImage],
+  );
+
+  const handleToggleEnabled = useCallback(
+    (lorebook: Lorebook) => {
+      const currentEnabled = enabledToggle.pendingEnabledById.get(lorebook.id) ?? lorebook.enabled !== false;
+      enabledToggle.setEnabled({ id: lorebook.id, enabled: !currentEnabled });
+    },
+    [enabledToggle],
+  );
+
+  const handleDuplicate = useCallback(
+    async (lorebook: Lorebook) => {
       try {
-        exportApi.triggerDownload(await exportApi.lorebooksBulk([...selectedLorebookIds], format));
-        toast.success(`Exported ${selectedLorebookIds.size} lorebook${selectedLorebookIds.size === 1 ? "" : "s"}`);
+        await duplicateLorebook.mutateAsync(lorebook.id);
+        toast.success(`Copied "${lorebook.name}"`);
       } catch (error) {
-        toast.error(toUserMessage(error, { fallback: "Couldn't export lorebooks. Try again." }));
-      } finally {
-        setExportingSelected(false);
+        toast.error(toUserMessage(error, { fallback: `Couldn't copy "${lorebook.name}". Try again.` }));
       }
     },
-    [selectedLorebookIds],
+    [duplicateLorebook],
+  );
+
+  const handleDeleteLorebook = useCallback(
+    async (lorebook: Lorebook) => {
+      if (
+        !(await showConfirmDialog({
+          title: "Delete Lorebook",
+          message: `Delete "${lorebook.name}"? This cannot be undone.`,
+          confirmLabel: "Delete",
+          tone: "destructive",
+        }))
+      ) {
+        return;
+      }
+      deleteLorebook.mutate(lorebook.id);
+    },
+    [deleteLorebook],
+  );
+
+  const handleDeleteTag = useCallback(
+    async (tag: string) => {
+      if (
+        !(await showConfirmDialog({
+          title: "Remove Tag",
+          message: `Remove tag "${tag}" from all lorebooks?`,
+          confirmLabel: "Remove",
+          tone: "destructive",
+        }))
+      ) {
+        return;
+      }
+      try {
+        const affected = rawLorebooks.filter((lorebook) => parseLorebookTags(lorebook).includes(tag));
+        for (const lorebook of affected) {
+          const nextTags = parseLorebookTags(lorebook).filter((candidate) => candidate !== tag);
+          await updateLorebook.mutateAsync({ id: lorebook.id, tags: nextTags });
+        }
+        setTagFilters((filters) => withoutTagFilter(filters, tag));
+      } catch {
+        toast.error("Couldn't remove the tag from some lorebooks. Try again.");
+      }
+    },
+    [rawLorebooks, updateLorebook],
   );
 
   const handleDeleteSelected = useCallback(async () => {
@@ -338,7 +409,7 @@ export function LorebooksPanel() {
     if (
       !(await showConfirmDialog({
         title: "Delete Lorebooks",
-        message: `Delete ${ids.length} lorebook${ids.length === 1 ? "" : "s"}? All entries inside them will be lost.`,
+        message: `Delete ${ids.length} lorebook${ids.length === 1 ? "" : "s"}? This cannot be undone.`,
         confirmLabel: "Delete",
         tone: "destructive",
       }))
@@ -361,38 +432,58 @@ export function LorebooksPanel() {
     }
 
     exitSelectionMode();
-  }, [selectedLorebookIds, deleteLorebook, exitSelectionMode]);
+  }, [deleteLorebook, exitSelectionMode, selectedLorebookIds]);
 
-  const handleToggleEnabled = useCallback(
-    async (lorebook: Lorebook) => {
-      try {
-        await updateLorebook.mutateAsync({ id: lorebook.id, enabled: !lorebook.enabled });
-      } catch (error) {
-        toast.error(
-          toUserMessage(error, {
-            fallback: `Couldn't switch "${lorebook.name}" ${lorebook.enabled ? "off" : "on"}. Try again.`,
-          }),
+  const handleMoveSelectedToFolder = useCallback(
+    async (folderId: string | null) => {
+      const lorebookById = new Map(rawLorebooks.map((lorebook) => [lorebook.id, lorebook]));
+      const ids = [...selectedLorebookIds].filter((id) => {
+        const existingFolderId = lorebookById.get(id)?.folderId ?? null;
+        const currentFolderId = existingFolderId && folderIds.has(existingFolderId) ? existingFolderId : null;
+        return currentFolderId !== folderId;
+      });
+      if (ids.length === 0) return;
+
+      const results = await Promise.allSettled(ids.map((id) => moveLorebookItem.mutateAsync({ itemId: id, folderId })));
+      const failedCount = results.filter((result) => result.status === "rejected").length;
+      const movedCount = ids.length - failedCount;
+      const folderName = folderId ? folderList.find((folder) => folder.id === folderId)?.name : null;
+
+      if (movedCount > 0) {
+        const plural = movedCount === 1 ? "" : "s";
+        toast.success(
+          folderName
+            ? `Moved ${movedCount} lorebook${plural} to "${folderName}"`
+            : `Moved ${movedCount} lorebook${plural} out of folders`,
         );
       }
-    },
-    [updateLorebook],
-  );
-
-  const handleDuplicate = useCallback(
-    async (lorebook: Lorebook) => {
-      try {
-        await duplicateLorebook.mutateAsync(lorebook.id);
-        toast.success(`Copied "${lorebook.name}"`);
-      } catch (error) {
-        toast.error(toUserMessage(error, { fallback: `Couldn't copy "${lorebook.name}". Try again.` }));
+      if (failedCount > 0) {
+        toast.error(`Couldn't move ${failedCount} lorebook${failedCount === 1 ? "" : "s"}. Try again.`);
       }
     },
-    [duplicateLorebook],
+    [folderIds, folderList, moveLorebookItem, rawLorebooks, selectedLorebookIds],
+  );
+
+  const handleExportSelected = useCallback(
+    async (format: ExportFormatChoice) => {
+      if (selectedLorebookIds.size === 0) return;
+      setExportingSelected(true);
+      setExportDialogOpen(false);
+      try {
+        exportApi.triggerDownload(await exportApi.lorebooksBulk([...selectedLorebookIds], format));
+        toast.success(`Exported ${selectedLorebookIds.size} lorebook${selectedLorebookIds.size === 1 ? "" : "s"}`);
+      } catch (error) {
+        toast.error(toUserMessage(error, { fallback: "Couldn't export lorebooks. Try again." }));
+      } finally {
+        setExportingSelected(false);
+      }
+    },
+    [selectedLorebookIds],
   );
 
   const handleCreateFolder = useCallback(() => {
-    createLorebookFolder.mutate({ name: getNextUnnamedLibraryFolderName(lorebookFolderList) });
-  }, [createLorebookFolder, lorebookFolderList]);
+    createFolder.mutate({ name: getNextUnnamedLibraryFolderName(folderList) });
+  }, [createFolder, folderList]);
 
   const handleStartRenameFolder = useCallback((folderId: string, name: string) => {
     setEditingFolderId(folderId);
@@ -401,17 +492,17 @@ export function LorebooksPanel() {
 
   const handleRenameFolder = useCallback(
     (folderId: string) => {
-      const name = editFolderName.trim();
-      if (!name) {
+      const trimmed = editFolderName.trim();
+      if (!trimmed) {
         setEditingFolderId(null);
         setEditFolderName("");
         return;
       }
-      updateLorebookFolder.mutate({ id: folderId, name });
+      updateFolder.mutate({ id: folderId, name: trimmed });
       setEditingFolderId(null);
       setEditFolderName("");
     },
-    [editFolderName, updateLorebookFolder],
+    [editFolderName, updateFolder],
   );
 
   const handleDeleteFolder = useCallback(
@@ -426,59 +517,22 @@ export function LorebooksPanel() {
       ) {
         return;
       }
-      deleteLorebookFolder.mutate(folderId);
+      deleteFolder.mutate(folderId);
     },
-    [deleteLorebookFolder],
+    [deleteFolder],
   );
 
   const handleToggleFolderCollapsed = useCallback(
     (folderId: string, collapsed: boolean) => {
-      updateLorebookFolder.mutate({ id: folderId, collapsed });
+      updateFolder.mutate({ id: folderId, collapsed });
     },
-    [updateLorebookFolder],
+    [updateFolder],
   );
 
-  const clearLorebookDragState = useCallback(() => {
+  const clearDragState = useCallback(() => {
     setDraggedLorebookId(null);
-    setLorebookDropTargetId(undefined);
+    setDropTargetFolderId(undefined);
   }, []);
-
-  const canDragLorebooks = lorebookFolderDataReady && lorebookFolderList.length > 0 && !selectionMode;
-  const lorebookFolderMoveOptions = useMemo(
-    () => (lorebookFolderDataReady ? lorebookFolderList : []),
-    [lorebookFolderDataReady, lorebookFolderList],
-  );
-
-  // Moving by folder picker (the keyboard- and touch-friendly way; dragging also works on desktop).
-  const handleMoveSelectedToFolder = useCallback(
-    async (folderId: string | null) => {
-      const lorebookById = new Map(((lorebooks ?? []) as Lorebook[]).map((lorebook) => [lorebook.id, lorebook]));
-      const ids = [...selectedLorebookIds].filter((id) => {
-        const existingFolderId = lorebookById.get(id)?.folderId ?? null;
-        const currentFolderId = existingFolderId && lorebookFolderIds.has(existingFolderId) ? existingFolderId : null;
-        return currentFolderId !== folderId;
-      });
-      if (ids.length === 0) return;
-
-      const results = await Promise.allSettled(ids.map((id) => moveLorebookItem.mutateAsync({ itemId: id, folderId })));
-      const failedCount = results.filter((result) => result.status === "rejected").length;
-      const movedCount = ids.length - failedCount;
-      const folderName = folderId ? lorebookFolderList.find((folder) => folder.id === folderId)?.name : null;
-
-      if (movedCount > 0) {
-        const plural = movedCount === 1 ? "" : "s";
-        toast.success(
-          folderName
-            ? `Moved ${movedCount} lorebook${plural} to "${folderName}"`
-            : `Moved ${movedCount} lorebook${plural} out of folders`,
-        );
-      }
-      if (failedCount > 0) {
-        toast.error(`Couldn't move ${failedCount} lorebook${failedCount === 1 ? "" : "s"}. Try again.`);
-      }
-    },
-    [lorebookFolderIds, lorebookFolderList, lorebooks, moveLorebookItem, selectedLorebookIds],
-  );
 
   const handleLorebookDragStart = useCallback(
     (event: DragEvent<HTMLDivElement>, lorebookId: string) => {
@@ -495,24 +549,24 @@ export function LorebooksPanel() {
     [canDragLorebooks],
   );
 
-  const handleLorebookDragOver = useCallback(
+  const handleDragOverZone = useCallback(
     (event: DragEvent<HTMLDivElement>, folderId: string | null) => {
       if (!draggedLorebookId) return;
       event.preventDefault();
       event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      setLorebookDropTargetId((current) => (current === folderId ? current : folderId));
+      setDropTargetFolderId((current) => (current === folderId ? current : folderId));
     },
     [draggedLorebookId],
   );
 
-  const handleLorebookDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
+  const handleDragLeaveZone = useCallback((event: DragEvent<HTMLDivElement>) => {
     const relatedTarget = event.relatedTarget instanceof Node ? event.relatedTarget : null;
     if (relatedTarget && event.currentTarget.contains(relatedTarget)) return;
-    setLorebookDropTargetId(undefined);
+    setDropTargetFolderId(undefined);
   }, []);
 
-  const handleLorebookDrop = useCallback(
+  const handleDropOnZone = useCallback(
     (event: DragEvent<HTMLDivElement>, folderId: string | null) => {
       event.preventDefault();
       event.stopPropagation();
@@ -521,141 +575,56 @@ export function LorebooksPanel() {
         event.dataTransfer.getData(LOREBOOK_LIBRARY_DRAG_MIME) ||
         event.dataTransfer.getData("text/plain");
       if (!lorebookId) {
-        clearLorebookDragState();
+        clearDragState();
         return;
       }
 
-      const existingFolderId = sorted.find((lorebook) => lorebook.id === lorebookId)?.folderId ?? null;
-      const currentFolderId = existingFolderId && lorebookFolderIds.has(existingFolderId) ? existingFolderId : null;
+      const existingFolderId = rawLorebooks.find((lorebook) => lorebook.id === lorebookId)?.folderId ?? null;
+      const currentFolderId = existingFolderId && folderIds.has(existingFolderId) ? existingFolderId : null;
       if (currentFolderId !== folderId) {
         moveLorebookItem.mutate({ itemId: lorebookId, folderId });
       }
-      clearLorebookDragState();
+      clearDragState();
     },
-    [clearLorebookDragState, draggedLorebookId, lorebookFolderIds, moveLorebookItem, sorted],
+    [clearDragState, draggedLorebookId, folderIds, moveLorebookItem, rawLorebooks],
   );
 
-  const handlePickLorebookImage = useCallback((lorebookId: string) => {
-    imageTargetLorebookIdRef.current = lorebookId;
-    if (lorebookImageInputRef.current) {
-      lorebookImageInputRef.current.value = "";
-      lorebookImageInputRef.current.click();
-    }
-  }, []);
+  const renderLorebookRow = (lorebook: Lorebook) => {
+    const effectiveEnabled = enabledToggle.pendingEnabledById.get(lorebook.id) ?? lorebook.enabled !== false;
+    return (
+      <LorebookRow
+        key={lorebook.id}
+        lorebook={lorebook}
+        enabled={effectiveEnabled}
+        linkedName={getLinkedName(lorebook)}
+        selectionMode={selectionMode}
+        isSelected={selectedLorebookIds.has(lorebook.id)}
+        draggable={canDragLorebooks}
+        isDragging={draggedLorebookId === lorebook.id}
+        onOpen={openLorebookDetail}
+        onImageClick={handleImageClick}
+        onToggleSelection={toggleSelection}
+        onToggleEnabled={handleToggleEnabled}
+        onDuplicate={handleDuplicate}
+        onDelete={handleDeleteLorebook}
+        onDragStart={handleLorebookDragStart}
+        onDragEnd={clearDragState}
+      />
+    );
+  };
 
-  const handleLorebookImageSelected = useCallback(
-    (event: ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      const lorebookId = imageTargetLorebookIdRef.current;
-      if (!file || !lorebookId) return;
-
-      if (!file.type.startsWith("image/")) {
-        imageTargetLorebookIdRef.current = null;
-        toast.error("Choose an image file for the lorebook picture");
-        return;
-      }
-
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const image = typeof reader.result === "string" ? reader.result : "";
-        if (!image) {
-          toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
-          return;
-        }
-
-        try {
-          await uploadLorebookImage.mutateAsync({ id: lorebookId, image, filename: file.name });
-          toast.success("Lorebook picture updated");
-        } catch (error) {
-          toast.error(toUserMessage(error, { fallback: "Couldn't upload lorebook picture. Try again." }));
-        } finally {
-          imageTargetLorebookIdRef.current = null;
-        }
-      };
-      reader.onerror = () => {
-        imageTargetLorebookIdRef.current = null;
-        toast.error("Couldn't read that image. Pick a PNG, JPG or WEBP file and try again.");
-      };
-      reader.readAsDataURL(file);
-    },
-    [uploadLorebookImage],
-  );
-
-  const renderLorebookRow = useCallback(
-    (lb: Lorebook) => {
-      const combinedNames = [...getCharacterNames(lb), ...getPersonaNames(lb)].join(", ") || undefined;
-      return (
-        <LorebookRow
-          key={lb.id}
-          lorebook={lb}
-          characterName={combinedNames}
-          personaName={undefined}
-          onClick={() => {
-            if (selectionMode) toggleSelection(lb.id);
-            else openLorebookDetail(lb.id);
-          }}
-          onToggleEnabled={() => void handleToggleEnabled(lb)}
-          onDuplicate={() => void handleDuplicate(lb)}
-          onDelete={async () => {
-            if (
-              await showConfirmDialog({
-                title: "Delete Lorebook",
-                message: `Delete "${lb.name}"? All entries will be lost.`,
-                confirmLabel: "Delete",
-                tone: "destructive",
-              })
-            ) {
-              deleteLorebook.mutate(lb.id);
-            }
-          }}
-          onImagePick={() => handlePickLorebookImage(lb.id)}
-          selectionMode={selectionMode}
-          isSelected={selectedLorebookIds.has(lb.id)}
-          onToggleSelect={() => toggleSelection(lb.id)}
-          draggable={canDragLorebooks}
-          isDragging={draggedLorebookId === lb.id}
-          onDragStart={(event) => handleLorebookDragStart(event, lb.id)}
-          onDragEnd={clearLorebookDragState}
-        />
-      );
-    },
-    [
-      canDragLorebooks,
-      clearLorebookDragState,
-      deleteLorebook,
-      draggedLorebookId,
-      getCharacterNames,
-      getPersonaNames,
-      handleDuplicate,
-      handleLorebookDragStart,
-      handlePickLorebookImage,
-      handleToggleEnabled,
-      openLorebookDetail,
-      selectedLorebookIds,
-      selectionMode,
-      toggleSelection,
-    ],
-  );
-
-  const showLorebookEmptyState =
-    !lorebookLibraryLoading &&
-    sorted.length === 0 &&
-    (lorebookFoldersError || lorebookFiltersActive || displayedLorebookFolders.length === 0);
-  const showLorebookList =
-    !lorebookLibraryLoading && !lorebookFoldersError && (sorted.length > 0 || displayedLorebookFolders.length > 0);
-  const showLorebookFlatFallback = !lorebookLibraryLoading && lorebookFoldersError && sorted.length > 0;
-
-  const renderLorebookFolder = (folder: (typeof lorebookFolderList)[number]) => {
+  const renderFolder = (folder: (typeof folderList)[number]) => {
     const folderLorebooks = lorebooksByFolder.get(folder.id) ?? [];
     const isExpanded = !folder.collapsed;
-    const isDropTarget = lorebookDropTargetId === folder.id;
+    const isDropTarget = dropTargetFolderId === folder.id;
+
     return (
       <div
         key={folder.id}
         data-lorebook-library-folder-id={folder.id}
-        onDragOver={(event) => handleLorebookDragOver(event, folder.id)}
-        onDragLeave={handleLorebookDragLeave}
-        onDrop={(event) => handleLorebookDrop(event, folder.id)}
+        onDragOver={(event) => handleDragOverZone(event, folder.id)}
+        onDragLeave={handleDragLeaveZone}
+        onDrop={(event) => handleDropOnZone(event, folder.id)}
         className={cn(
           "rounded-xl border border-transparent bg-[var(--secondary)]/35 transition-colors",
           isDropTarget && "border-amber-400/35 bg-amber-400/10",
@@ -667,10 +636,15 @@ export function LorebooksPanel() {
             onClick={() => handleToggleFolderCollapsed(folder.id, !folder.collapsed)}
             className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
             title={isExpanded ? "Collapse folder" : "Expand folder"}
+            aria-label={isExpanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
           >
-            <ChevronRight size="0.75rem" className={cn("transition-transform", isExpanded && "rotate-90")} />
+            <ChevronRight
+              size="0.75rem"
+              className={cn("transition-transform", isExpanded && "rotate-90")}
+              aria-hidden="true"
+            />
           </button>
-          <FolderOpen size="0.875rem" className="shrink-0 text-amber-400" />
+          <FolderOpen size="0.875rem" className="shrink-0 text-amber-400" aria-hidden="true" />
           {editingFolderId === folder.id ? (
             <input
               autoFocus
@@ -685,6 +659,7 @@ export function LorebooksPanel() {
                   setEditFolderName("");
                 }
               }}
+              aria-label="Folder name"
               className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs outline-none focus:border-amber-400/50"
             />
           ) : (
@@ -707,16 +682,18 @@ export function LorebooksPanel() {
                 onClick={() => handleStartRenameFolder(folder.id, folder.name)}
                 className="rounded-md p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
                 title="Rename folder"
+                aria-label={`Rename ${folder.name}`}
               >
-                <Pencil size="0.6875rem" />
+                <Pencil size="0.6875rem" aria-hidden="true" />
               </button>
               <button
                 type="button"
-                onClick={() => handleDeleteFolder(folder.id, folder.name)}
+                onClick={() => void handleDeleteFolder(folder.id, folder.name)}
                 className="rounded-md p-1 text-[var(--destructive)] transition-colors hover:bg-[var(--destructive)]/15"
                 title="Delete folder"
+                aria-label={`Delete ${folder.name}`}
               >
-                <Trash2 size="0.6875rem" />
+                <Trash2 size="0.6875rem" aria-hidden="true" />
               </button>
             </>
           )}
@@ -736,19 +713,19 @@ export function LorebooksPanel() {
     );
   };
 
+  const typeFiltering = hasTagFilters(typeFilters);
   const typeSummary = tagFilterSummary(typeFilters);
+  const tagFiltering = hasTagFilters(tagFilters);
   const tagSummary = tagFilterSummary(tagFilters);
 
+  const showEmptyState =
+    !libraryLoading && sortedLorebooks.length === 0 && (foldersError || filtersActive || displayedFolders.length === 0);
+  const showFlatFallback = !libraryLoading && foldersError && sortedLorebooks.length > 0;
+  const showRootList = !libraryLoading && !foldersError && (rootLorebooks.length > 0 || draggedLorebookId !== null);
+
   return (
-    // The tool strips touch the panel's edges; only the list below has padding.
     <div className="flex flex-col">
-      <input
-        ref={lorebookImageInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={handleLorebookImageSelected}
-      />
+      <input ref={imageInputRef} type="file" accept="image/*" className="hidden" onChange={handleImageUpload} />
 
       <CatalogActionBar
         tone="amber"
@@ -763,67 +740,77 @@ export function LorebooksPanel() {
       />
 
       <CatalogSearchStrip
-        search={searchQuery}
-        onSearchChange={setSearchQuery}
+        search={search}
+        onSearchChange={setSearch}
         placeholder="Search lorebooks"
         sort={sort}
         sortOptions={SORT_OPTIONS}
         onSortChange={setSort}
       />
 
-      {/* The type and tag lists open underneath the pills. Clicking a type or tag cycles it
-          off → include → exclude → off. */}
       <CatalogFilterRow label="Filter lorebooks">
-        {(["all", "active"] as const).map((option) => (
-          <CatalogFilterPill
-            key={option}
-            tone="amber"
-            active={activeFilter === option}
-            pressed={activeFilter === option}
-            title={option === "all" ? "All lorebooks" : "Lorebooks the open chat uses"}
-            onClick={() => setActiveFilter(option)}
-          >
-            {option === "active" && <Star size="0.5625rem" className="shrink-0" aria-hidden="true" />}
-            {option === "all" ? "All" : "Active"}
-          </CatalogFilterPill>
-        ))}
         <CatalogFilterPill
           tone="amber"
-          active={hasTagFilters(typeFilters) || typesExpanded}
-          expanded={typesExpanded}
-          title={typesExpanded ? "Hide types" : "Filter by type"}
-          onClick={() => setTypesExpanded(!typesExpanded)}
+          active={activeFilter === "all"}
+          pressed={activeFilter === "all"}
+          title="All lorebooks"
+          onClick={() => setActiveFilter("all")}
         >
-          <Layers size="0.625rem" aria-hidden="true" />
+          <Layers size="0.5625rem" className="shrink-0" aria-hidden="true" />
+          All
+        </CatalogFilterPill>
+        <CatalogFilterPill
+          tone="amber"
+          active={activeFilter === "active"}
+          pressed={activeFilter === "active"}
+          title="Lorebooks active in the current chat"
+          onClick={() => setActiveFilter("active")}
+        >
+          <Zap size="0.5625rem" className="shrink-0" aria-hidden="true" />
+          Active
+        </CatalogFilterPill>
+        <CatalogFilterPill
+          tone="amber"
+          active={typeFiltering || typesExpanded}
+          expanded={typesExpanded}
+          onClick={() => setTypesExpanded((open) => !open)}
+        >
           Type{typeSummary && <span className="ml-0.5 opacity-70">· {typeSummary}</span>}
-          <ChevronDown size="0.625rem" className={cn("transition-transform", typesExpanded && "rotate-180")} />
+          <ChevronDown
+            size="0.625rem"
+            className={cn("transition-transform", typesExpanded && "rotate-180")}
+            aria-hidden="true"
+          />
         </CatalogFilterPill>
         {allTags.length > 0 && (
           <CatalogFilterPill
             tone="amber"
-            active={hasTagFilters(tagFilters) || tagsExpanded}
+            active={tagFiltering || tagsExpanded}
             expanded={tagsExpanded}
-            title={tagsExpanded ? "Hide tags" : "Show tags"}
-            onClick={() => setTagsExpanded(!tagsExpanded)}
+            onClick={() => setTagsExpanded((open) => !open)}
           >
             <Tag size="0.625rem" aria-hidden="true" />
             Tags ({allTags.length}){tagSummary && <span className="ml-0.5 opacity-70">· {tagSummary}</span>}
-            <ChevronDown size="0.625rem" className={cn("transition-transform", tagsExpanded && "rotate-180")} />
+            <ChevronDown
+              size="0.625rem"
+              className={cn("transition-transform", tagsExpanded && "rotate-180")}
+              aria-hidden="true"
+            />
           </CatalogFilterPill>
         )}
       </CatalogFilterRow>
 
       {typesExpanded && (
         <div className="flex flex-wrap gap-1 border-b border-[var(--border)]/60 p-2">
-          {hasTagFilters(typeFilters) && <TagFilterClear onClear={() => setTypeFilters(NO_TAG_FILTERS)} />}
-          {LOREBOOK_TYPES.map((type) => (
+          {typeFiltering && <TagFilterClear onClear={() => setTypeFilters(NO_TAG_FILTERS)} />}
+          {TYPE_CATEGORIES.map((category) => (
             <TagFilterChip
-              key={type.id}
-              tag={type.label}
+              key={category.id}
+              tag={category.label}
               noun="Type"
               tone="amber"
-              mode={typeFilters[type.id]}
-              onCycle={() => setTypeFilters((filters) => cycleTagFilter(filters, type.id))}
+              mode={typeFilters[category.id]}
+              onCycle={() => setTypeFilters((filters) => cycleTagFilter(filters, category.id))}
             />
           ))}
         </div>
@@ -831,7 +818,7 @@ export function LorebooksPanel() {
 
       {allTags.length > 0 && tagsExpanded && (
         <div className="flex flex-wrap gap-1 border-b border-[var(--border)]/60 p-2">
-          {hasTagFilters(tagFilters) && <TagFilterClear onClear={() => setTagFilters(NO_TAG_FILTERS)} />}
+          {tagFiltering && <TagFilterClear onClear={() => setTagFilters(NO_TAG_FILTERS)} />}
           {allTags.map((tag) => (
             <TagFilterChip
               key={tag}
@@ -852,20 +839,22 @@ export function LorebooksPanel() {
               {selectedLorebookIds.size} selected
             </span>
             <button
-              onClick={() => setSelectedLorebookIds(new Set(sorted.map((lb) => lb.id)))}
-              disabled={sorted.length === 0}
+              type="button"
+              onClick={() => setSelectedLorebookIds(new Set(sortedLorebooks.map((lorebook) => lorebook.id)))}
+              disabled={sortedLorebooks.length === 0}
               className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-amber-400 transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
             >
               Select visible
             </button>
             <button
+              type="button"
               onClick={() => setSelectedLorebookIds(new Set())}
               disabled={selectedLorebookIds.size === 0}
               className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40"
             >
               Clear
             </button>
-            {lorebookFolderMoveOptions.length > 0 && (
+            {folderMoveOptions.length > 0 && (
               <select
                 value=""
                 disabled={selectedLorebookIds.size === 0 || moveLorebookItem.isPending}
@@ -880,7 +869,7 @@ export function LorebooksPanel() {
               >
                 <option value="">Move to folder…</option>
                 <option value={MOVE_TO_UNFILED}>Unfiled</option>
-                {lorebookFolderMoveOptions.map((folder) => (
+                {folderMoveOptions.map((folder) => (
                   <option key={folder.id} value={folder.id}>
                     {folder.name}
                   </option>
@@ -888,22 +877,25 @@ export function LorebooksPanel() {
               </select>
             )}
             <button
-              onClick={handleDeleteSelected}
+              type="button"
+              onClick={() => void handleDeleteSelected()}
               disabled={selectedLorebookIds.size === 0}
               className="inline-flex items-center gap-1 rounded-lg bg-[var(--destructive)]/12 px-2.5 py-1 text-[0.625rem] font-medium text-[var(--destructive)] transition-all hover:bg-[var(--destructive)]/20 disabled:opacity-40"
             >
-              <Trash2 size="0.6875rem" />
+              <Trash2 size="0.6875rem" aria-hidden="true" />
               Delete
             </button>
             <button
+              type="button"
               onClick={() => setExportDialogOpen(true)}
               disabled={selectedLorebookIds.size === 0 || exportingSelected}
-              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[0.625rem] font-medium text-white transition-all hover:opacity-90 disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-amber-400 to-orange-500 px-2.5 py-1 text-[0.625rem] font-medium text-white transition-all hover:opacity-90 disabled:opacity-40"
             >
-              <Upload size="0.6875rem" />
+              <Upload size="0.6875rem" aria-hidden="true" />
               {exportingSelected ? "Exporting..." : "Export ZIP"}
             </button>
             <button
+              type="button"
               onClick={exitSelectionMode}
               className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
             >
@@ -915,19 +907,18 @@ export function LorebooksPanel() {
         <ExportFormatDialog
           open={exportDialogOpen}
           title="Export Lorebooks"
-          description="Native keeps De-Koi folders and entry fields. Compatible exports a folderless World Info JSON for other roleplay tools."
+          description="Native keeps De-Koi lorebook metadata and folders. Compatible exports SillyTavern-friendly JSON."
+          compatibleDescription="Exports SillyTavern-compatible world info JSON files inside the ZIP."
           onClose={() => setExportDialogOpen(false)}
-          onSelect={handleExportSelected}
+          onSelect={(format) => void handleExportSelected(format)}
         />
 
-        {/* Library folders: the heading's button makes one; lorebooks move in by dragging or the
-          selection toolbar's folder picker. */}
-        {!lorebookLibraryLoading && !lorebookFoldersError && (
+        {!libraryLoading && !foldersError && (
           <div className="mt-1">
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5 px-1 py-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
                 <FolderOpen size="0.6875rem" aria-hidden="true" />
-                Folders ({lorebookFolderList.length})
+                Folders ({folderList.length})
               </span>
               <button
                 type="button"
@@ -940,25 +931,26 @@ export function LorebooksPanel() {
               </button>
             </div>
 
-            <div className="mt-1 flex flex-col gap-1">{displayedLorebookFolders.map(renderLorebookFolder)}</div>
+            {displayedFolders.length > 0 && (
+              <div className="mt-1 flex flex-col gap-1">{displayedFolders.map(renderFolder)}</div>
+            )}
           </div>
         )}
 
-        {/* Loading */}
-        {lorebookLibraryLoading && (
+        {libraryLoading && (
           <div className="flex flex-col gap-2 py-2">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="shimmer h-14 rounded-xl" />
+            {[1, 2, 3].map((item) => (
+              <div key={item} className="shimmer h-16 rounded-xl" />
             ))}
           </div>
         )}
 
-        {!lorebookLibraryLoading && lorebookFoldersError && (
+        {!libraryLoading && foldersError && (
           <div className="rounded-xl border border-[var(--destructive)]/25 bg-[var(--destructive)]/10 px-3 py-2 text-xs text-[var(--destructive)]">
             <p>Could not load lorebook folders.</p>
             <button
               type="button"
-              onClick={() => void refetchLorebookFolders()}
+              onClick={() => void refetchFolders()}
               className="mt-1 rounded-md px-2 py-1 text-[0.625rem] font-medium ring-1 ring-[var(--destructive)]/30 hover:bg-[var(--destructive)]/10"
             >
               Retry
@@ -966,62 +958,49 @@ export function LorebooksPanel() {
           </div>
         )}
 
-        {/* Empty state */}
-        {showLorebookEmptyState && (
+        {showEmptyState && (
           <div className="flex flex-col items-center gap-2 py-8 text-center">
             <div className="animate-float flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-400/20 to-orange-500/20">
-              <BookOpen size="1.25rem" className="text-amber-400" />
+              <BookOpen size="1.25rem" className="text-amber-400" aria-hidden="true" />
             </div>
             <p className="text-xs text-[var(--muted-foreground)]">
-              {searchQuery.trim()
-                ? "No lorebooks match your search"
-                : lorebookFiltersActive
-                  ? "No lorebooks match the current filters"
-                  : "No lorebooks yet"}
+              {rawLorebooks.length === 0 ? "No lorebooks yet — create one!" : "No lorebooks match the current filters."}
             </p>
           </div>
         )}
 
-        {/* Lorebook list */}
-        {showLorebookFlatFallback && (
-          <div className="stagger-children flex flex-col gap-1">{sorted.map(renderLorebookRow)}</div>
-        )}
+        {showFlatFallback && <div className="flex flex-col gap-1">{sortedLorebooks.map(renderLorebookRow)}</div>}
 
-        {showLorebookList && (
+        {showRootList && (
           <div
             data-lorebook-library-root
-            onDragOver={(event) => handleLorebookDragOver(event, null)}
-            onDragLeave={handleLorebookDragLeave}
-            onDrop={(event) => handleLorebookDrop(event, null)}
+            onDragOver={(event) => handleDragOverZone(event, null)}
+            onDragLeave={handleDragLeaveZone}
+            onDrop={(event) => handleDropOnZone(event, null)}
             className={cn(
-              "stagger-children flex min-h-8 flex-col gap-1 rounded-xl transition-colors",
-              draggedLorebookId && "p-1",
-              lorebookDropTargetId === null && "bg-amber-400/10 ring-1 ring-amber-400/35",
+              "flex flex-col gap-2 rounded-xl transition-colors",
+              draggedLorebookId && "min-h-8",
+              dropTargetFolderId === null && "bg-[var(--sidebar-accent)]/45 ring-1 ring-amber-400/35",
             )}
           >
-            {grouped
-              ? Array.from(grouped.entries()).map(([category, books]) => {
-                  const catMeta =
-                    LOREBOOK_PANEL_CATEGORIES.find((c) => c.id === category) ??
-                    LOREBOOK_PANEL_CATEGORIES.find((c) => c.id === "uncategorized") ??
-                    LOREBOOK_PANEL_CATEGORIES[0];
-                  const CatIcon = catMeta.icon;
-                  return (
-                    <div key={category} className="mb-2">
-                      <div className="mb-1 flex items-center gap-1.5 px-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-                        <CatIcon size="0.6875rem" />
-                        {catMeta.label}
-                        <span className="ml-auto text-[0.625rem] font-normal">{books.length}</span>
-                      </div>
-                      {books.map(renderLorebookRow)}
+            {shouldGroupRootByCategory ? (
+              TYPE_CATEGORIES.map((category) => {
+                const items = groupedRootLorebooks.get(category.id);
+                if (!items || items.length === 0) return null;
+                const CategoryIcon = category.icon;
+                return (
+                  <div key={category.id} className="flex flex-col gap-1">
+                    <div className="flex items-center gap-1.5 px-1 pt-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                      <CategoryIcon size="0.6875rem" aria-hidden="true" />
+                      <span>{category.label}</span>
+                      <span className="opacity-70">({items.length})</span>
                     </div>
-                  );
-                })
-              : rootLorebooks.map(renderLorebookRow)}
-            {rootLorebooks.length === 0 && draggedLorebookId && (
-              <div className="rounded-lg border border-dashed border-[var(--border)] px-2 py-2 text-center text-[0.625rem] text-[var(--muted-foreground)]">
-                Drop here to remove folder
-              </div>
+                    {items.map(renderLorebookRow)}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="flex flex-col gap-1">{rootLorebooks.map(renderLorebookRow)}</div>
             )}
           </div>
         )}

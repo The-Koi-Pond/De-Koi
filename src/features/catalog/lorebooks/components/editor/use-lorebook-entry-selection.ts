@@ -2,19 +2,25 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import type { Lorebook, LorebookEntry, LorebookFolder } from "../../../../../engine/contracts/types/lorebook";
 import { showConfirmDialog } from "../../../../../shared/lib/app-dialogs";
-import { collectHiddenFolderIds } from "../../lib/lorebook-folder-tree";
 import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { collectHiddenFolderIds } from "../../lib/lorebook-folder-tree";
 
-type TransferOperation = "copy" | "move";
-
-type TransferEntries = (input: {
-  sourceLorebookId: string;
-  targetLorebookId: string;
-  entryIds: string[];
-  operation: TransferOperation;
-}) => Promise<{ transferred: number }>;
-
-type UnvectorizeEntries = (input: { lorebookId: string; entryIds: string[] }) => Promise<{ cleared: number }>;
+interface UseLorebookEntrySelectionParams {
+  lorebookId: string | null;
+  lorebooks: Lorebook[];
+  entries: LorebookEntry[];
+  filteredEntries: LorebookEntry[];
+  folders: LorebookFolder[];
+  showFolderGrouping: boolean;
+  collapsedFolderIds: ReadonlySet<string>;
+  onTransferEntries: (vars: {
+    sourceLorebookId: string;
+    targetLorebookId: string;
+    entryIds: string[];
+    operation: "copy" | "move";
+  }) => Promise<{ transferred: number }>;
+  onUnvectorizeEntries: (vars: { lorebookId: string; entryIds?: string[] }) => Promise<{ cleared: number }>;
+}
 
 export function useLorebookEntrySelection({
   lorebookId,
@@ -26,68 +32,66 @@ export function useLorebookEntrySelection({
   collapsedFolderIds,
   onTransferEntries,
   onUnvectorizeEntries,
-}: {
-  lorebookId: string | null;
-  lorebooks: Lorebook[];
-  entries: LorebookEntry[];
-  filteredEntries: LorebookEntry[];
-  folders: LorebookFolder[];
-  showFolderGrouping: boolean;
-  collapsedFolderIds: Set<string>;
-  onTransferEntries: TransferEntries;
-  onUnvectorizeEntries: UnvectorizeEntries;
-}) {
+}: UseLorebookEntrySelectionParams) {
   const [entrySelectionMode, setEntrySelectionMode] = useState(false);
-  const [selectedEntryIds, setSelectedEntryIds] = useState<Set<string>>(new Set());
+  const [selectedEntryIds, setSelectedEntryIds] = useState<Set<string>>(() => new Set());
   const [entryTransferTargetId, setEntryTransferTargetId] = useState("");
 
   const transferTargetLorebooks = useMemo(
-    () => lorebooks.filter((book) => book.id !== lorebookId).sort((a, b) => a.name.localeCompare(b.name)),
-    [lorebooks, lorebookId],
+    () => lorebooks.filter((lorebook) => lorebook.id !== lorebookId).sort((a, b) => a.name.localeCompare(b.name)),
+    [lorebookId, lorebooks],
   );
-  // Collapsing a folder hides its whole subtree, so an entry is "visible" only
-  // when neither its folder nor any ancestor is collapsed — not just its direct
-  // folder. Otherwise "select all visible" would grab entries the user can't see.
+
   const hiddenFolderIds = useMemo(
     () => collectHiddenFolderIds(folders, collapsedFolderIds),
     [folders, collapsedFolderIds],
   );
-  const visibleEntryIds = useMemo(
-    () =>
-      (showFolderGrouping
-        ? entries.filter((entry) => !entry.folderId || !hiddenFolderIds.has(entry.folderId))
-        : filteredEntries
-      ).map((entry) => entry.id),
-    [hiddenFolderIds, entries, filteredEntries, showFolderGrouping],
-  );
 
+  const visibleEntryIds = useMemo(() => {
+    if (!showFolderGrouping) {
+      return filteredEntries.map((entry) => entry.id);
+    }
+    return filteredEntries
+      .filter((entry) => !entry.folderId || !hiddenFolderIds.has(entry.folderId))
+      .map((entry) => entry.id);
+  }, [filteredEntries, hiddenFolderIds, showFolderGrouping]);
+
+  // Reset selection when switching lorebooks.
   useEffect(() => {
     setEntrySelectionMode(false);
     setSelectedEntryIds(new Set());
   }, [lorebookId]);
 
+  // Keep transfer target pointed at a valid lorebook.
   useEffect(() => {
-    if (entryTransferTargetId && transferTargetLorebooks.some((book) => book.id === entryTransferTargetId)) return;
-    setEntryTransferTargetId(transferTargetLorebooks[0]?.id ?? "");
+    if (transferTargetLorebooks.length === 0) {
+      if (entryTransferTargetId) setEntryTransferTargetId("");
+      return;
+    }
+    if (!entryTransferTargetId || !transferTargetLorebooks.some((lb) => lb.id === entryTransferTargetId)) {
+      setEntryTransferTargetId(transferTargetLorebooks[0].id);
+    }
   }, [entryTransferTargetId, transferTargetLorebooks]);
 
+  // Prune deleted entries from the current selection.
   useEffect(() => {
-    const validEntryIds = new Set(entries.map((entry) => entry.id));
-    setSelectedEntryIds((current) => {
-      const next = new Set(Array.from(current).filter((id) => validEntryIds.has(id)));
-      return next.size === current.size ? current : next;
+    const validIds = new Set(entries.map((entry) => entry.id));
+    setSelectedEntryIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
     });
   }, [entries]);
 
-  const exitEntrySelectionMode = useCallback(() => {
-    setEntrySelectionMode(false);
-    setSelectedEntryIds(new Set());
-  }, []);
-
   const toggleEntrySelectionMode = useCallback(() => {
-    setEntrySelectionMode((current) => {
-      if (current) setSelectedEntryIds(new Set());
-      return !current;
+    setEntrySelectionMode((prev) => {
+      if (prev) setSelectedEntryIds(new Set());
+      return !prev;
     });
   }, []);
 
@@ -99,9 +103,14 @@ export function useLorebookEntrySelection({
     setSelectedEntryIds(new Set());
   }, []);
 
+  const exitEntrySelectionMode = useCallback(() => {
+    setEntrySelectionMode(false);
+    setSelectedEntryIds(new Set());
+  }, []);
+
   const toggleEntrySelection = useCallback((entryId: string) => {
-    setSelectedEntryIds((current) => {
-      const next = new Set(current);
+    setSelectedEntryIds((prev) => {
+      const next = new Set(prev);
       if (next.has(entryId)) next.delete(entryId);
       else next.add(entryId);
       return next;
@@ -109,39 +118,39 @@ export function useLorebookEntrySelection({
   }, []);
 
   const transferSelectedEntries = useCallback(
-    async (operation: TransferOperation) => {
+    async (operation: "copy" | "move") => {
       if (!lorebookId || !entryTransferTargetId || selectedEntryIds.size === 0) return;
-      const targetLorebookName =
-        transferTargetLorebooks.find((book) => book.id === entryTransferTargetId)?.name ?? "the selected lorebook";
+      const targetLorebook = transferTargetLorebooks.find((lb) => lb.id === entryTransferTargetId);
+      const targetName = targetLorebook?.name ?? "target lorebook";
+      const ids = Array.from(selectedEntryIds);
 
-      if (
-        operation === "move" &&
-        !(await showConfirmDialog({
-          title: "Move Lorebook Entries",
-          message: `Move ${selectedEntryIds.size} selected ${
-            selectedEntryIds.size === 1 ? "entry" : "entries"
-          } to "${targetLorebookName}"? They will be removed from this lorebook.`,
+      if (operation === "move") {
+        const confirmed = await showConfirmDialog({
+          title: "Move Entries",
+          message: `Move ${ids.length} ${ids.length === 1 ? "entry" : "entries"} to "${targetName}"?`,
           confirmLabel: "Move",
-        }))
-      ) {
-        return;
+        });
+        if (!confirmed) return;
       }
 
       try {
         const result = await onTransferEntries({
           sourceLorebookId: lorebookId,
           targetLorebookId: entryTransferTargetId,
-          entryIds: Array.from(selectedEntryIds),
+          entryIds: ids,
           operation,
         });
+        const verb = operation === "move" ? "Moved" : "Copied";
         toast.success(
-          `${operation === "move" ? "Moved" : "Copied"} ${result.transferred} ${
-            result.transferred === 1 ? "entry" : "entries"
-          } to "${targetLorebookName}".`,
+          `${verb} ${result.transferred} ${result.transferred === 1 ? "entry" : "entries"} to "${targetName}".`,
         );
         exitEntrySelectionMode();
       } catch (error) {
-        toast.error(toUserMessage(error, { fallback: `Couldn't ${operation} entries. Try again.` }));
+        toast.error(
+          toUserMessage(error, {
+            fallback: `Couldn't ${operation} selected entries. Try again.`,
+          }),
+        );
       }
     },
     [
@@ -156,30 +165,33 @@ export function useLorebookEntrySelection({
 
   const unvectorizeSelectedEntries = useCallback(async () => {
     if (!lorebookId || selectedEntryIds.size === 0) return;
-    const selectedIds = Array.from(selectedEntryIds);
-    const vectorizedSelectedCount = entries.filter(
-      (entry) => selectedEntryIds.has(entry.id) && Array.isArray(entry.embedding) && entry.embedding.length > 0,
-    ).length;
-    if (vectorizedSelectedCount === 0) {
+    const vectorizedIds = entries
+      .filter((entry) => selectedEntryIds.has(entry.id) && Array.isArray(entry.embedding) && entry.embedding.length > 0)
+      .map((entry) => entry.id);
+
+    if (vectorizedIds.length === 0) {
       toast.info("No selected entries are vectorized.");
       return;
     }
-    if (
-      !(await showConfirmDialog({
-        title: "Unvectorize Entries",
-        message: `Clear stored embeddings for ${vectorizedSelectedCount} selected ${
-          vectorizedSelectedCount === 1 ? "entry" : "entries"
-        }? Keyword and regex matching will keep working.`,
-        confirmLabel: "Unvectorize",
-      }))
-    ) {
-      return;
-    }
+
+    const confirmed = await showConfirmDialog({
+      title: "Unvectorize Selected Entries",
+      message: `Remove stored embeddings from ${vectorizedIds.length} vectorized ${
+        vectorizedIds.length === 1 ? "entry" : "entries"
+      }?`,
+      confirmLabel: "Unvectorize",
+      tone: "destructive",
+    });
+    if (!confirmed) return;
+
     try {
-      const result = await onUnvectorizeEntries({ lorebookId, entryIds: selectedIds });
-      toast.success(`Cleared embeddings for ${result.cleared} ${result.cleared === 1 ? "entry" : "entries"}.`);
+      const result = await onUnvectorizeEntries({
+        lorebookId,
+        entryIds: vectorizedIds,
+      });
+      toast.success(`Cleared embeddings from ${result.cleared} ${result.cleared === 1 ? "entry" : "entries"}.`);
     } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't clear embeddings. Try again." }));
+      toast.error(toUserMessage(error, { fallback: "Couldn't unvectorize selected entries. Try again." }));
     }
   }, [entries, lorebookId, onUnvectorizeEntries, selectedEntryIds]);
 

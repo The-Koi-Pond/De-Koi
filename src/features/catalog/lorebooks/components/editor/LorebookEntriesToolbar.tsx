@@ -1,17 +1,19 @@
-import { ArrowUpDown, CheckSquare2, Copy, Eraser, FolderPlus, Loader2, MoveRight, Plus, Search } from "lucide-react";
+import { CheckSquare2, FolderPlus, Plus, Search, X } from "lucide-react";
+import type { Lorebook } from "../../../../../engine/contracts/types/lorebook";
 import { cn } from "../../../../../shared/lib/utils";
 
 export type EntrySortKey = "order" | "name-asc" | "name-desc" | "tokens" | "keys" | "newest" | "oldest";
 
-const SORT_OPTIONS: Array<{ value: EntrySortKey; label: string }> = [
-  { value: "order", label: "Order" },
-  { value: "name-asc", label: "Name A→Z" },
-  { value: "name-desc", label: "Name Z→A" },
-  { value: "tokens", label: "Tokens ↓" },
-  { value: "keys", label: "Keys ↓" },
-  { value: "newest", label: "Newest" },
-  { value: "oldest", label: "Oldest" },
-];
+interface LorebookEntriesToolbarProps {
+  search: string;
+  sort: EntrySortKey;
+  selectionMode: boolean;
+  onSearchChange: (value: string) => void;
+  onSortChange: (sort: EntrySortKey) => void;
+  onToggleSelectionMode: () => void;
+  onAddFolder: () => void;
+  onAddEntry: () => void;
+}
 
 export function LorebookEntriesToolbar({
   search,
@@ -22,80 +24,98 @@ export function LorebookEntriesToolbar({
   onToggleSelectionMode,
   onAddFolder,
   onAddEntry,
-}: {
-  search: string;
-  sort: EntrySortKey;
-  selectionMode: boolean;
-  onSearchChange: (value: string) => void;
-  onSortChange: (value: EntrySortKey) => void;
-  onToggleSelectionMode: () => void;
-  onAddFolder: () => void;
-  onAddEntry: () => void;
-}) {
+}: LorebookEntriesToolbarProps) {
   return (
-    <div className="flex flex-wrap items-stretch gap-2">
-      <div className="relative min-w-0 flex-[1_1_12rem]">
+    <div className="flex flex-wrap items-center gap-2">
+      <div className="relative min-w-[11rem] flex-1">
         <Search
-          size="0.8125rem"
-          className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
-        />
-        <input
-          type="text"
-          placeholder="Search entries…"
-          aria-label="Search entries"
-          value={search}
-          onChange={(event) => onSearchChange(event.target.value)}
-          className="w-full rounded-xl bg-[var(--secondary)] py-2.5 pl-8 pr-3 text-xs ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-        />
-      </div>
-      <div className="relative shrink-0">
-        <ArrowUpDown
           size="0.8125rem"
           className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]"
         />
-        <select
-          value={sort}
-          aria-label="Sort entries"
-          onChange={(event) => onSortChange(event.target.value as EntrySortKey)}
-          className="h-full appearance-none rounded-xl bg-[var(--secondary)] py-2.5 pl-8 pr-6 text-xs ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-        >
-          {SORT_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      </div>
-      <button
-        onClick={onToggleSelectionMode}
-        className={cn(
-          "flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-medium ring-1 transition-colors",
-          selectionMode
-            ? "bg-amber-400/15 text-amber-400 ring-amber-400/30"
-            : "bg-[var(--secondary)] ring-[var(--border)] hover:bg-[var(--accent)]",
+        <input
+          value={search}
+          onChange={(event) => onSearchChange(event.target.value)}
+          placeholder="Search entries…"
+          aria-label="Search entries"
+          className="w-full rounded-lg bg-[var(--secondary)] py-1.5 pl-8 pr-7 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] placeholder:text-[var(--muted-foreground)]/65 focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+        />
+        {search.length > 0 && (
+          <button
+            type="button"
+            aria-label="Clear search"
+            onClick={() => onSearchChange("")}
+            className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+          >
+            <X size="0.75rem" />
+          </button>
         )}
-        title="Select entries to copy or move"
+      </div>
+
+      <select
+        value={sort}
+        onChange={(event) => onSortChange(event.target.value as EntrySortKey)}
+        aria-label="Sort entries"
+        className="rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+      >
+        <option value="order">Order</option>
+        <option value="name-asc">Name A→Z</option>
+        <option value="name-desc">Name Z→A</option>
+        <option value="tokens">Tokens ↓</option>
+        <option value="keys">Keys ↓</option>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+      </select>
+
+      <button
+        type="button"
+        onClick={onToggleSelectionMode}
+        aria-pressed={selectionMode}
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ring-1 transition-colors",
+          selectionMode
+            ? "bg-amber-400/15 text-amber-300 ring-amber-400/35"
+            : "bg-[var(--secondary)] text-[var(--foreground)] ring-[var(--border)] hover:bg-[var(--accent)]",
+        )}
       >
         <CheckSquare2 size="0.8125rem" />
-        Select
+        <span>Select</span>
       </button>
+
       <button
+        type="button"
         onClick={onAddFolder}
-        className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--secondary)] px-3 py-2.5 text-xs font-medium ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
-        title="Create a new folder to group entries"
+        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
       >
         <FolderPlus size="0.8125rem" />
-        Add Folder
+        <span>Add Folder</span>
       </button>
+
       <button
+        type="button"
         onClick={onAddEntry}
-        className="flex shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-2.5 text-xs font-medium text-white shadow-md transition-all hover:shadow-lg active:scale-[0.98]"
+        className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-amber-400 to-orange-500 px-3 py-1.5 text-xs font-medium text-white shadow-sm transition-opacity hover:opacity-95"
       >
         <Plus size="0.8125rem" />
-        Add Entry
+        <span>Add Entry</span>
       </button>
     </div>
   );
+}
+
+interface LorebookEntrySelectionToolbarProps {
+  selectedCount: number;
+  visibleEntryCount: number;
+  transferTargetLorebooks: Lorebook[];
+  transferTargetId: string;
+  transferPending: boolean;
+  unvectorizePending: boolean;
+  onSelectAll: () => void;
+  onClear: () => void;
+  onTransferTargetChange: (id: string) => void;
+  onCopy: () => void;
+  onMove: () => void;
+  onUnvectorize: () => void;
+  onDone: () => void;
 }
 
 export function LorebookEntrySelectionToolbar({
@@ -112,85 +132,81 @@ export function LorebookEntrySelectionToolbar({
   onMove,
   onUnvectorize,
   onDone,
-}: {
-  selectedCount: number;
-  visibleEntryCount: number;
-  transferTargetLorebooks: Array<{ id: string; name: string }>;
-  transferTargetId: string;
-  transferPending: boolean;
-  unvectorizePending: boolean;
-  onSelectAll: () => void;
-  onClear: () => void;
-  onTransferTargetChange: (id: string) => void;
-  onCopy: () => void;
-  onMove: () => void;
-  onUnvectorize: () => void;
-  onDone: () => void;
-}) {
-  const hasTransferTargets = transferTargetLorebooks.length > 0;
-  const transferDisabled = selectedCount === 0 || !transferTargetId || transferPending;
+}: LorebookEntrySelectionToolbarProps) {
+  const hasTargets = transferTargetLorebooks.length > 0;
+  const transferDisabled = selectedCount === 0 || !hasTargets || !transferTargetId || transferPending;
 
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 px-3 py-2">
-      <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">{selectedCount} selected</span>
+    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs">
+      <span className="font-semibold text-amber-300">{selectedCount} selected</span>
+
       <button
+        type="button"
         onClick={onSelectAll}
         disabled={visibleEntryCount === 0}
-        className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-amber-400 transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
+        className="rounded-lg bg-[var(--secondary)] px-2 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-45"
       >
         Select all
       </button>
+
       <button
+        type="button"
         onClick={onClear}
         disabled={selectedCount === 0}
-        className="rounded-lg px-2.5 py-1 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40"
+        className="rounded-lg bg-[var(--secondary)] px-2 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-45"
       >
         Clear
       </button>
+
       <select
-        value={transferTargetId}
+        value={hasTargets ? transferTargetId : ""}
         onChange={(event) => onTransferTargetChange(event.target.value)}
-        disabled={!hasTransferTargets}
-        className="min-h-8 min-w-[12rem] flex-1 rounded-lg bg-[var(--secondary)] px-2.5 py-1.5 text-xs ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
+        disabled={!hasTargets || transferPending}
+        aria-label="Target lorebook"
+        className="min-w-[10rem] max-w-[15rem] rounded-lg bg-[var(--secondary)] px-2 py-1 text-[0.6875rem] text-[var(--foreground)] ring-1 ring-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-55"
       >
-        {!hasTransferTargets ? (
-          <option value="">Create another lorebook first</option>
-        ) : (
-          transferTargetLorebooks.map((book) => (
-            <option key={book.id} value={book.id}>
-              {book.name}
+        {hasTargets ? (
+          transferTargetLorebooks.map((lorebook) => (
+            <option key={lorebook.id} value={lorebook.id}>
+              {lorebook.name}
             </option>
           ))
+        ) : (
+          <option value="">Create another lorebook first</option>
         )}
       </select>
+
       <button
+        type="button"
         onClick={onCopy}
         disabled={transferDisabled}
-        className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1.5 text-[0.625rem] font-medium text-white transition-all hover:opacity-90 disabled:opacity-40"
+        className="rounded-lg bg-[var(--secondary)] px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
       >
-        {transferPending ? <Loader2 size="0.6875rem" className="animate-spin" /> : <Copy size="0.6875rem" />}
         Copy
       </button>
+
       <button
+        type="button"
         onClick={onMove}
         disabled={transferDisabled}
-        className="inline-flex items-center gap-1 rounded-lg bg-[var(--destructive)]/12 px-2.5 py-1.5 text-[0.625rem] font-medium text-[var(--destructive)] transition-all hover:bg-[var(--destructive)]/20 disabled:opacity-40"
+        className="rounded-lg bg-[var(--secondary)] px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
       >
-        {transferPending ? <Loader2 size="0.6875rem" className="animate-spin" /> : <MoveRight size="0.6875rem" />}
         Move
       </button>
+
       <button
+        type="button"
         onClick={onUnvectorize}
         disabled={selectedCount === 0 || unvectorizePending}
-        className="inline-flex items-center gap-1 rounded-lg bg-violet-500/12 px-2.5 py-1.5 text-[0.625rem] font-medium text-violet-300 transition-all hover:bg-violet-500/20 disabled:opacity-40"
-        title="Clear stored embeddings for selected entries"
+        className="rounded-lg bg-[var(--secondary)] px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
       >
-        {unvectorizePending ? <Loader2 size="0.6875rem" className="animate-spin" /> : <Eraser size="0.6875rem" />}
         Unvectorize
       </button>
+
       <button
+        type="button"
         onClick={onDone}
-        className="rounded-lg px-2.5 py-1.5 text-[0.625rem] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+        className="ml-auto rounded-lg bg-amber-400/20 px-2.5 py-1 text-[0.6875rem] font-semibold text-amber-200 transition-colors hover:bg-amber-400/30"
       >
         Done
       </button>

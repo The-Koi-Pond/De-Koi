@@ -1,498 +1,386 @@
-import { type DragEvent as ReactDragEvent, type ReactNode } from "react";
-import { FileText, Hash } from "lucide-react";
+import { useMemo, type DragEvent as ReactDragEvent, type ReactNode, type RefObject } from "react";
+import { BookOpen, Folder, Hash, Plus } from "lucide-react";
 import type {
+  Lorebook,
   LorebookActivationTraceEntry,
   LorebookEntry,
   LorebookFolder,
 } from "../../../../../engine/contracts/types/lorebook";
-import type { FolderForest } from "../../lib/lorebook-folder-tree";
-import type { FolderDropTarget } from "./use-lorebook-editor-drag-drop";
 import { cn } from "../../../../../shared/lib/utils";
-import { estimateTokens } from "../shared/LorebookFormFields";
-import { LorebookEntriesToolbar, LorebookEntrySelectionToolbar, type EntrySortKey } from "./LorebookEntriesToolbar";
+import { buildFolderForest } from "../../lib/lorebook-folder-tree";
 import { LorebookEntryRow } from "../entries/LorebookEntryRow";
 import { LorebookFolderRow } from "../entries/LorebookFolderRow";
+import { estimateTokens } from "../shared/LorebookFormFields";
+import { LorebookEntriesToolbar, LorebookEntrySelectionToolbar, type EntrySortKey } from "./LorebookEntriesToolbar";
 import { LorebookKeywordTestPanel } from "./LorebookKeywordTestPanel";
+import type { EntryDropTarget, FolderDropTarget } from "./use-lorebook-editor-drag-drop";
 
-type PreviewMatch = "matched" | "constant";
+interface LorebookEntriesTabProps {
+  lorebookId: string;
+  entries: LorebookEntry[];
+  filteredEntries: LorebookEntry[];
+  folders: LorebookFolder[];
+  characters: Array<{ id: string; name: string; tags: string[] }>;
+  characterTags: string[];
+  expandedEntryId: string | null;
+  onToggleExpandEntry: (entryId: string) => void;
+  collapsedFolderIds: ReadonlySet<string>;
+  onToggleCollapseFolder: (folderId: string) => void;
+  search: string;
+  sort: EntrySortKey;
+  showFolderGrouping: boolean;
+  onSearchChange: (value: string) => void;
+  onSortChange: (sort: EntrySortKey) => void;
+  onAddFolder: () => void;
+  onAddEntry: () => void;
+  // Selection
+  selectionMode: boolean;
+  selectedEntryIds: ReadonlySet<string>;
+  visibleEntryCount: number;
+  transferTargetLorebooks: Lorebook[];
+  transferTargetId: string;
+  transferPending: boolean;
+  unvectorizePending: boolean;
+  onToggleSelectionMode: () => void;
+  onToggleEntrySelection: (entryId: string) => void;
+  onSelectAllVisible: () => void;
+  onClearSelection: () => void;
+  onTransferTargetChange: (id: string) => void;
+  onCopySelected: () => void;
+  onMoveSelected: () => void;
+  onUnvectorizeSelected: () => void;
+  onExitSelectionMode: () => void;
+  // Keyword test
+  keywordTestOpen: boolean;
+  keywordTestText: string;
+  keywordPreviewActive: boolean;
+  previewMatches: ReadonlyMap<string, "matched" | "constant">;
+  traceEntries: LorebookActivationTraceEntry[];
+  visibleTraceEntryIds: string[];
+  visibleEnabledEntryCount: number;
+  onKeywordTestOpenChange: (open: boolean) => void;
+  onKeywordTestTextChange: (text: string) => void;
+  // Drag-and-drop
+  canReorderEntries: boolean;
+  canReorderFolders: boolean;
+  draggedEntryId: string | null;
+  dropTarget: EntryDropTarget | null;
+  dropFolderId: string | null;
+  dropRoot: boolean;
+  draggedFolderId: string | null;
+  folderDropTarget: FolderDropTarget | null;
+  folderDropRoot: boolean;
+  entryListRef: RefObject<HTMLDivElement | null>;
+  onEntryDragHandleMouseDown: () => void;
+  onEntryDragStart: (entryId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onEntryDragOver: (entryId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onEntryDrop: (entryId: string, folderId: string | null, event: ReactDragEvent<HTMLDivElement>) => void;
+  onEntryDragEnd: () => void;
+  onFolderDragHandleMouseDown: () => void;
+  onFolderDragStart: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onFolderHeaderDragOver: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onFolderHeaderDrop: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onFolderBodyDragOver: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onFolderBodyDrop: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
+  onRootDragOver: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onRootDrop: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onFolderDragEnd: () => void;
+}
 
 export function LorebookEntriesTab({
   lorebookId,
   entries,
-  folders,
-  folderForest,
   filteredEntries,
-  entriesByContainer,
+  folders,
   characters,
   characterTags,
-  entrySearch,
-  entrySort,
-  keywordPreviewOpen,
-  keywordPreviewText,
-  previewActive,
-  traceEntries,
-  visibleTraceEntryIds,
-  visibleEnabledEntryCount,
-  entrySelectionMode,
+  expandedEntryId,
+  onToggleExpandEntry,
+  collapsedFolderIds,
+  onToggleCollapseFolder,
+  search,
+  sort,
+  showFolderGrouping,
+  onSearchChange,
+  onSortChange,
+  onAddFolder,
+  onAddEntry,
+  selectionMode,
   selectedEntryIds,
-  visibleEntryIds,
+  visibleEntryCount,
   transferTargetLorebooks,
-  entryTransferTargetId,
+  transferTargetId,
   transferPending,
   unvectorizePending,
-  showFolderGrouping,
-  canReorderEntries,
-  canReorderFolders,
-  collapsedFolderIds,
-  draggingFolderId,
-  folderDropTarget,
-  folderRootDropActive,
-  draggingEntryIdx,
-  entryDropIdx,
-  dragSourceContainer,
-  dropTargetContainer,
-  expandedEntryId,
-  previewMatches,
-  entryListRef,
-  entryDragReadyRef,
-  folderDragReadyRef,
-  onEntrySearchChange,
-  onEntrySortChange,
   onToggleSelectionMode,
+  onToggleEntrySelection,
   onSelectAllVisible,
   onClearSelection,
   onTransferTargetChange,
-  onTransferEntries,
-  onUnvectorizeSelectedEntries,
+  onCopySelected,
+  onMoveSelected,
+  onUnvectorizeSelected,
   onExitSelectionMode,
-  onAddFolder,
-  onAddEntry,
-  onKeywordPreviewOpenChange,
-  onKeywordPreviewTextChange,
-  onToggleFolderCollapsed,
-  onSetDragSourceContainer,
-  onFolderDragStart,
-  onFolderHeaderDragOver,
-  onFolderDragOverRow,
-  onFolderBodyNestDragOver,
-  onCommitEntryDrop,
-  onCommitFolderDrop,
-  onResetFolderDragState,
-  onResetEntryDragState,
-  onFolderBodyDragOver,
-  onRootListDragOver,
-  onRootFolderDragOver,
+  keywordTestOpen,
+  keywordTestText,
+  keywordPreviewActive,
+  previewMatches,
+  traceEntries,
+  visibleTraceEntryIds,
+  visibleEnabledEntryCount,
+  onKeywordTestOpenChange,
+  onKeywordTestTextChange,
+  canReorderEntries,
+  canReorderFolders,
+  draggedEntryId,
+  dropTarget,
+  dropFolderId,
+  dropRoot,
+  draggedFolderId,
+  folderDropTarget,
+  folderDropRoot,
+  entryListRef,
+  onEntryDragHandleMouseDown,
   onEntryDragStart,
   onEntryDragOver,
-  onToggleEntryExpanded,
-  onToggleEntrySelection,
-}: {
-  lorebookId: string | null;
-  entries: LorebookEntry[];
-  folders: LorebookFolder[];
-  folderForest: FolderForest<LorebookFolder>;
-  filteredEntries: LorebookEntry[];
-  entriesByContainer: Map<string | null, LorebookEntry[]>;
-  characters: Array<{ id: string; name: string; tags: string[] }>;
-  characterTags: string[];
-  entrySearch: string;
-  entrySort: EntrySortKey;
-  keywordPreviewOpen: boolean;
-  keywordPreviewText: string;
-  previewActive: boolean;
-  traceEntries: LorebookActivationTraceEntry[];
-  visibleTraceEntryIds: string[];
-  visibleEnabledEntryCount: number;
-  entrySelectionMode: boolean;
-  selectedEntryIds: Set<string>;
-  visibleEntryIds: string[];
-  transferTargetLorebooks: Array<{ id: string; name: string }>;
-  entryTransferTargetId: string;
-  transferPending: boolean;
-  unvectorizePending: boolean;
-  showFolderGrouping: boolean;
-  canReorderEntries: boolean;
-  canReorderFolders: boolean;
-  collapsedFolderIds: Set<string>;
-  draggingFolderId: string | null;
-  folderDropTarget: FolderDropTarget | null;
-  folderRootDropActive: boolean;
-  draggingEntryIdx: number | null;
-  entryDropIdx: number | null;
-  dragSourceContainer: string | null | undefined;
-  dropTargetContainer: string | null | undefined;
-  expandedEntryId: string | null;
-  previewMatches: Map<string, PreviewMatch>;
-  entryListRef: { current: HTMLDivElement | null };
-  entryDragReadyRef: { current: number | null };
-  folderDragReadyRef: { current: string | null };
-  onEntrySearchChange: (value: string) => void;
-  onEntrySortChange: (value: EntrySortKey) => void;
-  onToggleSelectionMode: () => void;
-  onSelectAllVisible: () => void;
-  onClearSelection: () => void;
-  onTransferTargetChange: (id: string) => void;
-  onTransferEntries: (mode: "copy" | "move") => void;
-  onUnvectorizeSelectedEntries: () => void;
-  onExitSelectionMode: () => void;
-  onAddFolder: () => void;
-  onAddEntry: () => void;
-  onKeywordPreviewOpenChange: (open: boolean) => void;
-  onKeywordPreviewTextChange: (text: string) => void;
-  onToggleFolderCollapsed: (folderId: string) => void;
-  onSetDragSourceContainer: (containerId: string | null) => void;
-  onFolderDragStart: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
-  onFolderHeaderDragOver: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
-  onFolderDragOverRow: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
-  onFolderBodyNestDragOver: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
-  onCommitEntryDrop: (event: ReactDragEvent<HTMLDivElement>) => void;
-  onCommitFolderDrop: (event: ReactDragEvent<HTMLDivElement>) => void;
-  onResetFolderDragState: () => void;
-  onResetEntryDragState: () => void;
-  onFolderBodyDragOver: (folderId: string, event: ReactDragEvent<HTMLDivElement>) => void;
-  onRootListDragOver: (event: ReactDragEvent<HTMLDivElement>) => void;
-  onRootFolderDragOver: (event: ReactDragEvent<HTMLDivElement>) => void;
-  onEntryDragStart: (
-    containerId: string | null,
-    entryIndex: number,
-    entryId: string,
-    event: ReactDragEvent<HTMLDivElement>,
-  ) => void;
-  onEntryDragOver: (containerId: string | null, entryIndex: number, event: ReactDragEvent<HTMLDivElement>) => void;
-  onToggleEntryExpanded: (entryId: string) => void;
-  onToggleEntrySelection: (entryId: string) => void;
-}) {
-  // Keep malformed cycle data from rendering the same folder more than once.
-  const renderedFolderIds = new Set<string>();
-  const renderFolder = (folder: LorebookFolder, ancestorDisabled = false): ReactNode => {
-    if (!lorebookId || renderedFolderIds.has(folder.id)) return null;
-    renderedFolderIds.add(folder.id);
-    const folderEntries = entriesByContainer.get(folder.id) ?? [];
-    const childFolders = folderForest.childrenByParent.get(folder.id) ?? [];
-    const isCollapsed = collapsedFolderIds.has(folder.id);
-    const dropZone = folderDropTarget?.id === folder.id ? folderDropTarget.zone : null;
+  onEntryDrop,
+  onEntryDragEnd,
+  onFolderDragHandleMouseDown,
+  onFolderDragStart,
+  onFolderHeaderDragOver,
+  onFolderHeaderDrop,
+  onFolderBodyDragOver,
+  onFolderBodyDrop,
+  onRootDragOver,
+  onRootDrop,
+  onFolderDragEnd,
+}: LorebookEntriesTabProps) {
+  const totalTokens = useMemo(
+    () => entries.reduce((sum, entry) => sum + estimateTokens(entry.content ?? ""), 0),
+    [entries],
+  );
+
+  const folderForest = useMemo(() => buildFolderForest(folders), [folders]);
+
+  const { entriesByFolder, rootEntries } = useMemo(() => {
+    const knownFolderIds = new Set(folders.map((folder) => folder.id));
+    const grouped = new Map<string, LorebookEntry[]>();
+    const root: LorebookEntry[] = [];
+    const ordered = [...filteredEntries].sort((a, b) => a.order - b.order);
+
+    for (const entry of ordered) {
+      if (entry.folderId && knownFolderIds.has(entry.folderId)) {
+        const list = grouped.get(entry.folderId);
+        if (list) list.push(entry);
+        else grouped.set(entry.folderId, [entry]);
+      } else {
+        root.push(entry);
+      }
+    }
+    return { entriesByFolder: grouped, rootEntries: root };
+  }, [filteredEntries, folders]);
+
+  const renderEntryRow = (entry: LorebookEntry, folderId: string | null, allowDrag: boolean) => {
+    const showBefore = allowDrag && dropTarget?.id === entry.id && dropTarget.position === "before";
+    const showAfter = allowDrag && dropTarget?.id === entry.id && dropTarget.position === "after";
+
     return (
-      <div key={folder.id} className="space-y-1">
-        {dropZone === "before" && <div className="mx-2 mb-1 h-0.5 rounded-full bg-amber-400" />}
+      <div key={entry.id} className="relative">
+        {showBefore && <div className="mb-1 h-0.5 rounded-full bg-amber-400" />}
+        <LorebookEntryRow
+          entry={entry}
+          lorebookId={lorebookId}
+          isExpanded={expandedEntryId === entry.id}
+          onToggleExpand={() => onToggleExpandEntry(entry.id)}
+          characters={characters}
+          characterTags={characterTags}
+          folders={folders}
+          draggable={allowDrag}
+          isDragging={draggedEntryId === entry.id}
+          onDragHandleMouseDown={onEntryDragHandleMouseDown}
+          onDragStart={(event) => onEntryDragStart(entry.id, event)}
+          onDragOver={(event) => onEntryDragOver(entry.id, event)}
+          onDrop={(event) => onEntryDrop(entry.id, folderId, event)}
+          onDragEnd={onEntryDragEnd}
+          selectionMode={selectionMode}
+          isSelected={selectedEntryIds.has(entry.id)}
+          onToggleSelected={() => onToggleEntrySelection(entry.id)}
+          previewMatch={keywordPreviewActive ? previewMatches.get(entry.id) : undefined}
+        />
+        {showAfter && <div className="mt-1 h-0.5 rounded-full bg-amber-400" />}
+      </div>
+    );
+  };
+
+  const renderedFolderIds = new Set<string>();
+
+  const renderFolderTree = (folder: LorebookFolder, ancestorDisabled: boolean): ReactNode => {
+    if (renderedFolderIds.has(folder.id)) return null;
+    renderedFolderIds.add(folder.id);
+
+    const isCollapsed = collapsedFolderIds.has(folder.id);
+    const folderEntries = entriesByFolder.get(folder.id) ?? [];
+    const childFolders = folderForest.childrenByParent.get(folder.id) ?? [];
+    const childAncestorDisabled = ancestorDisabled || folder.enabled === false;
+    const isBefore = folderDropTarget?.id === folder.id && folderDropTarget.zone === "before";
+    const isAfter = folderDropTarget?.id === folder.id && folderDropTarget.zone === "after";
+    const isNestTarget =
+      dropFolderId === folder.id || (folderDropTarget?.id === folder.id && folderDropTarget.zone === "inside");
+
+    return (
+      <div key={folder.id} className="space-y-1.5">
+        {isBefore && <div className="h-0.5 rounded-full bg-amber-400" />}
         <LorebookFolderRow
           folder={folder}
           folders={folders}
           lorebookId={lorebookId}
           entryCount={folderEntries.length}
           isCollapsed={isCollapsed}
-          isNestTarget={dropZone === "inside"}
-          inheritedDisabled={ancestorDisabled}
-          onToggleCollapse={() => onToggleFolderCollapsed(folder.id)}
+          onToggleCollapse={() => onToggleCollapseFolder(folder.id)}
           draggable={canReorderFolders}
-          isDragging={draggingFolderId === folder.id}
-          onDragHandleMouseDown={() => {
-            if (canReorderFolders) folderDragReadyRef.current = folder.id;
-          }}
+          isDragging={draggedFolderId === folder.id}
+          isNestTarget={isNestTarget}
+          inheritedDisabled={ancestorDisabled}
+          onDragHandleMouseDown={onFolderDragHandleMouseDown}
           onDragStart={(event) => onFolderDragStart(folder.id, event)}
-          onDragOver={(event) => {
-            event.stopPropagation();
-            if (draggingEntryIdx !== null) onFolderHeaderDragOver(folder.id, event);
-            else onFolderDragOverRow(folder.id, event);
-          }}
-          onDrop={(event) => {
-            event.stopPropagation();
-            if (draggingEntryIdx !== null) onCommitEntryDrop(event);
-            else onCommitFolderDrop(event);
-          }}
-          onDragEnd={() => {
-            onResetFolderDragState();
-            onResetEntryDragState();
-          }}
+          onDragOver={(event) => onFolderHeaderDragOver(folder.id, event)}
+          onDrop={(event) => onFolderHeaderDrop(folder.id, event)}
+          onDragEnd={onFolderDragEnd}
         />
+
         {!isCollapsed && (
           <div
+            onDragOver={(event) => onFolderBodyDragOver(folder.id, event)}
+            onDrop={(event) => onFolderBodyDrop(folder.id, event)}
             className={cn(
-              "ml-2 space-y-1.5 rounded-lg border-l border-[var(--border)] pl-2 transition-colors sm:ml-3 sm:pl-2.5",
-              ((dropTargetContainer === folder.id && draggingEntryIdx !== null) ||
-                (folderDropTarget?.id === folder.id && folderDropTarget.zone === "inside")) &&
-                "bg-amber-400/5 ring-1 ring-amber-400/40",
+              "ml-4 space-y-1.5 border-l border-[var(--border)] pl-3 transition-colors",
+              isNestTarget && "border-amber-400/70",
             )}
-            onDragOver={(event) => {
-              // Prevent ancestor folder bodies from overwriting the intended nested target.
-              event.stopPropagation();
-              if (draggingFolderId !== null) onFolderBodyNestDragOver(folder.id, event);
-              else onFolderBodyDragOver(folder.id, event);
-            }}
-            onDrop={(event) => {
-              event.stopPropagation();
-              if (draggingFolderId !== null) onCommitFolderDrop(event);
-              else onCommitEntryDrop(event);
-            }}
           >
+            {folderEntries.map((entry) => renderEntryRow(entry, folder.id, canReorderEntries))}
+            {childFolders.map((child) => renderFolderTree(child, childAncestorDisabled))}
             {folderEntries.length === 0 && childFolders.length === 0 && (
-              <p className="flex min-h-[2.5rem] items-center justify-center rounded-lg border border-dashed border-[var(--border)] px-2 py-2 text-center text-[0.625rem] italic text-[var(--muted-foreground)]">
-                Empty — drag an entry here or pick this folder from an entry's folder selector.
+              <p className="rounded-lg border border-dashed border-[var(--border)] px-3 py-2 text-[0.6875rem] text-[var(--muted-foreground)]">
+                Empty folder — drag entries or folders here.
               </p>
             )}
-            {folderEntries.map((entry, entryIndex) => {
-              const isDropTarget = dropTargetContainer === folder.id && draggingEntryIdx !== null;
-              const sameContainer = dragSourceContainer === folder.id;
-              const showDropBefore =
-                isDropTarget &&
-                sameContainer &&
-                entryDropIdx === entryIndex &&
-                draggingEntryIdx !== entryIndex &&
-                draggingEntryIdx !== entryIndex - 1;
-              const showDropAfter =
-                isDropTarget &&
-                sameContainer &&
-                entryIndex === folderEntries.length - 1 &&
-                entryDropIdx === folderEntries.length &&
-                draggingEntryIdx !== entryIndex;
-              return (
-                <div key={entry.id}>
-                  {showDropBefore && <div className="mx-2 mb-1 h-0.5 rounded-full bg-amber-400" />}
-                  <LorebookEntryRow
-                    entry={entry}
-                    lorebookId={lorebookId}
-                    isExpanded={expandedEntryId === entry.id}
-                    onToggleExpand={() => onToggleEntryExpanded(entry.id)}
-                    characters={characters}
-                    characterTags={characterTags}
-                    folders={folders}
-                    draggable={canReorderEntries}
-                    isDragging={sameContainer && draggingEntryIdx === entryIndex}
-                    onDragHandleMouseDown={() => {
-                      if (canReorderEntries) {
-                        entryDragReadyRef.current = entryIndex;
-                        onSetDragSourceContainer(folder.id);
-                      }
-                    }}
-                    onDragStart={(event) => onEntryDragStart(folder.id, entryIndex, entry.id, event)}
-                    onDragOver={(event) => {
-                      if (draggingEntryIdx === null) return;
-                      event.stopPropagation();
-                      onEntryDragOver(folder.id, entryIndex, event);
-                    }}
-                    onDrop={(event) => {
-                      if (draggingEntryIdx === null) return;
-                      event.stopPropagation();
-                      onCommitEntryDrop(event);
-                    }}
-                    onDragEnd={onResetEntryDragState}
-                    selectionMode={entrySelectionMode}
-                    isSelected={selectedEntryIds.has(entry.id)}
-                    onToggleSelected={() => onToggleEntrySelection(entry.id)}
-                    previewMatch={previewMatches.get(entry.id)}
-                  />
-                  {showDropAfter && <div className="mx-2 mt-1 h-0.5 rounded-full bg-amber-400" />}
-                </div>
-              );
-            })}
-            {childFolders.map((child) => renderFolder(child, ancestorDisabled || folder.enabled === false))}
           </div>
         )}
-        {dropZone === "after" && <div className="mx-2 mt-1 h-0.5 rounded-full bg-amber-400" />}
+
+        {isAfter && <div className="h-0.5 rounded-full bg-amber-400" />}
       </div>
     );
   };
 
   return (
-    <div className="space-y-3">
+    <div className="mx-auto max-w-4xl space-y-3">
       <LorebookKeywordTestPanel
-        open={keywordPreviewOpen}
-        text={keywordPreviewText}
-        previewActive={previewActive}
+        open={keywordTestOpen}
+        text={keywordTestText}
+        previewActive={keywordPreviewActive}
         traceEntries={traceEntries}
         visibleTraceEntryIds={visibleTraceEntryIds}
         visibleEnabledEntryCount={visibleEnabledEntryCount}
-        onOpenChange={onKeywordPreviewOpenChange}
-        onTextChange={onKeywordPreviewTextChange}
+        onOpenChange={onKeywordTestOpenChange}
+        onTextChange={onKeywordTestTextChange}
       />
 
       <LorebookEntriesToolbar
-        search={entrySearch}
-        sort={entrySort}
-        selectionMode={entrySelectionMode}
-        onSearchChange={onEntrySearchChange}
-        onSortChange={onEntrySortChange}
+        search={search}
+        sort={sort}
+        selectionMode={selectionMode}
+        onSearchChange={onSearchChange}
+        onSortChange={onSortChange}
         onToggleSelectionMode={onToggleSelectionMode}
         onAddFolder={onAddFolder}
         onAddEntry={onAddEntry}
       />
 
-      {entrySelectionMode && (
+      {selectionMode && (
         <LorebookEntrySelectionToolbar
           selectedCount={selectedEntryIds.size}
-          visibleEntryCount={visibleEntryIds.length}
+          visibleEntryCount={visibleEntryCount}
           transferTargetLorebooks={transferTargetLorebooks}
-          transferTargetId={entryTransferTargetId}
+          transferTargetId={transferTargetId}
           transferPending={transferPending}
           unvectorizePending={unvectorizePending}
           onSelectAll={onSelectAllVisible}
           onClear={onClearSelection}
           onTransferTargetChange={onTransferTargetChange}
-          onCopy={() => onTransferEntries("copy")}
-          onMove={() => onTransferEntries("move")}
-          onUnvectorize={onUnvectorizeSelectedEntries}
+          onCopy={onCopySelected}
+          onMove={onMoveSelected}
+          onUnvectorize={onUnvectorizeSelected}
           onDone={onExitSelectionMode}
         />
       )}
 
-      {entries.length > 0 && (
-        <div className="flex items-center gap-3 text-[0.6875rem] text-[var(--muted-foreground)]">
-          <span>
-            {entries.length} {entries.length === 1 ? "entry" : "entries"}
+      {/* Summary metrics row */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.6875rem] text-[var(--muted-foreground)]">
+        <span className="inline-flex items-center gap-1">
+          <BookOpen size="0.75rem" className="text-amber-400" />
+          {entries.length} {entries.length === 1 ? "entry" : "entries"}
+        </span>
+        {folders.length > 0 && (
+          <span className="inline-flex items-center gap-1">
+            <Folder size="0.75rem" className="text-amber-400" />
+            {folders.length} {folders.length === 1 ? "folder" : "folders"}
           </span>
-          {folders.length > 0 && (
-            <>
-              <span>•</span>
-              <span>
-                {folders.length} {folders.length === 1 ? "folder" : "folders"}
-              </span>
-            </>
-          )}
-          <span>•</span>
-          <span className="flex items-center gap-1">
-            <Hash size="0.625rem" />
-            {entries.reduce((sum, entry) => sum + estimateTokens(entry.content), 0).toLocaleString()} tokens (est.)
-          </span>
-          {!showFolderGrouping && folders.length > 0 && (
-            <span className="ml-auto italic">Folder view paused (clear search and sort by Order)</span>
-          )}
-        </div>
-      )}
+        )}
+        <span className="inline-flex items-center gap-1">
+          <Hash size="0.75rem" />~{totalTokens.toLocaleString()} tokens
+        </span>
+        {!showFolderGrouping && folders.length > 0 && (
+          <span className="text-amber-300/90">Folder view paused while searching or sorting.</span>
+        )}
+      </div>
 
-      {entries.length === 0 && folders.length === 0 && (
-        <div className="flex flex-col items-center gap-2 py-8 text-center">
-          <FileText size="1.5rem" className="text-[var(--muted-foreground)]" />
-          <p className="text-xs text-[var(--muted-foreground)]">No entries yet — add one to get started</p>
+      {/* Entries & folders body */}
+      {entries.length === 0 && folders.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border)] bg-[var(--secondary)]/30 px-6 py-12 text-center">
+          <BookOpen size="1.75rem" className="mb-2 text-amber-400/70" />
+          <p className="text-sm font-medium text-[var(--foreground)]">No entries yet</p>
+          <p className="mt-1 max-w-sm text-xs text-[var(--muted-foreground)]">
+            Add your first lorebook entry to define world facts, characters, or rules that activate during chat.
+          </p>
+          <button
+            type="button"
+            onClick={onAddEntry}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 px-3.5 py-2 text-xs font-medium text-white shadow-sm transition-opacity hover:opacity-95"
+          >
+            <Plus size="0.875rem" />
+            <span>Add Entry</span>
+          </button>
         </div>
-      )}
-
-      {lorebookId && showFolderGrouping && (entries.length > 0 || folders.length > 0) && (
+      ) : showFolderGrouping ? (
         <div className="space-y-3">
           {folderForest.roots.length > 0 && (
-            <div className="space-y-1.5">{folderForest.roots.map((folder) => renderFolder(folder))}</div>
+            <div className="space-y-2">{folderForest.roots.map((folder) => renderFolderTree(folder, false))}</div>
           )}
 
           <div
             ref={entryListRef}
+            onDragOver={onRootDragOver}
+            onDrop={onRootDrop}
             className={cn(
-              "space-y-1.5",
-              ((draggingEntryIdx !== null && dragSourceContainer !== null && dropTargetContainer === null) ||
-                folderRootDropActive) &&
-                "rounded-xl bg-amber-400/5 ring-1 ring-amber-400/40 transition-colors",
+              "space-y-1.5 rounded-xl transition-colors",
+              (dropRoot || folderDropRoot) && "bg-amber-400/10 p-2 ring-2 ring-dashed ring-amber-400/60",
             )}
-            onDragOver={(event) =>
-              draggingFolderId !== null ? onRootFolderDragOver(event) : onRootListDragOver(event)
-            }
-            onDrop={(event) => (draggingFolderId !== null ? onCommitFolderDrop(event) : onCommitEntryDrop(event))}
           >
-            {(entriesByContainer.get(null) ?? []).length === 0 && (
-              <p
-                className={cn(
-                  "py-3 text-center text-[0.625rem] italic text-[var(--muted-foreground)] transition-opacity",
-                  (draggingEntryIdx !== null && dragSourceContainer !== null) || folderRootDropActive
-                    ? "opacity-100"
-                    : "opacity-50",
-                )}
-              >
-                {draggingFolderId !== null
-                  ? "Drop here to move the folder to the top level"
-                  : draggingEntryIdx !== null && dragSourceContainer !== null
-                    ? "Drop here to move out of the folder"
-                    : "No entries at the root level"}
-              </p>
+            {rootEntries.map((entry) => renderEntryRow(entry, null, canReorderEntries))}
+            {rootEntries.length === 0 && folders.length > 0 && (dropRoot || folderDropRoot) && (
+              <p className="py-2 text-center text-xs text-amber-300">Drop here to move to root level</p>
             )}
-            {(entriesByContainer.get(null) ?? []).map((entry, entryIndex) => {
-              const rootList = entriesByContainer.get(null) ?? [];
-              const isDropTarget = dropTargetContainer === null && draggingEntryIdx !== null;
-              const sameContainer = dragSourceContainer === null;
-              const showDropBefore =
-                isDropTarget &&
-                sameContainer &&
-                entryDropIdx === entryIndex &&
-                draggingEntryIdx !== entryIndex &&
-                draggingEntryIdx !== entryIndex - 1;
-              const showDropAfter =
-                isDropTarget &&
-                sameContainer &&
-                entryIndex === rootList.length - 1 &&
-                entryDropIdx === rootList.length &&
-                draggingEntryIdx !== entryIndex;
-              return (
-                <div key={entry.id}>
-                  {showDropBefore && <div className="mx-2 mb-1 h-0.5 rounded-full bg-amber-400" />}
-                  <LorebookEntryRow
-                    entry={entry}
-                    lorebookId={lorebookId}
-                    isExpanded={expandedEntryId === entry.id}
-                    onToggleExpand={() => onToggleEntryExpanded(entry.id)}
-                    characters={characters}
-                    characterTags={characterTags}
-                    folders={folders}
-                    draggable={canReorderEntries}
-                    isDragging={sameContainer && draggingEntryIdx === entryIndex}
-                    onDragHandleMouseDown={() => {
-                      if (canReorderEntries) {
-                        entryDragReadyRef.current = entryIndex;
-                        onSetDragSourceContainer(null);
-                      }
-                    }}
-                    onDragStart={(event) => onEntryDragStart(null, entryIndex, entry.id, event)}
-                    onDragOver={(event) => {
-                      if (draggingEntryIdx === null) return;
-                      event.stopPropagation();
-                      onEntryDragOver(null, entryIndex, event);
-                    }}
-                    onDrop={(event) => {
-                      if (draggingEntryIdx === null) return;
-                      event.stopPropagation();
-                      onCommitEntryDrop(event);
-                    }}
-                    onDragEnd={onResetEntryDragState}
-                    selectionMode={entrySelectionMode}
-                    isSelected={selectedEntryIds.has(entry.id)}
-                    onToggleSelected={() => onToggleEntrySelection(entry.id)}
-                    previewMatch={previewMatches.get(entry.id)}
-                  />
-                  {showDropAfter && <div className="mx-2 mt-1 h-0.5 rounded-full bg-amber-400" />}
-                </div>
-              );
-            })}
           </div>
         </div>
-      )}
-
-      {lorebookId && !showFolderGrouping && filteredEntries.length > 0 && (
-        <div ref={entryListRef} className="space-y-1.5">
-          {filteredEntries.map((entry) => (
-            <LorebookEntryRow
-              key={entry.id}
-              entry={entry}
-              lorebookId={lorebookId}
-              isExpanded={expandedEntryId === entry.id}
-              onToggleExpand={() => onToggleEntryExpanded(entry.id)}
-              characters={characters}
-              characterTags={characterTags}
-              folders={folders}
-              draggable={false}
-              isDragging={false}
-              onDragHandleMouseDown={() => undefined}
-              onDragStart={() => undefined}
-              onDragOver={() => undefined}
-              onDrop={() => undefined}
-              onDragEnd={() => undefined}
-              selectionMode={entrySelectionMode}
-              isSelected={selectedEntryIds.has(entry.id)}
-              onToggleSelected={() => onToggleEntrySelection(entry.id)}
-              previewMatch={previewMatches.get(entry.id)}
-            />
-          ))}
+      ) : filteredEntries.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--secondary)]/30 px-6 py-10 text-center">
+          <p className="text-sm font-medium text-[var(--foreground)]">No entries match your search</p>
+          <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+            Try a different keyword or clear the search filter.
+          </p>
         </div>
-      )}
-
-      {lorebookId && !showFolderGrouping && filteredEntries.length === 0 && entries.length > 0 && (
-        <div className="flex flex-col items-center gap-2 py-8 text-center">
-          <FileText size="1.5rem" className="text-[var(--muted-foreground)]" />
-          <p className="text-xs text-[var(--muted-foreground)]">No entries match your search</p>
-        </div>
+      ) : (
+        <div className="space-y-1.5">{filteredEntries.map((entry) => renderEntryRow(entry, null, false))}</div>
       )}
     </div>
   );

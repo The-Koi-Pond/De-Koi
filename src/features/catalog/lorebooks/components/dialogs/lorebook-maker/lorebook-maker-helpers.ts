@@ -40,8 +40,8 @@ export function clampEntryCount(raw: string | number): number {
 }
 
 export function normalizeLorebookCategory(category: unknown): LorebookCategory {
-  const parsed = lorebookCategorySchema.safeParse(category);
-  return parsed.success ? parsed.data : "world";
+  const result = lorebookCategorySchema.safeParse(category);
+  return result.success ? result.data : "world";
 }
 
 function parseJsonObject(value: unknown): GeneratedLorebookPayload | null {
@@ -53,40 +53,37 @@ function parseJsonObject(value: unknown): GeneratedLorebookPayload | null {
   if (!trimmed) return null;
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as GeneratedLorebookPayload;
-    }
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as GeneratedLorebookPayload) : null;
   } catch {
     return null;
   }
-  return null;
 }
 
-function extractFencedJson(text: string): string | null {
-  const match = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  return match?.[1]?.trim() || null;
+function parseFencedJsonObject(text: string): GeneratedLorebookPayload | null {
+  if (!text) return null;
+  const pattern = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let lastValid: GeneratedLorebookPayload | null = null;
+  for (const match of text.matchAll(pattern)) {
+    const candidate = parseJsonObject(match[1]);
+    if (candidate) lastValid = candidate;
+  }
+  return lastValid;
 }
 
 export function parseGeneratedLorebookPayload(
   doneData: unknown,
   fallbackText: string,
 ): GeneratedLorebookPayload | null {
-  const fromDone = parseJsonObject(doneData);
-  if (fromDone) return fromDone;
+  const direct = parseJsonObject(doneData);
+  if (direct) return direct;
 
   if (typeof doneData === "string") {
-    const fencedDone = extractFencedJson(doneData);
-    if (fencedDone) {
-      const fromFencedDone = parseJsonObject(fencedDone);
-      if (fromFencedDone) return fromFencedDone;
-    }
+    const fencedDone = parseFencedJsonObject(doneData);
+    if (fencedDone) return fencedDone;
   }
 
-  const fencedFallback = extractFencedJson(fallbackText);
-  if (fencedFallback) {
-    const fromFence = parseJsonObject(fencedFallback);
-    if (fromFence) return fromFence;
-  }
+  const fencedFallback = parseFencedJsonObject(fallbackText);
+  if (fencedFallback) return fencedFallback;
 
   return parseJsonObject(fallbackText);
 }
