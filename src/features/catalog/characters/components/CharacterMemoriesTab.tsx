@@ -316,6 +316,10 @@ export function CharacterMemoriesTab({
     }
   };
 
+  const exportMemories = () => {
+    void handleExport();
+  };
+
   const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -498,13 +502,13 @@ export function CharacterMemoriesTab({
             <button
               type="button"
               disabled={exporting || memories.length === 0}
-              onClick={() => void handleExport()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-45"
+              onClick={exportMemories}
             >
               {exporting ? (
                 <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
               ) : (
-                <Download size="0.75rem" aria-hidden="true" />
+                <Upload size="0.75rem" aria-hidden="true" />
               )}
               <span>Export</span>
             </button>
@@ -512,13 +516,13 @@ export function CharacterMemoriesTab({
             <button
               type="button"
               disabled={importMemories.isPending}
-              onClick={() => importInputRef.current?.click()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-45"
+              onClick={() => importInputRef.current?.click()}
             >
               {importMemories.isPending ? (
                 <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
               ) : (
-                <Upload size="0.75rem" aria-hidden="true" />
+                <Download size="0.75rem" aria-hidden="true" />
               )}
               <span>Import</span>
             </button>

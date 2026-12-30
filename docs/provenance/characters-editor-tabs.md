@@ -157,3 +157,4 @@ Issue: `#1580` (Batch TA-5b1 — first half of remaining `src/features/catalog/c
 ### 24–29. Character Sprites (`CharacterSpritesTab`, `CharacterSpriteUploadPanel`, `CharacterSpriteGrid`, `CharacterSpriteDeleteDialog`, `CharacterSpriteEditors`, `CharacterSpriteInfoCard`)
 
 - Exact character-scoped counterpart to Personas sprites (using `useCharacterSpriteUploads`, `useSprites(characterId)`, `characterId` payload keys without `ownerType: "persona"`), including `CharacterSpriteInfoCard` and all exact button titles, category tabs, and Frame/Wand Cleanup toast strings required by `sprite-editors-replay.spec.ts`.
+- `CharacterMemoriesTab.tsx` icon contract (`src/features/shell/import-export-icon-contract.spec.ts`): the export button MUST bind `onClick={exportMemories}` directly (with `<Upload` within 300 chars after it) and the import button MUST trigger `importInputRef.current?.click()` (with `<Download` within 300 chars after it).
