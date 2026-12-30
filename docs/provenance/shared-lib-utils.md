@@ -117,7 +117,9 @@ This document specifies the behavioral contracts for the 23 `src/shared/lib/` ut
 
 ### 15. `src/shared/lib/character-import.ts`
 
-- Exports `EmbeddedLorebookImportPreview`, `hasLorebookEntries`, `readEmbeddedLorebookFromCharacterPayload` (reads `data.character_book` for `chara_card_v2`/`chara_card_v3`, else `raw.character_book`), `confirmEmbeddedLorebookImport`, `inspectCharacterFilesForEmbeddedLorebooks`.
+- Exports `EmbeddedLorebookImportPreview` (`{ filename: string; success: boolean; name?: string; hasEmbeddedLorebook: boolean; embeddedLorebookEntries: number; error?: string }`), `hasLorebookEntries`, `readEmbeddedLorebookFromCharacterPayload` (reads `data.character_book` for `chara_card_v2`/`chara_card_v3`, else `raw.character_book`), `confirmEmbeddedLorebookImport`, `inspectCharacterFilesForEmbeddedLorebooks`.
+- `confirmEmbeddedLorebookImport(characterName, embeddedLorebook)`: counts entries; when `entryCount === 0` returns `true` immediately without prompting; otherwise delegates to `confirmAction({ action: "import", resource: "embedded lorebook", name: characterName, message: ... })` from `./action-contracts`.
+- `inspectCharacterFilesForEmbeddedLorebooks(files)`: returns `[]` if empty; otherwise constructs a `FormData`, appends each file under `"files"`, calls `importApi.stCharacterInspect<{ success: boolean; results: EmbeddedLorebookImportPreview[] }>(form)`, and returns `result.results.filter((item) => item.success && item.hasEmbeddedLorebook)`.
 
 ### 16. `src/shared/lib/voice-recorder.ts`
 

@@ -1,22 +1,13 @@
 import { importApi } from "../api/import-api";
-import { showConfirmDialog } from "./app-dialogs";
+import { confirmAction } from "./action-contracts";
 
 export interface EmbeddedLorebookImportPreview {
   filename: string;
-  name?: string | null;
+  success: boolean;
+  name?: string;
+  hasEmbeddedLorebook: boolean;
   embeddedLorebookEntries: number;
-}
-
-interface CharacterInspectItem {
-  filename?: string;
-  success?: boolean;
-  name?: string | null;
-  hasEmbeddedLorebook?: boolean;
-  embeddedLorebookEntries?: number;
-}
-
-interface CharacterInspectResponse {
-  results?: CharacterInspectItem[];
+  error?: string;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -45,17 +36,18 @@ export function readEmbeddedLorebookFromCharacterPayload(payload: unknown): unkn
 
 export async function confirmEmbeddedLorebookImport(
   characterName: string | null | undefined,
-  lorebook: unknown,
+  embeddedLorebook: unknown,
 ): Promise<boolean> {
-  const entryCount = countLorebookEntries(lorebook);
-  if (entryCount === 0) return false;
+  const entryCount = countLorebookEntries(embeddedLorebook);
+  if (entryCount === 0) return true;
 
-  const displayName = characterName?.trim() || "This character";
-  return showConfirmDialog({
-    title: "Import Embedded Lorebook",
+  const trimmedName = characterName?.trim() || "";
+  const displayName = trimmedName || "This character";
+  return confirmAction({
+    action: "import",
+    resource: "embedded lorebook",
+    name: trimmedName || undefined,
     message: `${displayName} includes an embedded lorebook with ${entryCount} entr${entryCount === 1 ? "y" : "ies"}.\n\nImport it as a standalone De-Koi lorebook too?`,
-    confirmLabel: "Import Lorebook",
-    cancelLabel: "Skip Lorebook",
   });
 }
 
@@ -63,18 +55,15 @@ export async function inspectCharacterFilesForEmbeddedLorebooks(
   files: File[],
 ): Promise<EmbeddedLorebookImportPreview[]> {
   if (files.length === 0) return [];
-  const response = await importApi.stCharacterInspect<CharacterInspectResponse>(files);
-  if (!Array.isArray(response?.results)) return [];
-
-  const previews: EmbeddedLorebookImportPreview[] = [];
-  for (const item of response.results) {
-    const entries = typeof item.embeddedLorebookEntries === "number" ? item.embeddedLorebookEntries : 0;
-    if (item.success === false || entries <= 0) continue;
-    previews.push({
-      filename: typeof item.filename === "string" ? item.filename : "",
-      name: typeof item.name === "string" ? item.name : null,
-      embeddedLorebookEntries: entries,
-    });
+  const form = new FormData();
+  for (const file of files) {
+    form.append("files", file);
   }
-  return previews;
+  const result = await importApi.stCharacterInspect<{
+    success: boolean;
+    results: EmbeddedLorebookImportPreview[];
+  }>(form);
+  return Array.isArray(result?.results)
+    ? result.results.filter((item) => item.success && item.hasEmbeddedLorebook)
+    : [];
 }
