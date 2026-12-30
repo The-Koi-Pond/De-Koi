@@ -1,242 +1,258 @@
 import type { Chat, Message } from "../../../../engine/contracts/types/chat";
+import { isRecord } from "../../../../engine/shared/value-readers";
+import { normalizeChatCharacterIds, parseChatMetadata } from "../../../../shared/lib/chat-display";
 import type { StoredZipFile } from "../../../../shared/lib/zip";
 
 export type ChatTranscriptExportFormat = "jsonl" | "text";
-export type BulkChatExportFormat = ChatTranscriptExportFormat | "native";
+export type BulkChatExportFormat = "jsonl" | "text" | "native";
 
-/** Display names for an export: character id → name, and the user's persona name. */
-export type ChatExportNames = {
-  characters: Record<string, string>;
-  user?: string | null;
-};
+export interface ChatExportNames {
+  characters?: Record<string, string>;
+  user?: string;
+}
 
-const NO_NAMES: ChatExportNames = { characters: {} };
+interface ChatTranscriptZipInput {
+  chat: Chat;
+  messages: Message[];
+  names?: ChatExportNames;
+}
 
-/**
- * The `.jsonl` export uses SillyTavern's chat file shape, so SillyTavern opens it as-is:
- * a header line, then one line per message. De-Koi's own fields sit under `deKoi` keys,
- * which SillyTavern keeps but ignores.
- */
-type SillyTavernSwipeInfo = {
-  send_date: string;
-  extra: { reasoning?: string };
-};
+function readTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
 
-type ChatTranscriptHeaderRow = {
-  user_name: string;
-  character_name: string;
-  create_date: string;
-  chat_metadata: {
-    note_prompt?: string;
-    note_depth?: number;
-    /** What De-Koi reads back when the file is imported again (the chat mode). Ids of
-     * characters, personas, and presets belong to this install, so they are not written. */
-    deKoi: {
-      format: "de-koi-chat-transcript-jsonl";
-      version: 2;
-      mode: Chat["mode"];
-    };
-  };
-};
-
-type ChatTranscriptMessageRow = {
-  name: string;
-  is_user: boolean;
-  is_system: boolean;
-  send_date: string;
-  mes: string;
-  extra: {
-    reasoning?: string;
-    type?: "narrator" | "comment";
-    /** De-Koi's own hidden flag; SillyTavern's `is_system` also covers system notes. */
-    hiddenFromAI: boolean;
-  };
-  swipe_id?: number;
-  swipes?: string[];
-  swipe_info?: SillyTavernSwipeInfo[];
-  role?: Message["role"];
-  characterId?: string | null;
-};
-
-type ExportedSwipe = { content?: unknown; extra?: Record<string, unknown> | null; createdAt?: unknown };
-
-function getChatNameForExport(chat: Chat) {
-  const metadata = chat.metadata;
-  if (metadata && typeof metadata === "object" && "branchName" in metadata) {
-    const branchName = (metadata as { branchName?: unknown }).branchName;
-    if (typeof branchName === "string" && branchName.trim()) return branchName.trim();
+function readExtraRecord(extra: unknown): Record<string, unknown> {
+  if (isRecord(extra)) return extra;
+  if (typeof extra !== "string") return {};
+  try {
+    const parsed = JSON.parse(extra) as unknown;
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
   }
-  return typeof chat.name === "string" ? chat.name.trim() : "";
 }
 
-function getBranchName(chat: Chat): string | null {
-  const metadata = chat.metadata;
-  if (metadata && typeof metadata === "object" && "branchName" in metadata) {
-    const branchName = (metadata as { branchName?: unknown }).branchName;
-    if (typeof branchName === "string" && branchName.trim()) return branchName.trim();
+function formatCreateDateUtc(iso: string | null | undefined): string {
+  const parsed = iso ? new Date(iso) : new Date(0);
+  const date = Number.isNaN(parsed.getTime()) ? new Date(0) : parsed;
+  const yyyy = date.getUTCFullYear();
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const min = String(date.getUTCMinutes()).padStart(2, "0");
+  const ss = String(date.getUTCSeconds()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}@${hh}h${min}m${ss}s`;
+}
+
+function extractReasoning(extra: Record<string, unknown>): string {
+  return (
+    readTrimmedString(extra.thinking) ||
+    readTrimmedString(extra.reasoning) ||
+    readTrimmedString(extra.reasoning_content)
+  );
+}
+
+function resolveDefaultCharacterName(chat: Chat, names: ChatExportNames): string {
+  const characterIds = normalizeChatCharacterIds(chat.characterIds);
+  for (const characterId of characterIds) {
+    const name = readTrimmedString(names.characters?.[characterId]);
+    if (name) return name;
   }
-  return null;
+  if (names.characters) {
+    for (const candidate of Object.values(names.characters)) {
+      const name = readTrimmedString(candidate);
+      if (name) return name;
+    }
+  }
+  return readTrimmedString(chat.name) || "Assistant";
 }
 
-function userName(message: Message | null, names: ChatExportNames): string {
-  return message?.extra?.personaSnapshot?.name?.trim() || names.user?.trim() || "You";
+function resolveDefaultUserName(messages: readonly Message[], names: ChatExportNames): string {
+  const explicit = readTrimmedString(names.user);
+  if (explicit) return explicit;
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const extra = readExtraRecord(message.extra);
+    const snapshot = isRecord(extra.personaSnapshot) ? extra.personaSnapshot : null;
+    const name = readTrimmedString(snapshot?.name);
+    if (name) return name;
+  }
+  return "You";
 }
 
-function speakerNameForMessage(message: Message, names: ChatExportNames): string {
-  if (message.role === "user") return userName(message, names);
+function resolveMessageSpeakerName(
+  message: Message,
+  extra: Record<string, unknown>,
+  names: ChatExportNames,
+  fallbackCharacterName: string,
+): string {
+  if (message.role === "user") {
+    const snapshot = isRecord(extra.personaSnapshot) ? extra.personaSnapshot : null;
+    return readTrimmedString(snapshot?.name) || readTrimmedString(names.user) || "You";
+  }
   if (message.role === "system") return "System";
-  const characterName = message.characterId ? names.characters[message.characterId]?.trim() : "";
-  if (characterName) return characterName;
   if (message.role === "narrator") return "Narrator";
-  return "Assistant";
+  const characterName = message.characterId ? readTrimmedString(names.characters?.[message.characterId]) : "";
+  if (characterName) return characterName;
+  return fallbackCharacterName || "Assistant";
 }
 
-function isHiddenFromAI(message: Message): boolean {
-  const extra = message.extra as unknown as Record<string, unknown> | undefined;
-  return extra?.hiddenFromAI === true || extra?.hiddenFromAi === true;
+export function chatExportFilename(
+  chat: Pick<Chat, "id" | "name" | "metadata">,
+  format: ChatTranscriptExportFormat,
+): string {
+  const metadata = parseChatMetadata(chat.metadata);
+  const rawName = readTrimmedString(metadata.branchName) || readTrimmedString(chat.name) || readTrimmedString(chat.id);
+  const sanitized = rawName.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  const base = sanitized || `chat-${chat.id}`;
+  return `${base}.${format === "text" ? "txt" : "jsonl"}`;
 }
 
-function reasoningOf(extra: Record<string, unknown> | null | undefined): string | undefined {
-  const thinking = extra?.thinking;
-  return typeof thinking === "string" && thinking.trim() ? thinking : undefined;
-}
+export function formatChatText(chat: Chat, messages: Message[], names: ChatExportNames = {}): string {
+  const metadata = parseChatMetadata(chat.metadata);
+  const branchName = readTrimmedString(metadata.branchName);
+  const fallbackCharacterName = resolveDefaultCharacterName(chat, names);
 
-/** SillyTavern's `create_date` style, `2026-06-01@12h00m00s`, in UTC. */
-function sillyTavernCreateDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}@${pad(
-    date.getUTCHours(),
-  )}h${pad(date.getUTCMinutes())}m${pad(date.getUTCSeconds())}s`;
-}
-
-function primaryCharacterName(chat: Chat, names: ChatExportNames): string {
-  const first = chat.characterIds.map((id) => names.characters[id]?.trim()).find(Boolean);
-  return first || getChatNameForExport(chat) || chat.name || "Assistant";
-}
-
-export function chatExportFilename(chat: Chat, format: ChatTranscriptExportFormat) {
-  const ext = format === "text" ? ".txt" : ".jsonl";
-  const sourceName = getChatNameForExport(chat) || chat.id;
-  const safeName = sourceName.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-  return `${safeName || `chat-${chat.id}`}${ext}`;
-}
-
-function chatTranscriptHeaderRow(chat: Chat, messages: Message[], names: ChatExportNames): ChatTranscriptHeaderRow {
-  const metadata = (chat.metadata ?? {}) as Record<string, unknown>;
-  const note = typeof metadata.authorNotes === "string" ? metadata.authorNotes.trim() : "";
-  const depth = typeof metadata.authorNotesDepth === "number" ? metadata.authorNotesDepth : 4;
-  return {
-    user_name: userName(messages.find((message) => message.role === "user") ?? null, names),
-    character_name: primaryCharacterName(chat, names),
-    create_date: sillyTavernCreateDate(chat.createdAt),
-    chat_metadata: {
-      ...(note ? { note_prompt: note, note_depth: depth } : {}),
-      deKoi: {
-        format: "de-koi-chat-transcript-jsonl",
-        version: 2,
-        mode: chat.mode,
-      },
-    },
-  };
-}
-
-function chatTranscriptMessageRow(message: Message, names: ChatExportNames): ChatTranscriptMessageRow {
-  const content = message.content ?? "";
-  const reasoning = reasoningOf(message.extra as unknown as Record<string, unknown>);
-  const row: ChatTranscriptMessageRow = {
-    name: speakerNameForMessage(message, names),
-    is_user: message.role === "user",
-    // SillyTavern marks both hidden messages and its own system notes with is_system.
-    is_system: message.role === "system" || isHiddenFromAI(message),
-    send_date: message.createdAt,
-    mes: content,
-    extra: {
-      ...(reasoning ? { reasoning } : {}),
-      ...(message.role === "narrator" ? { type: "narrator" as const } : {}),
-      ...(message.role === "system" ? { type: "comment" as const } : {}),
-      hiddenFromAI: isHiddenFromAI(message),
-    },
-    role: message.role,
-    characterId: message.characterId,
-  };
-  const swipes = (message as Message & { swipes?: ExportedSwipe[] }).swipes;
-  if (Array.isArray(swipes) && swipes.length > 1) {
-    const active = Math.min(Math.max(0, message.activeSwipeIndex ?? 0), swipes.length - 1);
-    row.swipe_id = active;
-    row.swipes = swipes.map((swipe, index) =>
-      index === active ? content : typeof swipe.content === "string" ? swipe.content : "",
-    );
-    row.swipe_info = swipes.map((swipe, index) => {
-      const swipeReasoning = index === active ? reasoning : reasoningOf(swipe.extra);
-      return {
-        send_date: typeof swipe.createdAt === "string" ? swipe.createdAt : message.createdAt,
-        extra: swipeReasoning ? { reasoning: swipeReasoning } : {},
-      };
-    });
-  }
-  return row;
-}
-
-export function formatChatText(chat: Chat, messages: Message[], names: ChatExportNames = NO_NAMES) {
-  const title = getChatNameForExport(chat) || chat.name || chat.id;
-  const header = [
-    `Chat: ${title}`,
+  const headerLines = [
+    `Chat: ${chat.name}`,
     `Mode: ${chat.mode}`,
     `Created: ${chat.createdAt}`,
     `Updated: ${chat.updatedAt}`,
-    chat.groupId ? `Group: ${chat.groupId}` : null,
-    getBranchName(chat) ? `Branch: ${getBranchName(chat)}` : null,
-  ].filter(Boolean);
+  ];
+  if (chat.groupId) headerLines.push(`Group: ${chat.groupId}`);
+  if (branchName) headerLines.push(`Branch: ${branchName}`);
 
-  const body = messages.map((message) => {
-    const timestamp = message.createdAt ? ` [${message.createdAt}]` : "";
-    return `${speakerNameForMessage(message, names)}${timestamp}\n${message.content ?? ""}`;
+  const messageBlocks = messages.map((message) => {
+    const extra = readExtraRecord(message.extra);
+    const speaker = resolveMessageSpeakerName(message, extra, names, fallbackCharacterName);
+    return `${speaker} [${message.createdAt}]\n${message.content}`;
   });
 
-  return [...header, "", ...body].join("\n\n");
+  if (messageBlocks.length === 0) {
+    return `${headerLines.join("\n")}\n`;
+  }
+  return `${headerLines.join("\n")}\n\n${messageBlocks.join("\n\n")}\n`;
 }
 
-export function formatChatJsonl(chat: Chat, messages: Message[], names: ChatExportNames = NO_NAMES) {
-  const rows = [
-    chatTranscriptHeaderRow(chat, messages, names),
-    ...messages.map((message) => chatTranscriptMessageRow(message, names)),
-  ];
+export function formatChatJsonl(chat: Chat, messages: Message[], names: ChatExportNames = {}): string {
+  const metadata = parseChatMetadata(chat.metadata);
+  const userName = resolveDefaultUserName(messages, names);
+  const characterName = resolveDefaultCharacterName(chat, names);
+  const authorNotes = typeof metadata.authorNotes === "string" ? metadata.authorNotes : "";
+  const authorNotesDepth =
+    typeof metadata.authorNotesDepth === "number" && Number.isFinite(metadata.authorNotesDepth)
+      ? metadata.authorNotesDepth
+      : 4;
+
+  const chatMetadata: Record<string, unknown> = {
+    ...(authorNotes.trim() ? { note_prompt: authorNotes, note_depth: authorNotesDepth } : {}),
+    deKoi: {
+      format: "de-koi-chat-transcript-jsonl",
+      version: 2,
+      mode: chat.mode,
+    },
+  };
+
+  const headerRow = {
+    user_name: userName,
+    character_name: characterName,
+    create_date: formatCreateDateUtc(chat.createdAt),
+    chat_metadata: chatMetadata,
+  };
+
+  const rows: Record<string, unknown>[] = [headerRow];
+
+  for (const message of messages) {
+    const extra = readExtraRecord(message.extra);
+    const isUser = message.role === "user";
+    const hiddenFromAI = extra.hiddenFromAI === true || extra.hiddenFromAi === true;
+    const isSystem = message.role === "system" || hiddenFromAI;
+    const speaker = resolveMessageSpeakerName(message, extra, names, characterName);
+
+    const rowExtra: Record<string, unknown> = {};
+    const reasoning = extractReasoning(extra);
+    if (reasoning) rowExtra.reasoning = reasoning;
+    if (message.role === "narrator") rowExtra.type = "narrator";
+    else if (message.role === "system") rowExtra.type = "comment";
+    if (hiddenFromAI) rowExtra.hiddenFromAI = true;
+    else if (message.role === "system") rowExtra.hiddenFromAI = false;
+
+    const row: Record<string, unknown> = {
+      name: speaker,
+      is_user: isUser,
+      is_system: isSystem,
+      send_date: message.createdAt,
+      mes: message.content,
+      role: message.role,
+      characterId: message.characterId ?? null,
+    };
+
+    if (Object.keys(rowExtra).length > 0) {
+      row.extra = rowExtra;
+    }
+
+    const rawSwipes = (message as Message & { swipes?: unknown }).swipes;
+    if (Array.isArray(rawSwipes) && rawSwipes.length > 1) {
+      row.swipe_id = typeof message.activeSwipeIndex === "number" ? message.activeSwipeIndex : 0;
+      row.swipes = rawSwipes.map((swipe) =>
+        typeof swipe === "string" ? swipe : isRecord(swipe) && typeof swipe.content === "string" ? swipe.content : "",
+      );
+      row.swipe_info = rawSwipes.map((swipe) => {
+        const swipeRecord = isRecord(swipe) ? swipe : {};
+        const swipeExtra = readExtraRecord(swipeRecord.extra);
+        const swipeReasoning = extractReasoning(swipeExtra);
+        const sendDate = readTrimmedString(swipeRecord.createdAt) || message.createdAt;
+        return {
+          send_date: sendDate,
+          ...(swipeReasoning ? { extra: { reasoning: swipeReasoning } } : {}),
+        };
+      });
+    }
+
+    rows.push(row);
+  }
+
   return `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
 }
 
-function chatTranscriptManifest(chats: Array<{ chat: Chat; messages: Message[] }>) {
-  return {
+export function buildChatTranscriptZipFiles(
+  chats: readonly ChatTranscriptZipInput[],
+  format: ChatTranscriptExportFormat,
+): StoredZipFile[] {
+  const manifest = {
     format: "marinara-chat-transcripts",
     version: 1,
+    exportedAt: new Date().toISOString(),
+    transcriptFormat: format,
+    count: chats.length,
     chats: chats.map(({ chat, messages }) => ({
       id: chat.id,
       name: chat.name,
       mode: chat.mode,
-      groupId: chat.groupId,
-      branchName: getBranchName(chat),
-      characterIds: chat.characterIds,
-      personaId: chat.personaId,
-      connectionId: chat.connectionId,
-      promptPresetId: chat.promptPresetId,
+      groupId: chat.groupId ?? null,
+      createdAt: chat.createdAt,
+      updatedAt: chat.updatedAt,
+      filename: chatExportFilename(chat, format),
       messageCount: messages.length,
     })),
   };
-}
 
-export function buildChatTranscriptZipFiles(
-  chats: Array<{ chat: Chat; messages: Message[]; names?: ChatExportNames }>,
-  format: ChatTranscriptExportFormat,
-): StoredZipFile[] {
-  return [
+  const files: StoredZipFile[] = [
     {
       name: "manifest.json",
-      data: JSON.stringify(chatTranscriptManifest(chats), null, 2),
+      data: JSON.stringify(manifest, null, 2),
     },
-    ...chats.map(({ chat, messages, names }) => ({
-      name: chatExportFilename(chat, format),
-      data: format === "text" ? formatChatText(chat, messages, names) : formatChatJsonl(chat, messages, names),
-    })),
   ];
+
+  for (const item of chats) {
+    files.push({
+      name: chatExportFilename(item.chat, format),
+      data:
+        format === "text"
+          ? formatChatText(item.chat, item.messages, item.names)
+          : formatChatJsonl(item.chat, item.messages, item.names),
+    });
+  }
+
+  return files;
 }

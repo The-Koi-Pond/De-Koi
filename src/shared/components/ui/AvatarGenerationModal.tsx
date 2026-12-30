@@ -1,17 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Camera, ImagePlus, Loader2, Wand2, X } from "lucide-react";
+import { Check, Loader2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
-import { useUIStore } from "../../stores/ui.store";
 import { imageGenerationApi } from "../../api/image-generation-api";
-import { cn } from "../../lib/utils";
-import { urlToDataUrl } from "../../lib/url-blob";
-import { Modal } from "./Modal";
-import { AvatarImage } from "./AvatarImage";
-import { ImagePromptReviewModal, type ImagePromptOverride, type ImagePromptReviewItem } from "./ImagePromptReviewModal";
-import { isDefaultImageGenerationConnection, type ImageGenerationConnectionOption } from "../../types/image-generation";
 import { toUserMessage } from "../../lib/error-message";
+import { urlToDataUrl } from "../../lib/url-blob";
+import { useUIStore } from "../../stores/ui.store";
+import { isDefaultImageGenerationConnection, type ImageGenerationConnectionOption } from "../../types/image-generation";
+import { ImagePromptReviewModal, type ImagePromptOverride, type ImagePromptReviewItem } from "./ImagePromptReviewModal";
+import { Modal } from "./Modal";
 
-type AvatarGenerationModalProps = {
+interface AvatarGenerationModalProps {
   open: boolean;
   title: string;
   entityName: string;
@@ -20,268 +18,307 @@ type AvatarGenerationModalProps = {
   imageConnections: ImageGenerationConnectionOption[];
   onClose: () => void;
   onUseAvatar: (avatarDataUrl: string) => Promise<void> | void;
-};
+}
 
-type AvatarGenerationResponse = {
-  image: string;
-  prompt: string;
-};
+interface PendingReviewState {
+  items: ImagePromptReviewItem[];
+  resolve: (overrides: ImagePromptOverride[] | null) => void;
+}
 
-const imageUrlToDataUrl = (src: string) => urlToDataUrl(src, "Failed to read the current avatar reference.");
+interface AvatarPreviewResponse {
+  items?: ImagePromptReviewItem[];
+}
+
+interface AvatarGenerateResponse {
+  image?: string;
+  base64?: string;
+  mimeType?: string;
+  prompt?: string;
+}
+
+function defaultConnectionIdFor(connections: ImageGenerationConnectionOption[]): string {
+  return connections.find(isDefaultImageGenerationConnection)?.id ?? connections[0]?.id ?? "";
+}
 
 export function AvatarGenerationModal({
   open,
   title,
   entityName,
-  defaultAppearance,
-  defaultAvatarUrl,
+  defaultAppearance = "",
+  defaultAvatarUrl = null,
   imageConnections,
   onClose,
   onUseAvatar,
 }: AvatarGenerationModalProps) {
-  const reviewImagePromptsBeforeSend = useUIStore((s) => s.reviewImagePromptsBeforeSend);
-  const imagePortraitWidth = useUIStore((s) => s.imagePortraitWidth);
-  const imagePortraitHeight = useUIStore((s) => s.imagePortraitHeight);
-  const imageStyleProfiles = useUIStore((s) => s.imageStyleProfiles);
-  const [appearance, setAppearance] = useState(defaultAppearance ?? "");
-  const [connectionId, setConnectionId] = useState<string | null>(null);
-  const [useCurrentAvatarReference, setUseCurrentAvatarReference] = useState(false);
+  const reviewImagePromptsBeforeSend = useUIStore((state) => state.reviewImagePromptsBeforeSend);
+  const imagePortraitWidth = useUIStore((state) => state.imagePortraitWidth);
+  const imagePortraitHeight = useUIStore((state) => state.imagePortraitHeight);
+  const imageStyleProfiles = useUIStore((state) => state.imageStyleProfiles);
+
+  const [connectionId, setConnectionId] = useState<string>(() => defaultConnectionIdFor(imageConnections));
+  const [appearance, setAppearance] = useState<string>(defaultAppearance);
+  const [useReference, setUseReference] = useState<boolean>(Boolean(defaultAvatarUrl));
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
   const [generatedAvatar, setGeneratedAvatar] = useState<string | null>(null);
-  const [generatedPrompt, setGeneratedPrompt] = useState("");
-  const [generating, setGenerating] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [reviewItems, setReviewItems] = useState<ImagePromptReviewItem[]>([]);
-  const [reviewSubmitting, setReviewSubmitting] = useState(false);
-  const reviewResolveRef = useRef<((overrides: ImagePromptOverride[] | null) => void) | null>(null);
+  const [generatedPrompt, setGeneratedPrompt] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pendingReview, setPendingReview] = useState<PendingReviewState | null>(null);
 
-  const defaultImageConnectionId =
-    imageConnections.find(isDefaultImageGenerationConnection)?.id ?? imageConnections[0]?.id ?? null;
-  const effectiveConnectionId = connectionId ?? defaultImageConnectionId;
+  const pendingReviewRef = useRef<PendingReviewState | null>(null);
+  pendingReviewRef.current = pendingReview;
+  const runIdRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
-    setAppearance(defaultAppearance ?? "");
-    setUseCurrentAvatarReference(!!defaultAvatarUrl);
+    if (pendingReviewRef.current) {
+      pendingReviewRef.current.resolve(null);
+      setPendingReview(null);
+    }
+    runIdRef.current += 1;
+    setConnectionId(defaultConnectionIdFor(imageConnections));
+    setAppearance(defaultAppearance);
+    setUseReference(Boolean(defaultAvatarUrl));
+    setIsGenerating(false);
+    setIsApplying(false);
     setGeneratedAvatar(null);
-    setGeneratedPrompt("");
-    setReviewItems([]);
-    setReviewSubmitting(false);
-  }, [defaultAppearance, defaultAvatarUrl, open]);
-
-  useEffect(() => {
-    if (!open) return;
-    if (effectiveConnectionId) setConnectionId(effectiveConnectionId);
-  }, [effectiveConnectionId, open]);
+    setGeneratedPrompt(null);
+    setError(null);
+  }, [open, defaultAppearance, defaultAvatarUrl, imageConnections]);
 
   useEffect(() => {
     return () => {
-      reviewResolveRef.current?.(null);
-      reviewResolveRef.current = null;
+      runIdRef.current += 1;
+      if (pendingReviewRef.current) {
+        pendingReviewRef.current.resolve(null);
+        pendingReviewRef.current = null;
+      }
     };
   }, []);
 
-  const openPromptReview = (items: ImagePromptReviewItem[]) =>
-    new Promise<ImagePromptOverride[] | null>((resolve) => {
-      reviewResolveRef.current = resolve;
-      setReviewSubmitting(false);
-      setReviewItems(items);
-    });
-
-  const closePromptReview = (overrides: ImagePromptOverride[] | null) => {
-    const resolve = reviewResolveRef.current;
-    reviewResolveRef.current = null;
-    setReviewSubmitting(false);
-    setReviewItems([]);
-    resolve?.(overrides);
+  const cancelPendingReview = () => {
+    if (pendingReviewRef.current) {
+      pendingReviewRef.current.resolve(null);
+      setPendingReview(null);
+    }
   };
 
-  const buildPayload = (referenceImages?: string[], promptOverrides?: ImagePromptOverride[]) => ({
-    connectionId: effectiveConnectionId,
-    name: entityName.trim() || "Character",
-    appearance: appearance.trim(),
-    referenceImages,
-    width: imagePortraitWidth,
-    height: imagePortraitHeight,
-    styleProfiles: imageStyleProfiles,
-    promptOverrides,
-  });
+  const handleClose = () => {
+    if (isApplying) return;
+    runIdRef.current += 1;
+    cancelPendingReview();
+    onClose();
+  };
+
+  const requestPromptReview = (items: ImagePromptReviewItem[]): Promise<ImagePromptOverride[] | null> => {
+    return new Promise((resolve) => {
+      setPendingReview({
+        items,
+        resolve: (overrides) => {
+          setPendingReview(null);
+          resolve(overrides);
+        },
+      });
+    });
+  };
 
   const handleGenerate = async () => {
-    if (!effectiveConnectionId || !appearance.trim() || generating) return;
-    setGenerating(true);
+    if (!connectionId || isGenerating || isApplying) return;
+    const currentRunId = ++runIdRef.current;
+    setError(null);
+    setIsGenerating(true);
+
     try {
+      let referenceImage: string | undefined;
+      if (useReference && defaultAvatarUrl) {
+        referenceImage = await urlToDataUrl(defaultAvatarUrl, "Failed to read the current avatar reference.");
+      }
+
+      if (runIdRef.current !== currentRunId) return;
+
+      const baseBody: Record<string, unknown> = {
+        connectionId,
+        name: entityName.trim() || "Character",
+        appearance: appearance.trim(),
+        width: imagePortraitWidth,
+        height: imagePortraitHeight,
+        styleProfiles: imageStyleProfiles,
+        ...(referenceImage ? { referenceImage } : {}),
+      };
+
       let promptOverrides: ImagePromptOverride[] | undefined;
-      const referenceImages =
-        useCurrentAvatarReference && defaultAvatarUrl ? [await imageUrlToDataUrl(defaultAvatarUrl)] : undefined;
-      const payload = buildPayload(referenceImages);
       if (reviewImagePromptsBeforeSend) {
-        const preview = await imageGenerationApi.avatarPreview<{ items: ImagePromptReviewItem[] }>(payload);
-        if (preview.items.length > 0) {
-          const overrides = await openPromptReview(preview.items);
+        const preview = await imageGenerationApi.avatarPreview<AvatarPreviewResponse>(baseBody);
+        if (runIdRef.current !== currentRunId) return;
+        const previewItems = preview?.items ?? [];
+        if (previewItems.length > 0) {
+          const overrides = await requestPromptReview(previewItems);
+          if (runIdRef.current !== currentRunId) return;
           if (!overrides) return;
           promptOverrides = overrides;
-          setReviewSubmitting(true);
         }
       }
 
-      const result = await imageGenerationApi.avatarGenerate<AvatarGenerationResponse>(
-        buildPayload(referenceImages, promptOverrides),
-      );
-      setGeneratedAvatar(result.image);
-      setGeneratedPrompt(result.prompt);
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Avatar generation failed. Try again." }));
+      const generateBody: Record<string, unknown> = promptOverrides ? { ...baseBody, promptOverrides } : baseBody;
+
+      const result = await imageGenerationApi.avatarGenerate<AvatarGenerateResponse>(generateBody);
+      if (runIdRef.current !== currentRunId) return;
+
+      const dataUrl =
+        result?.image || (result?.base64 ? `data:${result.mimeType || "image/png"};base64,${result.base64}` : "");
+
+      if (!dataUrl) {
+        throw new Error("Image generation did not return an image.");
+      }
+
+      setGeneratedAvatar(dataUrl);
+      setGeneratedPrompt(result?.prompt ?? null);
+    } catch (err) {
+      if (runIdRef.current !== currentRunId) return;
+      const message = toUserMessage(err, { fallback: "Couldn't generate the avatar. Try again." });
+      setError(message);
+      toast.error(message);
     } finally {
-      setReviewSubmitting(false);
-      setGenerating(false);
+      if (runIdRef.current === currentRunId) {
+        setIsGenerating(false);
+      }
     }
   };
 
   const handleUseAvatar = async () => {
-    if (!generatedAvatar || saving) return;
-    setSaving(true);
+    if (!generatedAvatar || isApplying) return;
+    setIsApplying(true);
     try {
       await onUseAvatar(generatedAvatar);
       onClose();
-    } catch (error) {
-      toast.error(toUserMessage(error, { fallback: "Couldn't save generated avatar. Try again." }));
+    } catch (err) {
+      toast.error(toUserMessage(err, { fallback: "Couldn't save the generated avatar. Try again." }));
     } finally {
-      setSaving(false);
+      setIsApplying(false);
     }
   };
 
   return (
     <>
-      <Modal open={open} onClose={generating || saving ? () => {} : onClose} title={title} width="max-w-2xl">
+      <Modal open={open} onClose={handleClose} title={title} width="max-w-xl">
         <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_13rem]">
-            <div className="space-y-4">
-              <label className="space-y-1.5">
-                <span className="block text-xs font-medium text-[var(--foreground)]">Image Generation Connection</span>
-                {imageConnections.length === 0 ? (
-                  <p className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--destructive)]">
-                    No image generation connections found.
-                  </p>
-                ) : (
-                  <select
-                    value={effectiveConnectionId ?? ""}
-                    onChange={(event) => setConnectionId(event.target.value || null)}
-                    className="w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--foreground)] outline-none ring-1 ring-transparent transition-all focus:ring-[var(--primary)]/40"
-                  >
-                    {imageConnections.map((connection) => (
-                      <option key={connection.id} value={connection.id}>
-                        {connection.name}
-                        {connection.model ? ` - ${connection.model}` : ""}
-                        {isDefaultImageGenerationConnection(connection) ? " (Default)" : ""}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </label>
-
-              <label className="space-y-1.5">
-                <span className="block text-xs font-medium text-[var(--foreground)]">Avatar Prompt</span>
-                <textarea
-                  value={appearance}
-                  onChange={(event) => setAppearance(event.target.value)}
-                  rows={7}
-                  className="w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs leading-relaxed text-[var(--foreground)] outline-none ring-1 ring-transparent transition-all placeholder:text-[var(--muted-foreground)] focus:ring-[var(--primary)]/40"
-                  placeholder="Describe the character's face, hair, build, outfit, mood, and visual style..."
-                />
-              </label>
-
-              {defaultAvatarUrl && (
-                <label className="flex items-center gap-3 rounded-lg bg-[var(--secondary)]/60 p-2.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)]/60">
-                  <input
-                    type="checkbox"
-                    checked={useCurrentAvatarReference}
-                    onChange={(event) => setUseCurrentAvatarReference(event.target.checked)}
-                    className="accent-[var(--primary)]"
-                  />
-                  <AvatarImage
-                    src={defaultAvatarUrl}
-                    alt="Current avatar reference"
-                    className="h-10 w-10 rounded-lg ring-1 ring-[var(--border)]"
-                  />
-                  <span className="min-w-0 flex-1">Use current avatar as a reference</span>
-                </label>
-              )}
+          {imageConnections.length === 0 ? (
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--secondary)]/50 p-3 text-xs text-[var(--muted-foreground)]">
+              Add an image generation connection in Settings → Connections to generate avatars.
             </div>
+          ) : (
+            <div className="space-y-1">
+              <label htmlFor="avatar-gen-connection" className="block text-xs font-medium text-[var(--foreground)]">
+                Image connection
+              </label>
+              <select
+                id="avatar-gen-connection"
+                value={connectionId}
+                disabled={isGenerating || isApplying}
+                onChange={(event) => setConnectionId(event.target.value)}
+                className="w-full rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs text-[var(--foreground)] focus:border-[var(--primary)] focus:outline-none disabled:opacity-60"
+              >
+                {imageConnections.map((conn) => (
+                  <option key={conn.id} value={conn.id}>
+                    {conn.name}
+                    {conn.model ? ` (${conn.model})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-            <div className="flex flex-col gap-3">
-              <div className="relative aspect-square overflow-hidden rounded-xl bg-[var(--secondary)] ring-1 ring-[var(--border)]">
-                {generatedAvatar ? (
-                  <AvatarImage src={generatedAvatar} alt="Generated avatar" />
-                ) : defaultAvatarUrl ? (
-                  <AvatarImage src={defaultAvatarUrl} alt="Current avatar" imageClassName="opacity-80" />
-                ) : (
-                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-[var(--muted-foreground)]">
-                    <ImagePlus size="1.75rem" />
-                    <span className="text-xs">No preview yet</span>
-                  </div>
-                )}
+          <div className="space-y-1">
+            <label htmlFor="avatar-gen-appearance" className="block text-xs font-medium text-[var(--foreground)]">
+              Appearance description
+            </label>
+            <textarea
+              id="avatar-gen-appearance"
+              value={appearance}
+              disabled={isGenerating || isApplying}
+              onChange={(event) => setAppearance(event.target.value)}
+              rows={4}
+              placeholder="Describe hair, eyes, clothing, expression, and lighting..."
+              className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs leading-relaxed text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none disabled:opacity-60"
+            />
+          </div>
+
+          {defaultAvatarUrl && (
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--foreground)]">
+              <input
+                type="checkbox"
+                checked={useReference}
+                disabled={isGenerating || isApplying}
+                onChange={(event) => setUseReference(event.target.checked)}
+                className="h-3.5 w-3.5 rounded border-[var(--border)] accent-[var(--primary)]"
+              />
+              <span>Use current avatar as a reference</span>
+            </label>
+          )}
+
+          {error && (
+            <div
+              role="alert"
+              className="rounded-lg border border-[var(--destructive)]/40 bg-[var(--destructive)]/10 px-3 py-2 text-xs text-[var(--destructive)]"
+            >
+              {error}
+            </div>
+          )}
+
+          {generatedAvatar && (
+            <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/35 p-3">
+              <div className="flex justify-center">
+                <img
+                  src={generatedAvatar}
+                  alt={`Generated avatar for ${entityName || "character"}`}
+                  className="max-h-72 rounded-lg border border-[var(--border)] object-contain"
+                />
               </div>
               {generatedPrompt && (
-                <p className="line-clamp-4 text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+                <p className="line-clamp-3 text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">
                   {generatedPrompt}
                 </p>
               )}
             </div>
-          </div>
+          )}
 
-          <div className="flex flex-col gap-2 border-t border-[var(--border)]/50 pt-3 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-[0.625rem] text-[var(--muted-foreground)]">
-              {imagePortraitWidth}x{imagePortraitHeight} portrait canvas
-            </span>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                disabled={generating || saving}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <X size="0.875rem" />
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleGenerate}
-                disabled={!effectiveConnectionId || !appearance.trim() || generating || saving}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ring-1 transition-colors",
-                  !effectiveConnectionId || !appearance.trim() || generating || saving
-                    ? "cursor-not-allowed bg-[var(--muted)] text-[var(--muted-foreground)] ring-[var(--border)]"
-                    : "bg-[var(--secondary)] text-[var(--foreground)] ring-[var(--border)] hover:bg-[var(--accent)]",
-                )}
-              >
-                {generating ? <Loader2 size="0.875rem" className="animate-spin" /> : <Wand2 size="0.875rem" />}
-                {generatedAvatar ? "Regenerate" : "Generate"}
-              </button>
-              <button
-                type="button"
-                onClick={handleUseAvatar}
-                disabled={!generatedAvatar || generating || saving}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ring-1 transition-colors",
-                  !generatedAvatar || generating || saving
-                    ? "cursor-not-allowed bg-[var(--muted)] text-[var(--muted-foreground)] ring-[var(--border)]"
-                    : "bg-[var(--primary)]/15 text-[var(--primary)] ring-[var(--primary)]/30 hover:bg-[var(--primary)]/20",
-                )}
-              >
-                {saving ? <Loader2 size="0.875rem" className="animate-spin" /> : <Camera size="0.875rem" />}
-                Use Avatar
-              </button>
-            </div>
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border)] pt-3">
+            <button
+              type="button"
+              disabled={isApplying}
+              onClick={handleClose}
+              className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--secondary)]/80 disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!connectionId || isGenerating || isApplying}
+              onClick={() => void handleGenerate()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--secondary)]/80 disabled:opacity-50"
+            >
+              {isGenerating ? <Loader2 size="0.875rem" className="animate-spin" /> : <Sparkles size="0.875rem" />}
+              {generatedAvatar ? "Regenerate" : "Generate"}
+            </button>
+            <button
+              type="button"
+              disabled={!generatedAvatar || isGenerating || isApplying}
+              onClick={() => void handleUseAvatar()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {isApplying ? <Loader2 size="0.875rem" className="animate-spin" /> : <Check size="0.875rem" />}
+              Use Avatar
+            </button>
           </div>
         </div>
       </Modal>
 
       <ImagePromptReviewModal
-        open={reviewItems.length > 0}
-        items={reviewItems}
-        isSubmitting={reviewSubmitting}
-        onCancel={() => closePromptReview(null)}
-        onConfirm={(overrides) => closePromptReview(overrides)}
+        open={open && pendingReview !== null}
+        items={pendingReview?.items ?? []}
+        isSubmitting={false}
+        onCancel={() => pendingReview?.resolve(null)}
+        onConfirm={(overrides) => pendingReview?.resolve(overrides)}
       />
     </>
   );

@@ -1,68 +1,74 @@
 import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
 import type { CSSProperties } from "react";
+import { twMerge } from "tailwind-merge";
 
-export function cn(...inputs: ClassValue[]) {
+export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
 }
 
-/** Generate a unique ID, with fallback for insecure contexts (non-HTTPS). */
 export function generateClientId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 11)}`;
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  const randomA = Math.random().toString(36).slice(2, 10);
+  const randomB = Math.random().toString(36).slice(2, 10);
+  return `${Date.now().toString(36)}-${randomA}-${randomB}`;
 }
 
-/** Copy text to clipboard with fallback for insecure contexts (HTTP / Tailscale). */
 export async function copyToClipboard(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // Fall through to the textarea fallback.
+      // Fall back to hidden textarea copy below.
     }
   }
+
+  if (typeof document === "undefined" || !document.body) {
+    return false;
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+
   try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.style.position = "fixed";
-    textarea.style.left = "-9999px";
-    textarea.style.top = "-9999px";
-    document.body.appendChild(textarea);
     textarea.focus();
     textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    document.body.removeChild(textarea);
   }
 }
 
-/** Avatar crop — current format. A rectangular region of the source image,
- *  expressed in coordinates normalized to the source's intrinsic dimensions. The
- *  editor enforces a square crop in source pixels (`srcWidth * sourceW ===
- *  srcHeight * sourceH`); the data shape itself is generic enough to allow
- *  freeform rectangles in the future without a migration. */
 export interface AvatarCrop {
-  /** Crop top-left X, normalized to source width. Range [0, 1 - srcWidth]. */
   srcX: number;
-  /** Crop top-left Y, normalized to source height. Range [0, 1 - srcHeight]. */
   srcY: number;
-  /** Crop width, normalized to source width. Range (0, 1]. */
   srcWidth: number;
-  /** Crop height, normalized to source height. Range (0, 1]. */
   srcHeight: number;
 }
 
-/** Avatar crop -- legacy zoom/offset format used by older persona rows. */
 export interface LegacyAvatarCrop {
   zoom: number;
   offsetX: number;
   offsetY: number;
-  /** Legacy full-image mode rendered the portrait contained instead of covered. */
   fullImage?: boolean;
 }
 
@@ -72,18 +78,25 @@ export function isLegacyAvatarCrop(crop: AvatarCropValue): crop is LegacyAvatarC
   return "zoom" in crop;
 }
 
-function avatarCropFromObject(obj: unknown): AvatarCropValue | null {
-  if (!obj || typeof obj !== "object") return null;
-  const record = obj as Record<string, unknown>;
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+export function normalizeAvatarCropValue(value: unknown): AvatarCropValue | null {
+  if (typeof value === "string") {
+    return parseAvatarCropJson(value);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+
+  const record = value as Record<string, unknown>;
+
   if (
-    Number.isFinite(record.srcX) &&
-    Number.isFinite(record.srcY) &&
-    Number.isFinite(record.srcWidth) &&
-    Number.isFinite(record.srcHeight) &&
-    typeof record.srcX === "number" &&
-    typeof record.srcY === "number" &&
-    typeof record.srcWidth === "number" &&
-    typeof record.srcHeight === "number" &&
+    isFiniteNumber(record.srcX) &&
+    isFiniteNumber(record.srcY) &&
+    isFiniteNumber(record.srcWidth) &&
+    isFiniteNumber(record.srcHeight) &&
     record.srcWidth > 0 &&
     record.srcHeight > 0 &&
     record.srcX >= 0 &&
@@ -98,86 +111,59 @@ function avatarCropFromObject(obj: unknown): AvatarCropValue | null {
       srcHeight: record.srcHeight,
     };
   }
+
   if (
-    Number.isFinite(record.zoom) &&
-    Number.isFinite(record.offsetX) &&
-    Number.isFinite(record.offsetY) &&
-    typeof record.zoom === "number" &&
-    typeof record.offsetX === "number" &&
-    typeof record.offsetY === "number" &&
+    isFiniteNumber(record.zoom) &&
     record.zoom > 0 &&
-    (record.fullImage === undefined || typeof record.fullImage === "boolean")
+    isFiniteNumber(record.offsetX) &&
+    isFiniteNumber(record.offsetY)
   ) {
-    return {
+    const legacy: LegacyAvatarCrop = {
       zoom: record.zoom,
       offsetX: record.offsetX,
       offsetY: record.offsetY,
-      ...(record.fullImage ? { fullImage: true } : {}),
     };
+    if (typeof record.fullImage === "boolean") {
+      legacy.fullImage = record.fullImage;
+    }
+    return legacy;
   }
+
   return null;
 }
 
-/** Parses a JSON-encoded avatarCrop string (as stored on persona rows and as
- *  emitted from extensions on character rows when serialized) with defensive
- *  shape validation. Malformed data returns null and the caller falls back to
- *  the uncropped render. */
-export function parseAvatarCropJson(raw: string | undefined | null): AvatarCropValue | null {
-  if (!raw) return null;
+export function parseAvatarCropJson(raw: string | null | undefined): AvatarCropValue | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
   try {
-    return avatarCropFromObject(JSON.parse(raw));
+    return normalizeAvatarCropValue(JSON.parse(raw) as unknown);
   } catch {
     return null;
   }
 }
 
-/** Accepts either a JSON-encoded crop or an already-parsed crop object. */
-export function normalizeAvatarCropValue(raw: unknown): AvatarCropValue | null {
-  if (!raw) return null;
-  if (typeof raw === "string") return parseAvatarCropJson(raw);
-  return avatarCropFromObject(raw);
-}
-
-/** Returns inline styles for a cropped avatar image. Container must have
- *  `overflow: hidden`; for current-format crops it must also have
- *  `position: relative` (the `<img>` is rendered absolutely-positioned and sized
- *  larger than the container so it can be panned to expose any source region).
- *
- *  Two modes:
- *  - No crop: returns `{}` so the consumer's `<img>` (typically with
- *    `object-cover` Tailwind class) renders exactly as before.
- *  - Crop: positions the `<img>` so the crop rectangle maps onto the
- *    container's full area. Works for any source aspect ratio without distorting
- *    the image, because a square-in-source-pixels crop makes the `<img>` element
- *    box take the source's aspect ratio, and `object-fit: fill` then fills that
- *    box undistorted. */
-export function getAvatarCropStyle(crop?: AvatarCropValue | null): CSSProperties {
+export function getAvatarCropStyle(crop: AvatarCropValue | null | undefined): CSSProperties {
   if (!crop) return {};
 
   if (isLegacyAvatarCrop(crop)) {
-    const isIdentityCrop = crop.zoom === 1 && crop.offsetX === 0 && crop.offsetY === 0;
-    const transform = `scale(${crop.zoom}) translate(${crop.offsetX}%, ${crop.offsetY}%)`;
+    const isIdentity = crop.zoom === 1 && crop.offsetX === 0 && crop.offsetY === 0;
+    const transform = isIdentity ? undefined : `scale(${crop.zoom}) translate(${crop.offsetX}%, ${crop.offsetY}%)`;
 
     if (crop.fullImage) {
-      return {
-        objectFit: "contain",
-        ...(isIdentityCrop ? {} : { transform }),
-      };
+      return transform ? { objectFit: "contain", transform } : { objectFit: "contain" };
     }
-    if (isIdentityCrop) return {};
-    return {
-      transform,
-    };
+    return transform ? { transform } : {};
   }
 
-  const { srcX, srcY, srcWidth, srcHeight } = crop;
-  if (srcWidth <= 0 || srcHeight <= 0) return {};
+  if (crop.srcWidth <= 0 || crop.srcHeight <= 0) {
+    return {};
+  }
+
   return {
     position: "absolute",
-    width: `${100 / srcWidth}%`,
-    height: `${100 / srcHeight}%`,
-    left: `${(-srcX / srcWidth) * 100}%`,
-    top: `${(-srcY / srcHeight) * 100}%`,
+    width: `${100 / crop.srcWidth}%`,
+    height: `${100 / crop.srcHeight}%`,
+    left: `${(-crop.srcX / crop.srcWidth) * 100}%`,
+    top: `${(-crop.srcY / crop.srcHeight) * 100}%`,
     maxWidth: "none",
     maxHeight: "none",
     objectFit: "fill",

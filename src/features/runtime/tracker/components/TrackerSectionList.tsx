@@ -1,258 +1,206 @@
 import { RefreshCw, Sparkles } from "lucide-react";
-import type { ReactNode } from "react";
-import type { TrackerPanelModel } from "../hooks/use-tracker-panel-model";
-import { useTrackerMutations } from "../hooks/use-tracker-mutations";
-import { useTrackerRerun } from "../hooks/use-tracker-rerun";
+import { cn } from "../../../../shared/lib/utils";
 import {
-  TRACKER_AGENT_TYPE_IDS,
   TRACKER_SECTION_AGENT_TYPES,
   TRACKER_SECTION_RERUN_TITLES,
   type TrackerPanelSection,
 } from "../../world-state/index";
+import { useTrackerMutations } from "../hooks/use-tracker-mutations";
+import type { TrackerPanelModel } from "../hooks/use-tracker-panel-model";
+import { useTrackerRerun } from "../hooks/use-tracker-rerun";
+import { CharacterTrackerPanel } from "./CharacterTrackerPanel";
+import { CustomTrackerPanel } from "./CustomTrackerPanel";
+import { PersonaInventoryPanel } from "./PersonaTrackerPanel";
+import { QuestTrackerPanel } from "./QuestTrackerPanel";
 import { SectionIconButton } from "./tracker-data-sidebar.controls";
 import { WorldStatePanel } from "./WorldStatePanel";
-import { PersonaInventoryPanel } from "./PersonaTrackerPanel";
-import { CharacterTrackerPanel } from "./CharacterTrackerPanel";
-import { QuestTrackerPanel } from "./QuestTrackerPanel";
-import { CustomTrackerPanel } from "./CustomTrackerPanel";
-import { getSpriteExpressionForPersona } from "../../visuals/sprite-expression-lookup";
 
 export function TrackerSectionList({
+  model,
   addMode,
   deleteMode,
-  model,
 }: {
+  model: TrackerPanelModel;
   addMode: boolean;
   deleteMode: boolean;
-  model: TrackerPanelModel;
 }) {
-  const {
-    activeChatId,
-    activePersona,
-    agentConfigLookupEnabled,
-    characterSpriteLookup,
-    customTrackerFields,
-    enabledAgentTypes,
-    expressionSpritesEnabled,
-    featuredCharacterCards,
-    gameState,
-    gameStateRefreshing,
-    getSnapshot,
-    flushPatch,
-    inventory,
-    patchField,
-    patchPlayerStats,
-    personaStats,
-    playerStats,
-    presentCharacters,
-    quests,
-    removeFeaturedCharacterCard,
-    resolveSpriteCharacterId,
-    spriteExpressions,
-    toggleFeaturedCharacterCard,
-    toggleTrackerPanelSectionCollapsed,
-    trackerPanelCollapsedSections,
-    trackerPanelDockedThoughtsAlwaysVisible,
-    trackerPanelSide,
-    trackerPanelSizeProfile,
-    trackerPanelThoughtBubbleDisplay,
-    trackerTemperatureUnit,
-    orderedTrackerSections,
-  } = model;
-  const { rerunTracker, trackerRetryBusy } = useTrackerRerun({
-    activeChatId,
-    enabledAgentTypes,
-    flushPatch,
-    gameStateRefreshing,
-  });
-  const {
-    addCharacter,
-    addInventoryItem,
-    addPersonaStat,
-    addQuest,
-    autoGenerateCharacterAvatars,
-    avatarFileInputRef,
-    canToggleAutoGenerateCharacterAvatars,
-    handleAvatarFileInputChange,
-    isUpdatingAutoGenerateCharacterAvatars,
-    openAvatarUpload,
-    removeCharacter,
-    removeInventoryItem,
-    removeQuest,
-    savePersonaStatus,
-    toggleAutoGenerateCharacterAvatars,
-    updateCharacter,
-    updateCustomFields,
-    updateInventoryItem,
-    updatePersonaStats,
-    updateQuest,
-  } = useTrackerMutations({
-    activeChatId,
-    agentConfigLookupEnabled,
-    customTrackerFields,
-    inventory,
-    personaStats,
-    presentCharacters,
-    quests,
-    getSnapshot,
-    patchField,
-    patchPlayerStats,
-    removeFeaturedCharacterCard,
+  const { trackerRetryBusy, rerunTracker } = useTrackerRerun({
+    activeChatId: model.activeChatId,
+    enabledAgentTypes: model.enabledAgentTypes,
+    flushPatch: model.flushPatch,
+    gameStateRefreshing: model.gameStateRefreshing,
   });
 
-  if (!activeChatId || !gameState) return null;
+  const mutations = useTrackerMutations({
+    activeChatId: model.activeChatId,
+    characterTrackerEnabled: model.enabledAgentTypes.has(TRACKER_SECTION_AGENT_TYPES.characters),
+    presentCharacters: model.presentCharacters,
+    inventory: model.inventory,
+    quests: model.quests,
+    personaStats: model.personaStats,
+    customTrackerFields: model.customTrackerFields,
+    getSnapshot: model.getSnapshot,
+    patchField: model.patchField,
+    patchPlayerStats: model.patchPlayerStats,
+    removeFeaturedCharacterCard: model.removeFeaturedCharacterCard,
+  });
 
-  const isPanelCollapsed = (section: TrackerPanelSection) => trackerPanelCollapsedSections[section] === true;
-  const renderRerunAction = (section: TrackerPanelSection): ReactNode => {
+  const renderRerunAction = (section: TrackerPanelSection) => {
     const agentType = TRACKER_SECTION_AGENT_TYPES[section];
-    if (!agentType || !TRACKER_AGENT_TYPE_IDS.has(agentType) || !enabledAgentTypes.has(agentType)) return null;
-    const title = trackerRetryBusy
-      ? "A tracker or reply is already running"
-      : (TRACKER_SECTION_RERUN_TITLES[section] ?? `Re-run ${agentType} tracker`);
+    const title = TRACKER_SECTION_RERUN_TITLES[section];
+
     return (
-      <SectionIconButton onClick={() => void rerunTracker(agentType)} disabled={trackerRetryBusy} title={title}>
-        <RefreshCw size="0.75rem" className={trackerRetryBusy ? "animate-spin" : ""} />
+      <SectionIconButton
+        title={title}
+        ariaLabel={title}
+        disabled={trackerRetryBusy}
+        onClick={() => void rerunTracker(agentType)}
+      >
+        <RefreshCw size="0.625rem" className={cn(trackerRetryBusy && "animate-spin")} />
       </SectionIconButton>
     );
   };
-  const renderCharacterHeaderAction = () => {
-    const autoAvatarTitle = autoGenerateCharacterAvatars
-      ? "Auto-generate character avatars: ON"
-      : "Auto-generate character avatars: OFF";
-    return (
-      <>
-        {canToggleAutoGenerateCharacterAvatars && (
-          <SectionIconButton
-            onClick={toggleAutoGenerateCharacterAvatars}
-            disabled={isUpdatingAutoGenerateCharacterAvatars}
-            title={autoAvatarTitle}
-            pressed={autoGenerateCharacterAvatars}
-            tone="feature"
-          >
-            <Sparkles size="0.6875rem" />
-          </SectionIconButton>
-        )}
-        {renderRerunAction("characters")}
-      </>
-    );
-  };
 
-  const renderTrackerSection = (section: TrackerPanelSection) => {
+  const renderSection = (section: TrackerPanelSection) => {
+    const collapsed = Boolean(model.trackerPanelCollapsedSections[section]);
+    const onToggleCollapsed = () => model.toggleTrackerPanelSectionCollapsed(section);
+
     switch (section) {
       case "world":
         return (
           <WorldStatePanel
             key="world"
-            state={gameState}
-            trackerPanelSizeProfile={trackerPanelSizeProfile}
-            trackerTemperatureUnit={trackerTemperatureUnit}
+            state={model.gameState}
+            trackerPanelSizeProfile={model.trackerPanelSizeProfile}
+            trackerTemperatureUnit={model.trackerTemperatureUnit}
             action={renderRerunAction("world")}
-            onSaveField={patchField}
-            collapsed={isPanelCollapsed("world")}
-            onToggleCollapsed={() => toggleTrackerPanelSectionCollapsed("world")}
+            onSaveField={model.patchField}
+            collapsed={collapsed}
+            onToggleCollapsed={onToggleCollapsed}
           />
         );
+
       case "persona":
         return (
           <PersonaInventoryPanel
             key="persona"
-            persona={activePersona}
-            status={playerStats?.status ?? ""}
-            spriteExpression={
-              expressionSpritesEnabled && activePersona
-                ? (getSpriteExpressionForPersona(spriteExpressions, activePersona.id, activePersona.name) ?? "neutral")
-                : undefined
-            }
-            trackerPanelSide={trackerPanelSide}
-            trackerPanelSizeProfile={trackerPanelSizeProfile}
-            personaStats={personaStats}
-            inventory={inventory}
-            action={renderRerunAction("persona")}
-            onSaveStatus={savePersonaStatus}
-            onUpdatePersonaStats={updatePersonaStats}
-            onAddPersonaStat={addPersonaStat}
-            onAddInventoryItem={addInventoryItem}
-            onUpdateInventoryItem={updateInventoryItem}
-            onRemoveInventoryItem={removeInventoryItem}
-            deleteMode={deleteMode}
+            persona={model.activePersona}
+            personaStats={model.personaStats}
+            inventory={model.inventory}
+            status={model.playerStats?.status ?? ""}
+            spriteExpressions={model.spriteExpressions}
+            expressionSpritesEnabled={model.trackerPanelUseExpressionSprites}
+            trackerPanelSide={model.trackerPanelSide}
+            onUpdatePersonaStats={mutations.updatePersonaStats}
+            onAddPersonaStat={mutations.addPersonaStat}
+            onSaveStatus={mutations.savePersonaStatus}
+            onUpdateInventoryItem={mutations.updateInventoryItem}
+            onRemoveInventoryItem={mutations.removeInventoryItem}
+            onAddInventoryItem={mutations.addInventoryItem}
             addMode={addMode}
-            collapsed={isPanelCollapsed("persona")}
-            onToggleCollapsed={() => toggleTrackerPanelSectionCollapsed("persona")}
+            deleteMode={deleteMode}
+            action={renderRerunAction("persona")}
+            collapsed={collapsed}
+            onToggleCollapsed={onToggleCollapsed}
           />
         );
+
       case "characters":
         return (
           <CharacterTrackerPanel
             key="characters"
-            activeChatId={activeChatId}
-            characters={presentCharacters}
-            featuredCharacterCards={featuredCharacterCards}
-            spriteExpressions={spriteExpressions}
-            expressionSpritesEnabled={expressionSpritesEnabled}
-            characterPictures={characterSpriteLookup.pictureById}
-            characterProfileColors={characterSpriteLookup.profileColorsById}
-            resolveSpriteCharacterId={resolveSpriteCharacterId}
-            trackerPanelSide={trackerPanelSide}
-            trackerPanelSizeProfile={trackerPanelSizeProfile}
-            thoughtBubbleDisplay={trackerPanelThoughtBubbleDisplay}
-            dockedThoughtsAlwaysVisible={trackerPanelDockedThoughtsAlwaysVisible}
-            action={renderCharacterHeaderAction()}
-            onUpdateCharacter={updateCharacter}
-            onRemoveCharacter={removeCharacter}
-            onAddCharacter={addCharacter}
-            onUploadAvatar={openAvatarUpload}
-            onToggleFeatured={toggleFeaturedCharacterCard}
-            deleteMode={deleteMode}
+            characters={model.presentCharacters}
+            featuredCharacterCards={model.featuredCharacterCards}
+            onToggleFeaturedCharacter={model.toggleFeaturedCharacterCard}
+            onUpdateCharacter={mutations.updateCharacter}
+            onRemoveCharacter={mutations.removeCharacter}
+            onAddCharacter={mutations.addCharacter}
+            onUploadAvatar={mutations.openAvatarUpload}
+            resolveSpriteCharacterId={model.resolveSpriteCharacterId}
+            pictureById={model.characterSpriteLookup.pictureById}
+            profileColorsById={model.characterSpriteLookup.profileColorsById}
+            spriteExpressions={model.spriteExpressions}
+            expressionSpritesEnabled={model.trackerPanelUseExpressionSprites}
+            trackerPanelSide={model.trackerPanelSide}
+            sizeProfile={model.trackerPanelSizeProfile}
+            thoughtBubbleDisplay={model.trackerPanelThoughtBubbleDisplay}
+            dockedThoughtsAlwaysVisible={model.trackerPanelDockedThoughtsAlwaysVisible}
             addMode={addMode}
-            collapsed={isPanelCollapsed("characters")}
-            onToggleCollapsed={() => toggleTrackerPanelSectionCollapsed("characters")}
+            deleteMode={deleteMode}
+            action={
+              <div className="flex items-center gap-0.5">
+                <SectionIconButton
+                  tone="feature"
+                  pressed={mutations.autoGenerateCharacterAvatars}
+                  disabled={
+                    !mutations.canToggleAutoGenerateCharacterAvatars || mutations.isUpdatingAutoGenerateCharacterAvatars
+                  }
+                  title={
+                    mutations.autoGenerateCharacterAvatars
+                      ? "Disable automatic character avatar generation"
+                      : "Enable automatic character avatar generation"
+                  }
+                  ariaLabel={
+                    mutations.autoGenerateCharacterAvatars
+                      ? "Disable automatic character avatar generation"
+                      : "Enable automatic character avatar generation"
+                  }
+                  onClick={mutations.toggleAutoGenerateCharacterAvatars}
+                >
+                  <Sparkles size="0.625rem" />
+                </SectionIconButton>
+                {renderRerunAction("characters")}
+              </div>
+            }
+            collapsed={collapsed}
+            onToggleCollapsed={onToggleCollapsed}
           />
         );
+
       case "quests":
         return (
           <QuestTrackerPanel
             key="quests"
-            quests={quests}
-            action={renderRerunAction("quests")}
-            onAddQuest={addQuest}
-            onUpdateQuest={updateQuest}
-            onRemoveQuest={removeQuest}
-            deleteMode={deleteMode}
+            quests={model.quests}
+            sizeProfile={model.trackerPanelSizeProfile}
+            onUpdateQuest={mutations.updateQuest}
+            onRemoveQuest={mutations.removeQuest}
+            onAddQuest={mutations.addQuest}
             addMode={addMode}
-            trackerPanelSizeProfile={trackerPanelSizeProfile}
-            collapsed={isPanelCollapsed("quests")}
-            onToggleCollapsed={() => toggleTrackerPanelSectionCollapsed("quests")}
+            deleteMode={deleteMode}
+            action={renderRerunAction("quests")}
+            collapsed={collapsed}
+            onToggleCollapsed={onToggleCollapsed}
           />
         );
+
       case "custom":
         return (
           <CustomTrackerPanel
             key="custom"
-            fields={customTrackerFields}
-            action={renderRerunAction("custom")}
-            onUpdateFields={updateCustomFields}
-            deleteMode={deleteMode}
+            fields={model.customTrackerFields}
+            sizeProfile={model.trackerPanelSizeProfile}
+            onUpdateFields={mutations.updateCustomFields}
             addMode={addMode}
-            trackerPanelSizeProfile={trackerPanelSizeProfile}
-            collapsed={isPanelCollapsed("custom")}
-            onToggleCollapsed={() => toggleTrackerPanelSectionCollapsed("custom")}
+            deleteMode={deleteMode}
+            action={renderRerunAction("custom")}
+            collapsed={collapsed}
+            onToggleCollapsed={onToggleCollapsed}
           />
         );
-      default:
-        return null;
     }
   };
 
   return (
-    <>
+    <div className="flex min-w-0 flex-col">
       <input
-        ref={avatarFileInputRef}
+        ref={mutations.avatarFileInputRef}
         type="file"
         accept="image/*"
         className="hidden"
-        onChange={handleAvatarFileInputChange}
+        onChange={mutations.handleAvatarFileInputChange}
       />
-      {orderedTrackerSections.map((section) => renderTrackerSection(section))}
-    </>
+      {model.orderedTrackerSections.map(renderSection)}
+    </div>
   );
 }

@@ -1,7 +1,6 @@
 import { Package, Plus, X } from "lucide-react";
 import type { InventoryItem } from "../../../../engine/contracts/types/tracker-state";
 import { getFiniteNumberInputValue } from "../../../../shared/lib/number-input";
-import { cn } from "../../../../shared/lib/utils";
 import {
   appendTrackerListItem,
   createManualInventoryItem,
@@ -17,78 +16,72 @@ import {
   type TrackerSectionLayout,
 } from "./RoleplayHUDTrackerSectionLayout";
 
-export function InventoryTrackerSection({
-  items,
-  onUpdate,
-  layout = "panel",
-}: {
+interface InventoryTrackerSectionProps {
   items: InventoryItem[];
   onUpdate: (items: InventoryItem[]) => void;
   layout?: TrackerSectionLayout;
-}) {
-  const addItem = () => {
-    onUpdate(appendTrackerListItem(items, createManualInventoryItem()));
-  };
-  const removeItem = (idx: number) => {
-    onUpdate(removeTrackerListItem(items, idx));
-  };
-  const updateItem = (idx: number, updated: InventoryItem) => {
-    onUpdate(replaceTrackerListItem(items, idx, updated));
-  };
+}
 
+export function InventoryTrackerSection({ items, onUpdate, layout = "panel" }: InventoryTrackerSectionProps) {
   return (
     <div className={sectionPadding(layout)}>
       <div className={headerClass(layout)}>
-        <span
-          className={cn(
-            "text-[0.625rem] font-semibold uppercase tracking-wider flex items-center gap-1",
-            layout === "combined" ? "text-amber-300/70" : "text-[var(--muted-foreground)]",
-          )}
-        >
-          <Package size={layout === "combined" ? "0.5625rem" : "0.625rem"} /> Inventory ({items.length})
-        </span>
+        <span className="text-[0.6875rem] font-semibold text-[var(--foreground)]">Inventory ({items.length})</span>
         <button
           type="button"
-          onClick={addItem}
-          className="flex items-center gap-0.5 text-[0.625rem] text-amber-400 hover:text-amber-300 transition-colors"
+          onClick={() => onUpdate(appendTrackerListItem(items, createManualInventoryItem()))}
+          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/15"
         >
-          <Plus size="0.625rem" /> Add
+          <Plus size="0.625rem" aria-hidden="true" />
+          <span>Add</span>
         </button>
       </div>
+
       <div className={bodyClass(layout, "space-y-1")}>
-        {items.length === 0 && <div className={emptyClass(layout)}>Inventory empty</div>}
-        {items.map((item, idx) => (
-          <div key={idx} className="flex items-center gap-1.5 rounded-lg bg-[var(--muted)]/20 px-2 py-1.5">
-            <Package size="0.625rem" className="shrink-0 text-amber-400/60" />
-            <InlineEdit
-              value={item.name}
-              onSave={(value) => updateItem(idx, { ...item, name: value })}
-              className={cn("flex-1", layout === "panel" && "min-w-0")}
-              placeholder="Item name"
-            />
-            <input
-              type="number"
-              value={item.quantity}
-              onChange={(event) => {
-                const quantity = getFiniteNumberInputValue(event.currentTarget.valueAsNumber, item.quantity, {
-                  min: 0,
-                });
-                updateItem(idx, { ...item, quantity });
-              }}
-              className="w-8 bg-transparent text-center text-[0.5625rem] text-[var(--foreground)]/60 outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-              title="Quantity"
-            />
-            <button
-              type="button"
-              onClick={() => removeItem(idx)}
-              className="text-[var(--muted-foreground)]/40 hover:text-red-500 transition-colors shrink-0"
-              title="Remove item"
-              aria-label={`Remove ${item.name || "item"}`}
+        {items.length === 0 ? (
+          <p className={emptyClass(layout)}>Inventory empty</p>
+        ) : (
+          items.map((item, idx) => (
+            <div
+              key={item.inventoryItemId || idx}
+              className="group/item flex items-center gap-1.5 rounded-md px-1 py-0.5 hover:bg-[var(--accent)]/40"
             >
-              <X size="0.5625rem" />
-            </button>
-          </div>
-        ))}
+              <Package size="0.6875rem" aria-hidden="true" className="shrink-0 text-amber-400/80" />
+
+              <InlineEdit
+                value={item.name}
+                onSave={(name) => onUpdate(replaceTrackerListItem(items, idx, { ...item, name }))}
+                placeholder="Item name"
+                className="min-w-0 flex-1 text-[0.6875rem] text-[var(--foreground)]"
+              />
+
+              <input
+                type="number"
+                min={0}
+                value={Number.isFinite(item.quantity) ? item.quantity : 0}
+                title="Quantity"
+                aria-label={`${item.name || "Item"} quantity`}
+                onChange={(event) => {
+                  const quantity = getFiniteNumberInputValue(event.currentTarget.valueAsNumber, item.quantity, {
+                    min: 0,
+                  });
+                  onUpdate(replaceTrackerListItem(items, idx, { ...item, quantity }));
+                }}
+                className="w-10 shrink-0 rounded bg-transparent px-1 py-0.5 text-right text-[0.625rem] tabular-nums text-[var(--muted-foreground)] outline-none transition-colors hover:bg-[var(--accent)]/60 focus:bg-[var(--background)] focus:text-[var(--foreground)] focus:ring-1 focus:ring-[var(--primary)] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              />
+
+              <button
+                type="button"
+                onClick={() => onUpdate(removeTrackerListItem(items, idx))}
+                title="Remove item"
+                aria-label={`Remove ${item.name || "item"}`}
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] opacity-100 transition-opacity hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)] md:opacity-0 md:group-hover/item:opacity-100 md:focus-visible:opacity-100"
+              >
+                <X size="0.625rem" aria-hidden="true" />
+              </button>
+            </div>
+          ))
+        )}
       </div>
     </div>
   );

@@ -1,70 +1,133 @@
 import type { StorageGateway } from "../../../../engine/capabilities/storage";
 import type { Chat, Message } from "../../../../engine/contracts/types/chat";
+import { isRecord } from "../../../../engine/shared/value-readers";
+import { normalizeChatCharacterIds } from "../../../../shared/lib/chat-display";
 import type { ChatExportNames } from "./chat-transcript-export";
 
-type ChatExportStorage = Pick<StorageGateway, "get" | "list" | "listChatMessages">;
-
-export type LoadedChatExport = {
+export interface LoadedChatExport {
   chat: Chat;
   messages: Message[];
   names: ChatExportNames;
-};
-
-type NamedRecord = { name?: unknown; data?: { name?: unknown } | null };
-
-function recordName(record: NamedRecord | null): string | null {
-  const name = record?.data?.name ?? record?.name;
-  return typeof name === "string" && name.trim() ? name.trim() : null;
 }
 
-/** Character and persona names, so exported messages carry who said them instead of ids. */
-async function loadExportNames(storage: ChatExportStorage, chat: Chat, messages: Message[]): Promise<ChatExportNames> {
-  const characterIds = new Set(chat.characterIds ?? []);
-  for (const message of messages) if (message.characterId) characterIds.add(message.characterId);
-  const characters: Record<string, string> = {};
-  await Promise.all(
-    [...characterIds].map(async (id) => {
-      // A deleted character falls back to a generic name; a failed read fails the export.
-      const name = recordName(await storage.get<NamedRecord>("characters", id));
-      if (name) characters[id] = name;
-    }),
-  );
-  const user = chat.personaId ? recordName(await storage.get<NamedRecord>("personas", chat.personaId)) : null;
-  return { characters, user };
+function extractCharacterName(row: unknown): string {
+  if (!isRecord(row)) return "";
+  if (isRecord(row.data) && typeof row.data.name === "string" && row.data.name.trim()) {
+    return row.data.name.trim();
+  }
+  if (typeof row.data === "string") {
+    try {
+      const parsed = JSON.parse(row.data) as unknown;
+      if (isRecord(parsed) && typeof parsed.name === "string" && parsed.name.trim()) {
+        return parsed.name.trim();
+      }
+    } catch {
+      // Ignore invalid JSON string payloads.
+    }
+  }
+  return typeof row.name === "string" ? row.name.trim() : "";
 }
 
-export async function listChatIdsForExport(storage: ChatExportStorage): Promise<string[]> {
-  // A fic's comment threads (chats it owns) are part of the fic, not chats of their own.
-  const rows = await storage.list<Pick<Chat, "id">>("chats", { fields: ["id"], filters: { ownerChatId: null } });
-  return rows.map((chat) => chat.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+function extractPersonaName(row: unknown): string {
+  if (!isRecord(row)) return "";
+  return typeof row.name === "string" ? row.name.trim() : "";
+}
+
+export async function listChatIdsForExport(storage: Pick<StorageGateway, "list">): Promise<string[]> {
+  const rows = await storage.list<{ id?: unknown }>("chats", {
+    fields: ["id"],
+    filters: { ownerChatId: null },
+  });
+  return rows.map((row) => (typeof row?.id === "string" ? row.id.trim() : "")).filter((id) => id.length > 0);
 }
 
 export async function loadChatsForExport(
-  storage: ChatExportStorage,
+  storage: Pick<StorageGateway, "get" | "listChatMessages">,
   chatIds: readonly string[],
   concurrency = 4,
 ): Promise<LoadedChatExport[]> {
-  const ids = Array.from(new Set(chatIds.map((id) => id.trim()).filter(Boolean)));
-  if (ids.length === 0) throw new Error("Choose at least one chat to export.");
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of chatIds) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+  }
 
-  const results = new Array<LoadedChatExport>(ids.length);
+  if (uniqueIds.length === 0) {
+    throw new Error("Choose at least one chat to export.");
+  }
+
+  const characterNameCache = new Map<string, Promise<string>>();
+  const personaNameCache = new Map<string, Promise<string>>();
+
+  const loadCharacterName = (id: string): Promise<string> => {
+    const cached = characterNameCache.get(id);
+    if (cached) return cached;
+    const request = storage
+      .get<unknown>("characters", id)
+      .then(extractCharacterName)
+      .catch(() => "");
+    characterNameCache.set(id, request);
+    return request;
+  };
+
+  const loadPersonaName = (id: string): Promise<string> => {
+    const cached = personaNameCache.get(id);
+    if (cached) return cached;
+    const request = storage
+      .get<unknown>("personas", id)
+      .then(extractPersonaName)
+      .catch(() => "");
+    personaNameCache.set(id, request);
+    return request;
+  };
+
+  const results = new Array<LoadedChatExport>(uniqueIds.length);
+  const workerCount = Math.max(1, Math.min(Math.floor(concurrency) || 1, uniqueIds.length));
   let nextIndex = 0;
-  const workerCount = Math.min(ids.length, Math.max(1, Math.floor(concurrency)));
 
-  const worker = async () => {
-    while (nextIndex < ids.length) {
-      const index = nextIndex;
+  const runWorker = async () => {
+    while (nextIndex < uniqueIds.length) {
+      const currentIndex = nextIndex;
       nextIndex += 1;
-      const chatId = ids[index]!;
-      const [chat, messages] = await Promise.all([
-        storage.get<Chat>("chats", chatId),
-        storage.listChatMessages<Message>(chatId),
-      ]);
-      if (!chat) throw new Error("Chat was not found.");
-      results[index] = { chat, messages, names: await loadExportNames(storage, chat, messages) };
+      const chatId = uniqueIds[currentIndex]!;
+      const chat = await storage.get<Chat>("chats", chatId);
+      if (!chat) {
+        throw new Error("Chat was not found.");
+      }
+      const messages = await storage.listChatMessages<Message>(chatId);
+
+      const neededCharacterIds = Array.from(
+        new Set([
+          ...normalizeChatCharacterIds(chat.characterIds),
+          ...messages
+            .map((message) => (typeof message.characterId === "string" ? message.characterId.trim() : ""))
+            .filter(Boolean),
+        ]),
+      );
+
+      const characters: Record<string, string> = {};
+      for (const characterId of neededCharacterIds) {
+        const name = await loadCharacterName(characterId);
+        if (name) characters[characterId] = name;
+      }
+
+      const personaId = typeof chat.personaId === "string" ? chat.personaId.trim() : "";
+      const userName = personaId ? await loadPersonaName(personaId) : "";
+
+      results[currentIndex] = {
+        chat,
+        messages,
+        names: {
+          characters,
+          ...(userName ? { user: userName } : {}),
+        },
+      };
     }
   };
 
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   return results;
 }

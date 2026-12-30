@@ -1,76 +1,89 @@
 import { Loader2, Trash2 } from "lucide-react";
 
+import { Modal } from "../../../../shared/components/ui/Modal";
 import type { SpriteInfo } from "../../sprites/index";
 import type { SpriteCategory } from "../lib/character-sprites-model";
-import { Modal } from "../../../../shared/components/ui/Modal";
+
+interface CharacterSpriteDeleteDialogProps {
+  deleteSpriteRequest: SpriteInfo | null;
+  deletingSprites: "single" | "all" | null;
+  category: SpriteCategory;
+  visibleSpriteCount: number;
+  displayExpression: (expression: string) => string;
+  onClose: () => void;
+  onDeleteSingle: (expression: string) => void;
+  onDeleteAll: () => void;
+}
 
 export function CharacterSpriteDeleteDialog({
-  sprite,
-  visibleSpriteCount,
-  category,
+  deleteSpriteRequest,
   deletingSprites,
+  category,
+  visibleSpriteCount,
   displayExpression,
   onClose,
-  onDeleteVisible,
   onDeleteSingle,
-}: {
-  sprite: SpriteInfo | null;
-  visibleSpriteCount: number;
-  category: SpriteCategory;
-  deletingSprites: "single" | "all" | null;
-  displayExpression: (stored: string) => string;
-  onClose: () => void;
-  onDeleteVisible: () => void;
-  onDeleteSingle: () => void;
-}) {
-  if (!sprite) return null;
+  onDeleteAll,
+}: CharacterSpriteDeleteDialogProps) {
+  if (!deleteSpriteRequest) return null;
+
+  const isBusy = deletingSprites !== null;
+  const deleteAllLabel = category === "full-body" ? "Delete All Full-Body" : "Delete All Expressions";
 
   return (
     <Modal
       open
       onClose={() => {
-        if (!deletingSprites) onClose();
+        if (!isBusy) onClose();
       }}
       title="Delete Sprite"
       width="max-w-sm"
     >
       <div className="space-y-4">
-        <p className="text-sm leading-relaxed text-[var(--foreground)]">
-          Delete sprite for "{displayExpression(sprite.expression)}"?
+        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
+          Delete sprite for &quot;{displayExpression(deleteSpriteRequest.expression)}&quot;?
         </p>
-        <div className="flex flex-wrap items-center gap-2">
-          {visibleSpriteCount > 1 ? (
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
+          <div>
+            {visibleSpriteCount > 1 && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onDeleteAll}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--destructive)]/40 bg-[var(--destructive)]/10 px-3 py-1.5 text-xs font-medium text-[var(--destructive)] transition-colors hover:bg-[var(--destructive)]/20 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {deletingSprites === "all" ? (
+                  <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 size="0.75rem" aria-hidden="true" />
+                )}
+                <span>{deleteAllLabel}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="ml-auto flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onDeleteVisible}
-              disabled={!!deletingSprites}
-              className="mr-auto inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-xs font-medium text-[var(--destructive)] ring-1 ring-[var(--destructive)]/30 transition-colors hover:bg-[var(--destructive)]/10 disabled:opacity-50 sm:px-3 sm:text-sm"
-            >
-              {deletingSprites === "all" ? (
-                <Loader2 size="0.875rem" className="animate-spin" />
-              ) : (
-                <Trash2 size="0.875rem" />
-              )}
-              Delete All {category === "full-body" ? "Full-Body" : "Expressions"}
-            </button>
-          ) : null}
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            <button
-              type="button"
+              disabled={isBusy}
               onClick={onClose}
-              disabled={!!deletingSprites}
-              className="rounded-lg px-2.5 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-50 sm:px-3 sm:text-sm"
+              className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="button"
-              onClick={onDeleteSingle}
-              disabled={!!deletingSprites}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--destructive)] px-2.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--destructive)]/85 disabled:opacity-50 sm:px-3 sm:text-sm"
+              disabled={isBusy}
+              onClick={() => onDeleteSingle(deleteSpriteRequest.expression)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--destructive)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {deletingSprites === "single" && <Loader2 size="0.875rem" className="animate-spin" />}
-              Delete
+              {deletingSprites === "single" ? (
+                <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 size="0.75rem" aria-hidden="true" />
+              )}
+              <span>Delete</span>
             </button>
           </div>
         </div>

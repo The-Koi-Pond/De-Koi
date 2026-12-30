@@ -1,60 +1,83 @@
 import { create } from "zustand";
 
-// ── Translation config (set from chat metadata) ──
+type TranslationProvider = "ai" | "deeplx" | "deepl" | "google";
+
 interface TranslationConfig {
-  provider: "ai" | "deeplx" | "deepl" | "google";
+  provider: TranslationProvider;
   targetLanguage: string;
   connectionId?: string;
   deeplApiKey?: string;
   deeplxUrl?: string;
 }
 
-// ── Zustand store for translation cache ──
-interface TranslationStore {
-  /** Config for the currently active chat */
-  config: TranslationConfig;
-  setConfig: (config: TranslationConfig) => void;
-  /** messageId -> translated text */
-  translations: Record<string, string>;
-  /** messageId -> currently translating */
-  translating: Record<string, boolean>;
-  setTranslation: (id: string, text: string) => void;
-  removeTranslation: (id: string) => void;
-  setTranslating: (id: string, val: boolean) => void;
-  /** Clear all translations (e.g. on chat switch) */
-  clearAll: () => void;
-  /** Seed translations from message extras (e.g. on chat load) */
-  seedFromMessages: (messages: Array<{ id: string; extra?: string | Record<string, unknown> | null }>) => void;
+interface SeedMessage {
+  id: string;
+  extra?: string | Record<string, unknown> | null;
 }
 
-export const useTranslationStore = create<TranslationStore>((set) => ({
+interface TranslationState {
+  config: TranslationConfig;
+  translations: Record<string, string>;
+  translating: Record<string, boolean>;
+  setConfig: (config: TranslationConfig) => void;
+  setTranslation: (messageId: string, text: string) => void;
+  removeTranslation: (messageId: string) => void;
+  setTranslating: (messageId: string, val: boolean) => void;
+  clearAll: () => void;
+  seedFromMessages: (messages: SeedMessage[]) => void;
+}
+
+export const useTranslationStore = create<TranslationState>()((set) => ({
   config: { provider: "google", targetLanguage: "en" },
-  setConfig: (config) => set({ config }),
   translations: {},
   translating: {},
-  setTranslation: (id, text) => set((s) => ({ translations: { ...s.translations, [id]: text } })),
-  removeTranslation: (id) =>
-    set((s) => {
-      const { [id]: _, ...rest } = s.translations;
+
+  setConfig: (config) => set({ config }),
+
+  setTranslation: (messageId, text) =>
+    set((state) => ({
+      translations: { ...state.translations, [messageId]: text },
+    })),
+
+  removeTranslation: (messageId) =>
+    set((state) => {
+      const { [messageId]: _removed, ...rest } = state.translations;
       return { translations: rest };
     }),
-  setTranslating: (id, val) => set((s) => ({ translating: { ...s.translating, [id]: val } })),
+
+  setTranslating: (messageId, val) =>
+    set((state) => ({
+      translating: { ...state.translating, [messageId]: val },
+    })),
+
   clearAll: () => set({ translations: {}, translating: {} }),
+
   seedFromMessages: (messages) =>
-    set((s) => {
+    set((state) => {
       const seeded: Record<string, string> = {};
       for (const msg of messages) {
         if (!msg.extra) continue;
-        try {
-          const extra = typeof msg.extra === "string" ? JSON.parse(msg.extra) : msg.extra;
-          if (extra.translation && typeof extra.translation === "string") {
-            seeded[msg.id] = extra.translation;
+        let extra: Record<string, unknown> | null = null;
+        if (typeof msg.extra === "string") {
+          try {
+            const parsed: unknown = JSON.parse(msg.extra);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              extra = parsed as Record<string, unknown>;
+            }
+          } catch {
+            continue;
           }
-        } catch {
-          // Skip messages with malformed extra JSON
+        } else if (typeof msg.extra === "object" && !Array.isArray(msg.extra)) {
+          extra = msg.extra;
+        }
+
+        const translation = extra?.translation;
+        if (typeof translation === "string" && translation.length > 0) {
+          seeded[msg.id] = translation;
         }
       }
-      // Merge with existing (in-flight translations win over seeded)
-      return { translations: { ...seeded, ...s.translations } };
+
+      if (Object.keys(seeded).length === 0) return state;
+      return { translations: { ...seeded, ...state.translations } };
     }),
 }));

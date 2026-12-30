@@ -1,39 +1,40 @@
-import type { Message } from "../../../../../engine/contracts/types/chat";
+import type { GenerationPromptSnapshot, MessageExtra } from "../../../../../engine/contracts/types/chat";
 
-type GenerationPromptSnapshot = Message["extra"]["generationPromptSnapshot"];
+function parseExtraRecord(extra: unknown): Record<string, unknown> | null {
+  if (!extra) return null;
+  if (typeof extra === "string") {
+    try {
+      const parsed = JSON.parse(extra) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof extra === "object" && !Array.isArray(extra) ? (extra as Record<string, unknown>) : null;
+}
 
-/**
- * Resolve the prompt snapshot to show for a message, honoring legacy per-swipe
- * history.
- *
- * Newer storage records keep prompt snapshots on `swipes[].extra`; the storage
- * projection materializes the active swipe into the singular
- * `generationPromptSnapshot`. Prefer legacy `generationPromptSnapshotsBySwipe`
- * only when it is still present on older records, then fall back to the singular
- * field. Returns null when neither is present (caller then rebuilds).
- *
- * Imported legacy (v1.6.1-era) prompts live under `extra.cachedPrompt` and are
- * synthesized into `generationPromptSnapshot` at the storage projection boundary
- * ([project_timeline_message] in src-tauri), so this resolver only needs to know
- * about the current snapshot fields.
- */
+function isSnapshotObject(value: unknown): value is GenerationPromptSnapshot {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
 export function resolvePromptSnapshotFromExtra(
-  extra: unknown,
+  extra: MessageExtra | Record<string, unknown> | string | null | undefined,
   activeSwipeIndex?: number | null,
 ): GenerationPromptSnapshot | null {
-  if (!extra || typeof extra !== "object" || Array.isArray(extra)) return null;
-  const record = extra as Record<string, unknown>;
-  const index =
-    typeof activeSwipeIndex === "number" && Number.isFinite(activeSwipeIndex)
-      ? Math.max(0, Math.trunc(activeSwipeIndex))
-      : 0;
+  const record = parseExtraRecord(extra);
+  if (!record) return null;
 
   const bySwipe = record.generationPromptSnapshotsBySwipe;
   if (bySwipe && typeof bySwipe === "object" && !Array.isArray(bySwipe)) {
-    const entry = (bySwipe as Record<string, unknown>)[String(index)];
-    if (entry) return entry as GenerationPromptSnapshot;
+    const rawIndex = typeof activeSwipeIndex === "number" && Number.isFinite(activeSwipeIndex) ? activeSwipeIndex : 0;
+    const clampedIndex = Math.max(0, Math.floor(rawIndex));
+    const swipeSnapshot = (bySwipe as Record<string, unknown>)[String(clampedIndex)];
+    if (isSnapshotObject(swipeSnapshot)) {
+      return swipeSnapshot;
+    }
   }
 
-  const single = record.generationPromptSnapshot;
-  return single ? (single as GenerationPromptSnapshot) : null;
+  return isSnapshotObject(record.generationPromptSnapshot) ? record.generationPromptSnapshot : null;
 }

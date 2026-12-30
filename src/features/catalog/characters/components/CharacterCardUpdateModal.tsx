@@ -1,250 +1,280 @@
-// ──────────────────────────────────────────────
-// Modal: Confirm character_card_update agent result
-// ──────────────────────────────────────────────
-//
-// The Card Evolution Auditor post-processing agent proposes edits to a
-// character card's fields (description, personality, etc.) based on what
-// happened in the roleplay. Unlike the Lorebook Keeper, card edits require
-// the user's explicit approval — this modal shows the old → new diff and
-// asks the user to approve or reject each batch.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, Check, Loader2, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
-import { Loader2, UserCog, Check, X, AlertCircle } from "lucide-react";
+import type { EditableCharacterCardField } from "../../../../engine/contracts/types/agent";
 import { Modal } from "../../../../shared/components/ui/Modal";
 import { useAgentStore } from "../../../../shared/stores/agent.store";
 import { useCharacter, useUpdateCharacter } from "../hooks/use-characters";
 import { approveCardEvolutionReview, rejectCardEvolutionReview } from "../lib/card-evolution-reviews";
-import type { EditableCharacterCardField } from "../../../../engine/contracts/types/agent";
 
-function getCharacterCardFieldValue(data: Record<string, unknown>, field: EditableCharacterCardField): string | null {
-  if (field === "backstory" || field === "appearance") {
-    const extensions = data.extensions;
-    if (!extensions || typeof extensions !== "object") return null;
-    const value = (extensions as Record<string, unknown>)[field];
-    return typeof value === "string" ? value : null;
-  }
-
-  const value = data[field];
-  return typeof value === "string" ? value : null;
+interface CharacterCardUpdateModalProps {
+  open: boolean;
+  onClose: () => void;
 }
 
-function setCharacterCardFieldValue(
+const EXTENSION_FIELDS = new Set<EditableCharacterCardField>(["backstory", "appearance"]);
+
+const FIELD_LABELS: Record<EditableCharacterCardField, string> = {
+  description: "Description",
+  personality: "Personality",
+  scenario: "Scenario",
+  first_mes: "First Message",
+  mes_example: "Example Messages",
+  creator_notes: "Creator Notes",
+  system_prompt: "System Prompt",
+  post_history_instructions: "Post-History Instructions",
+  backstory: "Backstory",
+  appearance: "Appearance",
+};
+
+function parseCharacterData(character: unknown): Record<string, unknown> | null {
+  if (!character || typeof character !== "object") return null;
+  const raw = (character as { data?: unknown }).data;
+  if (typeof raw === "string") {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return null;
+}
+
+function readCardField(data: Record<string, unknown>, field: EditableCharacterCardField): unknown {
+  if (EXTENSION_FIELDS.has(field)) {
+    const ext = data.extensions;
+    if (ext && typeof ext === "object" && !Array.isArray(ext)) {
+      return (ext as Record<string, unknown>)[field];
+    }
+    return undefined;
+  }
+  return data[field];
+}
+
+function writeCardField(
   data: Record<string, unknown>,
   field: EditableCharacterCardField,
   value: string,
 ): Record<string, unknown> {
-  if (field === "backstory" || field === "appearance") {
-    const extensions =
-      data.extensions && typeof data.extensions === "object" ? (data.extensions as Record<string, unknown>) : {};
-
+  if (EXTENSION_FIELDS.has(field)) {
+    const existingExt =
+      data.extensions && typeof data.extensions === "object" && !Array.isArray(data.extensions)
+        ? (data.extensions as Record<string, unknown>)
+        : {};
     return {
       ...data,
       extensions: {
-        ...extensions,
+        ...existingExt,
         [field]: value,
       },
     };
   }
-
   return {
     ...data,
     [field]: value,
   };
 }
 
-function bumpCharacterVersion(value: unknown): string {
-  const raw = typeof value === "string" ? value.trim() : "";
+function bumpCharacterVersion(rawVersion: unknown): string {
+  const raw = typeof rawVersion === "string" ? rawVersion.trim() : "";
   if (!raw) return "1.1";
-  const match = raw.match(/^(.*?)(\d+)(\D*)$/);
+  const match = /^(.*?)(\d+)$/.exec(raw);
   if (!match) return `${raw}.1`;
   const prefix = match[1] ?? "";
-  const numberPart = match[2] ?? "0";
-  const suffix = match[3] ?? "";
-  const next = String(Number(numberPart) + 1).padStart(numberPart.length, "0");
-  return `${prefix}${next}${suffix}`;
+  const digits = match[2] ?? "0";
+  const nextNumber = String(Number.parseInt(digits, 10) + 1).padStart(digits.length, "0");
+  return `${prefix}${nextNumber}`;
 }
 
-interface Props {
-  open: boolean;
-  onClose: () => void;
-}
-
-export function CharacterCardUpdateModal({ open, onClose }: Props) {
-  const pending = useAgentStore((s) => s.pendingCardUpdates);
-  const dismissPendingCardUpdate = useAgentStore((s) => s.dismissPendingCardUpdate);
+export function CharacterCardUpdateModal({ open, onClose }: CharacterCardUpdateModalProps) {
+  const pending = useAgentStore((state) => state.pendingCardUpdates);
+  const dismissPendingCardUpdate = useAgentStore((state) => state.dismissPendingCardUpdate);
 
   const entry = pending[0] ?? null;
+  const entryId = entry?.id ?? null;
+
   const { data: character } = useCharacter(entry?.characterId ?? null);
   const updateCharacter = useUpdateCharacter();
-  const [error, setError] = useState<string | null>(null);
+
   const [deciding, setDeciding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  // Character rows come back from /characters with `data` serialized as a JSON
-  // string, so parse it once here and reuse below.
-  const parsedData = useMemo((): Record<string, unknown> => {
-    const raw = (character as { data?: unknown } | undefined)?.data;
-    if (typeof raw === "string") {
-      try {
-        return JSON.parse(raw) as Record<string, unknown>;
-      } catch {
-        return {};
-      }
-    }
-    return (raw as Record<string, unknown>) ?? {};
-  }, [character]);
+  useEffect(() => {
+    setError(null);
+  }, [entryId]);
 
-  // Only show updates whose oldText is still present in the current field —
-  // stale suggestions (field already changed since the agent ran) are dropped.
-  // We use substring match, not equality, because oldText is a sentence-level
-  // slice of a field that often contains multiple paragraphs.
-  const applicableUpdates = useMemo(() => {
-    if (!entry || !character) return [];
-    return entry.updates.filter((u) => {
-      const current = getCharacterCardFieldValue(parsedData, u.field);
-      return typeof current === "string" && u.oldText.length > 0 && current.includes(u.oldText);
-    });
-  }, [entry, character, parsedData]);
+  const parsedData = useMemo(() => parseCharacterData(character), [character]);
+
+  const applicableItems = useMemo(() => {
+    if (!entry || !parsedData) return [];
+    return entry.updates
+      .map((update, index) => ({ update, index }))
+      .filter(({ update }) => {
+        if (update.oldText.length === 0) return false;
+        const current = readCardField(parsedData, update.field);
+        return typeof current === "string" && current.includes(update.oldText);
+      });
+  }, [entry, parsedData]);
+
+  const applicableIndexSet = useMemo(() => new Set(applicableItems.map((item) => item.index)), [applicableItems]);
 
   if (!entry) return null;
 
   const advance = () => {
+    const shouldClose = pending.length <= 1;
     dismissPendingCardUpdate(entry.id);
     setError(null);
-    // If another pending update is queued, keep the modal open so the user
-    // can triage them in sequence; otherwise close.
-    if (pending.length <= 1) {
+    if (shouldClose) {
       onClose();
     }
   };
 
-  // Resolves with the positions (in `entry.updates`) of the edits written; stale ones are left out.
   const applyToCard = async (): Promise<number[]> => {
-    // Apply each edit as a targeted substring replace inside the field's current
-    // value, NOT by overwriting the field with newText (which would erase
-    // everything around the edited sentence).
-    // Each edit must still find its text after the ones before it; two edits to the same passage
-    // would otherwise drop one silently while the batch is recorded as applied.
+    if (!parsedData) {
+      throw new Error("Character card data is not available.");
+    }
+
     let nextData: Record<string, unknown> = { ...parsedData };
-    for (const u of applicableUpdates) {
-      const base = getCharacterCardFieldValue(nextData, u.field);
-      if (typeof base !== "string" || !base.includes(u.oldText)) {
+    for (const { update } of applicableItems) {
+      const current = readCardField(nextData, update.field);
+      if (typeof current !== "string" || !current.includes(update.oldText)) {
         throw new Error(
-          `Two of these edits change the same ${u.field} text, so they can't all be applied. Reject them.`,
+          `Two of these edits change the same ${update.field} text, so they can't all be applied. Reject them.`,
         );
       }
-      nextData = setCharacterCardFieldValue(nextData, u.field, base.replace(u.oldText, u.newText));
+      nextData = writeCardField(nextData, update.field, current.replace(update.oldText, update.newText));
     }
-    nextData.character_version = bumpCharacterVersion(nextData.character_version);
+
+    nextData = {
+      ...nextData,
+      character_version: bumpCharacterVersion(nextData.character_version),
+    };
+
     await updateCharacter.mutateAsync({
       id: entry.characterId,
       data: nextData,
       versionSource: "agent",
       versionReason: `${entry.agentName} card update`,
     });
-    return entry.updates.flatMap((update, position) => (applicableUpdates.includes(update) ? [position] : []));
+
+    return applicableItems.map((item) => item.index);
   };
 
-  // Proposals stored on a recovered run are decided there atomically: if another tab decided them first
-  // this one just moves on, and if the decision can't be saved they stay here with the error.
   const handleApprove = async () => {
-    if (!character || applicableUpdates.length === 0 || deciding) return;
+    if (!character || !parsedData || applicableItems.length === 0 || deciding) return;
     setDeciding(true);
     setError(null);
+
     try {
-      if ((await approveCardEvolutionReview(entry, applyToCard)) === "already-reviewed") {
+      const outcome = await approveCardEvolutionReview(entry, applyToCard);
+      if (outcome === "already-reviewed") {
         toast(`${entry.characterName}'s card update was already reviewed.`);
       }
       advance();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to apply character updates");
+      setError(err instanceof Error && err.message.trim() ? err.message : "Failed to apply the card update.");
     } finally {
       setDeciding(false);
     }
   };
 
-  // Rejecting (or closing the dialog) settles stored proposals too, so they are not offered again.
   const closeAndAdvance = async () => {
     if (deciding) return;
     setDeciding(true);
     setError(null);
+
     try {
-      if ((await rejectCardEvolutionReview(entry)) === "already-reviewed") {
+      const outcome = await rejectCardEvolutionReview(entry);
+      if (outcome === "already-reviewed") {
         toast(`${entry.characterName}'s card update was already reviewed.`);
       }
       advance();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save the rejection.");
+      setError(err instanceof Error && err.message.trim() ? err.message : "Failed to save the rejection.");
     } finally {
       setDeciding(false);
     }
   };
 
-  const handleReject = () => void closeAndAdvance();
-
-  const queueNote = pending.length > 1 ? ` (${pending.length - 1} more queued)` : "";
-
   return (
     <Modal open={open} onClose={() => void closeAndAdvance()} title="Review Character Card Updates" width="max-w-2xl">
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-gradient-to-br from-violet-400 to-fuchsia-500 shadow-lg shadow-violet-400/20">
-            <UserCog size="1.375rem" className="text-white" />
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1 rounded-xl border border-[var(--border)] bg-[var(--secondary)]/50 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Sparkles size="0.9375rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
+              <h3 className="truncate text-sm font-semibold text-[var(--foreground)]">{entry.characterName}</h3>
+            </div>
+            {pending.length > 1 && (
+              <span className="shrink-0 rounded-full bg-[var(--secondary)] px-2 py-0.5 text-[0.625rem] font-medium text-[var(--muted-foreground)]">
+                ({pending.length - 1} more queued)
+              </span>
+            )}
           </div>
-          <div className="flex-1">
-            <p className="text-sm font-medium">
-              {(typeof parsedData.name === "string" && parsedData.name) || entry.characterName}
-            </p>
-            <p className="text-xs text-[var(--muted-foreground)]">
-              {entry.agentName} proposed {entry.updates.length} {entry.updates.length === 1 ? "change" : "changes"}
-              {queueNote}
-            </p>
-          </div>
+          <p className="text-xs text-[var(--muted-foreground)]">
+            Proposed by <span className="font-medium text-[var(--foreground)]">{entry.agentName}</span>
+          </p>
         </div>
 
-        {applicableUpdates.length === 0 && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--secondary)] p-2.5 text-xs text-[var(--muted-foreground)]">
-            <AlertCircle size="0.75rem" className="shrink-0" />
-            None of these proposals still match the current card — the field was probably already edited. Reject to
-            dismiss.
+        {parsedData && applicableItems.length === 0 && (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-400"
+          >
+            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>
+              None of these proposed edits match the current character card text anymore. Reject them to clear this
+              review.
+            </span>
           </div>
         )}
 
-        <div className="flex max-h-[60vh] flex-col gap-3 overflow-y-auto">
-          {entry.updates.map((u, idx) => {
-            const stale = !applicableUpdates.includes(u);
+        <div className="flex max-h-96 flex-col gap-3 overflow-y-auto pr-0.5">
+          {entry.updates.map((update, index) => {
+            const isStale = parsedData !== null && !applicableIndexSet.has(index);
             return (
               <div
-                key={idx}
-                className={`flex flex-col gap-2 rounded-lg bg-[var(--secondary)] p-3 ring-1 ring-[var(--border)] ${
-                  stale ? "opacity-50" : ""
+                key={`${entry.id}-${update.field}-${index}`}
+                className={`flex flex-col gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 ${
+                  isStale ? "opacity-65" : ""
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
-                    {u.field}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--foreground)]">
+                    {FIELD_LABELS[update.field] ?? update.field}
                   </span>
-                  {stale && (
-                    <span className="rounded-full bg-[var(--destructive)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--destructive)]">
+                  {isStale && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[0.625rem] font-medium uppercase tracking-wide text-amber-400">
                       stale
                     </span>
                   )}
                 </div>
-                {u.reason && <p className="text-xs italic text-[var(--muted-foreground)]">{u.reason}</p>}
-                <div className="flex flex-col gap-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
-                    Before
-                  </span>
-                  <p className="whitespace-pre-wrap rounded-md bg-[var(--destructive)]/5 p-2 text-xs leading-relaxed text-[var(--foreground)]">
-                    {u.oldText}
-                  </p>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
-                    After
-                  </span>
-                  <p className="whitespace-pre-wrap rounded-md bg-emerald-500/5 p-2 text-xs leading-relaxed text-[var(--foreground)]">
-                    {u.newText}
-                  </p>
+
+                {update.reason && (
+                  <p className="text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">{update.reason}</p>
+                )}
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1 rounded-lg border border-red-500/25 bg-red-500/5 p-2.5">
+                    <span className="text-[0.625rem] font-semibold uppercase tracking-wide text-red-400">Before</span>
+                    <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--muted-foreground)]">
+                      {update.oldText}
+                    </p>
+                  </div>
+                  <div className="flex flex-col gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-2.5">
+                    <span className="text-[0.625rem] font-semibold uppercase tracking-wide text-emerald-400">
+                      After
+                    </span>
+                    <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--foreground)]">
+                      {update.newText}
+                    </p>
+                  </div>
                 </div>
               </div>
             );
@@ -252,30 +282,38 @@ export function CharacterCardUpdateModal({ open, onClose }: Props) {
         </div>
 
         {error && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--destructive)]/10 p-2.5 text-xs text-[var(--destructive)]">
-            <AlertCircle size="0.75rem" className="shrink-0" />
-            {error}
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400"
+          >
+            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
           </div>
         )}
 
-        <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] pt-3">
           <button
             type="button"
-            onClick={handleReject}
             disabled={deciding}
-            className="flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
+            onClick={() => void closeAndAdvance()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <X size="0.75rem" />
-            Reject
+            <X size="0.8125rem" aria-hidden="true" />
+            <span>Reject</span>
           </button>
+
           <button
             type="button"
+            disabled={deciding || applicableItems.length === 0}
             onClick={() => void handleApprove()}
-            disabled={deciding || applicableUpdates.length === 0}
-            className="flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-all hover:opacity-90 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {deciding ? <Loader2 size="0.75rem" className="animate-spin" /> : <Check size="0.75rem" />}
-            Approve {applicableUpdates.length > 0 ? `(${applicableUpdates.length})` : ""}
+            {deciding ? (
+              <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Check size="0.8125rem" aria-hidden="true" />
+            )}
+            <span>{applicableItems.length > 0 ? `Approve (${applicableItems.length})` : "Approve"}</span>
           </button>
         </div>
       </div>

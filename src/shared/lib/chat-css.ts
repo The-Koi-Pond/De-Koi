@@ -1,129 +1,25 @@
-// ──────────────────────────────────────────────
-// Chat CSS — sanitization and scoping utilities
-// ──────────────────────────────────────────────
-
 export type ChatModeFilter = "roleplay" | "conversation";
 
-// `game` stays recognized so imported cards that still target it never leak those rules into other modes.
-const CHAT_MODE_RE = /@chat-mode\s+(roleplay|conversation|game)\s*\{/gi;
-
-function findCssBlockEnd(css: string, bodyStart: number): { end: number; closed: boolean } {
-  let depth = 1;
-  let i = bodyStart;
-  let quote: string | null = null;
-  let escaped = false;
-  let inComment = false;
-
-  while (i < css.length && depth > 0) {
-    const ch = css[i]!;
-    const next = css[i + 1];
-    if (inComment) {
-      if (ch === "*" && next === "/") {
-        inComment = false;
-        i += 2;
-      } else {
-        i++;
-      }
-      continue;
-    }
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          i += 2;
-          continue;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inComment = true;
-      i += 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      i++;
-      continue;
-    }
-    if (ch === "{") depth++;
-    else if (ch === "}") depth--;
-    i++;
-  }
-
-  return { end: i, closed: depth === 0 };
+export interface ParsedCssRule {
+  selector: string;
+  body: string;
 }
 
-/**
- * Filter CSS by `@chat-mode <mode> { ... }` blocks.
- *
- * - `@chat-mode conversation { ... }` → included only in conversation mode
- * - `@chat-mode roleplay { ... }` → included only in roleplay mode
- * - `@chat-mode game { ... }` → never included (Game mode was removed; imported cards may still carry it)
- * - CSS outside any `@chat-mode` block → included in ALL modes
- *
- * Card creators use this to target styles to specific surfaces while
- * keeping a shared base that applies everywhere.
- */
-export function filterCssByMode(css: string, chatMode: ChatModeFilter): string {
-  const chunks: string[] = [];
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-  CHAT_MODE_RE.lastIndex = 0;
+const SAFE_DATA_URI_RE = /^data:(?:image\/|font\/|application\/(?:font|x-font))/i;
+const SAFE_FONT_DATA_URI_RE = /^data:(?:font\/|application\/(?:font|x-font))/i;
+const TYPING_INDICATOR_RE = /\.mari-typing|data-typing-name/i;
+const KEYWORD_ESCAPE_CHAR_RE = /^[-A-Za-z@]$/;
+const IDENT_CHAR_RE = /[A-Za-z0-9_-]/;
+const HEX_DIGIT_RE = /[0-9a-fA-F]/;
+const CONTENT_MAX_LEN = 200;
 
-  while ((match = CHAT_MODE_RE.exec(css)) !== null) {
-    // Emit any CSS between the last block and this one (unscoped = all modes)
-    if (match.index > cursor) {
-      chunks.push(css.slice(cursor, match.index));
-    }
-
-    const targetMode = match[1].toLowerCase();
-    const bodyStart = match.index + match[0].length;
-
-    const block = findCssBlockEnd(css, bodyStart);
-    const body = css.slice(bodyStart, block.closed ? block.end - 1 : block.end);
-    cursor = block.end;
-    CHAT_MODE_RE.lastIndex = block.end;
-
-    if (targetMode === chatMode) {
-      chunks.push(body);
-    }
-  }
-
-  // Trailing CSS after the last @chat-mode block (unscoped = all modes)
-  if (cursor < css.length) {
-    chunks.push(css.slice(cursor));
-  }
-
-  return chunks.join("\n");
-}
-
-/**
- * Heuristic: does this card CSS reference the typing-indicator hooks?
- * Used to decide whether a character's typing row should render on its own
- * (so its `.mari-typing-*` / `data-typing-name` rules apply in isolation) rather
- * than being folded into the combined "A, B are typing…" row. Callers should pass
- * the CSS already filtered to the active surface via `filterCssByMode`.
- *
- * Comments are stripped first so an explanatory note that merely mentions
- * `.mari-typing` or `data-typing-name` can't be mistaken for a real selector and
- * trigger a spurious per-character row.
- */
-export function cssTargetsTypingIndicator(css: string): boolean {
-  return /\.mari-typing|data-typing-name/i.test(stripQuotedStrings(stripComments(css)));
-}
-
-/** Theme tokens that card CSS must never override. */
-const THEME_TOKEN_BLOCKLIST = [
+const BLOCKED_THEME_TOKENS = new Set([
   "--background",
   "--foreground",
   "--card",
   "--card-foreground",
+  "--popover",
+  "--popover-foreground",
   "--primary",
   "--primary-foreground",
   "--secondary",
@@ -137,8 +33,7 @@ const THEME_TOKEN_BLOCKLIST = [
   "--border",
   "--input",
   "--ring",
-  "--radius",
-  "--sidebar-background",
+  "--sidebar",
   "--sidebar-foreground",
   "--sidebar-primary",
   "--sidebar-primary-foreground",
@@ -149,361 +44,480 @@ const THEME_TOKEN_BLOCKLIST = [
   "--color-background",
   "--color-foreground",
   "--color-card",
+  "--color-card-foreground",
+  "--color-popover",
+  "--color-popover-foreground",
   "--color-primary",
+  "--color-primary-foreground",
   "--color-secondary",
+  "--color-secondary-foreground",
   "--color-muted",
+  "--color-muted-foreground",
   "--color-accent",
+  "--color-accent-foreground",
   "--color-destructive",
+  "--color-destructive-foreground",
   "--color-border",
   "--color-input",
   "--color-ring",
-];
+  "--color-sidebar",
+  "--color-sidebar-foreground",
+  "--color-sidebar-primary",
+  "--color-sidebar-primary-foreground",
+  "--color-sidebar-accent",
+  "--color-sidebar-accent-foreground",
+  "--color-sidebar-border",
+  "--color-sidebar-ring",
+]);
 
-/** Strip CSS comments outside string literals (respecting CSS newline bad-string termination). */
-export function stripCssComments(css: string): string {
-  let out = "";
-  let i = 0;
-  let quote: string | null = null;
-  let escaped = false;
+const ANIMATION_KEYWORDS = new Set([
+  "none",
+  "normal",
+  "reverse",
+  "alternate",
+  "alternate-reverse",
+  "forwards",
+  "backwards",
+  "both",
+  "running",
+  "paused",
+  "infinite",
+  "ease",
+  "ease-in",
+  "ease-out",
+  "ease-in-out",
+  "linear",
+  "step-start",
+  "step-end",
+  "inherit",
+  "initial",
+  "unset",
+  "revert",
+  "revert-layer",
+]);
 
-  while (i < css.length) {
-    const ch = css[i]!;
-    const next = css[i + 1];
-    if (quote) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          out += next;
-          i += 2;
-          continue;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      const close = css.indexOf("*/", i + 2);
-      if (close === -1) break;
-      i = close + 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    }
-    out += ch;
-    i++;
-  }
+const CONTENT_KEYWORDS = new Set(["none", "normal", "open-quote", "close-quote", "no-open-quote", "no-close-quote"]);
 
-  return out;
+const URL_FUNC_NAMES = ["-webkit-image-set(", "image-set(", "url(", "src("] as const;
+
+function isNewline(ch: string): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\f";
 }
-
-function stripComments(css: string): string {
-  return stripCssComments(css);
-}
-
-/** Replace quoted CSS strings with empty quotes so heuristic scanners ignore decorative text. */
-function stripQuotedStrings(css: string): string {
-  return css.replace(
-    /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'/g,
-    (match) => match[0]! + match[0]!,
-  );
-}
-
-function sanitizeContentText(text: string): string {
-  const stripped = text.replace(/[<>]/g, "");
-  return stripped.length > 200 ? stripped.slice(0, 200) : stripped;
-}
-
-function sanitizeContentQuotedSegments(value: string): string {
-  return value.replace(/(['"])((?:\\.|(?!\1)[\s\S])*)\1/g, (_match, quote: string, text: string) => {
-    return `${quote}${sanitizeContentText(text)}${quote}`;
-  });
-}
-
-const CONTENT_TOKEN_RE =
-  /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:counter|counters|attr)\s*\([^)]*\)|open-quote|close-quote|no-open-quote|no-close-quote|none|normal)\s*/gi;
-
-function isAllowedContentExpression(value: string): boolean {
-  return value.replace(CONTENT_TOKEN_RE, "").trim().length === 0;
-}
-
-function matchContentPropertyColon(css: string, index: number): number | null {
-  if (css.slice(index, index + "content".length).toLowerCase() !== "content") return null;
-  if (index > 0 && /[-_A-Za-z0-9]/.test(css[index - 1]!)) return null;
-  let cursor = index + "content".length;
-  while (cursor < css.length && /\s/.test(css[cursor]!)) cursor++;
-  return css[cursor] === ":" ? cursor : null;
-}
-
-function findDeclarationEnd(css: string, valueStart: number): { valueEnd: number; terminator: string } {
-  let quote: string | null = null;
-  let escaped = false;
-  for (let cursor = valueStart; cursor < css.length; cursor++) {
-    const ch = css[cursor]!;
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && css[cursor + 1] === "\n") cursor++;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === ";" || ch === "}") return { valueEnd: cursor, terminator: ch };
-  }
-  return { valueEnd: css.length, terminator: "" };
-}
-
-function sanitizeContentDeclarationValue(value: string, terminator: string): string {
-  const normalized = value.trim();
-  // Allow empty string content (pseudo-element clearing)
-  if (/^(['"])\s*\1$/.test(normalized)) {
-    return `content: ${normalized}${terminator}`;
-  }
-  // Allow quoted text with sanitization
-  const quoted = normalized.match(/^(['"])(.*)\1$/);
-  if (quoted) {
-    return `content: "${sanitizeContentText(quoted[2])}"${terminator}`;
-  }
-  // Allow CSS functions like counter(), attr(), etc.
-  if (isAllowedContentExpression(normalized)) {
-    return `content: ${sanitizeContentQuotedSegments(normalized)}${terminator}`;
-  }
-  return `content: ''${terminator}`;
-}
-
-function sanitizeContentDeclarations(css: string): string {
-  let result = "";
-  let lastAppend = 0;
-  let cursor = 0;
-  let quote: string | null = null;
-  let escaped = false;
-
-  while (cursor < css.length) {
-    const ch = css[cursor]!;
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && css[cursor + 1] === "\n") {
-          cursor += 2;
-          continue;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      cursor++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      cursor++;
-      continue;
-    }
-
-    const colonIndex = matchContentPropertyColon(css, cursor);
-    if (colonIndex !== null) {
-      const valueStart = colonIndex + 1;
-      const { valueEnd, terminator } = findDeclarationEnd(css, valueStart);
-      result += css.slice(lastAppend, cursor);
-      result += sanitizeContentDeclarationValue(css.slice(valueStart, valueEnd), terminator);
-      cursor = valueEnd + (terminator ? 1 : 0);
-      lastAppend = cursor;
-      continue;
-    }
-    cursor++;
-  }
-
-  return result + css.slice(lastAppend);
-}
-
-/** Decode CSS escape sequences (`\XX` hex, `\c` literal) to the characters a browser parses. */
-function decodeCssEscapes(input: string): string {
-  return input.replace(
-    /\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g,
-    (_m, hex: string | undefined, ch: string | undefined) => {
-      if (hex) {
-        const cp = parseInt(hex, 16);
-        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
-      }
-      return ch ?? "";
-    },
-  );
-}
-
-// Match a single-line (or backslash-continued) quoted string (group 1) OR a single CSS escape
-// sequence. Per CSS Syntax Level 3 §4.3.5, an unescaped newline ends an unclosed string
-// (<bad-string-token>), so the string branch never swallows subsequent lines containing escapes.
-const STRING_OR_ESCAPE =
-  /("(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*')|\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|[\s\S])/g;
 
 function isIdentChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[-_A-Za-z0-9]/.test(ch);
-}
-
-function findMatchingParenEnd(css: string, start: number): number {
-  let depth = 1;
-  let i = start;
-  let quote: string | null = null;
-  let escaped = false;
-
-  while (i < css.length && depth > 0) {
-    const ch = css[i]!;
-    const next = css[i + 1];
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          i += 2;
-          continue;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "(") {
-      depth++;
-    } else if (ch === ")") {
-      depth--;
-      if (depth === 0) return i;
-    }
-    i++;
-  }
-  return css.length;
+  return ch !== undefined && IDENT_CHAR_RE.test(ch);
 }
 
 /**
- * Strip `@import` / `@namespace` statements outside strings, even when whitespace is omitted
- * (`@import"..."`) or the statement ends at EOF without a trailing semicolon.
+ * Advances through a CSS string starting at the opening quote `css[start]`.
+ * Respects CSS Syntax Level 3 rules: backslash escapes (including escaped newlines)
+ * continue the string, whereas an unescaped newline produces a bad-string token
+ * and terminates the string immediately.
  */
-export function stripCssAtRuleStatements(css: string, ruleNames: readonly string[]): string {
-  const loweredNames = ruleNames.map((name) => name.toLowerCase());
-  let out = "";
-  let i = 0;
-  let quote: string | null = null;
-  let escaped = false;
-
+function scanCssString(
+  css: string,
+  start: number,
+): { end: number; closed: boolean; badString: boolean; rawInner: string } {
+  const quote = css[start]!;
+  let i = start + 1;
   while (i < css.length) {
     const ch = css[i]!;
-    const next = css[i + 1];
-    if (quote) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          out += next;
+    if (ch === "\\") {
+      if (i + 1 < css.length) {
+        if (css[i + 1] === "\r" && css[i + 2] === "\n") {
+          i += 3;
+        } else {
           i += 2;
-          continue;
         }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
+        continue;
       }
-      i++;
+      i += 1;
+      break;
+    }
+    if (isNewline(ch)) {
+      return { end: i, closed: false, badString: true, rawInner: css.slice(start + 1, i) };
+    }
+    if (ch === quote) {
+      return { end: i + 1, closed: true, badString: false, rawInner: css.slice(start + 1, i) };
+    }
+    i += 1;
+  }
+  return { end: i, closed: false, badString: false, rawInner: css.slice(start + 1, i) };
+}
+
+function scanCssCommentEnd(css: string, start: number): number {
+  const closeIdx = css.indexOf("*/", start + 2);
+  return closeIdx === -1 ? css.length : closeIdx + 2;
+}
+
+function scanBalancedBlock(css: string, openBraceIdx: number): { end: number; closed: boolean } {
+  let depth = 1;
+  let i = openBraceIdx + 1;
+  while (i < css.length && depth > 0) {
+    const ch = css[i]!;
+    if (ch === "/" && css[i + 1] === "*") {
+      i = scanCssCommentEnd(css, i);
       continue;
     }
     if (ch === '"' || ch === "'") {
-      quote = ch;
-      out += ch;
-      i++;
+      i = scanCssString(css, i).end;
       continue;
     }
-    if (ch === "@") {
-      const matchedName = loweredNames.find((name) => {
-        const end = i + 1 + name.length;
-        return css.slice(i + 1, end).toLowerCase() === name && !isIdentChar(css[end]);
-      });
-      if (matchedName) {
-        i += 1 + matchedName.length;
-        let innerQuote: string | null = null;
-        let innerEscaped = false;
-        let parenDepth = 0;
-        while (i < css.length) {
-          const cur = css[i]!;
-          const curNext = css[i + 1];
-          if (innerQuote) {
-            if (innerEscaped) {
-              innerEscaped = false;
-              if (cur === "\r" && curNext === "\n") {
-                i += 2;
-                continue;
-              }
-            } else if (cur === "\\") {
-              innerEscaped = true;
-            } else if (cur === innerQuote || cur === "\n" || cur === "\r" || cur === "\f") {
-              innerQuote = null;
-            }
-            i++;
-            continue;
-          }
-          if (cur === '"' || cur === "'") {
-            innerQuote = cur;
-            i++;
-            continue;
-          }
-          if (cur === "(") {
-            parenDepth++;
-            i++;
-            continue;
-          }
-          if (cur === ")" && parenDepth > 0) {
-            parenDepth--;
-            i++;
-            continue;
-          }
-          if (parenDepth === 0 && cur === ";") {
-            i++;
-            break;
-          }
-          if (parenDepth === 0 && cur === "{") {
-            break;
-          }
-          i++;
+    if (ch === "\\") {
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { end: i + 1, closed: true };
+      }
+    }
+    i += 1;
+  }
+  return { end: i, closed: false };
+}
+
+function scanBalancedParens(css: string, openParenIdx: number): { end: number; closed: boolean } {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  while (i < css.length && depth > 0) {
+    const ch = css[i]!;
+    if (ch === "/" && css[i + 1] === "*") {
+      i = scanCssCommentEnd(css, i);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = scanCssString(css, i).end;
+      continue;
+    }
+    if (ch === "\\") {
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return { end: i + 1, closed: true };
+      }
+    }
+    i += 1;
+  }
+  return { end: i, closed: false };
+}
+
+function decodeCssEscapes(raw: string): string {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= raw.length) {
+      break;
+    }
+    const next = raw[i + 1]!;
+    if (next === "\r" && raw[i + 2] === "\n") {
+      i += 3;
+      continue;
+    }
+    if (isNewline(next)) {
+      i += 2;
+      continue;
+    }
+    if (HEX_DIGIT_RE.test(next)) {
+      let hexEnd = i + 1;
+      while (hexEnd < raw.length && hexEnd < i + 7 && HEX_DIGIT_RE.test(raw[hexEnd]!)) {
+        hexEnd += 1;
+      }
+      const hex = raw.slice(i + 1, hexEnd);
+      let afterWs = hexEnd;
+      if (afterWs < raw.length) {
+        if (raw[afterWs] === "\r" && raw[afterWs + 1] === "\n") {
+          afterWs += 2;
+        } else if (raw[afterWs] === " " || raw[afterWs] === "\t" || isNewline(raw[afterWs]!)) {
+          afterWs += 1;
         }
+      }
+      const codePoint = Number.parseInt(hex, 16);
+      out += codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "\uFFFD";
+      i = afterWs;
+      continue;
+    }
+    out += next;
+    i += 2;
+  }
+  return out;
+}
+
+function stripQuotedStrings(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(css, i);
+      i = str.end;
+      continue;
+    }
+    if (ch === "\\") {
+      out += css.slice(i, i + 2);
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function stripCssComments(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      i = scanCssCommentEnd(css, i);
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function canonicalizeKeywordEscapes(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = scanCssCommentEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < css.length) {
+      const next = css[i + 1]!;
+      if (HEX_DIGIT_RE.test(next)) {
+        let hexEnd = i + 1;
+        while (hexEnd < css.length && hexEnd < i + 7 && HEX_DIGIT_RE.test(css[hexEnd]!)) {
+          hexEnd += 1;
+        }
+        const hex = css.slice(i + 1, hexEnd);
+        let afterWs = hexEnd;
+        if (afterWs < css.length) {
+          if (css[afterWs] === "\r" && css[afterWs + 1] === "\n") {
+            afterWs += 2;
+          } else if (css[afterWs] === " " || css[afterWs] === "\t" || isNewline(css[afterWs]!)) {
+            afterWs += 1;
+          }
+        }
+        const codePoint = Number.parseInt(hex, 16);
+        const decoded = codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "";
+        if (decoded && KEYWORD_ESCAPE_CHAR_RE.test(decoded)) {
+          out += decoded;
+        } else {
+          out += css.slice(i, afterWs);
+        }
+        i = afterWs;
+        continue;
+      }
+      if (!isNewline(next)) {
+        if (KEYWORD_ESCAPE_CHAR_RE.test(next)) {
+          out += next;
+        } else {
+          out += css.slice(i, i + 2);
+        }
+        i += 2;
         continue;
       }
     }
     out += ch;
-    i++;
+    i += 1;
   }
-
   return out;
 }
 
-function unquoteCssUri(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
-    return decodeCssEscapes(trimmed.slice(1, -1)).trim();
+export function stripCssAtRuleStatements(css: string, ruleNames: readonly string[]): string {
+  const normalizedNames = ruleNames.map((n) => n.replace(/^@/, "").toLowerCase()).filter(Boolean);
+  if (normalizedNames.length === 0) return css;
+
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = scanCssCommentEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "\\") {
+      out += css.slice(i, i + 2);
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "@") {
+      let matchedName: string | null = null;
+      for (const name of normalizedNames) {
+        const candidate = css.slice(i + 1, i + 1 + name.length).toLowerCase();
+        const after = css[i + 1 + name.length];
+        if (candidate === name && !isIdentChar(after)) {
+          matchedName = name;
+          break;
+        }
+      }
+      if (matchedName) {
+        let j = i + 1 + matchedName.length;
+        let parenDepth = 0;
+        while (j < css.length) {
+          const cur = css[j]!;
+          if (cur === '"' || cur === "'") {
+            j = scanCssString(css, j).end;
+            continue;
+          }
+          if (cur === "/" && css[j + 1] === "*") {
+            j = scanCssCommentEnd(css, j);
+            continue;
+          }
+          if (cur === "\\") {
+            j += j + 1 < css.length ? 2 : 1;
+            continue;
+          }
+          if (cur === "(") {
+            parenDepth += 1;
+          } else if (cur === ")" && parenDepth > 0) {
+            parenDepth -= 1;
+          } else if (parenDepth === 0) {
+            if (cur === ";") {
+              j += 1;
+              break;
+            }
+            if (cur === "{") {
+              j = scanBalancedBlock(css, j).end;
+              break;
+            }
+          }
+          j += 1;
+        }
+        i = j;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
   }
-  return decodeCssEscapes(trimmed).trim();
+  return out;
 }
 
-/**
- * Neutralize `url(...)`, `src(...)`, `image-set(...)`, and `-webkit-image-set(...)` references
- * whose URI fails `isAllowedUri`. Operates with quote- and parenthesis-aware scanning.
- */
+function matchUrlFunctionAt(css: string, index: number): (typeof URL_FUNC_NAMES)[number] | null {
+  if (index > 0 && isIdentChar(css[index - 1])) {
+    return null;
+  }
+  const rest = css.slice(index, index + 18).toLowerCase();
+  for (const fn of URL_FUNC_NAMES) {
+    if (rest.startsWith(fn)) {
+      return fn;
+    }
+  }
+  return null;
+}
+
+function extractUrlFunctionUri(rawArg: string): { uri: string; malformed: boolean } {
+  const trimmed = rawArg.trim();
+  if (!trimmed) {
+    return { uri: "", malformed: false };
+  }
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const str = scanCssString(trimmed, 0);
+    if (str.badString || !str.closed) {
+      return { uri: "", malformed: true };
+    }
+    return { uri: decodeCssEscapes(str.rawInner).trim(), malformed: false };
+  }
+  return { uri: decodeCssEscapes(trimmed).trim(), malformed: false };
+}
+
+function sanitizeImageSetBody(
+  body: string,
+  isAllowedUri: (uri: string) => boolean,
+  blockedUrlReplacement: string,
+): string {
+  let out = "";
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i]!;
+    if (ch === "/" && body[i + 1] === "*") {
+      const end = scanCssCommentEnd(body, i);
+      out += body.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(body, i);
+      if (!str.closed || str.badString) {
+        out += '"about:invalid"';
+      } else {
+        const decoded = decodeCssEscapes(str.rawInner).trim();
+        out += isAllowedUri(decoded) ? body.slice(i, str.end) : '"about:invalid"';
+      }
+      i = str.end;
+      continue;
+    }
+    const fn = matchUrlFunctionAt(body, i);
+    if (fn) {
+      const openParenIdx = i + fn.length - 1;
+      const paren = scanBalancedParens(body, openParenIdx);
+      const rawCall = body.slice(i, paren.end);
+      const inner = body.slice(openParenIdx + 1, paren.closed ? paren.end - 1 : paren.end);
+      if (fn === "url(" || fn === "src(") {
+        const { uri, malformed } = extractUrlFunctionUri(inner);
+        out += !malformed && paren.closed && isAllowedUri(uri) ? rawCall : blockedUrlReplacement;
+      } else {
+        const fnHeader = body.slice(i, openParenIdx + 1);
+        const sanitizedInner = sanitizeImageSetBody(inner, isAllowedUri, blockedUrlReplacement);
+        out += `${fnHeader}${sanitizedInner}${paren.closed ? ")" : ""}`;
+      }
+      i = paren.end;
+      continue;
+    }
+    if (ch === "\\") {
+      out += body.slice(i, i + 2);
+      i += i + 1 < body.length ? 2 : 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 export function sanitizeCssUrlFunctions(
   css: string,
   isAllowedUri: (uri: string) => boolean,
@@ -511,183 +525,146 @@ export function sanitizeCssUrlFunctions(
 ): string {
   let out = "";
   let i = 0;
-  let quote: string | null = null;
-  let escaped = false;
-
   while (i < css.length) {
     const ch = css[i]!;
-    const next = css[i + 1];
-    if (quote) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          out += next;
-          i += 2;
-          continue;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      i++;
-      continue;
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch;
-      out += ch;
-      i++;
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
       continue;
     }
-
-    if (!isIdentChar(css[i - 1])) {
-      const rest = css.slice(i);
-      const fnMatch = rest.match(/^(url|src|-webkit-image-set|image-set)\s*\(/i);
-      if (fnMatch) {
-        const fnName = fnMatch[1]!.toLowerCase();
-        const openLen = fnMatch[0]!.length;
-        const closeIdx = findMatchingParenEnd(css, i + openLen);
-        const inner = css.slice(i + openLen, closeIdx);
-        const consumedEnd = closeIdx < css.length ? closeIdx + 1 : closeIdx;
-
-        if (fnName === "url" || fnName === "src") {
-          const uri = unquoteCssUri(inner);
-          out += isAllowedUri(uri) ? css.slice(i, consumedEnd) : blockedUrlReplacement;
-        } else {
-          const sanitizedInner = sanitizeCssUrlFunctions(inner, isAllowedUri, blockedUrlReplacement).replace(
-            /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*(?:"|$)|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*(?:'|$)/g,
-            (literal) => {
-              const closed =
-                literal.length >= 2 &&
-                ((literal.startsWith('"') && literal.endsWith('"')) ||
-                  (literal.startsWith("'") && literal.endsWith("'")));
-              if (!closed) return '"about:invalid"';
-              const uri = unquoteCssUri(literal);
-              return isAllowedUri(uri) ? literal : '"about:invalid"';
-            },
-          );
-          out += `${fnMatch[1]}(${sanitizedInner})`;
-        }
-
-        i = consumedEnd;
-        continue;
-      }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = scanCssCommentEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
     }
-
+    if (ch === "\\") {
+      out += css.slice(i, i + 2);
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    const fn = matchUrlFunctionAt(css, i);
+    if (fn) {
+      const openParenIdx = i + fn.length - 1;
+      const paren = scanBalancedParens(css, openParenIdx);
+      const rawCall = css.slice(i, paren.end);
+      const inner = css.slice(openParenIdx + 1, paren.closed ? paren.end - 1 : paren.end);
+      if (fn === "url(" || fn === "src(") {
+        const { uri, malformed } = extractUrlFunctionUri(inner);
+        out += !malformed && paren.closed && isAllowedUri(uri) ? rawCall : blockedUrlReplacement;
+      } else {
+        const fnHeader = css.slice(i, openParenIdx + 1);
+        const sanitizedInner = sanitizeImageSetBody(inner, isAllowedUri, blockedUrlReplacement);
+        out += `${fnHeader}${sanitizedInner}${paren.closed ? ")" : ""}`;
+      }
+      i = paren.end;
+      continue;
+    }
     out += ch;
-    i++;
+    i += 1;
   }
-
   return out;
 }
 
-export interface ParsedCssRule {
-  selector: string;
-  body: string;
-}
-
-/**
- * Split top-level CSS rules using a quote-, newline-, and brace-aware walker.
- * Bare `;`-terminated statements (such as `@layer x;`) and stray `}` tokens reset
- * the prelude so subsequent rules are still scoped cleanly.
- */
 export function parseTopLevelCssRules(css: string): ParsedCssRule[] {
   const rules: ParsedCssRule[] = [];
-  let i = 0;
+  let depth = 0;
   let preludeStart = 0;
-  let quote: string | null = null;
-  let escaped = false;
+  let bodyStart = 0;
+  let currentSelector = "";
+  let i = 0;
 
   while (i < css.length) {
     const ch = css[i]!;
-    const next = css[i + 1];
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          i += 2;
-          continue;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
-      i++;
+    if (ch === "/" && css[i + 1] === "*") {
+      i = scanCssCommentEnd(css, i);
       continue;
     }
     if (ch === '"' || ch === "'") {
-      quote = ch;
-      i++;
+      i = scanCssString(css, i).end;
       continue;
     }
-    if (ch === ";" || ch === "}") {
-      preludeStart = i + 1;
-      i++;
+    if (ch === "\\") {
+      i += i + 1 < css.length ? 2 : 1;
       continue;
     }
     if (ch === "{") {
-      const selector = css.slice(preludeStart, i).trim();
-      const block = findCssBlockEnd(css, i + 1);
-      const body = css.slice(i + 1, block.closed ? block.end - 1 : block.end);
-      if (selector) {
-        rules.push({ selector, body });
+      if (depth === 0) {
+        currentSelector = css.slice(preludeStart, i).trim();
+        bodyStart = i + 1;
       }
-      i = block.end;
-      preludeStart = block.end;
-      continue;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth === 0) {
+        preludeStart = i + 1;
+      } else {
+        depth -= 1;
+        if (depth === 0) {
+          const body = css.slice(bodyStart, i);
+          if (currentSelector) {
+            rules.push({ selector: currentSelector, body });
+          }
+          currentSelector = "";
+          preludeStart = i + 1;
+        }
+      }
+    } else if (ch === ";" && depth === 0) {
+      preludeStart = i + 1;
     }
-    i++;
+    i += 1;
   }
 
   return rules;
 }
 
-/** Split a CSS declaration list on top-level `;` tokens (ignoring `;` inside strings or parentheses). */
 export function splitCssDeclarations(declarations: string): string[] {
   const parts: string[] = [];
   let start = 0;
   let parenDepth = 0;
-  let quote: string | null = null;
-  let escaped = false;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let i = 0;
 
-  for (let i = 0; i < declarations.length; i++) {
+  while (i < declarations.length) {
     const ch = declarations[i]!;
-    const next = declarations[i + 1];
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-        if (ch === "\r" && next === "\n") {
-          i++;
-        }
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
-        quote = null;
-      }
+    if (ch === "/" && declarations[i + 1] === "*") {
+      i = scanCssCommentEnd(declarations, i);
       continue;
     }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      i = scanCssString(declarations, i).end;
+      continue;
+    }
+    if (ch === "\\") {
+      i += i + 1 < declarations.length ? 2 : 1;
       continue;
     }
     if (ch === "(") {
-      parenDepth++;
+      parenDepth += 1;
     } else if (ch === ")" && parenDepth > 0) {
-      parenDepth--;
-    } else if (ch === ";" && parenDepth === 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (ch === ";" && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
       parts.push(declarations.slice(start, i));
       start = i + 1;
     }
+    i += 1;
   }
+
   if (start < declarations.length) {
     parts.push(declarations.slice(start));
   }
   return parts;
 }
 
-/** Iteratively strip `!important` (including nested constructions like `!im!importantportant`). */
 export function stripCssImportant(css: string): string {
   let out = css;
   let prev: string;
@@ -698,310 +675,735 @@ export function stripCssImportant(css: string): string {
   return out;
 }
 
-const ALLOWED_DATA_URI_RE = /^data:(?:image\/|font\/|application\/(?:font|x-font))/i;
+export function filterCssByMode(css: string, chatMode: ChatModeFilter): string {
+  if (!css) return "";
+  const chunks: string[] = [];
+  let chunkStart = 0;
+  let braceDepth = 0;
+  let i = 0;
 
-/**
- * Canonicalize CSS escapes that spell a token character, so the literal-text guards in
- * sanitizeChatCss can't be evaded by escaping. CSS escapes are decoded by the engine, so
- * `po\73ition` is `position`, `\75rl(` is `url(`, `\40 import` is `@import`, and
- * `\2d-background` is `--background` — and the raw-text regexes below would otherwise miss
- * every one of them.
- *
- * We decode escapes resolving to ASCII letters, `@`, or `-`. Letters and `@` spell the keyword
- * guards (url, @import, @font-face, :has, position, content…). `-` is included because the only
- * punctuation-led forbidden tokens are hyphen-prefixed identifiers — custom-property / theme
- * tokens (`--…`) and the `-moz-binding` vendor prefix; no benign card CSS escapes a hyphen
- * (hyphens never need escaping in identifiers), so decoding it stays equivalent.
- *
- * Escapes resolving to other punctuation or digits are left byte-exact. They legitimately appear
- * in selectors (`.\32 xl`, `.w-1\/2`) where decoding would change meaning, and — crucially — they
- * cannot disguise a forbidden token: by CSS/HTML tokenization an escaped `:` / `!` / `/` becomes
- * an identifier character, not a declaration separator, an `!important` delimiter, or a `</style`
- * breakout. Escapes inside string literals are always preserved.
- */
-export function canonicalizeKeywordEscapes(css: string): string {
-  return css.replace(STRING_OR_ESCAPE, (match: string, stringLiteral: string | undefined) => {
-    if (stringLiteral !== undefined) return stringLiteral;
-    const decoded = decodeCssEscapes(match);
-    return /^[-A-Za-z@]$/.test(decoded) ? decoded : match;
-  });
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === "/" && css[i + 1] === "*") {
+      i = scanCssCommentEnd(css, i);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = scanCssString(css, i).end;
+      continue;
+    }
+    if (ch === "\\") {
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "@" && braceDepth === 0) {
+      const match = css.slice(i).match(/^@chat-mode\s+(roleplay|conversation|game)\s*\{/i);
+      if (match) {
+        const before = css.slice(chunkStart, i).trim();
+        if (before) chunks.push(before);
+        const mode = match[1]!.toLowerCase();
+        const openBraceIdx = i + match[0].length - 1;
+        const block = scanBalancedBlock(css, openBraceIdx);
+        const inner = css.slice(openBraceIdx + 1, block.closed ? block.end - 1 : block.end).trim();
+        if (mode === chatMode && inner) {
+          chunks.push(inner);
+        }
+        i = block.end;
+        chunkStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  const trailing = css.slice(chunkStart).trim();
+  if (trailing) chunks.push(trailing);
+  return chunks.join("\n");
 }
 
-/**
- * Strip the CSS constructs that are dangerous no matter where the CSS is injected:
- * network exfiltration (url()/@import/@namespace/@font-face), script execution
- * (expression()/javascript:/vbscript:/behavior/-moz-binding), and browsing-history
- * probing (:visited).
- *
- * Unlike scoped card CSS, app-level theme and extension CSS is allowed to override
- * theme tokens, use !important, and position elements — so it must be run through
- * THIS function rather than sanitizeChatCss, which additionally applies card-only
- * scope/theme-protection passes that would neuter a legitimate theme.
- */
-function stripDangerousCssOnce(css: string): string {
-  let out = css;
+export function cssTargetsTypingIndicator(css: string): boolean {
+  if (!css) return false;
+  const withoutComments = stripCssComments(css);
+  const withoutStrings = stripQuotedStrings(withoutComments);
+  return TYPING_INDICATOR_RE.test(withoutStrings);
+}
 
-  // Canonicalize escaped keyword characters up front so every literal-text guard below sees the
-  // tokens a browser would actually parse (e.g. `\75rl(` → `url(`, `po\73ition` → `position`).
-  // Benign escapes in selectors (digits/punctuation) and string contents are preserved (#1989).
-  out = canonicalizeKeywordEscapes(out);
+function collectUrlUrisInCss(css: string): { uris: string[]; malformed: boolean } {
+  const uris: string[] = [];
+  let malformed = false;
+  let i = 0;
 
-  // ── Network exfiltration prevention ──
-  // Strip ALL url()/src()/image-set() except data: URIs for images and fonts (no external network requests).
-  // Allowed MIME prefixes are intentionally narrow: image/*, font/*, and the font-specific
-  // application/font* and application/x-font* (no generic application/octet-stream).
-  out = sanitizeCssUrlFunctions(out, (uri) => ALLOWED_DATA_URI_RE.test(uri), "url(about:invalid)");
-  // Strip @import (network request + CSS injection) and @namespace, even without spaces or trailing ';'
-  out = stripCssAtRuleStatements(out, ["import", "namespace"]);
-  // Keep an @font-face block only if every source is a FONT data: URI. The block must carry
-  // at least one url() (an empty url() set would otherwise pass vacuously), every url() must
-  // be a font data: URI, and local() sources are rejected — they reference installed fonts
-  // (non-data, usable for fingerprinting) and fall outside the documented "embedded data:
-  // fonts only" contract. External URLs were already neutralized to url(about:invalid) above,
-  // and image/* data URIs (allowed for general url() use) are not valid font sources.
-  out = out.replace(/@font-face\s*\{[^}]*\}/gi, (block) => {
-    const urls = block.match(/url\s*\([^)]*\)/gi) ?? [];
-    const allFontData =
-      urls.length > 0 &&
-      urls.every((u) => /url\s*\(\s*(['"]?)\s*data:(?:font\/|application\/(?:font|x-font))/i.test(u));
-    const hasLocalSource = /\blocal\s*\(/i.test(block);
-    return allFontData && !hasLocalSource ? block : " ";
-  });
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      i = scanCssString(css, i).end;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      i = scanCssCommentEnd(css, i);
+      continue;
+    }
+    if (ch === "\\") {
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    const fn = matchUrlFunctionAt(css, i);
+    if (fn === "url(" || fn === "src(") {
+      const openParenIdx = i + fn.length - 1;
+      const paren = scanBalancedParens(css, openParenIdx);
+      const inner = css.slice(openParenIdx + 1, paren.closed ? paren.end - 1 : paren.end);
+      const extracted = extractUrlFunctionUri(inner);
+      if (!paren.closed || extracted.malformed) {
+        malformed = true;
+      } else {
+        uris.push(extracted.uri);
+      }
+      i = paren.end;
+      continue;
+    }
+    i += 1;
+  }
 
-  // ── Script/expression injection ──
-  out = out.replace(/expression\s*\([^)]*\)/gi, " ");
+  return { uris, malformed };
+}
+
+function isSafeFontFaceBody(body: string): boolean {
+  const withoutStrings = stripQuotedStrings(body);
+  if (/\blocal\s*\(/i.test(withoutStrings)) {
+    return false;
+  }
+  const { uris, malformed } = collectUrlUrisInCss(body);
+  if (malformed || uris.length === 0) {
+    return false;
+  }
+  return uris.every((uri) => SAFE_FONT_DATA_URI_RE.test(uri));
+}
+
+function sanitizeFontFaceBlocks(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = scanCssCommentEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "\\") {
+      out += css.slice(i, i + 2);
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "@") {
+      const match = css.slice(i).match(/^@font-face\b\s*\{/i);
+      if (match) {
+        const openBraceIdx = i + match[0].length - 1;
+        const block = scanBalancedBlock(css, openBraceIdx);
+        if (!block.closed) {
+          out += " ";
+        } else {
+          const body = css.slice(openBraceIdx + 1, block.end - 1);
+          out += isSafeFontFaceBody(body) ? css.slice(i, block.end) : " ";
+        }
+        i = block.end;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripBalancedCall(css: string, pattern: RegExp, replacement: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = scanCssCommentEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "\\") {
+      out += css.slice(i, i + 2);
+      i += i + 1 < css.length ? 2 : 1;
+      continue;
+    }
+    const match = pattern.exec(css.slice(i));
+    if (match && match.index === 0) {
+      const openParenIdx = i + match[0].length - 1;
+      const paren = scanBalancedParens(css, openParenIdx);
+      out += replacement;
+      i = paren.end;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripLegacyDangerousConstructs(css: string): string {
+  let out = stripBalancedCall(css, /^expression\s*\(/i, " ");
   out = out.replace(/javascript\s*:/gi, " ");
   out = out.replace(/vbscript\s*:/gi, " ");
-  out = out.replace(/behavior\s*:[^;]*/gi, " ");
-  out = out.replace(/-moz-binding\s*:[^;]*/gi, " ");
+  out = out.replace(/behavior\s*:[^;{}]*/gi, " ");
+  out = out.replace(/-moz-binding\s*:[^;{}]*/gi, " ");
+  return out;
+}
 
-  // ── History probing ──
-  // Strip :visited — can detect browsing history via style differences
-  out = out.replace(/:visited/gi, ":link");
-
+function replaceOutsideStrings(css: string, replacer: (segment: string) => string): string {
+  let out = "";
+  let segStart = 0;
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      if (i > segStart) {
+        out += replacer(css.slice(segStart, i));
+      }
+      const str = scanCssString(css, i);
+      out += css.slice(i, str.end);
+      i = str.end;
+      segStart = i;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      if (i > segStart) {
+        out += replacer(css.slice(segStart, i));
+      }
+      const end = scanCssCommentEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      segStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  if (segStart < css.length) {
+    out += replacer(css.slice(segStart));
+  }
   return out;
 }
 
 export function stripDangerousCss(css: string): string {
-  let out = stripComments(css);
-
-  // Run to a fixed point so stripped tokens can never splice surrounding characters back into
-  // blocked directives (e.g. `ujavascript:rl(...)` or `@impjavascript:ort ...`).
-  for (let pass = 0; pass < 5; pass++) {
-    const next = stripDangerousCssOnce(out);
-    if (next === out) break;
-    out = next;
+  let out = stripCssComments(css);
+  for (let pass = 0; pass < 5; pass += 1) {
+    const prev = out;
+    out = canonicalizeKeywordEscapes(out);
+    out = sanitizeCssUrlFunctions(out, (uri) => SAFE_DATA_URI_RE.test(uri), "url(about:invalid)");
+    out = stripCssAtRuleStatements(out, ["import", "namespace"]);
+    out = sanitizeFontFaceBlocks(out);
+    out = stripLegacyDangerousConstructs(out);
+    out = replaceOutsideStrings(out, (seg) => seg.replace(/:visited\b/gi, ":link"));
+    if (out === prev) break;
   }
-
   return out;
 }
 
-/**
- * Remove dangerous constructs from CSS and additionally lock it down for use as
- * scoped card CSS.
- *
- * Security model: card CSS is untrusted user content shared between users.
- * A malicious card creator must not be able to:
- * - Make network requests (data exfiltration, IP tracking)
- * - Escape the scoped container to style/probe app UI
- * - Override application theme tokens
- * - Inject phishing content via `content` property
- * - Cause denial-of-service via resource-heavy rules
- */
-function sanitizeChatCss(css: string): string {
-  const themeTokenRe = new RegExp(
-    `(${THEME_TOKEN_BLOCKLIST.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*:[^;]*;?`,
-    "gi",
-  );
+function sanitizeContentValue(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return "''";
+
+  const tokens: string[] = [];
+  let totalStringChars = 0;
+  let i = 0;
+
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /\s/.test(trimmed[i]!)) {
+      i += 1;
+    }
+    if (i >= trimmed.length) break;
+
+    const ch = trimmed[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = scanCssString(trimmed, i);
+      if (!str.closed || str.badString) {
+        return "''";
+      }
+      const cleaned = str.rawInner.replace(/[<>]/g, "");
+      const remaining = Math.max(0, CONTENT_MAX_LEN - totalStringChars);
+      const capped = cleaned.slice(0, remaining);
+      totalStringChars += capped.length;
+      tokens.push(`${ch}${capped}${ch}`);
+      i = str.end;
+      continue;
+    }
+
+    const fnMatch = trimmed.slice(i).match(/^(counters?|attr)\s*\(/i);
+    if (fnMatch) {
+      const openParenIdx = i + fnMatch[0].length - 1;
+      const paren = scanBalancedParens(trimmed, openParenIdx);
+      if (!paren.closed) return "''";
+      const fnExpr = trimmed.slice(i, paren.end);
+      if (/[<>]/.test(fnExpr) || /\b(?:url|src|image-set|expression|javascript|vbscript)\b/i.test(fnExpr)) {
+        return "''";
+      }
+      tokens.push(fnExpr);
+      i = paren.end;
+      continue;
+    }
+
+    const wordMatch = trimmed.slice(i).match(/^[A-Za-z-]+/);
+    if (wordMatch && CONTENT_KEYWORDS.has(wordMatch[0].toLowerCase())) {
+      tokens.push(wordMatch[0]);
+      i += wordMatch[0].length;
+      continue;
+    }
+
+    return "''";
+  }
+
+  return tokens.length > 0 ? tokens.join(" ") : "''";
+}
+
+function sanitizeCardDeclarations(rawBody: string): string {
+  const declarations = splitCssDeclarations(rawBody);
+  const kept: string[] = [];
+
+  for (const decl of declarations) {
+    const trimmed = decl.trim();
+    if (!trimmed) continue;
+
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) {
+      continue;
+    }
+
+    const prop = trimmed.slice(0, colonIdx).trim();
+    const val = trimmed.slice(colonIdx + 1).trim();
+    const lowerProp = prop.toLowerCase();
+
+    if (BLOCKED_THEME_TOKENS.has(lowerProp)) {
+      continue;
+    }
+
+    if (lowerProp === "position" && /^fixed$/i.test(val)) {
+      kept.push("position:absolute");
+      continue;
+    }
+
+    if (lowerProp === "content") {
+      kept.push(`content: ${sanitizeContentValue(val)}`);
+      continue;
+    }
+
+    kept.push(`${prop}: ${val}`);
+  }
+
+  return kept.join("; ");
+}
+
+function transformRuleBodies(css: string, transformBody: (body: string, selector: string) => string): string {
+  const rules = parseTopLevelCssRules(css);
+  if (rules.length === 0) return css;
+
+  const out: string[] = [];
+  for (const rule of rules) {
+    const prelude = rule.selector.trim();
+    if (!prelude) continue;
+
+    if (prelude.startsWith("@")) {
+      const atMatch = prelude.match(/^@([a-zA-Z_-]+)/);
+      const atName = atMatch?.[1]?.toLowerCase().replace(/^-[a-z0-9]+-/i, "") ?? "";
+      if (atName === "font-face") {
+        out.push(`${prelude} { ${transformBody(rule.body, prelude)} }`);
+      } else {
+        out.push(`${prelude} { ${transformRuleBodies(rule.body, transformBody)} }`);
+      }
+    } else {
+      out.push(`${prelude} { ${transformBody(rule.body, prelude)} }`);
+    }
+  }
+  return out.join("\n");
+}
+
+function sanitizeCardOnlyCss(css: string): string {
   let out = css;
-
-  // Iterate to a fixed point so post-guard stripping (`!important`, `:has()`, theme tokens)
-  // cannot reconstruct `url(...)`, `@import`, `position: fixed`, or blocked theme tokens.
-  for (let pass = 0; pass < 5; pass++) {
-    let next = stripDangerousCss(out);
-
-    // ── Scope escape prevention ──
-    // Strip :has() — can probe elements outside the scoped container
-    next = next.replace(/:has\s*\([^)]*\)/gi, " ");
-    // Convert position:fixed to position:absolute (prevent viewport overlays)
-    next = next.replace(/position\s*:\s*fixed/gi, "position:absolute");
-
-    // ── Content injection prevention ──
-    // Allow content property with sanitized text (for decorative labels in card CSS).
-    // Strip HTML-like characters and cap length to prevent phishing/UI spoofing.
-    next = sanitizeContentDeclarations(next);
-    // Strip </style (prevent injection breakout)
-    next = next.replace(/<\/style/gi, " ");
-
-    // ── Theme protection ──
-    // Strip theme token declarations
-    next = next.replace(themeTokenRe, " ");
-    // Strip !important (prevent overriding app styles, including nested !im!importantportant)
-    next = stripCssImportant(next);
-    // Strip </style after all passes (prevent injection breakout)
-    next = next.replace(/<\/style/gi, " ");
-
-    if (next === out) break;
-    out = next;
+  for (let pass = 0; pass < 5; pass += 1) {
+    const prev = out;
+    out = stripDangerousCss(out);
+    out = stripBalancedCall(out, /^:has\s*\(/i, "");
+    out = replaceOutsideStrings(out, (seg) => seg.replace(/position\s*:\s*fixed\b/gi, "position:absolute"));
+    out = out.replace(/<\/style/gi, "");
+    out = transformRuleBodies(out, (body) => sanitizeCardDeclarations(body));
+    out = stripCssImportant(out);
+    out = out.replace(/<\/style/gi, "");
+    if (out === prev) break;
   }
-
   return out;
 }
 
-/**
- * Stable, short, non-cryptographic hash (FNV-1a, base36). Used only to salt
- * generated identifiers so they can't collide between independent card CSS
- * specimens — it does not need to be secure, just deterministic.
- */
-function hashCss(input: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
+function fnv1aBase36(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
   }
-  return (h >>> 0).toString(36);
+  return (hash >>> 0).toString(36);
 }
 
-/**
- * Scope CSS rules under a given selector.
- * - Sanitizes input
- * - Namespaces @keyframes with "mc-" prefix
- * - Rewrites :root, html, body to the scope selector
- * - Prefixes all other selectors with the scope selector
- */
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '"' || ch === "'") {
+      i = scanCssString(input, i).end;
+      continue;
+    }
+    if (ch === "\\") {
+      i += i + 1 < input.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+    i += 1;
+  }
+
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function splitTopLevelWhitespaceTokens(input: string): string[] {
+  const tokens: string[] = [];
+  let start = -1;
+  let parenDepth = 0;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '"' || ch === "'") {
+      if (start === -1) start = i;
+      i = scanCssString(input, i).end;
+      continue;
+    }
+    if (ch === "(") {
+      if (start === -1) start = i;
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch) && parenDepth === 0) {
+      if (start !== -1) {
+        tokens.push(input.slice(start, i));
+        start = -1;
+      }
+      i += 1;
+      continue;
+    }
+    if (start === -1) start = i;
+    i += 1;
+  }
+
+  if (start !== -1) {
+    tokens.push(input.slice(start));
+  }
+  return tokens;
+}
+
+function namespaceAnimationIdentifier(token: string): string {
+  if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(token)) return token;
+  if (token.startsWith("mc-") || token.startsWith("--")) return token;
+  if (ANIMATION_KEYWORDS.has(token.toLowerCase())) return token;
+  return `mc-${token}`;
+}
+
+function rewriteAnimationDeclarations(body: string): string {
+  const declarations = splitCssDeclarations(body);
+  const out: string[] = [];
+
+  for (const decl of declarations) {
+    const trimmed = decl.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+
+    const prop = trimmed.slice(0, colonIdx).trim();
+    const val = trimmed.slice(colonIdx + 1).trim();
+    const normalizedProp = prop.toLowerCase().replace(/^-[a-z0-9]+-/i, "");
+
+    if (normalizedProp === "animation-name") {
+      const rewritten = splitTopLevelCommas(val)
+        .map((item) => namespaceAnimationIdentifier(item.trim()))
+        .join(", ");
+      out.push(`${prop}: ${rewritten}`);
+    } else if (normalizedProp === "animation") {
+      const rewritten = splitTopLevelCommas(val)
+        .map((item) =>
+          splitTopLevelWhitespaceTokens(item)
+            .map((token) => namespaceAnimationIdentifier(token))
+            .join(" "),
+        )
+        .join(", ");
+      out.push(`${prop}: ${rewritten}`);
+    } else {
+      out.push(`${prop}: ${val}`);
+    }
+  }
+
+  return out.join("; ");
+}
+
+function normalizeFontFamilyName(raw: string): string {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return decodeCssEscapes(trimmed.slice(1, -1)).trim();
+  }
+  return trimmed.replace(/\s+/g, " ");
+}
+
+function rewriteFontFamilyList(value: string, fontMap: ReadonlyMap<string, string>): string {
+  return splitTopLevelCommas(value)
+    .map((item) => {
+      const trimmed = item.trim();
+      const normalized = normalizeFontFamilyName(trimmed).toLowerCase();
+      const replacement = fontMap.get(normalized);
+      return replacement ? `"${replacement}"` : trimmed;
+    })
+    .join(", ");
+}
+
+function rewriteFontShorthand(value: string, fontMap: ReadonlyMap<string, string>): string {
+  let out = value;
+  for (const [origLower, namespaced] of fontMap.entries()) {
+    const escaped = origLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const quotedRe = new RegExp(`(["'])${escaped}\\1`, "gi");
+    out = out.replace(quotedRe, `"${namespaced}"`);
+    const bareRe = new RegExp(`(^|[\\s,])${escaped}(?=$|[\\s,;])`, "gi");
+    out = out.replace(bareRe, `$1"${namespaced}"`);
+  }
+  return out;
+}
+
+function rewriteFontReferencesInBody(body: string, fontMap: ReadonlyMap<string, string>): string {
+  if (fontMap.size === 0) return body;
+  const declarations = splitCssDeclarations(body);
+  const out: string[] = [];
+
+  for (const decl of declarations) {
+    const trimmed = decl.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+
+    const prop = trimmed.slice(0, colonIdx).trim();
+    const val = trimmed.slice(colonIdx + 1).trim();
+    const lowerProp = prop.toLowerCase();
+
+    if (lowerProp === "font-family") {
+      out.push(`${prop}: ${rewriteFontFamilyList(val, fontMap)}`);
+    } else if (lowerProp === "font") {
+      out.push(`${prop}: ${rewriteFontShorthand(val, fontMap)}`);
+    } else {
+      out.push(`${prop}: ${val}`);
+    }
+  }
+
+  return out.join("; ");
+}
+
+function namespaceFontsInRules(
+  rules: ParsedCssRule[],
+  salt: string,
+): { rules: ParsedCssRule[]; fontMap: Map<string, string> } {
+  const fontMap = new Map<string, string>();
+
+  const registerFontFace = (rule: ParsedCssRule): ParsedCssRule => {
+    const decls = splitCssDeclarations(rule.body);
+    const updatedDecls: string[] = [];
+
+    for (const decl of decls) {
+      const trimmed = decl.trim();
+      if (!trimmed) continue;
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) continue;
+
+      const prop = trimmed.slice(0, colonIdx).trim();
+      const val = trimmed.slice(colonIdx + 1).trim();
+
+      if (prop.toLowerCase() === "font-family") {
+        const rawName = normalizeFontFamilyName(val);
+        const sanitized = rawName.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "custom";
+        const namespaced = `mc-font-${sanitized}-${salt}`;
+        if (rawName) {
+          fontMap.set(rawName.toLowerCase(), namespaced);
+        }
+        updatedDecls.push(`font-family: "${namespaced}"`);
+      } else {
+        updatedDecls.push(`${prop}: ${val}`);
+      }
+    }
+
+    return { selector: rule.selector, body: updatedDecls.join("; ") };
+  };
+
+  const firstPass = rules.map((rule) => {
+    if (/^@font-face\b/i.test(rule.selector.trim())) {
+      return registerFontFace(rule);
+    }
+    return rule;
+  });
+
+  return { rules: firstPass, fontMap };
+}
+
+function scopeSingleSelector(rawSelector: string, scopeSelector: string): string {
+  const sel = rawSelector.trim();
+  if (!sel) return "";
+
+  if (/^(?::root|html|body)$/i.test(sel)) {
+    return scopeSelector;
+  }
+
+  if (/^(?::root|html|body)(?=$|[\s>+~.#[:])/i.test(sel)) {
+    return sel.replace(/^(?::root|html|body)(?:\s+(?:html|body))?(?=$|[\s>+~.#[:])/i, scopeSelector);
+  }
+
+  if (/^\[data-card-css\]$/i.test(sel)) {
+    return scopeSelector;
+  }
+
+  if (/^\[data-card-css\](?=\s)/i.test(sel)) {
+    return sel.replace(/^\[data-card-css\]/i, scopeSelector);
+  }
+
+  if (/^\[data-card-css\](?=[:[.])/i.test(sel) && scopeSelector.includes("[data-card-css=")) {
+    return sel.replace(/^\[data-card-css\]/i, scopeSelector);
+  }
+
+  if (sel === scopeSelector || (sel.startsWith(scopeSelector) && /[\s>+~.#[:]/.test(sel[scopeSelector.length] ?? ""))) {
+    return sel;
+  }
+
+  return `${scopeSelector} ${sel}`;
+}
+
+function scopeSelectorList(selectorList: string, scopeSelector: string): string {
+  return splitTopLevelCommas(selectorList)
+    .map((part) => scopeSingleSelector(part, scopeSelector))
+    .filter(Boolean)
+    .join(", ");
+}
+
+function namespaceKeyframesPrelude(prelude: string): string {
+  return prelude.replace(
+    /^(@(?:-[a-z0-9]+-)?keyframes\s+)(["']?)([^\s{"']+)\2/i,
+    (_m, prefix: string, _q: string, name: string) => {
+      const namespaced = name.startsWith("mc-") ? name : `mc-${name}`;
+      return `${prefix}${namespaced}`;
+    },
+  );
+}
+
+function scopeParsedRules(
+  rules: readonly ParsedCssRule[],
+  scopeSelector: string,
+  fontMap: ReadonlyMap<string, string>,
+): string {
+  const out: string[] = [];
+
+  for (const rule of rules) {
+    const prelude = rule.selector.trim();
+    if (!prelude) continue;
+
+    if (prelude.startsWith("@")) {
+      const atMatch = prelude.match(/^@([a-zA-Z_-]+)/);
+      const atName = atMatch?.[1]?.toLowerCase().replace(/^-[a-z0-9]+-/i, "") ?? "";
+
+      if (atName === "keyframes") {
+        const namespacedPrelude = namespaceKeyframesPrelude(prelude);
+        const stops = parseTopLevelCssRules(rule.body)
+          .map((stop) => {
+            const body = rewriteFontReferencesInBody(rewriteAnimationDeclarations(stop.body), fontMap);
+            return body ? `${stop.selector.trim()} { ${body} }` : "";
+          })
+          .filter(Boolean);
+        if (stops.length > 0) {
+          out.push(`${namespacedPrelude} { ${stops.join(" ")} }`);
+        }
+        continue;
+      }
+
+      if (atName === "font-face") {
+        if (rule.body.trim()) {
+          out.push(`${prelude} { ${rule.body.trim()} }`);
+        }
+        continue;
+      }
+
+      const nested = scopeParsedRules(parseTopLevelCssRules(rule.body), scopeSelector, fontMap);
+      if (nested) {
+        out.push(`${prelude} { ${nested} }`);
+      }
+      continue;
+    }
+
+    const body = rewriteFontReferencesInBody(rewriteAnimationDeclarations(rule.body), fontMap);
+    if (!body) continue;
+
+    const scopedSel = scopeSelectorList(prelude, scopeSelector);
+    if (!scopedSel) continue;
+
+    out.push(`${scopedSel} { ${body} }`);
+  }
+
+  return out.join("\n");
+}
+
 export function scopeChatCss(css: string, scopeSelector: string): string {
-  let sanitized = sanitizeChatCss(css);
+  if (!css || !css.trim()) return "";
 
-  // Namespace @keyframes: @keyframes foo -> @keyframes mc-foo
-  sanitized = sanitized.replace(/@keyframes\s+([^\s{]+)/gi, (_match, name: string) => {
-    return `@keyframes mc-${name}`;
-  });
+  const sanitized = sanitizeCardOnlyCss(css);
+  if (!sanitized.trim()) return "";
 
-  // Rewrite animation-name references too
-  sanitized = sanitized.replace(/animation(?:-name)?\s*:[^;{}]*/gi, (match) => {
-    // For each animation name token that isn't a keyword, prefix with mc-
-    return match.replace(/:\s*([^;{}]*)/, (_, value: string) => {
-      const prefixed = value.replace(/(?:^|,\s*)([a-zA-Z_][\w-]*)/g, (full, name: string) => {
-        const keywords = new Set([
-          "none",
-          "initial",
-          "inherit",
-          "unset",
-          "infinite",
-          "alternate",
-          "reverse",
-          "alternate-reverse",
-          "normal",
-          "forwards",
-          "backwards",
-          "both",
-          "running",
-          "paused",
-          "ease",
-          "ease-in",
-          "ease-out",
-          "ease-in-out",
-          "linear",
-          "step-start",
-          "step-end",
-        ]);
-        if (keywords.has(name) || /^\d/.test(name)) return full;
-        return full.replace(name, `mc-${name}`);
-      });
-      return `: ${prefixed}`;
-    });
-  });
-
-  // Namespace @font-face families so an embedded font can't override an app-wide
-  // family (e.g. "Inter") outside the card. We rewrite the declared family in each
-  // kept @font-face block to a unique "mc-font-*" name, then rewrite the
-  // font-family / font references that point at it — mirroring @keyframes handling.
-  //
-  // @font-face rules are global (they can't be scoped under a selector), so the
-  // namespaced name is salted with a per-card hash (scope + source). Without the
-  // salt, two different cards that both embed `font-family: Inter` would both map to
-  // `mc-font-Inter` and silently clobber each other in the global cascade. The salt
-  // is stable per card, so multiple faces of the same family within one card
-  // (regular/bold/italic) still share a name and remain a single family.
-  const fontSalt = hashCss(`${scopeSelector}\\0${css}`);
-  const fontFamilyMap = new Map<string, string>();
-  sanitized = sanitized.replace(/@font-face\s*\{([^}]*)\}/gi, (_block, body: string) => {
-    const newBody = body.replace(
-      /(font-family\s*:\s*)("[^"]*"|'[^']*'|[^;]+)/i,
-      (_decl, prefix: string, rawValue: string) => {
-        const name = rawValue
-          .trim()
-          .replace(/^['"]|['"]$/g, "")
-          .trim();
-        if (!name) return `${prefix}${rawValue}`;
-        const namespaced = `mc-font-${name.replace(/[^a-zA-Z0-9_-]+/g, "-")}-${fontSalt}`;
-        fontFamilyMap.set(name.toLowerCase(), namespaced);
-        return `${prefix}"${namespaced}"`;
-      },
-    );
-    return `@font-face {${newBody}}`;
-  });
-  if (fontFamilyMap.size > 0) {
-    sanitized = sanitized.replace(/\bfont(?:-family)?\s*:\s*([^;{}]+)/gi, (decl: string, value: string) => {
-      let next = value;
-      for (const [orig, namespaced] of fontFamilyMap) {
-        const escaped = orig.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        // quoted family occurrences: 'Inter' / "Inter"
-        next = next.replace(new RegExp(`(['"])${escaped}\\1`, "gi"), `"${namespaced}"`);
-        // unquoted single-token occurrences in a family list
-        next = next.replace(new RegExp(`(^|,|\\s)${escaped}(?=\\s*(?:,|$))`, "gi"), `$1"${namespaced}"`);
-      }
-      return decl.slice(0, decl.length - value.length) + next;
-    });
-  }
-
-  // Split into rules using quote- and brace-aware parser and scope selectors
-  const result: string[] = [];
-  for (const { selector, body } of parseTopLevelCssRules(sanitized)) {
-    // Skip @keyframes — already namespaced, don't prefix their contents
-    if (/^@keyframes\s/i.test(selector)) {
-      result.push(`${selector} {${body}}`);
-      continue;
-    }
-
-    // Skip @font-face — contains declarations, not nested rules
-    if (/^@font-face$/i.test(selector)) {
-      result.push(`${selector} {${body}}`);
-      continue;
-    }
-
-    // Handle @media and other at-rules that wrap rulesets
-    if (/^@/.test(selector)) {
-      // Recursively scope the inner rules
-      const innerScoped = scopeChatCss(body, scopeSelector);
-      result.push(`${selector} {${innerScoped}}`);
-      continue;
-    }
-
-    // Scope each selector in the comma-separated list
-    const scopedSelectors = selector.split(",").map((sel) => {
-      const s = sel.trim();
-      // :root, html, body -> scopeSelector (targets the scope element itself)
-      if (/^(:root|html|body)$/i.test(s)) return scopeSelector;
-      // Starts with :root, html, body (descendant or chained) -> replace prefix with scope
-      if (/^(:root|html|body)[\s:.[]/i.test(s)) return s.replace(/^(:root|html|body)/i, scopeSelector);
-      // [data-card-css] alone -> scopeSelector (self-reference in exclusive mode)
-      if (/^\[data-card-css\]$/i.test(s)) return scopeSelector;
-      // [data-card-css] with descendant -> replace with scope
-      if (/^\[data-card-css\]\s/i.test(s)) return s.replace(/^\[data-card-css\]/i, scopeSelector);
-      // [data-card-css] with chained pseudo-classes or attribute selectors
-      // e.g. [data-card-css]:not([data-grouped]), [data-card-css][data-grouped]
-      // In exclusive mode the scope IS the element, so chain on it.
-      // In chat mode the scope is a container, so keep as descendant (default).
-      if (/^\[data-card-css\][:[.]/.test(s) && scopeSelector.includes("[data-card-css=")) {
-        return s.replace(/^\[data-card-css\]/i, scopeSelector);
-      }
-      // Otherwise prefix
-      return `${scopeSelector} ${s}`;
-    });
-
-    result.push(`${scopedSelectors.join(", ")} {${body}}`);
-  }
-
-  return result.join("\n");
+  const salt = fnv1aBase36(`${scopeSelector}\0${css}`);
+  const topRules = parseTopLevelCssRules(sanitized);
+  const { rules: fontNamespacedRules, fontMap } = namespaceFontsInRules(topRules, salt);
+  const scoped = scopeParsedRules(fontNamespacedRules, scopeSelector, fontMap);
+  return scoped.replace(/<\/style/gi, "").trim();
 }

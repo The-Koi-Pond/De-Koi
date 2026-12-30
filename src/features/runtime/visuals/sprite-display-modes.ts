@@ -3,19 +3,24 @@ export type SpriteDisplayMode = "expressions" | "full-body";
 export const DEFAULT_SPRITE_DISPLAY_MODES: SpriteDisplayMode[] = ["expressions", "full-body"];
 
 export function normalizeSpriteDisplayModes(value: unknown): SpriteDisplayMode[] {
-  const rawModes = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
-  const modes: SpriteDisplayMode[] = [];
+  const rawItems = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+  const normalized: SpriteDisplayMode[] = [];
 
-  for (const mode of rawModes) {
-    const normalized = mode === "fullBody" || mode === "full_body" ? "full-body" : mode;
-    if (normalized === "expressions" && !modes.includes("expressions")) {
-      modes.push("expressions");
-    } else if (normalized === "full-body" && !modes.includes("full-body")) {
-      modes.push("full-body");
+  for (const item of rawItems) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    let mode: SpriteDisplayMode | null = null;
+    if (trimmed === "expressions") {
+      mode = "expressions";
+    } else if (trimmed === "full-body" || trimmed === "fullBody" || trimmed === "full_body") {
+      mode = "full-body";
+    }
+    if (mode && !normalized.includes(mode)) {
+      normalized.push(mode);
     }
   }
 
-  return modes.length > 0 ? modes : [...DEFAULT_SPRITE_DISPLAY_MODES];
+  return normalized.length > 0 ? normalized : [...DEFAULT_SPRITE_DISPLAY_MODES];
 }
 
 export function hasSpriteDisplayMode(modes: readonly SpriteDisplayMode[], mode: SpriteDisplayMode): boolean {

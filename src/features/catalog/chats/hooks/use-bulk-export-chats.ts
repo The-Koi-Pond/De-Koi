@@ -1,64 +1,60 @@
-import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { toast } from "sonner";
-
 import { storageApi } from "../../../../shared/api/storage-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
 import { getExportErrorMessage } from "../../../shared/lib/export-feedback";
-import { downloadBlobFile, downloadTextFile } from "../lib/download";
-import type { BulkChatExportFormat } from "../lib/chat-transcript-export";
 import { listChatIdsForExport, loadChatsForExport } from "../lib/chat-export-loader";
+import type { BulkChatExportFormat } from "../lib/chat-transcript-export";
+import { downloadBlobFile, downloadTextFile } from "../lib/download";
 
-/** Export selected chats as native JSON or a ZIP of JSONL/text transcripts. */
+interface BulkExportChatsInput {
+  scope: "selected" | "all";
+  format: BulkChatExportFormat;
+  chatIds?: string[];
+}
+
 export function useBulkExportChats() {
   return useMutation({
     meta: { handlesOwnErrors: true },
-    mutationFn: async ({
-      chatIds,
-      format = "native",
-      scope = "selected",
-    }: {
-      chatIds?: string[];
-      format?: BulkChatExportFormat;
-      scope?: "selected" | "all";
-    }) => {
-      const exportIds = scope === "all" ? await listChatIdsForExport(storageApi) : (chatIds ?? []);
-      const chats = await loadChatsForExport(storageApi, exportIds);
-      const exportedAt = new Date().toISOString();
-      if (format === "jsonl" || format === "text") {
+    mutationFn: async (input: BulkExportChatsInput) => {
+      const chatIds = input.scope === "all" ? await listChatIdsForExport(storageApi) : (input.chatIds ?? []);
+      const loaded = await loadChatsForExport(storageApi, chatIds);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+
+      if (input.format === "jsonl" || input.format === "text") {
         const [{ buildChatTranscriptZipFiles }, { createStoredZip }] = await Promise.all([
           import("../lib/chat-transcript-export"),
           import("../../../../shared/lib/zip"),
         ]);
-        const files = buildChatTranscriptZipFiles(chats, format);
-        const result = await downloadBlobFile(
-          createStoredZip(files),
-          `chat-transcripts-${format}-${exportedAt.slice(0, 10)}.zip`,
-        );
-        return { count: chats.length, result };
+        const files = buildChatTranscriptZipFiles(loaded, input.format);
+        const blob = createStoredZip(files);
+        const result = await downloadBlobFile(blob, `chat-transcripts-${input.format}-${dateStamp}.zip`);
+        return { result, count: loaded.length };
       }
 
+      const payload = {
+        format: "marinara-chat-bulk",
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        count: loaded.length,
+        chats: loaded.map(({ chat, messages }) => ({
+          ...chat,
+          messages,
+        })),
+      };
       const result = await downloadTextFile(
-        JSON.stringify(
-          {
-            format: "marinara-chat-bulk",
-            version: 1,
-            exportedAt,
-            count: chats.length,
-            chats,
-          },
-          null,
-          2,
-        ),
-        `marinara-chats-${exportedAt.slice(0, 10)}.json`,
+        JSON.stringify(payload, null, 2),
+        `marinara-chats-${dateStamp}.json`,
         "application/json;charset=utf-8",
       );
-      return { count: chats.length, result };
+      return { result, count: loaded.length };
     },
-    onSuccess: ({ count, result }) => {
-      if (result === "cancelled") return;
-      toast.success(`Exported ${count} chat${count === 1 ? "" : "s"}.`);
+    onSuccess: ({ result, count }) => {
+      if (result !== "cancelled") {
+        toast.success(`Exported ${count} chat${count === 1 ? "" : "s"}.`);
+      }
     },
     onError: (error) => {
-      toast.error(getExportErrorMessage(error, "Couldn't export the chats. Try again."));
+      toast.error(getExportErrorMessage(error, "Couldn't export chats. Try again."));
     },
   });
 }

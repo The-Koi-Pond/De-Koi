@@ -1,96 +1,99 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
 } from "react";
-import { ChevronDown, Pencil, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Pencil, Plus } from "lucide-react";
 import { getFiniteNumberInputValue } from "../../../../shared/lib/number-input";
 import { cn } from "../../../../shared/lib/utils";
-import { TRACKER_TEXT_MICRO } from "./tracker-data-sidebar.constants";
+import { TRACKER_TEXT_MICRO, TRACKER_TEXT_ROW } from "./tracker-data-sidebar.constants";
 import { getNumberValueWidth } from "./tracker-display.helpers";
 import "../styles/profile-chrome.css";
 
 export const TRACKER_PROFILE_CARD_FRAME_CLASS = "tracker-profile-card-frame";
-export const TRACKER_PROFILE_CARD_SURFACE_CLASS = "tracker-profile-card-surface";
 export const TRACKER_PROFILE_BODY_TONE_OVERLAY_CLASS = "tracker-profile-body-tone-overlay";
 export const TRACKER_PROFILE_BODY_BOTTOM_RULE_CLASS = "tracker-profile-body-bottom-rule";
 export const TRACKER_PROFILE_SURFACE_TEXTURE_CLASS = "tracker-profile-surface-texture";
 export const TRACKER_PROFILE_SURFACE_TOP_RULE_CLASS = "tracker-profile-surface-top-rule";
-export const TRACKER_PROFILE_FIELD_TILE_CLASS = "group/field tracker-profile-field-tile";
-export const TRACKER_PROFILE_MATERIAL_PANEL_CLASS = "tracker-profile-material-panel";
+export const TRACKER_PROFILE_FIELD_TILE_CLASS = "tracker-profile-field-tile";
 export const TRACKER_PROFILE_STATUS_STRIP_CLASS = "tracker-profile-status-strip";
-export const TRACKER_PROFILE_EMPTY_SURFACE_CLASS = "tracker-profile-empty-surface";
+const TRACKER_PROFILE_EMPTY_SURFACE_CLASS = "tracker-profile-empty-surface";
 
-export function FittedText({
-  children,
-  className,
-  title,
-  minScale = 0.62,
-  align = "left",
-}: {
-  children: string;
+export interface FittedTextProps {
+  children: ReactNode;
   className?: string;
-  title?: string;
   minScale?: number;
   align?: "left" | "center" | "right";
-}) {
-  const containerRef = useRef<HTMLSpanElement>(null);
-  const measureRef = useRef<HTMLSpanElement>(null);
+  title?: string;
+}
+
+export function FittedText({ children, className, minScale = 0.72, align = "left", title }: FittedTextProps) {
+  const containerRef = useRef<HTMLSpanElement | null>(null);
+  const textRef = useRef<HTMLSpanElement | null>(null);
   const [scale, setScale] = useState(1);
 
-  useLayoutEffect(() => {
+  const measure = useCallback(() => {
     const container = containerRef.current;
-    const measure = measureRef.current;
-    if (!container || !measure) return;
+    const text = textRef.current;
+    if (!container || !text) return;
 
-    const updateScale = () => {
-      const availableWidth = container.clientWidth;
-      const naturalWidth = measure.scrollWidth;
-      if (availableWidth <= 0 || naturalWidth <= 0) return;
+    const previousFontSize = text.style.fontSize;
+    text.style.fontSize = "";
+    const available = container.clientWidth;
+    const natural = text.scrollWidth;
+    text.style.fontSize = previousFontSize;
 
-      const nextScale = Math.min(1, Math.max(minScale, (availableWidth - 1) / naturalWidth));
-      setScale((previous) => (Math.abs(previous - nextScale) < 0.01 ? previous : nextScale));
-    };
+    const clampedMin = Math.max(0.5, Math.min(1, minScale));
+    const nextScale =
+      available > 0 && natural > available + 0.5
+        ? Math.max(clampedMin, Math.min(1, Math.floor((available / natural) * 1000) / 1000))
+        : 1;
 
-    updateScale();
+    setScale((current) => (Math.abs(current - nextScale) < 0.005 ? current : nextScale));
+  }, [minScale]);
 
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", updateScale);
-      return () => window.removeEventListener("resize", updateScale);
+  useLayoutEffect(() => {
+    measure();
+    const container = containerRef.current;
+    if (!container) return;
+
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(container);
+      return () => observer.disconnect();
     }
 
-    const resizeObserver = new ResizeObserver(updateScale);
-    resizeObserver.observe(container);
-    resizeObserver.observe(measure);
-    return () => resizeObserver.disconnect();
-  }, [children, minScale]);
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    return undefined;
+  }, [children, measure]);
 
   return (
     <span
       ref={containerRef}
-      title={title ?? children}
+      title={title}
       className={cn(
-        "relative flex min-w-0 max-w-full overflow-hidden whitespace-nowrap",
-        align === "center" && "justify-center text-center",
-        align === "right" && "justify-end text-right",
-        align === "left" && "justify-start text-left",
+        "flex min-w-0 max-w-full items-center overflow-hidden",
+        align === "center"
+          ? "justify-center text-center"
+          : align === "right"
+            ? "justify-end text-right"
+            : "justify-start text-left",
         className,
       )}
     >
       <span
-        ref={measureRef}
-        aria-hidden="true"
-        className="pointer-events-none invisible absolute left-0 top-0 block w-max max-w-none whitespace-nowrap"
-      >
-        {children}
-      </span>
-      <span
-        className="block min-w-0 max-w-full overflow-hidden whitespace-nowrap"
-        style={scale < 0.999 ? { fontSize: `calc(1em * ${scale.toFixed(3)})` } : undefined}
+        ref={textRef}
+        className="block max-w-full truncate whitespace-nowrap"
+        style={scale < 1 ? { fontSize: `calc(1em * ${scale})` } : undefined}
       >
         {children}
       </span>
@@ -98,56 +101,54 @@ export function FittedText({
   );
 }
 
-export function InlineEdit({
-  value,
-  onSave,
-  placeholder = "Empty",
-  className,
-  style,
-  title,
-  fullPreview = false,
-  scrollOnHover = false,
-  showEditHint = true,
-  editHintMode = "inline",
-  twoLinePreview = false,
-  threeLinePreview = false,
-  previewLineCount,
-  previewClassName,
-  previewStyle,
-  fitPreview = false,
-  fitMinScale = 0.62,
-  fitAlign = "left",
-}: {
-  value: string | number | null | undefined;
-  onSave: (value: string) => void;
+export interface InlineEditProps {
+  value: string | null | undefined;
+  onSave?: (value: string) => void;
   placeholder?: string;
   className?: string;
-  style?: CSSProperties;
+  inputClassName?: string;
   title?: string;
-  fullPreview?: boolean;
-  scrollOnHover?: boolean;
-  showEditHint?: boolean;
-  editHintMode?: "inline" | "overlay";
-  twoLinePreview?: boolean;
-  threeLinePreview?: boolean;
-  previewLineCount?: 2 | 3 | 4 | "full";
-  previewClassName?: string;
-  previewStyle?: CSSProperties;
+  ariaLabel?: string;
   fitPreview?: boolean;
   fitMinScale?: number;
   fitAlign?: "left" | "center" | "right";
-}) {
+  scrollOnHover?: boolean;
+  previewLineCount?: 2 | 3 | 4 | "full";
+  twoLinePreview?: boolean;
+  threeLinePreview?: boolean;
+  fullPreview?: boolean;
+  showEditHint?: boolean;
+  editHintMode?: "inline" | "overlay";
+  disabled?: boolean;
+}
+
+export function InlineEdit({
+  value,
+  onSave,
+  placeholder,
+  className,
+  inputClassName,
+  title,
+  ariaLabel,
+  fitPreview = false,
+  fitMinScale = 0.72,
+  fitAlign = "left",
+  scrollOnHover = false,
+  previewLineCount,
+  twoLinePreview = false,
+  threeLinePreview = false,
+  fullPreview = false,
+  showEditHint = true,
+  editHintMode = "inline",
+  disabled = false,
+}: InlineEditProps) {
   const currentValue = value === null || value === undefined ? "" : String(value);
-  const previewText = currentValue || placeholder;
-  const multilinePreviewLineCount = previewLineCount ?? (threeLinePreview ? 3 : twoLinePreview ? 2 : undefined);
-  const useFittedPreview = fitPreview && !fullPreview && !multilinePreviewLineCount;
-  const useHoverScroll = scrollOnHover && !useFittedPreview;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(currentValue);
-  const [scrollActive, setScrollActive] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const scrollFieldRef = useRef<HTMLSpanElement>(null);
-  const scrollMeasureRef = useRef<HTMLSpanElement>(null);
+  const [hoverScrollOffset, setHoverScrollOffset] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const previewContainerRef = useRef<HTMLSpanElement | null>(null);
+  const previewTextRef = useRef<HTMLSpanElement | null>(null);
   const committedRef = useRef(false);
 
   useEffect(() => {
@@ -161,51 +162,135 @@ export function InlineEdit({
     inputRef.current?.select();
   }, [editing]);
 
-  useEffect(() => {
-    setScrollActive((previous) => (previous ? false : previous));
-  }, [currentValue, useHoverScroll]);
-
-  const measureScrollOverflow = () => {
-    if (!useHoverScroll || !currentValue) return;
-    const field = scrollFieldRef.current;
-    const measure = scrollMeasureRef.current;
-    if (!field || !measure) return;
-
-    const nextScrollActive = measure.scrollWidth > field.clientWidth + 1;
-    setScrollActive((previous) => (previous === nextScrollActive ? previous : nextScrollActive));
-  };
-  const resetScrollOverflow = () => {
-    setScrollActive((previous) => (previous ? false : previous));
-  };
-
-  const commit = () => {
+  const commit = useCallback(() => {
     if (committedRef.current) return;
     committedRef.current = true;
     const trimmed = draft.trim();
-    if (trimmed !== currentValue) onSave(trimmed);
+    if (trimmed !== currentValue) {
+      onSave?.(trimmed);
+    }
     setEditing(false);
-  };
+  }, [currentValue, draft, onSave]);
+
+  const cancel = useCallback(() => {
+    committedRef.current = true;
+    setDraft(currentValue);
+    setEditing(false);
+  }, [currentValue]);
+
+  const startHoverScroll = useCallback(() => {
+    if (!scrollOnHover) return;
+    const container = previewContainerRef.current;
+    const text = previewTextRef.current;
+    if (!container || !text) return;
+    const overflow = Math.ceil(text.scrollWidth - container.clientWidth);
+    setHoverScrollOffset(overflow > 2 ? overflow : 0);
+  }, [scrollOnHover]);
+
+  const stopHoverScroll = useCallback(() => {
+    if (hoverScrollOffset !== 0) setHoverScrollOffset(0);
+  }, [hoverScrollOffset]);
+
+  const resolvedLineCount = previewLineCount ?? (fullPreview ? "full" : threeLinePreview ? 3 : twoLinePreview ? 2 : 1);
+  const isMultiline = resolvedLineCount !== 1;
+  const hasValue = currentValue.trim().length > 0;
+  const displayText = hasValue ? currentValue : (placeholder ?? "");
+  const effectiveTitle = title ?? (hasValue ? currentValue : placeholder);
+
+  const multilineClass =
+    resolvedLineCount === "full"
+      ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+      : resolvedLineCount === 4
+        ? "line-clamp-4 whitespace-normal break-words [overflow-wrap:anywhere]"
+        : resolvedLineCount === 3
+          ? "line-clamp-3 whitespace-normal break-words [overflow-wrap:anywhere]"
+          : resolvedLineCount === 2
+            ? "line-clamp-2 whitespace-normal break-words [overflow-wrap:anywhere]"
+            : "truncate whitespace-nowrap";
+
+  const scrollDurationMs = Math.max(600, Math.min(4500, hoverScrollOffset * 28));
+  const scrollStyle: CSSProperties | undefined =
+    scrollOnHover && !isMultiline && !fitPreview
+      ? {
+          transform: hoverScrollOffset > 0 ? `translateX(-${hoverScrollOffset}px)` : "translateX(0px)",
+          transition:
+            hoverScrollOffset > 0 ? `transform ${scrollDurationMs}ms linear 120ms` : "transform 180ms ease-out",
+        }
+      : undefined;
+
+  const previewNode = fitPreview ? (
+    <FittedText
+      minScale={fitMinScale}
+      align={fitAlign}
+      className={cn(
+        "min-w-0 flex-1",
+        !hasValue && "italic text-[color:var(--tracker-inline-muted,var(--muted-foreground))]",
+      )}
+    >
+      {displayText}
+    </FittedText>
+  ) : (
+    <span
+      ref={previewContainerRef}
+      className={cn(
+        "block min-w-0 flex-1 overflow-hidden",
+        !hasValue && "italic text-[color:var(--tracker-inline-muted,var(--muted-foreground))]",
+      )}
+    >
+      <span
+        ref={previewTextRef}
+        className={cn(
+          scrollOnHover && !isMultiline ? "inline-block whitespace-nowrap align-middle" : cn("block", multilineClass),
+        )}
+        style={scrollStyle}
+      >
+        {displayText}
+      </span>
+    </span>
+  );
+
+  if (!onSave || disabled) {
+    return (
+      <span
+        title={effectiveTitle}
+        onMouseEnter={startHoverScroll}
+        onMouseLeave={stopHoverScroll}
+        className={cn(
+          "inline-flex min-w-0 items-center text-left text-[color:var(--tracker-inline-foreground,var(--foreground))]",
+          TRACKER_TEXT_ROW,
+          className,
+        )}
+      >
+        {previewNode}
+      </span>
+    );
+  }
 
   if (editing) {
     return (
       <input
         ref={inputRef}
+        type="text"
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") commit();
-          if (event.key === "Escape") {
-            setDraft(currentValue);
-            setEditing(false);
+          if (event.key === "Enter") {
+            event.preventDefault();
+            commit();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            cancel();
           }
         }}
         onBlur={commit}
-        className={cn(
-          "min-w-0 rounded-sm border border-[var(--tracker-inline-rule,var(--border))] bg-[var(--background)]/50 px-1 py-0.5 text-xs text-[color:var(--tracker-inline-foreground,var(--foreground))] outline-none transition-colors focus:border-[var(--primary)]",
-          className,
-        )}
-        style={style}
         placeholder={placeholder}
+        aria-label={ariaLabel ?? placeholder ?? "Edit value"}
+        className={cn(
+          "w-full min-w-0 rounded-[2px] border border-[var(--primary)]/55 bg-[var(--background)]/88 px-1 py-0 text-[color:var(--tracker-inline-foreground,var(--foreground))] outline-none ring-1 ring-[var(--primary)]/35",
+          TRACKER_TEXT_ROW,
+          className,
+          inputClassName,
+        )}
       />
     );
   }
@@ -214,247 +299,221 @@ export function InlineEdit({
     <button
       type="button"
       onClick={() => setEditing(true)}
-      onMouseEnter={measureScrollOverflow}
-      onFocus={measureScrollOverflow}
-      onMouseLeave={resetScrollOverflow}
-      onBlur={resetScrollOverflow}
-      title={title ?? currentValue}
+      onMouseEnter={startHoverScroll}
+      onMouseLeave={stopHoverScroll}
+      onFocus={startHoverScroll}
+      onBlur={stopHoverScroll}
+      title={effectiveTitle}
+      aria-label={ariaLabel ?? (effectiveTitle ? `${effectiveTitle}. Click to edit.` : "Click to edit")}
       className={cn(
-        "group group/inline relative flex min-w-0 rounded px-0.5 text-left transition-colors hover:bg-[var(--accent)]/55",
-        editHintMode === "inline" && "gap-1",
-        multilinePreviewLineCount ? "items-start overflow-hidden" : "items-center",
+        "group/edit relative inline-flex min-w-0 cursor-text items-center gap-1 rounded-[2px] text-left text-[color:var(--tracker-inline-foreground,var(--foreground))] transition-colors hover:bg-[var(--accent)]/24 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)]",
+        isMultiline && "items-start",
+        TRACKER_TEXT_ROW,
         className,
       )}
-      style={style}
     >
-      {useHoverScroll && currentValue ? (
+      {previewNode}
+      {showEditHint && (
         <span
-          ref={scrollMeasureRef}
           aria-hidden="true"
-          className="pointer-events-none absolute left-0 top-0 block h-0 w-max max-w-none overflow-hidden whitespace-nowrap opacity-0"
-        >
-          {currentValue}
-        </span>
-      ) : null}
-      {useFittedPreview ? (
-        <FittedText
-          minScale={fitMinScale}
-          align={fitAlign}
           className={cn(
-            "flex-1",
-            currentValue
-              ? "text-[color:var(--tracker-inline-foreground,var(--foreground))]"
-              : "italic text-[color:var(--tracker-inline-muted,var(--muted-foreground))]",
+            "pointer-events-none text-[color:var(--tracker-inline-muted,var(--muted-foreground))] opacity-0 transition-opacity group-hover/edit:opacity-75 group-focus-visible/edit:opacity-75",
+            editHintMode === "overlay" ? "absolute right-0.5 top-0.5" : "shrink-0",
           )}
         >
-          {previewText}
-        </FittedText>
-      ) : (
-        <span
-          ref={useHoverScroll ? scrollFieldRef : undefined}
-          className={cn(
-            "min-w-0",
-            useHoverScroll
-              ? cn("block overflow-hidden whitespace-nowrap", scrollActive ? "roleplay-hud-scroll-field" : "truncate")
-              : multilinePreviewLineCount === "full"
-                ? "flex-1 whitespace-normal break-words leading-[1.12]"
-                : multilinePreviewLineCount === 4
-                  ? "line-clamp-4 flex-1 whitespace-normal break-words leading-[1.12]"
-                  : multilinePreviewLineCount === 3
-                    ? "line-clamp-3 flex-1 whitespace-normal break-words leading-[1.14]"
-                    : multilinePreviewLineCount === 2
-                      ? "line-clamp-2 flex-1 whitespace-normal break-words leading-[1.15]"
-                      : fullPreview
-                        ? "whitespace-nowrap leading-tight"
-                        : "truncate",
-            currentValue
-              ? "text-[color:var(--tracker-inline-foreground,var(--foreground))]"
-              : "italic text-[color:var(--tracker-inline-muted,var(--muted-foreground))]",
-            previewClassName,
-          )}
-          style={previewStyle}
-        >
-          {useHoverScroll && currentValue && scrollActive ? (
-            <span className="roleplay-hud-scroll-track">
-              <span className="pr-6">{currentValue}</span>
-              <span className="pr-6" aria-hidden>
-                {currentValue}
-              </span>
-            </span>
-          ) : (
-            previewText
-          )}
+          <Pencil size="0.5625rem" />
         </span>
       )}
-      <Pencil
-        size="0.5625rem"
-        className={cn(
-          "shrink-0 text-[color:var(--tracker-inline-muted,var(--muted-foreground))] opacity-0 transition-opacity group-hover/inline:opacity-60",
-          (!showEditHint || fullPreview) && "hidden",
-          (useHoverScroll || editHintMode === "overlay") &&
-            "pointer-events-none absolute right-0.5 top-1/2 -translate-y-1/2",
-        )}
-      />
     </button>
   );
+}
+
+export interface InlineNumberProps {
+  value: number;
+  onChange?: (value: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+  className?: string;
+  title?: string;
+  ariaLabel?: string;
+  disabled?: boolean;
 }
 
 export function InlineNumber({
   value,
   onChange,
-  className,
   min,
+  max,
+  step = 1,
+  className,
   title,
-}: {
-  value: number;
-  onChange: (value: number) => void;
-  className?: string;
-  min?: number;
-  title?: string;
-}) {
-  const width = getNumberValueWidth(value);
+  ariaLabel,
+  disabled = false,
+}: InlineNumberProps) {
+  const safeValue = Number.isFinite(value) ? value : 0;
+
+  if (!onChange || disabled) {
+    return (
+      <span
+        title={title}
+        className={cn(
+          "inline-block tabular-nums text-[color:var(--tracker-inline-number,var(--foreground))]",
+          TRACKER_TEXT_MICRO,
+          className,
+        )}
+      >
+        {safeValue}
+      </span>
+    );
+  }
 
   return (
     <input
       type="number"
-      value={Number.isFinite(value) ? value : 0}
+      value={safeValue}
+      min={min}
+      max={max}
+      step={step}
       onChange={(event) => {
-        onChange(getFiniteNumberInputValue(event.currentTarget.valueAsNumber, 0, { min }));
+        const next = getFiniteNumberInputValue(event.currentTarget.valueAsNumber, 0, { min, max });
+        onChange(next);
       }}
       title={title}
-      style={{ width }}
+      aria-label={ariaLabel ?? title ?? "Numeric value"}
+      style={{ width: getNumberValueWidth(safeValue) }}
       className={cn(
-        "rounded bg-transparent px-1 py-0.5 text-right text-[0.625rem] tabular-nums text-[color:var(--tracker-inline-number,var(--tracker-inline-foreground,var(--foreground)))] outline-none transition-colors hover:bg-[var(--accent)]/45 focus:bg-[var(--background)] focus:ring-1 focus:ring-[var(--primary)] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+        "min-w-[1.25rem] rounded-[2px] bg-transparent px-0.5 text-center tabular-nums text-[color:var(--tracker-inline-number,var(--foreground))] outline-none transition-colors hover:bg-[var(--accent)]/24 focus:bg-[var(--background)]/75 focus:ring-1 focus:ring-[var(--primary)] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+        TRACKER_TEXT_MICRO,
         className,
       )}
     />
   );
 }
 
-export function AddRowButton({
-  children,
-  onClick,
-  title,
-  className,
-}: {
-  children?: ReactNode;
+export interface AddRowButtonProps {
   onClick: () => void;
+  label?: string;
   title?: string;
   className?: string;
-}) {
-  const label = title ?? (typeof children === "string" ? `Add ${children}` : "Add row");
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={label}
-      aria-label={label}
-      className={cn(
-        "flex items-center justify-center rounded-sm bg-[var(--primary)]/8 text-[0.625rem] font-medium text-[var(--primary)] ring-1 ring-[var(--primary)]/16 transition-colors hover:bg-[var(--primary)]/14 hover:ring-[var(--primary)]/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] active:scale-95",
-        children ? "min-h-5 gap-1 px-1 py-0.5" : "h-4 w-4 p-0",
-        className,
-      )}
-    >
-      <Plus size={children ? "0.625rem" : "0.6875rem"} />
-      {children}
-    </button>
-  );
+  disabled?: boolean;
 }
 
-export function SectionIconButton({
-  children,
-  onClick,
-  title,
-  disabled,
-  pressed,
-  tone = "utility",
-  className,
-}: {
-  children: ReactNode;
-  onClick: () => void;
-  title: string;
-  disabled?: boolean;
-  pressed?: boolean;
-  tone?: "utility" | "feature";
-  className?: string;
-}) {
+export function AddRowButton({ onClick, label = "Add", title, className, disabled = false }: AddRowButtonProps) {
+  const effectiveTitle = title ?? label;
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
-      title={title}
-      aria-label={title}
-      aria-pressed={pressed}
+      title={effectiveTitle}
+      aria-label={effectiveTitle}
       className={cn(
-        "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-40",
-        tone === "feature"
-          ? pressed
-            ? "bg-[var(--primary)]/10 text-[var(--primary)] ring-1 ring-[var(--primary)]/18 hover:bg-[var(--primary)]/14"
-            : "text-[var(--muted-foreground)]/45 hover:bg-[var(--secondary)]/65 hover:text-[var(--primary)]/86"
-          : "text-[var(--muted-foreground)]/62 hover:bg-[var(--secondary)]/65 hover:text-[var(--primary)]",
+        "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--primary)]/14 hover:text-[var(--primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] active:scale-95 disabled:pointer-events-none disabled:opacity-45",
         className,
       )}
     >
-      {children}
+      <Plus size="0.6875rem" />
     </button>
   );
 }
 
-export function InlineAddRow({
+export interface SectionIconButtonProps {
+  icon?: ReactNode;
+  children?: ReactNode;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
+  title: string;
+  ariaLabel?: string;
+  tone?: "utility" | "feature";
+  pressed?: boolean;
+  disabled?: boolean;
+  className?: string;
+}
+
+export function SectionIconButton({
+  icon,
+  children,
   onClick,
   title,
-  label,
+  ariaLabel,
+  tone = "utility",
+  pressed,
+  disabled = false,
   className,
-}: {
-  onClick: () => void;
-  title: string;
-  label?: string;
-  className?: string;
-}) {
+}: SectionIconButtonProps) {
   return (
     <button
       type="button"
       onClick={onClick}
       title={title}
-      aria-label={title}
+      aria-label={ariaLabel ?? title}
+      aria-pressed={pressed}
+      disabled={disabled}
       className={cn(
-        "flex min-h-5 w-full items-center gap-1 border-t border-[var(--border)]/30 px-1 py-0.5 text-left font-semibold text-[var(--foreground)]/42 transition-colors hover:bg-[var(--primary)]/10 hover:text-[var(--primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--primary)]",
+        "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] active:scale-95 disabled:pointer-events-none disabled:opacity-45",
+        tone === "feature"
+          ? pressed
+            ? "bg-[var(--primary)]/18 text-[var(--primary)] ring-1 ring-inset ring-[var(--primary)]/40 hover:bg-[var(--primary)]/24"
+            : "text-[var(--muted-foreground)] hover:bg-[var(--primary)]/12 hover:text-[var(--primary)]"
+          : pressed
+            ? "bg-[var(--accent)]/55 text-[var(--foreground)]"
+            : "text-[var(--muted-foreground)] hover:bg-[var(--accent)]/40 hover:text-[var(--foreground)]",
+        className,
+      )}
+    >
+      {icon ?? children}
+    </button>
+  );
+}
+
+export interface InlineAddRowProps {
+  label: string;
+  onClick: () => void;
+  className?: string;
+  disabled?: boolean;
+}
+
+export function InlineAddRow({ label, onClick, className, disabled = false }: InlineAddRowProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={cn(
+        "flex w-full items-center justify-center gap-1 rounded-[3px] border border-dashed border-[var(--tracker-profile-rule,var(--border))]/75 bg-[var(--card)]/35 px-1.5 py-0.5 font-medium text-[var(--tracker-profile-muted-text,var(--muted-foreground))] transition-colors hover:border-[var(--primary)]/50 hover:bg-[var(--primary)]/10 hover:text-[var(--primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] disabled:pointer-events-none disabled:opacity-45",
         TRACKER_TEXT_MICRO,
         className,
       )}
     >
-      <Plus size="0.625rem" className="shrink-0" />
-      <span className="truncate">{label ?? title}</span>
+      <Plus size="0.625rem" />
+      <span>{label}</span>
     </button>
   );
+}
+
+export interface SectionHeaderProps {
+  icon?: ReactNode;
+  title: string;
+  badge?: ReactNode;
+  action?: ReactNode;
+  addAction?: ReactNode;
+  collapsed?: boolean;
+  onToggle?: () => void;
+  className?: string;
 }
 
 export function SectionHeader({
   icon,
   title,
   badge,
-  badgeTitle,
   action,
   addAction,
-  className,
   collapsed = false,
   onToggle,
-}: {
-  icon: ReactNode;
-  title: string;
-  badge?: ReactNode;
-  badgeTitle?: string;
-  action?: ReactNode;
-  addAction?: ReactNode;
-  className?: string;
-  collapsed?: boolean;
-  onToggle?: () => void;
-}) {
-  const collapsible = !!onToggle;
-  const toggleTitle = `${collapsed ? "Expand" : "Collapse"} ${title}`;
+  className,
+}: SectionHeaderProps) {
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (!onToggle || event.target !== event.currentTarget) return;
+    if (!onToggle) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       onToggle();
@@ -463,78 +522,86 @@ export function SectionHeader({
 
   return (
     <div
-      role={collapsible ? "button" : undefined}
-      tabIndex={collapsible ? 0 : undefined}
-      aria-expanded={collapsible ? !collapsed : undefined}
-      title={collapsible ? toggleTitle : undefined}
+      role={onToggle ? "button" : undefined}
+      tabIndex={onToggle ? 0 : undefined}
+      aria-expanded={onToggle ? !collapsed : undefined}
       onClick={onToggle}
       onKeyDown={handleKeyDown}
       className={cn(
-        "relative flex min-h-5 items-center gap-1 border-b border-[var(--border)]/42 px-1 py-0.5",
-        collapsible &&
-          "cursor-pointer select-none transition-colors hover:bg-[var(--accent)]/18 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--primary)]/50",
+        "relative z-[2] flex min-h-6 items-center justify-between gap-1.5 border-b border-[var(--border)]/55 bg-[var(--card)]/50 px-1.5 py-0.5 select-none",
+        onToggle &&
+          "cursor-pointer transition-colors hover:bg-[var(--accent)]/24 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--primary)]",
         className,
       )}
     >
-      {collapsible && (
-        <span className="flex h-3.5 w-3 shrink-0 items-center justify-center" aria-hidden="true">
-          <ChevronDown
-            size="0.6875rem"
-            className={cn(
-              "text-[color:var(--tracker-profile-display-solid,var(--primary))] opacity-60 transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]",
-              collapsed && "-rotate-90",
-            )}
-          />
-        </span>
-      )}
-      <span
-        className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[color:var(--tracker-profile-display-solid,var(--primary))] opacity-75"
-        aria-hidden="true"
-      >
-        {icon}
-      </span>
-      <span
-        className={cn(
-          "min-w-0 flex-1 truncate font-semibold uppercase tracking-[0.08em] text-[var(--foreground)]/62",
-          TRACKER_TEXT_MICRO,
+      <div className="flex min-w-0 items-center gap-1">
+        {onToggle && (
+          <span className="shrink-0 text-[var(--muted-foreground)]/80" aria-hidden="true">
+            {collapsed ? <ChevronRight size="0.6875rem" /> : <ChevronDown size="0.6875rem" />}
+          </span>
         )}
-      >
-        {title}
-      </span>
-      {(badge !== undefined && badge !== null) || action || addAction ? (
-        <div className="ml-0.5 flex shrink-0 items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
-          {badge !== undefined && badge !== null && (
-            <span
-              className="shrink-0 rounded-sm border border-[var(--border)]/26 bg-[var(--background)]/16 px-1 py-0.5 text-[0.5625rem] font-semibold uppercase leading-none tabular-nums text-[var(--foreground)]/62"
-              title={badgeTitle}
-            >
-              {badge}
-            </span>
-          )}
-          {action}
+        {icon && (
+          <span className="shrink-0 text-[var(--primary)]/85" aria-hidden="true">
+            {icon}
+          </span>
+        )}
+        <span className="truncate text-[0.625rem] font-semibold uppercase tracking-[0.06em] text-[var(--foreground)]/90">
+          {title}
+        </span>
+        {badge !== undefined && badge !== null && (
+          <span className="shrink-0 rounded-[2px] border border-[var(--border)]/55 bg-[var(--background)]/45 px-1 py-px text-[0.5625rem] font-semibold leading-none tabular-nums text-[var(--muted-foreground)]">
+            {badge}
+          </span>
+        )}
+      </div>
+      {(addAction || action) && (
+        <div
+          className="flex shrink-0 items-center gap-0.5"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
+        >
           {addAction}
+          {action}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }
 
-export function TrackerReadabilityVeil({ strength = "soft" }: { strength?: "soft" | "strong" }) {
-  const background =
+export function TrackerReadabilityVeil({
+  className,
+  strength = "soft",
+}: {
+  className?: string;
+  strength?: "soft" | "strong";
+}) {
+  const top =
     strength === "strong"
-      ? "linear-gradient(180deg,color-mix(in srgb,var(--background) var(--tracker-profile-contrast-strong-top,40%),transparent) 0%,color-mix(in srgb,var(--card) var(--tracker-profile-contrast-strong-mid,30%),transparent) 52%,color-mix(in srgb,var(--background) var(--tracker-profile-contrast-strong-bottom,42%),transparent) 100%)"
-      : "linear-gradient(180deg,color-mix(in srgb,var(--background) var(--tracker-profile-contrast-soft-top,30%),transparent) 0%,color-mix(in srgb,var(--card) var(--tracker-profile-contrast-soft-mid,22%),transparent) 58%,color-mix(in srgb,var(--background) var(--tracker-profile-contrast-soft-bottom,32%),transparent) 100%)";
-
-  return <div className="pointer-events-none absolute inset-0 z-0" style={{ background }} />;
-}
-
-export function TrackerProfileDisplayWash({ className, opacity }: { className?: string; opacity?: string }) {
-  const style = {
-    "--tracker-profile-display-wash-local-opacity": opacity ?? "var(--tracker-profile-body-wash-opacity)",
-  } as CSSProperties;
+      ? "var(--tracker-profile-contrast-strong-top, 38%)"
+      : "var(--tracker-profile-contrast-soft-top, 24%)";
+  const mid =
+    strength === "strong"
+      ? "var(--tracker-profile-contrast-strong-mid, 28%)"
+      : "var(--tracker-profile-contrast-soft-mid, 16%)";
+  const bottom =
+    strength === "strong"
+      ? "var(--tracker-profile-contrast-strong-bottom, 44%)"
+      : "var(--tracker-profile-contrast-soft-bottom, 28%)";
 
   return (
-    <div className={cn("tracker-profile-display-wash", className)} style={style}>
+    <div
+      aria-hidden="true"
+      className={cn("pointer-events-none absolute inset-0 z-0", className)}
+      style={{
+        background: `linear-gradient(180deg, color-mix(in srgb, var(--background) ${top}, transparent) 0%, color-mix(in srgb, var(--background) ${mid}, transparent) 48%, color-mix(in srgb, var(--background) ${bottom}, transparent) 100%)`,
+      }}
+    />
+  );
+}
+
+export function TrackerProfileDisplayWash({ className }: { className?: string }) {
+  return (
+    <div aria-hidden="true" className={cn("tracker-profile-display-wash", className)}>
       <div className="tracker-profile-display-wash-layer" />
     </div>
   );
@@ -543,34 +610,36 @@ export function TrackerProfileDisplayWash({ className, opacity }: { className?: 
 export function TrackerProfileEdgeHighlight({
   className,
   strength = "soft",
-  showBottom = true,
 }: {
   className?: string;
   strength?: "soft" | "strong";
-  showBottom?: boolean;
 }) {
-  const strengthClass =
-    strength === "strong" ? "tracker-profile-edge-highlight--strong" : "tracker-profile-edge-highlight--soft";
-
   return (
-    <div className={cn("tracker-profile-edge-highlight", strengthClass, className)}>
+    <div
+      aria-hidden="true"
+      className={cn(
+        "tracker-profile-edge-highlight",
+        strength === "strong" ? "tracker-profile-edge-highlight--strong" : "tracker-profile-edge-highlight--soft",
+        className,
+      )}
+    >
       <div className="tracker-profile-edge-highlight-ring" />
       <div className="tracker-profile-edge-highlight-glint" />
       <div className="tracker-profile-edge-highlight-side tracker-profile-edge-highlight-side-left" />
       <div className="tracker-profile-edge-highlight-side tracker-profile-edge-highlight-side-right" />
-      {showBottom && <div className="tracker-profile-edge-highlight-bottom" />}
+      <div className="tracker-profile-edge-highlight-bottom" />
     </div>
   );
 }
 
 export function TrackerPortraitStageBackdrop({ media, className }: { media?: string | null; className?: string }) {
   return (
-    <div className={cn("tracker-portrait-backdrop", className)}>
+    <div aria-hidden="true" className={cn("tracker-portrait-backdrop", className)}>
       <div className="tracker-portrait-backdrop-base" />
       <div className="tracker-portrait-backdrop-box-layer" />
-      {media ? (
-        <img src={media} alt="" aria-hidden="true" className="tracker-portrait-backdrop-media" draggable={false} />
-      ) : null}
+      {media && (
+        <img src={media} alt="" aria-hidden="true" draggable={false} className="tracker-portrait-backdrop-media" />
+      )}
       <div className="tracker-portrait-backdrop-light" />
       <div className="tracker-portrait-backdrop-veil" />
       <div className="tracker-portrait-backdrop-side-mask tracker-portrait-backdrop-side-mask-left" />
@@ -582,10 +651,27 @@ export function TrackerPortraitStageBackdrop({ media, className }: { media?: str
   );
 }
 
-export function EmptySection({ children }: { children: ReactNode }) {
+export function EmptySection({
+  message,
+  text,
+  children,
+  className,
+}: {
+  message?: string;
+  text?: string;
+  children?: ReactNode;
+  className?: string;
+}) {
   return (
-    <div className="rounded-sm border border-dashed border-[var(--tracker-inline-rule,var(--border))] px-1 py-1 text-center text-[0.6875rem] text-[color:var(--tracker-inline-muted,var(--muted-foreground))]">
-      {children}
-    </div>
+    <p
+      className={cn(
+        TRACKER_PROFILE_EMPTY_SURFACE_CLASS,
+        "px-2 py-1.5 text-center italic text-[var(--muted-foreground)]",
+        TRACKER_TEXT_MICRO,
+        className,
+      )}
+    >
+      {children ?? message ?? text}
+    </p>
   );
 }

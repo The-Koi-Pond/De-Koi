@@ -1,295 +1,278 @@
-import { isRecord, parseRecord } from "./runtime-records";
+import { isRecord, parseRecord, readString } from "./runtime-records";
 
 const WORLD_STATE_FIELDS = ["date", "time", "location", "weather", "temperature"] as const;
-const STABLE_EXPLICIT_FIELDS = ["date", "time", "temperature"] as const;
-const TEXT_FALLBACK_KEYS = ["text", "summary", "value", "content", "result"] as const;
+type WorldStateField = (typeof WORLD_STATE_FIELDS)[number];
+const STABILIZED_EXPLICIT_FIELDS = ["date", "time", "temperature"] as const;
 
-type WorldStateAgentField = (typeof WORLD_STATE_FIELDS)[number];
-export type WorldStateAgentPatch = Partial<Record<WorldStateAgentField, string | null>>;
-type StableExplicitField = (typeof STABLE_EXPLICIT_FIELDS)[number];
+export type WorldStateAgentPatch = {
+  date?: string | null;
+  time?: string | null;
+  location?: string | null;
+  weather?: string | null;
+  temperature?: string | null;
+};
 
 export interface WorldStateAgentPatchOptions {
   allowFreeform?: boolean;
   sourceText?: string | null;
-  previousWorldState?: Partial<Record<WorldStateAgentField, unknown>> | null;
+  previousWorldState?: Partial<Record<WorldStateField, unknown>> | null;
 }
 
-function readNullableWorldStateString(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
+const TEMPERATURE_REGEX =
+  /(?:^|[^\w])(-?\d+(?:\.\d+)?\s*(?:°\s*[CFK](?![A-Za-z])|[°º]\s*(?![A-Za-z])|\bdegrees?(?:\s*(?:celsius|fahrenheit|centigrade|kelvin|c|f))?\b|(?<=\d)\s*[CF]\b))/i;
+
+const WEEKDAY_PATTERN = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)";
+const MONTH_PATTERN =
+  "(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\\.?|Feb\\.?|Mar\\.?|Apr\\.?|Jun\\.?|Jul\\.?|Aug\\.?|Sep\\.?|Sept\\.?|Oct\\.?|Nov\\.?|Dec\\.?)";
+
+const EXPLICIT_DATE_PATTERNS: RegExp[] = [
+  new RegExp(`\\b${MONTH_PATTERN}\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s*\\d{2,4})?\\b`, "i"),
+  new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_PATTERN}(?:,?\\s*\\d{2,4})?\\b`, "i"),
+  /\b\d{4}-\d{1,2}-\d{1,2}\b/,
+  /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/,
+  /\bDay\s+\d+\b/i,
+  new RegExp(`\\b${WEEKDAY_PATTERN}\\b`, "i"),
+];
+
+const EXPLICIT_TIME_PATTERNS: RegExp[] = [
+  /\b\d{1,2}:\d{2}(?:\s*[ap]\.?m\.?)?\b/i,
+  /\b\d{1,2}\s*[ap]\.?m\.?\b/i,
+  /\b\d{1,2}\s+o['’]?clock\b/i,
+  /\b(?:early\s+morning|late\s+morning|early\s+afternoon|late\s+afternoon|late\s+night|midnight|midday|sunrise|sunset|twilight|morning|afternoon|evening|night|dawn|dusk|noon)\b/i,
+];
+
+const WEATHER_REGEX =
+  /\b(?:partly\s+cloudy|mostly\s+cloudy|light\s+rain|heavy\s+rain|thunderstorms?|rainy|raining|rain|drizzling|drizzle|stormy|storm|snowy|snowing|snow|blizzard|overcast|cloudy|clouds|sunny|sunshine|clear(?:\s+skies?)?|foggy|fog|misty|mist|hazy|haze|windy|breezy|gale|humid|muggy|sleet|hail|showers|thunder|lightning|freezing|frosty|chilly|crisp|mild|warm|hot|sweltering|cold)\b/i;
+
+const FREEFORM_HEADER_REGEX = /^(?:world[\s_-]*state|game[\s_-]*state[\s_-]*update)\s*:\s*/i;
+
+const LABELED_FIELD_REGEX = /^(date|time|location|place|weather|temperature|temp)\s*:\s*(.+)$/i;
+
+function normalizeScalarField(value: unknown): string | null {
   if (typeof value === "string") {
-    const text = value.trim();
-    return text.length ? text : null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
   }
-  if (typeof value === "number" || typeof value === "bigint") return String(value);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
   return null;
 }
 
-function structuredWorldStatePatch(data: unknown): WorldStateAgentPatch | null {
-  const record = parseRecord(data);
-  if (!Object.keys(record).length) return null;
+function extractStructuredFieldsFromRecord(record: Record<string, unknown>): WorldStateAgentPatch | null {
+  const nestedCandidates = [record.worldState, record.world_state, record.state]
+    .map((candidate) => parseRecord(candidate))
+    .filter((candidate) => Object.keys(candidate).length > 0);
 
   const patch: WorldStateAgentPatch = {};
-  for (const field of WORLD_STATE_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(record, field)) {
-      patch[field] = readNullableWorldStateString(record[field]);
+  let found = false;
+
+  for (const source of [...nestedCandidates, record]) {
+    for (const field of WORLD_STATE_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(source, field)) {
+        patch[field] = normalizeScalarField(source[field]);
+        found = true;
+      }
     }
   }
-  return Object.keys(patch).length ? patch : null;
+
+  return found ? patch : null;
 }
 
-function nestedStructuredWorldStatePatch(data: unknown): WorldStateAgentPatch | null {
-  const record = parseRecord(data);
-  for (const key of ["worldState", "world_state", "state"] as const) {
-    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
-    const patch = structuredWorldStatePatch(record[key]);
-    if (patch) return patch;
-  }
-  return null;
+function stripMarkdownFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n?([\s\S]*?)\r?\n?```$/);
+  return fenced ? (fenced[1] ?? "").trim() : trimmed;
 }
 
-function textFallback(data: unknown): string | null {
-  if (typeof data === "string") {
-    const text = data.trim();
-    return text.length ? text : null;
-  }
-  if (!isRecord(data)) return null;
-  for (const key of TEXT_FALLBACK_KEYS) {
-    const text = readNullableWorldStateString(data[key]);
-    if (text) return text;
-  }
-  return null;
-}
-
-function removeFences(text: string): string {
-  return text.replace(/```(?:[a-z0-9_-]+)?/gi, "").trim();
-}
-
-function structuredWorldStatePatchFromText(text: string): WorldStateAgentPatch | null {
-  const jsonMatch = removeFences(text).match(/(\{[\s\S]*\})/);
-  if (!jsonMatch) return null;
+function tryExtractEmbeddedJsonPatch(text: string): WorldStateAgentPatch | null {
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace < 0 || lastBrace <= firstBrace) return null;
   try {
-    return structuredWorldStatePatch(JSON.parse(jsonMatch[1]!));
+    const parsed: unknown = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+    if (!isRecord(parsed)) return null;
+    return extractStructuredFieldsFromRecord(parsed);
   } catch {
     return null;
   }
 }
 
-function normalizeFreeformWorldStateText(text: string): string {
-  return removeFences(text)
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .flatMap((line) => {
-      if (/^(?:world[-_\s]*state|game[-_\s]*state(?:[-_\s]*update)?)$/i.test(line)) return [];
-      const stripped = line
-        .replace(/^(?:world[-_\s]*state|game[-_\s]*state(?:[-_\s]*update)?)\b\s*(?::|=|-|–|—)?\s*/i, "")
-        .trim();
-      return stripped ? [stripped] : [];
-    })
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim();
+function extractExplicitTemperature(text: string): string | null {
+  const match = text.match(TEMPERATURE_REGEX);
+  return match?.[1]?.trim() || null;
 }
 
-function looksLikeDate(text: string): boolean {
-  return /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday|next\s+day|following\s+day|day\s+\d+|january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4})\b/i.test(
-    text,
-  );
+function extractExplicitDate(text: string): string | null {
+  for (const pattern of EXPLICIT_DATE_PATTERNS) {
+    const match = text.match(pattern);
+    if (match?.[0]?.trim()) return match[0].trim();
+  }
+  return null;
 }
 
-function looksLikeTime(text: string): boolean {
-  return /\b(?:dawn|daybreak|sunrise|morning|noon|afternoon|sunset|dusk|evening|night|midnight|twilight|hours?\s+later|later\s+that\s+(?:morning|afternoon|evening|night)|hour|late|early|\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm|a\.m\.|p\.m\.))\b/i.test(
-    text,
-  );
+function extractExplicitTime(text: string): string | null {
+  for (const pattern of EXPLICIT_TIME_PATTERNS) {
+    const match = text.match(pattern);
+    if (match?.[0]?.trim()) return match[0].trim();
+  }
+  return null;
 }
 
-function looksLikeWeather(text: string): boolean {
-  return /\b(?:clear|cloudy|clouds|overcast|rain|rainy|drizzle|storm|stormy|thunder|lightning|snow|snowy|blizzard|fog|foggy|mist|misty|wind|windy|gale|hail|sleet|humid|dry)\b/i.test(
-    text,
-  );
-}
-
-function looksLikeTemperature(text: string): boolean {
-  return /\b(?:-?\d+(?:\.\d+)?\s*(?:°|degrees?\s*)?(?:c|f|celsius|fahrenheit)|freezing|cold|cool|chilly|frigid|icy|mild|temperate|warm|hot|scorching|sweltering)\b/i.test(
-    text,
-  );
-}
-
-function readPreviousField(
-  previousWorldState: WorldStateAgentPatchOptions["previousWorldState"],
-  field: WorldStateAgentField,
+function extractExplicitFieldFromSource(
+  field: (typeof STABILIZED_EXPLICIT_FIELDS)[number],
+  sourceText: string,
 ): string | null {
-  if (!previousWorldState) return null;
-  return readNullableWorldStateString(previousWorldState[field]);
+  if (field === "date") return extractExplicitDate(sourceText);
+  if (field === "time") return extractExplicitTime(sourceText);
+  return extractExplicitTemperature(sourceText);
 }
 
-function normalizeSpaces(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
+function parseFreeformWorldState(rawText: string): WorldStateAgentPatch | null {
+  const unfenced = stripMarkdownFences(rawText);
+  if (!unfenced) return null;
 
-function titleCaseWord(text: string): string {
-  const lower = text.toLowerCase();
-  return `${lower.charAt(0).toUpperCase()}${lower.slice(1)}`;
-}
+  const embedded = tryExtractEmbeddedJsonPatch(unfenced);
+  if (embedded) return embedded;
 
-function normalizeTimeSuffix(text: string): string {
-  return normalizeSpaces(text).replace(
-    /\s*(a\.m\.|p\.m\.|am|pm)\b/i,
-    (match) => ` ${match.replace(/\./g, "").toUpperCase().trim()}`,
-  );
-}
+  const cleaned = unfenced
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(FREEFORM_HEADER_REGEX, "").trim())
+    .filter((line) => line.length > 0)
+    .join(" — ");
 
-function normalizeTemperature(text: string): string {
-  return normalizeSpaces(text)
-    .replace(/\s+/g, "")
-    .replace(/\u00b0?([CF])$/i, (_match, unit: string) => `\u00b0${unit.toUpperCase()}`)
-    .replace(/celsius$/i, "\u00b0C")
-    .replace(/fahrenheit$/i, "\u00b0F");
-}
+  if (!cleaned) return null;
 
-function exactDateFromText(text: string): string | null {
-  const weekday = text.match(/\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i)?.[0];
-  if (weekday) return titleCaseWord(weekday);
-
-  const monthDate = text.match(
-    /\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(?:,\s*\d{2,4})?\b/i,
-  )?.[0];
-  if (monthDate) return normalizeSpaces(monthDate);
-
-  const numericDate = text.match(/\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/)?.[0];
-  if (numericDate) return numericDate;
-
-  const storyDay = text.match(/\bday\s+\d+\b/i)?.[0];
-  return storyDay ? normalizeSpaces(storyDay) : null;
-}
-
-function exactTimeFromText(text: string): string | null {
-  const clock = text.match(/\b\d{1,2}:\d{2}\s*(?:am|pm|a\.m\.|p\.m\.)?\b/i)?.[0];
-  if (clock) return normalizeTimeSuffix(clock);
-
-  const hour = text.match(/\b\d{1,2}\s*(?:am|pm|a\.m\.|p\.m\.)\b/i)?.[0];
-  if (hour) return normalizeTimeSuffix(hour);
-
-  const named = text.match(
-    /\b(?:noon|midnight|dawn|daybreak|sunrise|morning|afternoon|sunset|dusk|evening|night|twilight)\b/i,
-  )?.[0];
-  return named ? normalizeSpaces(named) : null;
-}
-
-function exactTemperatureFromText(text: string): string | null {
-  const unitTemperature = text.match(/\b-?\d+(?:\.\d+)?\s*(?:\u00b0\s*)?(?:c|f|celsius|fahrenheit)\b/i)?.[0];
-  if (unitTemperature) return normalizeTemperature(unitTemperature);
-
-  const degreeTemperature = text.match(
-    /\b(?:temperature|thermometer|air|room|outside|inside|weather)\b[^.?!;\n]{0,60}\b-?\d+(?:\.\d+)?\s*degrees?\b/i,
-  )?.[0];
-  if (!degreeTemperature) return null;
-  const value = degreeTemperature.match(/\b-?\d+(?:\.\d+)?\s*degrees?\b/i)?.[0];
-  return value ? normalizeSpaces(value) : null;
-}
-
-function explicitWorldStateFactsFromText(text: string | null | undefined): WorldStateAgentPatch {
-  const sourceText = (text ?? "").trim();
-  if (!sourceText) return {};
-  const patch: WorldStateAgentPatch = {};
-  const date = exactDateFromText(sourceText);
-  const time = exactTimeFromText(sourceText);
-  const temperature = exactTemperatureFromText(sourceText);
-  if (date) patch.date = date;
-  if (time) patch.time = time;
-  if (temperature) patch.temperature = temperature;
-  return patch;
-}
-
-function sourceMentionsStableField(text: string | null | undefined, field: StableExplicitField): boolean {
-  const sourceText = (text ?? "").trim();
-  if (!sourceText) return false;
-  if (field === "date") return looksLikeDate(sourceText);
-  if (field === "time") return looksLikeTime(sourceText);
-  return looksLikeTemperature(sourceText);
-}
-
-function stabilizeExplicitFields(
-  patch: WorldStateAgentPatch | null,
-  options: WorldStateAgentPatchOptions,
-): WorldStateAgentPatch | null {
-  const explicitFacts = explicitWorldStateFactsFromText(options.sourceText);
-  if (!patch && Object.keys(explicitFacts).length === 0) return null;
-
-  const nextPatch: WorldStateAgentPatch = { ...(patch ?? {}) };
-  for (const field of STABLE_EXPLICIT_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(explicitFacts, field)) {
-      nextPatch[field] = explicitFacts[field] ?? null;
-      continue;
-    }
-
-    if (!Object.prototype.hasOwnProperty.call(nextPatch, field)) continue;
-    if (sourceMentionsStableField(options.sourceText, field)) continue;
-    const previous = readPreviousField(options.previousWorldState, field);
-    if (previous) nextPatch[field] = previous;
-  }
-
-  for (const field of WORLD_STATE_FIELDS) {
-    if (!Object.prototype.hasOwnProperty.call(nextPatch, field)) continue;
-    if (readNullableWorldStateString(nextPatch[field])) continue;
-    const previous = readPreviousField(options.previousWorldState, field);
-    if (previous) nextPatch[field] = previous;
-  }
-
-  return Object.keys(nextPatch).length ? nextPatch : null;
-}
-
-function freeformWorldStatePatch(text: string): WorldStateAgentPatch | null {
-  const normalized = normalizeFreeformWorldStateText(text);
-  if (!normalized) return null;
-
-  const parts = normalized
-    .split(/\s+(?:-|–|—)\s+/)
+  const parts = cleaned
+    .split(/\s+[-–—]\s+|\s*[–—|]\s*/)
     .map((part) => part.trim())
-    .filter(Boolean);
+    .filter((part) => part.length > 0);
+
   if (parts.length === 0) return null;
 
   const patch: WorldStateAgentPatch = {};
-  const locationParts: string[] = [];
+  let found = false;
 
-  for (let index = 0; index < parts.length; index += 1) {
-    const part = parts[index]!;
-    const firstLooksLikeLocation =
-      index === 0 && parts.length >= 3 && !looksLikeDate(part) && !looksLikeTemperature(part);
-    if (firstLooksLikeLocation) {
-      locationParts.push(part);
+  for (const part of parts) {
+    const labeled = part.match(LABELED_FIELD_REGEX);
+    if (labeled) {
+      const rawKey = labeled[1]!.toLowerCase();
+      const value = normalizeScalarField(labeled[2]);
+      const field: WorldStateField =
+        rawKey === "temp" ? "temperature" : rawKey === "place" ? "location" : (rawKey as WorldStateField);
+      if (value) {
+        patch[field] = value;
+        found = true;
+      }
       continue;
     }
 
-    if (!patch.temperature && looksLikeTemperature(part)) {
+    if (!patch.temperature && extractExplicitTemperature(part)) {
       patch.temperature = part;
-    } else if (!patch.weather && looksLikeWeather(part)) {
-      patch.weather = part;
-    } else if (!patch.time && looksLikeTime(part)) {
-      patch.time = part;
-    } else if (!patch.date && looksLikeDate(part)) {
+      found = true;
+      continue;
+    }
+    if (!patch.date && extractExplicitDate(part)) {
       patch.date = part;
-    } else {
-      locationParts.push(part);
+      found = true;
+      continue;
+    }
+    if (!patch.time && extractExplicitTime(part)) {
+      patch.time = part;
+      found = true;
+      continue;
+    }
+    if (!patch.weather && WEATHER_REGEX.test(part)) {
+      patch.weather = part;
+      found = true;
+      continue;
+    }
+    if (!patch.location) {
+      patch.location = part;
+      found = true;
     }
   }
 
-  if (locationParts.length > 0 && !patch.location) {
-    patch.location = locationParts.join(" - ");
-  }
+  return found ? patch : null;
+}
 
-  return Object.keys(patch).length ? patch : null;
+function freeformCandidateText(data: unknown): string {
+  if (typeof data === "string") return data;
+  if (!isRecord(data)) return "";
+  for (const key of ["text", "summary", "value", "content", "result"] as const) {
+    const value = readString(data[key]).trim();
+    if (value) return value;
+  }
+  return "";
+}
+
+function matchesNormalized(candidate: string, reference: string): boolean {
+  const normCandidate = candidate.trim().toLowerCase().replace(/\s+/g, " ");
+  const normReference = reference.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!normCandidate || !normReference) return false;
+  return (
+    normCandidate === normReference || normCandidate.includes(normReference) || normReference.includes(normCandidate)
+  );
 }
 
 export function worldStatePatchFromAgentData(
   data: unknown,
   options: WorldStateAgentPatchOptions = {},
 ): WorldStateAgentPatch | null {
-  const structured = structuredWorldStatePatch(data) ?? nestedStructuredWorldStatePatch(data);
-  if (structured) return stabilizeExplicitFields(structured, options);
-  if (options.allowFreeform === false) return stabilizeExplicitFields(null, options);
+  let patch: WorldStateAgentPatch | null = null;
 
-  const text = textFallback(data);
-  if (!text) return stabilizeExplicitFields(null, options);
-  return stabilizeExplicitFields(structuredWorldStatePatchFromText(text) ?? freeformWorldStatePatch(text), options);
+  if (isRecord(data)) {
+    patch = extractStructuredFieldsFromRecord(data);
+  } else if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRecord(parsed)) {
+          patch = extractStructuredFieldsFromRecord(parsed);
+        }
+      } catch {
+        // Fall through to freeform parsing when allowed.
+      }
+    }
+  }
+
+  if (!patch && options.allowFreeform !== false) {
+    const candidateText = freeformCandidateText(data);
+    if (candidateText) {
+      patch = parseFreeformWorldState(candidateText);
+    }
+  }
+
+  if (!patch) return null;
+
+  const previous = options.previousWorldState ?? null;
+  const sourceText = readString(options.sourceText).trim();
+
+  for (const field of STABILIZED_EXPLICIT_FIELDS) {
+    const prevValue = normalizeScalarField(previous?.[field]);
+    const currentValue = normalizeScalarField(patch[field]);
+    if (sourceText) {
+      const explicitInSource = extractExplicitFieldFromSource(field, sourceText);
+      if (explicitInSource) {
+        if (!currentValue || !matchesNormalized(currentValue, explicitInSource)) {
+          patch[field] = explicitInSource;
+        }
+      } else if (prevValue) {
+        patch[field] = prevValue;
+      }
+    }
+  }
+
+  for (const field of WORLD_STATE_FIELDS) {
+    const currentValue = normalizeScalarField(patch[field]);
+    const prevValue = normalizeScalarField(previous?.[field]);
+    if (!currentValue && prevValue) {
+      patch[field] = prevValue;
+    } else if (Object.prototype.hasOwnProperty.call(patch, field) && !currentValue) {
+      patch[field] = null;
+    }
+  }
+
+  return Object.keys(patch).length > 0 ? patch : null;
 }

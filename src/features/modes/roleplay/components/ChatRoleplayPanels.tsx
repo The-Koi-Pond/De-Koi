@@ -2,81 +2,94 @@ import { useEffect, useRef, useState } from "react";
 import { PenLine, X } from "lucide-react";
 import { useUpdateChatMetadata } from "../../../catalog/chats/index";
 
-function readWholeNumber(value: unknown, fallback: number): number {
-  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  return Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : fallback;
-}
-
 type AuthorNotesRole = "system" | "user" | "assistant";
 
-const AUTHOR_NOTES_ROLES: Array<{ value: AuthorNotesRole; label: string }> = [
-  { value: "system", label: "System" },
-  { value: "user", label: "User" },
-  { value: "assistant", label: "Assistant" },
-];
+interface AuthorNotesPanelProps {
+  chatId: string;
+  chatMeta: Record<string, unknown>;
+  isMobile?: boolean;
+  onClose?: () => void;
+}
+
+const DEFAULT_DEPTH = 4;
+const DEFAULT_INTERVAL = 1;
+
+function readNonNegativeInt(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value);
+  }
+  return fallback;
+}
 
 function readAuthorNotesRole(value: unknown): AuthorNotesRole {
   return value === "user" || value === "assistant" ? value : "system";
 }
 
-const numberInputClass =
-  "w-14 rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2 py-0.5 text-center text-[0.625rem] text-[var(--foreground)] outline-none transition-colors [appearance:textfield] focus:ring-2 focus:ring-[var(--ring)] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none";
+function parseDigits(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.trunc(parsed);
+}
 
-export function AuthorNotesPanel({
-  chatId,
-  chatMeta,
-  isMobile,
-  onClose,
-}: {
-  chatId: string;
-  chatMeta: Record<string, unknown>;
-  isMobile: boolean;
-  onClose: () => void;
-}) {
-  const authorNotes = typeof chatMeta.authorNotes === "string" ? chatMeta.authorNotes : "";
-  const authorNotesDepth = readWholeNumber(chatMeta.authorNotesDepth, 4);
-  const authorNotesInterval = readWholeNumber(chatMeta.authorNotesInterval, 1);
-  const authorNotesRole = readAuthorNotesRole(chatMeta.authorNotesRole);
-  const [notes, setNotes] = useState(authorNotes);
-  const [depthStr, setDepthStr] = useState(String(authorNotesDepth));
-  const [intervalStr, setIntervalStr] = useState(String(authorNotesInterval));
+export function AuthorNotesPanel({ chatId, chatMeta, isMobile, onClose }: AuthorNotesPanelProps) {
   const updateMeta = useUpdateChatMetadata();
 
-  const latestRef = useRef({ notes, depthStr, intervalStr });
-  latestRef.current = { notes, depthStr, intervalStr };
+  const savedNotes = typeof chatMeta.authorNotes === "string" ? chatMeta.authorNotes : "";
+  const savedDepth = readNonNegativeInt(chatMeta.authorNotesDepth, DEFAULT_DEPTH);
+  const savedInterval = readNonNegativeInt(chatMeta.authorNotesInterval, DEFAULT_INTERVAL);
+  const savedRole = readAuthorNotesRole(chatMeta.authorNotesRole);
+
+  const [notes, setNotes] = useState(savedNotes);
+  const [depthStr, setDepthStr] = useState(String(savedDepth));
+  const [intervalStr, setIntervalStr] = useState(String(savedInterval));
+
   const baselineRef = useRef({
-    notes: authorNotes,
-    depth: authorNotesDepth,
-    interval: authorNotesInterval,
+    notes: savedNotes,
+    depth: savedDepth,
+    interval: savedInterval,
+  });
+  const latestRef = useRef({
+    notes,
+    depthStr,
+    intervalStr,
   });
   const mutateRef = useRef(updateMeta.mutate);
+
+  latestRef.current.notes = notes;
+  latestRef.current.depthStr = depthStr;
+  latestRef.current.intervalStr = intervalStr;
   mutateRef.current = updateMeta.mutate;
 
   useEffect(() => {
-    setNotes(authorNotes);
-    setDepthStr(String(authorNotesDepth));
-    setIntervalStr(String(authorNotesInterval));
-    baselineRef.current = {
-      notes: authorNotes,
-      depth: authorNotesDepth,
-      interval: authorNotesInterval,
-    };
-  }, [authorNotes, authorNotesDepth, authorNotesInterval]);
+    setNotes(savedNotes);
+    baselineRef.current.notes = savedNotes;
+  }, [savedNotes]);
 
-  // Outside-click closes the popover via mousedown, which unmounts the
-  // textarea before its onBlur (the only save trigger) can fire. Flush
-  // the pending edit from the unmount cleanup so typed content survives.
+  useEffect(() => {
+    setDepthStr(String(savedDepth));
+    baselineRef.current.depth = savedDepth;
+  }, [savedDepth]);
+
+  useEffect(() => {
+    setIntervalStr(String(savedInterval));
+    baselineRef.current.interval = savedInterval;
+  }, [savedInterval]);
+
+  // Clicking outside the popover triggers mousedown and unmounts before onBlur fires,
+  // so flush any pending edits on unmount or chat switch.
   useEffect(() => {
     const capturedChatId = chatId;
+    const latest = latestRef.current;
+    const baseline = baselineRef.current;
     return () => {
-      const { notes: n, depthStr: d, intervalStr: i } = latestRef.current;
-      const nextDepth = Math.max(0, parseInt(d, 10) || 0);
-      const nextInterval = readWholeNumber(i, 1);
-      const base = baselineRef.current;
-      if (n !== base.notes || nextDepth !== base.depth || nextInterval !== base.interval) {
+      const nextDepth = parseDigits(latest.depthStr, DEFAULT_DEPTH);
+      const nextInterval = parseDigits(latest.intervalStr, DEFAULT_INTERVAL);
+      if (latest.notes !== baseline.notes || nextDepth !== baseline.depth || nextInterval !== baseline.interval) {
         mutateRef.current({
           id: capturedChatId,
-          authorNotes: n,
+          authorNotes: latest.notes,
           authorNotesDepth: nextDepth,
           authorNotesInterval: nextInterval,
         });
@@ -84,87 +97,121 @@ export function AuthorNotesPanel({
     };
   }, [chatId]);
 
-  const depth = parseInt(depthStr, 10) || 0;
-  const handleSave = () => {
-    updateMeta.mutate({ id: chatId, authorNotes: notes, authorNotesDepth: depth });
+  const handleNotesBlur = () => {
+    if (notes === baselineRef.current.notes) return;
+    baselineRef.current.notes = notes;
+    updateMeta.mutate({ id: chatId, authorNotes: notes });
+  };
+
+  const handleDepthBlur = () => {
+    const nextDepth = parseDigits(depthStr, DEFAULT_DEPTH);
+    setDepthStr(String(nextDepth));
+    if (nextDepth === baselineRef.current.depth && notes === baselineRef.current.notes) return;
+    baselineRef.current.notes = notes;
+    baselineRef.current.depth = nextDepth;
+    updateMeta.mutate({
+      id: chatId,
+      authorNotes: notes,
+      authorNotesDepth: nextDepth,
+    });
+  };
+
+  const handleIntervalBlur = () => {
+    const nextInterval = parseDigits(intervalStr, DEFAULT_INTERVAL);
+    setIntervalStr(String(nextInterval));
+    if (nextInterval === baselineRef.current.interval) return;
+    baselineRef.current.interval = nextInterval;
+    updateMeta.mutate({
+      id: chatId,
+      authorNotesInterval: nextInterval,
+    });
+  };
+
+  const handleRoleChange = (nextRole: AuthorNotesRole) => {
+    updateMeta.mutate({ id: chatId, authorNotesRole: nextRole });
   };
 
   return (
-    <>
-      <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[var(--foreground)]">
-        <PenLine size="0.75rem" />
-        Author's Notes
-        {isMobile && (
+    <div className="flex flex-col gap-3 text-[var(--foreground)]">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <PenLine size="0.875rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
+          <span className="text-xs font-semibold">Author&apos;s Notes</span>
+        </div>
+        {isMobile && onClose && (
           <button
+            type="button"
             onClick={onClose}
-            className="ml-auto rounded-md p-1 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            aria-label="Close Author's Notes"
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
           >
-            <X size="0.75rem" />
+            <X size="0.875rem" aria-hidden="true" />
           </button>
         )}
-      </h3>
-      <p className="mb-2 text-[0.625rem] text-[var(--muted-foreground)]">
-        Text here is added to the prompt at the chosen depth, as the chosen role, every Nth message you send.
+      </div>
+
+      <p className="text-[0.6875rem] leading-relaxed text-[var(--muted-foreground)]">
+        Inject persistent writing guidance, tone reminders, or scene instructions directly into the prompt.
       </p>
+
       <textarea
-        value={notes}
-        onChange={(e) => setNotes(e.target.value)}
-        onBlur={handleSave}
-        placeholder="e.g. Keep the tone dark and suspenseful. The villain is secretly an ally."
-        className="w-full resize-none rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-2 text-xs text-[var(--foreground)] outline-none transition-colors placeholder:text-[var(--muted-foreground)] focus:ring-2 focus:ring-[var(--ring)]"
         rows={4}
+        value={notes}
+        onChange={(event) => setNotes(event.target.value)}
+        onBlur={handleNotesBlur}
+        placeholder="Write guidance to steer style, pacing, or scene details..."
+        aria-label="Author's Notes"
+        className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--background)] px-2.5 py-2 text-xs leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--muted-foreground)]/60 focus:border-[var(--primary)]/60 focus:ring-1 focus:ring-[var(--primary)]/40"
       />
-      <div className="mt-2 flex items-center gap-2">
-        <span className="shrink-0 text-[0.625rem] text-[var(--muted-foreground)]">Injection Depth</span>
-        <input
-          type="text"
-          inputMode="numeric"
-          value={depthStr}
-          onChange={(e) => setDepthStr(e.target.value.replace(/[^0-9]/g, ""))}
-          onBlur={() => {
-            const nextDepth = Math.max(0, parseInt(depthStr, 10) || 0);
-            setDepthStr(String(nextDepth));
-            updateMeta.mutate({ id: chatId, authorNotes: notes, authorNotesDepth: nextDepth });
-          }}
-          className={numberInputClass}
-        />
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={`author-notes-depth-${chatId}`} className="text-[0.6875rem] font-medium">
+            Injection Depth
+          </label>
+          <input
+            id={`author-notes-depth-${chatId}`}
+            type="text"
+            inputMode="numeric"
+            value={depthStr}
+            onChange={(event) => setDepthStr(event.target.value.replace(/\D/g, ""))}
+            onBlur={handleDepthBlur}
+            className="w-16 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-right text-xs tabular-nums text-[var(--foreground)] outline-none focus:border-[var(--primary)]/60 focus:ring-1 focus:ring-[var(--primary)]/40"
+          />
+        </div>
+        <p className="text-[0.625rem] text-[var(--muted-foreground)]">
+          Depth 0 = end of conversation, 4 = four messages from the end.
+        </p>
       </div>
-      <p className="mt-1 text-[0.5625rem] text-[var(--muted-foreground)]/60">
-        Depth 0 = end of conversation, 4 = four messages from the end.
-      </p>
-      <div className="mt-2 flex items-center gap-2">
-        <span className="shrink-0 text-[0.625rem] text-[var(--muted-foreground)]">Every</span>
-        <input
-          type="text"
-          inputMode="numeric"
-          aria-label="Insert every this many messages"
-          value={intervalStr}
-          onChange={(e) => setIntervalStr(e.target.value.replace(/[^0-9]/g, ""))}
-          onBlur={() => {
-            const nextInterval = readWholeNumber(intervalStr, 1);
-            setIntervalStr(String(nextInterval));
-            updateMeta.mutate({ id: chatId, authorNotesInterval: nextInterval });
-          }}
-          className={numberInputClass}
-        />
-        <span className="shrink-0 text-[0.625rem] text-[var(--muted-foreground)]">messages, as</span>
-        <select
-          aria-label="Author's Notes role"
-          value={authorNotesRole}
-          onChange={(e) => updateMeta.mutate({ id: chatId, authorNotesRole: e.target.value })}
-          className="rounded-md border border-[var(--border)] bg-[var(--secondary)] px-1.5 py-0.5 text-[0.625rem] text-[var(--foreground)] outline-none focus:ring-2 focus:ring-[var(--ring)]"
-        >
-          {AUTHOR_NOTES_ROLES.map((role) => (
-            <option key={role.value} value={role.value}>
-              {role.label}
-            </option>
-          ))}
-        </select>
+
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5 text-[0.6875rem]">
+          <span className="font-medium">Every</span>
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="Insert every this many messages"
+            value={intervalStr}
+            onChange={(event) => setIntervalStr(event.target.value.replace(/\D/g, ""))}
+            onBlur={handleIntervalBlur}
+            className="w-12 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-right text-xs tabular-nums text-[var(--foreground)] outline-none focus:border-[var(--primary)]/60 focus:ring-1 focus:ring-[var(--primary)]/40"
+          />
+          <span className="text-[var(--muted-foreground)]">messages, as</span>
+          <select
+            aria-label="Author's Notes role"
+            value={savedRole}
+            onChange={(event) => handleRoleChange(readAuthorNotesRole(event.target.value))}
+            className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs text-[var(--foreground)] outline-none focus:border-[var(--primary)]/60 focus:ring-1 focus:ring-[var(--primary)]/40"
+          >
+            <option value="system">System</option>
+            <option value="user">User</option>
+            <option value="assistant">Assistant</option>
+          </select>
+        </div>
+        <p className="text-[0.625rem] text-[var(--muted-foreground)]">
+          0 = disabled, 1 = every turn, 2 = every other turn.
+        </p>
       </div>
-      <p className="mt-1 text-[0.5625rem] text-[var(--muted-foreground)]/60">
-        1 = every message, 3 = every third message, 0 = off. Presets that send everything as one user message include
-        the note in it, labelled with its role.
-      </p>
-    </>
+    </div>
   );
 }

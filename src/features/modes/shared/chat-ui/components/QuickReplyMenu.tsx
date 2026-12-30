@@ -1,24 +1,19 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode,
-} from "react";
-import { MoreHorizontal } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Zap } from "lucide-react";
+
 import { cn } from "../../../../../shared/lib/utils";
 import {
   CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS,
   CHAT_INPUT_ICON_BUTTON_CLASS,
   CHAT_INPUT_ICON_BUTTON_DISABLED_CLASS,
   CHAT_INPUT_ICON_BUTTON_IDLE_CLASS,
+  CHAT_INPUT_ICON_BUTTON_READY_CLASS,
 } from "./input-button-styles";
 
 export interface QuickReplyAction {
   id: string;
   label: string;
-  description: string;
+  description?: string;
   icon: ReactNode;
   disabled?: boolean;
   disabledReason?: string;
@@ -32,45 +27,47 @@ interface QuickReplyMenuProps {
 
 export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProps) {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const pendingFocusRef = useRef<"first" | "last" | null>(null);
-  const isDisabled = disabled || actions.length === 0;
-  const singleAction = actions.length === 1 ? actions[0] : null;
-  const visibleActions = actions.slice().reverse();
 
-  const focusMenuItem = useCallback((target: "first" | "last" | { fromIndex: number; delta: 1 | -1 }) => {
-    const focusable = itemRefs.current
-      .map((button, index) => ({ button, index }))
-      .filter(
-        (entry): entry is { button: HTMLButtonElement; index: number } => !!entry.button && !entry.button.disabled,
-      );
-    if (focusable.length === 0) return;
+  const visibleActions = useMemo(() => actions.slice().reverse(), [actions]);
 
-    const next =
-      target === "first"
-        ? focusable[0]
-        : target === "last"
-          ? focusable[focusable.length - 1]
-          : (() => {
-              const current = focusable.findIndex((entry) => entry.index === target.fromIndex);
-              const base = current === -1 ? (target.delta > 0 ? -1 : 0) : current;
-              return focusable[(base + target.delta + focusable.length) % focusable.length];
-            })();
-    next?.button.focus();
-  }, []);
+  const focusItemAt = useCallback(
+    (startIndex: number, step: 1 | -1) => {
+      const count = visibleActions.length;
+      if (count === 0) return;
+      for (let offset = 0; offset < count; offset += 1) {
+        const idx = (startIndex + offset * step + count) % count;
+        const candidate = visibleActions[idx];
+        const el = itemRefs.current[idx];
+        if (candidate && !candidate.disabled && el) {
+          el.focus();
+          return;
+        }
+      }
+    },
+    [visibleActions],
+  );
 
   useEffect(() => {
     if (!open) return;
+
     const handlePointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
+      const target = event.target as Node | null;
+      if (!target || containerRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
+
     document.addEventListener("pointerdown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
     return () => {
@@ -80,156 +77,139 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
   }, [open]);
 
   useEffect(() => {
-    if (!open || !pendingFocusRef.current) return;
-    const target = pendingFocusRef.current;
-    const frame = requestAnimationFrame(() => {
-      focusMenuItem(target);
-      pendingFocusRef.current = null;
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [focusMenuItem, open, visibleActions.length]);
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
 
-  useEffect(() => {
-    if (actions.length <= 1 && open) setOpen(false);
-  }, [actions.length, open]);
+  if (actions.length === 0) return null;
 
-  const handleSelect = async (action: QuickReplyAction) => {
-    if (disabled || action.disabled) return;
-    setOpen(false);
-    await action.onSelect();
-  };
+  if (actions.length === 1) {
+    const single = actions[0]!;
+    const isActionDisabled = disabled || Boolean(single.disabled);
+    const title = isActionDisabled && single.disabledReason ? single.disabledReason : single.label;
 
-  const formatActionTitle = (action: QuickReplyAction) =>
-    action.disabled
-      ? `${action.label}: ${action.disabledReason ?? action.description}`
-      : `${action.label}: ${action.description}`;
-
-  const handleTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    event.preventDefault();
-    const target = event.key === "ArrowUp" ? "last" : "first";
-    if (open) {
-      focusMenuItem(target);
-    } else {
-      pendingFocusRef.current = target;
-      setOpen(true);
-    }
-  };
-
-  const handleItemKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
-    switch (event.key) {
-      case "ArrowDown":
-      case "ArrowRight":
-        event.preventDefault();
-        focusMenuItem({ fromIndex: index, delta: 1 });
-        break;
-      case "ArrowUp":
-      case "ArrowLeft":
-        event.preventDefault();
-        focusMenuItem({ fromIndex: index, delta: -1 });
-        break;
-      case "Home":
-        event.preventDefault();
-        focusMenuItem("first");
-        break;
-      case "End":
-        event.preventDefault();
-        focusMenuItem("last");
-        break;
-      case "Escape":
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-        break;
-    }
-  };
-
-  if (singleAction) {
-    const singleDisabled = disabled || singleAction.disabled;
     return (
       <button
         type="button"
-        onClick={() => void handleSelect(singleAction)}
-        disabled={singleDisabled}
-        aria-label={`${singleAction.label}: ${singleAction.description}`}
+        disabled={isActionDisabled}
+        onClick={() => {
+          if (!isActionDisabled) void single.onSelect();
+        }}
+        title={title}
+        aria-label={single.label}
         className={cn(
           CHAT_INPUT_ICON_BUTTON_CLASS,
-          "focus-visible:ring-2 focus-visible:ring-foreground/20",
-          !singleDisabled ? CHAT_INPUT_ICON_BUTTON_IDLE_CLASS : CHAT_INPUT_ICON_BUTTON_DISABLED_CLASS,
+          isActionDisabled ? CHAT_INPUT_ICON_BUTTON_DISABLED_CLASS : CHAT_INPUT_ICON_BUTTON_READY_CLASS,
         )}
-        title={formatActionTitle(singleAction)}
       >
-        {singleAction.icon}
+        {single.icon}
       </button>
     );
   }
 
+  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const activeEl = document.activeElement;
+    const currentIdx = itemRefs.current.findIndex((el) => el === activeEl);
+
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+      event.preventDefault();
+      focusItemAt(currentIdx < 0 ? 0 : currentIdx + 1, 1);
+    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      focusItemAt(currentIdx < 0 ? visibleActions.length - 1 : currentIdx - 1, -1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      focusItemAt(0, 1);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      focusItemAt(visibleActions.length - 1, -1);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    }
+  };
+
+  const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      setOpen(true);
+      window.requestAnimationFrame(() => {
+        focusItemAt(event.key === "ArrowUp" ? visibleActions.length - 1 : 0, event.key === "ArrowUp" ? -1 : 1);
+      });
+    }
+  };
+
   return (
-    <div ref={rootRef} className={cn("relative", CHAT_INPUT_ICON_BUTTON_CLASS)}>
+    <div ref={containerRef} className="relative inline-flex">
       <button
         ref={triggerRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        onKeyDown={handleTriggerKeyDown}
-        disabled={isDisabled}
+        disabled={disabled}
         aria-label="Quick replies"
+        title="Quick replies"
         aria-haspopup="menu"
         aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={handleTriggerKeyDown}
         className={cn(
           CHAT_INPUT_ICON_BUTTON_CLASS,
-          open
-            ? CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS
-            : !isDisabled
-              ? CHAT_INPUT_ICON_BUTTON_IDLE_CLASS
-              : CHAT_INPUT_ICON_BUTTON_DISABLED_CLASS,
+          disabled
+            ? CHAT_INPUT_ICON_BUTTON_DISABLED_CLASS
+            : open
+              ? CHAT_INPUT_ICON_BUTTON_ACTIVE_CLASS
+              : CHAT_INPUT_ICON_BUTTON_IDLE_CLASS,
         )}
-        title="Quick replies"
       >
-        <MoreHorizontal size="1rem" />
+        <Zap size="0.9375rem" aria-hidden="true" />
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-1/2 z-[60] mb-2 -translate-x-1/2">
-          <div
-            role="menu"
-            aria-label="Quick replies"
-            aria-orientation="vertical"
-            className="flex flex-col items-center gap-1.5"
-          >
-            {visibleActions.map((action, index) => (
+        <div
+          role="menu"
+          aria-label="Quick replies"
+          onKeyDown={handleMenuKeyDown}
+          className="absolute bottom-full left-1/2 z-[60] mb-2 flex w-60 max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-col gap-0.5 rounded-xl border border-[var(--border)] bg-[var(--card)] p-1.5 text-[var(--card-foreground)] shadow-2xl"
+        >
+          {visibleActions.map((action, index) => {
+            const isItemDisabled = Boolean(action.disabled);
+            return (
               <button
-                ref={(element) => {
-                  itemRefs.current[index] = element;
-                }}
                 key={action.id}
+                ref={(el) => {
+                  itemRefs.current[index] = el;
+                }}
                 type="button"
                 role="menuitem"
-                disabled={action.disabled}
-                onClick={() => void handleSelect(action)}
-                onKeyDown={(event) => handleItemKeyDown(event, index)}
-                aria-label={`${action.label}: ${action.description}`}
+                disabled={isItemDisabled}
+                title={isItemDisabled && action.disabledReason ? action.disabledReason : action.label}
+                onClick={() => {
+                  if (isItemDisabled) return;
+                  setOpen(false);
+                  void action.onSelect();
+                }}
                 className={cn(
-                  "group relative flex h-10 w-10 items-center justify-center rounded-full border shadow-xl outline-none transition-all duration-150 focus-visible:ring-2 focus-visible:ring-[var(--primary)] animate-message-in",
-                  action.disabled
-                    ? "cursor-not-allowed border-[var(--border)] bg-[var(--card)]/75 opacity-45"
-                    : "border-foreground/15 bg-[var(--card)] text-foreground/60 hover:border-foreground/25 hover:bg-foreground/10 hover:text-foreground/80 active:scale-95",
+                  "flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                  isItemDisabled
+                    ? "cursor-not-allowed opacity-45"
+                    : "text-[var(--foreground)] hover:bg-[var(--accent)] focus:bg-[var(--accent)] focus:outline-none",
                 )}
-                style={{ transitionDelay: `${index * 15}ms` }}
-                title={formatActionTitle(action)}
               >
-                <span
-                  className={cn(
-                    "flex h-8 w-8 shrink-0 items-center justify-center rounded-full ring-1 transition-colors",
-                    action.disabled
-                      ? "bg-foreground/5 text-foreground/40 ring-transparent"
-                      : "bg-foreground/10 ring-foreground/15 group-hover:bg-transparent group-hover:ring-transparent",
-                  )}
-                >
+                <span className="mt-0.5 shrink-0 text-[var(--primary)]" aria-hidden="true">
                   {action.icon}
                 </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium leading-tight">{action.label}</span>
+                  {(isItemDisabled && action.disabledReason) || action.description ? (
+                    <span className="mt-0.5 block text-[0.6875rem] leading-snug text-[var(--muted-foreground)]">
+                      {isItemDisabled && action.disabledReason ? action.disabledReason : action.description}
+                    </span>
+                  ) : null}
+                </span>
               </button>
-            ))}
-          </div>
+            );
+          })}
         </div>
       )}
     </div>

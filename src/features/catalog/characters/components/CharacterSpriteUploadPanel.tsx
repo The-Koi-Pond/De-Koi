@@ -1,93 +1,116 @@
-import type { ChangeEvent, RefObject } from "react";
-import { Eraser, FolderOpen, ImageDown, Loader2, Plus, RotateCcw, Upload, Wand2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  ChevronDown,
+  Download,
+  FolderUp,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  Upload,
+  Wand2,
+} from "lucide-react";
 
-import { normalizeSpriteExpressionForCategory, type SpriteCategory } from "../lib/character-sprites-model";
 import { cn } from "../../../../shared/lib/utils";
+import type { SpriteCategory } from "../lib/character-sprites-model";
 
-type FolderProgress = { done: number; total: number } | null;
+interface CharacterSpriteUploadPanelProps {
+  category: SpriteCategory;
+  onCategoryChange: (category: SpriteCategory) => void;
+  newExpression: string;
+  onNewExpressionChange: (value: string) => void;
+  uploading: boolean;
+  folderProgress: { done: number; total: number } | null;
+  cleaningSprites: boolean;
+  exportingSprites: boolean;
+  restoringCleanup: boolean;
+  visibleSpritesCount: number;
+  totalSpritesCount: number;
+  savedCleanupStrength: number;
+  onSavedCleanupStrengthChange: (value: number) => void;
+  lastCleanupRestorePointId: string | null;
+  lastEditedSprite: string | null;
+  spriteGenerationUnavailable: string | null;
+  backgroundCleanupUnavailable: string | null;
+  cleanupEngineUnavailable: string | null;
+  suggestedExpressions: readonly string[];
+  onOpenGenerate: () => void;
+  onTriggerFolderUpload: () => void;
+  onCleanBackgrounds: () => void;
+  onExportCategory: () => void;
+  onExportAll: () => void;
+  onRestoreLastCleanup: () => void;
+  onTriggerSingleUpload: () => void;
+  onQuickAdd: (expression: string) => void;
+}
 
 export function CharacterSpriteUploadPanel({
   category,
-  setCategory,
-  fileInputRef,
-  folderInputRef,
-  onUpload,
-  onFolderUpload,
+  onCategoryChange,
   newExpression,
-  setNewExpression,
+  onNewExpressionChange,
   uploading,
-  exporting,
+  folderProgress,
   cleaningSprites,
-  savedCleanupStrength,
-  setSavedCleanupStrength,
+  exportingSprites,
   restoringCleanup,
+  visibleSpritesCount,
+  totalSpritesCount,
+  savedCleanupStrength,
+  onSavedCleanupStrengthChange,
   lastCleanupRestorePointId,
   lastEditedSprite,
-  folderProgress,
   spriteGenerationUnavailable,
-  spriteGenerationReason,
   backgroundCleanupUnavailable,
-  backgroundCleanupReason,
   cleanupEngineUnavailable,
-  cleanupEngineReason,
-  visibleSpritesCount,
-  allSpritesCount,
-  exportMenuOpen,
-  onToggleExportMenu,
-  onCloseExportMenu,
-  onGenerateSprite,
-  onCleanVisible,
-  onExportVisible,
+  suggestedExpressions,
+  onOpenGenerate,
+  onTriggerFolderUpload,
+  onCleanBackgrounds,
+  onExportCategory,
   onExportAll,
   onRestoreLastCleanup,
-  startUpload,
-  suggestedExpressions,
-}: {
-  category: SpriteCategory;
-  setCategory: (category: SpriteCategory) => void;
-  fileInputRef: RefObject<HTMLInputElement | null>;
-  folderInputRef: RefObject<HTMLInputElement | null>;
-  onUpload: (event: ChangeEvent<HTMLInputElement>) => void;
-  onFolderUpload: (event: ChangeEvent<HTMLInputElement>) => void;
-  newExpression: string;
-  setNewExpression: (value: string) => void;
-  uploading: boolean;
-  exporting: boolean;
-  cleaningSprites: boolean;
-  savedCleanupStrength: number;
-  setSavedCleanupStrength: (value: number) => void;
-  restoringCleanup: boolean;
-  lastCleanupRestorePointId: string | null;
-  /** The sprite an editor save's restore point undoes; null when the restore point is a cleanup's. */
-  lastEditedSprite: string | null;
-  folderProgress: FolderProgress;
-  spriteGenerationUnavailable: boolean;
-  spriteGenerationReason: string;
-  backgroundCleanupUnavailable: boolean;
-  backgroundCleanupReason: string;
-  cleanupEngineUnavailable: boolean;
-  cleanupEngineReason: string;
-  visibleSpritesCount: number;
-  allSpritesCount: number;
-  exportMenuOpen: boolean;
-  onToggleExportMenu: () => void;
-  onCloseExportMenu: () => void;
-  onGenerateSprite: () => void;
-  onCleanVisible: () => void;
-  onExportVisible: () => void;
-  onExportAll: () => void;
-  onRestoreLastCleanup: () => void;
-  startUpload: (expression: string) => void;
-  suggestedExpressions: string[];
-}) {
-  const normalizeNewExpression = () => normalizeSpriteExpressionForCategory(newExpression, category);
+  onTriggerSingleUpload,
+  onQuickAdd,
+}: CharacterSpriteUploadPanelProps) {
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!exportMenuRef.current?.contains(event.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setExportMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [exportMenuOpen]);
+
+  const capabilityNotice = spriteGenerationUnavailable ?? backgroundCleanupUnavailable ?? cleanupEngineUnavailable;
+
+  const actionButtonClass =
+    "inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45 max-md:flex-1 max-md:basis-[calc(50%-0.25rem)]";
 
   return (
-    <>
-      <div className="inline-flex rounded-xl bg-[var(--secondary)] p-1 ring-1 ring-[var(--border)]">
+    <div className="space-y-3">
+      <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-1">
         <button
           type="button"
-          onClick={() => setCategory("expressions")}
+          onClick={() => onCategoryChange("expressions")}
+          aria-pressed={category === "expressions"}
           className={cn(
             "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
             category === "expressions"
@@ -99,7 +122,8 @@ export function CharacterSpriteUploadPanel({
         </button>
         <button
           type="button"
-          onClick={() => setCategory("full-body")}
+          onClick={() => onCategoryChange("full-body")}
+          aria-pressed={category === "full-body"}
           className={cn(
             "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
             category === "full-body"
@@ -111,100 +135,97 @@ export function CharacterSpriteUploadPanel({
         </button>
       </div>
 
-      <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={onUpload} />
-      <input
-        ref={folderInputRef}
-        type="file"
-        accept="image/*"
-        multiple
-        // @ts-expect-error — webkitdirectory is a non-standard but widely-supported attribute
-        webkitdirectory=""
-        className="hidden"
-        onChange={onFolderUpload}
-      />
+      <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/70 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs font-semibold text-[var(--foreground)]">Add Sprite</h4>
 
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <h4 className="text-xs font-semibold flex items-center gap-1.5">
-            <Upload size="0.8125rem" className="text-[var(--primary)]" />
-            Add Sprite
-          </h4>
-          <div className="flex flex-wrap items-center gap-2 md:justify-end">
+          <div className="flex w-full flex-wrap items-center gap-2 md:w-auto">
             <button
               type="button"
-              onClick={onGenerateSprite}
-              disabled={spriteGenerationUnavailable}
-              className="flex min-w-0 items-center justify-center gap-1.5 rounded-lg bg-purple-500/10 px-3 py-1.5 text-center text-[0.6875rem] font-medium leading-tight text-purple-400 ring-1 ring-purple-500/20 transition-all hover:bg-purple-500/20 disabled:cursor-not-allowed disabled:opacity-40 max-md:flex-1 max-md:basis-[calc(50%-0.25rem)] max-md:px-2.5"
-              title={
-                spriteGenerationUnavailable ? spriteGenerationReason : "Generate sprites using AI image generation"
-              }
+              onClick={onOpenGenerate}
+              disabled={Boolean(spriteGenerationUnavailable)}
+              className={cn(
+                actionButtonClass,
+                "border-[var(--primary)]/35 bg-[var(--primary)]/15 text-[var(--primary)] hover:bg-[var(--primary)]/25",
+              )}
             >
-              <Wand2 size="0.8125rem" />
-              Generate Sprite
+              <Sparkles size="0.75rem" aria-hidden="true" />
+              <span className="truncate">Generate Sprite</span>
             </button>
+
             <button
               type="button"
-              onClick={() => folderInputRef.current?.click()}
-              disabled={!!folderProgress}
-              className="flex min-w-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-center text-[0.6875rem] font-medium leading-tight text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40 max-md:flex-1 max-md:basis-[calc(50%-0.25rem)] max-md:px-2.5"
-              title="Select a folder of PNGs — each filename becomes the expression name"
+              onClick={onTriggerFolderUpload}
+              disabled={Boolean(folderProgress)}
+              className={actionButtonClass}
             >
-              <FolderOpen size="0.8125rem" />
-              Upload Folder
+              <FolderUp size="0.75rem" aria-hidden="true" />
+              <span className="truncate">Upload Folder</span>
             </button>
+
             <button
               type="button"
-              onClick={onCleanVisible}
-              disabled={
-                cleaningSprites || backgroundCleanupUnavailable || cleanupEngineUnavailable || visibleSpritesCount === 0
-              }
-              className="flex min-w-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-center text-[0.6875rem] font-medium leading-tight text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40 max-md:flex-1 max-md:basis-[calc(50%-0.25rem)] max-md:px-2.5"
-              title={
-                backgroundCleanupUnavailable
-                  ? backgroundCleanupReason
-                  : cleanupEngineUnavailable
-                    ? cleanupEngineReason
-                    : "Run background cleanup on the currently visible saved sprites"
-              }
+              onClick={onCleanBackgrounds}
+              disabled={cleaningSprites || Boolean(backgroundCleanupUnavailable) || visibleSpritesCount === 0}
+              className={actionButtonClass}
             >
-              {cleaningSprites ? <Loader2 size="0.8125rem" className="animate-spin" /> : <Eraser size="0.8125rem" />}
-              {cleaningSprites ? "Cleaning..." : "Clean Backgrounds"}
+              {cleaningSprites ? (
+                <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Wand2 size="0.75rem" aria-hidden="true" />
+              )}
+              <span className="truncate">{cleaningSprites ? "Cleaning..." : "Clean Backgrounds"}</span>
             </button>
-            <div className="relative max-md:flex-1 max-md:basis-[calc(50%-0.25rem)]">
+
+            <div ref={exportMenuRef} className="relative max-md:flex-1 max-md:basis-[calc(50%-0.25rem)]">
               <button
                 type="button"
-                onClick={onToggleExportMenu}
-                disabled={exporting || allSpritesCount === 0}
-                className="flex w-full min-w-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-1.5 text-center text-[0.6875rem] font-medium leading-tight text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-40 max-md:px-2.5"
-                title="Choose which saved sprites to export"
+                onClick={() => setExportMenuOpen((open) => !open)}
+                disabled={exportingSprites || totalSpritesCount === 0}
+                aria-expanded={exportMenuOpen}
+                aria-haspopup="menu"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <ImageDown size="0.8125rem" />
-                {exporting ? "Exporting..." : "Export"}
+                {exportingSprites ? (
+                  <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download size="0.75rem" aria-hidden="true" />
+                )}
+                <span className="truncate">{exportingSprites ? "Exporting..." : "Export"}</span>
+                <ChevronDown
+                  size="0.6875rem"
+                  aria-hidden="true"
+                  className={cn("shrink-0 transition-transform", exportMenuOpen && "rotate-180")}
+                />
               </button>
-              {exportMenuOpen && !exporting && (
-                <div className="absolute right-0 top-[calc(100%+0.35rem)] z-30 min-w-44 rounded-lg border border-[var(--border)] bg-[var(--card)] p-1 text-xs shadow-xl">
+
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-[calc(100%+0.35rem)] z-30 min-w-44 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--popover)] p-1 shadow-xl"
+                >
                   <button
                     type="button"
-                    onClick={() => {
-                      onCloseExportMenu();
-                      onExportVisible();
-                    }}
+                    role="menuitem"
                     disabled={visibleSpritesCount === 0}
-                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-[var(--foreground)] transition-colors hover:bg-[var(--secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onExportCategory();
+                    }}
+                    className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--popover-foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <ImageDown size="0.75rem" />
                     {category === "full-body" ? "Full-body only" : "Expressions only"}
                   </button>
                   <button
                     type="button"
+                    role="menuitem"
+                    disabled={totalSpritesCount === 0}
                     onClick={() => {
-                      onCloseExportMenu();
+                      setExportMenuOpen(false);
                       onExportAll();
                     }}
-                    disabled={allSpritesCount === 0}
-                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-[var(--foreground)] transition-colors hover:bg-[var(--secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+                    className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--popover-foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <ImageDown size="0.75rem" />
                     All sprites
                   </button>
                 </div>
@@ -213,115 +234,121 @@ export function CharacterSpriteUploadPanel({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--secondary)]/60 px-3 py-2">
-          <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">Cleanup strength</span>
-          <span className="text-[0.625rem] text-[var(--muted-foreground)]">Soft</span>
+        <div className="rounded-lg border border-[var(--border)]/70 bg-[var(--secondary)]/50 px-3 py-2">
+          <div className="mb-1 flex items-center justify-between text-[0.6875rem]">
+            <span className="font-medium text-[var(--foreground)]">Cleanup Strength</span>
+            <span className="tabular-nums text-[var(--muted-foreground)]">{savedCleanupStrength}</span>
+          </div>
           <input
             type="range"
             min={0}
             max={100}
             step={1}
             value={savedCleanupStrength}
-            onChange={(e) => setSavedCleanupStrength(Number(e.target.value))}
-            disabled={cleaningSprites}
-            className="min-w-40 flex-1 accent-[var(--primary)] disabled:opacity-50"
+            onChange={(event) => onSavedCleanupStrengthChange(Number(event.target.value))}
+            aria-label="Cleanup strength"
+            className="w-full accent-[var(--primary)]"
           />
-          <span className="text-[0.625rem] text-[var(--muted-foreground)]">Aggressive</span>
-          <span className="w-8 text-right text-[0.6875rem] tabular-nums text-[var(--muted-foreground)]">
-            {savedCleanupStrength}
-          </span>
+          <div className="mt-0.5 flex items-center justify-between text-[0.625rem] text-[var(--muted-foreground)]">
+            <span>Soft</span>
+            <span>Aggressive</span>
+          </div>
         </div>
 
         {folderProgress && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--muted-foreground)]">
-            <Loader2 size="0.75rem" className="animate-spin text-[var(--primary)]" />
-            Uploading {folderProgress.done}/{folderProgress.total} sprites…
-          </div>
-        )}
-        {cleaningSprites && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--muted-foreground)]">
-            <Loader2 size="0.75rem" className="animate-spin text-[var(--primary)]" />
-            Cleaning saved sprites…
-          </div>
-        )}
-        {lastCleanupRestorePointId && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--muted-foreground)]">
+          <div className="flex items-center gap-2 rounded-lg border border-[var(--primary)]/30 bg-[var(--primary)]/10 px-3 py-2 text-xs text-[var(--primary)]">
+            <Loader2 size="0.8125rem" className="shrink-0 animate-spin" aria-hidden="true" />
             <span>
-              {lastEditedSprite
-                ? `Your edit to ${lastEditedSprite} has a restore point.`
-                : "Last cleanup has a restore point."}
+              Uploading folder ({folderProgress.done}/{folderProgress.total})…
+            </span>
+          </div>
+        )}
+
+        {cleaningSprites && (
+          <div className="flex items-center gap-2 rounded-lg border border-[var(--primary)]/30 bg-[var(--primary)]/10 px-3 py-2 text-xs text-[var(--primary)]">
+            <Loader2 size="0.8125rem" className="shrink-0 animate-spin" aria-hidden="true" />
+            <span>Cleaning sprite backgrounds…</span>
+          </div>
+        )}
+
+        {lastCleanupRestorePointId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/70 px-3 py-2 text-xs">
+            <span className="text-[var(--muted-foreground)]">
+              {lastEditedSprite ? `Saved changes to "${lastEditedSprite}".` : "Background cleanup finished."}
             </span>
             <button
               type="button"
-              onClick={onRestoreLastCleanup}
               disabled={restoringCleanup}
-              className="flex items-center gap-1.5 rounded-md bg-[var(--card)] px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
+              onClick={onRestoreLastCleanup}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]/80 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {restoringCleanup ? <Loader2 size="0.75rem" className="animate-spin" /> : <RotateCcw size="0.75rem" />}
-              {lastEditedSprite ? "Undo Edit" : "Undo Cleanup"}
+              {restoringCleanup ? (
+                <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw size="0.75rem" aria-hidden="true" />
+              )}
+              <span>{lastEditedSprite ? "Undo Edit" : "Undo Cleanup"}</span>
             </button>
           </div>
         )}
-        {spriteGenerationUnavailable && (
-          <div className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--muted-foreground)]">
-            {spriteGenerationReason}
+
+        {capabilityNotice && (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+            <AlertCircle size="0.875rem" className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>{capabilityNotice}</span>
           </div>
         )}
-        {backgroundCleanupUnavailable && !spriteGenerationUnavailable && (
-          <div className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--muted-foreground)]">
-            {backgroundCleanupReason}
-          </div>
-        )}
-        {cleanupEngineUnavailable && !backgroundCleanupUnavailable && (
-          <div className="rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs text-[var(--muted-foreground)]">
-            {cleanupEngineReason}
-          </div>
-        )}
+
         <div className="flex gap-2">
           <input
+            type="text"
             value={newExpression}
-            onChange={(e) => setNewExpression(e.target.value)}
-            placeholder={
-              category === "full-body"
-                ? "Pose name (e.g. idle, walk, battle_stance)…"
-                : "Expression name (e.g. happy, sad, angry)…"
-            }
-            className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-sm outline-none focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && newExpression.trim()) {
-                startUpload(normalizeNewExpression());
+            onChange={(event) => onNewExpressionChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && newExpression.trim()) {
+                event.preventDefault();
+                onTriggerSingleUpload();
               }
             }}
+            placeholder={
+              category === "full-body"
+                ? "Pose name (e.g. standing, sitting, wave)…"
+                : "Expression name (e.g. happy, angry, blushing)…"
+            }
+            aria-label={category === "full-body" ? "Pose name" : "Expression name"}
+            className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-xs outline-none transition-colors placeholder:text-[var(--muted-foreground)]/60 focus:border-[var(--primary)]/50 focus:ring-1 focus:ring-[var(--primary)]/20"
           />
           <button
             type="button"
-            onClick={() => newExpression.trim() && startUpload(normalizeNewExpression())}
+            onClick={onTriggerSingleUpload}
             disabled={!newExpression.trim() || uploading}
-            className="flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] shadow-sm transition-all hover:shadow-md disabled:opacity-40"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--primary)]/15 px-3 py-1.5 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/25 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Plus size="0.8125rem" />
-            Upload
+            {uploading ? (
+              <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Upload size="0.75rem" aria-hidden="true" />
+            )}
+            <span>Upload</span>
           </button>
         </div>
 
         {category === "expressions" && suggestedExpressions.length > 0 && (
-          <div>
-            <p className="text-[0.625rem] text-[var(--muted-foreground)] mb-1.5">Quick add:</p>
-            <div className="flex flex-wrap gap-1">
-              {suggestedExpressions.slice(0, 12).map((expr) => (
-                <button
-                  type="button"
-                  key={expr}
-                  onClick={() => startUpload(expr)}
-                  className="rounded-lg bg-[var(--secondary)] px-2.5 py-1 text-[0.6875rem] font-medium text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-all hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-                >
-                  {expr}
-                </button>
-              ))}
-            </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[0.6875rem] font-medium text-[var(--muted-foreground)]">Quick add:</span>
+            {suggestedExpressions.slice(0, 12).map((expression) => (
+              <button
+                key={expression}
+                type="button"
+                onClick={() => onQuickAdd(expression)}
+                className="rounded-full border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-0.5 text-[0.6875rem] font-medium text-[var(--muted-foreground)] transition-colors hover:border-[var(--primary)]/40 hover:bg-[var(--primary)]/10 hover:text-[var(--primary)]"
+              >
+                {expression}
+              </button>
+            ))}
           </div>
         )}
       </div>
-    </>
+    </div>
   );
 }

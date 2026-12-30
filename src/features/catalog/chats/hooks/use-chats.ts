@@ -1,56 +1,13 @@
-// ──────────────────────────────────────────────
-// React Query: neutral chat data hooks used by conversation, roleplay, and game.
-// ──────────────────────────────────────────────
-import { useEffect } from "react";
-import { useQuery, useInfiniteQuery, useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
-import { useMutation } from "../../../../shared/hooks/use-mutation";
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { chatKeys } from "../query-keys";
-import type { CreateMessageInput } from "../../../../engine/contracts/schemas/chat.schema";
-// Loaded on use: zod and the chat schemas are not needed to boot the app shell.
-const loadChatSchemas = () => import("../../../../engine/contracts/schemas/chat.schema");
-import { appendChatSummaryEntryToMetadata } from "../../../../engine/shared/text/chat-summary-entries";
-import { chatCommandApi } from "../../../../shared/api/chat-command-api";
-import { canonicalMemoryApi } from "../../../../shared/api/canonical-memory-api";
-import { llmApi } from "../../../../shared/api/llm-api";
-import { storageApi } from "../../../../shared/api/storage-api";
-import { useChatStore } from "../../../../shared/stores/chat.store";
-import { markPerformanceMilestoneOnce } from "../../../../shared/lib/performance-diagnostics";
-import {
-  chatDetailQueryOptions,
-  chatMessagesInfiniteQueryOptions,
-  DEFAULT_CHAT_MESSAGE_PAGE_SIZE,
-} from "../chat-query-options";
-import { selectChatSummarySourceMessages, type ChatSummarySourceMode } from "../lib/chat-summary-source";
-import { downloadTextFile } from "../lib/download";
-import { completeCharacterTitleUpdate } from "../lib/chat-character-update";
-import {
-  forgetRecentMessageContentEdit,
-  preserveRecentMessageContentEdit,
-  rememberRecentMessageContentEdit,
-} from "../lib/recent-message-content-edits";
-import {
-  finishMessagesDeleting,
-  hasPendingMessageDeletes,
-  markMessagesDeleting,
-  withoutPendingMessageDeletes,
-} from "../lib/pending-message-deletes";
-import { sanitizeTimelineMessage } from "../lib/timeline-message";
-import { lorebookKeys } from "../../lorebooks/query-keys";
-import {
-  applyChatFieldPatch,
-  cancelChatCacheQueries,
-  setChatCacheRecord,
-  syncBranchedChatCacheRecord,
-  type ChatCacheRecord,
-} from "./chat-cache";
+import type { Character } from "../../../../engine/contracts/types/character";
 import type {
   Chat,
   ChatMemoryChunk,
+  ChatSummaryEntry,
   ConversationNote,
-  Message,
-  ChatSummaryPromptTemplate,
   DaySummaryEntry,
+  Message,
   WeekSummaryEntry,
 } from "../../../../engine/contracts/types/chat";
 import type {
@@ -61,177 +18,220 @@ import type {
 import type { CanonicalMemoryRecord } from "../../../../engine/contracts/types/memory";
 import { activeCharacterIds } from "../../../../engine/generation/active-characters";
 import { effectiveCharacterMemoryPersistence } from "../../../../engine/generation/character-memory-scope";
-import { isRecord, readString } from "../../../../engine/shared/value-readers";
+import { appendChatSummaryEntryToMetadata } from "../../../../engine/shared/text/chat-summary-entries";
+import { isRecord } from "../../../../engine/shared/value-readers";
+import { ApiError } from "../../../../shared/api/api-errors";
+import { canonicalMemoryApi } from "../../../../shared/api/canonical-memory-api";
+import { chatCommandApi } from "../../../../shared/api/chat-command-api";
+import { llmApi } from "../../../../shared/api/llm-api";
+import { storageApi } from "../../../../shared/api/storage-api";
+import { useMutation } from "../../../../shared/hooks/use-mutation";
+import { parseCharacterDisplayData } from "../../../../shared/lib/character-display";
+import { normalizeChatCharacterIds, parseChatMetadata } from "../../../../shared/lib/chat-display";
+import { markPerformanceMilestoneOnce } from "../../../../shared/lib/performance-diagnostics";
+import { useChatStore } from "../../../../shared/stores/chat.store";
+import { lorebookKeys } from "../../lorebooks/query-keys";
+import {
+  chatDetailQueryOptions,
+  chatMessagesInfiniteQueryOptions,
+  DEFAULT_CHAT_MESSAGE_PAGE_SIZE,
+} from "../chat-query-options";
+import { completeCharacterTitleUpdate } from "../lib/chat-character-update";
+import { selectChatSummarySourceMessages, type ChatSummarySourceMode } from "../lib/chat-summary-source";
+import { downloadTextFile } from "../lib/download";
+import {
+  finishMessagesDeleting,
+  hasPendingMessageDeletes,
+  markMessagesDeleting,
+  withoutPendingMessageDeletes,
+} from "../lib/pending-message-deletes";
+import {
+  forgetRecentMessageContentEdit,
+  preserveRecentMessageContentEdit,
+  rememberRecentMessageContentEdit,
+} from "../lib/recent-message-content-edits";
+import { sanitizeTimelineMessage } from "../lib/timeline-message";
+import { chatKeys } from "../query-keys";
+import {
+  applyChatFieldPatch,
+  cancelChatCacheQueries,
+  setChatCacheRecord,
+  syncBranchedChatCacheRecord,
+  type ChatCacheRecord,
+} from "./chat-cache";
 
 export { chatKeys } from "../query-keys";
 export { useCreateChat, useDeleteChat, useDeleteChatGroup, useUpdateChatMetadata } from "./use-chat-lifecycle";
-import { toUserMessage } from "../../../../shared/lib/error-message";
 export { useChatSummaries, useRecentChatSummaries } from "./use-chat-summaries";
 export type { ChatListItem } from "./use-chat-summaries";
 
-const MAX_MEMORY_RECALL_IMPORT_BYTES = 25 * 1024 * 1024;
-const scheduledDeleteRefreshTimers = new Map<string, number>();
-let optimisticMessageSequence = 0;
-
-type CreateMessageMutationInput = Omit<CreateMessageInput, "chatId">;
-
-type MessageCountResult = { count: number };
-
-function scheduleDeleteRefresh(qc: QueryClient, chatId: string) {
-  // Refetching while other deletes in this chat are still queued on the server
-  // would only bring back rows that are about to go; the last delete refreshes.
-  if (hasPendingMessageDeletes(chatId)) return;
-  const previous = scheduledDeleteRefreshTimers.get(chatId);
-  if (previous) window.clearTimeout(previous);
-  const timer = window.setTimeout(() => {
-    scheduledDeleteRefreshTimers.delete(chatId);
-    void Promise.all([
-      qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) }),
-      qc.invalidateQueries({ queryKey: chatKeys.messageCount(chatId) }),
-      qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) }),
-    ]).catch((error) => console.warn("[chats] message delete refresh failed", error));
-  }, 75);
-  scheduledDeleteRefreshTimers.set(chatId, timer);
+export interface InheritedCharacterMemory {
+  characterId: string;
+  characterName: string;
+  memory: CanonicalMemoryRecord;
 }
 
-type MessageDeleteContext = {
-  previousMessages?: InfiniteData<Message[]>;
-  previousCount?: MessageCountResult;
+export interface RepairChatMemoriesResult {
+  refresh: unknown;
+  migrate: unknown;
+  rebuild: unknown;
+}
+
+export interface GenerateSummaryInput {
+  chatId: string;
+  sourceMode?: ChatSummarySourceMode;
+  contextSize?: number;
+  rangeStartIndex?: number;
+  rangeEndIndex?: number;
+  promptTemplateId?: string | null;
+}
+
+export interface GenerateSummaryResult {
+  summary: string;
+  entry: ChatSummaryEntry;
+  entries: ChatSummaryEntry[];
+  messageIds: string[];
+}
+
+type UpdateChatVariables = {
+  id: string;
+  [key: string]: unknown;
 };
 
-function restoreMessagesAfterFailedDelete(
-  qc: QueryClient,
-  chatId: string,
-  messageIds: string[],
-  context: MessageDeleteContext | undefined,
-) {
-  finishMessagesDeleting(chatId, messageIds);
-  if (context?.previousMessages) {
-    const previous = context.previousMessages;
-    qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), {
-      ...previous,
-      pages: previous.pages.map((page) => withoutPendingMessageDeletes(chatId, page)),
-    });
+type CreateMessageVariables = {
+  role: string;
+  content: string;
+  characterId?: string | null;
+  extra?: Record<string, unknown>;
+  activeSwipeIndex?: number;
+  swipes?: Array<{ content: string; [key: string]: unknown }>;
+};
+
+const MAX_MEMORY_IMPORT_BYTES = 25 * 1024 * 1024;
+const DELETE_REFRESH_DEBOUNCE_MS = 75;
+
+const LOREBOOK_CHAT_FIELDS = new Set(["characterIds", "personaId", "promptPresetId", "connectionId"]);
+
+const SWIPE_SCOPED_EXTRA_KEYS = [
+  "displayText",
+  "isGenerated",
+  "tokenCount",
+  "generationInfo",
+  "thinking",
+  "spriteExpressions",
+  "cyoaChoices",
+  "contextInjections",
+  "chatSummaryFingerprint",
+  "cachedPrompt",
+  "generationReplay",
+  "generationPromptSnapshot",
+  "attachments",
+  "reasoning",
+  "reasoning_content",
+  "fanficVersion",
+] as const;
+
+const preOptimisticChatByVars = new WeakMap<object, ChatCacheRecord | null>();
+const deleteRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function parseExtraRecord(value: unknown): Record<string, unknown> {
+  if (isRecord(value)) return value;
+  if (typeof value !== "string") return {};
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
   }
-  if (context?.previousCount) qc.setQueryData(chatKeys.messageCount(chatId), context.previousCount);
 }
 
-function findCachedMessage(data: InfiniteData<Message[]> | undefined, messageId: string): Message | null {
-  if (!data?.pages) return null;
+function findCachedChatRecord(qc: QueryClient, id: string): ChatCacheRecord | null {
+  const detail = qc.getQueryData<ChatCacheRecord>(chatKeys.detail(id));
+  if (detail) return detail;
+  for (const [, rows] of qc.getQueriesData<ChatCacheRecord[]>({ queryKey: chatKeys.list() })) {
+    if (!Array.isArray(rows)) continue;
+    const found = rows.find((row) => row.id === id);
+    if (found) return found;
+  }
+  const activeChat = useChatStore.getState().activeChat;
+  if (activeChat && activeChat.id === id) {
+    return activeChat as unknown as ChatCacheRecord;
+  }
+  return null;
+}
+
+function findCachedMessage(qc: QueryClient, chatId: string, messageId: string): Message | undefined {
+  const data = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
+  if (!data) return undefined;
   for (const page of data.pages) {
     const found = page.find((message) => message.id === messageId);
     if (found) return found;
   }
-  return null;
+  return undefined;
 }
 
-function removeCachedMessages(
-  old: InfiniteData<Message[]> | undefined,
-  messageIds: Set<string>,
+function mapCachedMessages(
+  data: InfiniteData<Message[]> | undefined,
+  updater: (message: Message) => Message,
 ): InfiniteData<Message[]> | undefined {
-  if (!old?.pages || messageIds.size === 0) return old;
+  if (!data) return data;
   let changed = false;
-  const pages = old.pages.map((page) => {
-    const next = page.filter((message) => !messageIds.has(message.id));
-    if (next.length !== page.length) changed = true;
-    return next;
+  const pages = data.pages.map((page) => {
+    let pageChanged = false;
+    const nextPage = page.map((message) => {
+      const next = updater(message);
+      if (next !== message) pageChanged = true;
+      return next;
+    });
+    if (pageChanged) changed = true;
+    return pageChanged ? nextPage : page;
   });
-  return changed ? { ...old, pages } : old;
+  return changed ? { ...data, pages } : data;
 }
 
-function appendCachedMessage(
-  old: InfiniteData<Message[]> | undefined,
-  message: Message,
-): InfiniteData<Message[]> | undefined {
-  if (!old?.pages?.length) return old;
-  for (const page of old.pages) {
-    if (page.some((cached) => cached.id === message.id)) return old;
+function dedupeIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawId of ids) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
   }
-  return {
-    ...old,
-    pages: old.pages.map((page, index) => (index === 0 ? [...page, message] : page)),
-  };
+  return out;
 }
 
-function optimisticChatMessage(chatId: string, data: CreateMessageMutationInput): Message {
-  optimisticMessageSequence += 1;
-  const providedExtra =
-    data.extra && typeof data.extra === "object" && !Array.isArray(data.extra)
-      ? (data.extra as Partial<Message["extra"]>)
-      : {};
-  return {
-    id: `__optimistic_create_${Date.now()}_${optimisticMessageSequence}`,
-    chatId,
-    role: data.role as Message["role"],
-    characterId: data.characterId ?? null,
-    content: data.content,
-    activeSwipeIndex: data.activeSwipeIndex ?? 0,
-    extra: {
-      displayText: null,
-      isGenerated: data.role !== "user",
-      tokenCount: null,
-      generationInfo: null,
-      ...providedExtra,
-    },
-    createdAt: new Date().toISOString(),
-  };
-}
-
-function replaceOptimisticCreatedMessage(
-  old: InfiniteData<Message[]> | undefined,
-  optimisticId: string | null | undefined,
-  saved: Message,
-): InfiniteData<Message[]> | undefined {
-  if (!optimisticId) return appendCachedMessage(old, saved);
-  const replaced = replaceCachedMessage(old, optimisticId, () => saved);
-  return replaced === old ? appendCachedMessage(old, saved) : replaced;
-}
-
-function updateCachedMessageCount(qc: QueryClient, chatId: string, delta: number) {
-  qc.setQueryData<MessageCountResult | undefined>(chatKeys.messageCount(chatId), (current) => {
-    if (!current || typeof current.count !== "number") return current;
-    return { ...current, count: Math.max(0, current.count + delta) };
-  });
-}
-
-function deletedCountFromResult(result: unknown): number | null {
-  if (!result || typeof result !== "object" || !("deleted" in result)) return null;
-  const deleted = (result as { deleted?: unknown }).deleted;
-  if (typeof deleted === "boolean") return deleted ? 1 : 0;
-  if (typeof deleted === "number" && Number.isFinite(deleted)) return Math.max(0, Math.floor(deleted));
-  return null;
-}
-
-function assertDeletedMessages(result: unknown, expectedCount: number) {
-  const deletedCount = deletedCountFromResult(result);
-  if (deletedCount !== null && deletedCount < expectedCount) {
-    throw new Error(expectedCount === 1 ? "Message was not found." : "Some selected messages were not found.");
+function scheduleMessageDeleteRefresh(qc: QueryClient, chatId: string): void {
+  const existing = deleteRefreshTimers.get(chatId);
+  if (existing) clearTimeout(existing);
+  if (hasPendingMessageDeletes(chatId)) {
+    deleteRefreshTimers.delete(chatId);
+    return;
   }
+  const timer = setTimeout(() => {
+    deleteRefreshTimers.delete(chatId);
+    if (hasPendingMessageDeletes(chatId)) return;
+    qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
+    qc.invalidateQueries({ queryKey: chatKeys.messageCount(chatId) });
+    qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
+  }, DELETE_REFRESH_DEBOUNCE_MS);
+  deleteRefreshTimers.set(chatId, timer);
 }
 
-function isMemoryRecallExportEnvelope(value: unknown): value is ExportEnvelope<ChatMemoryRecallExportPayload> {
-  if (!isRecord(value) || value.type !== "marinara_memory_recall" || value.version !== 1) return false;
-  const data = value.data;
-  return isRecord(data) && Array.isArray(data.chunks);
-}
-
-async function readChatMemoryRecallImportFile(file: File): Promise<ExportEnvelope<ChatMemoryRecallExportPayload>> {
-  if (file.size > MAX_MEMORY_RECALL_IMPORT_BYTES) {
-    throw new Error("Memory Recall import is too large. Choose a file under 25 MB.");
-  }
-
-  let payload: unknown;
+function extractSummaryText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
+  const candidate = fenceMatch ? fenceMatch[1]!.trim() : trimmed;
   try {
-    payload = JSON.parse(await file.text()) as unknown;
+    const parsed = JSON.parse(candidate) as unknown;
+    if (isRecord(parsed) && typeof parsed.summary === "string") {
+      return parsed.summary.trim();
+    }
   } catch {
-    throw new Error("Memory Recall import must be valid JSON.");
+    // Plain-text summary response.
   }
-
-  if (!isMemoryRecallExportEnvelope(payload)) {
-    throw new Error("Choose a Memory Recall export from De-Koi.");
-  }
-
-  return payload;
+  return trimmed;
 }
 
 export function useChat(id: string | null) {
@@ -241,21 +241,19 @@ export function useChat(id: string | null) {
   });
 }
 
-export function useChatMessages(
-  chatId: string | null,
-  pageSize: number = DEFAULT_CHAT_MESSAGE_PAGE_SIZE,
-  enabled = true,
-) {
-  const query = useInfiniteQuery({
-    ...chatMessagesInfiniteQueryOptions(chatId ?? "", pageSize),
+export function useChatMessages(chatId: string | null, pageSize = DEFAULT_CHAT_MESSAGE_PAGE_SIZE, enabled = true) {
+  const base = chatMessagesInfiniteQueryOptions(chatId ?? "", pageSize);
+  return useInfiniteQuery({
+    ...base,
+    queryFn: async (context) => {
+      const rows = typeof base.queryFn === "function" ? await base.queryFn(context) : [];
+      if (context.pageParam === undefined) {
+        markPerformanceMilestoneOnce("chat.message-page.ready", { rowCount: rows.length });
+      }
+      return rows;
+    },
     enabled: !!chatId && enabled,
   });
-  const firstPage = query.data?.pages[0];
-  useEffect(() => {
-    if (!chatId || !firstPage) return;
-    markPerformanceMilestoneOnce("chat.message-page.ready", { rowCount: firstPage.length, pageSize });
-  }, [chatId, firstPage, pageSize]);
-  return query;
 }
 
 export function useChatMessageCount(chatId: string | null) {
@@ -273,84 +271,71 @@ export function useChatMemories(chatId: string | null, enabled = true) {
     queryKey: chatKeys.memories(chatId ?? ""),
     queryFn: () => chatCommandApi.memoriesList<ChatMemoryChunk[]>(chatId),
     enabled: !!chatId && enabled,
-    staleTime: 10_000,
   });
 }
 
 export function useCreateChatMemory(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (content: string) => {
-      if (!chatId) throw new Error("No chat selected.");
-      return chatCommandApi.memoryCreate<ChatMemoryChunk>(chatId, { content });
+    mutationFn: (content: string) => chatCommandApi.memoryCreate<ChatMemoryChunk>(chatId, { content }),
+    onSuccess: () => {
+      if (chatId) {
+        qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+      }
     },
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
   });
 }
-
-export type InheritedCharacterMemory = {
-  memory: CanonicalMemoryRecord;
-  characterId: string;
-  characterName: string;
-};
 
 export function useInheritedCharacterMemories(chatId: string | null, enabled = true) {
   return useQuery({
     queryKey: chatKeys.inheritedMemories(chatId ?? ""),
     queryFn: async (): Promise<InheritedCharacterMemory[]> => {
-      const chat = await storageApi.get<Record<string, unknown>>("chats", chatId!, {
+      if (!chatId) return [];
+      const chat = await storageApi.get<Chat>("chats", chatId, {
         fields: ["id", "characterIds", "metadata"],
       });
       if (!chat) return [];
-      const characterIds = activeCharacterIds(chat);
-      if (characterIds.length === 0) return [];
-      const characters = await storageApi.list<{
-        id: string;
-        memoryPersistence?: "character" | "chat";
-        data?: { name?: string };
-      }>("characters", {
-        fields: ["id", "memoryPersistence", "data"],
-        fieldSelections: { data: ["name"] },
-        whereIn: { field: "id", values: characterIds },
-      });
-      const activeIds = new Set(characterIds);
-      const inherited: InheritedCharacterMemory[] = [];
-      for (const character of characters) {
-        if (
-          !activeIds.has(character.id) ||
-          effectiveCharacterMemoryPersistence(character.memoryPersistence) !== "character"
-        ) {
-          continue;
-        }
-        const rows = await canonicalMemoryApi.query({
-          scope: { kind: "character", id: character.id },
-          statuses: ["active", "pinned"],
-        });
-        inherited.push(
-          ...rows.map((memory) => ({
-            memory,
+
+      const activeIds = activeCharacterIds(chat as unknown as Record<string, unknown>);
+      if (activeIds.length === 0) return [];
+
+      const characters = await Promise.all(
+        activeIds.map((id) => storageApi.get<Character>("characters", id).catch(() => null)),
+      );
+      const persistentCharacters = characters.filter(
+        (character): character is Character =>
+          !!character && effectiveCharacterMemoryPersistence(character.memoryPersistence) === "character",
+      );
+      if (persistentCharacters.length === 0) return [];
+
+      const groups = await Promise.all(
+        persistentCharacters.map(async (character) => {
+          const memories = await canonicalMemoryApi.query({
+            scope: { kind: "character", id: character.id },
+            statuses: ["active", "pinned"],
+          });
+          const characterName = parseCharacterDisplayData(character).name || "Character";
+          return memories.map((memory): InheritedCharacterMemory => ({
             characterId: character.id,
-            characterName: character.data?.name?.trim() || "Character",
-          })),
-        );
-      }
-      return inherited;
+            characterName,
+            memory,
+          }));
+        }),
+      );
+      return groups.flat();
     },
     enabled: !!chatId && enabled,
-    staleTime: 10_000,
   });
-}
-
-function invalidateChatMemoryQueries(qc: QueryClient, chatId: string | null) {
-  if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
 }
 
 export function useUpdateChatMemory(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ memoryId, content }: { memoryId: string; content: string }) =>
-      chatCommandApi.memoryUpdate(chatId, memoryId, { content }),
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
+      chatCommandApi.memoryUpdate<ChatMemoryChunk>(chatId, memoryId, { content }),
+    onSuccess: () => {
+      if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+    },
   });
 }
 
@@ -358,15 +343,19 @@ export function useSoftDeleteChatMemory(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (memoryId: string) => chatCommandApi.memorySoftDelete(chatId, memoryId),
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
+    onSuccess: () => {
+      if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+    },
   });
 }
 
 export function useRestoreChatMemory(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (memoryId: string) => chatCommandApi.memoryRestore(chatId, memoryId),
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
+    mutationFn: (memoryId: string) => chatCommandApi.memoryRestore<ChatMemoryChunk>(chatId, memoryId),
+    onSuccess: () => {
+      if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+    },
   });
 }
 
@@ -375,7 +364,9 @@ export function usePinChatMemory(chatId: string | null) {
   return useMutation({
     mutationFn: ({ memoryId, pinned }: { memoryId: string; pinned: boolean }) =>
       chatCommandApi.memoryPin(chatId, memoryId, pinned),
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
+    onSuccess: () => {
+      if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+    },
   });
 }
 
@@ -383,8 +374,10 @@ export function useCorrectChatMemory(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ memoryId, replacementContent }: { memoryId: string; replacementContent?: string }) =>
-      chatCommandApi.memoryCorrect(chatId, memoryId, { replacementContent }),
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
+      chatCommandApi.memoryCorrect<ChatMemoryChunk>(chatId, memoryId, { replacementContent }),
+    onSuccess: () => {
+      if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+    },
   });
 }
 
@@ -398,16 +391,19 @@ export function useClearChatMemories(chatId: string | null) {
   });
 }
 
-export type RepairChatMemoriesResult = {
-  rebuilt: number;
-  reused: number;
-};
-
 export function useRepairChatMemories(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => chatCommandApi.memoriesRefresh<RepairChatMemoriesResult>(chatId),
-    onSuccess: () => invalidateChatMemoryQueries(qc, chatId),
+    mutationFn: async (): Promise<RepairChatMemoriesResult> => {
+      if (!chatId) throw new Error("No chat selected.");
+      const refresh = await chatCommandApi.memoriesRefresh(chatId);
+      const migrate = await chatCommandApi.memoriesMigrate(chatId);
+      const rebuild = await chatCommandApi.memoryIndexesRebuild(chatId);
+      return { refresh, migrate, rebuild };
+    },
+    onSuccess: () => {
+      if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
+    },
   });
 }
 
@@ -415,12 +411,13 @@ export function useExportChatMemories(chatId: string | null) {
   return useMutation({
     mutationFn: async () => {
       if (!chatId) throw new Error("No chat selected.");
-      const payload = await chatCommandApi.memoriesExport(chatId);
+      const envelope = await chatCommandApi.memoriesExport<ExportEnvelope<ChatMemoryRecallExportPayload>>(chatId);
       await downloadTextFile(
-        JSON.stringify(payload, null, 2),
+        JSON.stringify(envelope, null, 2),
         "memory-recall.marinara.json",
         "application/json;charset=utf-8",
       );
+      return envelope;
     },
   });
 }
@@ -428,10 +425,34 @@ export function useExportChatMemories(chatId: string | null) {
 export function useImportChatMemories(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: async (input: File | { file: File; replace?: boolean }): Promise<ChatMemoryRecallImportResult> => {
       if (!chatId) throw new Error("No chat selected.");
-      const payload = await readChatMemoryRecallImportFile(file);
-      return chatCommandApi.memoriesImport<ChatMemoryRecallImportResult>(chatId, payload);
+      const file = input instanceof File ? input : input.file;
+      const replace = input instanceof File ? undefined : input.replace;
+
+      if (file.size > MAX_MEMORY_IMPORT_BYTES) {
+        throw new Error("Memory export file is too large (maximum 25 MB).");
+      }
+
+      const rawText = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw new Error("Memory import file is not valid JSON.");
+      }
+
+      if (
+        !isRecord(parsed) ||
+        parsed.type !== "marinara_memory_recall" ||
+        parsed.version !== 1 ||
+        !isRecord(parsed.data) ||
+        !Array.isArray(parsed.data.chunks)
+      ) {
+        throw new Error("Selected file is not a valid Memory Recall export.");
+      }
+
+      return chatCommandApi.memoriesImport<ChatMemoryRecallImportResult>(chatId, parsed, replace);
     },
     onSuccess: () => {
       if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
@@ -444,7 +465,6 @@ export function useChatNotes(chatId: string | null) {
     queryKey: chatKeys.notes(chatId ?? ""),
     queryFn: () => chatCommandApi.notesList<ConversationNote[]>(chatId),
     enabled: !!chatId,
-    staleTime: 10_000,
   });
 }
 
@@ -476,130 +496,252 @@ export function useChatGroup(groupId: string | null) {
   });
 }
 
-type UpdateChatVariables = {
-  id: string;
-  name?: string;
-  mode?: string;
-  connectionId?: string | null;
-  promptPresetId?: string | null;
-  personaId?: string | null;
-  characterIds?: string[];
-};
-
-// onMutate patches the cache before mutationFn runs. Automatic retitling compares the name
-// with the characters the chat had before this update, so keep that snapshot per call.
-const chatBeforeUpdate = new WeakMap<UpdateChatVariables, ChatCacheRecord | null>();
-
-function cachedChat(qc: ReturnType<typeof useQueryClient>, id: string): ChatCacheRecord | null {
-  return (
-    qc.getQueryData<ChatCacheRecord>(chatKeys.detail(id)) ??
-    (useChatStore.getState().activeChat?.id === id ? useChatStore.getState().activeChat : null)
-  );
-}
-
 export function useUpdateChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (vars: UpdateChatVariables) => {
-      const { id, ...data } = vars;
-      const currentChat = chatBeforeUpdate.has(vars) ? chatBeforeUpdate.get(vars)! : cachedChat(qc, id);
-      const completedData = await completeCharacterTitleUpdate(data, currentChat, async (characterId) => {
-        try {
-          const character = await storageApi.get<{ data?: unknown }>("characters", characterId, {
-            fields: ["id", "data"],
-            fieldSelections: { data: ["name"] },
-          });
-          const rawData = character?.data;
-          const parsedData =
-            typeof rawData === "string"
-              ? (() => {
-                  try {
-                    return JSON.parse(rawData) as unknown;
-                  } catch {
-                    return null;
-                  }
-                })()
-              : rawData;
-          if (!parsedData || typeof parsedData !== "object" || Array.isArray(parsedData)) return null;
-          const name = (parsedData as { name?: unknown }).name;
-          return typeof name === "string" && name.trim() ? name : null;
-        } catch {
-          return null;
+    mutationFn: async (variables: UpdateChatVariables) => {
+      const { id, ...rawPatch } = variables;
+      const currentChat = preOptimisticChatByVars.has(variables)
+        ? preOptimisticChatByVars.get(variables)
+        : findCachedChatRecord(qc, id);
+      preOptimisticChatByVars.delete(variables);
+
+      const completedPatch = await completeCharacterTitleUpdate(rawPatch, currentChat, async (characterId) => {
+        const row = await storageApi.get<{ name?: unknown; data?: { name?: unknown } }>("characters", characterId);
+        if (!row) return null;
+        if (isRecord(row.data) && typeof row.data.name === "string" && row.data.name.trim()) {
+          return row.data.name.trim();
         }
+        return typeof row.name === "string" && row.name.trim() ? row.name.trim() : null;
       });
-      return storageApi.update<Chat>("chats", id, completedData);
+
+      return storageApi.update<Chat>("chats", id, completedPatch);
     },
-    onMutate: (vars) => {
-      const { id, ...data } = vars;
-      chatBeforeUpdate.set(vars, cachedChat(qc, id));
+    onMutate: (variables) => {
+      const { id, ...patch } = variables;
+      preOptimisticChatByVars.set(variables, findCachedChatRecord(qc, id));
       cancelChatCacheQueries(qc, id);
-      const previousDetail = qc.getQueryData<ChatCacheRecord>(chatKeys.detail(id));
-      const previousListQueries = qc.getQueriesData<ChatCacheRecord[]>({ queryKey: chatKeys.list() });
-      const previousGroupQueries = qc.getQueriesData<ChatCacheRecord[]>({ queryKey: [...chatKeys.all, "group"] });
+
+      const previousDetail = qc.getQueryData<Chat>(chatKeys.detail(id));
+      const previousLists = qc.getQueriesData<Chat[]>({ queryKey: chatKeys.list() });
+      const previousGroups = qc.getQueriesData<Chat[]>({ queryKey: [...chatKeys.all, "group"] });
       const previousActiveChat = useChatStore.getState().activeChat;
 
-      setChatCacheRecord(qc, id, (chat) => applyChatFieldPatch(chat, data));
+      setChatCacheRecord(qc, id, (chat) => applyChatFieldPatch(chat, patch));
 
-      return { previousDetail, previousListQueries, previousGroupQueries, previousActiveChat };
+      return { previousDetail, previousLists, previousGroups, previousActiveChat };
     },
-    onError: (_error, vars, context) => {
-      if (context?.previousDetail) qc.setQueryData(chatKeys.detail(vars.id), context.previousDetail);
-      for (const [queryKey, data] of context?.previousListQueries ?? []) qc.setQueryData(queryKey, data);
-      for (const [queryKey, data] of context?.previousGroupQueries ?? []) qc.setQueryData(queryKey, data);
-      if (context?.previousActiveChat) useChatStore.getState().setActiveChat(context.previousActiveChat);
+    onError: (_error, variables, context) => {
+      preOptimisticChatByVars.delete(variables);
+      const { id } = variables;
+      if (context?.previousDetail !== undefined) {
+        qc.setQueryData(chatKeys.detail(id), context.previousDetail);
+      }
+      for (const [queryKey, data] of context?.previousLists ?? []) {
+        qc.setQueryData(queryKey, data);
+      }
+      for (const [queryKey, data] of context?.previousGroups ?? []) {
+        qc.setQueryData(queryKey, data);
+      }
+      if (context?.previousActiveChat && useChatStore.getState().activeChat?.id === id) {
+        useChatStore.getState().setActiveChat(context.previousActiveChat);
+      }
     },
-    onSuccess: (updatedChat, vars) => {
-      if (updatedChat) {
-        qc.setQueryData(chatKeys.detail(vars.id), updatedChat);
-        setChatCacheRecord(qc, vars.id, (chat) => applyChatFieldPatch(chat, vars));
-      } else {
-        qc.invalidateQueries({ queryKey: chatKeys.detail(vars.id) });
+    onSuccess: (updated, variables) => {
+      const { id, ...patch } = variables;
+      if (updated) {
+        qc.setQueryData(chatKeys.detail(id), updated);
+        setChatCacheRecord(qc, id, (current) => ({ ...current, ...(updated as unknown as typeof current) }));
+        if (updated.groupId) {
+          qc.invalidateQueries({ queryKey: chatKeys.group(updated.groupId) });
+        }
       }
-
-      // Patch the group cache so the branch selector dropdown reflects renames
-      // (and any other field changes) without waiting for a chat switch.
-      if (updatedChat?.groupId) {
-        qc.setQueryData<Chat[]>(chatKeys.group(updatedChat.groupId), (existing) =>
-          existing?.map((chat) => (chat.id === vars.id ? updatedChat : chat)),
-        );
-      }
-      if ("characterIds" in vars || "personaId" in vars || "promptPresetId" in vars || "connectionId" in vars) {
-        qc.invalidateQueries({ queryKey: lorebookKeys.active(vars.id) });
+      if (Object.keys(patch).some((key) => LOREBOOK_CHAT_FIELDS.has(key))) {
+        qc.invalidateQueries({ queryKey: lorebookKeys.active(id) });
       }
     },
   });
 }
 
-/** Patch day/week summaries via entry-level merge (concurrent-edit safe). */
 export function useUpdateChatSummaries() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      id,
-      ...body
-    }: {
+    mutationFn: async (input: {
       id: string;
       daySummaries?: Record<string, DaySummaryEntry>;
       weekSummaries?: Record<string, WeekSummaryEntry>;
-    }) => storageApi.patchChatSummaries<Chat>(id, (await loadChatSchemas()).summariesPatchSchema.parse(body)),
-    onSuccess: (_data, vars) => {
-      qc.invalidateQueries({ queryKey: chatKeys.detail(vars.id) });
+    }) => {
+      const { summariesPatchSchema } = await import("../../../../engine/contracts/schemas/chat.schema");
+      const { id, ...rest } = input;
+      const patch = summariesPatchSchema.parse(rest);
+      return storageApi.patchChatSummaries<Chat>(id, patch);
+    },
+    onSuccess: (updated, { id }) => {
+      if (updated) {
+        qc.setQueryData(chatKeys.detail(id), updated);
+      }
+      qc.invalidateQueries({ queryKey: chatKeys.detail(id) });
     },
   });
 }
 
-/** Backfill missing conversation day/week summaries via the LLM. */
 export function useBackfillConversationSummaries() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ chatId, maxMissingDays }: { chatId: string; maxMissingDays?: number }) => {
-      // Loaded on use: the summary service and its prompts are not needed to boot the app shell.
+    mutationFn: async (input: {
+      chatId: string;
+      maxMissingDays?: number;
+      connectionId?: string | null;
+      timeZone?: string | null;
+      signal?: AbortSignal;
+    }) => {
       const { backfillConversationSummaries } =
         await import("../../../../engine/modes/chat/core/summaries/auto-summary.service");
-      return backfillConversationSummaries({ storage: storageApi, llm: llmApi }, { chatId, maxMissingDays });
+      return backfillConversationSummaries({ storage: storageApi, llm: llmApi }, input);
     },
-    onSuccess: (_data, vars) => {
-      qc.invalidateQueries({ queryKey: chatKeys.detail(vars.chatId) });
+    onSuccess: (_result, { chatId }) => {
+      qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
+    },
+  });
+}
+
+export function useGenerateSummary() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: GenerateSummaryInput): Promise<GenerateSummaryResult> => {
+      const chat = await storageApi.get<Chat>("chats", input.chatId);
+      if (!chat) throw new ApiError("Chat not found", 404);
+
+      const allMessages = await storageApi.listChatMessages<Message>(input.chatId);
+      const metadata = parseChatMetadata(chat.metadata);
+      const defaultLimit =
+        typeof metadata.summaryContextSize === "number" && Number.isFinite(metadata.summaryContextSize)
+          ? metadata.summaryContextSize
+          : 50;
+
+      const selection = selectChatSummarySourceMessages(allMessages, {
+        limit: input.contextSize ?? defaultLimit,
+        sourceMode: input.sourceMode,
+        rangeStartIndex: input.rangeStartIndex,
+        rangeEndIndex: input.rangeEndIndex,
+      });
+
+      if (selection.messages.length === 0) {
+        throw new Error("No messages available to summarize.");
+      }
+
+      const characterIds = Array.from(
+        new Set([
+          ...normalizeChatCharacterIds(chat.characterIds),
+          ...selection.messages
+            .map((message) => (typeof message.characterId === "string" ? message.characterId.trim() : ""))
+            .filter(Boolean),
+        ]),
+      );
+
+      const characterNameEntries = await Promise.all(
+        characterIds.map(async (id) => {
+          const character = await storageApi.get<Character>("characters", id).catch(() => null);
+          const name = character ? parseCharacterDisplayData(character).name : "";
+          return [id, name] as const;
+        }),
+      );
+      const characterNames = new Map<string, string>(characterNameEntries.filter(([, name]) => Boolean(name)));
+
+      let userName = "User";
+      if (chat.personaId) {
+        const persona = await storageApi.get<{ name?: unknown }>("personas", chat.personaId).catch(() => null);
+        if (typeof persona?.name === "string" && persona.name.trim()) {
+          userName = persona.name.trim();
+        }
+      }
+
+      const transcript = selection.messages
+        .map((message) => {
+          const speaker =
+            message.role === "user"
+              ? userName
+              : message.role === "narrator"
+                ? "Narrator"
+                : message.role === "system"
+                  ? "System"
+                  : ((message.characterId ? characterNames.get(message.characterId) : undefined) ?? "Assistant");
+          return `${speaker}: ${message.content.trim()}`;
+        })
+        .join("\n\n");
+
+      const [{ resolveChatSummaryRunConnectionId }, { getDefaultAgentPrompt }] = await Promise.all([
+        import("../../../../engine/modes/chat/core/summaries/summary-connection"),
+        import("../../../../engine/contracts/constants/agent-prompts"),
+      ]);
+
+      const templates = Array.isArray(metadata.summaryPromptTemplates) ? metadata.summaryPromptTemplates : [];
+      const templateId =
+        typeof input.promptTemplateId === "string" && input.promptTemplateId.trim()
+          ? input.promptTemplateId.trim()
+          : typeof metadata.activeSummaryPromptTemplateId === "string" && metadata.activeSummaryPromptTemplateId.trim()
+            ? metadata.activeSummaryPromptTemplateId.trim()
+            : null;
+      const matchedTemplate = templateId
+        ? templates.find(
+            (item): item is { id: string; prompt: string } =>
+              isRecord(item) &&
+              item.id === templateId &&
+              typeof item.prompt === "string" &&
+              item.prompt.trim().length > 0,
+          )
+        : undefined;
+      const systemPrompt = matchedTemplate?.prompt.trim() || getDefaultAgentPrompt("chat-summary");
+
+      const connectionId = await resolveChatSummaryRunConnectionId(storageApi, chat);
+      const existingSummary = typeof metadata.summary === "string" ? metadata.summary.trim() : "";
+      const userPrompt = existingSummary
+        ? `Existing summary:\n${existingSummary}\n\nMessages to summarize:\n${transcript}`
+        : `Messages to summarize:\n${transcript}`;
+
+      const completion = await llmApi.complete({
+        connectionId,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        parameters: {
+          temperature: 0.2,
+          maxTokens: 700,
+        },
+      });
+
+      const summaryContent = extractSummaryText(completion);
+      if (!summaryContent) {
+        throw new Error("Summary model returned an empty response.");
+      }
+
+      const messageIds = selection.messages.map((message) => message.id);
+      const appended = appendChatSummaryEntryToMetadata(metadata, {
+        content: summaryContent,
+        origin: "manual",
+        sourceMode: selection.sourceMode,
+        messageCount: selection.messages.length,
+        ...(selection.rangeStartIndex !== undefined ? { rangeStartIndex: selection.rangeStartIndex } : {}),
+        ...(selection.rangeEndIndex !== undefined ? { rangeEndIndex: selection.rangeEndIndex } : {}),
+        messageIds,
+        promptTemplateId: templateId,
+      });
+
+      await storageApi.patchChatMetadata(input.chatId, {
+        summary: appended.summary,
+        summaryEntries: appended.entries,
+      });
+
+      return {
+        summary: appended.summary ?? appended.entry.content,
+        entry: appended.entry,
+        entries: appended.entries,
+        messageIds,
+      };
+    },
+    onSuccess: (_result, { chatId }) => {
+      qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
     },
   });
 }
@@ -607,189 +749,255 @@ export function useBackfillConversationSummaries() {
 export function useCreateMessage(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: CreateMessageMutationInput) => {
-      const payload = (await loadChatSchemas()).createMessageSchema.parse({ chatId: chatId!, ...data });
-      return storageApi.createChatMessage<Message>(payload.chatId, payload);
+    mutationFn: async (data: CreateMessageVariables) => {
+      if (!chatId) throw new Error("No chat selected.");
+      const { createMessageSchema } = await import("../../../../engine/contracts/schemas/chat.schema");
+      const parsed = createMessageSchema.parse({ ...data, chatId });
+      return storageApi.createChatMessage<Message>(chatId, parsed);
     },
     onMutate: async (data) => {
-      if (!chatId) return;
+      if (!chatId) return {};
       await qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true });
+
       const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      const previousCount = qc.getQueryData<MessageCountResult>(chatKeys.messageCount(chatId));
-      const optimistic = optimisticChatMessage(chatId, data);
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) =>
-        appendCachedMessage(old, optimistic),
-      );
-      updateCachedMessageCount(qc, chatId, 1);
-      return { previousMessages, previousCount, optimisticId: optimistic.id };
+      const previousCount = qc.getQueryData<{ count: number }>(chatKeys.messageCount(chatId));
+      const optimisticId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const optimisticMessage: Message = {
+        id: optimisticId,
+        chatId,
+        role: data.role as Message["role"],
+        characterId: data.characterId ?? null,
+        content: data.content,
+        activeSwipeIndex: data.activeSwipeIndex ?? 0,
+        extra: {
+          displayText: null,
+          isGenerated: data.role !== "user",
+          tokenCount: null,
+          generationInfo: null,
+          ...(data.extra ?? {}),
+        },
+        createdAt: new Date().toISOString(),
+      };
+
+      if (previousMessages) {
+        const pages = previousMessages.pages.length
+          ? [[...previousMessages.pages[0]!, optimisticMessage], ...previousMessages.pages.slice(1)]
+          : [[optimisticMessage]];
+        qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), {
+          ...previousMessages,
+          pages,
+        });
+      }
+
+      if (previousCount !== undefined) {
+        qc.setQueryData<{ count: number }>(chatKeys.messageCount(chatId), {
+          count: previousCount.count + 1,
+        });
+      }
+
+      return { previousMessages, previousCount, optimisticId };
+    },
+    onSuccess: (created, _data, context) => {
+      if (!chatId) return;
+      if (created) {
+        const normalized = preserveRecentMessageContentEdit(chatId, sanitizeTimelineMessage(created));
+        qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (current) => {
+          if (!current) return current;
+          let replaced = false;
+          const pages = current.pages.map((page) =>
+            page.map((row) => {
+              if (context?.optimisticId && row.id === context.optimisticId) {
+                replaced = true;
+                return normalized;
+              }
+              return row;
+            }),
+          );
+          if (replaced) return { ...current, pages };
+          if (pages.some((page) => page.some((row) => row.id === normalized.id))) {
+            return { ...current, pages };
+          }
+          const nextPages = pages.length ? [[...pages[0]!, normalized], ...pages.slice(1)] : [[normalized]];
+          return { ...current, pages: nextPages };
+        });
+      } else {
+        qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
+      }
+      qc.invalidateQueries({ queryKey: chatKeys.messageCount(chatId) });
+      qc.invalidateQueries({ queryKey: chatKeys.list() });
+      qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
     },
     onError: (_error, _data, context) => {
       if (!chatId) return;
-      if (context?.previousMessages) qc.setQueryData(chatKeys.messages(chatId), context.previousMessages);
-      if (context?.previousCount) qc.setQueryData(chatKeys.messageCount(chatId), context.previousCount);
-    },
-    onSuccess: (created, _data, context) => {
-      if (chatId) {
-        if (created) {
-          qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (old) =>
-            replaceOptimisticCreatedMessage(
-              old,
-              context?.optimisticId,
-              preserveRecentMessageContentEdit(chatId, sanitizeTimelineMessage(created)),
-            ),
-          );
-        } else {
-          qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
-        }
-        qc.invalidateQueries({ queryKey: chatKeys.messageCount(chatId) });
-        qc.invalidateQueries({ queryKey: chatKeys.list() });
-        qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
+      if (context?.previousMessages !== undefined) {
+        qc.setQueryData(chatKeys.messages(chatId), context.previousMessages);
+      }
+      if (context?.previousCount !== undefined) {
+        qc.setQueryData(chatKeys.messageCount(chatId), context.previousCount);
       }
     },
   });
+}
+
+function useDeleteMessageIds(chatId: string | null) {
+  const qc = useQueryClient();
+
+  const mutateDelete = async (rawIds: readonly string[]) => {
+    if (!chatId) throw new Error("No chat selected.");
+    const ids = dedupeIds(rawIds);
+    if (ids.length === 0) throw new Error("Choose at least one message to delete.");
+    const result = await chatCommandApi.bulkDeleteMessages(chatId, ids);
+    if ((result?.deleted ?? 0) < ids.length) {
+      throw new Error("Could not delete all selected messages.");
+    }
+    return result;
+  };
+
+  const onMutateIds = async (rawIds: readonly string[]) => {
+    if (!chatId) return { ids: [] as string[] };
+    const ids = dedupeIds(rawIds);
+    if (ids.length === 0) return { ids };
+
+    markMessagesDeleting(chatId, ids);
+    await qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true });
+
+    const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
+    const previousCount = qc.getQueryData<{ count: number }>(chatKeys.messageCount(chatId));
+
+    const idSet = new Set(ids);
+    let removedCount = 0;
+    if (previousMessages) {
+      const pages = previousMessages.pages.map((page) => {
+        const kept = page.filter((message) => {
+          const remove = idSet.has(message.id);
+          if (remove) removedCount += 1;
+          return !remove;
+        });
+        return kept.length === page.length ? page : kept;
+      });
+      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), {
+        ...previousMessages,
+        pages,
+      });
+    }
+
+    if (previousCount !== undefined) {
+      const decrement = removedCount > 0 ? removedCount : ids.length;
+      qc.setQueryData<{ count: number }>(chatKeys.messageCount(chatId), {
+        count: Math.max(0, previousCount.count - decrement),
+      });
+    }
+
+    return { previousMessages, previousCount, ids };
+  };
+
+  const onSuccessIds = (rawIds: readonly string[]) => {
+    if (!chatId) return;
+    const ids = dedupeIds(rawIds);
+    for (const id of ids) {
+      forgetRecentMessageContentEdit(chatId, id);
+    }
+    finishMessagesDeleting(chatId, ids);
+  };
+
+  const onErrorIds = (
+    rawIds: readonly string[],
+    context:
+      | {
+          previousMessages?: InfiniteData<Message[]>;
+          previousCount?: { count: number };
+          ids: string[];
+        }
+      | undefined,
+  ) => {
+    if (!chatId) return;
+    const ids = context?.ids?.length ? context.ids : dedupeIds(rawIds);
+    finishMessagesDeleting(chatId, ids);
+
+    if (context?.previousMessages !== undefined) {
+      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), {
+        ...context.previousMessages,
+        pages: context.previousMessages.pages.map((page) => withoutPendingMessageDeletes(chatId, page)),
+      });
+    }
+    if (context?.previousCount !== undefined) {
+      qc.setQueryData(chatKeys.messageCount(chatId), context.previousCount);
+    }
+  };
+
+  const onSettledIds = () => {
+    if (!chatId) return;
+    scheduleMessageDeleteRefresh(qc, chatId);
+  };
+
+  return { mutateDelete, onMutateIds, onSuccessIds, onErrorIds, onSettledIds };
 }
 
 export function useDeleteMessage(chatId: string | null) {
-  const qc = useQueryClient();
+  const { mutateDelete, onMutateIds, onSuccessIds, onErrorIds, onSettledIds } = useDeleteMessageIds(chatId);
   return useMutation({
-    mutationFn: async (messageId: string) => {
-      if (!chatId) throw new Error("Chat was not found.");
-      const result = await chatCommandApi.bulkDeleteMessages(chatId, [messageId]);
-      assertDeletedMessages(result, 1);
-      return result;
-    },
-    onMutate: async (messageId: string): Promise<MessageDeleteContext | undefined> => {
-      if (!chatId) return;
-      markMessagesDeleting(chatId, [messageId]);
-      await qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true }).catch(() => undefined);
-      const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      const previousCount = qc.getQueryData<MessageCountResult>(chatKeys.messageCount(chatId));
-      forgetRecentMessageContentEdit(chatId, messageId);
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) =>
-        removeCachedMessages(old, new Set([messageId])),
-      );
-      updateCachedMessageCount(qc, chatId, -1);
-      return { previousMessages, previousCount };
-    },
-    onSuccess: (_result, messageId) => {
-      if (chatId) finishMessagesDeleting(chatId, [messageId]);
-    },
-    onError: (_err, messageId, context) => {
-      if (!chatId) return;
-      restoreMessagesAfterFailedDelete(qc, chatId, [messageId], context);
-    },
-    onSettled: () => {
-      if (chatId) {
-        scheduleDeleteRefresh(qc, chatId);
-      }
-    },
+    mutationFn: (messageId: string) => mutateDelete([messageId]),
+    onMutate: (messageId) => onMutateIds([messageId]),
+    onSuccess: (_result, messageId) => onSuccessIds([messageId]),
+    onError: (_error, messageId, context) => onErrorIds([messageId], context),
+    onSettled: () => onSettledIds(),
   });
-}
-
-function compactMessageIdList(messageIds: string[]): string[] {
-  return Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
-}
-
-function requireMessageIdList(messageIds: string[], action: string): string[] {
-  const uniqueIds = compactMessageIdList(messageIds);
-  if (uniqueIds.length === 0) throw new Error(`${action} requires at least one message.`);
-  return uniqueIds;
 }
 
 export function useDeleteMessages(chatId: string | null) {
-  const qc = useQueryClient();
+  const { mutateDelete, onMutateIds, onSuccessIds, onErrorIds, onSettledIds } = useDeleteMessageIds(chatId);
   return useMutation({
-    mutationFn: async (messageIds: string[]) => {
-      if (!chatId) throw new Error("Chat was not found.");
-      const uniqueIds = requireMessageIdList(messageIds, "Deleting messages");
-      const result = await chatCommandApi.bulkDeleteMessages(chatId, uniqueIds);
-      assertDeletedMessages(result, uniqueIds.length);
-      return result;
-    },
-    onMutate: async (messageIds: string[]): Promise<MessageDeleteContext | undefined> => {
-      if (!chatId) return;
-      const uniqueIds = compactMessageIdList(messageIds);
-      if (uniqueIds.length === 0) return;
-      const idSet = new Set(uniqueIds);
-      markMessagesDeleting(chatId, uniqueIds);
-      await qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true }).catch(() => undefined);
-      const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      const previousCount = qc.getQueryData<MessageCountResult>(chatKeys.messageCount(chatId));
-      for (const messageId of uniqueIds) forgetRecentMessageContentEdit(chatId, messageId);
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) => removeCachedMessages(old, idSet));
-      updateCachedMessageCount(qc, chatId, -uniqueIds.length);
-      return { previousMessages, previousCount };
-    },
-    onSuccess: (_result, messageIds) => {
-      if (chatId) finishMessagesDeleting(chatId, compactMessageIdList(messageIds));
-    },
-    onError: (_err, messageIds, context) => {
-      if (!chatId) return;
-      restoreMessagesAfterFailedDelete(qc, chatId, compactMessageIdList(messageIds), context);
-    },
-    onSettled: () => {
-      if (chatId) {
-        scheduleDeleteRefresh(qc, chatId);
-      }
-    },
+    mutationFn: (messageIds: string[]) => mutateDelete(messageIds),
+    onMutate: (messageIds) => onMutateIds(messageIds),
+    onSuccess: (_result, messageIds) => onSuccessIds(messageIds),
+    onError: (_error, messageIds, context) => onErrorIds(messageIds, context),
+    onSettled: () => onSettledIds(),
   });
 }
 
-/** Edit a message's content */
 export function useUpdateMessage(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ messageId, content }: { messageId: string; content: string }) =>
       storageApi.updateChatMessage<Message>(messageId, { content }),
     onMutate: ({ messageId, content }) => {
+      if (!chatId) return {};
+      void qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true }).catch(() => undefined);
+
+      const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
+      const existing = findCachedMessage(qc, chatId, messageId);
+      rememberRecentMessageContentEdit(chatId, messageId, content, existing?.activeSwipeIndex ?? null);
+
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (current) =>
+        mapCachedMessages(current, (message) => (message.id === messageId ? { ...message, content } : message)),
+      );
+
+      return { previousMessages };
+    },
+    onSuccess: (updated, { messageId }) => {
+      if (!chatId || !updated) return;
+      const normalized = preserveRecentMessageContentEdit(chatId, sanitizeTimelineMessage(updated));
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (current) =>
+        mapCachedMessages(current, (message) => (message.id === messageId ? normalized : message)),
+      );
+    },
+    onError: (_error, { messageId }, context) => {
       if (!chatId) return;
-      // Do not block the optimistic edit on slow in-flight message refetches.
-      // The recent edit overlay below keeps stale refetches from flashing over it.
-      void qc
-        .cancelQueries({ queryKey: chatKeys.messages(chatId) })
-        .catch((error) => console.warn("Failed to cancel stale message refetch before edit.", error));
-      const previous = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      const previousMessage = findCachedMessage(previous, messageId);
-      rememberRecentMessageContentEdit(chatId, messageId, content, previousMessage?.activeSwipeIndex);
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) => {
-        if (!old?.pages) return old;
-        return {
-          ...old,
-          pages: old.pages.map((page) => page.map((msg) => (msg.id === messageId ? { ...msg, content } : msg))),
-        };
-      });
-      return { previous };
-    },
-    onSuccess: (updated, { messageId, content }) => {
-      if (chatId) {
-        const saved = updated ? preserveRecentMessageContentEdit(chatId, sanitizeTimelineMessage(updated)) : null;
-        rememberRecentMessageContentEdit(chatId, messageId, saved?.content ?? content, saved?.activeSwipeIndex);
-        if (saved) {
-          qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) =>
-            replaceCachedMessage(old, messageId, (msg) => ({ ...msg, ...saved })),
-          );
-        }
-      }
-    },
-    onError: (_err, _vars, context) => {
-      if (chatId) {
-        forgetRecentMessageContentEdit(chatId, _vars.messageId);
-      }
-      if (chatId && context?.previous) {
-        qc.setQueryData(chatKeys.messages(chatId), context.previous);
+      forgetRecentMessageContentEdit(chatId, messageId);
+      if (context?.previousMessages !== undefined) {
+        qc.setQueryData(chatKeys.messages(chatId), context.previousMessages);
       }
     },
     onSettled: () => {
-      if (chatId) {
-        const { streamingChatId, isStreaming } = useChatStore.getState();
-        if (isStreaming && streamingChatId === chatId) return;
+      if (!chatId) return;
+      const state = useChatStore.getState();
+      if (!(state.isStreaming && state.streamingChatId === chatId)) {
         qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
       }
     },
   });
 }
 
-/** Update a message's extra metadata (partial merge) */
 export function useUpdateMessageExtra(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
@@ -797,37 +1005,37 @@ export function useUpdateMessageExtra(chatId: string | null) {
     mutationFn: ({ messageId, extra }: { messageId: string; extra: Record<string, unknown> }) =>
       storageApi.patchChatMessageExtra<Message>(messageId, extra),
     onMutate: async ({ messageId, extra }) => {
-      if (!chatId) return;
-      await qc.cancelQueries({ queryKey: chatKeys.messages(chatId) });
-      const previous = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) => {
-        if (!old?.pages) return old;
-        return {
-          ...old,
-          pages: old.pages.map((page) =>
-            page.map((msg) => {
-              if (msg.id !== messageId) return msg;
-              const currentExtra = parseRecord(msg.extra);
-              return { ...msg, extra: { ...currentExtra, ...extra } as unknown as Message["extra"] };
-            }),
-          ),
-        };
-      });
-      return { previous };
+      if (!chatId) return {};
+      await qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true });
+      const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
+
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (current) =>
+        mapCachedMessages(current, (message) => {
+          if (message.id !== messageId) return message;
+          return {
+            ...message,
+            extra: {
+              ...parseExtraRecord(message.extra),
+              ...extra,
+            } as Message["extra"],
+          };
+        }),
+      );
+
+      return { previousMessages };
     },
-    onError: (error, _vars, context) => {
-      if (chatId && context?.previous) {
-        qc.setQueryData(chatKeys.messages(chatId), context.previous);
+    onError: (_error, _variables, context) => {
+      if (chatId && context?.previousMessages !== undefined) {
+        qc.setQueryData(chatKeys.messages(chatId), context.previousMessages);
       }
-      toast.error(toUserMessage(error, { fallback: "Couldn't update message details. Try again." }));
+      toast.error("Couldn't update message details. Try again.");
     },
     onSettled: async () => {
-      if (chatId) {
-        await Promise.all([
-          qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) }),
-          qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) }),
-        ]);
-      }
+      if (!chatId) return;
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) }),
+        qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) }),
+      ]);
     },
   });
 }
@@ -836,322 +1044,67 @@ export function useBulkSetMessagesHiddenFromAI(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ messageIds, hidden }: { messageIds: string[]; hidden: boolean }) => {
-      if (!chatId) throw new Error("Chat was not found.");
-      const uniqueIds = requireMessageIdList(messageIds, "Updating hidden message state");
-      await Promise.all(
-        uniqueIds.map(async (messageId) => {
-          const message = await storageApi.get<Message>("messages", messageId);
-          if (!message || message.chatId !== chatId) return null;
-          return storageApi.patchChatMessageExtra<Message>(messageId, { hiddenFromAI: hidden, hiddenFromAi: hidden });
-        }),
-      );
-      return { updated: uniqueIds.length };
+      if (!chatId) throw new Error("No chat selected.");
+      const uniqueIds = dedupeIds(messageIds);
+      const patch = { hiddenFromAI: hidden, hiddenFromAi: hidden };
+      const updated: Message[] = [];
+      for (const messageId of uniqueIds) {
+        const cached = findCachedMessage(qc, chatId, messageId);
+        if (cached && cached.chatId !== chatId) continue;
+        if (!cached && typeof storageApi.getChatMessage === "function") {
+          const record = await storageApi.getChatMessage<{ chatId?: unknown }>(messageId, { fields: ["chatId"] });
+          if (!record || record.chatId !== chatId) continue;
+        }
+        updated.push(await storageApi.patchChatMessageExtra<Message>(messageId, patch));
+      }
+      return updated;
     },
     onMutate: async ({ messageIds, hidden }) => {
-      if (!chatId) return;
-      const uniqueIds = compactMessageIdList(messageIds);
-      if (uniqueIds.length === 0) return;
-      await qc.cancelQueries({ queryKey: chatKeys.messages(chatId) });
-      const previous = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      const idSet = new Set(uniqueIds);
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) => {
-        if (!old?.pages) return old;
-        return {
-          ...old,
-          pages: old.pages.map((page) =>
-            page.map((msg) => {
-              if (!idSet.has(msg.id)) return msg;
-              return {
-                ...msg,
-                extra: {
-                  ...parseRecord(msg.extra),
-                  hiddenFromAI: hidden,
-                  hiddenFromAi: hidden,
-                } as unknown as Message["extra"],
-              };
-            }),
-          ),
-        };
-      });
-      return { previous };
+      if (!chatId) return {};
+      await qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true });
+      const previousMessages = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
+      const idSet = new Set(dedupeIds(messageIds));
+      const patch = { hiddenFromAI: hidden, hiddenFromAi: hidden };
+
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (current) =>
+        mapCachedMessages(current, (message) => {
+          if (!idSet.has(message.id) || message.chatId !== chatId) return message;
+          return {
+            ...message,
+            extra: {
+              ...parseExtraRecord(message.extra),
+              ...patch,
+            } as unknown as Message["extra"],
+          };
+        }),
+      );
+
+      return { previousMessages };
     },
-    onError: (_err, _vars, context) => {
-      if (chatId && context?.previous) {
-        qc.setQueryData(chatKeys.messages(chatId), context.previous);
+    onError: (_error, _variables, context) => {
+      if (chatId && context?.previousMessages !== undefined) {
+        qc.setQueryData(chatKeys.messages(chatId), context.previousMessages);
       }
     },
     onSettled: () => {
-      if (chatId) {
-        qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
-        qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
-      }
+      if (!chatId) return;
+      qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
+      qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
     },
   });
 }
 
-function replaceCachedMessage(
-  old: InfiniteData<Message[]> | undefined,
-  messageId: string,
-  updater: (message: Message) => Message,
-): InfiniteData<Message[]> | undefined {
-  if (!old?.pages) return old;
-  for (let pageIndex = 0; pageIndex < old.pages.length; pageIndex += 1) {
-    const page = old.pages[pageIndex];
-    if (!page) continue;
-    const messageIndex = page.findIndex((msg) => msg.id === messageId);
-    if (messageIndex < 0) continue;
-    const nextPage = page.slice();
-    nextPage[messageIndex] = updater(page[messageIndex]!);
-    const pages = old.pages.slice();
-    pages[pageIndex] = nextPage;
-    return { ...old, pages };
-  }
-  return old;
-}
-
-function messageWithOptimisticActiveSwipe(message: Message, requestedIndex: number): Message {
-  const previewSource = message as Message & { swipePreviews?: unknown; swipes?: unknown };
-  const rawSwipes = Array.isArray(previewSource.swipes) ? previewSource.swipes : previewSource.swipePreviews;
-  const swipes = Array.isArray(rawSwipes) ? rawSwipes : [];
-  const swipeCount =
-    typeof message.swipeCount === "number" && Number.isFinite(message.swipeCount) && message.swipeCount > 0
-      ? Math.floor(message.swipeCount)
-      : swipes.length;
-  const normalizedRequestedIndex = Number.isFinite(requestedIndex) ? Math.floor(requestedIndex) : 0;
-  const activeSwipeIndex = Math.min(Math.max(normalizedRequestedIndex, 0), Math.max(swipeCount - 1, 0));
-  const swipe = swipes[activeSwipeIndex];
-  const swipeContent =
-    swipe &&
-    typeof swipe === "object" &&
-    !Array.isArray(swipe) &&
-    typeof (swipe as { content?: unknown }).content === "string"
-      ? (swipe as { content: string }).content
-      : null;
-  const swipeExtra =
-    swipe && typeof swipe === "object" && !Array.isArray(swipe) && Object.prototype.hasOwnProperty.call(swipe, "extra")
-      ? parseRecord((swipe as { extra?: unknown }).extra)
-      : null;
-  const swipeCharacterId =
-    swipe &&
-    typeof swipe === "object" &&
-    !Array.isArray(swipe) &&
-    Object.prototype.hasOwnProperty.call(swipe, "characterId")
-      ? ((swipe as { characterId?: unknown }).characterId ?? null)
-      : undefined;
-  const nextExtra = swipeExtra
-    ? extraForActiveSwipe(message.extra, swipeExtra)
-    : swipeCount > 1
-      ? extraForActiveSwipe(message.extra, {})
-      : null;
-
-  return {
-    ...message,
-    activeSwipeIndex,
-    swipeCount: swipeCount || message.swipeCount,
-    content: swipeContent ?? message.content,
-    ...(swipeCharacterId !== undefined
-      ? { characterId: typeof swipeCharacterId === "string" ? swipeCharacterId : null }
-      : {}),
-    ...(nextExtra ? { extra: nextExtra as unknown as Message["extra"] } : {}),
-  };
-}
-
-const SWIPE_SCOPED_EXTRA_KEYS = new Set([
-  "displayText",
-  "isGenerated",
-  "tokenCount",
-  "generationInfo",
-  "thinking",
-  "spriteExpressions",
-  "cyoaChoices",
-  "contextInjections",
-  "chatSummaryFingerprint",
-  "cachedPrompt",
-  "generationReplay",
-  "generationPromptSnapshot",
-  "attachments",
-  "reasoning",
-  "reasoning_content",
-  "fanficVersion",
-]);
-
-function extraForActiveSwipe(baseExtra: unknown, swipeExtra: Record<string, unknown>): Record<string, unknown> {
-  const next = parseRecord(baseExtra);
-  for (const key of SWIPE_SCOPED_EXTRA_KEYS) {
-    delete next[key];
-  }
-  for (const key of SWIPE_SCOPED_EXTRA_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(swipeExtra, key)) {
-      next[key] = swipeExtra[key];
-    }
-  }
-  return next;
-}
-
-function parseRecord(value: unknown): Record<string, unknown> {
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
-    }
-  }
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-export type GenerateSummaryInput = {
-  chatId: string;
-  sourceMode?: ChatSummarySourceMode;
-  contextSize?: number;
-  rangeStartIndex?: number;
-  rangeEndIndex?: number;
-  promptTemplateId?: string | null;
-};
-
-export type GenerateSummaryResult = {
-  summary: string;
-  messageIds: string[];
-};
-
-function compactTranscript(messages: Message[]) {
-  return messages
-    .map((message, index) => {
-      const role = message.role === "assistant" ? "Assistant" : message.role === "system" ? "System" : "User";
-      return `[${index + 1}] ${role}: ${(message.content ?? "").trim()}`;
-    })
-    .join("\n\n");
-}
-
-async function generateLlmChatSummary(input: GenerateSummaryInput): Promise<GenerateSummaryResult> {
-  const { chatId, sourceMode, contextSize, rangeStartIndex, rangeEndIndex, promptTemplateId } = input;
-  const chat = await storageApi.get<Chat>("chats", chatId);
-  if (!chat) throw new Error("Chat was not found.");
-  const storedContextSize = Number((chat.metadata as { summaryContextSize?: unknown } | null)?.summaryContextSize);
-  const limit = Math.max(
-    5,
-    Math.min(200, Math.trunc(contextSize ?? (Number.isFinite(storedContextSize) ? storedContextSize : 50))),
-  );
-  const hasRange = Number.isInteger(rangeStartIndex) && Number.isInteger(rangeEndIndex);
-  const requestedSourceMode = sourceMode ?? (hasRange ? "range" : "last");
-  const allMessages = await storageApi.listChatMessages<Message>(
-    chatId,
-    requestedSourceMode === "last" ? { limit } : undefined,
-  );
-  const selection = selectChatSummarySourceMessages(allMessages, {
-    sourceMode: requestedSourceMode,
-    limit,
-    rangeStartIndex,
-    rangeEndIndex,
-  });
-  const selected = selection.messages;
-  if (selected.length === 0) throw new Error("No non-hidden messages available for the requested summary.");
-
-  // Loaded on use, like the summary service: the home screen never needs it.
-  const { resolveChatSummaryRunConnectionId } =
-    await import("../../../../engine/modes/chat/core/summaries/summary-connection");
-  const connectionId = await resolveChatSummaryRunConnectionId(storageApi, chat);
-  const metadata = parseRecord(chat.metadata);
-  const promptTemplate = await resolveSummaryPromptTemplate(metadata, promptTemplateId);
-  const transcript = compactTranscript(selected);
-  const rawSummary = await llmApi.complete({
-    connectionId,
-    messages: [
-      {
-        role: "system",
-        content: promptTemplate.prompt,
-      },
-      {
-        role: "user",
-        content: [
-          "Existing summary:",
-          readString(metadata.summary).trim() || "(none)",
-          "",
-          "Transcript to summarize:",
-          transcript,
-        ].join("\n"),
-      },
-    ],
-    parameters: { temperature: 0.2, maxTokens: 700 },
-  });
-  const content = rawSummary.trim();
-  if (!content) throw new Error("Summary generation returned an empty response.");
-
-  const now = new Date().toISOString();
-  const appended = appendChatSummaryEntryToMetadata(
-    metadata,
-    {
-      content,
-      origin: "manual",
-      sourceMode: selection.sourceMode,
-      title:
-        selection.sourceMode === "all"
-          ? "Summary of full chat"
-          : selection.sourceMode === "range"
-            ? `Summary messages ${selection.rangeStartIndex}-${selection.rangeEndIndex}`
-            : "Summary of recent messages",
-      messageCount: selection.sourceMode === "last" || selection.sourceMode === "all" ? selected.length : undefined,
-      rangeStartIndex: selection.rangeStartIndex,
-      rangeEndIndex: selection.rangeEndIndex,
-      messageIds: selected.map((message) => message.id),
-      promptTemplateId: promptTemplate.id,
-    },
-    {
-      now,
-      createId: () =>
-        globalThis.crypto?.randomUUID ? `summary-${globalThis.crypto.randomUUID()}` : `summary-${Date.now()}`,
-    },
-  );
-
-  await storageApi.patchChatMetadata(chatId, {
-    summary: appended.summary,
-    summaryEntries: appended.entries,
-    summaryContextSize: limit,
-  });
-  return { summary: appended.summary ?? content, messageIds: selected.map((message) => message.id) };
-}
-
-function summaryPromptTemplates(value: unknown): ChatSummaryPromptTemplate[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter((template): template is ChatSummaryPromptTemplate => {
-      if (!template || typeof template !== "object" || Array.isArray(template)) return false;
-      const record = template as Record<string, unknown>;
-      return !!readString(record.id).trim() && !!readString(record.name).trim() && !!readString(record.prompt).trim();
-    })
-    .map((template) => ({
-      id: template.id.trim(),
-      name: template.name.trim(),
-      prompt: template.prompt.trim(),
-    }));
-}
-
-async function resolveSummaryPromptTemplate(
-  metadata: Record<string, unknown>,
-  requestedTemplateId?: string | null,
-): Promise<{ id: string | null; prompt: string }> {
-  const templates = summaryPromptTemplates(metadata.summaryPromptTemplates);
-  const selectedId =
-    readString(requestedTemplateId).trim() || readString(metadata.activeSummaryPromptTemplateId).trim();
-  const selected = templates.find((template) => template.id === selectedId);
-  if (selected) return { id: selected.id, prompt: selected.prompt };
-  // The default prompt table is large and only needed when a summary is generated.
-  const { getDefaultAgentPrompt } = await import("../../../../engine/contracts/constants/agent-prompts");
-  return { id: null, prompt: getDefaultAgentPrompt("chat-summary") };
-}
-
-/** Create a branch (copy) of an existing chat */
 export function useBranchChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ chatId, upToMessageId }: { chatId: string; upToMessageId?: string }) =>
+    mutationFn: ({ chatId, upToMessageId }: { chatId: string; upToMessageId?: string | null }) =>
       chatCommandApi.branch<Chat>(chatId, upToMessageId),
     onSuccess: (newChat, { chatId }) => {
-      if (newChat) syncBranchedChatCacheRecord(qc, chatId, newChat);
-
+      if (newChat) {
+        syncBranchedChatCacheRecord(qc, chatId, newChat as unknown as ChatCacheRecord);
+      }
       qc.invalidateQueries({ queryKey: chatKeys.list() });
       qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
-
       if (newChat?.groupId) {
         qc.invalidateQueries({ queryKey: chatKeys.group(newChat.groupId) });
       }
@@ -1159,80 +1112,90 @@ export function useBranchChat() {
   });
 }
 
-/** Generate a rolling summary for a chat via the LLM */
-export function useGenerateSummary() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (input: GenerateSummaryInput) => generateLlmChatSummary(input),
-    onSuccess: (_data, vars) => {
-      qc.invalidateQueries({ queryKey: chatKeys.detail(vars.chatId) });
-    },
-  });
-}
-
-/** Set the active swipe for a message */
 export function useSetActiveSwipe(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ messageId, index }: { messageId: string; index: number }) =>
-      chatCommandApi
-        .setActiveSwipe<Message | null>(chatId, messageId, index)
-        .then((message) => sanitizeTimelineMessage(message)),
+      chatCommandApi.setActiveSwipe<Message>(chatId, messageId, index),
     onMutate: ({ messageId, index }) => {
-      if (!chatId) return;
-      void qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true });
-      const previous = qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId));
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) =>
-        replaceCachedMessage(old, messageId, (msg) => messageWithOptimisticActiveSwipe(msg, index)),
+      if (!chatId) return {};
+      void qc.cancelQueries({ queryKey: chatKeys.messages(chatId), exact: true }).catch(() => undefined);
+
+      const previousMessage = findCachedMessage(qc, chatId, messageId);
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (current) =>
+        mapCachedMessages(current, (message) => {
+          if (message.id !== messageId) return message;
+          const nextExtra: Record<string, unknown> = { ...parseExtraRecord(message.extra) };
+          for (const key of SWIPE_SCOPED_EXTRA_KEYS) {
+            if (key in nextExtra) delete nextExtra[key];
+          }
+          const previews = (message as Message & { swipePreviews?: unknown }).swipePreviews;
+          const preview = Array.isArray(previews) ? previews[index] : undefined;
+          let nextContent = message.content;
+          let nextCharacterId = message.characterId;
+          if (isRecord(preview)) {
+            if (typeof preview.content === "string") nextContent = preview.content;
+            if ("characterId" in preview) {
+              nextCharacterId = typeof preview.characterId === "string" ? preview.characterId : null;
+            }
+            if (isRecord(preview.extra)) {
+              Object.assign(nextExtra, preview.extra);
+            }
+          }
+          return {
+            ...message,
+            content: nextContent,
+            characterId: nextCharacterId,
+            activeSwipeIndex: index,
+            extra: nextExtra as Message["extra"],
+          };
+        }),
       );
-      return { previous };
+
+      return { previousMessage };
     },
     onSuccess: (updated, { messageId, index }) => {
-      if (!chatId) return;
-      const current = findCachedMessage(qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId)), messageId);
+      if (!chatId || !updated) return;
+      const current = findCachedMessage(qc, chatId, messageId);
       if (current && current.activeSwipeIndex !== index) return;
-      if (!updated) {
-        qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
-        return;
-      }
-      qc.setQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId), (old) =>
-        replaceCachedMessage(old, messageId, (msg) => ({ ...msg, ...updated })),
+
+      const normalized = sanitizeTimelineMessage(updated);
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (data) =>
+        mapCachedMessages(data, (message) => (message.id === messageId ? normalized : message)),
       );
+      qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
     },
-    onError: (_err, { messageId, index }, context) => {
-      if (chatId && context?.previous) {
-        const current = findCachedMessage(
-          qc.getQueryData<InfiniteData<Message[]>>(chatKeys.messages(chatId)),
-          messageId,
-        );
-        if (current && current.activeSwipeIndex !== index) return;
-        qc.setQueryData(chatKeys.messages(chatId), context.previous);
-      }
+    onError: (_error, { messageId, index }, context) => {
+      if (!chatId || !context?.previousMessage) return;
+      const current = findCachedMessage(qc, chatId, messageId);
+      if (current && current.activeSwipeIndex !== index) return;
+
+      const previousMessage = context.previousMessage;
+      qc.setQueryData<InfiniteData<Message[]> | undefined>(chatKeys.messages(chatId), (data) =>
+        mapCachedMessages(data, (message) => (message.id === messageId ? previousMessage : message)),
+      );
     },
   });
 }
 
-/** Delete a single swipe while keeping the parent message */
 export function useDeleteSwipe(chatId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ messageId, index }: { messageId: string; index: number }) =>
       chatCommandApi.deleteSwipe<Message>(chatId, messageId, index),
-    onSuccess: (_data, { messageId }) => {
+    onSuccess: () => {
       if (!chatId) return;
       qc.invalidateQueries({ queryKey: chatKeys.messages(chatId) });
       qc.invalidateQueries({ queryKey: lorebookKeys.active(chatId) });
-      qc.invalidateQueries({ queryKey: [...chatKeys.all, "swipes", messageId] });
     },
   });
 }
 
-/** Connect two chats bidirectionally (conversation ↔ roleplay) */
 export function useConnectChat() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ chatId, targetChatId }: { chatId: string; targetChatId: string }) =>
-      chatCommandApi.connect<{ connected: boolean }>(chatId, targetChatId),
+      chatCommandApi.connect(chatId, targetChatId),
     onSuccess: (_data, { chatId, targetChatId }) => {
       qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
       qc.invalidateQueries({ queryKey: chatKeys.detail(targetChatId) });
@@ -1241,17 +1204,12 @@ export function useConnectChat() {
   });
 }
 
-/** Disconnect a chat from its linked partner */
 export function useDisconnectChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (chatId: string) => chatCommandApi.disconnect<{ disconnected: boolean; chatIds?: string[] }>(chatId),
-    onSuccess: (data, chatId) => {
-      const chatIds = data.chatIds && data.chatIds.length > 0 ? data.chatIds : [chatId];
-      chatIds.forEach((id) => {
-        qc.invalidateQueries({ queryKey: chatKeys.detail(id) });
-        qc.invalidateQueries({ queryKey: chatKeys.notes(id) });
-      });
+    mutationFn: (chatId: string) => chatCommandApi.disconnect(chatId),
+    onSuccess: (_data, chatId) => {
+      qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
       qc.invalidateQueries({ queryKey: chatKeys.list() });
     },
   });

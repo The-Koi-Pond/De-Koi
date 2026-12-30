@@ -2,140 +2,116 @@ import {
   createAgentConfigSchema,
   type CreateAgentConfigInput,
 } from "../../../../engine/contracts/schemas/agent.schema";
-import type { AgentPhase } from "../../../../engine/contracts/types/agent";
-import type { AgentConfigRow } from "../hooks/use-agents";
-import { isRecord } from "../../../../engine/shared/value-readers";
+import { isRecord, parseRecord } from "../../../../engine/generation/runtime-records";
+import { agentCreditLabel, agentEnabledFlag, type AgentConfigRow } from "../hooks/use-agents";
 
 export const AGENT_FOLDER_EXPORT_KIND = "marinara.agent-folder";
 export const AGENT_MANIFEST_KIND = "marinara.agent";
-const AGENT_EXPORT_VERSION = 1;
 
-type AgentManifest = {
-  kind: typeof AGENT_MANIFEST_KIND;
-  version: typeof AGENT_EXPORT_VERSION;
-  config: Record<string, unknown>;
+const CUSTOM_AGENT_TYPE_PATTERN = /^custom-[a-z0-9][a-z0-9-]*$/;
+
+const PHASE_ALIASES: Record<string, string> = {
+  pre: "pre_generation",
+  before_generation: "pre_generation",
+  pre_generation: "pre_generation",
+  during_generation: "parallel",
+  parallel: "parallel",
+  post: "post_processing",
+  after_generation: "post_processing",
+  post_processing: "post_processing",
 };
 
-type AgentFolderExport = {
+function slugifySegment(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function randomUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function createCustomAgentType(name: string): string {
+  const slug = slugifySegment(name) || "agent";
+  return `custom-${slug}-${randomUuid()}`;
+}
+
+export function agentExportFilename(agent: Pick<AgentConfigRow, "name" | "type">): string {
+  const nameSlug = slugifySegment(agent.name || "agent") || "agent";
+  const typeSlug = slugifySegment(agent.type || "custom-agent") || "custom-agent";
+  return `${nameSlug}-${typeSlug}.json`;
+}
+
+function normalizePhase(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const normalized = value.trim().toLowerCase();
+  return PHASE_ALIASES[normalized] ?? value;
+}
+
+interface AgentExportManifest {
+  kind: typeof AGENT_MANIFEST_KIND;
+  version: 1;
+  config: CreateAgentConfigInput;
+}
+
+interface AgentFolderExportEnvelope {
   kind: typeof AGENT_FOLDER_EXPORT_KIND;
-  version: typeof AGENT_EXPORT_VERSION;
+  version: 1;
   exportedAt: string;
   folderName: "Agents";
   agents: Array<{
     path: string;
-    manifest: AgentManifest;
+    manifest: AgentExportManifest;
   }>;
-};
-
-function readString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function readBoolean(value: unknown, fallback: boolean): boolean {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value !== 0;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    if (["true", "1", "yes", "on"].includes(normalized)) return true;
-    if (["false", "0", "no", "off"].includes(normalized)) return false;
-  }
-  return fallback;
-}
-
-function readAgentPhase(value: unknown): AgentPhase {
-  const normalized = readString(value)
-    .toLowerCase()
-    .replace(/[\s-]+/g, "_");
-  if (normalized === "pre_generation" || normalized === "pre" || normalized === "before_generation") {
-    return "pre_generation";
-  }
-  if (normalized === "parallel" || normalized === "during_generation") {
-    return "parallel";
-  }
-  if (normalized === "post_processing" || normalized === "post" || normalized === "after_generation") {
-    return "post_processing";
-  }
-  return "post_processing";
-}
-
-function parseSettings(value: unknown): Record<string, unknown> {
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value);
-      return isRecord(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  return isRecord(value) ? value : {};
-}
-
-function slugifyAgentName(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "") || "agent"
-  );
-}
-
-function readCustomAgentType(value: unknown): string {
-  const type = readString(value);
-  return /^custom-[a-z0-9][a-z0-9-]*$/.test(type) ? type : "";
-}
-
-export function createCustomAgentType(name: string): string {
-  const suffix =
-    globalThis.crypto && "randomUUID" in globalThis.crypto
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  return `custom-${slugifyAgentName(name)}-${suffix}`;
-}
-
-export function agentExportFilename(agent: Pick<AgentConfigRow, "name" | "type">): string {
-  const nameSlug = slugifyAgentName(agent.name || "agent");
-  const typeSlug = slugifyAgentName(agent.type || "custom-agent");
-  return `${nameSlug}-${typeSlug}.json`;
-}
-
-function buildAgentConfig(agent: AgentConfigRow): CreateAgentConfigInput {
-  const settings = parseSettings(agent.settings);
-  return createAgentConfigSchema.parse({
-    type: agent.type,
-    name: agent.name,
-    description: agent.description ?? "",
-    credit: agent.credit ?? "",
-    phase: agent.phase,
-    enabled: readBoolean(agent.enabled, true),
-    connectionId: null,
-    imagePath: null,
-    promptTemplate: agent.promptTemplate ?? "",
-    settings,
-    ...(typeof settings.resultType === "string" ? { resultType: settings.resultType } : {}),
-  });
 }
 
 export function buildAgentExportEnvelope(
   agent: AgentConfigRow,
-  exportedAt = new Date().toISOString(),
-): AgentFolderExport {
-  const config = buildAgentConfig(agent);
-  const type = readCustomAgentType(config.type);
-  if (!type) {
-    throw new Error(`Only custom agent types can be exported. Received "${config.type}".`);
+  exportedAt: string = new Date().toISOString(),
+): AgentFolderExportEnvelope {
+  const rawType = typeof agent.type === "string" ? agent.type.trim() : "";
+  if (!CUSTOM_AGENT_TYPE_PATTERN.test(rawType)) {
+    throw new Error(`Only custom agent types can be exported. Received "${agent.type}".`);
   }
-  normalizeAgentConfig(config, new Set());
+
+  const settings = parseRecord(agent.settings);
+  const resultType =
+    typeof agent.resultType === "string" && agent.resultType.trim()
+      ? agent.resultType.trim()
+      : typeof settings.resultType === "string" && settings.resultType.trim()
+        ? settings.resultType.trim()
+        : undefined;
+
+  const config = createAgentConfigSchema.parse({
+    type: rawType,
+    name: agent.name,
+    description: agent.description ?? "",
+    credit: agent.credit ?? "",
+    imagePath: null,
+    phase: agent.phase,
+    enabled: agentEnabledFlag(agent.enabled, true),
+    connectionId: null,
+    promptTemplate: agent.promptTemplate ?? "",
+    settings,
+    ...(resultType ? { resultType } : {}),
+  });
+
   return {
     kind: AGENT_FOLDER_EXPORT_KIND,
-    version: AGENT_EXPORT_VERSION,
+    version: 1,
     exportedAt,
     folderName: "Agents",
     agents: [
       {
-        path: `Agents/${type}/manifest.json`,
+        path: `Agents/${config.type}/manifest.json`,
         manifest: {
           kind: AGENT_MANIFEST_KIND,
-          version: AGENT_EXPORT_VERSION,
+          version: 1,
           config,
         },
       },
@@ -143,83 +119,99 @@ export function buildAgentExportEnvelope(
   };
 }
 
-function normalizeAgentConfig(data: Record<string, unknown>, usedTypes: Set<string>): CreateAgentConfigInput {
-  const name = readString(data.name) || "Imported Agent";
-  const settings = parseSettings(data.settings);
-  const resultType = readString(data.resultType);
-  if (resultType && settings.resultType === undefined) {
-    settings.resultType = resultType;
+function extractRawConfigs(value: unknown): Record<string, unknown>[] {
+  if (!isRecord(value)) {
+    throw new Error("Agent import file must be a JSON object.");
   }
-  const exportedType = readCustomAgentType(data.type);
-  if (!exportedType) {
-    const rawType = readString(data.type);
-    throw new Error(
-      rawType
-        ? `Agent type "${rawType}" is not a valid exported custom agent type.`
-        : "Agent manifest is missing a custom agent type.",
-    );
-  }
-  const payload = createAgentConfigSchema.parse({
-    type: exportedType,
-    name,
-    description: readString(data.description),
-    credit: readString(data.credit),
-    imagePath: null,
-    phase: readAgentPhase(data.phase ?? data.runPhase ?? data.executionPhase),
-    enabled: readBoolean(data.enabled, true),
-    connectionId: null,
-    resultType: resultType || undefined,
-    promptTemplate: typeof data.promptTemplate === "string" ? data.promptTemplate : "",
-    settings,
-  });
-  if (usedTypes.has(payload.type)) {
-    throw new Error(`Agent type "${payload.type}" already exists. Rename or delete the existing agent before import.`);
-  }
-  usedTypes.add(payload.type);
-  return payload;
-}
 
-function manifestConfig(value: unknown): Record<string, unknown> | null {
-  if (!isRecord(value)) return null;
-  if (value.kind === AGENT_MANIFEST_KIND && value.version === AGENT_EXPORT_VERSION && isRecord(value.config)) {
-    return value.config;
-  }
-  return null;
-}
-
-export function normalizeAgentImportPayloads(
-  value: unknown,
-  existingTypes: Iterable<string> = [],
-): CreateAgentConfigInput[] {
-  const root = isRecord(value) ? value : null;
-  if (!root) throw new Error("Agent import file must contain a JSON object.");
-  const usedTypes = existingTypes instanceof Set ? existingTypes : new Set(existingTypes);
-
-  if (root.kind === AGENT_FOLDER_EXPORT_KIND && root.version === AGENT_EXPORT_VERSION) {
-    if (!Array.isArray(root.agents) || root.agents.length === 0) {
+  if (value.kind === AGENT_FOLDER_EXPORT_KIND) {
+    if (value.version !== 1) {
+      throw new Error(`Unsupported agent folder export version: ${String(value.version)}.`);
+    }
+    if (!Array.isArray(value.agents) || value.agents.length === 0) {
       throw new Error("Agent folder export does not contain any agents.");
     }
-    return root.agents.map((entry, index) => {
-      if (!isRecord(entry)) throw new Error(`Agent entry ${index + 1} is not an object.`);
-      const config = manifestConfig(entry.manifest);
-      if (!config) throw new Error(`Agent entry ${index + 1} is missing a Marinara agent manifest.`);
-      return normalizeAgentConfig(config, usedTypes);
+    return value.agents.map((entry, index) => {
+      if (!isRecord(entry) || !isRecord(entry.manifest)) {
+        throw new Error(`Invalid agent manifest entry at index ${index}.`);
+      }
+      const manifest = entry.manifest;
+      if (manifest.kind !== AGENT_MANIFEST_KIND || manifest.version !== 1 || !isRecord(manifest.config)) {
+        throw new Error(`Invalid agent manifest at index ${index}.`);
+      }
+      return manifest.config;
     });
   }
 
-  const config = manifestConfig(root);
-  if (config) return [normalizeAgentConfig(config, usedTypes)];
+  if (value.kind === AGENT_MANIFEST_KIND) {
+    if (value.version !== 1 || !isRecord(value.config)) {
+      throw new Error("Invalid agent manifest.");
+    }
+    return [value.config];
+  }
 
-  throw new Error("Unsupported agent import format. Expected a Marinara agent folder export.");
+  if ("config" in value && isRecord(value.config)) {
+    return [value.config];
+  }
+
+  return [value];
 }
 
-export function normalizeAgentImportPayload(
-  value: unknown,
-  existingTypes: Iterable<string> = [],
-): CreateAgentConfigInput {
-  const payloads = normalizeAgentImportPayloads(value, existingTypes);
-  if (payloads.length !== 1) {
-    throw new Error(`Expected a single agent manifest but found ${payloads.length}.`);
+function normalizeSingleAgentConfig(raw: Record<string, unknown>, usedTypes: Set<string>): CreateAgentConfigInput {
+  const rawType = typeof raw.type === "string" ? raw.type.trim() : "";
+  if (!CUSTOM_AGENT_TYPE_PATTERN.test(rawType)) {
+    throw new Error(`Agent type "${rawType}" is not a valid exported custom agent type.`);
   }
-  return payloads[0];
+  if (usedTypes.has(rawType)) {
+    throw new Error(`Agent type "${rawType}" already exists.`);
+  }
+
+  const settings = parseRecord(raw.settings);
+  const resultType =
+    typeof raw.resultType === "string" && raw.resultType.trim()
+      ? raw.resultType.trim()
+      : typeof settings.resultType === "string" && settings.resultType.trim()
+        ? settings.resultType.trim()
+        : undefined;
+
+  const parsed = createAgentConfigSchema.parse({
+    type: rawType,
+    name: raw.name,
+    description: typeof raw.description === "string" ? raw.description : "",
+    credit: agentCreditLabel(raw.credit),
+    imagePath: null,
+    phase: normalizePhase(raw.phase),
+    enabled: agentEnabledFlag(raw.enabled, true),
+    connectionId: null,
+    promptTemplate: typeof raw.promptTemplate === "string" ? raw.promptTemplate : "",
+    settings,
+    ...(resultType ? { resultType } : {}),
+  });
+
+  usedTypes.add(parsed.type);
+  return parsed;
+}
+
+export function normalizeAgentImportPayloads(value: unknown, existingTypes?: Set<string>): CreateAgentConfigInput[] {
+  const rawConfigs = extractRawConfigs(value);
+  const workingTypes = new Set<string>(existingTypes);
+  const normalized = rawConfigs.map((config) => normalizeSingleAgentConfig(config, workingTypes));
+
+  if (existingTypes) {
+    for (const payload of normalized) {
+      existingTypes.add(payload.type);
+    }
+  }
+  return normalized;
+}
+
+export function normalizeAgentImportPayload(value: unknown, existingTypes?: Set<string>): CreateAgentConfigInput {
+  const rawConfigs = extractRawConfigs(value);
+  if (rawConfigs.length !== 1) {
+    throw new Error(`Expected a single agent manifest but found ${rawConfigs.length}.`);
+  }
+  const workingTypes = new Set<string>(existingTypes);
+  const payload = normalizeSingleAgentConfig(rawConfigs[0]!, workingTypes);
+  existingTypes?.add(payload.type);
+  return payload;
 }

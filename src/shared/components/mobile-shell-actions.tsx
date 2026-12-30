@@ -1,9 +1,14 @@
-// ──────────────────────────────────────────────
-// Mobile shell actions shared between app shell and mode surfaces
-// ──────────────────────────────────────────────
-import { createContext, useContext, useState, type ReactNode } from "react";
-import { isShellPanelDestination, SHELL_PANEL_ITEMS, type ShellNavItem } from "./shell-navigation";
-export { SHELL_ACCENT_STYLES } from "./shell-navigation";
+import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+
+import {
+  isShellPanelDestination,
+  SHELL_ACCENT_STYLES,
+  SHELL_PANEL_ITEMS,
+  type ShellNavItem,
+  type ShellPanelDestination,
+} from "./shell-navigation";
+
+export { SHELL_ACCENT_STYLES };
 
 interface TopBarActionsContextValue {
   rightSlot: ReactNode;
@@ -17,20 +22,30 @@ const TopBarActionsContext = createContext<TopBarActionsContextValue>({
 
 export function TopBarActionsProvider({ children }: { children: ReactNode }) {
   const [rightSlot, setRightSlot] = useState<ReactNode>(null);
-  return <TopBarActionsContext.Provider value={{ rightSlot, setRightSlot }}>{children}</TopBarActionsContext.Provider>;
+  const value = useMemo(() => ({ rightSlot, setRightSlot }), [rightSlot]);
+
+  return <TopBarActionsContext.Provider value={value}>{children}</TopBarActionsContext.Provider>;
 }
 
 export function useTopBarActions() {
   return useContext(TopBarActionsContext);
 }
 
-export function createMobileToolsPanels(items: readonly ShellNavItem[]) {
-  return items.map(({ destination, ...item }) => {
-    if (!isShellPanelDestination(destination)) {
-      throw new Error(`Invalid mobile tools panel destination: ${destination}`);
-    }
+type MobileToolsPanelItem = ShellNavItem & {
+  destination: ShellPanelDestination;
+  panel: ShellPanelDestination;
+};
 
-    return { ...item, panel: destination };
+export function createMobileToolsPanels(items: readonly ShellNavItem[]): MobileToolsPanelItem[] {
+  return items.map((item) => {
+    if (!isShellPanelDestination(item.destination)) {
+      throw new Error(`Invalid mobile tools panel destination: ${item.destination}`);
+    }
+    return {
+      ...item,
+      destination: item.destination,
+      panel: item.destination,
+    };
   });
 }
 

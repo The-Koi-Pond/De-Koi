@@ -1,208 +1,247 @@
-import type { ConversationAvatarMode, ConversationAvatarOverride } from "../../../../engine/contracts/types/character";
 import { useEffect, useState } from "react";
-import { cn } from "../../../../shared/lib/utils";
+import { EyeOff, Image as ImageIcon, Loader2, Smile, Sparkles, UserCircle2 } from "lucide-react";
+
+import type { ConversationAvatarMode, ConversationAvatarOverride } from "../../../../engine/contracts/types/character";
 import { AvatarImage } from "../../../../shared/components/ui/AvatarImage";
+import { cn } from "../../../../shared/lib/utils";
 import { useSprites } from "../../sprites/index";
 import { useCharacterGalleryImages } from "../hooks/use-characters";
-import { CharacterEditorSectionHeader } from "./CharacterEditorSectionHeader";
 
-/**
- * Defensively parse an open-ended `extensions.conversationAvatar` bag into a known-good
- * override. Imported cards, stale saves, or hand-edited extensions can carry an unknown
- * mode or malformed value; anything that doesn't match a supported mode (or "default",
- * which means "no override") collapses to `undefined` so the control falls back to its
- * default state instead of an impossible one. The type annotation alone is not a parser.
- */
-export function parseConversationAvatarOverride(value: unknown): ConversationAvatarOverride | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const mode = (value as { mode?: unknown }).mode;
-  if (mode === "hide") return { mode };
-  if (mode === "emoji" || mode === "sprite" || mode === "gallery") {
-    const raw = (value as { value?: unknown }).value;
-    return { mode, value: typeof raw === "string" && raw ? raw : undefined };
-  }
-  // "default" or any unrecognized mode ⇒ no override.
-  return undefined;
+const VALID_MODES = new Set<ConversationAvatarMode>(["default", "hide", "emoji", "sprite", "gallery"]);
+
+export function parseConversationAvatarOverride(value: unknown): ConversationAvatarOverride | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const mode = typeof record.mode === "string" ? (record.mode as ConversationAvatarMode) : null;
+  if (!mode || !VALID_MODES.has(mode) || mode === "default") return null;
+  if (mode === "hide") return { mode: "hide" };
+  const rawValue = typeof record.value === "string" ? record.value.trim() : "";
+  if (!rawValue) return null;
+  return { mode, value: rawValue };
 }
 
-const MODES: { mode: ConversationAvatarMode; label: string; hint: string }[] = [
-  { mode: "default", label: "Default", hint: "Use the character's normal avatar" },
-  { mode: "hide", label: "Hide", hint: "Show no avatar in Conversation mode" },
-  { mode: "emoji", label: "Emoji", hint: "Show an emoji instead of an avatar" },
-  { mode: "sprite", label: "Sprite", hint: "Pick one of this character's sprites" },
-  { mode: "gallery", label: "Gallery", hint: "Pick one of this character's gallery images" },
+interface ConversationAvatarControlProps {
+  characterId: string | null | undefined;
+  value: unknown;
+  onChange: (value: ConversationAvatarOverride | null) => void;
+}
+
+const MODE_OPTIONS: Array<{
+  mode: ConversationAvatarMode;
+  label: string;
+  icon: typeof UserCircle2;
+}> = [
+  { mode: "default", label: "Default", icon: UserCircle2 },
+  { mode: "hide", label: "Hide", icon: EyeOff },
+  { mode: "emoji", label: "Emoji", icon: Smile },
+  { mode: "sprite", label: "Sprite", icon: Sparkles },
+  { mode: "gallery", label: "Gallery", icon: ImageIcon },
 ];
 
-type GridItem = { key: string; src: string; label: string; selected: boolean };
-
-function isAssetMode(mode: ConversationAvatarMode | undefined): mode is "sprite" | "gallery" {
-  return mode === "sprite" || mode === "gallery";
-}
-
-/**
- * Per-character avatar override for Conversation mode. Stored on the character card's
- * extensions as `{ mode, value }`; "default" clears the override entirely.
- */
-export function ConversationAvatarControl({
-  characterId,
-  value,
-  onChange,
-}: {
-  characterId: string | null;
-  value: ConversationAvatarOverride | undefined;
-  onChange: (next: ConversationAvatarOverride | undefined) => void;
-}) {
-  const [draftMode, setDraftMode] = useState<ConversationAvatarMode>(value?.mode ?? "default");
-  const mode: ConversationAvatarMode = draftMode;
+export function ConversationAvatarControl({ characterId, value, onChange }: ConversationAvatarControlProps) {
+  const parsed = parseConversationAvatarOverride(value);
+  const [draftMode, setDraftMode] = useState<ConversationAvatarMode | null>(null);
+  const [emojiDraft, setEmojiDraft] = useState(() => (parsed?.mode === "emoji" ? (parsed.value ?? "") : ""));
 
   useEffect(() => {
-    const nextMode = value?.mode ?? "default";
-    const isDraftingDifferentAssetMode = isAssetMode(draftMode) && draftMode !== value?.mode;
-    if (!isDraftingDifferentAssetMode) {
-      setDraftMode(nextMode);
-    }
-  }, [draftMode, value]);
+    setDraftMode(null);
+    setEmojiDraft(parsed?.mode === "emoji" ? (parsed.value ?? "") : "");
+  }, [characterId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const selectMode = (next: ConversationAvatarMode) => {
-    setDraftMode(next);
-    if (next === "default") {
-      onChange(undefined);
-      return;
+  useEffect(() => {
+    if (parsed?.mode === "emoji") {
+      setEmojiDraft(parsed.value ?? "");
     }
-    if (next === value?.mode) return;
-    if (next === "sprite" || next === "gallery") {
-      onChange(undefined);
-      return;
-    }
-    onChange({ mode: next, value: null });
-  };
+  }, [parsed?.mode, parsed?.value]);
 
-  // Only fetch the asset list for the active mode (passing null disables the query).
-  const { data: sprites, isLoading: spritesLoading } = useSprites(mode === "sprite" ? characterId : null);
-  const { data: gallery, isLoading: galleryLoading } = useCharacterGalleryImages(
-    mode === "gallery" ? characterId : null,
+  const activeMode: ConversationAvatarMode = draftMode ?? parsed?.mode ?? "default";
+  const normalizedCharacterId = characterId?.trim() || null;
+
+  const { data: sprites = [], isLoading: spritesLoading } = useSprites(
+    activeMode === "sprite" ? normalizedCharacterId : null,
+  );
+  const { data: galleryImages = [], isLoading: galleryLoading } = useCharacterGalleryImages(
+    activeMode === "gallery" ? normalizedCharacterId : null,
   );
 
-  return (
-    <div className="space-y-3">
-      <CharacterEditorSectionHeader
-        title="Conversation Avatar"
-        subtitle="Override the avatar shown next to this character's messages in Conversation mode. Roleplay mode is unaffected."
-      />
+  const selectMode = (nextMode: ConversationAvatarMode) => {
+    if (nextMode === "default") {
+      setDraftMode(null);
+      setEmojiDraft("");
+      onChange(null);
+      return;
+    }
+    if (nextMode === "hide") {
+      setDraftMode(null);
+      onChange({ mode: "hide" });
+      return;
+    }
+    if (nextMode === "emoji") {
+      setDraftMode("emoji");
+      const trimmed = emojiDraft.trim();
+      if (trimmed) {
+        onChange({ mode: "emoji", value: trimmed });
+      }
+      return;
+    }
+    setDraftMode(nextMode);
+  };
 
-      <div className="flex flex-wrap gap-1.5">
-        {MODES.map((m) => (
-          <button
-            key={m.mode}
-            type="button"
-            onClick={() => selectMode(m.mode)}
-            title={m.hint}
-            className={cn(
-              "rounded-lg px-3 py-1.5 text-xs font-medium transition-all",
-              mode === m.mode
-                ? "bg-purple-500/20 text-purple-300 ring-1 ring-purple-400/40"
-                : "bg-white/5 text-[var(--muted-foreground)] hover:bg-white/10",
-            )}
-          >
-            {m.label}
-          </button>
-        ))}
+  return (
+    <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/70 p-4">
+      <div>
+        <h3 className="text-xs font-semibold text-[var(--foreground)]">Conversation Avatar</h3>
+        <p className="mt-0.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+          Choose how this character&apos;s avatar appears in Conversation chats.
+        </p>
       </div>
 
-      {mode === "emoji" && (
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Conversation avatar mode">
+        {MODE_OPTIONS.map(({ mode, label, icon: Icon }) => {
+          const selected = activeMode === mode;
+          return (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => selectMode(mode)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                selected
+                  ? "border-[var(--primary)] bg-[var(--primary)]/15 text-[var(--primary)]"
+                  : "border-[var(--border)] bg-[var(--secondary)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+              )}
+            >
+              <Icon size="0.75rem" aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {activeMode === "emoji" && (
+        <div className="space-y-1.5">
+          <label htmlFor="conversation-avatar-emoji" className="block text-[0.6875rem] text-[var(--muted-foreground)]">
+            Emoji or short symbol
+          </label>
           <input
-            value={value?.value ?? ""}
-            onChange={(e) => onChange({ mode: "emoji", value: e.target.value })}
-            maxLength={8}
-            placeholder="🥞"
+            id="conversation-avatar-emoji"
+            type="text"
             aria-label="Avatar emoji"
-            className="w-20 rounded-lg border border-[var(--border)] bg-black/30 px-3 py-2 text-center text-2xl outline-none focus:ring-1 focus:ring-purple-400/40"
+            value={emojiDraft}
+            maxLength={16}
+            placeholder="e.g. 🦊"
+            onChange={(event) => {
+              const next = event.target.value;
+              setEmojiDraft(next);
+              const trimmed = next.trim();
+              if (trimmed) {
+                setDraftMode(null);
+                onChange({ mode: "emoji", value: trimmed });
+              } else {
+                setDraftMode("emoji");
+                onChange(null);
+              }
+            }}
+            className="w-36 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-1.5 text-sm outline-none focus:border-[var(--primary)]"
           />
-          <span className="text-[0.6875rem] text-[var(--muted-foreground)]">
-            Type or paste an emoji to use as the avatar.
-          </span>
         </div>
       )}
 
-      {mode === "sprite" && (
-        <AssetGrid
-          loading={spritesLoading}
-          emptyText={
-            characterId ? "No sprites uploaded for this character yet." : "Save the character first to use its sprites."
-          }
-          items={(sprites ?? []).map((s) => ({
-            key: s.expression,
-            src: s.url,
-            label: s.expression,
-            selected: value?.value === s.expression,
-          }))}
-          onSelect={(key) => {
-            setDraftMode("sprite");
-            onChange({ mode: "sprite", value: key });
-          }}
-        />
-      )}
-
-      {mode === "gallery" && (
-        <AssetGrid
-          loading={galleryLoading}
-          emptyText={
-            characterId
-              ? "No gallery images for this character yet."
-              : "Save the character first to use its gallery images."
-          }
-          items={(gallery ?? []).map((g, i) => ({
-            key: g.id,
-            src: g.url,
-            // Fall back to a deterministic name so assistive tech never gets an empty
-            // button title / image alt when a gallery image has no prompt.
-            label: g.prompt || `Gallery image ${i + 1}`,
-            selected: value?.value === g.id,
-          }))}
-          onSelect={(key) => {
-            setDraftMode("gallery");
-            onChange({ mode: "gallery", value: key });
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
-function AssetGrid({
-  loading,
-  emptyText,
-  items,
-  onSelect,
-}: {
-  loading: boolean;
-  emptyText: string;
-  items: GridItem[];
-  onSelect: (key: string) => void;
-}) {
-  if (loading) {
-    return <p className="text-[0.6875rem] text-[var(--muted-foreground)]">Loading…</p>;
-  }
-  if (items.length === 0) {
-    return <p className="text-[0.6875rem] text-[var(--muted-foreground)]">{emptyText}</p>;
-  }
-  return (
-    <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto sm:grid-cols-6">
-      {items.map((it) => (
-        <button
-          key={it.key}
-          type="button"
-          onClick={() => onSelect(it.key)}
-          title={it.label}
-          className={cn(
-            "relative aspect-square overflow-hidden rounded-lg bg-black/30 ring-1 transition-all",
-            it.selected ? "ring-2 ring-purple-400" : "ring-[var(--border)] hover:ring-purple-400/50",
+      {activeMode === "sprite" && (
+        <div className="space-y-2">
+          {!normalizedCharacterId ? (
+            <p className="text-xs text-[var(--muted-foreground)]">Save the character first to choose a sprite.</p>
+          ) : spritesLoading ? (
+            <div className="flex items-center gap-2 py-3 text-xs text-[var(--muted-foreground)]">
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+              <span>Loading sprites…</span>
+            </div>
+          ) : sprites.length === 0 ? (
+            <p className="text-xs text-[var(--muted-foreground)]">
+              No sprites uploaded yet. Add sprites in the Sprites tab to select one here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+              {sprites.map((sprite) => {
+                const selected = parsed?.mode === "sprite" && parsed.value === sprite.expression;
+                return (
+                  <button
+                    key={sprite.expression}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setDraftMode(null);
+                      onChange({ mode: "sprite", value: sprite.expression });
+                    }}
+                    className={cn(
+                      "flex flex-col items-center gap-1 rounded-lg border p-1.5 text-center transition-colors",
+                      selected
+                        ? "border-[var(--primary)] bg-[var(--primary)]/15 ring-1 ring-[var(--primary)]"
+                        : "border-[var(--border)] bg-[var(--secondary)]/60 hover:border-[var(--primary)]/50",
+                    )}
+                  >
+                    <div className="aspect-square w-full overflow-hidden rounded-md bg-[var(--background)]/40">
+                      <AvatarImage src={sprite.url} alt={sprite.expression} imageClassName="object-contain" />
+                    </div>
+                    <span className="w-full truncate text-[0.6875rem] font-medium text-[var(--foreground)]">
+                      {sprite.expression}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
-        >
-          <AvatarImage src={it.src} alt={it.label} />
-        </button>
-      ))}
+        </div>
+      )}
+
+      {activeMode === "gallery" && (
+        <div className="space-y-2">
+          {!normalizedCharacterId ? (
+            <p className="text-xs text-[var(--muted-foreground)]">
+              Save the character first to choose a gallery image.
+            </p>
+          ) : galleryLoading ? (
+            <div className="flex items-center gap-2 py-3 text-xs text-[var(--muted-foreground)]">
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+              <span>Loading gallery images…</span>
+            </div>
+          ) : galleryImages.length === 0 ? (
+            <p className="text-xs text-[var(--muted-foreground)]">
+              No gallery images uploaded yet. Add images in the Gallery tab to select one here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+              {galleryImages.map((image) => {
+                const selected = parsed?.mode === "gallery" && parsed.value === image.id;
+                const label = image.filename || image.prompt || "Gallery image";
+                return (
+                  <button
+                    key={image.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setDraftMode(null);
+                      onChange({ mode: "gallery", value: image.id });
+                    }}
+                    className={cn(
+                      "flex flex-col items-center gap-1 rounded-lg border p-1.5 text-center transition-colors",
+                      selected
+                        ? "border-[var(--primary)] bg-[var(--primary)]/15 ring-1 ring-[var(--primary)]"
+                        : "border-[var(--border)] bg-[var(--secondary)]/60 hover:border-[var(--primary)]/50",
+                    )}
+                  >
+                    <div className="aspect-square w-full overflow-hidden rounded-md bg-[var(--background)]/40">
+                      <AvatarImage src={image.url} alt={label} />
+                    </div>
+                    <span className="w-full truncate text-[0.6875rem] text-[var(--muted-foreground)]">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

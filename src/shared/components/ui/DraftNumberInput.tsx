@@ -8,7 +8,6 @@ interface DraftNumberInputProps {
   max?: number;
   integer?: boolean;
   selectOnFocus?: boolean;
-  /** Accessible name, for inputs without a visible <label>. */
   "aria-label"?: string;
 }
 
@@ -22,24 +21,27 @@ export function DraftNumberInput({
   selectOnFocus = false,
   "aria-label": ariaLabel,
 }: DraftNumberInputProps) {
-  const [draft, setDraft] = useState(String(value));
+  const [draft, setDraft] = useState(() => String(value));
 
   useEffect(() => {
     setDraft(String(value));
   }, [value]);
 
-  const commit = () => {
-    const parsed = integer ? parseInt(draft, 10) : parseFloat(draft);
+  const commitDraft = () => {
+    const trimmed = draft.trim();
+    const parsed = integer ? parseInt(trimmed, 10) : parseFloat(trimmed);
     const inRange =
-      !Number.isNaN(parsed) && (min === undefined || parsed >= min) && (max === undefined || parsed <= max);
+      !Number.isNaN(parsed) &&
+      Number.isFinite(parsed) &&
+      (min === undefined || parsed >= min) &&
+      (max === undefined || parsed <= max);
 
     if (inRange) {
       onCommit(parsed);
       setDraft(String(parsed));
-      return;
+    } else {
+      setDraft(String(value));
     }
-
-    setDraft(String(value));
   };
 
   return (
@@ -47,18 +49,20 @@ export function DraftNumberInput({
       type="text"
       inputMode={integer ? "numeric" : "decimal"}
       value={draft}
-      onFocus={(e) => {
-        if (selectOnFocus) e.target.select();
-      }}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.currentTarget.blur();
+      aria-label={ariaLabel}
+      onChange={(event) => setDraft(event.target.value)}
+      onFocus={(event) => {
+        if (selectOnFocus) {
+          event.currentTarget.select();
         }
       }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.currentTarget.blur();
+        }
+      }}
+      onBlur={commitDraft}
       className={className}
-      aria-label={ariaLabel}
     />
   );
 }

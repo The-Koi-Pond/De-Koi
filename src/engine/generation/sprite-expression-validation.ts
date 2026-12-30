@@ -1,3 +1,5 @@
+import { readString } from "./runtime-records";
+
 export type SpriteDisplayMode = "expressions" | "full-body";
 
 export interface AvailableSpriteCharacter {
@@ -20,32 +22,102 @@ export interface SpriteExpressionCompletionOptions {
   personaCharacterIds?: ReadonlySet<string>;
 }
 
-interface ExpressionValidationWarning {
-  message: string;
-}
-
-export interface ExpressionValidationResult<T extends SpriteExpressionEntry> {
-  expressions: T[];
-  warnings: ExpressionValidationWarning[];
+export interface ExpressionValidationResult {
+  expressions: SpriteExpressionEntry[];
+  warnings: Array<{ message: string }>;
 }
 
 const DEFAULT_SPRITE_DISPLAY_MODES: SpriteDisplayMode[] = ["expressions", "full-body"];
+const LEADING_ARTICLE_RE = /^(?:il|la|le|the)\s+/i;
+const FIRST_PERSON_PRONOUN_RE = /\b(?:i|i'm|i've|i'd|i'll|my|me|myself)\b/i;
+const CLAUSE_SPLIT_RE = /[.!?\n;:,]+|\b(?:while|whereas|though|although|but)\b/i;
+const NEUTRAL_FALLBACK_NAMES = ["neutral", "default", "normal", "calm", "idle"] as const;
 
-function uniqueStrings(values: string[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-
-  for (const value of values) {
-    const trimmed = value.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(trimmed);
-  }
-
-  return result;
+interface EmotionBucket {
+  pattern: RegExp;
+  candidates: readonly string[];
 }
+
+const EMOTION_BUCKETS: readonly EmotionBucket[] = [
+  {
+    pattern:
+      /\b(?:blush(?:es|ed|ing)?|flushed|shy(?:ly)?|embarrass(?:ed|ing|ment)?|bashful(?:ly)?|sheepish(?:ly)?|flustered|looks?\s+away)\b/i,
+    candidates: ["blush", "blushing", "shy", "embarrassed", "flustered", "bashful", "flushed", "sheepish"],
+  },
+  {
+    pattern:
+      /\b(?:angr(?:y|ily)|anger|furious(?:ly)?|rage|scowl(?:s|ed|ing)?|glar(?:e|es|ed|ing)|snarl(?:s|ed|ing)?|frown(?:s|ed|ing)?|irritat(?:ed|ing)|annoy(?:ed|ing)|growl(?:s|ed|ing)?|snap(?:s|ped|ping)?|mad)\b/i,
+    candidates: ["angry", "anger", "mad", "furious", "annoyed", "irritated", "glare", "scowl", "rage", "frustrated"],
+  },
+  {
+    pattern:
+      /\b(?:sad(?:ly|ness)?|cry(?:ing)?|cries|cried|weep(?:s|ing)?|wept|sob(?:s|bed|bing)?|tear(?:s|ful|y)?|grief|mourn(?:s|ed|ing)?|heartbroken|depressed|sigh(?:s|ed|ing)?|dejected|sorrow(?:ful)?|upset|hurt|melancholy)\b/i,
+    candidates: [
+      "sad",
+      "crying",
+      "cry",
+      "tears",
+      "sorrow",
+      "upset",
+      "hurt",
+      "melancholy",
+      "depressed",
+      "gloomy",
+      "downcast",
+    ],
+  },
+  {
+    pattern:
+      /\b(?:smil(?:e|es|ed|ing)|grin(?:s|ned|ning)?|laugh(?:s|ed|ing)?|chuckle(?:s|d|ing)?|giggl(?:e|es|ed|ing)|beam(?:s|ed|ing)?|happy|happily|joy(?:ful|ous)?|delight(?:ed|ful)?|cheerful(?:ly)?|excited(?:ly)?|pleased|smirk(?:s|ed|ing)?|amused)\b/i,
+    candidates: [
+      "happy",
+      "joy",
+      "smile",
+      "smiling",
+      "grin",
+      "cheerful",
+      "excited",
+      "delighted",
+      "pleased",
+      "laugh",
+      "laughing",
+      "amused",
+      "smirk",
+    ],
+  },
+  {
+    pattern:
+      /\b(?:surpris(?:e|ed|ing)|shock(?:ed|ing)?|gasp(?:s|ed|ing)?|startl(?:e|ed|ing)|astonish(?:ed|ing)?|stunned|wide[- ]eyed|amazed|speechless)\b/i,
+    candidates: ["surprised", "surprise", "shocked", "shock", "startled", "amazed", "astonished", "stunned", "gasp"],
+  },
+  {
+    pattern:
+      /\b(?:scar(?:ed|y)|fear(?:ful|s)?|afraid|terrif(?:ied|ying)|panic(?:s|ked|king)?|frighten(?:ed|ing)?|trembl(?:e|es|ed|ing)|shiver(?:s|ed|ing)?|dread|anxious(?:ly)?|worried|worry|nervous(?:ly)?|alarmed|flinch(?:es|ed|ing)?)\b/i,
+    candidates: [
+      "scared",
+      "fear",
+      "afraid",
+      "terrified",
+      "frightened",
+      "panic",
+      "panicked",
+      "anxious",
+      "worried",
+      "nervous",
+      "alarmed",
+    ],
+  },
+  {
+    pattern:
+      /\b(?:disgust(?:ed|ing)?|revulsion|grimac(?:e|es|ed|ing)|recoil(?:s|ed|ing)?|cring(?:e|es|ed|ing)|grossed\s+out|sickened|repulsed|sneer(?:s|ed|ing)?)\b/i,
+    candidates: ["disgusted", "disgust", "grimace", "repulsed", "cringe", "grossed_out", "sneer"],
+  },
+  {
+    pattern:
+      /\b(?:think(?:s|ing)?|thoughtful(?:ly)?|ponder(?:s|ed|ing)?|mus(?:e|es|ed|ing)|consider(?:s|ed|ing)?|curious(?:ly)?|confus(?:ed|ing)|puzzled|squint(?:s|ed|ing)?|wondering|wonder(?:s|ed)?)\b/i,
+    candidates: ["thinking", "thoughtful", "confused", "curious", "puzzled", "pondering", "wondering", "serious"],
+  },
+];
 
 export function normalizeSpriteDisplayModes(value: unknown): SpriteDisplayMode[] {
   const rawModes = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
@@ -63,421 +135,300 @@ export function normalizeSpriteDisplayModes(value: unknown): SpriteDisplayMode[]
   return modes.length > 0 ? modes : [...DEFAULT_SPRITE_DISPLAY_MODES];
 }
 
+function expressionPrefix(expression: string): string | null {
+  const underscoreIndex = expression.indexOf("_");
+  if (underscoreIndex <= 0 || underscoreIndex === expression.length - 1) return null;
+  return expression.slice(0, underscoreIndex);
+}
+
 export function buildAvailableSpriteCharacter(
   characterId: string,
   characterName: string,
-  expressions: string[],
+  rawExpressions: readonly string[],
 ): AvailableSpriteCharacter | null {
-  const uniqueExpressions = uniqueStrings(expressions);
-  if (uniqueExpressions.length === 0) return null;
+  const seen = new Set<string>();
+  const expressions: string[] = [];
+
+  for (const raw of rawExpressions) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    expressions.push(trimmed);
+  }
+
+  if (expressions.length === 0) return null;
+
+  const prefixCounts = new Map<string, number>();
+  for (const expression of expressions) {
+    const prefix = expressionPrefix(expression);
+    if (!prefix) continue;
+    const key = prefix.toLowerCase();
+    prefixCounts.set(key, (prefixCounts.get(key) ?? 0) + 1);
+  }
+
+  const seenChoices = new Set<string>();
+  const expressionChoices: string[] = [];
+  for (const expression of expressions) {
+    const prefix = expressionPrefix(expression);
+    const choice = prefix && (prefixCounts.get(prefix.toLowerCase()) ?? 0) >= 2 ? prefix : expression;
+    const choiceKey = choice.toLowerCase();
+    if (seenChoices.has(choiceKey)) continue;
+    seenChoices.add(choiceKey);
+    expressionChoices.push(choice);
+  }
+
   return {
     characterId,
     characterName,
-    expressions: uniqueExpressions,
-    expressionChoices: buildSpriteExpressionChoices(uniqueExpressions),
+    expressions,
+    expressionChoices,
   };
 }
 
-function normalizeLookupToken(value: unknown): string {
-  if (typeof value !== "string") return "";
-  return value
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, "");
+function normalizeToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function normalizeNameAliases(name: string): string[] {
+function characterAliases(value: string): string[] {
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return [];
   const aliases = new Set<string>();
-  const normalized = normalizeLookupToken(name);
-  if (normalized) aliases.add(normalized);
-
-  const withoutCommonTitle = name.replace(/^\s*(il|la|le|the)\s+/i, "");
-  const normalizedWithoutTitle = normalizeLookupToken(withoutCommonTitle);
-  if (normalizedWithoutTitle) aliases.add(normalizedWithoutTitle);
-
+  const stripped = trimmed.replace(LEADING_ARTICLE_RE, "").trim();
+  const normFull = normalizeToken(trimmed);
+  const normStripped = normalizeToken(stripped);
+  if (normFull) aliases.add(normFull);
+  if (normStripped) aliases.add(normStripped);
   return [...aliases];
 }
 
-function normalizeExpressionToken(value: string): string {
-  return value
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, "");
-}
-
-function hasUsefulContainmentMatch(candidate: string, option: string): boolean {
-  if (candidate.length < 3 || option.length < 3) return false;
-  return candidate.includes(option) || option.includes(candidate);
-}
-
-function pickRandomExpression(expressions: string[]): string | null {
-  if (expressions.length === 0) return null;
-  return expressions[Math.floor(Math.random() * expressions.length)] ?? expressions[0] ?? null;
-}
-
-function getExpressionPrefixVariant(expression: string, groupKey: string): boolean {
-  const lower = expression.toLowerCase();
-  const normalizedGroup = groupKey.trim().toLowerCase();
-  return lower.startsWith(`${normalizedGroup}_`);
-}
-
-function resolveCharacter(
+function resolveAvailableCharacter(
   entry: SpriteExpressionEntry,
-  availableSprites: AvailableSpriteCharacter[],
+  availableSprites: readonly AvailableSpriteCharacter[],
 ): AvailableSpriteCharacter | null {
-  const rawId = typeof entry.characterId === "string" ? entry.characterId.trim() : "";
+  const rawId = readString(entry.characterId).trim();
+  const rawName = readString(entry.characterName).trim();
+
   if (rawId) {
-    const exactId = availableSprites.find((sprite) => sprite.characterId === rawId);
+    const exactId = availableSprites.find((character) => character.characterId === rawId);
     if (exactId) return exactId;
 
-    const caseInsensitiveId = availableSprites.find(
-      (sprite) => sprite.characterId.toLowerCase() === rawId.toLowerCase(),
-    );
-    if (caseInsensitiveId) return caseInsensitiveId;
+    const lowerId = rawId.toLowerCase();
+    const ciId = availableSprites.find((character) => character.characterId.toLowerCase() === lowerId);
+    if (ciId) return ciId;
   }
 
-  const candidates = [entry.characterName, entry.characterId]
-    .map(normalizeLookupToken)
-    .filter((candidate) => candidate.length > 0);
-  if (candidates.length === 0) return null;
+  const queryAliases = new Set<string>([...characterAliases(rawName), ...characterAliases(rawId)]);
+  if (queryAliases.size === 0) return null;
 
-  for (const candidate of candidates) {
-    const exact = availableSprites.find((sprite) => {
-      if (normalizeLookupToken(sprite.characterId) === candidate) return true;
-      return normalizeNameAliases(sprite.characterName).includes(candidate);
-    });
-    if (exact) return exact;
+  for (const character of availableSprites) {
+    const targetAliases = [...characterAliases(character.characterName), ...characterAliases(character.characterId)];
+    if (targetAliases.some((alias) => queryAliases.has(alias))) {
+      return character;
+    }
   }
 
-  for (const candidate of candidates) {
-    const fuzzyName = availableSprites.find((sprite) =>
-      normalizeNameAliases(sprite.characterName).some((alias) => hasUsefulContainmentMatch(candidate, alias)),
-    );
-    if (fuzzyName) return fuzzyName;
+  for (const query of queryAliases) {
+    if (query.length < 3) continue;
+    for (const character of availableSprites) {
+      const targetAliases = [...characterAliases(character.characterName), ...characterAliases(character.characterId)];
+      if (targetAliases.some((alias) => alias.length >= 3 && (alias.includes(query) || query.includes(alias)))) {
+        return character;
+      }
+    }
   }
 
   return null;
 }
 
-function resolveExpression(expression: string, availableExpressions: string[]): string | null {
-  const trimmed = expression.trim();
-  if (!trimmed) return null;
-
+function resolveCharacterExpression(requested: string, expressions: readonly string[]): string | null {
+  const trimmed = requested.trim();
+  if (!trimmed || expressions.length === 0) return null;
   const lower = trimmed.toLowerCase();
 
-  const prefixMatches = availableExpressions.filter((entry) => getExpressionPrefixVariant(entry, trimmed));
-  const randomPrefixMatch = prefixMatches.length > 1 ? pickRandomExpression(prefixMatches) : null;
-  if (randomPrefixMatch) return randomPrefixMatch;
-
-  const exact = availableExpressions.find((entry) => entry.toLowerCase() === lower);
-  if (exact) return exact;
-
-  const normalized = normalizeExpressionToken(trimmed);
-  const normalizedExact = availableExpressions.find((entry) => normalizeExpressionToken(entry) === normalized);
-  if (normalizedExact) return normalizedExact;
-
-  return (
-    availableExpressions.find((entry) => {
-      const option = normalizeExpressionToken(entry);
-      return hasUsefulContainmentMatch(normalized, option);
-    }) ?? null
-  );
-}
-
-function fallbackExpression(expressions: string[]): string | null {
-  const normalizedFallbacks = new Set([
-    "neutral",
-    "default",
-    "normal",
-    "calm",
-    "idle",
-    "fullneutral",
-    "fulldefault",
-    "fullnormal",
-    "fullcalm",
-    "fullidle",
-  ]);
-  return (
-    expressions.find((entry) => normalizedFallbacks.has(normalizeExpressionToken(entry))) ??
-    expressions.find((entry) => /^full[_-]?(?:neutral|default|normal|calm|idle)$/i.test(entry.trim())) ??
-    expressions[0] ??
-    null
-  );
-}
-
-function resolveInferredExpression(expression: string, availableExpressions: string[]): string | null {
-  const trimmed = expression.trim();
-  if (!trimmed) return null;
-
-  const lower = trimmed.toLowerCase();
-  const exact = availableExpressions.find((entry) => entry.toLowerCase() === lower);
-  if (exact) return exact;
-
-  const normalized = normalizeExpressionToken(trimmed);
-  const normalizedExact = availableExpressions.find((entry) => normalizeExpressionToken(entry) === normalized);
-  if (normalizedExact) return normalizedExact;
-
-  return availableExpressions.find((entry) => getExpressionPrefixVariant(entry, trimmed)) ?? null;
-}
-
-function splitSourceSentences(text: string): string[] {
-  return text
-    .split(/(?<=[.!?…。！？])\s+|[\r\n]+/u)
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function splitSourceClauses(text: string): string[] {
-  return text
-    .split(/\b(?:while|whilst|whereas|but|though|although|however|meanwhile)\b|[;:]/iu)
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function includesCharacterAlias(text: string, character: AvailableSpriteCharacter): boolean {
-  const normalizedText = normalizeLookupToken(text);
-  if (!normalizedText) return false;
-  return normalizeNameAliases(character.characterName).some((alias) => alias && normalizedText.includes(alias));
-}
-
-function namedCharacterScopedSourceText(character: AvailableSpriteCharacter, sourceText: string): string | null {
-  const text = sourceText.trim();
-  if (!text) return null;
-
-  const namedSentence = splitSourceSentences(text).find((sentence) => includesCharacterAlias(sentence, character));
-  if (!namedSentence) return null;
-
-  return splitSourceClauses(namedSentence).find((clause) => includesCharacterAlias(clause, character)) ?? namedSentence;
-}
-
-function isFirstPersonPersonaClause(text: string): boolean {
-  return /\b(?:i|i'm|i'd|i'll|i've|im|my|mine|myself)\b/i.test(text);
-}
-
-function personaScopedSourceText(character: AvailableSpriteCharacter, sourceText: string): string {
-  const text = sourceText.trim();
-  if (!text) return "";
-
-  const firstPersonSentence = splitSourceSentences(text).find(isFirstPersonPersonaClause);
-  if (firstPersonSentence) {
-    return splitSourceClauses(firstPersonSentence).find(isFirstPersonPersonaClause) ?? firstPersonSentence;
+  const prefixVariants = expressions.filter((expression) => expression.toLowerCase().startsWith(`${lower}_`));
+  if (prefixVariants.length >= 2) {
+    const index = Math.floor(Math.random() * prefixVariants.length);
+    return prefixVariants[index] ?? prefixVariants[0]!;
   }
 
-  return namedCharacterScopedSourceText(character, text) ?? "";
+  const exact = expressions.find((expression) => expression.toLowerCase() === lower);
+  if (exact) return exact;
+
+  const normalizedQuery = normalizeToken(trimmed);
+  if (normalizedQuery) {
+    const normalizedMatch = expressions.find((expression) => normalizeToken(expression) === normalizedQuery);
+    if (normalizedMatch) return normalizedMatch;
+
+    if (normalizedQuery.length >= 3) {
+      const containmentMatch = expressions.find((expression) => {
+        const normalizedTarget = normalizeToken(expression);
+        return (
+          normalizedTarget.length >= 3 &&
+          (normalizedTarget.includes(normalizedQuery) || normalizedQuery.includes(normalizedTarget))
+        );
+      });
+      if (containmentMatch) return containmentMatch;
+    }
+  }
+
+  return null;
 }
 
-function characterScopedSourceText(
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function nameMentionPatterns(characterName: string): RegExp[] {
+  const trimmed = characterName.trim();
+  if (!trimmed) return [];
+  const names = new Set<string>([trimmed]);
+  const withoutArticle = trimmed.replace(LEADING_ARTICLE_RE, "").trim();
+  if (withoutArticle) names.add(withoutArticle);
+  return [...names].map((name) => new RegExp(`\\b${escapeRegExp(name)}\\b`, "i"));
+}
+
+function scopedSourceTextForCharacter(
   character: AvailableSpriteCharacter,
   sourceText: string,
-  isPersonaCharacter: boolean,
+  isPersona: boolean,
 ): string {
-  if (isPersonaCharacter) return personaScopedSourceText(character, sourceText);
-  return namedCharacterScopedSourceText(character, sourceText) ?? sourceText.trim();
+  const trimmed = sourceText.trim();
+  if (!trimmed) return "";
+
+  const clauses = trimmed
+    .split(CLAUSE_SPLIT_RE)
+    .map((clause) => clause.trim())
+    .filter(Boolean);
+  const namePatterns = nameMentionPatterns(character.characterName);
+
+  const matchingClauses = clauses.filter((clause) => {
+    if (namePatterns.some((pattern) => pattern.test(clause))) return true;
+    if (isPersona && FIRST_PERSON_PRONOUN_RE.test(clause)) return true;
+    return false;
+  });
+
+  if (matchingClauses.length > 0) {
+    return matchingClauses.join(" ");
+  }
+
+  if (isPersona) {
+    return "";
+  }
+
+  return trimmed;
 }
 
-function inferExpressionCandidatesFromText(text: string): string[] {
-  const lower = text.toLowerCase();
-  const candidates: string[] = [];
-
-  const add = (...values: string[]) => {
-    for (const value of values) {
-      if (!candidates.includes(value)) candidates.push(value);
-    }
-  };
-
-  if (/\b(blush|blushes|blushing|fluster|flustered|embarrass|embarrassed|shy|bashful)\b/.test(lower)) {
-    add("blush", "embarrassed", "shy", "flustered");
-  }
-  if (/\b(angry|anger|rage|furious|annoyed|irritated|frustrated|glare|glares|scowl|scowls)\b/.test(lower)) {
-    add("angry", "annoyed", "irritated");
-  }
-  if (/\b(sad|cry|cries|crying|tears|sorrow|grief|hurt|heartbroken|melancholy)\b/.test(lower)) {
-    add("sad", "crying", "melancholy");
-  }
-  if (/\b(happy|smile|smiles|smiling|grin|grins|grinning|laugh|laughs|laughing|joy|excited|delighted)\b/.test(lower)) {
-    add("happy", "smile", "joy", "excited");
-  }
-  if (/\b(surprised|surprise|shock|shocked|gasp|startled|stunned)\b/.test(lower)) {
-    add("surprised", "shocked", "startled");
-  }
-  if (/\b(scared|afraid|fear|fearful|terrified|panic|panicked|nervous|anxious)\b/.test(lower)) {
-    add("scared", "afraid", "nervous", "anxious");
-  }
-  if (/\b(disgust|disgusted|gross|repulsed|repulsing)\b/.test(lower)) {
-    add("disgusted", "disgust");
-  }
-  if (/\b(think|thinking|consider|considering|wonder|wondering|hmm|thoughtful|ponder)\b/.test(lower)) {
-    add("thinking", "thoughtful", "ponder");
-  }
-
-  add("neutral", "default", "normal", "calm", "idle");
-  return candidates;
-}
-
-function pickFallbackExpression(
-  character: AvailableSpriteCharacter,
-  sourceText: string,
-  isPersonaCharacter: boolean,
+function matchInferredCandidateExpression(
+  candidates: readonly string[],
+  expressions: readonly string[],
 ): string | null {
-  const scopedSourceText = characterScopedSourceText(character, sourceText, isPersonaCharacter);
-  if (scopedSourceText) {
-    for (const candidate of inferExpressionCandidatesFromText(scopedSourceText)) {
-      const resolved = resolveInferredExpression(candidate, character.expressions);
-      if (resolved) return resolved;
-    }
+  for (const candidate of candidates) {
+    const candidateLower = candidate.toLowerCase();
+    const candidateNormalized = normalizeToken(candidate);
+
+    const exact = expressions.find((expression) => expression.toLowerCase() === candidateLower);
+    if (exact) return exact;
+
+    const normalized = expressions.find((expression) => normalizeToken(expression) === candidateNormalized);
+    if (normalized) return normalized;
+
+    const prefixVariant = expressions.find((expression) => expression.toLowerCase().startsWith(`${candidateLower}_`));
+    if (prefixVariant) return prefixVariant;
   }
-  return fallbackExpression(character.expressions);
+  return null;
 }
 
-function validateSpriteExpressionEntries<T extends SpriteExpressionEntry>(
-  expressions: T[] | undefined,
-  availableSprites: AvailableSpriteCharacter[] | undefined,
-): ExpressionValidationResult<T> {
-  const warnings: ExpressionValidationWarning[] = [];
-  if (!Array.isArray(expressions) || !Array.isArray(availableSprites)) {
-    return { expressions: [], warnings };
+function inferFallbackExpression(
+  character: AvailableSpriteCharacter,
+  options: SpriteExpressionCompletionOptions,
+): string {
+  const explicitSource = options.sourceTextByCharacterId?.get(character.characterId);
+  const rawSource = explicitSource ?? options.defaultSourceText ?? "";
+  const isPersona = options.personaCharacterIds?.has(character.characterId) ?? false;
+  const scopedText = scopedSourceTextForCharacter(character, rawSource, isPersona);
+
+  if (scopedText) {
+    for (const bucket of EMOTION_BUCKETS) {
+      if (!bucket.pattern.test(scopedText)) continue;
+      const match = matchInferredCandidateExpression(bucket.candidates, character.expressions);
+      if (match) return match;
+    }
   }
 
-  const validated: T[] = [];
-  for (const entry of expressions) {
-    if (typeof entry.characterId !== "string" && typeof entry.characterName !== "string") {
-      warnings.push({ message: "Malformed expression entry without character identity - skipping" });
-      continue;
-    }
-    if (typeof entry.expression !== "string") {
-      warnings.push({ message: "Malformed expression entry without expression - skipping" });
-      continue;
-    }
+  const neutralMatch = matchInferredCandidateExpression(NEUTRAL_FALLBACK_NAMES, character.expressions);
+  if (neutralMatch) return neutralMatch;
 
-    const character = resolveCharacter(entry, availableSprites);
-    const suppliedIdentity =
-      typeof entry.characterId === "string" && entry.characterId.trim()
-        ? entry.characterId.trim()
-        : typeof entry.characterName === "string" && entry.characterName.trim()
-          ? entry.characterName.trim()
-          : "unknown";
-    if (!character) {
-      warnings.push({ message: `Expression agent returned unknown character "${suppliedIdentity}" - removing` });
-      continue;
-    }
-
-    if (entry.characterId !== character.characterId) {
-      warnings.push({
-        message: `Expression agent used "${suppliedIdentity}" - resolved to ${character.characterName} (${character.characterId})`,
-      });
-    }
-
-    const expression = resolveExpression(entry.expression, character.expressions);
-    if (!expression) {
-      warnings.push({
-        message: `Expression agent chose "${entry.expression}" for ${character.characterName} which does not exist - removing`,
-      });
-      continue;
-    }
-
-    if (entry.expression !== expression) {
-      warnings.push({
-        message: `Expression agent chose "${entry.expression}" - correcting to closest match "${expression}"`,
-      });
-    }
-
-    entry.characterId = character.characterId;
-    entry.characterName = character.characterName;
-    entry.expression = expression;
-    validated.push(entry);
-  }
-
-  return { expressions: validated, warnings };
+  return character.expressions[0] ?? "neutral";
 }
 
-export function completeRequiredSpriteExpressionEntries<T extends SpriteExpressionEntry>(
-  expressions: T[] | undefined,
-  availableSprites: AvailableSpriteCharacter[] | undefined,
-  requiredCharacterIds: readonly unknown[] | undefined,
+export function completeRequiredSpriteExpressionEntries(
+  entries: readonly SpriteExpressionEntry[],
+  availableSprites: readonly AvailableSpriteCharacter[],
+  requiredCharacterIds: readonly unknown[] = [],
   options: SpriteExpressionCompletionOptions = {},
-): ExpressionValidationResult<SpriteExpressionEntry> {
-  const validation = validateSpriteExpressionEntries(expressions, availableSprites);
-  if (!Array.isArray(availableSprites) || !Array.isArray(requiredCharacterIds)) {
-    return validation;
+): ExpressionValidationResult {
+  const validated: SpriteExpressionEntry[] = [];
+  const warnings: Array<{ message: string }> = [];
+  const presentCharacterIds = new Set<string>();
+
+  for (const entry of entries) {
+    const character = resolveAvailableCharacter(entry, availableSprites);
+    if (!character) {
+      const label = readString(entry.characterName).trim() || readString(entry.characterId).trim() || "unknown";
+      warnings.push({ message: `Expression agent referenced unknown sprite character "${label}"` });
+      continue;
+    }
+
+    const rawExpression = readString(entry.expression).trim();
+    const resolvedExpression = resolveCharacterExpression(rawExpression, character.expressions);
+    if (!resolvedExpression) {
+      warnings.push({
+        message: `Expression agent chose unavailable expression "${rawExpression}" for ${character.characterName}`,
+      });
+      continue;
+    }
+
+    const nextEntry: SpriteExpressionEntry = {
+      ...entry,
+      characterId: character.characterId,
+      expression: resolvedExpression,
+    };
+    if (nextEntry.transition === undefined) {
+      delete nextEntry.transition;
+    }
+    validated.push(nextEntry);
+    presentCharacterIds.add(character.characterId);
   }
 
-  const completed: SpriteExpressionEntry[] = [...validation.expressions];
-  const seen = new Set(
-    completed
-      .map((entry) => (typeof entry.characterId === "string" ? entry.characterId.trim() : ""))
-      .filter((characterId) => characterId.length > 0),
-  );
+  const availableById = new Map(availableSprites.map((character) => [character.characterId, character]));
+  const seenRequired = new Set<string>();
 
-  for (const rawId of requiredCharacterIds) {
-    const characterId = typeof rawId === "string" ? rawId.trim() : "";
-    if (!characterId || seen.has(characterId)) continue;
-    const character = availableSprites.find((sprite) => sprite.characterId === characterId);
-    if (!character) continue;
-    const sourceText = options.sourceTextByCharacterId?.get(characterId) ?? options.defaultSourceText ?? "";
-    const expression = pickFallbackExpression(
-      character,
-      sourceText,
-      options.personaCharacterIds?.has(characterId) === true,
-    );
-    if (!expression) continue;
-    completed.push({
+  for (const rawRequiredId of requiredCharacterIds) {
+    const requiredId = readString(rawRequiredId).trim();
+    if (!requiredId || seenRequired.has(requiredId)) continue;
+    seenRequired.add(requiredId);
+
+    if (presentCharacterIds.has(requiredId)) continue;
+    const character = availableById.get(requiredId);
+    if (!character || character.expressions.length === 0) continue;
+
+    const fallbackExpression = inferFallbackExpression(character, options);
+    validated.push({
       characterId: character.characterId,
       characterName: character.characterName,
-      expression,
+      expression: fallbackExpression,
       transition: "crossfade",
     });
-    seen.add(character.characterId);
-    validation.warnings.push({
-      message: `Expression agent omitted ${character.characterName} - filled missing required expression "${expression}"`,
+    presentCharacterIds.add(character.characterId);
+    warnings.push({
+      message: `Expression agent omitted ${character.characterName} - filled missing required expression "${fallbackExpression}"`,
     });
   }
 
-  return { expressions: completed, warnings: validation.warnings };
-}
-
-function getSpriteExpressionGroupKey(expression: string): string | null {
-  const underscoreIndex = expression.indexOf("_");
-  if (underscoreIndex <= 0) return null;
-  const key = expression.slice(0, underscoreIndex).trim();
-  return key || null;
-}
-
-/**
- * Collapse variant filenames like joy_01 / joy_blush into the simple group key
- * that the expression agent should see. The concrete filenames stay available
- * to sprite resolution so the UI can pick a matching saved sprite at runtime.
- */
-function buildSpriteExpressionChoices(expressions: string[]): string[] {
-  const groupKeys = new Map<string, { key: string; count: number }>();
-
-  for (const expression of expressions) {
-    const groupKey = getSpriteExpressionGroupKey(expression);
-    if (!groupKey) continue;
-
-    const lookupKey = groupKey.toLowerCase();
-    const existing = groupKeys.get(lookupKey);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      groupKeys.set(lookupKey, { key: groupKey, count: 1 });
-    }
-  }
-
-  const choices: string[] = [];
-  const emitted = new Set<string>();
-
-  for (const expression of expressions) {
-    const groupKey = getSpriteExpressionGroupKey(expression);
-    const group = groupKey ? groupKeys.get(groupKey.toLowerCase()) : undefined;
-    const choice = group && group.count > 1 ? group.key : expression;
-    const choiceLookup = choice.toLowerCase();
-    if (emitted.has(choiceLookup)) continue;
-
-    choices.push(choice);
-    emitted.add(choiceLookup);
-  }
-
-  return choices;
+  return {
+    expressions: validated,
+    warnings,
+  };
 }

@@ -1,83 +1,106 @@
 import { useState } from "react";
-import { Maximize2, Trash2 } from "lucide-react";
+import { Maximize2, Plus, Trash2 } from "lucide-react";
 
 import type { CharacterData } from "../../../../engine/contracts/types/character";
 import { ExpandedTextarea } from "../../../../shared/components/ui/ExpandedTextarea";
-import { HelpTooltip } from "../../../../shared/components/ui/HelpTooltip";
-import { CharacterEditorSectionHeader as SectionHeader } from "./CharacterEditorSectionHeader";
+import type { SaveEnhancedOpeningAlternateInput } from "../lib/enhanced-opening-generation";
+import { CharacterEditorSectionHeader } from "./CharacterEditorSectionHeader";
 import { CharacterFieldGenerationButton } from "./CharacterFieldGenerationButton";
 import { EnhancedOpeningGenerator } from "./EnhancedOpeningGenerator";
-import type { SaveEnhancedOpeningAlternateInput } from "../lib/enhanced-opening-generation";
+
+interface CharacterDialogueTabProps {
+  formData: CharacterData;
+  characterComment: string;
+  updateField: <K extends keyof CharacterData>(key: K, value: CharacterData[K]) => void;
+  onSaveEnhancedOpeningAlternate: (input: SaveEnhancedOpeningAlternateInput) => Promise<void>;
+}
+
+type ExpandedDialogueTarget = "first_mes" | "mes_example" | { kind: "alternate"; index: number } | null;
 
 export function CharacterDialogueTab({
   formData,
   characterComment,
   updateField,
   onSaveEnhancedOpeningAlternate,
-}: {
-  formData: CharacterData;
-  characterComment: string;
-  updateField: <K extends keyof CharacterData>(key: K, value: CharacterData[K]) => void;
-  onSaveEnhancedOpeningAlternate: (input: SaveEnhancedOpeningAlternateInput) => Promise<void>;
-}) {
-  const [expandedField, setExpandedField] = useState<"first_mes" | "mes_example" | number | null>(null);
+}: CharacterDialogueTabProps) {
+  const [expanded, setExpanded] = useState<ExpandedDialogueTarget>(null);
 
-  const addGreeting = () => {
+  const handleAddGreeting = () => {
     updateField("alternate_greetings", [...formData.alternate_greetings, ""]);
   };
 
-  const updateGreeting = (i: number, value: string) => {
-    const copy = [...formData.alternate_greetings];
-    copy[i] = value;
-    updateField("alternate_greetings", copy);
-  };
-
-  const removeGreeting = (i: number) => {
+  const handleUpdateGreeting = (index: number, value: string) => {
     updateField(
       "alternate_greetings",
-      formData.alternate_greetings.filter((_, idx) => idx !== i),
+      formData.alternate_greetings.map((greeting, currentIndex) => (currentIndex === index ? value : greeting)),
     );
-    setExpandedField((current) => (typeof current === "number" && current >= i ? null : current));
   };
+
+  const handleDeleteGreeting = (index: number) => {
+    updateField(
+      "alternate_greetings",
+      formData.alternate_greetings.filter((_, currentIndex) => currentIndex !== index),
+    );
+    if (expanded && typeof expanded === "object" && expanded.index === index) {
+      setExpanded(null);
+    }
+  };
+
+  const expandedAlternateIndex = expanded && typeof expanded === "object" ? expanded.index : null;
+  const expandedAlternateValue =
+    expandedAlternateIndex !== null ? (formData.alternate_greetings[expandedAlternateIndex] ?? "") : "";
 
   return (
     <div className="space-y-6">
-      <SectionHeader
-        title="Dialogue & Greetings"
-        subtitle="First message, example dialogue, and alternate greetings."
+      <CharacterEditorSectionHeader
+        title="Dialogue"
+        subtitle="Opening messages and example exchanges that establish voice, pacing, and formatting."
       />
 
-      <label className="block space-y-1.5">
-        <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--muted-foreground)]">
-            First Message{" "}
-            <HelpTooltip text="The character's opening message when a new chat starts. Good first messages set the scene and establish the character's voice." />
-          </span>
-          <div className="flex items-center gap-1">
+      {/* First Message */}
+      <section className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <label htmlFor="character-first-mes" className="text-sm font-semibold text-[var(--foreground)]">
+              First Message
+            </label>
+            <p className="text-xs text-[var(--muted-foreground)]">
+              Sent as the character&apos;s opening turn when starting a new roleplay chat.
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
             <CharacterFieldGenerationButton
               field="first_mes"
               data={formData}
               comment={characterComment}
-              onApply={(value) => typeof value === "string" && updateField("first_mes", value)}
+              onApply={(value) => {
+                if (typeof value === "string") updateField("first_mes", value);
+              }}
             />
             <button
               type="button"
-              onClick={() => setExpandedField("first_mes")}
-              className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              onClick={() => setExpanded("first_mes")}
+              className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
               title="Expand editor"
+              aria-label="Expand first message editor"
             >
-              <Maximize2 size="0.875rem" />
+              <Maximize2 size="0.875rem" aria-hidden="true" />
             </button>
           </div>
         </div>
+
         <textarea
+          id="character-first-mes"
+          rows={8}
           value={formData.first_mes}
-          onChange={(e) => updateField("first_mes", e.target.value)}
-          rows={6}
-          className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-4 text-sm leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
-          placeholder="What does the character say when they first meet someone? Use *asterisks* for actions…"
+          onChange={(event) => updateField("first_mes", event.target.value)}
+          placeholder="Write the character's opening message…"
+          className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-4 text-sm leading-relaxed outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
         />
-      </label>
+        <p className="text-right text-[0.625rem] text-[var(--muted-foreground)]">
+          {formData.first_mes.length} characters
+        </p>
+      </section>
 
       <EnhancedOpeningGenerator
         data={formData}
@@ -85,112 +108,148 @@ export function CharacterDialogueTab({
         onSaveAlternate={onSaveEnhancedOpeningAlternate}
       />
 
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--muted-foreground)]">
-            Alternate Greetings ({formData.alternate_greetings.length})
-            <HelpTooltip text="Alternative first messages for variety. When starting a new chat, you can pick which greeting to use." />
-          </span>
+      {/* Alternate Greetings */}
+      <section className="space-y-3 border-t border-[var(--border)] pt-5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--foreground)]">Alternate Greetings</h3>
+            <p className="text-xs text-[var(--muted-foreground)]">
+              Extra opening messages you can swipe between at the start of a chat.
+            </p>
+          </div>
           <button
             type="button"
-            onClick={addGreeting}
-            className="rounded-xl bg-[var(--primary)]/15 px-3 py-1 text-xs font-medium text-[var(--primary)] transition-all hover:bg-[var(--primary)]/25"
+            onClick={handleAddGreeting}
+            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--primary)]/15 px-3 py-1.5 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/25"
           >
-            + Add
+            <Plus size="0.75rem" aria-hidden="true" />
+            <span>Add</span>
           </button>
         </div>
-        {formData.alternate_greetings.map((g, i) => (
-          <div key={i} className="relative">
-            <textarea
-              value={g}
-              onChange={(e) => updateGreeting(i, e.target.value)}
-              rows={3}
-              className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-3 pr-16 text-sm outline-none placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40"
-              placeholder={`Greeting #${i + 1}…`}
-            />
-            <div className="absolute right-2 top-2 flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => setExpandedField(i)}
-                className="rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
-                title="Expand editor"
-              >
-                <Maximize2 size="0.75rem" />
-              </button>
-              <button
-                type="button"
-                onClick={() => removeGreeting(i)}
-                className="rounded-lg p-1 text-[var(--muted-foreground)] transition-colors hover:text-[var(--destructive)]"
-              >
-                <Trash2 size="0.75rem" />
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
 
-      <label className="block space-y-1.5">
-        <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--muted-foreground)]">
-            Example Dialogue{" "}
-            <HelpTooltip text="Sample conversations showing how the character talks. Helps the AI learn the character's speaking style, vocabulary, and mannerisms." />
-          </span>
-          <div className="flex items-center gap-1">
+        {formData.alternate_greetings.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-5 text-center text-xs italic text-[var(--muted-foreground)]">
+            No alternate greetings yet. Click Add to write another opening scenario.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {formData.alternate_greetings.map((greeting, index) => (
+              <div key={index} className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--card)]/60 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--muted-foreground)]">
+                    Alternate Greeting #{index + 1}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setExpanded({ kind: "alternate", index })}
+                      className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                      title="Expand editor"
+                      aria-label={`Expand alternate greeting ${index + 1} editor`}
+                    >
+                      <Maximize2 size="0.8125rem" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteGreeting(index)}
+                      className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)]"
+                      title="Delete alternate greeting"
+                      aria-label={`Delete alternate greeting ${index + 1}`}
+                    >
+                      <Trash2 size="0.8125rem" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={5}
+                  value={greeting}
+                  onChange={(event) => handleUpdateGreeting(index, event.target.value)}
+                  placeholder={`Write alternate greeting #${index + 1}…`}
+                  aria-label={`Alternate greeting ${index + 1}`}
+                  className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm leading-relaxed outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Example Dialogue */}
+      <section className="space-y-2 border-t border-[var(--border)] pt-5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <label htmlFor="character-mes-example" className="text-sm font-semibold text-[var(--foreground)]">
+              Example Dialogue
+            </label>
+            <p className="text-xs text-[var(--muted-foreground)]">
+              Separate sample conversations with{" "}
+              <code className="rounded bg-[var(--secondary)] px-1">&lt;START&gt;</code> using{" "}
+              <code className="rounded bg-[var(--secondary)] px-1">{"{{user}}"}</code> and{" "}
+              <code className="rounded bg-[var(--secondary)] px-1">{"{{char}}"}</code>.
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
             <CharacterFieldGenerationButton
               field="mes_example"
               data={formData}
               comment={characterComment}
-              onApply={(value) => typeof value === "string" && updateField("mes_example", value)}
+              onApply={(value) => {
+                if (typeof value === "string") updateField("mes_example", value);
+              }}
             />
             <button
               type="button"
-              onClick={() => setExpandedField("mes_example")}
-              className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              onClick={() => setExpanded("mes_example")}
+              className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
               title="Expand editor"
+              aria-label="Expand example dialogue editor"
             >
-              <Maximize2 size="0.875rem" />
+              <Maximize2 size="0.875rem" aria-hidden="true" />
             </button>
           </div>
         </div>
-        <p className="text-[0.625rem] text-[var(--muted-foreground)]/70">
-          {"Use <START> to separate exchanges. Use {{user}} and {{char}} as placeholders."}
-        </p>
+
         <textarea
-          value={formData.mes_example}
-          onChange={(e) => updateField("mes_example", e.target.value)}
+          id="character-mes-example"
           rows={10}
-          className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-4 font-mono text-xs leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
-          placeholder={"<START>\n{{user}}: Hello!\n{{char}}: *waves excitedly* Hey there!"}
+          value={formData.mes_example}
+          onChange={(event) => updateField("mes_example", event.target.value)}
+          placeholder={"<START>\n{{user}}: How are you?\n{{char}}: *glances up* Still standing."}
+          className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-4 font-mono text-xs leading-relaxed outline-none transition-colors placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20"
         />
-      </label>
+        <p className="text-right text-[0.625rem] text-[var(--muted-foreground)]">
+          {formData.mes_example.length} characters
+        </p>
+      </section>
 
       <ExpandedTextarea
-        open={expandedField === "first_mes"}
-        onClose={() => setExpandedField(null)}
+        open={expanded === "first_mes"}
+        onClose={() => setExpanded(null)}
         title="First Message"
         value={formData.first_mes}
         onChange={(value) => updateField("first_mes", value)}
-        placeholder="What does the character say when they first meet someone? Use *asterisks* for actions…"
+        placeholder="Write the character's opening message…"
       />
+
       <ExpandedTextarea
-        open={expandedField === "mes_example"}
-        onClose={() => setExpandedField(null)}
+        open={expanded === "mes_example"}
+        onClose={() => setExpanded(null)}
         title="Example Dialogue"
         value={formData.mes_example}
         onChange={(value) => updateField("mes_example", value)}
-        placeholder={"<START>\n{{user}}: Hello!\n{{char}}: *waves excitedly* Hey there!"}
+        placeholder={"<START>\n{{user}}: How are you?\n{{char}}: *glances up* Still standing."}
       />
-      {formData.alternate_greetings.map((g, i) => (
+
+      {expandedAlternateIndex !== null && (
         <ExpandedTextarea
-          key={i}
-          open={expandedField === i}
-          onClose={() => setExpandedField(null)}
-          title={`Alternate Greeting #${i + 1}`}
-          value={g}
-          onChange={(value) => updateGreeting(i, value)}
-          placeholder={`Greeting #${i + 1}…`}
+          open
+          onClose={() => setExpanded(null)}
+          title={`Alternate Greeting #${expandedAlternateIndex + 1}`}
+          value={expandedAlternateValue}
+          onChange={(value) => handleUpdateGreeting(expandedAlternateIndex, value)}
+          placeholder={`Write alternate greeting #${expandedAlternateIndex + 1}…`}
         />
-      ))}
+      )}
     </div>
   );
 }

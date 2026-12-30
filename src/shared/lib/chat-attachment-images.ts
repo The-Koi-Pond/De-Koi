@@ -1,12 +1,4 @@
-const IMAGE_COMPRESSION_EDGE = 1536;
-const IMAGE_COMPRESSION_SOURCE_BYTES = 1.5 * 1024 * 1024;
-const IMAGE_COMPRESSION_TARGET_BYTES = 4 * 1024 * 1024;
-
-const COMPRESSION_ATTEMPTS = [
-  { edge: IMAGE_COMPRESSION_EDGE, quality: 0.82 },
-  { edge: 1280, quality: 0.76 },
-  { edge: 1024, quality: 0.68 },
-];
+import { blobToDataUrl } from "./url-blob";
 
 export interface PreparedImageAttachment {
   type: string;
@@ -15,114 +7,103 @@ export interface PreparedImageAttachment {
   resized: boolean;
 }
 
-function readBlobAsDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read image"));
-    reader.readAsDataURL(blob);
-  });
+const MAX_PASSTHROUGH_BYTES = Math.round(1.5 * 1024 * 1024);
+const MAX_PASSTHROUGH_EDGE = 1536;
+const MAX_COMPRESSED_BYTES = 4 * 1024 * 1024;
+
+const COMPRESSION_ATTEMPTS = [
+  { edge: 1536, quality: 0.82 },
+  { edge: 1280, quality: 0.76 },
+  { edge: 1024, quality: 0.68 },
+] as const;
+
+function replaceWithJpgExtension(displayName: string): string {
+  const trimmed = displayName.trim() || "image";
+  if (/\.[a-z0-9]+$/i.test(trimmed)) {
+    return trimmed.replace(/\.[a-z0-9]+$/i, ".jpg");
+  }
+  return `${trimmed}.jpg`;
 }
 
-function replaceExtension(name: string, extension: string): string {
-  const trimmed = name.trim() || `image.${extension}`;
-  return trimmed.includes(".") ? trimmed.replace(/\.[^.]+$/, `.${extension}`) : `${trimmed}.${extension}`;
-}
+async function encodeBitmapAsJpeg(bitmap: ImageBitmap, maxEdge: number, quality: number): Promise<Blob> {
+  const longestEdge = Math.max(bitmap.width, bitmap.height, 1);
+  const scale = Math.min(1, maxEdge / longestEdge);
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
 
-function fitWithinEdge(width: number, height: number, edge: number): { width: number; height: number } {
-  const longestEdge = Math.max(width, height);
-  if (longestEdge <= edge) return { width, height };
-  const scale = edge / longestEdge;
-  return {
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
-  };
-}
+  if (typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 2D context is unavailable");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    return new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) => {
+          if (result) {
+            resolve(result);
+          } else {
+            reject(new Error("Failed to encode image attachment"));
+          }
+        },
+        "image/jpeg",
+        quality,
+      );
+    });
+  }
 
-function createCanvasSurface(width: number, height: number): OffscreenCanvas | HTMLCanvasElement {
   if (typeof OffscreenCanvas !== "undefined") {
-    return new OffscreenCanvas(width, height);
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("OffscreenCanvas 2D context is unavailable");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    return canvas.convertToBlob({ type: "image/jpeg", quality });
   }
 
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  return canvas;
-}
-
-async function canvasToBlob(canvas: OffscreenCanvas | HTMLCanvasElement, type: string, quality: number): Promise<Blob> {
-  if ("convertToBlob" in canvas) {
-    return canvas.convertToBlob({ type, quality });
-  }
-
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (blob) {
-          resolve(blob);
-        } else {
-          reject(new Error("Failed to compress image attachment"));
-        }
-      },
-      type,
-      quality,
-    );
-  });
-}
-
-async function renderBitmapAsJpeg(bitmap: ImageBitmap, edge: number, quality: number): Promise<Blob> {
-  const size = fitWithinEdge(bitmap.width, bitmap.height, edge);
-  const canvas = createCanvasSurface(size.width, size.height);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("Failed to prepare image attachment");
-  }
-
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, size.width, size.height);
-  ctx.drawImage(bitmap, 0, 0, size.width, size.height);
-  return canvasToBlob(canvas, "image/jpeg", quality);
+  throw new Error("Canvas API is unavailable");
 }
 
 export async function prepareImageAttachment(blob: Blob, displayName = "image"): Promise<PreparedImageAttachment> {
-  const originalType = blob.type.toLowerCase();
-  const shouldAlwaysConvert = originalType === "image/gif";
-  let bitmap: ImageBitmap | null = null;
+  const mimeType = blob.type || "image/png";
+  const bitmap = await createImageBitmap(blob);
 
   try {
-    bitmap = await createImageBitmap(blob);
-    const shouldCompress =
-      shouldAlwaysConvert ||
-      blob.size > IMAGE_COMPRESSION_SOURCE_BYTES ||
-      bitmap.width > IMAGE_COMPRESSION_EDGE ||
-      bitmap.height > IMAGE_COMPRESSION_EDGE;
+    const needsCompression =
+      mimeType.toLowerCase() === "image/gif" ||
+      blob.size > MAX_PASSTHROUGH_BYTES ||
+      bitmap.width > MAX_PASSTHROUGH_EDGE ||
+      bitmap.height > MAX_PASSTHROUGH_EDGE;
 
-    if (!shouldCompress) {
+    if (!needsCompression) {
+      const data = await blobToDataUrl(blob);
       return {
-        type: blob.type || "image/png",
-        data: await readBlobAsDataUrl(blob),
+        type: mimeType,
+        data,
         name: displayName,
         resized: false,
       };
     }
 
-    let compressed: Blob | null = null;
     for (const attempt of COMPRESSION_ATTEMPTS) {
-      compressed = await renderBitmapAsJpeg(bitmap, attempt.edge, attempt.quality);
-      if (compressed.size <= IMAGE_COMPRESSION_TARGET_BYTES) break;
+      const compressed = await encodeBitmapAsJpeg(bitmap, attempt.edge, attempt.quality);
+      if (compressed.size <= MAX_COMPRESSED_BYTES) {
+        const data = await blobToDataUrl(compressed);
+        return {
+          type: "image/jpeg",
+          data,
+          name: replaceWithJpgExtension(displayName),
+          resized: true,
+        };
+      }
     }
 
-    if (!compressed || compressed.size > IMAGE_COMPRESSION_TARGET_BYTES) {
-      throw new Error("Image attachment remains too large after compression");
-    }
-
-    return {
-      type: "image/jpeg",
-      data: await readBlobAsDataUrl(compressed),
-      name: replaceExtension(displayName, "jpg"),
-      resized: true,
-    };
+    throw new Error("Image attachment remains too large after compression");
   } finally {
-    bitmap?.close();
+    bitmap.close();
   }
 }

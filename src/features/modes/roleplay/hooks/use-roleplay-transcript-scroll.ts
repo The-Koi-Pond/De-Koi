@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
-import { useChatStore } from "../../../../shared/stores/chat.store";
 import { CHAT_SCROLL_TO_BOTTOM_EVENT, type ChatScrollToBottomDetail } from "../../../../shared/lib/chat-scroll-events";
+import { useChatStore } from "../../../../shared/stores/chat.store";
 import {
   preserveTranscriptScrollAfterPrepend,
   readTranscriptScrollMetrics,
@@ -10,10 +10,12 @@ import {
   scheduleTranscriptScrollWrite,
   scrollTranscriptToBottom,
   shouldFollowTranscriptBottom,
-} from "../../shared/chat-ui";
-import type { MessageWithSwipes } from "../../shared/chat-ui/types";
+  type MessageWithSwipes,
+} from "../../shared/chat-ui/index";
 
-type UseRoleplayTranscriptScrollOptions = {
+const FORCED_BOTTOM_WINDOW_MS = 5_000;
+
+interface UseRoleplayTranscriptScrollOptions {
   activeChatId: string;
   messages: MessageWithSwipes[] | undefined;
   pageCount: number;
@@ -24,7 +26,14 @@ type UseRoleplayTranscriptScrollOptions = {
   totalMessageCount: number;
   messageOffset: number;
   messageIdByOrderIndex: Map<number, string>;
-};
+}
+
+function escapeAttributeSelectorValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
 
 export function useRoleplayTranscriptScroll({
   activeChatId,
@@ -38,8 +47,14 @@ export function useRoleplayTranscriptScroll({
   messageOffset,
   messageIdByOrderIndex,
 }: UseRoleplayTranscriptScrollOptions) {
-  const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const streamBuffer = useChatStore((state) => state.streamBuffers.get(activeChatId) ?? state.streamBuffer);
+  const thinkingBuffer = useChatStore((state) => state.thinkingBuffers.get(activeChatId) ?? state.thinkingBuffer);
+  const gotoRequest = useChatStore((state) => state.gotoRequest);
+  const clearGotoRequest = useChatStore((state) => state.clearGotoRequest);
+
   const prevScrollHeightRef = useRef(0);
   const isLoadingMoreRef = useRef(false);
   const isNearBottomRef = useRef(true);
@@ -48,161 +63,162 @@ export function useRoleplayTranscriptScroll({
   const userScrolledAtRef = useRef(0);
   const forcedBottomScrollRef = useRef<{ requestedAt: number; behavior: ScrollBehavior } | null>(null);
   const openedAtBottomChatIdRef = useRef<string | null>(null);
-  const followedTailMessageIdRef = useRef<string | undefined>(undefined);
-  const streamBuffer = useChatStore((state) => state.streamBuffers.get(activeChatId) ?? state.streamBuffer);
-  const thinkingBuffer = useChatStore((state) => state.thinkingBuffers.get(activeChatId) ?? state.thinkingBuffer);
+  const followedTailMessageIdRef = useRef<string | null>(null);
+
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+
+  const scrollToMessagesBottom = useCallback((behavior: ScrollBehavior = "auto"): boolean => {
+    const element = scrollRef.current;
+    if (!element) return false;
+    if (behavior === "smooth") {
+      element.scrollTo({ top: element.scrollHeight, behavior });
+      lastScrollTopRef.current = element.scrollTop;
+    } else {
+      lastScrollTopRef.current = scrollTranscriptToBottom(element);
+    }
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!isStreaming) {
+      userScrolledAwayRef.current = false;
+    }
+  }, [isStreaming]);
 
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
-    const onScroll = () => {
+
+    const handleScroll = () => {
       const metrics = readTranscriptScrollMetrics(element);
-      const scrollState = resolveTranscriptScrollState({
+      const next = resolveTranscriptScrollState({
         metrics,
         lastScrollTop: lastScrollTopRef.current,
         wasUserScrolledAway: userScrolledAwayRef.current,
         userScrolledAt: userScrolledAtRef.current,
-        isStreaming,
+        isStreaming: isStreamingRef.current,
       });
-
-      lastScrollTopRef.current = scrollState.lastScrollTop;
-      isNearBottomRef.current = scrollState.isNearBottom;
-      userScrolledAwayRef.current = scrollState.userScrolledAway;
-      userScrolledAtRef.current = scrollState.userScrolledAt;
+      isNearBottomRef.current = next.isNearBottom;
+      userScrolledAwayRef.current = next.userScrolledAway;
+      userScrolledAtRef.current = next.userScrolledAt;
+      lastScrollTopRef.current = next.lastScrollTop;
     };
 
-    const onUserScroll = () => {
-      if (isStreaming) {
-        userScrolledAwayRef.current = true;
-        userScrolledAtRef.current = Date.now();
-      }
+    const handleUserGesture = () => {
+      if (!isStreamingRef.current) return;
+      userScrolledAwayRef.current = true;
+      userScrolledAtRef.current = Date.now();
     };
 
-    element.addEventListener("scroll", onScroll, { passive: true });
-    element.addEventListener("wheel", onUserScroll, { passive: true });
-    element.addEventListener("touchmove", onUserScroll, { passive: true });
+    element.addEventListener("scroll", handleScroll, { passive: true });
+    element.addEventListener("wheel", handleUserGesture, { passive: true });
+    element.addEventListener("touchmove", handleUserGesture, { passive: true });
+
     return () => {
-      element.removeEventListener("scroll", onScroll);
-      element.removeEventListener("wheel", onUserScroll);
-      element.removeEventListener("touchmove", onUserScroll);
+      element.removeEventListener("scroll", handleScroll);
+      element.removeEventListener("wheel", handleUserGesture);
+      element.removeEventListener("touchmove", handleUserGesture);
     };
-  }, [isStreaming]);
+  }, [activeChatId]);
 
   useEffect(() => {
-    if (!isStreaming) userScrolledAwayRef.current = false;
-  }, [isStreaming]);
+    let cancelLock: (() => void) | null = null;
 
-  const scrollToMessagesBottom = useCallback((behavior: ScrollBehavior = "auto") => {
-    const element = scrollRef.current;
-    if (!element) return;
-    if (behavior === "smooth") {
-      element.scrollTo({ top: element.scrollHeight, behavior });
-      lastScrollTopRef.current = element.scrollTop;
-      return;
-    }
-    lastScrollTopRef.current = scrollTranscriptToBottom(element);
-  }, []);
+    const handleScrollToBottom = (event: Event) => {
+      const detail = (event as CustomEvent<ChatScrollToBottomDetail | undefined>).detail;
+      if (!detail || detail.chatId !== activeChatId) return;
 
-  const scheduleScrollToMessagesBottom = useCallback(
-    (behavior: ScrollBehavior = "auto") => {
-      return scheduleTranscriptBottomLock(() => {
-        if (userScrolledAwayRef.current) return false;
-        scrollToMessagesBottom(behavior);
-        return !userScrolledAwayRef.current;
-      });
-    },
-    [scrollToMessagesBottom],
-  );
-
-  useEffect(() => {
-    const handleScrollRequest = (event: Event) => {
-      const detail = (event as CustomEvent<ChatScrollToBottomDetail>).detail;
-      if (!detail?.chatId || detail.chatId !== activeChatId) return;
-      const behavior = detail.behavior ?? "auto";
+      const behavior: ScrollBehavior = detail.behavior ?? "auto";
       forcedBottomScrollRef.current = { requestedAt: Date.now(), behavior };
       userScrolledAwayRef.current = false;
       isNearBottomRef.current = true;
-      scheduleScrollToMessagesBottom(behavior);
+
+      cancelLock?.();
+      cancelLock = scheduleTranscriptBottomLock(() => scrollToMessagesBottom(behavior));
     };
 
-    window.addEventListener(CHAT_SCROLL_TO_BOTTOM_EVENT, handleScrollRequest);
-    return () => window.removeEventListener(CHAT_SCROLL_TO_BOTTOM_EVENT, handleScrollRequest);
-  }, [activeChatId, scheduleScrollToMessagesBottom]);
+    window.addEventListener(CHAT_SCROLL_TO_BOTTOM_EVENT, handleScrollToBottom);
+    return () => {
+      cancelLock?.();
+      window.removeEventListener(CHAT_SCROLL_TO_BOTTOM_EVENT, handleScrollToBottom);
+    };
+  }, [activeChatId, scrollToMessagesBottom]);
 
-  const newestMsgId = messages?.[messages.length - 1]?.id;
-  const newestMsgSwipeIndex = messages?.[messages.length - 1]?.activeSwipeIndex;
-  const newestMsgRole = messages?.[messages.length - 1]?.role;
-  const isOptimistic = newestMsgId?.startsWith("__optimistic_");
+  const newestMessage = messages && messages.length > 0 ? messages[messages.length - 1] : undefined;
+  const newestMsgId = newestMessage?.id ?? null;
+  const newestMsgRole = newestMessage?.role ?? null;
+
   useLayoutEffect(() => {
-    if (openedAtBottomChatIdRef.current === activeChatId || !messages?.length || isLoadingMoreRef.current) return;
-    const element = scrollRef.current;
-    if (!element) return;
-    return scheduleTranscriptScrollWrite(() => {
-      const currentElement = scrollRef.current;
-      if (!currentElement || currentElement !== element || isLoadingMoreRef.current) return;
-      lastScrollTopRef.current = scrollTranscriptToBottom(currentElement);
-      isNearBottomRef.current = true;
-      userScrolledAwayRef.current = false;
-      openedAtBottomChatIdRef.current = activeChatId;
-      followedTailMessageIdRef.current = newestMsgId;
-    });
-  }, [activeChatId, messages?.length, newestMsgId]);
+    if (
+      openedAtBottomChatIdRef.current !== activeChatId &&
+      messages?.length &&
+      !isLoadingMoreRef.current &&
+      scrollRef.current
+    ) {
+      return scheduleTranscriptScrollWrite(() => {
+        if (!scrollRef.current) return;
+        scrollToMessagesBottom("auto");
+        isNearBottomRef.current = true;
+        userScrolledAwayRef.current = false;
+        openedAtBottomChatIdRef.current = activeChatId;
+        followedTailMessageIdRef.current = newestMsgId;
+      });
+    }
+  }, [activeChatId, messages?.length, newestMsgId, scrollToMessagesBottom]);
 
   useLayoutEffect(() => {
     if (isLoadingMoreRef.current) return;
+
     const forcedBottomScroll = forcedBottomScrollRef.current;
-    const hasFreshForcedBottomScroll = !!forcedBottomScroll && Date.now() - forcedBottomScroll.requestedAt < 5000;
+    const hasFreshForcedBottomScroll =
+      forcedBottomScroll !== null && Date.now() - forcedBottomScroll.requestedAt < FORCED_BOTTOM_WINDOW_MS;
     if (forcedBottomScroll && !hasFreshForcedBottomScroll) {
       forcedBottomScrollRef.current = null;
     }
+
+    const tailMessageChanged = Boolean(newestMsgId && followedTailMessageIdRef.current !== newestMsgId);
     const shouldFollowBottom = shouldFollowTranscriptBottom({
       hasFreshForcedBottomScroll,
       isNearBottom: isNearBottomRef.current,
-      isOptimisticTail: !!isOptimistic,
+      isOptimisticTail: Boolean(newestMsgId?.startsWith("__optimistic_")),
       isStreamingWithUserTail: isStreaming && newestMsgRole === "user",
-      tailMessageChanged: !!newestMsgId && followedTailMessageIdRef.current !== newestMsgId,
+      tailMessageChanged,
       userScrolledAway: userScrolledAwayRef.current,
     });
+
     followedTailMessageIdRef.current = newestMsgId;
-    if (shouldFollowBottom) {
-      const behavior = forcedBottomScroll?.behavior ?? "auto";
-      forcedBottomScrollRef.current = null;
-      const element = scrollRef.current;
-      if (!element) return;
+
+    if (!shouldFollowBottom) return;
+
+    const behavior: ScrollBehavior =
+      hasFreshForcedBottomScroll && forcedBottomScroll ? forcedBottomScroll.behavior : "auto";
+    forcedBottomScrollRef.current = null;
+    scrollToMessagesBottom(behavior);
+    isNearBottomRef.current = true;
+    userScrolledAwayRef.current = false;
+
+    const frame = window.requestAnimationFrame(() => {
+      if (isLoadingMoreRef.current || userScrolledAwayRef.current) return;
       scrollToMessagesBottom(behavior);
-      isNearBottomRef.current = true;
-      userScrolledAwayRef.current = false;
-      const frame = requestAnimationFrame(() => {
-        const currentElement = scrollRef.current;
-        if (!currentElement || currentElement !== element || isLoadingMoreRef.current || userScrolledAwayRef.current) {
-          return;
-        }
-        lastScrollTopRef.current = scrollTranscriptToBottom(currentElement);
-        isNearBottomRef.current = true;
-      });
-      return () => cancelAnimationFrame(frame);
-    }
-  }, [
-    newestMsgId,
-    newestMsgSwipeIndex,
-    streamBuffer,
-    thinkingBuffer,
-    isStreaming,
-    isOptimistic,
-    newestMsgRole,
-    scrollToMessagesBottom,
-  ]);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+    };
+  }, [activeChatId, isStreaming, newestMsgId, newestMsgRole, scrollToMessagesBottom, streamBuffer, thinkingBuffer]);
 
   useLayoutEffect(() => {
-    if (isLoadingMoreRef.current && scrollRef.current && !isFetchingNextPage) {
-      return scheduleTranscriptScrollWrite(() => {
-        const element = scrollRef.current;
-        if (!element || !isLoadingMoreRef.current) return;
-        preserveTranscriptScrollAfterPrepend(element, prevScrollHeightRef.current);
-        isLoadingMoreRef.current = false;
-      });
-    }
-  }, [pageCount, isFetchingNextPage]);
+    if (!isLoadingMoreRef.current || !scrollRef.current || isFetchingNextPage) return;
+
+    const element = scrollRef.current;
+    const prevScrollHeight = prevScrollHeightRef.current;
+    isLoadingMoreRef.current = false;
+
+    return scheduleTranscriptScrollWrite(() => {
+      preserveTranscriptScrollAfterPrepend(element, prevScrollHeight);
+      lastScrollTopRef.current = element.scrollTop;
+    });
+  }, [isFetchingNextPage, messages?.length, pageCount]);
 
   const handleLoadMore = useCallback(() => {
     if (!scrollRef.current || !hasNextPage || isFetchingNextPage) return;
@@ -211,17 +227,15 @@ export function useRoleplayTranscriptScroll({
     fetchNextPage();
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
-  const gotoRequest = useChatStore((state) => state.gotoRequest);
   useEffect(() => {
-    if (!gotoRequest || gotoRequest.chatId !== activeChatId) return;
-    if (!messages) return;
+    if (!gotoRequest || gotoRequest.chatId !== activeChatId || messages === undefined) return;
 
     const targetNumber = gotoRequest.messageNumber;
     if (totalMessageCount > 0 && targetNumber > totalMessageCount) {
       toast.error(
         `Message #${targetNumber} doesn't exist. This chat has ${totalMessageCount} messages, so pick a number from 1 to ${totalMessageCount}.`,
       );
-      useChatStore.getState().clearGotoRequest();
+      clearGotoRequest();
       return;
     }
 
@@ -229,40 +243,50 @@ export function useRoleplayTranscriptScroll({
     if (targetIndex >= messageOffset) {
       const targetId = messageIdByOrderIndex.get(targetIndex);
       if (!targetId) {
-        useChatStore.getState().clearGotoRequest();
+        clearGotoRequest();
         return;
       }
-      const raf = requestAnimationFrame(() => {
-        const element = document.querySelector(`[data-message-id="${CSS.escape(targetId)}"]`);
-        if (element instanceof HTMLElement) {
-          element.scrollIntoView({ behavior: "smooth", block: "center" });
-          userScrolledAwayRef.current = true;
-        }
-        useChatStore.getState().clearGotoRequest();
+
+      const frame = window.requestAnimationFrame(() => {
+        const escapedId = escapeAttributeSelectorValue(targetId);
+        const targetElement = document.querySelector<HTMLElement>(`[data-message-id="${escapedId}"]`);
+        targetElement?.scrollIntoView({ behavior: "smooth", block: "center" });
+        userScrolledAwayRef.current = true;
+        clearGotoRequest();
       });
-      return () => cancelAnimationFrame(raf);
+      return () => {
+        window.cancelAnimationFrame(frame);
+      };
     }
 
     if (hasNextPage && !isFetchingNextPage) {
       if (scrollRef.current) {
         prevScrollHeightRef.current = readTranscriptScrollMetrics(scrollRef.current).scrollHeight;
-        isLoadingMoreRef.current = true;
       }
+      isLoadingMoreRef.current = true;
       fetchNextPage();
-    } else if (!hasNextPage) {
-      useChatStore.getState().clearGotoRequest();
+      return;
+    }
+
+    if (!hasNextPage) {
+      clearGotoRequest();
     }
   }, [
-    gotoRequest,
     activeChatId,
-    messages,
-    messageOffset,
-    messageIdByOrderIndex,
-    totalMessageCount,
+    clearGotoRequest,
+    fetchNextPage,
+    gotoRequest,
     hasNextPage,
     isFetchingNextPage,
-    fetchNextPage,
+    messageIdByOrderIndex,
+    messageOffset,
+    messages,
+    totalMessageCount,
   ]);
 
-  return { scrollRef, messagesEndRef, handleLoadMore };
+  return {
+    scrollRef,
+    messagesEndRef,
+    handleLoadMore,
+  };
 }

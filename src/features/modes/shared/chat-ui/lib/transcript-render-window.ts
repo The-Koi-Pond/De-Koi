@@ -1,5 +1,6 @@
-const MAX_MOUNTED_TRANSCRIPT_MESSAGES = 160;
 export const TRANSCRIPT_RENDER_WINDOW_STEP = 80;
+
+const DEFAULT_MAX_MOUNTED_MESSAGES = 160;
 
 export type TranscriptRenderWindow<T> = {
   messages: T[] | undefined;
@@ -8,13 +9,14 @@ export type TranscriptRenderWindow<T> = {
   latestStartIndex: number;
   hiddenBeforeCount: number;
   hiddenAfterCount: number;
-  totalLoadedCount: number;
-  isWindowed: boolean;
 };
 
 export function getTranscriptRenderWindow<T>(
-  messages: readonly T[] | undefined,
-  options: { maxMountedMessages?: number; startIndex?: number | null } = {},
+  messages: T[] | undefined,
+  options?: {
+    startIndex?: number | null;
+    maxMountedMessages?: number;
+  },
 ): TranscriptRenderWindow<T> {
   if (!messages) {
     return {
@@ -24,28 +26,26 @@ export function getTranscriptRenderWindow<T>(
       latestStartIndex: 0,
       hiddenBeforeCount: 0,
       hiddenAfterCount: 0,
-      totalLoadedCount: 0,
-      isWindowed: false,
     };
   }
 
-  const maxMountedMessages = options.maxMountedMessages ?? MAX_MOUNTED_TRANSCRIPT_MESSAGES;
-  const safeMax = Number.isFinite(maxMountedMessages) && maxMountedMessages > 0 ? Math.floor(maxMountedMessages) : 1;
-  const latestStartIndex = Math.max(0, messages.length - safeMax);
-  const requestedStartIndex =
-    typeof options.startIndex === "number" && Number.isFinite(options.startIndex)
-      ? Math.floor(options.startIndex)
+  const maxMounted = Math.max(1, Math.floor(options?.maxMountedMessages ?? DEFAULT_MAX_MOUNTED_MESSAGES));
+  const total = messages.length;
+  const latestStartIndex = Math.max(0, total - maxMounted);
+  const requestedStart = options?.startIndex;
+  const startIndex =
+    typeof requestedStart === "number" && Number.isFinite(requestedStart)
+      ? Math.max(0, Math.min(latestStartIndex, Math.floor(requestedStart)))
       : latestStartIndex;
-  const startIndex = Math.max(0, Math.min(latestStartIndex, requestedStartIndex));
-  const endIndex = Math.min(messages.length, startIndex + safeMax);
+  const endIndex = Math.min(total, startIndex + maxMounted);
+  const visible = startIndex === 0 && endIndex === total ? messages : messages.slice(startIndex, endIndex);
+
   return {
-    messages: messages.slice(startIndex, endIndex),
+    messages: visible,
     startIndex,
     endIndex,
     latestStartIndex,
     hiddenBeforeCount: startIndex,
-    hiddenAfterCount: Math.max(0, messages.length - endIndex),
-    totalLoadedCount: messages.length,
-    isWindowed: messages.length > safeMax,
+    hiddenAfterCount: Math.max(0, total - endIndex),
   };
 }

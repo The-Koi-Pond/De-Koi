@@ -12,7 +12,11 @@ export type RoleplayVisibleTrackerState = WorldState;
 
 export const roleplayTrackerApi = {
   clearManualState(chatId: string, patch: WorldStatePatch): Promise<RoleplayVisibleTrackerState> {
-    return worldStateApi.patch(chatId, { ...patch, manual: true, clearOverrides: true });
+    return worldStateApi.patch(chatId, {
+      ...patch,
+      manual: true,
+      clearOverrides: true,
+    });
   },
 
   latest(chatId: string): Promise<RoleplayTrackerSnapshot | null> {

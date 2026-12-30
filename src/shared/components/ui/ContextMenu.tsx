@@ -1,10 +1,8 @@
-// ──────────────────────────────────────────────
-// ContextMenu — small portal-rendered right-click menu
-// ──────────────────────────────────────────────
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { cn } from "../../lib/utils";
+
 import { useEscapeOverlay } from "../../hooks/use-escape-overlay";
+import { cn } from "../../lib/utils";
 
 export interface ContextMenuItem {
   label: string;
@@ -15,115 +13,142 @@ export interface ContextMenuItem {
 }
 
 interface ContextMenuProps {
-  /** Page-relative coordinates (e.clientX / e.clientY) where the menu should anchor. */
   x: number;
   y: number;
   items: ContextMenuItem[];
   onClose: () => void;
 }
 
-function enabledItems(menu: HTMLElement | null): HTMLButtonElement[] {
-  return menu ? Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')) : [];
+const VIEWPORT_INSET = 4;
+
+function getEnabledMenuItems(menu: HTMLElement | null): HTMLButtonElement[] {
+  if (!menu) return [];
+  return Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
 }
 
-/**
- * Right-click menu anchored at (x, y). Auto-flips when it would clip the viewport. Takes focus while open:
- * arrow keys, Home and End move between items; Escape, Tab, a pick or a click outside close it.
- */
 export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState({ left: x, top: y });
+  const menuRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  // Flip / clamp the menu so it always stays inside the viewport.
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    let left = x;
-    let top = y;
-    if (left + rect.width > window.innerWidth - 4) left = window.innerWidth - rect.width - 4;
-    if (top + rect.height > window.innerHeight - 4) top = window.innerHeight - rect.height - 4;
-    if (left < 4) left = 4;
-    if (top < 4) top = 4;
-    setPos({ left, top });
-  }, [x, y]);
+  const [position, setPosition] = useState(() => ({
+    left: Math.max(VIEWPORT_INSET, x),
+    top: Math.max(VIEWPORT_INSET, y),
+  }));
 
-  useEscapeOverlay(() => {
-    onClose();
+  const handleEscape = useCallback(() => {
+    onCloseRef.current();
     return true;
-  });
+  }, []);
 
-  // Keyboard access: focus the first item on open, and hand focus back to where it was on close
-  // (unless something else has taken it by then).
+  useEscapeOverlay(handleEscape);
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const rect = menu.getBoundingClientRect();
+    const maxLeft = Math.max(VIEWPORT_INSET, window.innerWidth - rect.width - VIEWPORT_INSET);
+    const maxTop = Math.max(VIEWPORT_INSET, window.innerHeight - rect.height - VIEWPORT_INSET);
+    const left = Math.min(Math.max(VIEWPORT_INSET, x), maxLeft);
+    const top = Math.min(Math.max(VIEWPORT_INSET, y), maxTop);
+    setPosition({ left, top });
+  }, [x, y, items.length]);
+
   useEffect(() => {
-    const menu = ref.current;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    enabledItems(menu)[0]?.focus({ preventScroll: true });
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const menu = menuRef.current;
+    const enabled = getEnabledMenuItems(menu);
+    enabled[0]?.focus({ preventScroll: true });
+
     return () => {
       const active = document.activeElement;
-      const focusMovedElsewhere = active && active !== document.body && !menu?.contains(active);
-      if (previous?.isConnected && !focusMovedElsewhere) previous.focus({ preventScroll: true });
+      const focusMovedElsewhere = Boolean(active && active !== document.body && !menu?.contains(active));
+      if (!focusMovedElsewhere && previousFocus?.isConnected) {
+        previousFocus.focus();
+      }
     };
   }, []);
 
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+  useEffect(() => {
+    let installed = false;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        onCloseRef.current();
+      }
+    };
+    const handleDismiss = () => {
+      onCloseRef.current();
+    };
+
+    const rafId = requestAnimationFrame(() => {
+      installed = true;
+      document.addEventListener("mousedown", handleMouseDown);
+      window.addEventListener("scroll", handleDismiss, true);
+      window.addEventListener("resize", handleDismiss);
+    });
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (installed) {
+        document.removeEventListener("mousedown", handleMouseDown);
+        window.removeEventListener("scroll", handleDismiss, true);
+        window.removeEventListener("resize", handleDismiss);
+      }
+    };
+  }, []);
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Tab") {
-      // Let Tab move on from the element that opened the menu.
-      onClose();
+      onCloseRef.current();
       return;
     }
+
     if (event.key === "Escape") {
-      // Handled here so the keypress doesn't also reach the parents' handlers through the portal.
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      onCloseRef.current();
       return;
     }
-    const items = enabledItems(ref.current);
-    if (items.length === 0) return;
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    let next: number;
-    if (event.key === "ArrowDown") next = current < 0 ? 0 : (current + 1) % items.length;
-    else if (event.key === "ArrowUp") next = current <= 0 ? items.length - 1 : current - 1;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = items.length - 1;
-    else return;
-    event.preventDefault();
-    event.stopPropagation();
-    items[next].focus({ preventScroll: true });
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+      const enabled = getEnabledMenuItems(menuRef.current);
+      if (enabled.length === 0) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      const currentIndex = enabled.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIndex = 0;
+      if (event.key === "Home") {
+        nextIndex = 0;
+      } else if (event.key === "End") {
+        nextIndex = enabled.length - 1;
+      } else if (event.key === "ArrowDown") {
+        nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % enabled.length;
+      } else {
+        nextIndex = currentIndex < 0 ? enabled.length - 1 : (currentIndex - 1 + enabled.length) % enabled.length;
+      }
+
+      enabled[nextIndex]?.focus({ preventScroll: true });
+    }
   };
-
-  // Close on outside click, scroll, or window resize.
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-
-    const raf = requestAnimationFrame(() => {
-      document.addEventListener("mousedown", onDown);
-      window.addEventListener("scroll", onClose, true);
-      window.addEventListener("resize", onClose);
-    });
-    return () => {
-      cancelAnimationFrame(raf);
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("scroll", onClose, true);
-      window.removeEventListener("resize", onClose);
-    };
-  }, [onClose]);
 
   return createPortal(
     <div
-      ref={ref}
+      ref={menuRef}
       role="menu"
-      style={{ position: "fixed", left: pos.left, top: pos.top, zIndex: 9999 }}
-      className="min-w-[12rem] rounded-lg border border-[var(--border)] bg-[var(--card)] py-1 shadow-xl animate-fade-in-up"
-      onContextMenu={(e) => e.preventDefault()}
       onKeyDown={handleKeyDown}
+      style={{
+        position: "fixed",
+        left: position.left,
+        top: position.top,
+        zIndex: 9999,
+      }}
+      className="min-w-[10rem] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--popover)] p-1 text-xs text-[var(--popover-foreground)] shadow-xl backdrop-blur-md"
     >
-      {items.map((item, i) => (
+      {items.map((item, index) => (
         <button
-          key={`${item.label}-${i}`}
+          key={`${item.label}-${index}`}
           type="button"
           role="menuitem"
           disabled={item.disabled}
@@ -133,16 +158,14 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
             onClose();
           }}
           className={cn(
-            "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors",
-            item.disabled
-              ? "cursor-not-allowed text-[var(--muted-foreground)] opacity-50"
-              : item.destructive
-                ? "text-[var(--destructive)] hover:bg-[var(--destructive)]/10"
-                : "text-[var(--foreground)] hover:bg-[var(--accent)]",
+            "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors focus:outline-none focus-visible:bg-[var(--accent)] disabled:pointer-events-none disabled:opacity-45",
+            item.destructive
+              ? "text-[var(--destructive)] hover:bg-[var(--destructive)]/12 focus-visible:bg-[var(--destructive)]/12"
+              : "text-[var(--popover-foreground)] hover:bg-[var(--accent)]",
           )}
         >
-          {item.icon && <span className="shrink-0 text-[var(--muted-foreground)]">{item.icon}</span>}
-          <span className="flex-1 truncate">{item.label}</span>
+          {item.icon && <span className="shrink-0">{item.icon}</span>}
+          <span className="truncate">{item.label}</span>
         </button>
       ))}
     </div>,

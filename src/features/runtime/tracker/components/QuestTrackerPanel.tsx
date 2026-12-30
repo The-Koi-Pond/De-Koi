@@ -6,45 +6,46 @@ import { QuestBoard } from "./quest-tracker/QuestBoard";
 
 export function QuestTrackerPanel({
   quests,
-  action,
-  onAddQuest,
+  sizeProfile,
   onUpdateQuest,
   onRemoveQuest,
-  deleteMode,
-  addMode,
-  trackerPanelSizeProfile,
+  onAddQuest,
+  addMode = false,
+  deleteMode = false,
+  action,
   collapsed = false,
   onToggleCollapsed,
 }: {
   quests: QuestProgress[];
+  sizeProfile: TrackerPanelSizeProfile;
+  onUpdateQuest?: (questEntryId: string, quest: QuestProgress) => void;
+  onRemoveQuest?: (questEntryId: string) => void;
+  onAddQuest?: () => void;
+  addMode?: boolean;
+  deleteMode?: boolean;
   action?: ReactNode;
-  onAddQuest: () => void;
-  onUpdateQuest: (questEntryId: string, quest: QuestProgress) => void;
-  onRemoveQuest: (questEntryId: string) => void;
-  deleteMode: boolean;
-  addMode: boolean;
-  trackerPanelSizeProfile: TrackerPanelSizeProfile;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
 }) {
   return (
-    <section className="relative z-10 overflow-hidden border-b border-[var(--border)] bg-[color-mix(in_srgb,var(--card)_6%,transparent)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--foreground)_4%,transparent)]">
+    <div className="relative overflow-hidden border-b border-[var(--border)]">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 opacity-[0.12] [background-image:radial-gradient(circle,color-mix(in_srgb,var(--foreground)_38%,transparent)_0.75px,transparent_1px)] [background-size:8px_8px]"
+      />
       <TrackerReadabilityVeil />
-      {!collapsed && (
-        <div className="pointer-events-none absolute inset-x-1 bottom-1 top-6 z-0 opacity-[0.1] [background-image:radial-gradient(circle,color-mix(in_srgb,var(--foreground)_42%,transparent)_1px,transparent_1.25px)] [background-size:5px_5px]" />
-      )}
       <QuestBoard
         quests={quests}
-        action={action}
-        onAddQuest={onAddQuest}
+        sizeProfile={sizeProfile}
         onUpdateQuest={onUpdateQuest}
         onRemoveQuest={onRemoveQuest}
-        deleteMode={deleteMode}
+        onAddQuest={onAddQuest}
         addMode={addMode}
-        trackerPanelSizeProfile={trackerPanelSizeProfile}
+        deleteMode={deleteMode}
+        action={action}
         collapsed={collapsed}
         onToggleCollapsed={onToggleCollapsed}
       />
-    </section>
+    </div>
   );
 }

@@ -1,11 +1,9 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useCharacter, useCharacterLibrarySummaries, type CharacterLibrarySummary } from "../hooks/use-characters";
-import {
-  characterHasAnyExcludedTag,
-  characterMatchesScopedSearchTerms,
-  parseCharacterSearchQuery,
-} from "../lib/character-search";
+
+import { isRecord } from "../../../../engine/shared/value-readers";
+import { useUIStore } from "../../../../shared/stores/ui.store";
+import { useCharacter, useCharacterLibrarySummaries } from "../hooks/use-characters";
 import {
   getText,
   gridColumnCount,
@@ -17,120 +15,121 @@ import {
   type ParsedCharacterRow,
   type SortOption,
 } from "../lib/character-library-model";
-import { useUIStore } from "../../../../shared/stores/ui.store";
+import {
+  characterHasAnyExcludedTag,
+  characterMatchesScopedSearchTerms,
+  parseCharacterSearchQuery,
+} from "../lib/character-search";
 import { CharacterLibraryCard } from "./CharacterLibraryCard";
 import { CharacterLibraryDetailCard } from "./CharacterLibraryDetailCard";
 import { CharacterLibraryEmptyState } from "./CharacterLibraryEmptyState";
 import { CharacterLibraryToolbar } from "./CharacterLibraryToolbar";
 
-function useDebouncedValue(value: string, delayMs: number): string {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    if (value === "") {
-      setDebounced("");
-      return;
-    }
-    const handle = window.setTimeout(() => setDebounced(value), delayMs);
-    return () => window.clearTimeout(handle);
-  }, [delayMs, value]);
-  return debounced;
-}
+const SEARCH_DEBOUNCE_MS = 180;
 
 function useElementWidth(ref: RefObject<HTMLElement | null>): number {
   const [width, setWidth] = useState(0);
+
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    let frame: number | null = null;
-    const setMeasuredWidth = (nextWidth: number) => {
-      const roundedWidth = Math.round(nextWidth);
-      setWidth((current) => (current === roundedWidth ? current : roundedWidth));
-    };
-    const scheduleWidth = (nextWidth: number) => {
-      if (frame != null) window.cancelAnimationFrame(frame);
-      frame = window.requestAnimationFrame(() => {
-        frame = null;
-        setMeasuredWidth(nextWidth);
-      });
-    };
 
-    scheduleWidth(element.clientWidth);
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      const borderBox = entry?.borderBoxSize?.[0];
-      scheduleWidth(borderBox?.inlineSize ?? entry?.contentRect.width ?? element.clientWidth);
-    });
-    observer.observe(element);
-    return () => {
-      observer.disconnect();
-      if (frame != null) window.cancelAnimationFrame(frame);
+    const update = () => {
+      setWidth(element.getBoundingClientRect().width);
     };
+    update();
+
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
   }, [ref]);
+
   return width;
 }
 
-function characterSummaryToRow(character: CharacterLibrarySummary): CharacterRow {
-  const data = character.data ?? {};
-  return {
-    id: character.id,
-    data: {
-      name: getText(data.name) || undefined,
-      description: getText(data.description) || undefined,
-      personality: getText(data.personality) || undefined,
-      creator: getText(data.creator) || undefined,
-      character_version: getText(data.character_version) || undefined,
-      tags: Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : undefined,
-      extensions:
-        data.extensions && typeof data.extensions === "object" && !Array.isArray(data.extensions)
-          ? data.extensions
-          : undefined,
-    },
-    comment: character.comment,
-    avatarPath: character.avatarPath,
-    avatarFilePath: character.avatarFilePath,
-    avatarFilename: character.avatarFilename,
-    createdAt: character.createdAt,
-    updatedAt: character.updatedAt,
-  };
+function sortLibraryCharacters(characters: readonly ParsedCharacterRow[], sort: SortOption): ParsedCharacterRow[] {
+  const list = [...characters];
+  return list.sort((left, right) => {
+    const leftName = getText(left.parsed.name);
+    const rightName = getText(right.parsed.name);
+
+    switch (sort) {
+      case "name-asc":
+        return leftName.localeCompare(rightName);
+      case "name-desc":
+        return rightName.localeCompare(leftName);
+      case "newest":
+        return (right.createdAt ?? "").localeCompare(left.createdAt ?? "");
+      case "oldest":
+        return (left.createdAt ?? "").localeCompare(right.createdAt ?? "");
+      case "favorites": {
+        const leftFav = left.parsed.extensions?.fav ? 1 : 0;
+        const rightFav = right.parsed.extensions?.fav ? 1 : 0;
+        if (rightFav !== leftFav) return rightFav - leftFav;
+        return leftName.localeCompare(rightName);
+      }
+      default:
+        return 0;
+    }
+  });
 }
 
 export function CharacterLibraryView() {
-  const closeCharacterLibrary = useUIStore((s) => s.closeCharacterLibrary);
-  const openCharacterDetail = useUIStore((s) => s.openCharacterDetail);
-  const openModal = useUIStore((s) => s.openModal);
+  const closeCharacterLibrary = useUIStore((state) => state.closeCharacterLibrary);
+  const openCharacterDetail = useUIStore((state) => state.openCharacterDetail);
+  const openModal = useUIStore((state) => state.openModal);
 
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState<SortOption>(readSessionSort);
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [sort, setSort] = useState<SortOption>(() => readSessionSort());
   const [selectedCharacterId, setSelectedCharacterId] = useState<string | null>(null);
-  const debouncedSearch = useDebouncedValue(search, 180);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const listWidth = useElementWidth(listContainerRef);
+
+  useEffect(() => {
+    if (!search.trim()) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const searchQuery = useMemo(() => parseCharacterSearchQuery(debouncedSearch), [debouncedSearch]);
+
   const {
-    data: characters,
+    data: rawCharacters,
     isLoading,
     isFetching,
     isError,
     refetch,
   } = useCharacterLibrarySummaries(true, searchQuery.text);
-  const selectedCharacterQuery = useCharacter(selectedCharacterId);
-  const { data: selectedCharacterDetail } = selectedCharacterQuery;
-  const listScrollRef = useRef<HTMLElement | null>(null);
-  const listWidth = useElementWidth(listScrollRef);
 
-  const parsedCharacters = useMemo(() => {
-    if (!characters) return [];
-    return characters.map((character) => parseCharacterRow(characterSummaryToRow(character)));
-  }, [characters]);
+  const parsedCharacters = useMemo(
+    () => (rawCharacters ? rawCharacters.map((row) => parseCharacterRow(row)) : []),
+    [rawCharacters],
+  );
 
   const filteredCharacters = useMemo(() => {
-    return parsedCharacters.filter((char) => {
-      const isFavorite = !!char.parsed.extensions?.fav;
-      if (favoritesOnly && !isFavorite) return false;
-      if (characterHasAnyExcludedTag(char.parsed, searchQuery.excludedTags)) return false;
+    return parsedCharacters.filter((character) => {
+      if (favoritesOnly && !character.parsed.extensions?.fav) return false;
       if (
+        searchQuery.excludedTags.length > 0 &&
+        characterHasAnyExcludedTag(character.parsed, searchQuery.excludedTags)
+      ) {
+        return false;
+      }
+      if (
+        searchQuery.scopedTerms.length > 0 &&
         !characterMatchesScopedSearchTerms({
-          data: char.parsed,
-          comment: char.comment,
+          data: character.parsed,
+          comment: character.comment,
           scopedTerms: searchQuery.scopedTerms,
         })
       ) {
@@ -140,66 +139,63 @@ export function CharacterLibraryView() {
     });
   }, [favoritesOnly, parsedCharacters, searchQuery.excludedTags, searchQuery.scopedTerms]);
 
-  const sortedCharacters = useMemo(() => {
-    const list = [...filteredCharacters];
-
-    switch (sort) {
-      case "name-asc":
-        return list.sort((left, right) => getText(left.parsed.name).localeCompare(getText(right.parsed.name)));
-      case "name-desc":
-        return list.sort((left, right) => getText(right.parsed.name).localeCompare(getText(left.parsed.name)));
-      case "newest":
-        return list.sort((left, right) => (right.createdAt ?? "").localeCompare(left.createdAt ?? ""));
-      case "oldest":
-        return list.sort((left, right) => (left.createdAt ?? "").localeCompare(right.createdAt ?? ""));
-      case "favorites":
-        return list.sort((left, right) => {
-          const leftFavorite = left.parsed.extensions?.fav ? 1 : 0;
-          const rightFavorite = right.parsed.extensions?.fav ? 1 : 0;
-          if (rightFavorite !== leftFavorite) return rightFavorite - leftFavorite;
-          return getText(left.parsed.name).localeCompare(getText(right.parsed.name));
-        });
-      default:
-        return list;
-    }
-  }, [filteredCharacters, sort]);
+  const sortedCharacters = useMemo(() => sortLibraryCharacters(filteredCharacters, sort), [filteredCharacters, sort]);
 
   useEffect(() => {
-    setSelectedCharacterId((current) => {
-      if (current && sortedCharacters.some((char) => char.id === current)) {
-        return current;
-      }
+    if (sortedCharacters.length === 0) {
+      if (selectedCharacterId !== null) setSelectedCharacterId(null);
+      return;
+    }
+    if (!selectedCharacterId || !sortedCharacters.some((character) => character.id === selectedCharacterId)) {
+      setSelectedCharacterId(sortedCharacters[0]!.id);
+    }
+  }, [selectedCharacterId, sortedCharacters]);
 
-      return sortedCharacters[0]?.id ?? null;
-    });
-  }, [sortedCharacters]);
-
-  const selectedCharacter = useMemo(
-    () =>
-      selectedCharacterDetail
-        ? parseCharacterRow(selectedCharacterDetail as CharacterRow)
-        : (sortedCharacters.find((char) => char.id === selectedCharacterId) ?? null),
-    [selectedCharacterDetail, selectedCharacterId, sortedCharacters],
+  const selectedSummary = useMemo(
+    () => sortedCharacters.find((character) => character.id === selectedCharacterId) ?? null,
+    [selectedCharacterId, sortedCharacters],
   );
+
+  const {
+    data: fullCharacterData,
+    isLoading: fullRecordLoading,
+    isError: fullRecordError,
+    refetch: refetchFullRecord,
+  } = useCharacter(selectedCharacterId);
+
+  const selectedCharacter = useMemo<ParsedCharacterRow | null>(() => {
+    if (!selectedSummary) return null;
+    if (isRecord(fullCharacterData) && fullCharacterData.id === selectedSummary.id) {
+      return parseCharacterRow(fullCharacterData as unknown as CharacterRow);
+    }
+    return selectedSummary;
+  }, [fullCharacterData, selectedSummary]);
+
   const columnCount = gridColumnCount(listWidth);
-  const virtualRows = useMemo(() => {
+
+  const characterRows = useMemo(() => {
     const rows: ParsedCharacterRow[][] = [];
     for (let index = 0; index < sortedCharacters.length; index += columnCount) {
       rows.push(sortedCharacters.slice(index, index + columnCount));
     }
     return rows;
   }, [columnCount, sortedCharacters]);
+
   const rowVirtualizer = useVirtualizer({
-    count: virtualRows.length,
-    getScrollElement: () => listScrollRef.current,
-    estimateSize: () => (columnCount === 1 ? 150 : 360),
-    overscan: 5,
+    count: characterRows.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => (columnCount === 1 ? 116 : 310),
+    getItemKey: (index) => characterRows[index]?.map((character) => character.id).join(":") ?? String(index),
+    overscan: 4,
     useAnimationFrameWithResizeObserver: true,
   });
+
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => rowVirtualizer.measure());
+    const frame = window.requestAnimationFrame(() => {
+      rowVirtualizer.measure();
+    });
     return () => window.cancelAnimationFrame(frame);
-  }, [rowVirtualizer, selectedCharacterDetail, selectedCharacterId]);
+  }, [columnCount, rowVirtualizer, selectedCharacterId, fullRecordLoading, fullRecordError]);
 
   const handleSortChange = (value: string) => {
     if (!isSortOption(value)) return;
@@ -207,10 +203,12 @@ export function CharacterLibraryView() {
     writeSessionSort(value);
   };
 
+  const hasActiveFilters = Boolean(search.trim() || favoritesOnly);
+
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[radial-gradient(circle_at_top_left,_rgba(244,114,182,0.14),_transparent_30%),radial-gradient(circle_at_top_right,_rgba(56,189,248,0.14),_transparent_26%),var(--background)]">
+    <div className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--foreground)]">
       <CharacterLibraryToolbar
-        filteredCount={filteredCharacters.length}
+        filteredCount={sortedCharacters.length}
         totalCount={parsedCharacters.length}
         updating={isFetching && !isLoading}
         search={search}
@@ -225,92 +223,124 @@ export function CharacterLibraryView() {
         onOpenMaker={() => openModal("character-maker")}
       />
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_24rem] lg:gap-0 xl:grid-cols-[minmax(0,1.1fr)_28rem]">
-        <section ref={listScrollRef} className="min-h-0 overflow-y-auto px-4 py-4 md:px-6">
-          {isLoading && (
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-              {[1, 2, 3, 4, 5, 6].map((item) => (
-                <div key={item} className="shimmer aspect-[4/5] rounded-[1.75rem]" />
-              ))}
-            </div>
-          )}
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+        <div className="mx-auto flex w-full max-w-[96rem] items-start gap-6">
+          <div ref={listContainerRef} className="min-w-0 flex-1">
+            {isLoading && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+                {[1, 2, 3, 4, 5, 6].map((item) => (
+                  <div key={item} className="shimmer h-24 rounded-2xl sm:h-64" />
+                ))}
+              </div>
+            )}
 
-          {!isLoading && isError && (
-            <CharacterLibraryEmptyState
-              title="Characters could not be loaded"
-              tone="error"
-              action={{ label: "Retry", onClick: () => void refetch() }}
-            />
-          )}
+            {!isLoading && isError && (
+              <CharacterLibraryEmptyState
+                tone="error"
+                title="Characters could not be loaded"
+                description="Check your connection or storage state and try again."
+                action={{ label: "Retry", onClick: () => void refetch() }}
+              />
+            )}
 
-          {!isLoading && !isError && sortedCharacters.length === 0 && (
-            <CharacterLibraryEmptyState
-              title="No matching characters"
-              description="Try a different search, turn off favorites-only, or import a new card into the library."
-            />
-          )}
+            {!isLoading && !isError && sortedCharacters.length === 0 && (
+              <CharacterLibraryEmptyState
+                title={hasActiveFilters ? "No matching characters" : "No characters yet"}
+                description={
+                  hasActiveFilters
+                    ? "Try adjusting your search query or clearing your filters."
+                    : "Create a new character, import an existing card, or try the AI Maker."
+                }
+                action={
+                  hasActiveFilters
+                    ? {
+                        label: "Clear filters",
+                        onClick: () => {
+                          setSearch("");
+                          setFavoritesOnly(false);
+                        },
+                      }
+                    : {
+                        label: "Create character",
+                        onClick: () => openModal("create-character"),
+                      }
+                }
+              />
+            )}
 
-          {!isLoading && !isError && sortedCharacters.length > 0 && (
-            <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
-              {rowVirtualizer.getVirtualItems().map((virtualRow) => (
-                <div
-                  key={virtualRow.key}
-                  ref={rowVirtualizer.measureElement}
-                  data-index={virtualRow.index}
-                  className="absolute left-0 top-0 w-full pb-3"
-                  style={{ transform: `translateY(${virtualRow.start}px)` }}
-                >
-                  <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))` }}>
-                    {(virtualRows[virtualRow.index] ?? []).map((char) => {
-                      const isActive = selectedCharacterId === char.id;
+            {!isLoading && !isError && sortedCharacters.length > 0 && (
+              <div className="relative w-full" style={{ height: rowVirtualizer.getTotalSize() }}>
+                {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                  const row = characterRows[virtualRow.index];
+                  if (!row) return null;
+                  const rowHasSelected = Boolean(
+                    selectedCharacter && row.some((character) => character.id === selectedCharacter.id),
+                  );
 
-                      return (
-                        <Fragment key={char.id}>
-                          <CharacterLibraryCard character={char} active={isActive} onSelect={setSelectedCharacterId} />
+                  return (
+                    <div
+                      key={virtualRow.key}
+                      ref={rowVirtualizer.measureElement}
+                      data-index={virtualRow.index}
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        top: virtualRow.start,
+                        width: "100%",
+                      }}
+                      className="pb-3"
+                    >
+                      <div
+                        className="grid gap-3"
+                        style={{
+                          gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                        }}
+                      >
+                        {row.map((character) => (
+                          <CharacterLibraryCard
+                            key={character.id}
+                            character={character}
+                            active={character.id === selectedCharacterId}
+                            onSelect={setSelectedCharacterId}
+                          />
+                        ))}
 
-                          {isActive && (
-                            <div className="col-span-full lg:hidden">
-                              <CharacterLibraryDetailCard
-                                character={selectedCharacter?.id === char.id ? selectedCharacter : char}
-                                onEdit={openCharacterDetail}
-                                fullRecordLoading={
-                                  selectedCharacterId === char.id &&
-                                  selectedCharacterQuery.isFetching &&
-                                  !selectedCharacterDetail
-                                }
-                                fullRecordError={selectedCharacterId === char.id && selectedCharacterQuery.isError}
-                                onRetryFullRecord={() => void selectedCharacterQuery.refetch()}
-                              />
-                            </div>
-                          )}
-                        </Fragment>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+                        {rowHasSelected && selectedCharacter && (
+                          <div className="col-span-full lg:hidden">
+                            <CharacterLibraryDetailCard
+                              character={selectedCharacter}
+                              onEdit={openCharacterDetail}
+                              fullRecordLoading={fullRecordLoading}
+                              fullRecordError={fullRecordError}
+                              onRetryFullRecord={() => void refetchFullRecord()}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
-        <aside className="hidden min-h-0 overflow-visible border-t border-[var(--border)]/40 bg-[var(--card)]/65 backdrop-blur-xl lg:block lg:overflow-y-auto lg:border-l lg:border-t-0">
-          <div className="space-y-4 p-4 md:p-6">
+          <aside className="sticky top-4 hidden max-h-[calc(100vh-11rem)] w-80 shrink-0 overflow-y-auto xl:w-96 lg:block">
             {selectedCharacter ? (
               <CharacterLibraryDetailCard
                 character={selectedCharacter}
                 onEdit={openCharacterDetail}
-                fullRecordLoading={selectedCharacterQuery.isFetching && !selectedCharacterDetail}
-                fullRecordError={selectedCharacterQuery.isError}
-                onRetryFullRecord={() => void selectedCharacterQuery.refetch()}
+                fullRecordLoading={fullRecordLoading}
+                fullRecordError={fullRecordError}
+                onRetryFullRecord={() => void refetchFullRecord()}
               />
             ) : (
               <CharacterLibraryEmptyState
                 title="Select a card"
-                description="Pick a character from the grid to see a larger overview before editing."
+                description="Choose a character from the library to inspect details or start a chat."
               />
             )}
-          </div>
-        </aside>
+          </aside>
+        </div>
       </div>
     </div>
   );

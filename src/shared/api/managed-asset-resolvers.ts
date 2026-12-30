@@ -1,197 +1,216 @@
-import { invokeTauri } from "./tauri-client";
 import {
+  LOREBOOK_IMAGE_URL_PREFIX,
+  USER_BACKGROUND_URL_PREFIX,
   appendCacheBust,
   avatarRemoteManagedPath,
   cacheBustQuery,
   decodeLocalAssetPath,
   filePathToAssetUrl,
   filenameFromPath,
+  inlineImageDataUrl,
   isAbsoluteFilesystemPath,
-  LOREBOOK_IMAGE_URL_PREFIX,
-  USER_BACKGROUND_URL_PREFIX,
   userBackgroundUrl,
 } from "./managed-asset-paths";
+import { resolveManagedAssetThumbnailFileUrl } from "./managed-asset-thumbnails";
 import {
   remoteManagedAssetRequiresAuthorizedFetch,
   remoteManagedAssetResolvableUrl,
   remoteManagedAssetUrl,
 } from "./remote-managed-assets";
-import { resolveManagedAssetThumbnailFileUrl } from "./managed-asset-thumbnails";
+import { remoteRuntimeTarget } from "./remote-runtime";
+import { invokeTauri } from "./tauri-client";
 
 type PathResponse = { path?: string | null };
 
-// On a remote runtime that requires authorization, `absolutePath` is a path on
-// the server's disk and no plain URL can load the file. These sync helpers then
-// return the logical marker, which resolveManagedLocalAssetUrl turns into an
-// authenticated blob URL.
-export function backgroundFileUrlFromPath(filename: string, absolutePath?: string | null): string {
-  const remoteUrl = remoteManagedAssetUrl("background", filename);
-  if (remoteUrl) return remoteUrl;
-  if (absolutePath && !remoteManagedAssetRequiresAuthorizedFetch("background", filename)) {
-    return filePathToAssetUrl(absolutePath);
+export { resolveManagedAssetThumbnailFileUrl } from "./managed-asset-thumbnails";
+
+export function backgroundFileUrlFromPath(
+  filename: string | null | undefined,
+  absolutePath?: string | null,
+): string | null {
+  const safeFilename = filename?.trim() || null;
+  if (remoteManagedAssetRequiresAuthorizedFetch("background", safeFilename)) {
+    return safeFilename ? userBackgroundUrl(safeFilename) : null;
   }
-  return userBackgroundUrl(filename);
+  const remoteUrl = remoteManagedAssetUrl("background", safeFilename);
+  if (remoteUrl) return remoteUrl;
+  if (remoteRuntimeTarget()) {
+    return safeFilename ? userBackgroundUrl(safeFilename) : null;
+  }
+  if (absolutePath) return filePathToAssetUrl(absolutePath);
+  if (safeFilename) return userBackgroundUrl(safeFilename);
+  return null;
 }
 
 export function avatarFileUrlFromPath(
   filename: string | null | undefined,
   absolutePath?: string | null,
+  cacheKey?: string | number | null,
 ): string | null {
-  const managedPath = avatarRemoteManagedPath(filename, absolutePath);
-  const remoteUrl = remoteManagedAssetUrl("avatar", managedPath);
-  if (remoteUrl) return remoteUrl;
-  if (absolutePath && !remoteManagedAssetRequiresAuthorizedFetch("avatar", managedPath)) {
-    return filePathToAssetUrl(absolutePath);
+  const remotePath = avatarRemoteManagedPath(filename, absolutePath);
+  if (remoteManagedAssetRequiresAuthorizedFetch("avatar", remotePath)) {
+    return null;
   }
+  const remoteUrl = remoteManagedAssetUrl("avatar", remotePath, cacheBustQuery(cacheKey));
+  if (remoteUrl) return remoteUrl;
+  if (remoteRuntimeTarget()) return null;
+  if (absolutePath) return appendCacheBust(filePathToAssetUrl(absolutePath), cacheKey);
   return null;
 }
 
-function galleryRemoteManagedPath(
+export async function resolveFontFileUrl(
   filename: string | null | undefined,
-  absolutePath: string | null | undefined,
-): string | null {
-  return filename?.trim() || filenameFromPath(absolutePath);
-}
-
-function galleryLocalFilename(
-  filename: string | null | undefined,
-  absolutePath: string | null | undefined,
-): string | null {
-  return filename?.trim() || filenameFromPath(absolutePath);
-}
-
-async function resolveBackgroundFileUrl(filename: string): Promise<string> {
-  const remoteUrl = await remoteManagedAssetResolvableUrl("background", filename);
+  absolutePath?: string | null,
+): Promise<string | null> {
+  const resolvedFilename = filename?.trim() || filenameFromPath(absolutePath);
+  const remoteUrl = await remoteManagedAssetResolvableUrl("font", resolvedFilename);
   if (remoteUrl) return remoteUrl;
-  const response = await invokeTauri<PathResponse>("background_file_path", { filename });
-  return filePathToAssetUrl(response.path ?? "");
-}
-
-export async function resolveFontFileUrl(filename: string, absolutePath?: string | null): Promise<string> {
-  const remoteUrl = await remoteManagedAssetResolvableUrl("font", filename);
-  if (remoteUrl) return remoteUrl;
-  return absolutePath ? filePathToAssetUrl(absolutePath) : "";
+  if (remoteRuntimeTarget()) return null;
+  if (absolutePath) return filePathToAssetUrl(absolutePath);
+  return null;
 }
 
 export async function resolveAvatarFileUrl(
   filename: string | null | undefined,
   absolutePath?: string | null,
+  cacheKey?: string | number | null,
 ): Promise<string | null> {
-  const remoteUrl = await remoteManagedAssetResolvableUrl("avatar", avatarRemoteManagedPath(filename, absolutePath));
+  const remotePath = avatarRemoteManagedPath(filename, absolutePath);
+  const remoteUrl = await remoteManagedAssetResolvableUrl("avatar", remotePath, cacheBustQuery(cacheKey));
   if (remoteUrl) return remoteUrl;
-  return absolutePath ? filePathToAssetUrl(absolutePath) : null;
+  if (remoteRuntimeTarget()) return null;
+  if (absolutePath) return appendCacheBust(filePathToAssetUrl(absolutePath), cacheKey);
+  return null;
+}
+
+export function galleryThumbnailPath(filename: string | null | undefined, absolutePath?: string | null): string | null {
+  return filenameFromPath(filename) ?? filenameFromPath(absolutePath);
 }
 
 export async function resolveGalleryFileUrl(
   filename: string | null | undefined,
   absolutePath?: string | null,
 ): Promise<string | null> {
-  const remoteUrl = await remoteManagedAssetResolvableUrl("gallery", galleryRemoteManagedPath(filename, absolutePath));
+  const resolvedFilename = filenameFromPath(filename) ?? filenameFromPath(absolutePath);
+  const remoteUrl = await remoteManagedAssetResolvableUrl("gallery", resolvedFilename);
   if (remoteUrl) return remoteUrl;
-  const localFilename = galleryLocalFilename(filename, absolutePath);
-  if (!localFilename) return null;
-  const response = await invokeTauri<PathResponse>("gallery_file_path", { filename: localFilename });
-  return filePathToAssetUrl(response.path ?? "");
+  if (remoteRuntimeTarget()) return null;
+  if (!resolvedFilename) return null;
+  const response = await invokeTauri<PathResponse>("gallery_file_path", { filename: resolvedFilename });
+  return response?.path ? filePathToAssetUrl(response.path) : null;
 }
 
-/**
- * A voice note's playable URL: through the hosted runtime's managed-asset route (`voice-note/<chat id>/<file>`),
- * or the desktop app's asset URL for the file.
- */
 export async function resolveVoiceNoteFileUrl(
-  chatId: string | null | undefined,
+  chatId: string,
   filename: string | null | undefined,
-  assetUrl: string | null | undefined,
+  fallbackUrl?: string | null,
 ): Promise<string | null> {
-  const remotePath = chatId?.trim() && filename?.trim() ? `${chatId.trim()}/${filename.trim()}` : null;
-  const remoteUrl = await remoteManagedAssetResolvableUrl("voice-note", remotePath);
-  if (remoteUrl) return remoteUrl;
-  return assetUrl ? filePathToAssetUrl(assetUrl) : null;
-}
-
-export function galleryThumbnailPath(filename: string | null | undefined, absolutePath?: string | null): string | null {
-  return galleryRemoteManagedPath(filename, absolutePath);
-}
-
-function spriteRemoteManagedPath(
-  ownerType: string | null | undefined,
-  ownerId: string | null | undefined,
-  filename: string | null | undefined,
-): string | null {
-  const normalizedOwnerType = ownerType === "persona" ? "persona" : "character";
-  const normalizedOwnerId = ownerId?.trim();
-  const normalizedFilename = filename?.trim();
-  if (!normalizedOwnerId || !normalizedFilename) return null;
-  return `${normalizedOwnerType}/${normalizedOwnerId}/${normalizedFilename}`;
+  const trimmedChatId = chatId.trim();
+  const safeFilename = filenameFromPath(filename);
+  if (trimmedChatId && safeFilename) {
+    const remoteUrl = await remoteManagedAssetResolvableUrl("voice-note", `${trimmedChatId}/${safeFilename}`);
+    if (remoteUrl) return remoteUrl;
+  }
+  if (remoteRuntimeTarget()) {
+    if (!fallbackUrl?.trim() || isAbsoluteFilesystemPath(fallbackUrl)) return null;
+    return fallbackUrl;
+  }
+  if (fallbackUrl?.trim()) return filePathToAssetUrl(fallbackUrl);
+  return null;
 }
 
 export async function resolveSpriteFileUrl(
-  ownerType: string | null | undefined,
-  ownerId: string | null | undefined,
+  ownerType: "character" | "persona",
+  ownerId: string,
   filename: string | null | undefined,
-  absolutePath?: string | null,
+  fallbackUrl?: string | null,
   cacheKey?: string | number | null,
 ): Promise<string | null> {
-  const remoteUrl = await remoteManagedAssetResolvableUrl(
-    "sprite",
-    spriteRemoteManagedPath(ownerType, ownerId, filename),
-    cacheBustQuery(cacheKey),
-  );
-  if (remoteUrl) return remoteUrl;
-  return absolutePath && isAbsoluteFilesystemPath(absolutePath)
-    ? appendCacheBust(filePathToAssetUrl(absolutePath), cacheKey)
-    : null;
+  const trimmedOwnerId = ownerId.trim();
+  const safeFilename = filenameFromPath(filename) ?? filenameFromPath(fallbackUrl);
+  if (trimmedOwnerId && safeFilename) {
+    const remoteUrl = await remoteManagedAssetResolvableUrl(
+      "sprite",
+      `${ownerType}/${trimmedOwnerId}/${safeFilename}`,
+      cacheBustQuery(cacheKey),
+    );
+    if (remoteUrl) return remoteUrl;
+  }
+  if (remoteRuntimeTarget()) {
+    if (!fallbackUrl?.trim() || isAbsoluteFilesystemPath(fallbackUrl)) return null;
+    return appendCacheBust(fallbackUrl, cacheKey);
+  }
+  if (fallbackUrl?.trim()) return appendCacheBust(filePathToAssetUrl(fallbackUrl), cacheKey);
+  return null;
 }
 
-async function resolveLorebookImageFileUrl(filename: string): Promise<string> {
-  const remoteUrl = await remoteManagedAssetResolvableUrl("lorebook", filename);
-  if (remoteUrl) return remoteUrl;
-  const response = await invokeTauri<PathResponse>("lorebook_image_file_path", { filename });
-  return filePathToAssetUrl(response.path ?? "");
+export async function resolveManagedLocalAssetUrl(value: string | null | undefined): Promise<string | null> {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith(USER_BACKGROUND_URL_PREFIX)) {
+    const filename = decodeLocalAssetPath(trimmed.slice(USER_BACKGROUND_URL_PREFIX.length));
+    const remoteUrl = await remoteManagedAssetResolvableUrl("background", filename);
+    if (remoteUrl) return remoteUrl;
+    if (remoteRuntimeTarget()) return null;
+    const response = await invokeTauri<PathResponse>("background_file_path", { filename });
+    return response?.path ? filePathToAssetUrl(response.path) : null;
+  }
+
+  if (trimmed.startsWith(LOREBOOK_IMAGE_URL_PREFIX)) {
+    const filename = decodeLocalAssetPath(trimmed.slice(LOREBOOK_IMAGE_URL_PREFIX.length));
+    const remoteUrl = await remoteManagedAssetResolvableUrl("lorebook", filename);
+    if (remoteUrl) return remoteUrl;
+    if (remoteRuntimeTarget()) return null;
+    const response = await invokeTauri<PathResponse>("lorebook_image_file_path", { filename });
+    return response?.path ? filePathToAssetUrl(response.path) : null;
+  }
+
+  if (remoteRuntimeTarget() && isAbsoluteFilesystemPath(trimmed)) {
+    return null;
+  }
+  return filePathToAssetUrl(trimmed);
 }
 
 export async function resolveManagedLocalAssetThumbnailUrl(
-  url: string | null | undefined,
-  size = 128,
+  value: string | null | undefined,
+  size = 256,
 ): Promise<string | null> {
-  if (!url) return null;
-  if (url.startsWith(USER_BACKGROUND_URL_PREFIX)) {
-    return resolveManagedAssetThumbnailFileUrl(
-      "background",
-      decodeLocalAssetPath(url.slice(USER_BACKGROUND_URL_PREFIX.length)),
-      size,
-    );
-  }
-  if (url.startsWith(LOREBOOK_IMAGE_URL_PREFIX)) {
-    return resolveManagedAssetThumbnailFileUrl(
-      "lorebook",
-      decodeLocalAssetPath(url.slice(LOREBOOK_IMAGE_URL_PREFIX.length)),
-      size,
-    );
-  }
-  return filePathToAssetUrl(url);
-}
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
 
-export async function resolveManagedLocalAssetUrl(url: string | null | undefined): Promise<string | null> {
-  if (!url) return null;
-  if (url.startsWith(USER_BACKGROUND_URL_PREFIX)) {
-    return resolveBackgroundFileUrl(decodeLocalAssetPath(url.slice(USER_BACKGROUND_URL_PREFIX.length)));
+  if (trimmed.startsWith(USER_BACKGROUND_URL_PREFIX)) {
+    const filename = decodeLocalAssetPath(trimmed.slice(USER_BACKGROUND_URL_PREFIX.length));
+    const thumbnail = await resolveManagedAssetThumbnailFileUrl("background", filename, size).catch(() => null);
+    return thumbnail ?? resolveManagedLocalAssetUrl(trimmed);
   }
-  if (url.startsWith(LOREBOOK_IMAGE_URL_PREFIX)) {
-    return resolveLorebookImageFileUrl(decodeLocalAssetPath(url.slice(LOREBOOK_IMAGE_URL_PREFIX.length)));
+
+  if (trimmed.startsWith(LOREBOOK_IMAGE_URL_PREFIX)) {
+    const filename = decodeLocalAssetPath(trimmed.slice(LOREBOOK_IMAGE_URL_PREFIX.length));
+    const thumbnail = await resolveManagedAssetThumbnailFileUrl("lorebook", filename, size).catch(() => null);
+    return thumbnail ?? resolveManagedLocalAssetUrl(trimmed);
   }
-  return filePathToAssetUrl(url);
+
+  return resolveManagedLocalAssetUrl(trimmed);
 }
 
 export async function resolveEntityImageUrl(
-  collection: "agents" | "connections",
-  imagePath: string | null | undefined,
-  imageFilename: string | null | undefined,
+  collection: string,
+  imagePath?: string | null,
+  imageFilename?: string | null,
 ): Promise<string | null> {
-  const remotePath = imageFilename?.trim() ? `${collection}/${imageFilename}` : null;
-  const remoteUrl = await remoteManagedAssetResolvableUrl("entity-image", remotePath);
-  if (remoteUrl) return remoteUrl;
-  return resolveManagedLocalAssetUrl(imagePath);
-}
+  const inline = inlineImageDataUrl(imagePath);
+  if (inline) return inline;
 
-export { resolveManagedAssetThumbnailFileUrl };
+  const filename = filenameFromPath(imageFilename) ?? filenameFromPath(imagePath);
+  if (filename) {
+    const remoteUrl = await remoteManagedAssetResolvableUrl("entity-image", `${collection}/${filename}`);
+    if (remoteUrl) return remoteUrl;
+  }
+  if (remoteRuntimeTarget()) {
+    if (!imagePath?.trim() || isAbsoluteFilesystemPath(imagePath)) return null;
+    return imagePath;
+  }
+  if (imagePath?.trim()) return filePathToAssetUrl(imagePath);
+  return null;
+}

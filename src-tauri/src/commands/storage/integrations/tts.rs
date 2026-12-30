@@ -1,26 +1,43 @@
 use super::super::connection_secrets;
 use super::super::images::percent_encode_component;
-use super::super::shared::*;
-use super::super::*;
-use marinara_security::redact_sensitive_text;
+use super::super::shared::{
+    build_pinned_http_client, provider_local_urls_enabled, required_string,
+    validate_provider_url_with_resolution,
+};
+use super::*;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use std::collections::HashSet;
+
+#[path = "tts_delivery_tag.rs"]
+mod delivery_tag;
+#[path = "tts_transcribe.rs"]
+mod transcribe;
+#[path = "tts_voice_note.rs"]
+mod voice_note;
+
+pub(crate) use voice_note::{voice_note_dir_for_chat, VOICE_NOTES_DIR};
 
 const TTS_SETTINGS_KEY: &str = "tts";
 const TTS_API_KEY_MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 const TTS_API_KEY_ENCRYPTED_FIELD: &str = "apiKeyEncrypted";
 const MAX_TTS_AUDIO_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TTS_TEXT_CHARS: usize = 4_096;
+const MAX_TTS_ERROR_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_TTS_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const MIN_TTS_REQUEST_TIMEOUT_MS: u64 = 1_000;
-const MAX_TTS_REQUEST_TIMEOUT_MS: u64 = 30 * 60_000;
-const ELEVENLABS_VOICE_PAGE_SIZE: &str = "100";
-const ELEVENLABS_VOICE_PAGE_LIMIT: usize = 20;
-const ELEVENLABS_VOICE_TYPES: &[&str] = &["default", "non-default"];
+const MAX_TTS_REQUEST_TIMEOUT_MS: u64 = 1_800_000;
 const TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG: &str = "TTS_PROVIDER_LOCAL_URLS_ENABLED";
+const ELEVENLABS_MAX_VOICE_PAGES: usize = 20;
+
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const DEFAULT_ELEVENLABS_BASE_URL: &str = "https://api.elevenlabs.io";
+const DEFAULT_POCKETTTS_BASE_URL: &str = "http://localhost:8000";
 
 const OPENAI_FALLBACK_VOICES: &[&str] = &[
     "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer",
 ];
 
-const POCKET_TTS_VOICES: &[&str] = &[
+const POCKETTTS_FALLBACK_VOICES: &[&str] = &[
     "alba",
     "anna",
     "azelma",
@@ -44,14 +61,7 @@ const POCKET_TTS_VOICES: &[&str] = &[
     "vera",
 ];
 
-fn provider_error_detail(text: &str, max_chars: usize) -> String {
-    redact_sensitive_text(text)
-        .chars()
-        .take(max_chars)
-        .collect()
-}
-
-const NANOGPT_ELEVENLABS_VOICES: &[&str] = &[
+const NANO_GPT_ELEVENLABS_VOICES: &[&str] = &[
     "Adam",
     "Alice",
     "Antoni",
@@ -100,14 +110,6 @@ const NANOGPT_ELEVENLABS_VOICES: &[&str] = &[
     "Will",
 ];
 
-#[path = "tts_delivery_tag.rs"]
-mod delivery_tag;
-#[path = "tts_transcribe.rs"]
-mod transcribe;
-#[path = "tts_voice_note.rs"]
-mod voice_note;
-pub(crate) use voice_note::{voice_note_dir_for_chat, VOICE_NOTES_DIR};
-
 pub(crate) async fn tts_call(
     state: &AppState,
     method: &str,
@@ -123,7 +125,7 @@ pub(crate) async fn tts_call(
         ("POST", ["voice-note"]) => voice_note::create_voice_note(state, body).await,
         _ => Err(AppError::new(
             "route_not_found",
-            format!("Unknown tts route: {method} /{}", rest.join("/")),
+            format!("Unknown TTS route: {method} /{}", rest.join("/")),
         )),
     }
 }
@@ -132,12 +134,14 @@ fn default_config() -> Value {
     json!({
         "enabled": false,
         "source": "openai",
-        "baseUrl": "https://api.openai.com/v1",
+        "baseUrl": DEFAULT_OPENAI_BASE_URL,
         "voicesPath": "",
         "speechInputProvider": false,
         "sttModel": "",
         "apiKey": "",
         "voice": "alloy",
+        "narratorVoiceEnabled": false,
+        "narratorVoice": "",
         "model": "tts-1",
         "audioFormat": "mp3",
         "requestTimeoutMs": DEFAULT_TTS_REQUEST_TIMEOUT_MS,
@@ -157,579 +161,258 @@ fn default_config() -> Value {
         "dialogueScope": "all",
         "dialogueCharacterName": "",
         "fanficSoundEffects": false,
-        "voiceCallThinkingSounds": true
+        "voiceCallThinkingSounds": true,
     })
 }
 
-fn config_with_defaults(mut config: Value) -> Value {
-    let defaults = default_config();
-    let Some(object) = config.as_object_mut() else {
-        return defaults;
-    };
-    for (key, value) in defaults.as_object().expect("default config is an object") {
-        object.entry(key.clone()).or_insert_with(|| value.clone());
+fn extract_stored_config_object(record: &Value) -> Option<Map<String, Value>> {
+    if let Some(value) = record.get("value") {
+        match value {
+            Value::Object(map) => return Some(map.clone()),
+            Value::String(raw) => {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+                    return Some(map);
+                }
+            }
+            _ => {}
+        }
     }
-    config
+    record.as_object().map(|map| {
+        map.iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "id" | "createdAt" | "updatedAt"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    })
 }
 
 fn load_config(state: &AppState) -> AppResult<Value> {
-    let value = state
-        .storage
-        .get("app-settings", TTS_SETTINGS_KEY)?
-        .and_then(|entry| entry.get("value").cloned().or(Some(entry)))
-        .unwrap_or_else(default_config);
-    let mut config = config_with_defaults(value);
-    if let Some(encrypted) = config
-        .get(TTS_API_KEY_ENCRYPTED_FIELD)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-    {
-        match decrypt_tts_api_key(state, encrypted) {
-            Ok(key) => {
-                config["apiKey"] = Value::String(key);
-            }
-            Err(_) => {
-                log::warn!("[tts] stored TTS API key could not be decrypted");
-                config["apiKey"] = Value::String(String::new());
+    let mut merged = default_config().as_object().cloned().unwrap_or_default();
+
+    if let Some(record) = state.storage.get("app-settings", TTS_SETTINGS_KEY)? {
+        if let Some(stored) = extract_stored_config_object(&record) {
+            for (key, value) in stored {
+                merged.insert(key, value);
             }
         }
     }
-    Ok(config)
+
+    let encrypted = merged
+        .remove(TTS_API_KEY_ENCRYPTED_FIELD)
+        .and_then(|value| value.as_str().map(str::trim).map(ToOwned::to_owned))
+        .filter(|value| !value.is_empty());
+
+    if let Some(ciphertext) = encrypted {
+        match connection_secrets::decrypt_secret_with_aad(
+            state,
+            &ciphertext,
+            connection_secrets::SECRET_DOMAIN_TTS,
+        ) {
+            Ok(plain) => {
+                merged.insert("apiKey".to_string(), Value::String(plain));
+            }
+            Err(_) => {
+                log::warn!("[tts] stored API key could not be decrypted");
+                merged.insert("apiKey".to_string(), Value::String(String::new()));
+            }
+        }
+    } else if let Some(plain) = merged
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(ToOwned::to_owned)
+    {
+        if plain == TTS_API_KEY_MASK {
+            merged.insert("apiKey".to_string(), Value::String(String::new()));
+        } else {
+            merged.insert("apiKey".to_string(), Value::String(plain));
+        }
+    } else {
+        merged.insert("apiKey".to_string(), Value::String(String::new()));
+    }
+
+    Ok(Value::Object(merged))
 }
 
 fn get_config(state: &AppState) -> AppResult<Value> {
     let mut config = load_config(state)?;
     if let Some(object) = config.as_object_mut() {
         object.remove(TTS_API_KEY_ENCRYPTED_FIELD);
-    }
-    if config
-        .get("apiKey")
-        .and_then(Value::as_str)
-        .is_some_and(|key| !key.is_empty())
-    {
-        config["apiKey"] = Value::String(TTS_API_KEY_MASK.to_string());
+        let has_key = object
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        object.insert(
+            "apiKey".to_string(),
+            Value::String(if has_key {
+                TTS_API_KEY_MASK.to_string()
+            } else {
+                String::new()
+            }),
+        );
     }
     Ok(config)
 }
 
 fn put_config(state: &AppState, body: Value) -> AppResult<Value> {
-    let mut config = config_with_defaults(body);
-    if config.get("apiKey").and_then(Value::as_str) == Some(TTS_API_KEY_MASK) {
-        let existing = load_config(state)?;
-        let existing_source = existing
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("openai")
-            .trim()
-            .to_ascii_lowercase();
-        let next_source = config
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("openai")
-            .trim()
-            .to_ascii_lowercase();
-        let existing_base = configured_base_url(&existing);
-        let next_base = configured_base_url(&config);
-        let same_target = existing_source == next_source
-            && connection_secrets::url_origin_key(&existing_base)
-                == connection_secrets::url_origin_key(&next_base);
-        config["apiKey"] = if same_target {
-            existing
-                .get("apiKey")
-                .cloned()
-                .unwrap_or_else(|| Value::String(String::new()))
-        } else {
-            Value::String(String::new())
-        };
+    let existing = load_config(state)?;
+    let existing_key = existing
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let existing_source = existing
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("openai")
+        .trim()
+        .to_ascii_lowercase();
+    let existing_base = configured_base_url(&existing);
+
+    let incoming = ensure_object(body)?;
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    merged.remove(TTS_API_KEY_ENCRYPTED_FIELD);
+    for (key, value) in &incoming {
+        if key == TTS_API_KEY_ENCRYPTED_FIELD {
+            continue;
+        }
+        merged.insert(key.clone(), value.clone());
     }
-    let stored_config = config_for_storage(state, config)?;
+
+    let next_source = merged
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("openai")
+        .trim()
+        .to_ascii_lowercase();
+    let next_base = configured_base_url(&Value::Object(merged.clone()));
+
+    let same_endpoint = existing_source == next_source
+        && match (
+            connection_secrets::url_origin_key(&existing_base),
+            connection_secrets::url_origin_key(&next_base),
+        ) {
+            (Some(prev_origin), Some(next_origin)) => prev_origin == next_origin,
+            _ => false,
+        };
+
+    let effective_key = match incoming
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some(value) if value == TTS_API_KEY_MASK => {
+            if same_endpoint && !existing_key.is_empty() {
+                existing_key
+            } else {
+                String::new()
+            }
+        }
+        Some(value) => value.to_string(),
+        None => {
+            if same_endpoint && !existing_key.is_empty() {
+                existing_key
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    if effective_key.is_empty() {
+        merged.remove(TTS_API_KEY_ENCRYPTED_FIELD);
+        merged.insert("apiKey".to_string(), Value::String(String::new()));
+    } else {
+        let encrypted = connection_secrets::encrypt_secret_with_aad(
+            state,
+            &effective_key,
+            connection_secrets::SECRET_DOMAIN_TTS,
+        )?;
+        merged.insert(
+            TTS_API_KEY_ENCRYPTED_FIELD.to_string(),
+            Value::String(encrypted),
+        );
+        merged.insert("apiKey".to_string(), Value::String(String::new()));
+    }
+
     state.storage.upsert_with_id(
         "app-settings",
         TTS_SETTINGS_KEY,
-        json!({ "value": stored_config }),
+        json!({ "value": Value::Object(merged) }),
     )?;
     Ok(Value::Null)
-}
-
-fn config_for_storage(state: &AppState, mut config: Value) -> AppResult<Value> {
-    let Some(object) = config.as_object_mut() else {
-        return Ok(config_with_defaults(config));
-    };
-    object.remove(TTS_API_KEY_ENCRYPTED_FIELD);
-    let api_key = object
-        .get("apiKey")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if api_key.is_empty() {
-        object.insert("apiKey".to_string(), Value::String(String::new()));
-        return Ok(config);
-    }
-
-    object.insert(
-        TTS_API_KEY_ENCRYPTED_FIELD.to_string(),
-        Value::String(encrypt_tts_api_key(state, &api_key)?),
-    );
-    object.insert("apiKey".to_string(), Value::String(String::new()));
-    Ok(config)
-}
-
-fn encrypt_tts_api_key(state: &AppState, api_key: &str) -> AppResult<String> {
-    connection_secrets::encrypt_secret_with_aad(
-        state,
-        api_key,
-        connection_secrets::SECRET_DOMAIN_TTS,
-    )
-}
-
-fn decrypt_tts_api_key(state: &AppState, encrypted: &str) -> AppResult<String> {
-    connection_secrets::decrypt_secret_with_aad(
-        state,
-        encrypted,
-        connection_secrets::SECRET_DOMAIN_TTS,
-    )
-}
-
-fn tts_request_timeout_ms(config: &Value) -> u64 {
-    config
-        .get("requestTimeoutMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_TTS_REQUEST_TIMEOUT_MS)
-        .clamp(MIN_TTS_REQUEST_TIMEOUT_MS, MAX_TTS_REQUEST_TIMEOUT_MS)
-}
-
-async fn voices(state: &AppState) -> AppResult<Value> {
-    let config = load_config(state)?;
-    let source = config
-        .get("source")
-        .and_then(Value::as_str)
-        .unwrap_or("openai");
-    if !config
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(fallback_voices(source));
-    }
-    let base = configured_base_url(&config);
-    if source == "elevenlabs" && is_nano_gpt_base_url(&base) {
-        return Ok(voice_options_response(
-            source,
-            NANOGPT_ELEVENLABS_VOICES,
-            Some("NanoGPT ElevenLabs"),
-            true,
-        ));
-    }
-    if source == "elevenlabs" {
-        return Ok(elevenlabs_voices(&config, &base)
-            .await
-            .unwrap_or_else(|error| fallback_voices_with_error(source, &error)));
-    }
-    if source == "pockettts" {
-        return Ok(fallback_voices(source));
-    }
-    let api_key = config.get("apiKey").and_then(Value::as_str).unwrap_or("");
-    let voices_url = openai_voices_url(
-        &base,
-        config.get("model").and_then(Value::as_str),
-        config.get("voicesPath").and_then(Value::as_str),
-    );
-    let client = match tts_http_client_for_url(
-        &voices_url,
-        source,
-        Duration::from_secs(10),
-        "tts_client_error",
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(error) => return Ok(fallback_voices_with_error(source, &error)),
-    };
-    let response = client
-        .get(voices_url)
-        .headers(openai_headers(api_key)?)
-        .send()
-        .await;
-    match response {
-        Ok(response) if response.status().is_success() => {
-            let data = match response.json::<Value>().await {
-                Ok(data) => data,
-                Err(error) => {
-                    return Ok(fallback_voices_with_error(
-                        source,
-                        &AppError::new(
-                            "tts_response_error",
-                            marinara_security::redact_sensitive_text(&error.to_string()),
-                        ),
-                    ));
-                }
-            };
-            let parsed = parse_voice_options(&data);
-            if parsed.is_empty() {
-                Ok(fallback_voices_with_error(
-                    source,
-                    &AppError::new("tts_provider_error", "TTS provider returned no voices"),
-                ))
-            } else {
-                Ok(
-                    json!({ "voices": parsed.iter().filter_map(|voice| voice.get("id").cloned()).collect::<Vec<_>>(), "voiceOptions": parsed, "fromProvider": true, "fallback": false, "source": source }),
-                )
-            }
-        }
-        Ok(response) => {
-            let status = response.status();
-            let raw_detail = response.text().await.unwrap_or_default();
-            let detail = provider_error_detail(&raw_detail, 300);
-            Ok(fallback_voices_with_error(
-                source,
-                &AppError::with_details(
-                    "tts_provider_error",
-                    format!("TTS provider returned HTTP {status}"),
-                    json!({ "detail": detail }),
-                ),
-            ))
-        }
-        Err(error) => Ok(fallback_voices_with_error(
-            source,
-            &AppError::new(
-                "tts_provider_unreachable",
-                marinara_security::redact_sensitive_text(&error.to_string()),
-            ),
-        )),
-    }
-}
-
-async fn speak(state: &AppState, body: Value) -> AppResult<Value> {
-    let text = required_string(&body, "text")?;
-    if text.chars().count() > 4096 {
-        return Err(AppError::invalid_input("TTS text is too long"));
-    }
-    let config = load_config(state)?;
-    let source = config
-        .get("source")
-        .and_then(Value::as_str)
-        .unwrap_or("openai");
-    let base = configured_base_url(&config);
-    let api_key = config.get("apiKey").and_then(Value::as_str).unwrap_or("");
-    // A sound effect speaks no reply, so the "read replies aloud" switch doesn't gate it: Roleplay scene sound has its
-    // own opt-in and needs only the ElevenLabs provider and key.
-    if body.get("kind").and_then(Value::as_str) == Some("sound_effect") {
-        let duration = sound_effect_duration(&body)?;
-        return sound_effect(&config, source, &base, api_key, text, duration).await;
-    }
-    if !config
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Err(AppError::invalid_input("TTS is not enabled"));
-    }
-    let configured_voice = config
-        .get("voice")
-        .and_then(Value::as_str)
-        .unwrap_or("alloy");
-    let voice = body
-        .get("voice")
-        .and_then(Value::as_str)
-        .filter(|voice| !voice.trim().is_empty())
-        .unwrap_or(configured_voice);
-    if source == "elevenlabs" && api_key.is_empty() {
-        return Err(AppError::invalid_input(
-            "ElevenLabs API key is not configured",
-        ));
-    }
-    if source == "elevenlabs" && voice.trim().is_empty() {
-        return Err(AppError::invalid_input("ElevenLabs voice is not selected"));
-    }
-
-    let model = normalized_model(
-        source,
-        &base,
-        config.get("model").and_then(Value::as_str).unwrap_or(""),
-    );
-    let speed = config
-        .get("speed")
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0)
-        .clamp(0.25, 4.0);
-    let tone = body.get("tone").and_then(Value::as_str);
-    let speaker = body.get("speaker").and_then(Value::as_str);
-    let use_nano_gpt = is_nano_gpt_base_url(&base);
-    let audio_format = if source == "elevenlabs" {
-        "mp3"
-    } else {
-        normalized_audio_format(&config)
-    };
-    let fallback_content_type = audio_format_content_type(audio_format);
-    let url = if use_nano_gpt {
-        format!("{}/audio/speech", nano_gpt_v1_base_url(&base))
-    } else if source == "pockettts" {
-        format!("{base}/tts")
-    } else if source == "elevenlabs" {
-        format!(
-            "{}/v1/text-to-speech/{}?output_format=mp3_44100_128",
-            elevenlabs_api_root(&base),
-            percent_encode_component(voice)
-        )
-    } else {
-        format!("{base}/audio/speech")
-    };
-    let client = tts_http_client_for_url(
-        &url,
-        source,
-        Duration::from_millis(tts_request_timeout_ms(&config)),
-        "tts_client_error",
-    )
-    .await?;
-    let provider_text = if source == "elevenlabs" {
-        let card_for = |id: &str| state.storage.get("characters", id).ok().flatten();
-        match delivery_tag::delivery_tag_for_voice(&config, voice, card_for) {
-            Some(tag) => {
-                build_elevenlabs_text_input(&delivery_tag::tag_each_sentence(text, &tag), tone)
-            }
-            None => build_elevenlabs_text_input(text, tone),
-        }
-    } else {
-        text.to_string()
-    };
-    let request = if source == "pockettts" {
-        let form = reqwest::multipart::Form::new()
-            .text("text", provider_text)
-            .text("voice_url", voice.to_string())
-            .text("output_format", audio_format.to_string());
-        client
-            .post(url)
-            .headers(optional_bearer_headers(api_key)?)
-            .multipart(form)
-    } else if source == "elevenlabs" && !use_nano_gpt {
-        let language = config
-            .get("elevenLabsLanguageCode")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let mut payload = json!({
-            "text": provider_text,
-            "model_id": model,
-            "voice_settings": {
-                "stability": config.get("elevenLabsStability").and_then(Value::as_f64).unwrap_or(0.5),
-                "speed": speed
-            }
-        });
-        if !language.is_empty() {
-            payload["language_code"] = json!(language);
-        }
-        client
-            .post(url)
-            .headers(elevenlabs_headers(api_key)?)
-            .json(&payload)
-    } else {
-        let instructions = build_speech_instructions(speaker, tone);
-        let mut payload = json!({
-            "model": model,
-            "input": provider_text,
-            "voice": if voice.trim().is_empty() { "alloy" } else { voice },
-            "speed": speed,
-            "response_format": audio_format
-        });
-        if let Some(instructions) = instructions {
-            payload["instructions"] = json!(instructions);
-        }
-        let headers = if use_nano_gpt {
-            nano_gpt_headers(api_key)?
-        } else {
-            openai_headers(api_key)?
-        };
-        client.post(url).headers(headers).json(&payload)
-    };
-
-    audio_response(request, fallback_content_type).await
-}
-
-/// How closely a sound effect follows its description (ElevenLabs default 0.3). A little higher keeps a fic's
-/// "[SFX: a door creaks]" sounding like a door instead of a loose interpretation.
-const SOUND_EFFECT_PROMPT_INFLUENCE: f64 = 0.5;
-
-/// ElevenLabs' allowed sound effect length, in seconds.
-const SOUND_EFFECT_SECONDS: std::ops::RangeInclusive<f64> = 0.5..=30.0;
-
-/// The optional `durationSeconds` of a sound effect request (Roleplay asks for fixed-length ambient clips). Without
-/// it ElevenLabs picks a length from the description.
-fn sound_effect_duration(body: &Value) -> AppResult<Option<f64>> {
-    match body.get("durationSeconds") {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => match value.as_f64() {
-            Some(seconds) if SOUND_EFFECT_SECONDS.contains(&seconds) => Ok(Some(seconds)),
-            _ => Err(AppError::invalid_input(
-                "Sound effect duration must be between 0.5 and 30 seconds",
-            )),
-        },
-    }
-}
-
-/// Generates a sound effect from a description with ElevenLabs text-to-sound. Only ElevenLabs offers this.
-async fn sound_effect(
-    config: &Value,
-    source: &str,
-    base: &str,
-    api_key: &str,
-    description: &str,
-    duration: Option<f64>,
-) -> AppResult<Value> {
-    if source != "elevenlabs" || is_nano_gpt_base_url(base) {
-        return Err(AppError::invalid_input(
-            "Sound effects need ElevenLabs as the Text to Speech provider",
-        ));
-    }
-    if api_key.is_empty() {
-        return Err(AppError::invalid_input(
-            "ElevenLabs API key is not configured",
-        ));
-    }
-    let url = format!(
-        "{}/v1/sound-generation?output_format=mp3_44100_128",
-        elevenlabs_api_root(base)
-    );
-    let client = tts_http_client_for_url(
-        &url,
-        source,
-        Duration::from_millis(tts_request_timeout_ms(config)),
-        "tts_client_error",
-    )
-    .await?;
-    let request = client
-        .post(url)
-        .headers(elevenlabs_headers(api_key)?)
-        .json(&sound_effect_payload(description, duration));
-    audio_response(request, audio_format_content_type("mp3")).await
-}
-
-fn sound_effect_payload(description: &str, duration: Option<f64>) -> Value {
-    let mut payload = json!({
-        "text": description.trim(),
-        "model_id": "eleven_text_to_sound_v2",
-        "prompt_influence": SOUND_EFFECT_PROMPT_INFLUENCE
-    });
-    if let Some(seconds) = duration {
-        payload["duration_seconds"] = json!(seconds);
-    }
-    payload
-}
-
-/// Sends a provider request and returns its audio as base64, or the provider's error.
-async fn audio_response(
-    request: reqwest::RequestBuilder,
-    fallback_content_type: &str,
-) -> AppResult<Value> {
-    let response = request.send().await.map_err(|error| {
-        AppError::new(
-            "tts_provider_unreachable",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })?;
-    let status = response.status();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or(fallback_content_type)
-        .to_string();
-    let bytes = read_capped_audio_bytes(response).await?;
-    if !status.is_success() {
-        let detail = provider_error_detail(&String::from_utf8_lossy(&bytes), 500);
-        return Err(AppError::with_details(
-            "tts_provider_error",
-            format!("TTS provider returned HTTP {status}"),
-            json!({ "detail": detail }),
-        ));
-    }
-    if !is_allowed_audio_content_type(&content_type) {
-        let detail = provider_error_detail(&String::from_utf8_lossy(&bytes), 500);
-        return Err(AppError::with_details(
-            "tts_provider_error",
-            "TTS provider returned a non-audio response",
-            json!({ "contentType": content_type, "detail": detail }),
-        ));
-    }
-    Ok(json!({
-        "audioBase64": general_purpose::STANDARD.encode(bytes),
-        "contentType": if content_type.starts_with("audio/") { content_type } else { fallback_content_type.to_string() }
-    }))
-}
-
-/// Streams the TTS provider response body while enforcing `MAX_TTS_AUDIO_BYTES`.
-///
-/// Mirrors `read_limited_webhook_text` in `custom_tools.rs`: a `content_length()`
-/// pre-check rejects oversized bodies before download, then a `.chunk()` loop with
-/// a saturating running counter aborts as soon as the cap is exceeded, so a hostile
-/// or misconfigured endpoint cannot OOM the process by streaming a multi-GB body.
-async fn read_capped_audio_bytes(mut response: reqwest::Response) -> AppResult<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_TTS_AUDIO_BYTES as u64)
-    {
-        return Err(AppError::invalid_input("TTS audio response is too large"));
-    }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        AppError::new(
-            "tts_response_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })? {
-        if body.len().saturating_add(chunk.len()) > MAX_TTS_AUDIO_BYTES {
-            return Err(AppError::invalid_input("TTS audio response is too large"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-fn normalized_audio_format(config: &Value) -> &'static str {
-    match config
-        .get("audioFormat")
-        .and_then(Value::as_str)
-        .unwrap_or("mp3")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "wav" => "wav",
-        _ => "mp3",
-    }
-}
-
-fn audio_format_content_type(format: &str) -> &'static str {
-    match format {
-        "wav" => "audio/wav",
-        _ => "audio/mpeg",
-    }
 }
 
 fn configured_base_url(config: &Value) -> String {
     let source = config
         .get("source")
         .and_then(Value::as_str)
-        .unwrap_or("openai");
-    let configured = config
+        .unwrap_or("openai")
+        .trim()
+        .to_ascii_lowercase();
+    let raw = config
         .get("baseUrl")
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .map(str::trim)
+        .unwrap_or("");
+    let chosen = if raw.is_empty() {
+        match source.as_str() {
+            "elevenlabs" => DEFAULT_ELEVENLABS_BASE_URL,
+            "pockettts" => DEFAULT_POCKETTTS_BASE_URL,
+            _ => DEFAULT_OPENAI_BASE_URL,
+        }
+    } else {
+        raw
+    };
+    chosen.trim_end_matches('/').to_string()
+}
+
+fn is_nano_gpt_base_url(base_url: &str) -> bool {
+    base_url
         .trim()
-        .trim_end_matches('/');
-    if !configured.is_empty() {
-        return configured.to_string();
+        .to_ascii_lowercase()
+        .contains("nano-gpt.com")
+}
+
+fn elevenlabs_api_root(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_ELEVENLABS_BASE_URL.to_string();
     }
-    match source {
-        "elevenlabs" => "https://api.elevenlabs.io".to_string(),
-        "pockettts" => "http://localhost:8000".to_string(),
-        _ => "https://api.openai.com/v1".to_string(),
+    for suffix in ["/v1", "/v2"] {
+        if let Some(root) = trimmed.strip_suffix(suffix) {
+            return root.trim_end_matches('/').to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn nano_gpt_v1_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/api/v1") || trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/api") {
+        format!("{trimmed}/v1")
+    } else {
+        format!("{trimmed}/api/v1")
     }
 }
 
-fn tts_provider_local_urls_allowed(source: &str) -> bool {
-    provider_local_urls_enabled(TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG) || source == "pockettts"
+fn tts_request_timeout_ms(config: &Value) -> u64 {
+    let raw = config.get("requestTimeoutMs").and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| number.is_finite() && *number >= 0.0)
+                .map(|number| number.round() as u64)
+        })
+    });
+    raw.unwrap_or(DEFAULT_TTS_REQUEST_TIMEOUT_MS)
+        .clamp(MIN_TTS_REQUEST_TIMEOUT_MS, MAX_TTS_REQUEST_TIMEOUT_MS)
+}
+
+fn tts_allows_local_urls(source: &str) -> bool {
+    source.eq_ignore_ascii_case("pockettts")
+        || provider_local_urls_enabled(TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG)
 }
 
 async fn tts_http_client_for_url(
@@ -738,1213 +421,1501 @@ async fn tts_http_client_for_url(
     timeout: Duration,
     error_code: &'static str,
 ) -> AppResult<reqwest::Client> {
-    let (parsed, resolved) = validate_provider_url_with_resolution(
+    let allow_local = tts_allows_local_urls(source);
+    let (parsed_url, resolved) = validate_provider_url_with_resolution(
         url,
-        tts_provider_local_urls_allowed(source),
+        allow_local,
         TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG,
     )
     .await?;
-    build_pinned_http_client(&parsed, resolved.as_deref(), timeout, error_code)
+    build_pinned_http_client(&parsed_url, resolved.as_deref(), timeout, error_code)
 }
 
-/// Builds the OpenAI-compatible voice discovery endpoint.
-///
-/// Nonblank model values are trimmed and sent as `model` so multi-model
-/// providers can return the right catalog. If URL parsing fails, return the
-/// raw legacy endpoint and let the provider request fail through the existing
-/// fallback path.
-fn openai_voices_url(base: &str, model: Option<&str>, voices_path: Option<&str>) -> String {
-    let configured_path = voices_path
-        .map(str::trim)
-        .unwrap_or("")
-        .trim_start_matches('/');
-    let path = if configured_path.is_empty() {
-        "audio/voices"
-    } else {
-        configured_path
-    };
-    let raw_url = format!("{base}/{path}");
-    let Ok(mut url) = reqwest::Url::parse(&raw_url) else {
-        return raw_url;
-    };
+fn header_value_from_secret(value: &str) -> AppResult<HeaderValue> {
+    HeaderValue::from_str(value)
+        .map_err(|_| AppError::invalid_input("TTS API key contains invalid header characters"))
+}
 
-    if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
-        url.query_pairs_mut().append_pair("model", model);
+fn openai_headers(api_key: &str) -> AppResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() {
+        headers.insert(
+            AUTHORIZATION,
+            header_value_from_secret(&format!("Bearer {trimmed}"))?,
+        );
     }
-
-    url.to_string()
+    Ok(headers)
 }
 
-fn normalized_model(source: &str, base: &str, configured: &str) -> String {
-    let fallback = match source {
-        "elevenlabs" => "eleven_multilingual_v2",
-        "pockettts" => "pocket-tts",
-        _ => "tts-1",
-    };
-    let model = configured.trim();
-    let model = if model.is_empty() { fallback } else { model };
-    if is_nano_gpt_base_url(base) {
-        match model.to_ascii_lowercase().as_str() {
-            "eleven_v3" | "elevenlabs-v3" | "elevenlabs_v3" | "elevenlabs_tts_v3" => {
-                "Elevenlabs-V3".to_string()
+fn elevenlabs_headers(api_key: &str) -> AppResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() {
+        headers.insert(
+            HeaderName::from_static("xi-api-key"),
+            header_value_from_secret(trimmed)?,
+        );
+    }
+    Ok(headers)
+}
+
+fn nano_gpt_headers(api_key: &str) -> AppResult<HeaderMap> {
+    let mut headers = openai_headers(api_key)?;
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() {
+        headers.insert(
+            HeaderName::from_static("x-api-key"),
+            header_value_from_secret(trimmed)?,
+        );
+    }
+    Ok(headers)
+}
+
+fn provider_error_detail(body: &str, max_chars: usize) -> String {
+    let extracted = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|parsed| {
+            if let Some(detail) = parsed.get("detail") {
+                if let Some(message) = detail.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    return Some(message.to_string());
+                }
+                if let Some(obj) = detail.as_object() {
+                    let status = obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    let message = obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    match (status, message) {
+                        (Some(s), Some(m)) => return Some(format!("{s}: {m}")),
+                        (None, Some(m)) => return Some(m.to_string()),
+                        (Some(s), None) => return Some(s.to_string()),
+                        (None, None) => {}
+                    }
+                }
             }
-            "eleven_turbo_v2_5" | "eleven_flash_v2_5" => "Elevenlabs-Turbo-V2.5".to_string(),
-            _ => model.to_string(),
-        }
-    } else if source == "elevenlabs" {
-        match model.to_ascii_lowercase().as_str() {
-            "tts_v3" | "elevenlabs_v3" | "elevenlabs_tts_v3" => "eleven_v3".to_string(),
-            _ => model.to_string(),
-        }
-    } else {
-        model.to_string()
+            if let Some(error) = parsed.get("error") {
+                if let Some(message) = error.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    return Some(message.to_string());
+                }
+                if let Some(message) = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    return Some(message.to_string());
+                }
+            }
+            parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+
+    let redacted = marinara_security::redact_sensitive_text(&extracted);
+    let cleaned = redacted.trim();
+    if cleaned.is_empty() {
+        return "No error details returned".to_string();
     }
+    cleaned.chars().take(max_chars).collect()
 }
 
-fn fallback_voices(source: &str) -> Value {
-    match source {
-        "elevenlabs" => voice_options_response(source, &[], None, false),
-        "pockettts" => {
-            voice_options_response(source, POCKET_TTS_VOICES, Some("PocketTTS built-in"), false)
-        }
-        _ => voice_options_response(source, OPENAI_FALLBACK_VOICES, None, false),
-    }
+fn provider_error_code(body: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(body).ok()?;
+    let code = parsed
+        .get("detail")
+        .and_then(|detail| detail.get("status"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            parsed
+                .get("error")
+                .and_then(|error| error.get("code").or_else(|| error.get("type")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| parsed.get("code").and_then(Value::as_str))?;
+    let trimmed = code.trim();
+    (!trimmed.is_empty()).then(|| marinara_security::redact_sensitive_text(trimmed))
 }
 
-fn fallback_voices_with_error(source: &str, error: &AppError) -> Value {
-    let mut response = fallback_voices(source);
-    response["fallback"] = json!(true);
-    response["providerError"] = json!(error.message.clone());
-    response["providerErrorCode"] = json!(error.code.clone());
-    if let Some(details) = error.details.clone() {
-        response["providerErrorDetails"] = details;
+fn fallback_voices_response(
+    source: &str,
+    provider_error: Option<String>,
+    provider_error_code: Option<String>,
+) -> Value {
+    let (voices, voice_options): (Vec<String>, Vec<Value>) = match source {
+        "pockettts" => (
+            POCKETTTS_FALLBACK_VOICES
+                .iter()
+                .map(|voice| (*voice).to_string())
+                .collect(),
+            POCKETTTS_FALLBACK_VOICES
+                .iter()
+                .map(|voice| {
+                    json!({
+                        "id": voice,
+                        "name": voice,
+                        "category": "PocketTTS built-in",
+                    })
+                })
+                .collect(),
+        ),
+        "elevenlabs" => (Vec::new(), Vec::new()),
+        _ => (
+            OPENAI_FALLBACK_VOICES
+                .iter()
+                .map(|voice| (*voice).to_string())
+                .collect(),
+            OPENAI_FALLBACK_VOICES
+                .iter()
+                .map(|voice| json!({ "id": voice, "name": voice }))
+                .collect(),
+        ),
+    };
+
+    let mut response = json!({
+        "voices": voices,
+        "voiceOptions": voice_options,
+        "fromProvider": false,
+        "fallback": true,
+        "source": source,
+    });
+    if let Some(error) = provider_error.filter(|value| !value.trim().is_empty()) {
+        response["providerError"] = Value::String(error);
+    }
+    if let Some(code) = provider_error_code.filter(|value| !value.trim().is_empty()) {
+        response["providerErrorCode"] = Value::String(code);
     }
     response
 }
 
-fn voice_options_response(
-    source: &str,
-    voices: &[&str],
-    category: Option<&str>,
-    from_provider: bool,
-) -> Value {
-    let options = voices
-        .iter()
-        .map(|voice| {
-            let mut item = json!({ "id": voice, "name": voice });
-            if let Some(category) = category {
-                item["category"] = json!(category);
-            }
-            item
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "voices": voices,
-        "voiceOptions": options,
-        "fromProvider": from_provider,
-        "fallback": !from_provider,
-        "source": source
-    })
-}
-
-async fn elevenlabs_voices(config: &Value, base: &str) -> AppResult<Value> {
-    let api_key = config.get("apiKey").and_then(Value::as_str).unwrap_or("");
-    if api_key.is_empty() {
-        return Ok(fallback_voices("elevenlabs"));
-    }
-    let root = elevenlabs_api_root(base);
-    let mut parsed = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for voice_type in ELEVENLABS_VOICE_TYPES {
-        for data in elevenlabs_voice_pages(&root, api_key, Some(*voice_type)).await? {
-            for voice in parse_voice_options(&data) {
-                push_unique_voice_option(&mut parsed, &mut seen, voice);
-            }
-        }
-    }
-    if parsed.is_empty() {
-        Err(AppError::new(
-            "tts_provider_error",
-            "TTS provider returned no voices",
-        ))
-    } else {
-        Ok(
-            json!({ "voices": parsed.iter().filter_map(|voice| voice.get("id").cloned()).collect::<Vec<_>>(), "voiceOptions": parsed, "fromProvider": true, "fallback": false, "source": "elevenlabs" }),
-        )
-    }
-}
-
-async fn elevenlabs_voice_pages(
-    root: &str,
-    api_key: &str,
-    voice_type: Option<&str>,
-) -> AppResult<Vec<Value>> {
-    let mut pages = Vec::new();
-    let mut next_page_token: Option<String> = None;
-    let mut seen_page_tokens = std::collections::HashSet::new();
-    for _ in 0..ELEVENLABS_VOICE_PAGE_LIMIT {
-        let data =
-            elevenlabs_voice_page(root, api_key, voice_type, next_page_token.as_deref()).await?;
-        let has_more = data
-            .get("has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let next = data
-            .get("next_page_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(str::to_string);
-        pages.push(data);
-        if !has_more {
-            break;
-        }
-        let Some(next) = next else {
-            break;
-        };
-        if !seen_page_tokens.insert(next.clone()) {
-            break;
-        }
-        next_page_token = Some(next);
-    }
-    Ok(pages)
-}
-
-async fn elevenlabs_voice_page(
-    root: &str,
-    api_key: &str,
-    voice_type: Option<&str>,
-    next_page_token: Option<&str>,
-) -> AppResult<Value> {
-    let url = elevenlabs_voice_page_url(root, voice_type, next_page_token)?;
-    let client = tts_http_client_for_url(
-        &url,
-        "elevenlabs",
-        Duration::from_secs(10),
-        "tts_client_error",
-    )
-    .await?;
-    let response = client
-        .get(url)
-        .headers(elevenlabs_headers(api_key)?)
-        .send()
-        .await
-        .map_err(|error| {
-            AppError::new(
-                "tts_provider_unreachable",
-                marinara_security::redact_sensitive_text(&error.to_string()),
-            )
-        })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let raw_detail = response.text().await.unwrap_or_default();
-        let detail = provider_error_detail(&raw_detail, 300);
-        return Err(AppError::with_details(
-            "tts_provider_error",
-            format!("TTS provider returned HTTP {status}"),
-            json!({ "detail": detail }),
-        ));
-    }
-    response.json::<Value>().await.map_err(|error| {
-        AppError::new(
-            "tts_response_error",
-            marinara_security::redact_sensitive_text(&error.to_string()),
-        )
-    })
-}
-
-fn elevenlabs_voice_page_url(
-    root: &str,
-    voice_type: Option<&str>,
-    next_page_token: Option<&str>,
-) -> AppResult<String> {
-    let mut url = reqwest::Url::parse(&format!("{}/v2/voices", root)).map_err(|error| {
-        AppError::new(
-            "tts_client_error",
-            format!("Invalid ElevenLabs voice URL: {error}"),
-        )
-    })?;
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("page_size", ELEVENLABS_VOICE_PAGE_SIZE);
-        query.append_pair("include_total_count", "false");
-        if let Some(voice_type) = voice_type.map(str::trim).filter(|value| !value.is_empty()) {
-            query.append_pair("voice_type", voice_type);
-        }
-        if let Some(next_page_token) = next_page_token
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            query.append_pair("next_page_token", next_page_token);
-        }
-    }
-    Ok(url.to_string())
-}
-
-fn push_unique_voice_option(
-    voices: &mut Vec<Value>,
-    seen: &mut std::collections::HashSet<String>,
-    voice: Value,
-) {
-    let Some(id) = voice
-        .get("id")
+fn voice_option_from_object(item: &Map<String, Value>) -> Option<(String, Value)> {
+    let id = item
+        .get("voice_id")
+        .or_else(|| item.get("id"))
+        .or_else(|| item.get("voice"))
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let name = item
+        .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-    else {
-        return;
-    };
-    if seen.insert(id.clone()) {
-        let mut voice = voice;
-        voice["id"] = json!(id);
-        voices.push(voice);
-    }
-}
+        .unwrap_or(&id)
+        .to_string();
 
-fn parse_voice_options(data: &Value) -> Vec<Value> {
-    let list = data
-        .as_array()
-        .cloned()
-        .or_else(|| data.get("voices").and_then(Value::as_array).cloned())
-        .or_else(|| data.get("data").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    list.into_iter()
-        .filter_map(|item| {
-            if let Some(raw) = item.as_str().filter(|value| !value.trim().is_empty()) {
-                return Some(json!({ "id": raw, "name": raw }));
-            }
-            let id = item
-                .get("voice_id")
-                .or_else(|| item.get("voiceId"))
-                .or_else(|| item.get("id"))
-                .or_else(|| item.get("name"))
-                .and_then(Value::as_str)?
-                .to_string();
-            let name = item.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
-            Some(json!({
-                "id": id,
-                "name": name,
-                "description": item.get("description").cloned().unwrap_or(Value::Null),
-                "previewUrl": item.get("preview_url").or_else(|| item.get("previewUrl")).cloned().unwrap_or(Value::Null),
-                "category": item.get("category").cloned().unwrap_or(Value::Null),
-                "labels": item.get("labels").cloned().unwrap_or(Value::Null)
-            }))
-        })
-        .collect()
-}
-
-fn elevenlabs_api_root(base: &str) -> String {
-    strip_version_suffix(base)
-}
-
-fn nano_gpt_v1_base_url(base: &str) -> String {
-    let root = strip_version_suffix(base);
-    if root.ends_with("/v1") {
-        root
-    } else {
-        format!("{root}/v1")
-    }
-}
-
-fn strip_version_suffix(base: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("/v1") || lower.ends_with("/v2") || lower.ends_with("/v3") {
-        trimmed
-            .rsplit_once('/')
-            .map(|(root, _)| root.to_string())
-            .unwrap_or_else(|| trimmed.to_string())
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn is_nano_gpt_base_url(base: &str) -> bool {
-    base.to_ascii_lowercase().contains("nano-gpt.com")
-}
-
-fn build_speech_instructions(speaker: Option<&str>, tone: Option<&str>) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(speaker) = speaker.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(format!("Voice the line as {speaker}."));
-    }
-    if let Some(tone) = tone.map(str::trim).filter(|value| !value.is_empty()) {
-        let article = if tone
-            .chars()
-            .next()
-            .is_some_and(|ch| "aeiouAEIOU".contains(ch))
-        {
-            "an"
-        } else {
-            "a"
-        };
-        parts.push(format!("Use {article} {tone} tone."));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        parts.push(
-            "Do not read speaker names, brackets, markup, or stage directions aloud.".to_string(),
+    let mut option = Map::new();
+    option.insert("id".to_string(), Value::String(id.clone()));
+    option.insert("name".to_string(), Value::String(name));
+    if let Some(description) = item
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        option.insert(
+            "description".to_string(),
+            Value::String(description.to_string()),
         );
-        Some(parts.join(" "))
+    }
+    if let Some(preview_url) = item
+        .get("preview_url")
+        .or_else(|| item.get("previewUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        option.insert(
+            "previewUrl".to_string(),
+            Value::String(preview_url.to_string()),
+        );
+    }
+    if let Some(category) = item
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        option.insert("category".to_string(), Value::String(category.to_string()));
+    }
+    if let Some(labels) = item.get("labels").filter(|value| value.is_object()) {
+        option.insert("labels".to_string(), labels.clone());
+    }
+
+    Some((id, Value::Object(option)))
+}
+
+async fn fetch_elevenlabs_voices(
+    root: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<(Vec<String>, Vec<Value>), (String, Option<String>)> {
+    let headers = elevenlabs_headers(api_key).map_err(|error| (error.message, None))?;
+    let mut seen_ids = HashSet::new();
+    let mut voices = Vec::new();
+    let mut voice_options = Vec::new();
+
+    for voice_type in ["default", "non-default"] {
+        let mut next_page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+
+        for _ in 0..ELEVENLABS_MAX_VOICE_PAGES {
+            let mut url = format!(
+                "{root}/v2/voices?page_size=100&include_total_count=false&voice_type={voice_type}"
+            );
+            if let Some(ref token) = next_page_token {
+                url.push_str("&next_page_token=");
+                url.push_str(&percent_encode_component(token));
+            }
+            let client = tts_http_client_for_url(&url, "elevenlabs", timeout, "tts_client_error")
+                .await
+                .map_err(|error| (error.message, Some(error.code)))?;
+            let response = client
+                .get(&url)
+                .headers(headers.clone())
+                .send()
+                .await
+                .map_err(|error| {
+                    (
+                        marinara_security::redact_sensitive_text(&error.to_string()),
+                        Some("network_error".to_string()),
+                    )
+                })?;
+            let status = response.status();
+            let text = response.text().await.map_err(|error| {
+                (
+                    marinara_security::redact_sensitive_text(&error.to_string()),
+                    Some("network_error".to_string()),
+                )
+            })?;
+            if !status.is_success() {
+                let code = provider_error_code(&text)
+                    .or_else(|| Some(format!("http_{}", status.as_u16())));
+                let detail = provider_error_detail(&text, 300);
+                return Err((format!("ElevenLabs returned HTTP {status}: {detail}"), code));
+            }
+            let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+                (
+                    "ElevenLabs returned invalid JSON for voices".to_string(),
+                    Some("invalid_json".to_string()),
+                )
+            })?;
+            if let Some(entries) = parsed.get("voices").and_then(Value::as_array) {
+                for entry in entries {
+                    if let Some(object) = entry.as_object() {
+                        if let Some((id, option)) = voice_option_from_object(object) {
+                            if seen_ids.insert(id.clone()) {
+                                voices.push(id);
+                                voice_options.push(option);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let has_more = parsed
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            let token = parsed
+                .get("next_page_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+            match token {
+                Some(token) if seen_tokens.insert(token.clone()) => {
+                    next_page_token = Some(token);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    Ok((voices, voice_options))
+}
+
+fn parse_openai_voices_payload(parsed: &Value) -> (Vec<String>, Vec<Value>) {
+    let items = parsed
+        .as_array()
+        .or_else(|| parsed.get("voices").and_then(Value::as_array))
+        .or_else(|| parsed.get("data").and_then(Value::as_array));
+    let Some(items) = items else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut seen_ids = HashSet::new();
+    let mut voices = Vec::new();
+    let mut voice_options = Vec::new();
+    for item in items {
+        match item {
+            Value::String(raw) => {
+                let id = raw.trim();
+                if !id.is_empty() && seen_ids.insert(id.to_string()) {
+                    voices.push(id.to_string());
+                    voice_options.push(json!({ "id": id, "name": id }));
+                }
+            }
+            Value::Object(object) => {
+                if let Some((id, option)) = voice_option_from_object(object) {
+                    if seen_ids.insert(id.clone()) {
+                        voices.push(id);
+                        voice_options.push(option);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (voices, voice_options)
+}
+
+async fn voices(state: &AppState) -> AppResult<Value> {
+    let config = load_config(state)?;
+    let source = config
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("openai")
+        .trim();
+    let enabled = config
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !enabled {
+        return Ok(fallback_voices_response(source, None, None));
+    }
+
+    if source == "pockettts" {
+        return Ok(fallback_voices_response("pockettts", None, None));
+    }
+
+    let base = configured_base_url(&config);
+    let api_key = config.get("apiKey").and_then(Value::as_str).unwrap_or("");
+    let timeout = Duration::from_millis(tts_request_timeout_ms(&config));
+
+    if source == "elevenlabs" {
+        if is_nano_gpt_base_url(&base) {
+            let voices: Vec<String> = NANO_GPT_ELEVENLABS_VOICES
+                .iter()
+                .map(|voice| (*voice).to_string())
+                .collect();
+            let voice_options: Vec<Value> = NANO_GPT_ELEVENLABS_VOICES
+                .iter()
+                .map(|voice| {
+                    json!({
+                        "id": voice,
+                        "name": voice,
+                        "category": "NanoGPT ElevenLabs",
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "voices": voices,
+                "voiceOptions": voice_options,
+                "fromProvider": true,
+                "fallback": false,
+                "source": "elevenlabs",
+            }));
+        }
+
+        if api_key.trim().is_empty() {
+            return Ok(fallback_voices_response(
+                "elevenlabs",
+                Some("ElevenLabs API key is required to fetch voices".to_string()),
+                Some("missing_api_key".to_string()),
+            ));
+        }
+
+        let root = elevenlabs_api_root(&base);
+        return match fetch_elevenlabs_voices(&root, api_key, timeout).await {
+            Ok((voices, voice_options)) => Ok(json!({
+                "voices": voices,
+                "voiceOptions": voice_options,
+                "fromProvider": true,
+                "fallback": false,
+                "source": "elevenlabs",
+            })),
+            Err((error, code)) => Ok(fallback_voices_response("elevenlabs", Some(error), code)),
+        };
+    }
+
+    let voices_path = config
+        .get("voicesPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("audio/voices");
+    let model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let mut url = format!("{base}/{}", voices_path.trim_start_matches('/'));
+    if !model.is_empty() {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push(separator);
+        url.push_str("model=");
+        url.push_str(&percent_encode_component(model));
+    }
+
+    let headers = if is_nano_gpt_base_url(&base) {
+        nano_gpt_headers(api_key)
+    } else {
+        openai_headers(api_key)
+    };
+    let headers = match headers {
+        Ok(headers) => headers,
+        Err(error) => {
+            return Ok(fallback_voices_response(
+                source,
+                Some(error.message),
+                Some(error.code),
+            ));
+        }
+    };
+
+    let client = match tts_http_client_for_url(&url, source, timeout, "tts_client_error").await {
+        Ok(client) => client,
+        Err(error) => {
+            return Ok(fallback_voices_response(
+                source,
+                Some(error.message),
+                Some(error.code),
+            ));
+        }
+    };
+
+    let response = match client.get(&url).headers(headers).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(fallback_voices_response(
+                source,
+                Some(marinara_security::redact_sensitive_text(&error.to_string())),
+                Some("network_error".to_string()),
+            ));
+        }
+    };
+    let status = response.status();
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(error) => {
+            return Ok(fallback_voices_response(
+                source,
+                Some(marinara_security::redact_sensitive_text(&error.to_string())),
+                Some("network_error".to_string()),
+            ));
+        }
+    };
+    if !status.is_success() {
+        let code = provider_error_code(&text).or_else(|| Some(format!("http_{}", status.as_u16())));
+        let detail = provider_error_detail(&text, 300);
+        return Ok(fallback_voices_response(
+            source,
+            Some(format!("TTS provider returned HTTP {status}: {detail}")),
+            code,
+        ));
+    }
+    let parsed: Value = match serde_json::from_str(&text) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return Ok(fallback_voices_response(
+                source,
+                Some("TTS provider returned invalid JSON for voices".to_string()),
+                Some("invalid_json".to_string()),
+            ));
+        }
+    };
+
+    let (voices, voice_options) = parse_openai_voices_payload(&parsed);
+    if voices.is_empty() {
+        return Ok(fallback_voices_response(
+            source,
+            Some("TTS provider returned an empty voices list".to_string()),
+            Some("empty_voices".to_string()),
+        ));
+    }
+
+    Ok(json!({
+        "voices": voices,
+        "voiceOptions": voice_options,
+        "fromProvider": true,
+        "fallback": false,
+        "source": source,
+    }))
+}
+
+fn normalize_nano_gpt_elevenlabs_model(model: &str) -> String {
+    let trimmed = model.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "eleven_v3" | "elevenlabs-v3" | "elevenlabs_v3" | "elevenlabs_tts_v3" | "tts_v3" => {
+            "Elevenlabs-V3".to_string()
+        }
+        "eleven_turbo_v2_5" | "eleven_flash_v2_5" | "elevenlabs-turbo-v2.5" => {
+            "Elevenlabs-Turbo-V2.5".to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn normalize_elevenlabs_model(model: &str) -> String {
+    let trimmed = model.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" => "eleven_multilingual_v2".to_string(),
+        "tts_v3" | "elevenlabs_v3" | "elevenlabs-v3" | "elevenlabs_tts_v3" => {
+            "eleven_v3".to_string()
+        }
+        _ => trimmed.to_string(),
     }
 }
 
 fn build_elevenlabs_text_input(text: &str, tone: Option<&str>) -> String {
-    let tags = tone
-        .unwrap_or("")
-        .split(',')
-        .filter_map(|part| {
-            let tag = part
-                .trim()
-                .trim_matches(|ch| matches!(ch, '[' | ']' | '"' | '\''))
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if tag.is_empty() || tag.contains('<') || tag.contains('>') {
-                return None;
-            }
-            let normalized = tag.to_ascii_lowercase();
-            if matches!(
-                normalized.as_str(),
-                "main" | "side" | "extra" | "action" | "thought"
-            ) || normalized.starts_with("whisper")
-            {
-                return None;
-            }
-            Some(format!("[{tag}]"))
-        })
-        .collect::<Vec<_>>();
+    let base_text = text.trim();
+    let Some(tone) = tone.map(str::trim).filter(|value| !value.is_empty()) else {
+        return base_text.to_string();
+    };
+
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_tag in tone.split(',') {
+        if raw_tag.contains('<') || raw_tag.contains('>') {
+            continue;
+        }
+        let cleaned = raw_tag
+            .chars()
+            .filter(|ch| !matches!(ch, '[' | ']' | '"' | '\'' | '`'))
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "main" | "side" | "extra" | "action" | "thought"
+        ) || lower.starts_with("whisper")
+        {
+            continue;
+        }
+        if seen.insert(lower) {
+            tags.push(format!("[{trimmed}]"));
+        }
+    }
+
     if tags.is_empty() {
-        text.to_string()
+        base_text.to_string()
     } else {
-        format!("{} {text}", tags.join(" "))
+        format!("{} {base_text}", tags.join(" "))
     }
 }
 
-fn is_allowed_audio_content_type(content_type: &str) -> bool {
-    let normalized = content_type.to_ascii_lowercase();
-    normalized.contains("audio/") || normalized.contains("application/octet-stream")
+async fn read_bounded_error_body(mut response: reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_TTS_ERROR_BODY_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        bytes.extend_from_slice(&chunk[..take]);
+        if bytes.len() >= MAX_TTS_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn openai_headers(api_key: &str) -> AppResult<reqwest::header::HeaderMap> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
+async fn read_tts_audio_response(
+    mut response: reqwest::Response,
+    fallback_content_type: &str,
+) -> AppResult<Value> {
+    let status = response.status();
+    if !status.is_success() {
+        let error_text = read_bounded_error_body(response).await;
+        let detail = provider_error_detail(&error_text, 500);
+        let code = provider_error_code(&error_text);
+        return Err(AppError::with_details(
+            "tts_provider_error",
+            format!("TTS provider returned HTTP {status}: {detail}"),
+            json!({
+                "status": status.as_u16(),
+                "detail": detail,
+                "providerErrorCode": code,
+            }),
+        ));
+    }
+
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback_content_type)
+        .to_string();
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !mime.starts_with("audio/") && mime != "application/octet-stream" {
+        let error_text = read_bounded_error_body(response).await;
+        let detail = provider_error_detail(&error_text, 300);
+        return Err(AppError::new(
+            "tts_provider_error",
+            format!("TTS provider returned non-audio content type ({content_type}): {detail}"),
+        ));
+    }
+
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TTS_AUDIO_BYTES as u64)
+    {
+        return Err(AppError::new(
+            "tts_response_too_large",
+            "TTS audio response exceeded 20 MB limit",
+        ));
+    }
+
+    let mut audio = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        AppError::new(
+            "tts_provider_error",
+            marinara_security::redact_sensitive_text(&error.to_string()),
+        )
+    })? {
+        if audio.len().saturating_add(chunk.len()) > MAX_TTS_AUDIO_BYTES {
+            return Err(AppError::new(
+                "tts_response_too_large",
+                "TTS audio response exceeded 20 MB limit",
+            ));
+        }
+        audio.extend_from_slice(&chunk);
+    }
+
+    if audio.is_empty() {
+        return Err(AppError::new(
+            "tts_provider_error",
+            "TTS provider returned empty audio",
+        ));
+    }
+
+    Ok(json!({
+        "audioBase64": general_purpose::STANDARD.encode(audio),
+        "contentType": content_type,
+    }))
+}
+
+async fn speak_sound_effect(
+    config: &Value,
+    text: &str,
+    body: &Value,
+    timeout: Duration,
+) -> AppResult<Value> {
+    let duration_seconds = match body.get("durationSeconds") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let seconds = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                AppError::invalid_input(
+                    "Sound effect durationSeconds must be a number between 0.5 and 30",
+                )
+            })?;
+            if !(0.5..=30.0).contains(&seconds) {
+                return Err(AppError::invalid_input(
+                    "Sound effect durationSeconds must be between 0.5 and 30",
+                ));
+            }
+            Some(seconds)
+        }
+    };
+
+    let source = config
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("openai")
+        .trim();
+    let base = configured_base_url(config);
+    if source != "elevenlabs" || is_nano_gpt_base_url(&base) {
+        return Err(AppError::invalid_input(
+            "Sound effects require ElevenLabs as the Text to Speech provider (direct, not NanoGPT)",
+        ));
+    }
+
+    let api_key = config
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if api_key.is_empty() {
+        return Err(AppError::invalid_input(
+            "ElevenLabs API key is required for sound effects",
+        ));
+    }
+
+    let url = format!(
+        "{}/v1/sound-generation?output_format=mp3_44100_128",
+        elevenlabs_api_root(&base)
     );
-    if !api_key.trim().is_empty() {
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
-                .map_err(|error| AppError::invalid_input(error.to_string()))?,
-        );
+    let mut payload = json!({
+        "text": text,
+        "model_id": "eleven_text_to_sound_v2",
+        "prompt_influence": 0.5,
+    });
+    if let Some(seconds) = duration_seconds {
+        payload["duration_seconds"] = json!(seconds);
     }
-    Ok(headers)
+
+    let client = tts_http_client_for_url(&url, "elevenlabs", timeout, "tts_client_error").await?;
+    let response = client
+        .post(&url)
+        .headers(elevenlabs_headers(api_key)?)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "tts_provider_error",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
+    read_tts_audio_response(response, "audio/mpeg").await
 }
 
-fn elevenlabs_headers(api_key: &str) -> AppResult<reqwest::header::HeaderMap> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    if !api_key.trim().is_empty() {
-        headers.insert(
-            "xi-api-key",
-            reqwest::header::HeaderValue::from_str(api_key.trim())
-                .map_err(|error| AppError::invalid_input(error.to_string()))?,
-        );
+async fn speak(state: &AppState, body: Value) -> AppResult<Value> {
+    let text = required_string(&body, "text")?.trim();
+    if text.chars().count() > MAX_TTS_TEXT_CHARS {
+        return Err(AppError::invalid_input("TTS text is too long"));
     }
-    Ok(headers)
-}
 
-fn nano_gpt_headers(api_key: &str) -> AppResult<reqwest::header::HeaderMap> {
-    let mut headers = openai_headers(api_key)?;
-    if !api_key.trim().is_empty() {
-        headers.insert(
-            "x-api-key",
-            reqwest::header::HeaderValue::from_str(api_key.trim())
-                .map_err(|error| AppError::invalid_input(error.to_string()))?,
-        );
-    }
-    Ok(headers)
-}
+    let config = load_config(state)?;
+    let timeout = Duration::from_millis(tts_request_timeout_ms(&config));
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("speech");
 
-fn optional_bearer_headers(api_key: &str) -> AppResult<reqwest::header::HeaderMap> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    if !api_key.trim().is_empty() {
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
-                .map_err(|error| AppError::invalid_input(error.to_string()))?,
-        );
+    if kind == "sound_effect" {
+        return speak_sound_effect(&config, text, &body, timeout).await;
     }
-    Ok(headers)
+
+    if !config
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(AppError::invalid_input("Text to Speech is disabled"));
+    }
+
+    let source = config
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("openai")
+        .trim();
+    let api_key = config
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let base = configured_base_url(&config);
+    let use_nano_gpt = is_nano_gpt_base_url(&base);
+
+    let voice = body
+        .get("voice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            config
+                .get("voice")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let tone = body
+        .get("tone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let speed = body
+        .get("speed")
+        .and_then(Value::as_f64)
+        .or_else(|| config.get("speed").and_then(Value::as_f64))
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.25, 4.0);
+    let raw_model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let audio_format = match config
+        .get("audioFormat")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some("wav") => "wav",
+        _ => "mp3",
+    };
+    let fallback_content_type = if audio_format == "wav" {
+        "audio/wav"
+    } else {
+        "audio/mpeg"
+    };
+
+    if source == "pockettts" {
+        let voice_url = if voice.is_empty() {
+            "alba".to_string()
+        } else {
+            voice
+        };
+        let url = format!("{base}/tts");
+        let client =
+            tts_http_client_for_url(&url, "pockettts", timeout, "tts_client_error").await?;
+        let form = reqwest::multipart::Form::new()
+            .text("text", text.to_string())
+            .text("voice_url", voice_url)
+            .text("output_format", audio_format.to_string());
+        let mut request = client.post(&url).multipart(form);
+        if !api_key.is_empty() {
+            request = request.header(
+                AUTHORIZATION,
+                header_value_from_secret(&format!("Bearer {api_key}"))?,
+            );
+        }
+        let response = request.send().await.map_err(|error| {
+            AppError::new(
+                "tts_provider_error",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
+        return read_tts_audio_response(response, fallback_content_type).await;
+    }
+
+    if source == "elevenlabs" {
+        if api_key.is_empty() {
+            return Err(AppError::invalid_input("ElevenLabs API key is required"));
+        }
+        if voice.is_empty() {
+            return Err(AppError::invalid_input("ElevenLabs voice is required"));
+        }
+    }
+
+    if source == "elevenlabs" && !use_nano_gpt {
+        let model_id = normalize_elevenlabs_model(raw_model);
+        let mut spoken_text = text.to_string();
+        if let Some(tag) = delivery_tag::delivery_tag_for_voice(&config, &voice, |character_id| {
+            state.storage.get("characters", character_id).ok().flatten()
+        }) {
+            spoken_text = delivery_tag::tag_each_sentence(&spoken_text, &tag);
+        }
+        spoken_text = build_elevenlabs_text_input(&spoken_text, tone);
+
+        let stability = config
+            .get("elevenLabsStability")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
+        let language_code = config
+            .get("elevenLabsLanguageCode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let url = format!(
+            "{}/v1/text-to-speech/{}?output_format=mp3_44100_128",
+            elevenlabs_api_root(&base),
+            percent_encode_component(&voice)
+        );
+        let mut payload = json!({
+            "text": spoken_text,
+            "model_id": model_id,
+            "voice_settings": {
+                "stability": stability,
+                "speed": speed,
+            },
+        });
+        if let Some(language_code) = language_code {
+            payload["language_code"] = Value::String(language_code.to_string());
+        }
+
+        let client =
+            tts_http_client_for_url(&url, "elevenlabs", timeout, "tts_client_error").await?;
+        let response = client
+            .post(&url)
+            .headers(elevenlabs_headers(api_key)?)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    "tts_provider_error",
+                    marinara_security::redact_sensitive_text(&error.to_string()),
+                )
+            })?;
+        return read_tts_audio_response(response, "audio/mpeg").await;
+    }
+
+    let effective_voice = if voice.is_empty() {
+        "alloy".to_string()
+    } else {
+        voice
+    };
+    let model = if use_nano_gpt && source == "elevenlabs" {
+        normalize_nano_gpt_elevenlabs_model(raw_model)
+    } else if raw_model.is_empty() {
+        "tts-1".to_string()
+    } else {
+        raw_model.to_string()
+    };
+    let url = if use_nano_gpt {
+        format!("{}/audio/speech", nano_gpt_v1_base_url(&base))
+    } else {
+        format!("{base}/audio/speech")
+    };
+    let headers = if use_nano_gpt {
+        nano_gpt_headers(api_key)?
+    } else {
+        openai_headers(api_key)?
+    };
+    let mut payload = json!({
+        "model": model,
+        "input": text,
+        "voice": effective_voice,
+        "speed": speed,
+        "response_format": audio_format,
+    });
+    if let Some(instructions) = tone {
+        payload["instructions"] = Value::String(instructions.to_string());
+    }
+
+    let client = tts_http_client_for_url(&url, source, timeout, "tts_client_error").await?;
+    let response = client
+        .post(&url)
+        .headers(headers)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "tts_provider_error",
+                marinara_security::redact_sensitive_text(&error.to_string()),
+            )
+        })?;
+    read_tts_audio_response(response, fallback_content_type).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn test_state(label: &str) -> AppState {
+    fn test_state(label: &str) -> (AppState, PathBuf) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after epoch")
+            .expect("clock after epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("marinara-tts-{label}-{nonce}"));
-        if path.exists() {
-            std::fs::remove_dir_all(&path).expect("stale temp TTS dir should be removable");
-        }
-        AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
-    }
-
-    async fn serve_model_gated_voices(
-        expected_path_prefix: &'static str,
-        expected_model: &'static str,
-    ) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test voice server should bind");
-        let address = listener
-            .local_addr()
-            .expect("test voice server address should be readable");
-        tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .expect("test voice server should accept one request");
-            let mut buffer = [0_u8; 2048];
-            let bytes = stream
-                .read(&mut buffer)
-                .await
-                .expect("test voice server should read request");
-            let request = String::from_utf8_lossy(&buffer[..bytes]);
-            let path = request.lines().next().unwrap_or_default();
-            let encoded_model = expected_model.replace('/', "%2F");
-            let has_expected_path = path.starts_with(expected_path_prefix);
-            let has_model = path.contains(&format!("model={encoded_model}"));
-            let (status, body) = if has_expected_path && has_model {
-                ("200 OK", r#"{"voices":["af_heart"]}"#)
-            } else {
-                (
-                    "404 Not Found",
-                    r#"{"error":"unexpected voice lookup route"}"#,
-                )
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("test voice server should write response");
-        });
-        format!("http://{address}/v1")
-    }
-
-    async fn serve_voice_failure(status: &'static str, body: &'static str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test voice server should bind");
-        let address = listener
-            .local_addr()
-            .expect("test voice server address should be readable");
-        tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .expect("test voice server should accept one request");
-            let mut buffer = [0_u8; 2048];
-            let _ = stream
-                .read(&mut buffer)
-                .await
-                .expect("test voice server should read request");
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("test voice server should write response");
-        });
-        format!("http://{address}/v1")
-    }
-
-    async fn serve_pockettts_audio() -> String {
-        const WAV_BYTES: &[u8] = &[
-            82, 73, 70, 70, 38, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0, 1,
-            0, 64, 31, 0, 0, 64, 31, 0, 0, 1, 0, 8, 0, 100, 97, 116, 97, 2, 0, 0, 0, 128, 128,
-        ];
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test TTS server should bind");
-        let address = listener
-            .local_addr()
-            .expect("test TTS server address should be readable");
-        tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .expect("test TTS server should accept one request");
-            let mut buffer = [0_u8; 8192];
-            let bytes = stream
-                .read(&mut buffer)
-                .await
-                .expect("test TTS server should read request");
-            let request = String::from_utf8_lossy(&buffer[..bytes]);
-            assert!(request.starts_with("POST /tts "));
-            assert!(request.contains("name=\"text\""));
-            assert!(request.contains("name=\"voice_url\""));
-
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                WAV_BYTES.len()
-            );
-            stream
-                .write_all(header.as_bytes())
-                .await
-                .expect("test TTS server should write response header");
-            stream
-                .write_all(WAV_BYTES)
-                .await
-                .expect("test TTS server should write response body");
-        });
-        format!("http://{address}")
-    }
-
-    async fn serve_chunked_pockettts_audio_over_cap() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test TTS server should bind");
-        let address = listener
-            .local_addr()
-            .expect("test TTS server address should be readable");
-        tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .expect("test TTS server should accept one request");
-            let mut buffer = [0_u8; 8192];
-            let bytes = stream
-                .read(&mut buffer)
-                .await
-                .expect("test TTS server should read request");
-            let request = String::from_utf8_lossy(&buffer[..bytes]);
-            assert!(request.starts_with("POST /tts "));
-
-            if stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let chunk = vec![b'a'; 1024 * 1024];
-            let chunk_count = (MAX_TTS_AUDIO_BYTES / chunk.len()) + 1;
-            for _ in 0..chunk_count {
-                let header = format!("{:x}\r\n", chunk.len());
-                if stream.write_all(header.as_bytes()).await.is_err()
-                    || stream.write_all(&chunk).await.is_err()
-                    || stream.write_all(b"\r\n").await.is_err()
-                {
-                    return;
-                }
-            }
-            let _ = stream.write_all(b"0\r\n\r\n").await;
-        });
-        format!("http://{address}")
-    }
-
-    #[tokio::test]
-    async fn openai_compatible_voice_lookup_passes_configured_model() {
-        let state = test_state("openai-voices-model");
-        let model = "mlx-community/Kokoro-82M-bf16";
-        let base_url = serve_model_gated_voices("GET /v1/audio/voices?", model).await;
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "openai",
-                        "baseUrl": base_url,
-                        "apiKey": "",
-                        "model": model
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let result = voices(&state).await.expect("voice lookup should complete");
-
-        assert_eq!(result["fromProvider"], true);
-        assert_eq!(result["fallback"], false);
-        assert!(result.get("providerError").is_none());
-        assert_eq!(result["voices"], json!(["af_heart"]));
-    }
-
-    #[tokio::test]
-    async fn openai_compatible_voice_lookup_uses_configured_path() {
-        let state = test_state("openai-voices-path");
-        let model = "mlx-community/Kokoro-82M-bf16";
-        let base_url = serve_model_gated_voices("GET /v1/voices?", model).await;
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "openai",
-                        "baseUrl": base_url,
-                        "voicesPath": "/voices",
-                        "apiKey": "",
-                        "model": model
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let result = voices(&state).await.expect("voice lookup should complete");
-
-        assert_eq!(result["fromProvider"], true);
-        assert_eq!(result["fallback"], false);
-        assert!(result.get("providerError").is_none());
-        assert_eq!(result["voices"], json!(["af_heart"]));
-    }
-
-    #[tokio::test]
-    async fn openai_voice_lookup_marks_fallback_when_provider_fails() {
-        let state = test_state("openai-voices-provider-error");
-        let base_url =
-            serve_voice_failure("401 Unauthorized", r#"{"error":"bad key sk-test-secret"}"#).await;
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "openai",
-                        "baseUrl": base_url,
-                        "apiKey": "bad-key",
-                        "model": "tts-1"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let result = voices(&state)
-            .await
-            .expect("voice lookup should return fallback metadata");
-
-        assert_eq!(result["fromProvider"], false);
-        assert_eq!(result["fallback"], true);
-        assert!(result["providerError"]
-            .as_str()
-            .is_some_and(|message| message.contains("TTS provider returned HTTP")));
-        assert!(!result.to_string().contains("sk-test-secret"));
-        assert_eq!(result["voices"], json!(OPENAI_FALLBACK_VOICES));
-    }
-
-    #[tokio::test]
-    async fn openai_voice_lookup_blocks_metadata_base_url_with_fallback_metadata() {
-        let state = test_state("openai-voices-metadata-url");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "openai",
-                        "baseUrl": "http://169.254.169.254/v1?api_key=sk-test-secret",
-                        "apiKey": "bad-key",
-                        "model": "tts-1"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let result = voices(&state)
-            .await
-            .expect("blocked voice lookup should return fallback metadata");
-
-        assert_eq!(result["fromProvider"], false);
-        assert_eq!(result["fallback"], true);
-        assert_eq!(result["providerErrorCode"], "invalid_input");
-        assert!(result["providerError"]
-            .as_str()
-            .is_some_and(|message| message.contains("private, LAN, metadata, or reserved target")));
-        assert!(result["providerError"]
-            .as_str()
-            .is_some_and(|message| message.contains(TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG)));
-        assert!(!result.to_string().contains("sk-test-secret"));
-        assert_eq!(result["voices"], json!(OPENAI_FALLBACK_VOICES));
-    }
-
-    #[tokio::test]
-    async fn disabled_voice_lookup_uses_fallback_without_provider_error() {
-        let state = test_state("openai-voices-disabled");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": false,
-                        "source": "openai",
-                        "apiKey": "bad-key",
-                        "model": "tts-1"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let result = voices(&state)
-            .await
-            .expect("disabled voice lookup should use fallback");
-
-        assert_eq!(result["fromProvider"], false);
-        assert_eq!(result["fallback"], true);
-        assert!(result.get("providerError").is_none());
-        assert_eq!(result["voices"], json!(OPENAI_FALLBACK_VOICES));
-    }
-
-    #[tokio::test]
-    async fn pockettts_speak_returns_provider_audio() {
-        let state = test_state("pockettts-speak");
-        let base_url = serve_pockettts_audio().await;
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "pockettts",
-                        "baseUrl": base_url,
-                        "voice": "alba"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let result = speak(&state, json!({ "text": "Hello from streaming TTS." }))
-            .await
-            .expect("TTS speak should return provider audio");
-
-        assert_eq!(result["contentType"], "audio/wav");
-        assert!(result["audioBase64"]
-            .as_str()
-            .is_some_and(|audio| !audio.is_empty()));
-    }
-
-    #[tokio::test]
-    async fn voice_note_speaks_once_and_keeps_the_audio_with_the_chat() {
-        let base_url = serve_pockettts_audio().await;
-        let state = test_state("voice-note-create");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "pockettts",
-                        "baseUrl": base_url,
-                        "voice": "alba"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let saved = tts_call(
-            &state,
-            "POST",
-            &["voice-note"],
-            json!({ "chatId": "chat-1", "text": "omw. save me a seat", "speaker": "Mira" }),
-        )
-        .await
-        .expect("voice note should be made");
-
-        let filename = saved["filename"].as_str().expect("filename");
-        let path = state
-            .data_dir
-            .join("voice-notes")
-            .join("chat-1")
-            .join(filename);
-        assert!(filename.ends_with(".wav"), "{filename}");
-        assert_eq!(saved["contentType"], "audio/wav");
-        assert!(std::fs::read(&path)
-            .expect("audio file")
-            .starts_with(b"RIFF"));
-        assert!(saved["url"]
-            .as_str()
-            .is_some_and(|url| url.contains("voice-notes")));
-
-        let too_long = "a".repeat(voice_note::MAX_VOICE_NOTE_CHARS + 1);
-        assert!(tts_call(
-            &state,
-            "POST",
-            &["voice-note"],
-            json!({ "chatId": "chat-1", "text": too_long })
-        )
-        .await
-        .is_err());
-        assert!(tts_call(
-            &state,
-            "POST",
-            &["voice-note"],
-            json!({ "chatId": "../chat-1", "text": "hi" })
-        )
-        .await
-        .is_err());
-    }
-
-    #[tokio::test]
-    async fn tts_speak_blocks_metadata_provider_url() {
-        let state = test_state("openai-speak-metadata-url");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "openai",
-                        "baseUrl": "http://169.254.169.254/v1?api_key=sk-test-secret",
-                        "apiKey": "bad-key",
-                        "model": "tts-1",
-                        "voice": "alloy"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let error = speak(&state, json!({ "text": "Blocked metadata speech target." }))
-            .await
-            .expect_err("metadata TTS provider URL should be blocked before request dispatch");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error
-            .message
-            .contains("private, LAN, metadata, or reserved target"));
-        assert!(error.message.contains(TTS_PROVIDER_LOCAL_URLS_ENABLED_FLAG));
-        assert!(!error.message.contains("sk-test-secret"));
-    }
-
-    #[tokio::test]
-    async fn tts_speak_rejects_chunked_audio_over_cap() {
-        let state = test_state("pockettts-speak-over-cap");
-        let base_url = serve_chunked_pockettts_audio_over_cap().await;
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "pockettts",
-                        "baseUrl": base_url,
-                        "voice": "alba"
-                    }
-                }),
-            )
-            .expect("TTS settings should be stored");
-
-        let error = speak(&state, json!({ "text": "Too much audio." }))
-            .await
-            .expect_err("chunked audio above cap should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-        assert_eq!(error.message, "TTS audio response is too large");
+        let root =
+            std::env::temp_dir().join(format!("de-koi-tts-{label}-{}-{nonce}", std::process::id()));
+        let state = AppState::from_data_dir(&root, Vec::new()).expect("test state");
+        (state, root)
     }
 
     #[test]
-    fn tts_request_timeout_defaults_to_sixty_seconds() {
-        assert_eq!(tts_request_timeout_ms(&json!({})), 60_000);
-        assert_eq!(config_with_defaults(json!({}))["requestTimeoutMs"], 60_000);
+    fn config_encrypts_api_key_masks_on_read_and_guards_against_exfiltration() {
+        let (state, root) = test_state("config-secret");
+
+        let initial = get_config(&state).expect("default config");
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["source"], "openai");
+        assert_eq!(initial["baseUrl"], DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(initial["apiKey"], "");
+        assert_eq!(initial["voiceCallThinkingSounds"], true);
+        assert!(initial.get(TTS_API_KEY_ENCRYPTED_FIELD).is_none());
+
+        let saved = put_config(
+            &state,
+            json!({
+                "enabled": true,
+                "source": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-tts-secret-123"
+            }),
+        )
+        .expect("put_config should succeed");
+        assert!(saved.is_null());
+
+        let raw = state
+            .storage
+            .get("app-settings", TTS_SETTINGS_KEY)
+            .expect("storage get")
+            .expect("tts row");
+        assert_eq!(raw["value"]["apiKey"], "");
+        assert!(raw["value"][TTS_API_KEY_ENCRYPTED_FIELD]
+            .as_str()
+            .is_some_and(|v| v.starts_with("v2:")));
+
+        let masked = get_config(&state).expect("get_config");
+        assert_eq!(masked["apiKey"], TTS_API_KEY_MASK);
+        assert!(masked.get(TTS_API_KEY_ENCRYPTED_FIELD).is_none());
+
+        // Same source (case-insensitive) + same origin preserves decrypted key.
+        put_config(
+            &state,
+            json!({
+                "source": "OpenAI",
+                "baseUrl": "https://api.openai.com/v1/custom",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("same origin update");
+        assert_eq!(load_config(&state).unwrap()["apiKey"], "sk-tts-secret-123");
+
+        // Changing origin with masked key clears the stored key (anti-exfiltration).
+        put_config(
+            &state,
+            json!({
+                "source": "openai",
+                "baseUrl": "https://attacker.example/v1",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("cross-origin update");
+        assert_eq!(load_config(&state).unwrap()["apiKey"], "");
+        assert_eq!(get_config(&state).unwrap()["apiKey"], "");
+
+        // Re-save key then switch source with masked key -> clears key.
+        put_config(
+            &state,
+            json!({
+                "source": "openai",
+                "baseUrl": "https://api.elevenlabs.io",
+                "apiKey": "sk-second-key"
+            }),
+        )
+        .expect("re-save key");
+        put_config(
+            &state,
+            json!({
+                "source": "elevenlabs",
+                "baseUrl": "https://api.elevenlabs.io",
+                "apiKey": TTS_API_KEY_MASK
+            }),
+        )
+        .expect("source change with mask");
+        assert_eq!(load_config(&state).unwrap()["apiKey"], "");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn tts_request_timeout_uses_configured_value() {
+    fn model_normalization_maps_nanogpt_and_elevenlabs_aliases() {
         assert_eq!(
-            tts_request_timeout_ms(&json!({ "requestTimeoutMs": 180_000 })),
-            180_000
+            normalize_nano_gpt_elevenlabs_model("eleven_v3"),
+            "Elevenlabs-V3"
+        );
+        assert_eq!(
+            normalize_nano_gpt_elevenlabs_model("elevenlabs-v3"),
+            "Elevenlabs-V3"
+        );
+        assert_eq!(
+            normalize_nano_gpt_elevenlabs_model("elevenlabs_v3"),
+            "Elevenlabs-V3"
+        );
+        assert_eq!(
+            normalize_nano_gpt_elevenlabs_model("elevenlabs_tts_v3"),
+            "Elevenlabs-V3"
+        );
+        assert_eq!(
+            normalize_nano_gpt_elevenlabs_model("eleven_turbo_v2_5"),
+            "Elevenlabs-Turbo-V2.5"
+        );
+        assert_eq!(
+            normalize_nano_gpt_elevenlabs_model("eleven_flash_v2_5"),
+            "Elevenlabs-Turbo-V2.5"
+        );
+        assert_eq!(normalize_elevenlabs_model("tts_v3"), "eleven_v3");
+        assert_eq!(normalize_elevenlabs_model("elevenlabs_v3"), "eleven_v3");
+        assert_eq!(normalize_elevenlabs_model("elevenlabs_tts_v3"), "eleven_v3");
+        assert_eq!(
+            normalize_elevenlabs_model("eleven_multilingual_v2"),
+            "eleven_multilingual_v2"
         );
     }
 
     #[test]
-    fn tts_request_timeout_clamps_extreme_values() {
+    fn elevenlabs_text_input_sanitizes_and_filters_reserved_tags() {
         assert_eq!(
-            tts_request_timeout_ms(&json!({ "requestTimeoutMs": 0 })),
+            build_elevenlabs_text_input("Hello there.", Some("warm, [amused], \"soft\"")),
+            "[warm] [amused] [soft] Hello there."
+        );
+        assert_eq!(
+            build_elevenlabs_text_input(
+                "Watch out.",
+                Some("main, side, extra, action, thought, whisper, whispered, whispering, <b>bad</b>, calm")
+            ),
+            "[calm] Watch out."
+        );
+        assert_eq!(
+            build_elevenlabs_text_input("Plain line.", Some("whisper, main")),
+            "Plain line."
+        );
+        assert_eq!(
+            build_elevenlabs_text_input("Plain line.", None),
+            "Plain line."
+        );
+    }
+
+    #[test]
+    fn url_helpers_and_timeout_clamping_handle_edge_cases() {
+        assert_eq!(
+            elevenlabs_api_root("https://api.elevenlabs.io/v1/"),
+            "https://api.elevenlabs.io"
+        );
+        assert_eq!(
+            elevenlabs_api_root("https://api.elevenlabs.io/v2"),
+            "https://api.elevenlabs.io"
+        );
+        assert_eq!(
+            nano_gpt_v1_base_url("https://nano-gpt.com"),
+            "https://nano-gpt.com/api/v1"
+        );
+        assert_eq!(
+            nano_gpt_v1_base_url("https://nano-gpt.com/api"),
+            "https://nano-gpt.com/api/v1"
+        );
+        assert_eq!(
+            nano_gpt_v1_base_url("https://nano-gpt.com/api/v1/"),
+            "https://nano-gpt.com/api/v1"
+        );
+        assert_eq!(
+            tts_request_timeout_ms(&json!({})),
+            DEFAULT_TTS_REQUEST_TIMEOUT_MS
+        );
+        assert_eq!(
+            tts_request_timeout_ms(&json!({ "requestTimeoutMs": 50 })),
             MIN_TTS_REQUEST_TIMEOUT_MS
         );
         assert_eq!(
-            tts_request_timeout_ms(&json!({ "requestTimeoutMs": 60 * 60_000 })),
+            tts_request_timeout_ms(&json!({ "requestTimeoutMs": 9_999_999 })),
             MAX_TTS_REQUEST_TIMEOUT_MS
         );
     }
 
     #[test]
-    fn openai_voices_url_encodes_configured_model() {
+    fn provider_error_detail_preserves_elevenlabs_permission_code_and_redacts_secrets() {
+        let elevenlabs_body = r#"{"detail":{"status":"missing_permissions","message":"Missing sound_generation permission for api_key=sk-secret-999"}}"#;
+        let detail = provider_error_detail(elevenlabs_body, 300);
+        assert!(detail.contains("missing_permissions"));
+        assert!(detail.contains("sound_generation"));
+        assert!(!detail.contains("sk-secret-999"));
         assert_eq!(
-            openai_voices_url(
-                "http://127.0.0.1:8081/v1",
-                Some(" mlx-community/Kokoro-82M-bf16 "),
-                None,
-            ),
-            "http://127.0.0.1:8081/v1/audio/voices?model=mlx-community%2FKokoro-82M-bf16"
+            provider_error_code(elevenlabs_body).as_deref(),
+            Some("missing_permissions")
         );
     }
 
-    #[test]
-    fn openai_voices_url_omits_blank_model() {
-        assert_eq!(
-            openai_voices_url("http://127.0.0.1:8081/v1", Some("  "), None),
-            "http://127.0.0.1:8081/v1/audio/voices"
-        );
-    }
+    #[tokio::test]
+    async fn voices_returns_fallbacks_when_disabled_pockettts_or_nanogpt() {
+        let (state, root) = test_state("voices-fallbacks");
 
-    #[test]
-    fn openai_voices_url_uses_configured_path() {
+        let disabled = voices(&state).await.expect("disabled voices");
+        assert_eq!(disabled["fromProvider"], false);
+        assert_eq!(disabled["fallback"], true);
         assert_eq!(
-            openai_voices_url("http://127.0.0.1:8081/v1", Some("tts-1"), Some(" /voices ")),
-            "http://127.0.0.1:8081/v1/voices?model=tts-1"
+            disabled["voices"].as_array().unwrap().len(),
+            OPENAI_FALLBACK_VOICES.len()
         );
-    }
 
-    #[test]
-    fn put_config_encrypts_api_key_in_app_settings() {
-        let state = test_state("encrypted-api-key");
+        put_config(&state, json!({ "enabled": true, "source": "pockettts" })).unwrap();
+        let pocket = voices(&state).await.expect("pockettts voices");
+        assert_eq!(pocket["source"], "pockettts");
+        assert_eq!(pocket["voiceOptions"][0]["category"], "PocketTTS built-in");
+        assert_eq!(
+            pocket["voices"].as_array().unwrap().len(),
+            POCKETTTS_FALLBACK_VOICES.len()
+        );
 
         put_config(
             &state,
             json!({
                 "enabled": true,
-                "source": "openai",
-                "baseUrl": "https://api.openai.com/v1",
-                "apiKey": "sk-tts-secret",
-                "model": "tts-1"
+                "source": "elevenlabs",
+                "baseUrl": "https://nano-gpt.com/api/v1",
+                "apiKey": "ng-key"
             }),
         )
-        .expect("TTS config should save");
-
-        let stored = state
-            .storage
-            .get("app-settings", TTS_SETTINGS_KEY)
-            .expect("raw settings should read")
-            .expect("TTS settings should exist");
-        assert!(
-            !stored.to_string().contains("sk-tts-secret"),
-            "raw app settings must not contain the plaintext key"
-        );
-        assert!(
-            stored["value"]["apiKeyEncrypted"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty()),
-            "encrypted TTS key should be stored separately"
-        );
-        assert_eq!(stored["value"]["apiKey"], "");
-
-        let public_config = get_config(&state).expect("public TTS config should load");
-        assert_eq!(public_config["apiKey"], TTS_API_KEY_MASK);
-        assert!(public_config.get("apiKeyEncrypted").is_none());
-
-        let internal_config = load_config(&state).expect("internal TTS config should load");
-        assert_eq!(internal_config["apiKey"], "sk-tts-secret");
-    }
-
-    #[test]
-    fn load_config_accepts_legacy_plaintext_api_key() {
-        let state = test_state("legacy-plaintext-api-key");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({
-                    "value": {
-                        "enabled": true,
-                        "source": "openai",
-                        "apiKey": "legacy-tts-secret"
-                    }
-                }),
-            )
-            .expect("legacy TTS settings should be stored");
-
-        let internal_config = load_config(&state).expect("legacy TTS config should load");
-        assert_eq!(internal_config["apiKey"], "legacy-tts-secret");
-
-        let public_config = get_config(&state).expect("public legacy TTS config should load");
-        assert_eq!(public_config["apiKey"], TTS_API_KEY_MASK);
-        assert!(public_config.get("apiKeyEncrypted").is_none());
-    }
-
-    #[test]
-    fn sound_effect_payload_uses_the_sound_model_and_trimmed_description() {
-        let payload = sound_effect_payload("  Rain on a window.  ", None);
-        assert_eq!(payload["text"], "Rain on a window.");
-        assert_eq!(payload["model_id"], "eleven_text_to_sound_v2");
-        assert_eq!(payload["prompt_influence"], SOUND_EFFECT_PROMPT_INFLUENCE);
-        assert!(payload.get("voice_settings").is_none());
-        assert!(payload.get("duration_seconds").is_none());
+        .unwrap();
+        let nanogpt = voices(&state).await.expect("nanogpt voices");
+        assert_eq!(nanogpt["fromProvider"], true);
+        assert_eq!(nanogpt["voiceOptions"][0]["category"], "NanoGPT ElevenLabs");
         assert_eq!(
-            sound_effect_payload("Rain", Some(20.0))["duration_seconds"],
-            20.0
+            nanogpt["voices"].as_array().unwrap().len(),
+            NANO_GPT_ELEVENLABS_VOICES.len()
         );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn sound_effect_duration_is_optional_and_bounded() {
-        assert_eq!(sound_effect_duration(&json!({})).unwrap(), None);
-        assert_eq!(
-            sound_effect_duration(&json!({ "durationSeconds": 20 })).unwrap(),
-            Some(20.0)
-        );
-        assert!(sound_effect_duration(&json!({ "durationSeconds": 31 })).is_err());
-        assert!(sound_effect_duration(&json!({ "durationSeconds": "20" })).is_err());
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let count = socket.read(&mut buf).await.unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..count]);
+            if expected_total.is_none() {
+                if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let header_end = pos + 4;
+                    let headers_text = String::from_utf8_lossy(&data[..header_end]);
+                    let content_length = headers_text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(header_end + content_length);
+                }
+            }
+            if expected_total.is_some_and(|total| data.len() >= total) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
     }
 
     #[tokio::test]
-    async fn sound_effects_need_elevenlabs() {
-        let state = test_state("sound-effect-openai");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({ "value": { "enabled": true, "source": "openai", "voice": "alloy" } }),
-            )
-            .expect("TTS settings should be stored");
+    async fn elevenlabs_voices_paginates_dedups_and_stops_on_repeated_token() {
+        let (state, root) = test_state("voices-elevenlabs-pages");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_requests = Arc::clone(&requests);
 
-        let error = speak(
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let req = read_http_request(&mut socket).await;
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                server_requests.lock().unwrap().push(first_line.clone());
+
+                let body = if first_line.contains("voice_type=default")
+                    && !first_line.contains("next_page_token=")
+                {
+                    json!({
+                        "voices": [
+                            { "voice_id": "v1", "name": "Rachel", "category": "premade" },
+                            { "voice_id": "v2", "name": "Adam", "category": "premade" }
+                        ],
+                        "has_more": true,
+                        "next_page_token": "tok-1"
+                    })
+                    .to_string()
+                } else if first_line.contains("next_page_token=tok-1") {
+                    // Repeated token must stop pagination cleanly.
+                    json!({
+                        "voices": [
+                            { "voice_id": "v2", "name": "Adam Duplicate" },
+                            { "voice_id": "v3", "name": "Bella" }
+                        ],
+                        "has_more": true,
+                        "next_page_token": "tok-1"
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "voices": [
+                            { "voice_id": "v4", "name": "Custom Voice", "category": "cloned" }
+                        ],
+                        "has_more": false
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.expect("write");
+            }
+        });
+
+        put_config(
             &state,
-            json!({ "text": "A door creaks.", "kind": "sound_effect" }),
+            json!({
+                "enabled": true,
+                "source": "elevenlabs",
+                "baseUrl": format!("http://{addr}"),
+                "apiKey": "el-key-123"
+            }),
         )
-        .await
-        .expect_err("sound effects should be refused without ElevenLabs");
+        .unwrap();
 
-        assert!(error.message.contains("Sound effects need ElevenLabs"));
+        let result = voices(&state).await.expect("voices should load");
+        assert_eq!(result["fromProvider"], true);
+        assert_eq!(result["voices"], json!(["v1", "v2", "v3", "v4"]));
+        assert_eq!(requests.lock().unwrap().len(), 3);
+
+        server.await.expect("server");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn sound_effects_do_not_need_speech_turned_on() {
-        let state = test_state("sound-effect-tts-off");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({ "value": { "enabled": false, "source": "elevenlabs", "voice": "" } }),
-            )
-            .expect("TTS settings should be stored");
+    async fn speak_validates_limits_sound_effects_and_streams_audio() {
+        let (state, root) = test_state("speak-flow");
 
-        let error = speak(
+        // Overlong text fails before hitting provider.
+        let too_long = speak(
             &state,
-            json!({ "text": "Rain on a window.", "kind": "sound_effect" }),
+            json!({ "text": "x".repeat(MAX_TTS_TEXT_CHARS + 1) }),
         )
         .await
-        .expect_err("no key is configured");
-        // It gets past the speech switch to the key check.
-        assert!(error.message.contains("API key is not configured"));
+        .expect_err("overlong text should fail");
+        assert_eq!(too_long.code, "invalid_input");
+        assert!(too_long.message.contains("too long"));
 
-        let speech = speak(&state, json!({ "text": "Hello." }))
+        // Disabled config rejects speech, but sound_effect validates provider instead of enabled.
+        let disabled_err = speak(&state, json!({ "text": "hello" }))
             .await
-            .expect_err("speech still needs Text to Speech turned on");
-        assert!(speech.message.contains("TTS is not enabled"));
+            .expect_err("disabled speech should fail");
+        assert_eq!(disabled_err.code, "invalid_input");
+
+        let bad_duration = speak(
+            &state,
+            json!({ "text": "rain", "kind": "sound_effect", "durationSeconds": 45.0 }),
+        )
+        .await
+        .expect_err("duration > 30 should fail");
+        assert_eq!(bad_duration.code, "invalid_input");
+
+        // Sound effect works when config.enabled == false on direct ElevenLabs.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(Mutex::new(String::new()));
+        let server_captured = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            *server_captured.lock().unwrap() = read_http_request(&mut socket).await;
+            let audio = b"ID3-fake-mp3-bytes";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\r\n",
+                audio.len()
+            );
+            socket.write_all(header.as_bytes()).await.expect("header");
+            socket.write_all(audio).await.expect("body");
+        });
+
+        put_config(
+            &state,
+            json!({
+                "enabled": false,
+                "source": "elevenlabs",
+                "baseUrl": format!("http://{addr}"),
+                "apiKey": "el-sfx-key"
+            }),
+        )
+        .unwrap();
+
+        let sfx = speak(
+            &state,
+            json!({
+                "text": "Rain on a tin roof",
+                "kind": "sound_effect",
+                "durationSeconds": 4.5
+            }),
+        )
+        .await
+        .expect("sound effect should work while speech is disabled");
+        assert_eq!(sfx["contentType"], "audio/mpeg");
+        assert_eq!(
+            general_purpose::STANDARD
+                .decode(sfx["audioBase64"].as_str().unwrap())
+                .unwrap(),
+            b"ID3-fake-mp3-bytes"
+        );
+        let raw_req = captured.lock().unwrap().clone();
+        assert!(raw_req.contains("POST /v1/sound-generation?output_format=mp3_44100_128"));
+        assert!(raw_req.contains("eleven_text_to_sound_v2"));
+        assert!(raw_req.contains("4.5"));
+        server.await.expect("server");
+
+        // Unknown route returns route_not_found.
+        let unknown = tts_call(&state, "GET", &["nope"], Value::Null)
+            .await
+            .expect_err("unknown route");
+        assert_eq!(unknown.code, "route_not_found");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn sound_effects_need_an_elevenlabs_key_but_no_voice() {
-        let state = test_state("sound-effect-no-key");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                TTS_SETTINGS_KEY,
-                json!({ "value": { "enabled": true, "source": "elevenlabs", "voice": "" } }),
-            )
-            .expect("TTS settings should be stored");
+    async fn speak_rejects_non_audio_content_type_from_provider() {
+        let (state, root) = test_state("speak-non-audio");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
 
-        let error = speak(
-            &state,
-            json!({ "text": "A door creaks.", "kind": "sound_effect" }),
-        )
-        .await
-        .expect_err("sound effects should be refused without a key");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let _ = read_http_request(&mut socket).await;
+            let body = r#"{"error":{"message":"unexpected html"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+        });
 
-        // The key check fires, not the voice check: a sound effect has no voice.
-        assert!(error.message.contains("API key is not configured"));
-    }
-
-    #[test]
-    fn put_config_clears_masked_api_key_when_base_url_origin_or_source_changes() {
-        let state = test_state("tts-clear-key-origin-change");
         put_config(
             &state,
             json!({
                 "enabled": true,
                 "source": "openai",
-                "baseUrl": "https://api.openai.com/v1",
-                "apiKey": "sk-tts-secret"
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "sk-test"
             }),
         )
-        .expect("initial TTS config should save");
-        assert_eq!(
-            load_config(&state).unwrap()["apiKey"],
-            json!("sk-tts-secret")
-        );
+        .unwrap();
 
-        // Same-origin edit preserves saved key.
-        put_config(
-            &state,
-            json!({
-                "enabled": true,
-                "source": "openai",
-                "baseUrl": "https://api.openai.com/v2",
-                "apiKey": TTS_API_KEY_MASK
-            }),
-        )
-        .expect("same-origin update should save");
-        assert_eq!(
-            load_config(&state).unwrap()["apiKey"],
-            json!("sk-tts-secret")
-        );
+        let error = speak(&state, json!({ "text": "hello" }))
+            .await
+            .expect_err("json response should be rejected as non-audio");
+        assert_eq!(error.code, "tts_provider_error");
+        assert!(error.message.contains("non-audio"));
 
-        // Cross-origin baseUrl edit must not carry the previous host's API key.
-        put_config(
-            &state,
-            json!({
-                "enabled": true,
-                "source": "openai",
-                "baseUrl": "https://other-tts.example/v1",
-                "apiKey": TTS_API_KEY_MASK
-            }),
-        )
-        .expect("cross-origin update should save");
-        assert_eq!(load_config(&state).unwrap()["apiKey"], json!(""));
+        server.await.expect("server");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

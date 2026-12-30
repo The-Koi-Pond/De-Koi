@@ -1,15 +1,24 @@
 import type {
   AddChatMessageSwipeOptions,
+  ChatMemoryCapturePreview,
+  ChatMessageListOptions,
+  ChatMessageReadOptions,
   ChatMetadataPort,
   ChatSummaryMapsPatch,
   ChatTranscriptPort,
+  CommitChatMemoryCaptureInput,
+  CommitChatMemoryCaptureResult,
   ListChatMemoriesOptions,
   RefreshChatMemoriesOptions,
-  StorageImageAttachmentReference,
+  SiblingConversationContextQuery,
+  SiblingConversationContextRecord,
+  StorageDeleteOptions,
+  StorageDeleteResult,
   StorageEntity,
   StorageGateway,
-  StorageDeleteOptions,
+  StorageImageAttachmentReference,
   StorageListOptions,
+  StorageReadOptions,
   TrackerSnapshotSelectionQuery,
   TrackerSnapshotTargetQuery,
 } from "../../engine/capabilities/storage";
@@ -21,588 +30,537 @@ import {
 } from "../../engine/capabilities/storage-collections";
 import { collapseExcessBlankLines } from "../../engine/shared/text/newlines";
 import { ApiError } from "./api-errors";
-import {
-  invalidateRemoteManagedAssetObjectUrlsAfter,
-  resolveGalleryFileUrl,
-  type RemoteManagedAssetKind,
-} from "./local-file-api";
-import { blobToDataUrl } from "../lib/url-blob";
 import { backgroundJobsApi } from "./background-jobs-api";
-import { chatCommandApi } from "./chat-command-api";
 import { canonicalMemoryApi } from "./canonical-memory-api";
+import { resolveGalleryFileUrl } from "./managed-asset-resolvers";
 import { memoryCaptureApi } from "./memory-capture-api";
+import { invalidateRemoteManagedAssetObjectUrls } from "./remote-managed-assets";
 import { storyConsolidationRuntimeApi } from "./story-consolidation-runtime-api";
 import { invokeTauri } from "./tauri-client";
-import { trackerSnapshotApi, type TrackerSnapshotInput } from "./tracker-snapshot-api";
-import { urlBinaryApi } from "./url-binary-api";
-import { errorMessage } from "../../engine/shared/error-text";
 
-function asRecord(value: unknown): Record<string, unknown> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeJsonFieldValue(
+  value: unknown,
+  hasField: boolean,
+  field: StorageReadJsonField,
+): { set: boolean; value: unknown } {
+  if (field.kind === "array") {
+    if (Array.isArray(value)) return { set: false, value };
+    if (typeof value === "string") {
+      try {
+        const parsed: unknown = JSON.parse(value);
+        if (Array.isArray(parsed)) return { set: true, value: parsed };
+      } catch {
+        // Fall through to fallback.
+      }
+      return { set: true, value: [] };
+    }
+    return hasField ? { set: true, value: [] } : { set: false, value };
+  }
+
+  if (isPlainObject(value)) return { set: false, value };
   if (typeof value === "string") {
     try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+      const parsed: unknown = JSON.parse(value);
+      if (isPlainObject(parsed)) return { set: true, value: parsed };
     } catch {
-      return {};
+      // Fall through to fallback.
+    }
+    return { set: true, value: field.fallback === "empty-object" ? {} : null };
+  }
+  if (hasField || field.fallback === "empty-object") {
+    const fallbackValue = field.fallback === "empty-object" ? {} : null;
+    if (hasField && value === fallbackValue) return { set: false, value };
+    return { set: true, value: fallbackValue };
+  }
+  return { set: false, value };
+}
+
+function normalizeRecord<T>(entity: StorageEntity, value: unknown): T {
+  if (!isPlainObject(value)) return value as T;
+  const fields = getStorageCollectionMetadata(entity).readJsonFields;
+  if (!fields || fields.length === 0) return value as T;
+
+  let copy: Record<string, unknown> | null = null;
+  for (const field of fields) {
+    const hasField = Object.prototype.hasOwnProperty.call(value, field.name);
+    const current = hasField ? value[field.name] : undefined;
+    const normalized = normalizeJsonFieldValue(current, hasField, field);
+    if (normalized.set) {
+      if (!copy) copy = { ...value };
+      copy[field.name] = normalized.value;
     }
   }
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  return (copy ?? value) as T;
 }
 
-function parseStoredJson(value: unknown): unknown {
-  if (typeof value !== "string") return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return value;
+function normalizeRecords<T>(entity: StorageEntity, values: unknown): T[] {
+  if (!Array.isArray(values)) return [];
+  return values.map((item) => normalizeRecord<T>(entity, item));
+}
+
+function invalidateStorageManagedAssetKinds(kinds: readonly StorageManagedAssetKind[] | undefined): void {
+  if (!kinds || kinds.length === 0) return;
+  for (const kind of kinds) {
+    invalidateRemoteManagedAssetObjectUrls(kind);
   }
 }
 
-function normalizeArrayField(record: Record<string, unknown>, field: string): void {
-  const parsed = parseStoredJson(record[field]);
-  if (Array.isArray(parsed)) {
-    record[field] = parsed;
-  } else if (field in record) {
-    record[field] = [];
+function invalidateWriteAssets(entity: StorageEntity, payload: Record<string, unknown>): void {
+  const rules: readonly StorageInvalidationRule[] | undefined = getStorageCollectionMetadata(entity).writeInvalidation;
+  if (!rules || rules.length === 0) return;
+  for (const rule of rules) {
+    const matched =
+      !rule.whenAnyField || rule.whenAnyField.some((field) => Object.prototype.hasOwnProperty.call(payload, field));
+    if (!matched) continue;
+    invalidateStorageManagedAssetKinds(rule.kinds);
   }
 }
 
-function normalizeObjectField(
-  record: Record<string, unknown>,
-  field: string,
-  fallback: Record<string, unknown> | null,
-): void {
-  const parsed = parseStoredJson(record[field]);
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    record[field] = parsed as Record<string, unknown>;
-  } else if (field in record || fallback !== null) {
-    record[field] = fallback;
-  }
+function invalidateDeleteAssets(entity: StorageEntity): void {
+  invalidateStorageManagedAssetKinds(getStorageCollectionMetadata(entity).deleteInvalidation);
 }
 
-function storageReadFieldFallback(field: StorageReadJsonField): Record<string, unknown> | null {
-  return field.kind === "object" && field.fallback === "empty-object" ? {} : null;
-}
-
-function normalizeStorageRecord(entity: StorageEntity, value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const record = { ...(value as Record<string, unknown>) };
-
-  for (const field of getStorageCollectionMetadata(entity).readJsonFields ?? []) {
-    if (field.kind === "array") {
-      normalizeArrayField(record, field.name);
-    } else {
-      normalizeObjectField(record, field.name, storageReadFieldFallback(field));
-    }
-  }
-
-  return record;
-}
-
-function normalizeSwipeContent(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const swipe = { ...(value as Record<string, unknown>) };
-  if (typeof swipe.content === "string") {
-    swipe.content = collapseExcessBlankLines(swipe.content);
-  }
-  return swipe;
-}
-
-function normalizeMessageWrite(value: Record<string, unknown>): Record<string, unknown> {
-  const next = { ...value };
-  if (typeof next.content === "string") {
-    next.content = collapseExcessBlankLines(next.content);
-  }
-  if (Array.isArray(next.swipes)) {
-    next.swipes = next.swipes.map(normalizeSwipeContent);
-  }
-  return next;
-}
-
-function normalizeStorageWrite(_entity: StorageEntity, value: Record<string, unknown>): Record<string, unknown> {
-  return value;
-}
-
-function storageWriteInvalidationKinds(
-  entity: StorageEntity,
-  value?: Record<string, unknown>,
-): RemoteManagedAssetKind[] {
-  return storageInvalidationKinds(getStorageCollectionMetadata(entity).writeInvalidation, value);
-}
-
-function storageDeleteInvalidationKinds(entity: StorageEntity): RemoteManagedAssetKind[] {
-  return toRemoteManagedAssetKinds(getStorageCollectionMetadata(entity).deleteInvalidation ?? []);
-}
-
-function storageInvalidationKinds(
-  rules: readonly StorageInvalidationRule[] | undefined,
-  value?: Record<string, unknown>,
-): RemoteManagedAssetKind[] {
-  const kinds = new Set<StorageManagedAssetKind>();
-  for (const rule of rules ?? []) {
-    if (rule.whenAnyField && (!value || !rule.whenAnyField.some((field) => field in value))) continue;
-    for (const kind of rule.kinds) kinds.add(kind);
-  }
-  return toRemoteManagedAssetKinds(Array.from(kinds));
-}
-
-function toRemoteManagedAssetKinds(kinds: readonly StorageManagedAssetKind[]): RemoteManagedAssetKind[] {
-  return [...kinds] as RemoteManagedAssetKind[];
-}
-
-function normalizeStorageReadResult(entity: StorageEntity, value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => normalizeStorageRecord(entity, item));
-  return normalizeStorageRecord(entity, value);
-}
-
-function normalizePromptPresetBundleResult(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const bundle = value as Record<string, unknown>;
-  return {
-    ...bundle,
-    preset: normalizeStorageReadResult("prompts", bundle.preset),
-    sections: normalizeStorageReadResult("prompt-sections", bundle.sections),
-    groups: normalizeStorageReadResult("prompt-groups", bundle.groups),
-    choiceBlocks: normalizeStorageReadResult("prompt-variables", bundle.choiceBlocks),
-  };
-}
-
-function messageExtraRecord(value: unknown): Record<string, unknown> {
-  if (value === undefined || value === null) return {};
-  if (typeof value === "string") {
+function messageExtraRecord(extra: unknown): Record<string, unknown> {
+  if (extra === undefined || extra === null) return {};
+  if (typeof extra === "string") {
     try {
-      const parsed = JSON.parse(value);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(extra);
+      if (isPlainObject(parsed)) return parsed;
     } catch {
       throw new ApiError("Message extra must be a JSON object", 400);
     }
     throw new ApiError("Message extra must be a JSON object", 400);
   }
-  if (typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
-  throw new ApiError("Message extra must be a JSON object", 400);
+  if (!isPlainObject(extra)) {
+    throw new ApiError("Message extra must be a JSON object", 400);
+  }
+  return extra;
 }
 
-function messageExtraDefaults(role: unknown, value: unknown): Record<string, unknown> {
-  return {
+function chatMessageDefaults(chatId: string, value: Record<string, unknown>): Record<string, unknown> {
+  const role = typeof value.role === "string" && value.role.trim() ? value.role : "user";
+  const content = typeof value.content === "string" ? value.content : "";
+  const extra = {
     displayText: null,
     isGenerated: role !== "user",
     tokenCount: null,
     generationInfo: null,
-    ...messageExtraRecord(value),
+    ...messageExtraRecord(value.extra),
   };
-}
-
-function chatMessageDefaults(chatId: string, value: Record<string, unknown>): Record<string, unknown> {
-  const role = typeof value.role === "string" ? value.role : "user";
-  const content = typeof value.content === "string" ? value.content : "";
-  const extra = messageExtraDefaults(role, value.extra);
   const swipes = Array.isArray(value.swipes) && value.swipes.length > 0 ? value.swipes : [{ content, extra }];
-  const requestedActiveIndex =
+  const rawActiveSwipe =
     typeof value.activeSwipeIndex === "number" && Number.isFinite(value.activeSwipeIndex)
-      ? Math.max(0, Math.trunc(value.activeSwipeIndex))
+      ? Math.trunc(value.activeSwipeIndex)
       : 0;
-  const activeSwipeIndex = Math.min(requestedActiveIndex, swipes.length - 1);
+  const activeSwipeIndex = Math.max(0, Math.min(rawActiveSwipe, Math.max(0, swipes.length - 1)));
+
   return {
     ...value,
     chatId,
     role,
     content,
     extra,
-    activeSwipeIndex,
     swipes,
+    activeSwipeIndex,
   };
 }
 
-function chatMessageSwipeBody(content: string, options?: AddChatMessageSwipeOptions): Record<string, unknown> {
-  const body: Record<string, unknown> = { content };
-  if (options?.extra) body.extra = options.extra;
-  if (typeof options?.activate === "boolean") body.activate = options.activate;
-  if (Object.prototype.hasOwnProperty.call(options ?? {}, "characterId")) {
-    body.characterId = options?.characterId ?? null;
-  }
-  return body;
+function collapseSwipeBlankLines(swipes: unknown): unknown {
+  if (!Array.isArray(swipes)) return swipes;
+  return swipes.map((swipe) => {
+    if (!isPlainObject(swipe) || typeof swipe.content !== "string") return swipe;
+    return {
+      ...swipe,
+      content: collapseExcessBlankLines(swipe.content),
+    };
+  });
 }
 
-function textField(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
+function inlineImageDataUrl(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  return /^data:image\//i.test(trimmed) ? trimmed : null;
 }
 
-function inlineImageDataUrl(value: unknown): string {
-  const text = textField(value);
-  return text.toLowerCase().startsWith("data:image/") ? text : "";
+function normalizePromptPresetBundle<T>(value: unknown): T | null {
+  if (!isPlainObject(value)) return (value ?? null) as T | null;
+  return {
+    ...value,
+    ...(value.preset !== undefined ? { preset: normalizeRecord("prompts", value.preset) } : {}),
+    ...(Array.isArray(value.sections) ? { sections: normalizeRecords("prompt-sections", value.sections) } : {}),
+    ...(Array.isArray(value.groups) ? { groups: normalizeRecords("prompt-groups", value.groups) } : {}),
+    ...(Array.isArray(value.choiceBlocks)
+      ? { choiceBlocks: normalizeRecords("prompt-variables", value.choiceBlocks) }
+      : {}),
+  } as T;
 }
 
-async function loadImageUrlAsDataUrl(
-  url: string,
-  fallbackMimeType = "image/png",
-  sourceLabel = "image attachment",
-): Promise<string | null> {
-  if (!url) return null;
-  const inline = inlineImageDataUrl(url);
-  if (inline) return inline;
-  try {
-    const blob = await urlBinaryApi.load(url, fallbackMimeType);
-    const mimeType = textField(blob.type).toLowerCase();
-    if (mimeType && !mimeType.startsWith("image/")) {
-      throw new Error(`${sourceLabel} resolved to ${mimeType}, not an image.`);
-    }
-    return await blobToDataUrl(blob, "URL binary request failed to read the file.");
-  } catch (error) {
-    throw new Error(`Failed to load ${sourceLabel}: ${errorMessage(error)}`);
-  }
+async function list<T = unknown>(entity: StorageEntity, options?: StorageListOptions): Promise<T[]> {
+  const rows = await invokeTauri<unknown[]>("storage_list", { entity, options: options ?? null });
+  return normalizeRecords<T>(entity, rows);
 }
 
-async function loadResolvedGalleryFileDataUrl(
-  filename: string,
-  filePath: string,
-  sourceLabel: string,
-  errors: string[],
-): Promise<string | null> {
-  if (!filename && !filePath) return null;
-  let resolvedUrl: string | null = null;
-  try {
-    resolvedUrl = await resolveGalleryFileUrl(filename, filePath);
-  } catch (error) {
-    errors.push(`failed to resolve ${sourceLabel}: ${errorMessage(error)}`);
-    return null;
-  }
-  if (!resolvedUrl) {
-    errors.push(`could not resolve ${sourceLabel}`);
-    return null;
-  }
-  try {
-    return await loadImageUrlAsDataUrl(resolvedUrl, "image/png", sourceLabel);
-  } catch (error) {
-    errors.push(errorMessage(error));
-    return null;
-  }
+async function get<T = unknown>(entity: StorageEntity, id: string, options?: StorageReadOptions): Promise<T | null> {
+  const row = await invokeTauri<unknown>("storage_get", { entity, id, options: options ?? null });
+  if (row === null || row === undefined) return null;
+  return normalizeRecord<T>(entity, row);
 }
 
-async function galleryImageDataUrl(gallery: unknown, galleryId: string): Promise<string | null> {
-  if (!gallery || typeof gallery !== "object" || Array.isArray(gallery)) return null;
-  const record = gallery as Record<string, unknown>;
-  const errors: string[] = [];
-  const url = textField(record.url);
-  if (url) {
-    try {
-      const urlData = await loadImageUrlAsDataUrl(url, "image/png", `gallery image ${galleryId} url`);
-      if (urlData) return urlData;
-    } catch (error) {
-      errors.push(errorMessage(error));
-    }
-  }
-  const fileData = await loadResolvedGalleryFileDataUrl(
-    textField(record.filename),
-    textField(record.filePath),
-    `gallery image ${galleryId} file`,
-    errors,
-  );
-  if (fileData) return fileData;
-  if (errors.length) throw new Error(errors.join("; "));
-  return null;
+async function create<T = unknown>(entity: StorageEntity, value: Record<string, unknown>): Promise<T> {
+  const created = await invokeTauri<unknown>("storage_create", { entity, value }, { timeoutMs: null });
+  invalidateWriteAssets(entity, value);
+  return normalizeRecord<T>(entity, created);
 }
 
-async function resolveImageAttachmentDataUrl(attachment: StorageImageAttachmentReference): Promise<string | null> {
-  const inline =
-    inlineImageDataUrl(attachment.data) ||
-    inlineImageDataUrl(attachment.url) ||
-    inlineImageDataUrl(attachment.imageUrl);
-  if (inline) return inline;
-
-  const galleryId = textField(attachment.galleryId);
-  if (galleryId) {
-    let gallery: Record<string, unknown> | null = null;
-    try {
-      gallery = await storageApi.get<Record<string, unknown>>("gallery", galleryId);
-    } catch (error) {
-      throw new Error(`Failed to load image attachment gallery ${galleryId}: ${errorMessage(error)}`);
-    }
-    if (!gallery) throw new Error(`Image attachment gallery ${galleryId} was not found.`);
-    const galleryData = await galleryImageDataUrl(gallery, galleryId);
-    if (galleryData) return galleryData;
-    throw new Error(`Image attachment gallery ${galleryId} does not contain a readable image.`);
-  }
-
-  const directUrl = textField(attachment.url) || textField(attachment.imageUrl);
-  const errors: string[] = [];
-  if (directUrl) {
-    try {
-      const urlData = await loadImageUrlAsDataUrl(directUrl, "image/png", "image attachment url");
-      if (urlData) return urlData;
-    } catch (error) {
-      errors.push(errorMessage(error));
-    }
-  }
-
-  const filename = textField(attachment.filename);
-  const filePath = textField(attachment.filePath);
-  const fileData = await loadResolvedGalleryFileDataUrl(filename, filePath, "image attachment file", errors);
-  if (fileData) return fileData;
-  if (errors.length) throw new Error(errors.join("; "));
-  return null;
+async function update<T = unknown>(entity: StorageEntity, id: string, patch: Record<string, unknown>): Promise<T> {
+  const updated = await invokeTauri<unknown>("storage_update", { entity, id, patch }, { timeoutMs: null });
+  invalidateWriteAssets(entity, patch);
+  return normalizeRecord<T>(entity, updated);
 }
 
-const DURABLE_STORAGE_REQUEST_OPTIONS = { timeoutMs: null } as const;
+async function remove(entity: StorageEntity, id: string, options?: StorageDeleteOptions): Promise<StorageDeleteResult> {
+  const args: Record<string, unknown> = { entity, id };
+  if (options?.force !== undefined) args.force = options.force;
+  if (options?.deleteMemories !== undefined) args.deleteMemories = options.deleteMemories;
+  const result = await invokeTauri<StorageDeleteResult>("storage_delete", args, { timeoutMs: null });
+  invalidateDeleteAssets(entity);
+  return result;
+}
 
-export const storageApi: StorageGateway = {
-  backgroundJobs: backgroundJobsApi,
-  acquireMemoryCaptureWorker: (workerId, leaseId) => memoryCaptureApi.acquireWorker(workerId, leaseId),
-  releaseMemoryCaptureWorker: (workerId, leaseId) => memoryCaptureApi.releaseWorker(workerId, leaseId),
-  // Story consolidation owns a distinct durable queue while sharing the existing
-  // fenced background-writer lease. This keeps story and atomic-memory commits
-  // serialized without introducing a second mutable lease authority.
-  acquireStoryConsolidationWorker: (workerId, leaseId) => memoryCaptureApi.acquireWorker(`story:${workerId}`, leaseId),
-  releaseStoryConsolidationWorker: (workerId, leaseId) => memoryCaptureApi.releaseWorker(`story:${workerId}`, leaseId),
-  updateStoryConsolidationJob: (leaseId, jobId, patch) => storyConsolidationRuntimeApi.updateJob(leaseId, jobId, patch),
-  commitStoryProjection: (leaseId, jobId, body) => storyConsolidationRuntimeApi.commitProjection(leaseId, jobId, body),
-  updateMemoryCaptureJob: (leaseId, jobId, patch) => memoryCaptureApi.updateJob(leaseId, jobId, patch),
-  createMemoryCaptureMemory: (leaseId, body, knowledgeEdges) =>
-    memoryCaptureApi.createMemory(leaseId, body, knowledgeEdges),
-  updateMemoryCaptureMemory: (leaseId, memoryId, patch, knowledgeEdges) =>
-    memoryCaptureApi.updateMemory(leaseId, memoryId, patch, knowledgeEdges),
-  patchMemoryCaptureMessageExtra: (leaseId, messageId, patch) =>
-    memoryCaptureApi.patchMessageExtra(leaseId, messageId, patch),
-  createMemory: (body) => canonicalMemoryApi.create(body),
-  updateMemory: (memoryId, patch) => canonicalMemoryApi.update(memoryId, patch),
-  queryMemories: (body) => canonicalMemoryApi.query(body),
-  queryMemoriesBatch: (queries) => canonicalMemoryApi.queryBatch(queries),
-  querySemanticMemories: (body) => canonicalMemoryApi.querySemantic(body),
-  knowledgeEdgeCapabilities: () => canonicalMemoryApi.knowledge.capabilities(),
-  upsertKnowledgeEdge: (body) => canonicalMemoryApi.knowledge.upsert(body),
-  queryKnowledgeEdges: (body) => canonicalMemoryApi.knowledge.query(body),
-  approveKnowledgeEdge: (edgeId) => canonicalMemoryApi.knowledge.approve(edgeId),
-  invalidateKnowledgeEdge: (edgeId, reason) => canonicalMemoryApi.knowledge.invalidate(edgeId, reason),
-  queryMemoryIndex: (body) => canonicalMemoryApi.index.query(body),
-  queryMemoryIndexBatch: (queries) => canonicalMemoryApi.index.queryBatch(queries),
-  rebuildMemoryIndex: (body) => canonicalMemoryApi.index.rebuildLexical(body),
-  memoryIndexHealth: () => canonicalMemoryApi.index.health(),
-  list: async (entity: StorageEntity, options?: StorageListOptions) =>
-    normalizeStorageReadResult(
-      entity,
-      await invokeTauri("storage_list", {
-        entity,
-        options: options ?? null,
-      }),
-    ) as never,
-  get: async (entity: StorageEntity, id: string, options?: Pick<StorageListOptions, "fields" | "fieldSelections">) =>
-    normalizeStorageReadResult(
-      entity,
-      await invokeTauri("storage_get", {
-        entity,
-        id,
-        options: options ?? null,
-      }),
-    ) as never,
-  create: async (entity: StorageEntity, value: Record<string, unknown>) => {
-    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri(
-        "storage_create",
-        {
-          entity,
-          value: normalizeStorageWrite(entity, value),
-        },
-        DURABLE_STORAGE_REQUEST_OPTIONS,
-      ),
-      storageWriteInvalidationKinds(entity, value),
-    );
-    return normalizeStorageReadResult(entity, result) as never;
-  },
-  update: async (entity: StorageEntity, id: string, patch: Record<string, unknown>) => {
-    const result = await invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri(
-        "storage_update",
-        {
-          entity,
-          id,
-          patch: normalizeStorageWrite(entity, patch),
-        },
-        DURABLE_STORAGE_REQUEST_OPTIONS,
-      ),
-      storageWriteInvalidationKinds(entity, patch),
-    );
-    return normalizeStorageReadResult(entity, result) as never;
-  },
-  delete: (entity: StorageEntity, id: string, options?: StorageDeleteOptions) =>
-    invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri(
-        "storage_delete",
-        {
-          entity,
-          id,
-          ...(options?.force === undefined ? {} : { force: options.force }),
-          ...(options?.deleteMemories === undefined ? {} : { deleteMemories: options.deleteMemories }),
-        },
-        DURABLE_STORAGE_REQUEST_OPTIONS,
-      ),
-      storageDeleteInvalidationKinds(entity),
-    ),
-  listChatMessages: (chatId, options) => {
-    const { role, characterId, ...listOptions } = options ?? {};
-    return storageApi.list("messages", {
-      ...listOptions,
-      filters: {
-        chatId,
-        ...(role ? { role } : {}),
-        ...(characterId ? { characterId } : {}),
-      },
-    });
-  },
-  listSiblingConversationContext: (query) => invokeTauri("chat_sibling_conversation_context", { body: query }),
-  getChatMessage: (messageId, options) => storageApi.get("messages", messageId, options),
-  createChatMessage: (chatId, value) => storageApi.create("messages", chatMessageDefaults(chatId, value)),
-  updateChatMessage: async <T = unknown>(messageId: string, patch: Record<string, unknown>): Promise<T> => {
-    return storageApi.update<T>("messages", messageId, normalizeMessageWrite(patch));
-  },
-  updateChatMessageContentIfUnchanged: async (chatId, messageId, expectedContent, content) => {
-    const result = (await invokeTauri("chat_message_update_content_if_unchanged", {
+async function listChatMessages<T = unknown>(chatId: string, options?: ChatMessageListOptions): Promise<T[]> {
+  const { role, characterId, ...rest } = options ?? {};
+  const filters: Record<string, unknown> = { chatId };
+  if (role !== undefined) filters.role = role;
+  if (characterId !== undefined) filters.characterId = characterId;
+  return list<T>("messages", { ...rest, filters } as StorageListOptions);
+}
+
+async function getChatMessage<T = unknown>(messageId: string, options?: ChatMessageReadOptions): Promise<T | null> {
+  return get<T>("messages", messageId, options);
+}
+
+async function createChatMessage<T = unknown>(chatId: string, value: Record<string, unknown>): Promise<T> {
+  return create<T>("messages", chatMessageDefaults(chatId, value));
+}
+
+async function updateChatMessage<T = unknown>(messageId: string, patch: Record<string, unknown>): Promise<T> {
+  const nextPatch: Record<string, unknown> = { ...patch };
+  if (Object.prototype.hasOwnProperty.call(nextPatch, "extra")) {
+    nextPatch.extra = messageExtraRecord(nextPatch.extra);
+  }
+  if (typeof nextPatch.content === "string") {
+    nextPatch.content = collapseExcessBlankLines(nextPatch.content);
+  }
+  if (Array.isArray(nextPatch.swipes)) {
+    nextPatch.swipes = collapseSwipeBlankLines(nextPatch.swipes);
+  }
+  return update<T>("messages", messageId, nextPatch);
+}
+
+async function updateChatMessageContentIfUnchanged<T = unknown>(
+  chatId: string,
+  messageId: string,
+  expectedContent: string,
+  content: string,
+): Promise<{ updated: boolean; message?: T }> {
+  const result = await invokeTauri<{ updated: boolean; message?: unknown }>(
+    "chat_message_update_content_if_unchanged",
+    {
       chatId,
       messageId,
       expectedContent,
       content: collapseExcessBlankLines(content),
-    })) as { updated?: boolean; message?: unknown } | null;
-    const message = result?.message ? normalizeStorageReadResult("messages", result.message) : undefined;
-    return {
-      updated: result?.updated === true,
-      ...(message === undefined ? {} : { message }),
-    } as never;
-  },
-  deleteChatMessage: (messageId) => storageApi.delete("messages", messageId),
-  bulkDeleteChatMessages: (chatId, messageIds) => chatCommandApi.bulkDeleteMessages(chatId, messageIds),
-  patchChatMessageExtra: async (messageId, patch) => {
-    const message = await storageApi.get<Record<string, unknown>>("messages", messageId, { fields: ["extra"] });
-    if (!message) throw new ApiError(`Message ${messageId} was not found`, 404);
-    return storageApi.update("messages", messageId, {
-      extra: { ...asRecord(message.extra), ...patch },
-    });
-  },
-  resolveImageAttachmentDataUrl,
-  addChatMessageSwipe: (chatId, messageId, content, options) =>
-    invokeTauri(
-      "chat_message_add_swipe",
-      {
-        chatId,
-        messageId,
-        body: chatMessageSwipeBody(content, options),
-      },
-      { timeoutMs: null },
-    ),
-  deleteChatMessageSwipe: (chatId, messageId, index) => chatCommandApi.deleteSwipe(chatId, messageId, index),
-  setChatMessageActiveSwipe: (chatId, messageId, index) => chatCommandApi.setActiveSwipe(chatId, messageId, index),
-  evictPromptSnapshots: (chatId, keepLast) =>
-    invokeTauri("chat_evict_prompt_snapshots", { chatId, keepLast }) as Promise<{ evicted: number }>,
-  patchChatMetadata: (chatId, patch) => storageApi.update("chats", chatId, { metadata: patch }),
-  updateChatIfUnchanged: async <T = unknown>(
-    chatId: string,
-    expected: Record<string, unknown>,
-    patch: Record<string, unknown>,
-  ) => {
-    const result = (await invokeTauri(
-      "chat_update_if_unchanged",
-      {
-        chatId,
-        expected,
-        patch,
-      },
-      { timeoutMs: null },
-    )) as { updated?: unknown; chat?: unknown } | null;
-    if (
-      !result ||
-      typeof result !== "object" ||
-      typeof result.updated !== "boolean" ||
-      !result.chat ||
-      typeof result.chat !== "object" ||
-      Array.isArray(result.chat)
-    ) {
-      throw new ApiError("Invalid conditional chat update response", 500);
+    },
+    { timeoutMs: null },
+  );
+  return {
+    updated: Boolean(result?.updated),
+    ...(result?.message !== undefined ? { message: normalizeRecord<T>("messages", result.message) } : {}),
+  };
+}
+
+async function deleteChatMessage(messageId: string): Promise<{ deleted: boolean }> {
+  return remove("messages", messageId);
+}
+
+async function bulkDeleteChatMessages(chatId: string, messageIds: string[]): Promise<{ deleted: number }> {
+  return invokeTauri<{ deleted: number }>("chat_messages_bulk_delete", { chatId, messageIds }, { timeoutMs: null });
+}
+
+async function patchChatMessageExtra<T = unknown>(messageId: string, patch: Record<string, unknown>): Promise<T> {
+  const existing = await storageApi.get<Record<string, unknown>>("messages", messageId, { fields: ["extra"] });
+  if (!existing) {
+    throw new ApiError(`Message ${messageId} not found`, 404);
+  }
+  const mergedExtra = {
+    ...messageExtraRecord(existing.extra),
+    ...messageExtraRecord(patch),
+  };
+  return update<T>("messages", messageId, { extra: mergedExtra });
+}
+
+async function resolveImageAttachmentDataUrl(attachment: StorageImageAttachmentReference): Promise<string | null> {
+  const directInline =
+    inlineImageDataUrl(attachment.data) ??
+    inlineImageDataUrl(attachment.url) ??
+    inlineImageDataUrl(attachment.imageUrl);
+  if (directInline) return directInline;
+
+  let resolvedUrl: string | null = null;
+
+  if (attachment.galleryId?.trim()) {
+    const galleryItem = await storageApi.get<Record<string, unknown>>("gallery", attachment.galleryId.trim());
+    if (galleryItem) {
+      const galleryInline =
+        inlineImageDataUrl(typeof galleryItem.data === "string" ? galleryItem.data : null) ??
+        inlineImageDataUrl(typeof galleryItem.url === "string" ? galleryItem.url : null) ??
+        inlineImageDataUrl(typeof galleryItem.imageUrl === "string" ? galleryItem.imageUrl : null);
+      if (galleryInline) return galleryInline;
+
+      const galleryFilename = typeof galleryItem.filename === "string" ? galleryItem.filename : null;
+      const galleryFilePath = typeof galleryItem.filePath === "string" ? galleryItem.filePath : null;
+      resolvedUrl =
+        (await resolveGalleryFileUrl(galleryFilename, galleryFilePath).catch(() => null)) ??
+        (typeof galleryItem.url === "string" && galleryItem.url.trim() ? galleryItem.url.trim() : null);
     }
-    const chat = normalizeStorageReadResult("chats", result.chat) as Record<string, unknown>;
-    if (chat.id !== chatId) {
-      throw new ApiError("Invalid conditional chat update response", 500);
+  }
+
+  if (!resolvedUrl) {
+    const candidate = attachment.url?.trim() || attachment.imageUrl?.trim() || null;
+    if (candidate) {
+      resolvedUrl = candidate;
+    } else if (attachment.filename || attachment.name || attachment.filePath) {
+      resolvedUrl = await resolveGalleryFileUrl(attachment.filename ?? attachment.name, attachment.filePath).catch(
+        () => null,
+      );
     }
-    return {
-      updated: result.updated,
-      chat: chat as T,
-    };
-  },
-  updateAppSettingsIfUnchanged: async <T = Record<string, unknown>>(
-    id: string,
-    expectedValue: unknown,
-    value: unknown,
-  ) => {
-    const result = (await invokeTauri(
-      "app_settings_update_if_unchanged",
-      { id, expectedValue: expectedValue ?? null, value },
-      DURABLE_STORAGE_REQUEST_OPTIONS,
-    )) as { updated?: unknown; record?: unknown } | null;
-    if (
-      !result ||
-      typeof result !== "object" ||
-      typeof result.updated !== "boolean" ||
-      !result.record ||
-      typeof result.record !== "object" ||
-      Array.isArray(result.record) ||
-      (result.record as Record<string, unknown>).id !== id
-    ) {
-      throw new ApiError("Invalid conditional settings update response", 500);
-    }
-    return { updated: result.updated, record: result.record as T };
-  },
-  patchChatSummaries: <T = unknown>(chatId: string, patch: ChatSummaryMapsPatch) =>
-    invokeTauri<T>("chat_summary_maps_patch", { chatId, patch }, { timeoutMs: null }),
-  listChatMemories: <T = unknown>(chatId: string, options?: ListChatMemoriesOptions) =>
-    chatCommandApi.memoriesList<T[]>(chatId, options),
-  refreshChatMemories: (chatId, options?: RefreshChatMemoriesOptions) =>
-    invokeTauri("chat_memories_refresh", { chatId, sourceMessageIds: options?.sourceMessageIds }),
-  previewChatMemoryCapture: (chatId, sourceMessageIds) => chatCommandApi.memoryCapturePreview(chatId, sourceMessageIds),
-  commitChatMemoryCapture: (body) => chatCommandApi.memoryCaptureCommit(body),
-  getWorldState: async (chatId) => {
-    const chat = await storageApi.get<Record<string, unknown>>("chats", chatId);
-    return (chat?.gameState as never) ?? null;
-  },
-  getTrackerSnapshot: <T = unknown>(chatId: string, target: TrackerSnapshotTargetQuery) =>
-    trackerSnapshotApi.get(chatId, target) as Promise<T | null>,
-  selectTrackerSnapshot: <T = unknown>(chatId: string, query: TrackerSnapshotSelectionQuery) =>
-    trackerSnapshotApi.select(chatId, query) as Promise<T | null>,
-  saveTrackerSnapshot: <T = unknown>(chatId: string, snapshot: Record<string, unknown>) =>
-    trackerSnapshotApi.save(chatId, snapshot as unknown as TrackerSnapshotInput) as Promise<T>,
-  listLorebookEntries: (lorebookId) => storageApi.list("lorebook-entries", { filters: { lorebookId } }),
-  listLorebookEntriesByLorebookIds: (lorebookIds) =>
-    lorebookIds.length
-      ? invokeTauri("lorebook_entries_list_by_lorebook_ids", {
-          lorebookIds: Array.from(new Set(lorebookIds.map((id) => id.trim()).filter(Boolean))),
-        })
-      : Promise.resolve([]),
-  createLorebookEntries: async (lorebookId, entries) =>
-    Promise.all(entries.map((entry) => storageApi.create("lorebook-entries", { ...entry, lorebookId }))) as Promise<
-      never[]
-    >,
-  knowledgeSourceText: <T = unknown>(id: string) => invokeTauri<T>("knowledge_source_text", { id }),
-  promptFull: async (presetId) =>
-    normalizePromptPresetBundleResult(
-      await invokeTauri("prompt_preset_bundle", {
-        presetId,
-      }),
-    ) as never,
-};
+  }
+
+  if (!resolvedUrl) return null;
+  const resolvedInline = inlineImageDataUrl(resolvedUrl);
+  if (resolvedInline) return resolvedInline;
+
+  const binary = await invokeTauri<{ base64?: unknown; mimeType?: unknown }>("load_url_binary", {
+    url: resolvedUrl,
+    fallbackMime: "image/png",
+  });
+  if (typeof binary?.base64 !== "string" || !binary.base64) return null;
+  const mimeType = typeof binary.mimeType === "string" && binary.mimeType.trim() ? binary.mimeType.trim() : "image/png";
+  return `data:${mimeType};base64,${binary.base64}`;
+}
+
+async function evictPromptSnapshots(chatId: string, keepLast?: number): Promise<{ evicted: number }> {
+  return invokeTauri<{ evicted: number }>(
+    "chat_evict_prompt_snapshots",
+    { chatId, ...(keepLast !== undefined ? { keepLast } : {}) },
+    { timeoutMs: null },
+  );
+}
+
+async function addChatMessageSwipe<T = unknown>(
+  chatId: string,
+  messageId: string,
+  content: string,
+  options?: AddChatMessageSwipeOptions,
+): Promise<T> {
+  const body: Record<string, unknown> = { content };
+  if (options?.extra !== undefined) body.extra = messageExtraRecord(options.extra);
+  if (options?.activate !== undefined) body.activate = options.activate;
+  if (options?.characterId !== undefined) body.characterId = options.characterId;
+  const result = await invokeTauri<unknown>("chat_message_add_swipe", { chatId, messageId, body }, { timeoutMs: null });
+  return normalizeRecord<T>("messages", result);
+}
+
+async function deleteChatMessageSwipe<T = unknown>(chatId: string, messageId: string, index: number): Promise<T> {
+  const result = await invokeTauri<unknown>("chat_message_delete_swipe", {
+    chatId,
+    messageId,
+    index: String(index),
+  });
+  return normalizeRecord<T>("messages", result);
+}
+
+async function setChatMessageActiveSwipe<T = unknown>(chatId: string, messageId: string, index: number): Promise<T> {
+  const result = await invokeTauri<unknown>(
+    "chat_message_set_active_swipe",
+    { chatId, messageId, index },
+    { timeoutMs: null },
+  );
+  return normalizeRecord<T>("messages", result);
+}
+
+async function patchChatMetadata<T = unknown>(chatId: string, patch: Record<string, unknown>): Promise<T> {
+  return update<T>("chats", chatId, { metadata: patch });
+}
+
+async function updateChatIfUnchanged<T = unknown>(
+  chatId: string,
+  expected: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Promise<{ updated: boolean; chat: T }> {
+  const response = await invokeTauri<unknown>(
+    "chat_update_if_unchanged",
+    { chatId, expected, patch },
+    { timeoutMs: null },
+  );
+  if (
+    !isPlainObject(response) ||
+    typeof response.updated !== "boolean" ||
+    !isPlainObject(response.chat) ||
+    response.chat.id !== chatId
+  ) {
+    throw new ApiError("Invalid conditional chat update response", 500, response);
+  }
+  return {
+    updated: response.updated,
+    chat: normalizeRecord<T>("chats", response.chat),
+  };
+}
+
+async function patchChatSummaries<T = unknown>(chatId: string, patch: ChatSummaryMapsPatch): Promise<T> {
+  const result = await invokeTauri<unknown>("chat_summary_maps_patch", { chatId, patch }, { timeoutMs: null });
+  return normalizeRecord<T>("chats", result);
+}
+
+async function updateAppSettingsIfUnchanged<T = Record<string, unknown>>(
+  id: string,
+  expectedValue: unknown,
+  value: unknown,
+): Promise<{ updated: boolean; record: T }> {
+  const response = await invokeTauri<unknown>(
+    "app_settings_update_if_unchanged",
+    { id, expectedValue, value },
+    { timeoutMs: null },
+  );
+  if (
+    !isPlainObject(response) ||
+    typeof response.updated !== "boolean" ||
+    !isPlainObject(response.record) ||
+    response.record.id !== id
+  ) {
+    throw new ApiError("Invalid conditional settings update response", 500, response);
+  }
+  return {
+    updated: response.updated,
+    record: normalizeRecord<T>("app-settings", response.record),
+  };
+}
 
 export const chatTranscriptStorageApi: ChatTranscriptPort = {
-  listChatMessages: (...args) => storageApi.listChatMessages(...args),
-  getChatMessage: (...args) => storageApi.getChatMessage(...args),
-  createChatMessage: (...args) => storageApi.createChatMessage(...args),
-  updateChatMessage: (...args) => storageApi.updateChatMessage(...args),
-  updateChatMessageContentIfUnchanged: (...args) => storageApi.updateChatMessageContentIfUnchanged?.(...args) as never,
-  deleteChatMessage: (...args) => storageApi.deleteChatMessage(...args),
-  bulkDeleteChatMessages: (...args) => chatCommandApi.bulkDeleteMessages(...args),
-  patchChatMessageExtra: (...args) => storageApi.patchChatMessageExtra(...args),
-  resolveImageAttachmentDataUrl: (...args) => storageApi.resolveImageAttachmentDataUrl?.(...args) as never,
-  evictPromptSnapshots: (...args) => storageApi.evictPromptSnapshots?.(...args) as never,
-  addChatMessageSwipe: (...args) => storageApi.addChatMessageSwipe(...args),
-  deleteChatMessageSwipe: (...args) => storageApi.deleteChatMessageSwipe?.(...args) as never,
-  setChatMessageActiveSwipe: (...args) => storageApi.setChatMessageActiveSwipe?.(...args) as never,
+  listChatMessages,
+  getChatMessage,
+  createChatMessage,
+  updateChatMessage,
+  updateChatMessageContentIfUnchanged,
+  deleteChatMessage,
+  bulkDeleteChatMessages,
+  patchChatMessageExtra,
+  resolveImageAttachmentDataUrl,
+  evictPromptSnapshots,
+  addChatMessageSwipe,
+  deleteChatMessageSwipe,
+  setChatMessageActiveSwipe,
 };
 
 export const chatMetadataStorageApi: ChatMetadataPort = {
-  patchChatMetadata: (...args) => storageApi.patchChatMetadata(...args),
-  updateChatIfUnchanged: (...args) => storageApi.updateChatIfUnchanged?.(...args) as never,
-  patchChatSummaries: (...args) => storageApi.patchChatSummaries(...args),
+  patchChatMetadata,
+  updateChatIfUnchanged,
+  patchChatSummaries,
+};
+
+export const storageApi: StorageGateway = {
+  list,
+  get,
+  create,
+  update,
+  delete: remove,
+  ...chatTranscriptStorageApi,
+  ...chatMetadataStorageApi,
+  listSiblingConversationContext: <T = SiblingConversationContextRecord>(query: SiblingConversationContextQuery) =>
+    invokeTauri<T[]>("chat_sibling_conversation_context", { body: query }),
+  updateAppSettingsIfUnchanged,
+  backgroundJobs: backgroundJobsApi,
+  acquireMemoryCaptureWorker: memoryCaptureApi.acquireWorker,
+  releaseMemoryCaptureWorker: memoryCaptureApi.releaseWorker,
+  updateMemoryCaptureJob: memoryCaptureApi.updateJob,
+  createMemoryCaptureMemory: memoryCaptureApi.createMemory,
+  updateMemoryCaptureMemory: memoryCaptureApi.updateMemory,
+  patchMemoryCaptureMessageExtra: memoryCaptureApi.patchMessageExtra,
+  createMemory: canonicalMemoryApi.create,
+  updateMemory: canonicalMemoryApi.update,
+  queryMemories: canonicalMemoryApi.query,
+  queryMemoriesBatch: canonicalMemoryApi.queryBatch,
+  querySemanticMemories: canonicalMemoryApi.querySemantic,
+  knowledgeEdgeCapabilities: canonicalMemoryApi.knowledge.capabilities,
+  upsertKnowledgeEdge: canonicalMemoryApi.knowledge.upsert,
+  queryKnowledgeEdges: canonicalMemoryApi.knowledge.query,
+  approveKnowledgeEdge: canonicalMemoryApi.knowledge.approve,
+  invalidateKnowledgeEdge: canonicalMemoryApi.knowledge.invalidate,
+  queryMemoryIndex: canonicalMemoryApi.index.query,
+  queryMemoryIndexBatch: canonicalMemoryApi.index.queryBatch,
+  rebuildMemoryIndex: canonicalMemoryApi.index.rebuildLexical,
+  memoryIndexHealth: canonicalMemoryApi.index.health,
+  acquireStoryConsolidationWorker: (workerId: string, leaseId?: string) =>
+    memoryCaptureApi.acquireWorker(`story:${workerId}`, leaseId),
+  releaseStoryConsolidationWorker: (workerId: string, leaseId: string) =>
+    memoryCaptureApi.releaseWorker(`story:${workerId}`, leaseId),
+  updateStoryConsolidationJob: storyConsolidationRuntimeApi.updateJob,
+  commitStoryProjection: storyConsolidationRuntimeApi.commitProjection,
+  listChatMemories: <T = unknown>(chatId: string, options?: ListChatMemoriesOptions) =>
+    invokeTauri<T[]>("chat_memories_list", {
+      chatId,
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options?.order !== undefined ? { order: options.order } : {}),
+      ...(options?.excludeRecentMessageIds !== undefined
+        ? { excludeRecentMessageIds: options.excludeRecentMessageIds }
+        : {}),
+      ...(options?.excludeRecentStartAt !== undefined ? { excludeRecentStartAt: options.excludeRecentStartAt } : {}),
+    }),
+  refreshChatMemories: <T = unknown>(chatId: string, options?: RefreshChatMemoriesOptions) =>
+    invokeTauri<T>("chat_memories_refresh", {
+      chatId,
+      ...(options?.sourceMessageIds !== undefined ? { sourceMessageIds: options.sourceMessageIds } : {}),
+    }),
+  previewChatMemoryCapture: (chatId: string, sourceMessageIds: string[]) =>
+    invokeTauri<ChatMemoryCapturePreview>("chat_memory_capture_preview", {
+      body: { version: 1, chatId, sourceMessageIds },
+    }),
+  commitChatMemoryCapture: (body: CommitChatMemoryCaptureInput) =>
+    invokeTauri<CommitChatMemoryCaptureResult>("chat_memory_capture_commit", { body }),
+  getWorldState: async <T = unknown>(chatId: string) => {
+    const chat = await storageApi.get<Record<string, unknown>>("chats", chatId);
+    return (chat?.gameState as T | null | undefined) ?? null;
+  },
+  getTrackerSnapshot: <T = unknown>(chatId: string, target: TrackerSnapshotTargetQuery) =>
+    invokeTauri<T | null>("tracker_snapshot_get", {
+      chatId,
+      messageId: target.messageId,
+      swipeIndex: Math.max(0, Math.floor(target.swipeIndex)),
+    }),
+  selectTrackerSnapshot: <T = unknown>(chatId: string, query: TrackerSnapshotSelectionQuery) =>
+    invokeTauri<T | null>("tracker_snapshot_select", { chatId, query }),
+  saveTrackerSnapshot: <T = unknown>(chatId: string, snapshot: Record<string, unknown>) =>
+    invokeTauri<T>("tracker_snapshot_save", { chatId, snapshot }, { timeoutMs: null }),
+  listLorebookEntries: <T = unknown>(lorebookId: string) => list<T>("lorebook-entries", { filters: { lorebookId } }),
+  listLorebookEntriesByLorebookIds: async <T = unknown>(lorebookIds: string[]) => {
+    if (lorebookIds.length === 0) return [];
+    const rows = await invokeTauri<unknown[]>("lorebook_entries_list_by_lorebook_ids", { lorebookIds });
+    return normalizeRecords<T>("lorebook-entries", rows);
+  },
+  createLorebookEntries: async <T = unknown>(lorebookId: string, entries: Array<Record<string, unknown>>) => {
+    const created: T[] = [];
+    for (const entry of entries) {
+      created.push(await create<T>("lorebook-entries", { ...entry, lorebookId }));
+    }
+    return created;
+  },
+  knowledgeSourceText: <T = unknown>(id: string) => invokeTauri<T | null>("knowledge_source_text", { id }),
+  promptFull: async <T = unknown>(presetId: string) => {
+    const bundle = await invokeTauri<unknown>("prompt_preset_bundle", { presetId });
+    return normalizePromptPresetBundle<T>(bundle);
+  },
 };

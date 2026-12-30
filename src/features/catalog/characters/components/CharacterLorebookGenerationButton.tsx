@@ -1,159 +1,192 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Loader2, Wand2 } from "lucide-react";
+import { Loader2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 
-import {
-  createLorebookEntrySchema,
-  lorebookCategorySchema,
-} from "../../../../engine/contracts/schemas/lorebook.schema";
+import { createLorebookEntrySchema, createLorebookSchema } from "../../../../engine/contracts/schemas/lorebook.schema";
 import type { CharacterData } from "../../../../engine/contracts/types/character";
 import type { Lorebook, LorebookScope } from "../../../../engine/contracts/types/lorebook";
 import { generateLorebookMaker } from "../../../../engine/generation/makers";
+import { isRecord } from "../../../../engine/shared/value-readers";
 import { connectionCatalogApi } from "../../../../shared/api/connection-catalog-api";
 import { llmApi } from "../../../../shared/api/llm-api";
 import { storageApi } from "../../../../shared/api/storage-api";
 import { DekiWorkingWindow } from "../../../../shared/components/ui/DekiWorkingWindow";
-import { useUIStore } from "../../../../shared/stores/ui.store";
-import { lorebookKeys, useCreateLorebook } from "../../lorebooks/index";
-import { characterKeys } from "../hooks/use-characters";
-import { buildCharacterLorebookPrompt, characterLorebookName } from "../lib/character-lorebook-generation";
 import { toUserMessage } from "../../../../shared/lib/error-message";
-
-type GeneratedLorebook = {
-  lorebook_name?: string;
-  lorebook_description?: string;
-  category?: string;
-  entries?: Array<{
-    name?: string;
-    content?: string;
-    keys?: string[];
-    secondary_keys?: string[];
-    secondaryKeys?: string[];
-    tag?: string;
-    constant?: boolean;
-    order?: number;
-  }>;
-};
-
-type CharacterLorebookGenerationButtonProps = {
-  characterId: string | null;
-  data: CharacterData;
-};
+import { cn } from "../../../../shared/lib/utils";
+import { useUIStore } from "../../../../shared/stores/ui.store";
+import { lorebookKeys } from "../../lorebooks/index";
+import { buildCharacterLorebookPrompt, characterLorebookName } from "../lib/character-lorebook-generation";
+import { characterKeys } from "../query-keys";
 
 const DEFAULT_CHARACTER_LOREBOOK_SCOPE: LorebookScope = { mode: "all", chatIds: [] };
 
-function parseGeneratedLorebook(raw: string): GeneratedLorebook | null {
-  try {
-    const parsed = JSON.parse(raw) as GeneratedLorebook;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException
+    ? error.name === "AbortError"
+    : Boolean(error && typeof error === "object" && (error as { name?: unknown }).name === "AbortError");
 }
 
-function normalizeGeneratedCategory(category: unknown) {
-  const parsed = lorebookCategorySchema.safeParse(category);
-  return parsed.success ? parsed.data : "character";
+function readString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-export function CharacterLorebookGenerationButton({ characterId, data }: CharacterLorebookGenerationButtonProps) {
+function readStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean) : [];
+}
+
+interface CharacterLorebookGenerationButtonProps {
+  characterId: string | null | undefined;
+  data: CharacterData;
+  className?: string;
+}
+
+export function CharacterLorebookGenerationButton({
+  characterId,
+  data,
+  className,
+}: CharacterLorebookGenerationButtonProps) {
+  const qc = useQueryClient();
+  const openLorebookDetail = useUIStore((state) => state.openLorebookDetail);
   const [generating, setGenerating] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
-  const createLorebook = useCreateLorebook();
-  const openLorebookDetail = useUIStore((state) => state.openLorebookDetail);
-  const queryClient = useQueryClient();
+
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    },
+    [],
+  );
+
+  const normalizedCharacterId = characterId?.trim() || null;
 
   const handleGenerate = async () => {
-    if (!characterId || generating) return;
+    if (!normalizedCharacterId || generating) return;
+
     abortRef.current?.abort();
-    const abort = new AbortController();
-    abortRef.current = abort;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setGenerating(true);
 
     try {
       const connectionId = await connectionCatalogApi.resolveDefaultTextConnectionId();
-      let generated: GeneratedLorebook | null = null;
+      const prompt = buildCharacterLorebookPrompt(data);
+      let donePayload = "";
 
       for await (const event of generateLorebookMaker(
-        { llm: llmApi, storage: storageApi },
-        {
-          prompt: buildCharacterLorebookPrompt(data),
-          connectionId,
-          entryCount: 10,
-          streaming: false,
-        },
-        abort.signal,
+        { llm: llmApi },
+        { prompt, connectionId, streaming: true, entryCount: 10 },
+        controller.signal,
       )) {
-        if (event.type === "done") generated = parseGeneratedLorebook(event.data);
-        if (event.type === "error") throw new Error(event.data);
+        if (controller.signal.aborted) return;
+        if (event.type === "error") {
+          throw new Error(event.data || "Lorebook generation failed.");
+        }
+        if (event.type === "done") {
+          donePayload = event.data;
+        }
       }
 
-      const entries = generated?.entries ?? [];
-      if (!generated || entries.length === 0) {
-        throw new Error("Provider did not return valid lorebook entries.");
+      if (controller.signal.aborted) return;
+
+      let parsed: Record<string, unknown> = {};
+      try {
+        const rawParsed = JSON.parse(donePayload);
+        if (isRecord(rawParsed)) parsed = rawParsed;
+      } catch {
+        parsed = {};
       }
 
-      const lorebook = await createLorebook.mutateAsync({
-        name: generated.lorebook_name?.trim() || characterLorebookName(data),
-        description:
-          generated.lorebook_description?.trim() || `Generated lorebook for ${data.name || "this character"}.`,
-        category: normalizeGeneratedCategory(generated.category),
-        characterId: null,
-        characterIds: [characterId],
+      const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
+      if (rawEntries.length === 0) {
+        throw new Error("No lorebook entries were generated.");
+      }
+
+      const lorebookPayload = createLorebookSchema.parse({
+        name: readString(parsed.lorebook_name) || characterLorebookName(data),
+        description: readString(parsed.lorebook_description),
+        category: "character",
+        characterId: normalizedCharacterId,
         scope: DEFAULT_CHARACTER_LOREBOOK_SCOPE,
+        enabled: true,
         generatedBy: "lorebook-maker",
       });
-      const lorebookId = (lorebook as Lorebook).id;
 
-      const validatedEntries = entries.map((entry, index) =>
-        createLorebookEntrySchema.parse({
-          lorebookId,
-          name: entry.name ?? "Untitled",
-          content: entry.content ?? "",
-          keys: entry.keys ?? [],
-          secondaryKeys: [...(entry.secondary_keys ?? []), ...(entry.secondaryKeys ?? [])],
-          tag: entry.tag ?? "",
-          constant: entry.constant ?? false,
-          order: entry.order ?? (index + 1) * 100,
+      const createdLorebook = await storageApi.create<Lorebook>("lorebooks", lorebookPayload);
+      let createdCount = 0;
+
+      for (let index = 0; index < rawEntries.length; index += 1) {
+        const entry = rawEntries[index];
+        if (!isRecord(entry)) continue;
+        const name = readString(entry.name) || `Entry ${index + 1}`;
+        const content = readString(entry.content);
+        if (!content) continue;
+        const keys = readStringArray(entry.keys);
+        const secondaryKeys = [...readStringArray(entry.secondaryKeys), ...readStringArray(entry.secondary_keys)];
+        const parsedEntry = createLorebookEntrySchema.parse({
+          lorebookId: createdLorebook.id,
+          name: name.slice(0, 200),
+          content,
+          keys,
+          secondaryKeys,
+          tag: readString(entry.tag),
+          constant: entry.constant === true,
+          order:
+            typeof entry.order === "number" && Number.isFinite(entry.order)
+              ? Math.trunc(entry.order)
+              : (index + 1) * 100,
+          enabled: entry.enabled !== false,
+        });
+        await storageApi.create("lorebook-entries", parsedEntry);
+        createdCount += 1;
+      }
+
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: lorebookKeys.all }),
+        qc.invalidateQueries({ queryKey: lorebookKeys.entries(createdLorebook.id) }),
+        qc.invalidateQueries({ queryKey: characterKeys.all }),
+        qc.invalidateQueries({ queryKey: characterKeys.detail(normalizedCharacterId) }),
+      ]);
+
+      toast.success(`Generated lorebook with ${createdCount} entr${createdCount === 1 ? "y" : "ies"}.`);
+      openLorebookDetail(createdLorebook.id);
+    } catch (error) {
+      if (isAbortError(error)) return;
+      toast.error(
+        toUserMessage(error, {
+          fallback: "Couldn't generate a lorebook for this character. Check your text connection and try again.",
         }),
       );
-      await Promise.all(validatedEntries.map((entry) => storageApi.create("lorebook-entries", entry)));
-
-      await queryClient.invalidateQueries({ queryKey: lorebookKeys.all });
-      await queryClient.invalidateQueries({ queryKey: lorebookKeys.entries(lorebookId) });
-      await queryClient.invalidateQueries({ queryKey: characterKeys.all });
-      await queryClient.invalidateQueries({ queryKey: characterKeys.detail(characterId) });
-
-      toast.success(`Created ${validatedEntries.length} lorebook entries.`);
-      openLorebookDetail(lorebookId);
-    } catch (error) {
-      if ((error as Error).name !== "AbortError") {
-        toast.error(toUserMessage(error, { fallback: "Couldn't generate lorebook. Try again." }));
-      }
     } finally {
-      if (abortRef.current === abort) {
+      if (abortRef.current === controller) {
         abortRef.current = null;
-        setGenerating(false);
       }
+      setGenerating(false);
     }
   };
 
   return (
     <>
-      <DekiWorkingWindow visible={generating} />
       <button
         type="button"
-        onClick={handleGenerate}
-        disabled={!characterId || generating}
-        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400/15 px-3 py-1.5 text-xs font-medium text-amber-500 transition-colors hover:bg-amber-400/25 disabled:cursor-not-allowed disabled:opacity-50"
-        title="Generate lorebook"
-        aria-label="Generate lorebook"
-        aria-busy={generating}
+        onClick={() => void handleGenerate()}
+        disabled={!normalizedCharacterId || generating}
+        title="Generate a character lorebook with AI"
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-xl border border-[var(--primary)]/35 bg-[var(--primary)]/10 px-3 py-1.5 text-xs font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/20 disabled:cursor-not-allowed disabled:opacity-45",
+          className,
+        )}
       >
-        {generating ? <Loader2 size="0.75rem" className="animate-spin" /> : <Wand2 size="0.75rem" />}
-        Generate
+        {generating ? (
+          <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />
+        ) : (
+          <Sparkles size="0.8125rem" aria-hidden="true" />
+        )}
+        <span>{generating ? "Generating Lorebook…" : "Generate Lorebook"}</span>
       </button>
+
+      <DekiWorkingWindow visible={generating} />
     </>
   );
 }

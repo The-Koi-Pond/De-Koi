@@ -1,89 +1,86 @@
+import type { StorageGateway } from "../capabilities/storage";
 import { regexScriptSurfaces } from "../shared/regex/regex-apply-mode";
 import { applyRegexScriptReplacement } from "../shared/regex/regex-script-application";
-import type { StorageGateway } from "../capabilities/storage";
-import { bySortOrder, boolish, readString, stringArray, type JsonRecord } from "./runtime-records";
+import { boolish, bySortOrder, isRecord, readString, stringArray, type JsonRecord } from "./runtime-records";
 
-type RegexPlacement = "user_input" | "ai_output";
-type RuntimeRegexScopeOptions = {
+type RuntimeRegexPlacement = "user_input" | "ai_output";
+
+interface RuntimeRegexOptions {
   targetCharacterId?: string | null;
-  chatCharacterIds?: string[];
-};
+  chatCharacterIds?: readonly string[] | null;
+}
+
+const VALID_REGEX_FLAGS = new Set(["d", "g", "i", "m", "s", "u", "v", "y"]);
+
+function sanitizeRegexFlags(rawFlags: unknown): string {
+  const flags = readString(rawFlags);
+  if (!flags) return "";
+  const seen = new Set<string>();
+  let sanitized = "";
+  for (const ch of flags) {
+    if (VALID_REGEX_FLAGS.has(ch) && !seen.has(ch)) {
+      seen.add(ch);
+      sanitized += ch;
+    }
+  }
+  return sanitized;
+}
 
 export async function loadRuntimeRegexScripts(storage: StorageGateway): Promise<JsonRecord[]> {
-  return (await storage.list<JsonRecord>("regex-scripts")).sort(bySortOrder);
-}
-
-function placements(value: unknown): RegexPlacement[] {
-  const raw = stringArray(value);
-  if (raw.length > 0) {
-    return raw.filter((entry): entry is RegexPlacement => entry === "user_input" || entry === "ai_output");
-  }
-  return value === "user_input" || value === "ai_output" ? [value] : [];
-}
-
-function flagsForScript(script: JsonRecord): string {
-  const flags = readString(script.flags);
-  return Array.from(new Set(flags.split("").filter((flag) => "dgimsuvy".includes(flag)))).join("");
-}
-
-function scriptTargetCharacterIds(script: JsonRecord): string[] {
-  const targetCharacterIds = stringArray(script.targetCharacterIds);
-  if (targetCharacterIds.length > 0) return Array.from(new Set(targetCharacterIds));
-  const characterId = readString(script.characterId).trim();
-  return characterId ? [characterId] : [];
-}
-
-/** Only global scripts that apply to both the display and the prompt rewrite saved messages. */
-function scriptRewritesSavedMessage(script: JsonRecord): boolean {
-  return regexScriptSurfaces(script, scriptTargetCharacterIds(script).length > 0).savedMessage;
-}
-
-function scriptAppliesToScope(script: JsonRecord, options?: RuntimeRegexScopeOptions): boolean {
-  const targetIds = scriptTargetCharacterIds(script);
-  if (targetIds.length === 0) return true;
-  const targetCharacterId = readString(options?.targetCharacterId).trim();
-  if (targetCharacterId) return targetIds.includes(targetCharacterId);
-  const chatCharacterIds = new Set((options?.chatCharacterIds ?? []).map((id) => id.trim()).filter(Boolean));
-  return chatCharacterIds.size > 0 && targetIds.some((id) => chatCharacterIds.has(id));
+  const rows = await storage.list<JsonRecord>("regex-scripts");
+  return rows.filter(isRecord).sort(bySortOrder);
 }
 
 export function applyRuntimeRegexScriptSnapshot(
   scripts: readonly JsonRecord[],
-  placement: RegexPlacement,
+  placement: RuntimeRegexPlacement,
   input: string,
-  options?: RuntimeRegexScopeOptions,
+  options?: RuntimeRegexOptions,
 ): string {
   if (!input) return input;
-
+  const targetCharacterId = readString(options?.targetCharacterId).trim();
+  const chatCharacterIds = Array.isArray(options?.chatCharacterIds)
+    ? options.chatCharacterIds.map((id) => readString(id).trim()).filter((id) => id.length > 0)
+    : [];
   let output = input;
 
   for (const script of scripts) {
-    if (!boolish(script.enabled, true)) continue;
-    if (!scriptRewritesSavedMessage(script)) continue;
-    if (!scriptAppliesToScope(script, options)) continue;
-    if (!placements(script.placement).includes(placement)) continue;
+    if (!isRecord(script)) continue;
+    if (!boolish(script.enabled, false)) continue;
+
+    const targetIds = [...stringArray(script.targetCharacterIds), ...stringArray(script.characterId)];
+    if (!regexScriptSurfaces(script, targetIds.length > 0).savedMessage) continue;
+    if (targetIds.length > 0) {
+      const matchesTarget = targetCharacterId
+        ? targetIds.includes(targetCharacterId)
+        : chatCharacterIds.some((id) => targetIds.includes(id));
+      if (!matchesTarget) continue;
+    }
+    if (!stringArray(script.placement).includes(placement)) continue;
 
     const findRegex = readString(script.findRegex);
-    if (!findRegex.trim()) continue;
+    if (!findRegex) continue;
 
     try {
-      const re = new RegExp(findRegex, flagsForScript(script));
-      const replacement = readString(script.replaceString);
-      output = applyRegexScriptReplacement(output, re, replacement, stringArray(script.trimStrings));
+      const re = new RegExp(findRegex, sanitizeRegexFlags(script.flags));
+      const replaceString = readString(script.replaceString);
+      output = applyRegexScriptReplacement(output, re, replaceString, stringArray(script.trimStrings));
     } catch {
-      // Invalid user regexes are ignored during generation; the editor remains the validation surface.
+      // Skip invalid regular expressions.
     }
   }
 
   return output;
 }
 
-/** @public Exercised directly by regex-runtime.test.ts. */
+/** @public */
 export async function applyRuntimeRegexScripts(
   storage: StorageGateway,
-  placement: RegexPlacement,
+  placement: RuntimeRegexPlacement,
   input: string,
-  options?: RuntimeRegexScopeOptions,
+  options?: RuntimeRegexOptions,
 ): Promise<string> {
-  return applyRuntimeRegexScriptSnapshot(await loadRuntimeRegexScripts(storage), placement, input, options);
+  if (!input) return input;
+  const scripts = await loadRuntimeRegexScripts(storage);
+  return applyRuntimeRegexScriptSnapshot(scripts, placement, input, options);
 }

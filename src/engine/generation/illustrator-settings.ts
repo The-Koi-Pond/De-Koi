@@ -1,29 +1,25 @@
-import { boolish, type JsonRecord } from "./runtime-records";
+import { boolish, readString } from "./runtime-records";
 
 export type IllustratorAvatarReferenceMode = "inherit" | "enabled" | "disabled";
 
-const AVATAR_REFERENCES_OVERRIDE_DISABLED = "disabled";
-
-function avatarReferencesDisabledExplicitly(settings: JsonRecord | null | undefined): boolean {
-  return settings?.useAvatarReferencesOverride === AVATAR_REFERENCES_OVERRIDE_DISABLED;
-}
-
 export function illustratorAvatarReferenceMode(
-  settings: JsonRecord | null | undefined,
+  settings: Record<string, unknown> | null | undefined,
 ): IllustratorAvatarReferenceMode {
-  if (avatarReferencesDisabledExplicitly(settings)) return "disabled";
-  if (boolish(settings?.useAvatarReferences, false)) return "enabled";
-  if (settings?.useAvatarReferences !== undefined && settings.useAvatarReferences !== null) {
-    // Pre-marker false rows came from the old true-by-default checkbox, so they
-    // are the only recoverable signal for a deliberate legacy opt-out.
+  if (readString(settings?.useAvatarReferencesOverride).trim() === "disabled") {
+    return "disabled";
+  }
+  if (boolish(settings?.useAvatarReferences, false)) {
+    return "enabled";
+  }
+  if (settings?.useAvatarReferences != null) {
     return "disabled";
   }
   return "inherit";
 }
 
 export function illustratorAvatarReferencesEnabled(
-  settings: JsonRecord | null | undefined,
-  chatMeta: JsonRecord | null | undefined = null,
+  settings: Record<string, unknown> | null | undefined,
+  chatMeta: Record<string, unknown> | null | undefined = null,
 ): boolean {
   const mode = illustratorAvatarReferenceMode(settings);
   if (mode === "enabled") return true;
@@ -38,10 +34,7 @@ export function serializeIllustratorAvatarReferenceSettings(
     return { useAvatarReferences: true };
   }
   if (mode === "disabled") {
-    return {
-      useAvatarReferences: false,
-      useAvatarReferencesOverride: AVATAR_REFERENCES_OVERRIDE_DISABLED,
-    };
+    return { useAvatarReferences: false, useAvatarReferencesOverride: "disabled" };
   }
   return {};
 }

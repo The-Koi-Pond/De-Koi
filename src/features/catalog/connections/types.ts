@@ -1,38 +1,26 @@
-type ConnectionProvider =
-  | "openai"
-  | "anthropic"
-  | "google"
-  | "mistral"
-  | "cohere"
-  | "openrouter"
-  | "xai"
-  | "custom"
-  | "image_generation"
-  | string;
+import type { APIConnection } from "../../../engine/contracts/types/connection";
 
-export interface ConnectionRow {
-  [key: string]: unknown;
+export interface ConnectionRow extends Partial<APIConnection> {
   id: string;
   name: string;
-  provider: ConnectionProvider;
+  provider: APIConnection["provider"];
+  apiKey?: string;
+  hasApiKey?: boolean | null;
   synthetic?: boolean;
-  model?: string | null;
-  baseUrl?: string | null;
-  imagePath?: string | null;
-  imageFilePath?: string | null;
-  imageFilename?: string | null;
-  useForRandom?: string | boolean | null;
-  createdAt?: string;
-  updatedAt?: string;
+  capabilities?: Record<string, unknown> | null;
+  providerMetadata?: Record<string, unknown> | null;
+  capabilitiesStale?: boolean | null;
+  default?: unknown;
+  [key: string]: unknown;
 }
 
 export interface ConnectionTestResult {
   success: boolean;
   warning?: boolean;
-  message: string;
+  message?: string;
+  error?: string;
   latencyMs: number;
   modelName?: string | null;
   code?: string;
-  error?: string;
   details?: unknown;
 }

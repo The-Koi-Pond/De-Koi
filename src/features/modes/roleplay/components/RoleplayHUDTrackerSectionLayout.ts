@@ -8,20 +8,20 @@ export type TrackerRetryControls = {
   isTrackerRetryBusy?: boolean;
 };
 
-export function sectionPadding(layout: TrackerSectionLayout) {
+export function sectionPadding(layout: TrackerSectionLayout): string {
   return layout === "combined" ? "p-2" : "";
 }
 
-export function headerClass(layout: TrackerSectionLayout) {
+export function headerClass(layout: TrackerSectionLayout): string {
   return layout === "combined"
     ? "flex items-center justify-between px-1 pb-1"
     : "flex items-center justify-between border-b border-[var(--border)] px-3 py-1.5";
 }
 
-export function bodyClass(layout: TrackerSectionLayout, spacing: string) {
-  return layout === "combined" ? spacing : cn("p-2", spacing);
+export function bodyClass(layout: TrackerSectionLayout, spacing?: string): string {
+  return layout === "combined" ? (spacing ?? "") : cn("p-2", spacing);
 }
 
-export function emptyClass(layout: TrackerSectionLayout) {
+export function emptyClass(layout: TrackerSectionLayout): string {
   return layout === "combined" ? EMPTY_STATE : cn(EMPTY_STATE, "py-2");
 }

@@ -1,90 +1,90 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { create } from "zustand";
 import type { ImagePromptOverride, ImagePromptReviewItem } from "./ImagePromptReviewModal";
 
-const ImagePromptReviewModal = lazy(() =>
-  import("./ImagePromptReviewModal").then((module) => ({ default: module.ImagePromptReviewModal })),
+const LazyImagePromptReviewModal = lazy(() =>
+  import("./ImagePromptReviewModal").then((module) => ({
+    default: module.ImagePromptReviewModal,
+  })),
 );
 
-type PromptReviewRequest = {
-  id: string;
+interface PromptReviewRequest {
+  id: number;
   items: ImagePromptReviewItem[];
   resolve: (overrides: ImagePromptOverride[] | null) => void;
-};
+}
 
-type PromptReviewState = {
+interface ImagePromptReviewHostState {
   request: PromptReviewRequest | null;
-  setRequest: (request: PromptReviewRequest | null) => void;
-};
+  open: boolean;
+  pendingResult: ImagePromptOverride[] | null;
+  startRequest: (request: PromptReviewRequest) => void;
+  closeWithResult: (requestId: number, result: ImagePromptOverride[] | null) => void;
+  finishExited: (requestId: number) => void;
+  cancelActiveOnUnmount: () => void;
+}
 
-const useImagePromptReviewStore = create<PromptReviewState>((set) => ({
+let nextRequestId = 1;
+
+const useImagePromptReviewStore = create<ImagePromptReviewHostState>((set, get) => ({
   request: null,
-  setRequest: (request) => set({ request }),
+  open: false,
+  pendingResult: null,
+  startRequest: (nextRequest) => {
+    const previous = get().request;
+    if (previous) {
+      previous.resolve(null);
+    }
+    set({ request: nextRequest, open: true, pendingResult: null });
+  },
+  closeWithResult: (requestId, result) => {
+    const current = get().request;
+    if (!current || current.id !== requestId) return;
+    set({ open: false, pendingResult: result });
+  },
+  finishExited: (requestId) => {
+    const { request, pendingResult } = get();
+    if (!request || request.id !== requestId) return;
+    set({ request: null, open: false, pendingResult: null });
+    request.resolve(pendingResult);
+  },
+  cancelActiveOnUnmount: () => {
+    const current = get().request;
+    if (!current) return;
+    set({ request: null, open: false, pendingResult: null });
+    current.resolve(null);
+  },
 }));
 
 export function requestImagePromptReview(items: ImagePromptReviewItem[]): Promise<ImagePromptOverride[] | null> {
   return new Promise((resolve) => {
-    const store = useImagePromptReviewStore.getState();
-    store.request?.resolve(null);
-    store.setRequest({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      items,
-      resolve,
-    });
+    const id = nextRequestId++;
+    useImagePromptReviewStore.getState().startRequest({ id, items, resolve });
   });
 }
 
 export function ImagePromptReviewHost() {
   const request = useImagePromptReviewStore((state) => state.request);
-  const setRequest = useImagePromptReviewStore((state) => state.setRequest);
-  const [displayRequest, setDisplayRequest] = useState<PromptReviewRequest | null>(null);
-  const [open, setOpen] = useState(false);
-  const pendingCloseRef = useRef<{
-    request: PromptReviewRequest;
-    overrides: ImagePromptOverride[] | null;
-  } | null>(null);
+  const open = useImagePromptReviewStore((state) => state.open);
+  const closeWithResult = useImagePromptReviewStore((state) => state.closeWithResult);
+  const finishExited = useImagePromptReviewStore((state) => state.finishExited);
 
   useEffect(() => {
-    if (!request) return;
-    pendingCloseRef.current = null;
-    setDisplayRequest(request);
-    setOpen(true);
-  }, [request]);
+    return () => {
+      useImagePromptReviewStore.getState().cancelActiveOnUnmount();
+    };
+  }, []);
 
-  const close = (overrides: ImagePromptOverride[] | null) => {
-    const current = useImagePromptReviewStore.getState().request;
-    if (!current) return;
-    pendingCloseRef.current = { request: current, overrides };
-    setOpen(false);
-  };
-
-  const handleExited = () => {
-    const pendingClose = pendingCloseRef.current;
-    if (pendingClose) {
-      pendingCloseRef.current = null;
-      if (useImagePromptReviewStore.getState().request?.id === pendingClose.request.id) {
-        setRequest(null);
-        setDisplayRequest(null);
-        pendingClose.request.resolve(pendingClose.overrides);
-        return;
-      }
-    }
-
-    if (!useImagePromptReviewStore.getState().request) {
-      setDisplayRequest(null);
-    }
-  };
-
-  if (!displayRequest) return null;
+  if (!request) return null;
 
   return (
     <Suspense fallback={null}>
-      <ImagePromptReviewModal
+      <LazyImagePromptReviewModal
         open={open}
-        items={displayRequest.items}
-        onCancel={() => close(null)}
-        onConfirm={(overrides) => close(overrides)}
-        onExited={handleExited}
+        items={request.items}
+        onCancel={() => closeWithResult(request.id, null)}
+        onConfirm={(overrides) => closeWithResult(request.id, overrides)}
+        onExited={() => finishExited(request.id)}
       />
     </Suspense>
   );

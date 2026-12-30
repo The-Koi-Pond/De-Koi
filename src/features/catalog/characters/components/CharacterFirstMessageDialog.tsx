@@ -1,5 +1,7 @@
 import { MessageCircle } from "lucide-react";
 
+import { useEscapeOverlay } from "../../../../shared/hooks/use-escape-overlay";
+
 export type CharacterFirstMessageConfirmation = {
   chatId: string;
   charId: string;
@@ -8,46 +10,63 @@ export type CharacterFirstMessageConfirmation = {
   alternateGreetings: string[];
 };
 
-export function CharacterFirstMessageDialog({
-  confirmation,
-  onClose,
-  onAddMessage,
-}: {
+interface CharacterFirstMessageDialogProps {
   confirmation: CharacterFirstMessageConfirmation;
   onClose: () => void;
   onAddMessage: (confirmation: CharacterFirstMessageConfirmation) => void | Promise<void>;
-}) {
+}
+
+const PREVIEW_MAX_LENGTH = 300;
+
+export function CharacterFirstMessageDialog({ confirmation, onClose, onAddMessage }: CharacterFirstMessageDialogProps) {
+  useEscapeOverlay(() => {
+    onClose();
+    return true;
+  });
+
+  const previewText =
+    confirmation.message.length > PREVIEW_MAX_LENGTH
+      ? `${confirmation.message.slice(0, PREVIEW_MAX_LENGTH)}\u2026`
+      : confirmation.message;
+
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 max-md:pt-[env(safe-area-inset-top)]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="character-first-message-title"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 max-md:pt-[env(safe-area-inset-top)]"
       onClick={onClose}
     >
       <div
-        className="relative mx-4 flex w-full max-w-sm flex-col rounded-xl bg-[var(--card)] shadow-2xl ring-1 ring-[var(--border)]"
+        className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--foreground)] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
-          <MessageCircle size="0.875rem" className="text-[var(--muted-foreground)]" />
-          <span className="text-sm font-semibold text-[var(--foreground)]">First Message</span>
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <MessageCircle size="1rem" className="shrink-0 text-[var(--primary)]" aria-hidden="true" />
+          <h2 id="character-first-message-title">First Message</h2>
         </div>
-        <div className="px-4 py-3">
-          <p className="text-sm text-[var(--foreground)]">
-            Add <strong>{confirmation.charName}</strong>'s first message to the chat?
-          </p>
-          <p className="mt-2 max-h-32 overflow-y-auto rounded-lg bg-[var(--accent)]/50 px-3 py-2 text-xs leading-relaxed text-[var(--muted-foreground)]">
-            {confirmation.message.length > 300 ? confirmation.message.slice(0, 300) + "\u2026" : confirmation.message}
-          </p>
+
+        <p className="mt-2.5 text-xs leading-relaxed text-[var(--muted-foreground)]">
+          Add <strong className="font-semibold text-[var(--foreground)]">{confirmation.charName}</strong>&apos;s first
+          message to the chat?
+        </p>
+
+        <div className="mt-3 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border)] bg-[var(--secondary)]/60 p-3 text-xs leading-relaxed text-[var(--foreground)]">
+          {previewText}
         </div>
-        <div className="flex justify-end gap-2 border-t border-[var(--border)] px-4 py-3">
+
+        <div className="mt-4 flex items-center justify-end gap-2">
           <button
+            type="button"
             onClick={onClose}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+            className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
           >
             Skip
           </button>
           <button
+            type="button"
             onClick={() => void onAddMessage(confirmation)}
-            className="rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-colors hover:opacity-90"
+            className="rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-all hover:brightness-110"
           >
             Add Message
           </button>

@@ -1,28 +1,128 @@
 import type { TrackerState } from "../../../../engine/contracts/types/tracker-state";
+import { coerceTrackerStateTextFields } from "../../../../engine/shared/tracker-state/tracker-state-text";
 import { storageApi } from "../../../../shared/api/storage-api";
-import { trackerSnapshotApi, type TrackerSnapshotTarget } from "../../../../shared/api/tracker-snapshot-api";
+import { trackerSnapshotApi } from "../../../../shared/api/tracker-snapshot-api";
 
 export type WorldState = TrackerState;
-export type WorldStatePatch = Record<string, unknown>;
-export type WorldStateTarget = Partial<TrackerSnapshotTarget>;
-type ResolvedWorldStateTarget = { messageId: string; swipeIndex: number };
 
-const VISIBLE_TARGET_MESSAGE_LIMIT = 200;
-const VISIBLE_TARGET_MESSAGE_FIELDS = ["id", "role", "activeSwipeIndex", "swipeIndex", "createdAt"];
-const OPERATIONAL_PATCH_KEYS = new Set(["manual", "clearOverrides", "targetVisible"]);
+export interface WorldStateTarget {
+  messageId: string;
+  swipeIndex?: number;
+}
+
+export type WorldStatePatch = Partial<WorldState> & {
+  messageId?: string;
+  swipeIndex?: number;
+  manual?: boolean;
+  clearOverrides?: boolean;
+  targetVisible?: boolean;
+};
+
+interface WorldStateRequestInit {
+  signal?: AbortSignal;
+}
+
+interface NormalizedTarget {
+  messageId: string;
+  swipeIndex: number;
+}
+
+interface VisibleMessageContext {
+  target: NormalizedTarget | null;
+  activeTargetKeys: Set<string>;
+}
+
+interface ChatTrackerRecord {
+  id?: string;
+  gameState?: WorldState | null;
+}
+
+interface MessageTargetRow {
+  id?: unknown;
+  role?: unknown;
+  activeSwipeIndex?: unknown;
+  swipeIndex?: unknown;
+  createdAt?: unknown;
+}
+
 const MANUAL_OVERRIDE_FIELDS = ["date", "time", "location", "weather", "temperature"] as const;
-type ManualOverrideField = (typeof MANUAL_OVERRIDE_FIELDS)[number];
+const VISIBLE_MESSAGE_LIMIT = 200;
+const VISIBLE_MESSAGE_FIELDS = ["id", "role", "activeSwipeIndex", "swipeIndex", "createdAt"];
 
-interface WorldStateApi {
-  /**
-   * Gets the visible world state by default, or a specific tracker snapshot when a target is supplied.
-   * Argument handling is centralized here: readTarget identifies target-shaped values, resolveVisibleTarget
-   * finds the current assistant swipe, storageApi.get loads the chat fallback, trackerSnapshotApi.get loads
-   * native snapshots, and withTarget stamps fallback chat state with the resolved target.
-   */
-  get(chatId: string, target: WorldStateTarget, init?: RequestInit): Promise<WorldState | null>;
-  get(chatId: string, init?: RequestInit): Promise<WorldState | null>;
-  patch(chatId: string, patch: WorldStatePatch, init?: RequestInit): Promise<WorldState>;
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeSwipeIndex(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.floor(value));
+  }
+  return 0;
+}
+
+function readTarget(value: unknown): NormalizedTarget | null {
+  if (!isPlainObject(value) || !Object.prototype.hasOwnProperty.call(value, "messageId")) {
+    return null;
+  }
+  if (typeof value.messageId !== "string") {
+    return null;
+  }
+  return {
+    messageId: value.messageId.trim(),
+    swipeIndex: normalizeSwipeIndex(value.swipeIndex),
+  };
+}
+
+function targetKey(target: NormalizedTarget): string {
+  return `${target.messageId}\0${target.swipeIndex}`;
+}
+
+function targetsEqual(a: NormalizedTarget, b: NormalizedTarget): boolean {
+  return a.messageId === b.messageId && a.swipeIndex === b.swipeIndex;
+}
+
+function normalizeManualOverrides(raw: unknown): Record<string, string> | null {
+  if (!isPlainObject(raw)) return null;
+  const normalized: Record<string, string> = {};
+  for (const field of MANUAL_OVERRIDE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, field)) continue;
+    const value = raw[field];
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) {
+        normalized[field] = trimmed;
+      }
+    }
+  }
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
+
+function applyManualOverrides(state: WorldState): WorldState {
+  const overrides = normalizeManualOverrides(state.manualOverrides);
+  if (!overrides) {
+    return state.manualOverrides === undefined || state.manualOverrides === null
+      ? state
+      : { ...state, manualOverrides: null };
+  }
+  return {
+    ...state,
+    ...overrides,
+    manualOverrides: overrides,
+  };
+}
+
+function withTarget(state: WorldState, chatId: string, target: NormalizedTarget | null): WorldState {
+  return {
+    ...state,
+    chatId: state.chatId || chatId,
+    ...(target ? { messageId: target.messageId, swipeIndex: target.swipeIndex } : {}),
+  };
 }
 
 function createEmptyWorldState(chatId: string): WorldState {
@@ -40,271 +140,241 @@ function createEmptyWorldState(chatId: string): WorldState {
     recentEvents: [],
     playerStats: null,
     personaStats: null,
+    manualOverrides: null,
     createdAt: "",
   };
 }
 
-function throwIfAborted(init?: RequestInit) {
-  if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-}
+async function readVisibleMessageContext(chatId: string, signal?: AbortSignal): Promise<VisibleMessageContext> {
+  throwIfAborted(signal);
+  const messages = await storageApi.listChatMessages<MessageTargetRow>(chatId, {
+    limit: VISIBLE_MESSAGE_LIMIT,
+    fields: VISIBLE_MESSAGE_FIELDS,
+  });
+  throwIfAborted(signal);
 
-function readTarget(value: unknown): ResolvedWorldStateTarget | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(record, "messageId") || typeof record.messageId !== "string") return null;
-  const messageId = record.messageId.trim();
-  const rawSwipeIndex = record.swipeIndex;
-  const swipeIndex =
-    typeof rawSwipeIndex === "number" && Number.isInteger(rawSwipeIndex) && rawSwipeIndex >= 0 ? rawSwipeIndex : 0;
-  return { messageId, swipeIndex };
-}
+  const activeTargetKeys = new Set<string>();
+  let latestTarget: NormalizedTarget | null = null;
+  let latestCreatedAt: string | null = null;
 
-function readText(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "string") {
-    const text = value.trim();
-    return text.length ? text : null;
-  }
-  if (typeof value === "number" || typeof value === "bigint") return String(value);
-  return null;
-}
+  for (const message of messages ?? []) {
+    if (!isPlainObject(message) || message.role !== "assistant" || typeof message.id !== "string") {
+      continue;
+    }
+    const messageId = message.id.trim();
+    if (!messageId) continue;
 
-function hasPatchField(patch: WorldStatePatch, field: ManualOverrideField): boolean {
-  return Object.prototype.hasOwnProperty.call(patch, field);
-}
+    const swipeIndex = normalizeSwipeIndex(message.activeSwipeIndex ?? message.swipeIndex);
+    const candidate: NormalizedTarget = { messageId, swipeIndex };
+    activeTargetKeys.add(targetKey(candidate));
 
-function normalizeManualOverrides(value: unknown): Record<string, string> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const next: Record<string, string> = {};
-  for (const [key, rawValue] of Object.entries(value)) {
-    const field = key.trim();
-    const text = readText(rawValue);
-    if (field && text) next[field] = text;
-  }
-  return Object.keys(next).length ? next : null;
-}
+    const createdAt = typeof message.createdAt === "string" ? message.createdAt.trim() : "";
+    if (!latestTarget) {
+      latestTarget = candidate;
+      latestCreatedAt = createdAt || null;
+      continue;
+    }
 
-function removePatchControlFields(patch: WorldStatePatch): WorldStatePatch {
-  return Object.fromEntries(
-    Object.entries(patch).filter(
-      ([key, value]) =>
-        key !== "messageId" && key !== "swipeIndex" && !OPERATIONAL_PATCH_KEYS.has(key) && value !== undefined,
-    ),
-  );
-}
-
-function updateManualOverrides(
-  current: unknown,
-  patch: WorldStatePatch,
-  options: { manual: boolean; clearOverrides: boolean },
-): Record<string, string> | null {
-  if (options.clearOverrides) return null;
-  const next = normalizeManualOverrides(current) ?? {};
-  for (const field of MANUAL_OVERRIDE_FIELDS) {
-    if (!hasPatchField(patch, field)) continue;
-    const text = readText(patch[field]);
-    if (options.manual) {
-      if (text) next[field] = text;
-      else delete next[field];
+    if (createdAt && latestCreatedAt) {
+      if (createdAt.localeCompare(latestCreatedAt) >= 0) {
+        latestTarget = candidate;
+        latestCreatedAt = createdAt;
+      }
+    } else {
+      latestTarget = candidate;
+      latestCreatedAt = createdAt || latestCreatedAt;
     }
   }
-  return Object.keys(next).length ? next : null;
+
+  return {
+    target: latestTarget,
+    activeTargetKeys,
+  };
 }
 
-function preserveManualOverrideFields(
-  patch: WorldStatePatch,
-  manualOverrides: Record<string, string> | null,
-  options: { manual: boolean; clearOverrides: boolean },
-): WorldStatePatch {
-  if (options.manual || options.clearOverrides || !manualOverrides) return patch;
-  const next = { ...patch };
-  for (const field of MANUAL_OVERRIDE_FIELDS) {
-    if (!hasPatchField(patch, field)) continue;
-    const override = readText(manualOverrides[field]);
-    if (override) next[field] = override;
-  }
-  return next;
-}
-
-function applyManualOverrides(state: WorldState): WorldState {
-  const manualOverrides = normalizeManualOverrides(state.manualOverrides);
-  if (!manualOverrides) return { ...state, manualOverrides: null };
-  const next = { ...state, manualOverrides };
-  for (const field of MANUAL_OVERRIDE_FIELDS) {
-    const override = readText(manualOverrides[field]);
-    if (override) next[field] = override;
-  }
-  return next;
-}
-
-function withTarget(state: WorldState, chatId: string, target: ResolvedWorldStateTarget | null): WorldState {
-  if (!target) return { ...state, chatId };
-  return { ...state, chatId, messageId: target.messageId, swipeIndex: target.swipeIndex };
-}
-
-function targetKey(target: ResolvedWorldStateTarget) {
-  return `${target.messageId}\u0000${target.swipeIndex}`;
+async function resolveVisibleTarget(
+  chatId: string,
+  chatGameState: WorldState | null | undefined,
+  signal?: AbortSignal,
+): Promise<NormalizedTarget | null> {
+  const visibleContext = await readVisibleMessageContext(chatId, signal);
+  return visibleContext.target ?? readTarget(chatGameState);
 }
 
 function canUseChatTrackerStateFallback(
-  state: WorldState | undefined,
-  target: ResolvedWorldStateTarget | null,
-  options: {
-    activeTargetKeys?: Set<string>;
-    hasVisibleTarget?: boolean;
-    requestedTarget?: boolean;
-  } = {},
-) {
-  if (!state) return false;
+  state: WorldState,
+  target: NormalizedTarget | null,
+  requestedTarget: NormalizedTarget | null,
+  activeTargetKeys: ReadonlySet<string> | null,
+): boolean {
   if (!target) return true;
   const stateTarget = readTarget(state);
-  if (!stateTarget?.messageId) return true;
-  const exact = stateTarget.messageId === target.messageId && stateTarget.swipeIndex === target.swipeIndex;
-  if (options.requestedTarget) return exact;
-  if (exact && options.hasVisibleTarget) return true;
-  if (options.hasVisibleTarget && stateTarget.messageId) {
-    return options.activeTargetKeys?.has(targetKey(stateTarget)) ?? false;
+  if (!stateTarget || !stateTarget.messageId) return true;
+  if (requestedTarget) {
+    return targetsEqual(stateTarget, requestedTarget);
   }
-  return exact && (options.activeTargetKeys?.has(targetKey(stateTarget)) ?? false);
+  if (targetsEqual(stateTarget, target)) return true;
+  return activeTargetKeys?.has(targetKey(stateTarget)) ?? false;
 }
 
-async function visibleTargetContext(chatId: string): Promise<{
-  target: ResolvedWorldStateTarget | null;
-  activeTargetKeys: Set<string>;
-}> {
-  const messages = await storageApi.listChatMessages<Record<string, unknown>>(chatId, {
-    limit: VISIBLE_TARGET_MESSAGE_LIMIT,
-    fields: VISIBLE_TARGET_MESSAGE_FIELDS,
-  });
-  const activeTargetKeys = new Set<string>();
-  let target: ResolvedWorldStateTarget | null = null;
-  for (const message of messages) {
-    if (message.role !== "assistant" || typeof message.id !== "string" || !message.id) continue;
-    const swipeIndex =
-      typeof message.activeSwipeIndex === "number" &&
-      Number.isInteger(message.activeSwipeIndex) &&
-      message.activeSwipeIndex >= 0
-        ? message.activeSwipeIndex
-        : 0;
-    const assistantTarget = { messageId: message.id, swipeIndex };
-    activeTargetKeys.add(targetKey(assistantTarget));
-    target = assistantTarget;
-  }
-  return { target, activeTargetKeys };
-}
-
-async function latestAssistantTarget(chatId: string): Promise<ResolvedWorldStateTarget | null> {
-  return (await visibleTargetContext(chatId)).target;
-}
-
-async function resolveVisibleTarget(chatId: string, fallback: unknown): Promise<ResolvedWorldStateTarget | null> {
-  return (await latestAssistantTarget(chatId).catch(() => null)) ?? readTarget(fallback);
-}
-
-// Determines whether a patch may persist chat.gameState. Patches without an explicit
-// requestedTarget (per-turn snapshot writes, clearManualState) always own chat.gameState.
-// A patch that pinned a specific message target at edit time (debounced manual edits) may
-// only write chat.gameState when that target is still the current visible assistant target;
-// if a newer turn has advanced the visible target during the debounce window the stale write
-// is skipped so it cannot clobber the current turn's persisted state.
 async function canPersistChatTrackerState(
   chatId: string,
-  requestedTarget: ResolvedWorldStateTarget | null,
+  requestedTarget: NormalizedTarget | null,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   if (!requestedTarget) return true;
-  const visibleTarget = await latestAssistantTarget(chatId).catch(() => null);
-  if (!visibleTarget?.messageId) return true;
-  return (
-    visibleTarget.messageId === requestedTarget.messageId && visibleTarget.swipeIndex === requestedTarget.swipeIndex
-  );
+  const visibleContext = await readVisibleMessageContext(chatId, signal);
+  if (!visibleContext.target) return true;
+  return targetsEqual(visibleContext.target, requestedTarget);
 }
 
-async function getWorldState(chatId: string, target: WorldStateTarget, init?: RequestInit): Promise<WorldState | null>;
-async function getWorldState(chatId: string, init?: RequestInit): Promise<WorldState | null>;
 async function getWorldState(
   chatId: string,
-  targetOrInit?: WorldStateTarget | RequestInit,
-  maybeInit?: RequestInit,
+  target: WorldStateTarget,
+  init?: WorldStateRequestInit,
+): Promise<WorldState | null>;
+async function getWorldState(chatId: string, init?: WorldStateRequestInit): Promise<WorldState | null>;
+async function getWorldState(
+  chatId: string,
+  targetOrInit?: WorldStateTarget | WorldStateRequestInit,
+  maybeInit?: WorldStateRequestInit,
 ): Promise<WorldState | null> {
   const requestedTarget = readTarget(targetOrInit);
-  const init = requestedTarget ? maybeInit : (targetOrInit as RequestInit | undefined);
-  throwIfAborted(init);
-  const chat = await storageApi.get<{ gameState?: WorldState }>("chats", chatId);
-  throwIfAborted(init);
-  const visibleContext = requestedTarget ? null : await visibleTargetContext(chatId).catch(() => null);
-  const target = requestedTarget ?? visibleContext?.target ?? readTarget(chat?.gameState);
-  throwIfAborted(init);
+  const init = requestedTarget ? maybeInit : (targetOrInit as WorldStateRequestInit | undefined);
+  const signal = init?.signal;
+
+  throwIfAborted(signal);
+
+  const chat = await storageApi.get<ChatTrackerRecord>("chats", chatId);
+  throwIfAborted(signal);
+
+  const visibleContext = requestedTarget ? null : await readVisibleMessageContext(chatId, signal);
+  const chatGameState = isPlainObject(chat?.gameState) ? (chat.gameState as WorldState) : null;
+  const target = requestedTarget ?? visibleContext?.target ?? readTarget(chatGameState);
+
   if (target) {
     const snapshot = await trackerSnapshotApi.get(chatId, target);
-    throwIfAborted(init);
-    if (snapshot) return applyManualOverrides(snapshot);
+    throwIfAborted(signal);
+    if (snapshot) {
+      return applyManualOverrides(snapshot);
+    }
   }
+
   if (
-    canUseChatTrackerStateFallback(chat?.gameState, target, {
-      activeTargetKeys: visibleContext?.activeTargetKeys,
-      hasVisibleTarget: !!visibleContext?.target,
-      requestedTarget: !!requestedTarget,
-    }) &&
-    chat?.gameState
+    chatGameState &&
+    canUseChatTrackerStateFallback(chatGameState, target, requestedTarget, visibleContext?.activeTargetKeys ?? null)
   ) {
-    return applyManualOverrides(withTarget(chat.gameState, chatId, target));
+    return applyManualOverrides(withTarget(chatGameState, chatId, target));
   }
-  const latestSnapshot = !requestedTarget && target ? await trackerSnapshotApi.latest(chatId).catch(() => null) : null;
-  throwIfAborted(init);
-  if (latestSnapshot) return applyManualOverrides(withTarget(latestSnapshot, chatId, target));
+
+  if (!requestedTarget && target) {
+    const latestSnapshot = await trackerSnapshotApi.latest(chatId);
+    throwIfAborted(signal);
+    if (latestSnapshot) {
+      return applyManualOverrides(withTarget(latestSnapshot, chatId, target));
+    }
+  }
+
   return null;
 }
 
-export const worldStateApi: WorldStateApi = {
-  get: getWorldState,
-  patch: async (chatId: string, patch: WorldStatePatch, init?: RequestInit) => {
-    throwIfAborted(init);
-    const requestedTarget = readTarget(patch);
-    const statePatch = removePatchControlFields(patch);
-    const manual = patch.manual === true;
-    const clearOverrides = patch.clearOverrides === true;
-    const targetVisible = patch.targetVisible !== false;
-    const chat = await storageApi.get<{ gameState?: WorldState }>("chats", chatId);
-    throwIfAborted(init);
-    const target =
-      requestedTarget ??
-      (targetVisible ? await resolveVisibleTarget(chatId, chat?.gameState) : null) ??
-      (manual ? { messageId: "", swipeIndex: 0 } : null);
-    throwIfAborted(init);
-    const existingSnapshot = target ? await trackerSnapshotApi.get(chatId, target) : null;
-    throwIfAborted(init);
-    const latestSnapshot =
-      target && !existingSnapshot ? await trackerSnapshotApi.latest(chatId).catch(() => null) : null;
-    throwIfAborted(init);
-    const existing = existingSnapshot ?? latestSnapshot ?? chat?.gameState ?? createEmptyWorldState(chatId);
-    const manualOverrides = updateManualOverrides(existing.manualOverrides, statePatch, { manual, clearOverrides });
-    const protectedStatePatch = preserveManualOverrideFields(statePatch, manualOverrides, { manual, clearOverrides });
-    const next = applyManualOverrides(
-      withTarget(
-        {
-          ...existing,
-          chatId,
-          ...protectedStatePatch,
-          manualOverrides,
-          ...(target && !existingSnapshot ? { id: "", committed: false, createdAt: new Date().toISOString() } : {}),
-        } as unknown as WorldState,
-        chatId,
-        target,
-      ),
-    );
-    const saved = target ? await trackerSnapshotApi.save(chatId, next) : null;
-    throwIfAborted(init);
-    // Guard against a stale debounced manual patch clobbering chat.gameState. When an
-    // explicit requestedTarget was captured at edit time (only use-world-state-patcher does
-    // this), a concurrent assistant turn may have advanced the visible target during the
-    // debounce window. Re-resolve the current visible target at flush time and only persist
-    // chat.gameState when the requested target is still visible; otherwise keep the
-    // per-message snapshot only and let the visible-read path own chat.gameState.
-    const shouldWriteChatTrackerState = await canPersistChatTrackerState(chatId, requestedTarget);
-    throwIfAborted(init);
-    if (shouldWriteChatTrackerState) {
-      await storageApi.update("chats", chatId, { gameState: saved ?? next });
+async function patchWorldState(
+  chatId: string,
+  patch: WorldStatePatch,
+  init?: WorldStateRequestInit,
+): Promise<WorldState> {
+  const signal = init?.signal;
+  throwIfAborted(signal);
+
+  const requestedTarget = readTarget(patch);
+  const manual = patch.manual === true;
+  const clearOverrides = patch.clearOverrides === true;
+  const targetVisible = patch.targetVisible !== false;
+
+  const cleanPatch: Partial<WorldState> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (
+      value === undefined ||
+      key === "messageId" ||
+      key === "swipeIndex" ||
+      key === "manual" ||
+      key === "clearOverrides" ||
+      key === "targetVisible"
+    ) {
+      continue;
     }
-    return applyManualOverrides(saved ?? next);
-  },
+    (cleanPatch as Record<string, unknown>)[key] = value;
+  }
+  Object.assign(cleanPatch, coerceTrackerStateTextFields(cleanPatch));
+
+  const chat = await storageApi.get<ChatTrackerRecord>("chats", chatId);
+  throwIfAborted(signal);
+
+  const chatGameState = isPlainObject(chat?.gameState) ? (chat.gameState as WorldState) : null;
+  const target =
+    requestedTarget ??
+    (targetVisible ? await resolveVisibleTarget(chatId, chatGameState, signal) : null) ??
+    (manual ? { messageId: "", swipeIndex: 0 } : null);
+
+  let existingSnapshot: WorldState | null = null;
+  if (target) {
+    existingSnapshot = await trackerSnapshotApi.get(chatId, target);
+    throwIfAborted(signal);
+  }
+
+  let latestSnapshot: WorldState | null = null;
+  if (!existingSnapshot) {
+    latestSnapshot = await trackerSnapshotApi.latest(chatId);
+    throwIfAborted(signal);
+  }
+
+  const base = existingSnapshot ?? latestSnapshot ?? chatGameState ?? createEmptyWorldState(chatId);
+  const existingOverrides = normalizeManualOverrides(base.manualOverrides);
+
+  let nextManualOverrides: Record<string, string> | null;
+  if (clearOverrides) {
+    nextManualOverrides = null;
+  } else if (manual) {
+    const updatedOverrides: Record<string, string> = { ...(existingOverrides ?? {}) };
+    for (const field of MANUAL_OVERRIDE_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(cleanPatch, field)) continue;
+      const value = cleanPatch[field];
+      if (typeof value === "string" && value.trim().length > 0) {
+        updatedOverrides[field] = value.trim();
+      } else {
+        delete updatedOverrides[field];
+      }
+    }
+    nextManualOverrides = Object.keys(updatedOverrides).length > 0 ? updatedOverrides : null;
+  } else {
+    nextManualOverrides = existingOverrides;
+  }
+
+  const next = applyManualOverrides({
+    ...base,
+    ...cleanPatch,
+    chatId,
+    ...(target ? { messageId: target.messageId, swipeIndex: target.swipeIndex } : {}),
+    ...(target && !existingSnapshot ? { id: "", committed: false, createdAt: new Date().toISOString() } : {}),
+    manualOverrides: nextManualOverrides,
+  });
+
+  let saved: WorldState | null = null;
+  if (target) {
+    saved = await trackerSnapshotApi.save(chatId, next);
+    throwIfAborted(signal);
+  }
+
+  const finalState = applyManualOverrides(saved ?? next);
+  if (await canPersistChatTrackerState(chatId, requestedTarget, signal)) {
+    await storageApi.update("chats", chatId, { gameState: finalState });
+    throwIfAborted(signal);
+  }
+
+  return finalState;
+}
+
+export const worldStateApi = {
+  get: getWorldState,
+  patch: patchWorldState,
 };
