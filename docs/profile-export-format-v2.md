@@ -1,91 +1,137 @@
-# Profile Export Format v2 Contract
+# Profile Export Format v2
 
-De-Koi keeps JSON profile export on the backward-compatible v1 contract. The
-Profile ZIP option uses the v2 ZIP archive with a manifest and chunked record
-files so large profiles do not depend on one monolithic JSON document.
+This document specifies De-Koi's Profile Export Format v2 contract for scalable, verifiable profile archives.
 
-The v2 codec is active in Settings, the Tauri command, and the remote HTTP
-download route. Profile ZIP import auto-detects v2 packages while retaining the
-existing v1 JSON and ZIP import paths. V2 packages are fully validated before
-preflight or mutation, expose record counts and destructive scopes for
-confirmation, stage managed assets, and commit collection replacements with
-asset installation through the existing rollback-aware storage transaction.
+## Format Overview and Compatibility
+
+De-Koi maintains two profile export formats for different sizes and workflows:
+
+- **Plain JSON profile export (v1):** Remains on the backward-compatible `marinara_profile` v1 JSON format (`de-koi-profile.json`). Very large profiles exceed the single-file JSON cap (256 MiB) and direct users to Profile ZIP instead.
+- **Profile ZIP export (v2):** Uses the v2 package format (`de-koi-profile.zip`) — a root `manifest.json`, chunked JSONL record files per table, and an indexed managed-assets directory — consistently across Settings, the Tauri export command, and remote HTTP downloads.
+
+On import, De-Koi automatically detects v2 ZIP packages while preserving full import support for v1 JSON files and v1 ZIP archives (`marinara-profile.json`). Every v2 import runs preflight validation before mutating any local data, stages managed assets safely, and commits through the rollback-aware storage transaction so any failure leaves existing records and assets untouched.
 
 ## Archive Layout
 
 ```text
-marinara-profile-v2.zip
-  manifest.json
-  tables/
-    chats/000001.jsonl
-    messages/000001.jsonl
-    characters/000001.jsonl
-    lorebooks/000001.jsonl
-    ...
-  assets/
-    index.json
-    ...
+de-koi-profile.zip
+├── manifest.json
+├── tables/
+│   ├── characters/
+│   │   └── 000001.jsonl
+│   ├── chats/
+│   │   └── 000001.jsonl
+│   ├── messages/
+│   │   ├── 000001.jsonl
+│   │   └── 000002.jsonl
+│   └── <tableName>/
+│       └── 000001.jsonl
+└── assets/
+    ├── index.json
+    └── <managed-asset-relative-path>
 ```
 
-## Manifest
+- Every entry path in the archive uses forward slashes (`/`), contains no `.` or `..` segments, is non-directory, and must be declared by `manifest.json` or `assets/index.json`.
+- Unmanaged files outside De-Koi's managed asset directories are excluded from export.
+- Sensitive credentials (such as connection API keys and custom-tool webhook URLs) are stripped during export.
 
-`manifest.json` should contain:
+## Manifest Contract (`manifest.json`)
 
-- `type`: `marinara_profile`
-- `version`: `2`
-- `exportedAt`: ISO timestamp
-- `appVersion`: exporting app version when available
-- `tables`: array of exported table descriptors
-- `assets`: optional asset index descriptor
-- `compatibility`: minimum app/runtime expectations
+The root `manifest.json` describes the package contract, every exported table in canonical storage order, and the managed asset index.
 
-Each table descriptor should include:
+### Top-Level Manifest Fields
 
-- `name`
-- `recordCount`
-- `files`
-- `bytes`
-- `schemaVersion`
-- `destructiveImportMode`
+| Field           | Type     | Description                                                                                |
+| --------------- | -------- | ------------------------------------------------------------------------------------------ |
+| `type`          | `string` | Must be `"marinara_profile"`.                                                              |
+| `version`       | `number` | Must be `2`.                                                                               |
+| `exportedAt`    | `string` | ISO-8601 UTC timestamp recording when the archive was written.                             |
+| `appVersion`    | `string` | Optional De-Koi package version that produced the export.                                  |
+| `compatibility` | `object` | Reader compatibility contract (currently `{ "minimumReaderVersion": 2 }`).                 |
+| `tables`        | `array`  | Ordered list of table descriptors matching De-Koi's canonical profile collection contract. |
+| `assets`        | `object` | Optional asset manifest pointing to `index` (`assets/index.json`) with size and SHA-256.   |
 
-## Table Chunks
+### Table Descriptor Fields (`tables[]`)
 
-Table chunks should be JSON Lines files. Each line is one record object. Chunk
-names should be deterministic and sorted so import progress can be resumed or
-reported predictably.
+| Field                   | Type     | Description                                                                                    |
+| ----------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `name`                  | `string` | Canonical collection/table name.                                                               |
+| `recordCount`           | `number` | Total number of records in the table (must equal the sum of `files[].recordCount`).            |
+| `files`                 | `array`  | Lexically ordered chunk file descriptors (`path`, `recordCount`, `bytes`, lowercase `sha256`). |
+| `bytes`                 | `number` | Total uncompressed bytes across all chunk files (must equal the sum of `files[].bytes`).       |
+| `schemaVersion`         | `number` | Table contract version (currently `1`).                                                        |
+| `destructiveImportMode` | `string` | Replacement semantics for the table (currently `"replace-present-collection"`).                |
 
-Recommended first chunking targets:
+### Example `manifest.json`
 
-- `messages`
-- `chats`
-- `chat-memory`
-- `conversation-notes`
-- `gallery`
-- future bulky media metadata tables
+```json
+{
+  "type": "marinara_profile",
+  "version": 2,
+  "exportedAt": "2026-07-13T00:00:00Z",
+  "appVersion": "1.15.0",
+  "compatibility": {
+    "minimumReaderVersion": 2
+  },
+  "tables": [
+    {
+      "name": "chats",
+      "recordCount": 42,
+      "files": [
+        {
+          "path": "tables/chats/000001.jsonl",
+          "recordCount": 42,
+          "bytes": 18432,
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      ],
+      "bytes": 18432,
+      "schemaVersion": 1,
+      "destructiveImportMode": "replace-present-collection"
+    }
+  ],
+  "assets": {
+    "index": {
+      "path": "assets/index.json",
+      "recordCount": 1,
+      "bytes": 128,
+      "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    }
+  }
+}
+```
 
-Small tables may still use one chunk.
+## JSONL Chunking Expectations
 
-## Import Requirements
+Each table's records are serialized as newline-delimited JSON (JSONL):
 
-The importer must:
+- **Deterministic chunk paths:** Files are named `tables/<tableName>/000001.jsonl`, `tables/<tableName>/000002.jsonl`, and so on in strict lexical order.
+- **Line format:** Every record is a single JSON object terminated by `\n` (LF). Blank lines and non-object JSON values are rejected.
+- **Empty tables:** Tables with zero records declare `"files": []`, `"recordCount": 0`, and `"bytes": 0`.
+- **Chunk sizing:** Writers split chunks before exceeding 10,000 records or 16 MiB uncompressed bytes per chunk (a single record larger than the byte target is written in its own singleton chunk).
+- **Primary chunking targets:** High-volume collections benefit most from chunked streaming — in particular `messages`, `chats`, `chat-memory`, `conversation-notes`, `gallery`, and future bulky media metadata. Smaller tables typically fit inside a single `000001.jsonl` file.
 
-- keep v1 `marinara-profile.json` support;
-- preflight the manifest before mutating storage;
-- show table counts and destructive import scope before commit;
-- normalize every table through the same storage/import boundary used by current
-  writes;
-- report failed chunks with table name and chunk filename;
-- avoid partial destructive replacement unless a future staged transaction plan
-  defines rollback behavior.
+## Importer Requirements
 
-## Folder Imports
+Any reader or import path handling Profile Export Format v2 must uphold these guarantees:
 
-A user-selected folder can represent an unpacked v2 archive if it contains a
-valid `manifest.json` at the root. Folder import should follow the same preflight
-and commit rules as zip import.
+1. **Preserve v1 compatibility:** Continue supporting v1 JSON files and v1 ZIP archives containing `marinara-profile.json`. Once an archive is identified as v2, the v2 reader must validate it strictly and never silently fall back to v1 parsing.
+2. **Preflight before mutation:** Parse and validate `manifest.json`, enforce path safety and uncompressed size budgets, check that the ZIP contains the exact set of declared entries (no missing or undeclared files, no duplicate or case-colliding paths), and verify record counts, byte sizes, JSONL validity, and lowercase SHA-256 digests before touching local storage.
+3. **Preview counts and destructive scope:** Present per-table record counts, asset counts, and explicit destructive replacement scopes (`destructiveScopes`, covering declared tables and managed assets) before committing the import.
+4. **Normalize through the existing storage boundary:** Pass loaded records through the same normalization and validation rules used by De-Koi's storage/import boundary so invalid records reject the entire import cleanly.
+5. **Actionable chunk errors:** When a chunk fails validation or JSONL parsing, report the error with both the table name and chunk filename (along with the failing phase) so corrupted or truncated exports are easy to diagnose.
+6. **Atomic, rollback-safe commit:** Stage managed assets before committing collection replacements through the rollback-aware storage transaction. If normalization, storage replacement, or asset installation fails, roll back cleanly and avoid partial destructive writes.
 
-## Out Of Scope
+## Unpacked Folder Import (Future Work)
 
-The implementation does not change profile semantics, silently merge tables, or
-raise JSON size limits as the primary solution. User-selected unpacked folder
-import remains future work; the active transport accepts v2 ZIP packages.
+The v2 layout is intentionally directory-friendly: an unpacked folder containing a valid root `manifest.json`, `tables/<tableName>/*.jsonl`, and `assets/` follows the same preflight, integrity, preview, and atomic commit rules as a ZIP archive. Direct unpacked-folder import remains future work; active import and export transports currently operate on v2 ZIP packages.
+
+## Out of Scope
+
+Profile Export Format v2 intentionally does not cover:
+
+- Partial or record-level merge imports (v2 uses whole-collection replacement per declared table).
+- Direct import of legacy SQLite database files (`.db`, `.sqlite`, `.sqlite3`), which must be exported to JSON or ZIP from the legacy app first.
+- Encrypted archives or exporting raw provider API keys and webhook secrets.
+- Incremental backup sync or live multi-device replication.
+- Unpacked directory transport in the current UI and API surface.

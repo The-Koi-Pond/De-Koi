@@ -1,454 +1,379 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>De-Koi Impact Areas</title>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>De-Koi Developer Docs — Impact Areas</title>
     <link rel="stylesheet" href="./docs.css" />
   </head>
   <body>
     <div class="shell">
       <aside class="sidebar">
         <div class="brand">
-          <strong>De-Koi</strong>
-          <span>Developer docs</span>
+          <a href="./index.html">De-Koi Docs</a>
+          <span>Developer Portal</span>
         </div>
         <nav class="nav" aria-label="Documentation">
           <a href="./index.html">Overview</a>
-          <a href="./getting-started.html">Getting started</a>
-          <a href="./run-build.html">Run and build</a>
+          <a href="./getting-started.html">Getting Started</a>
+          <a href="./run-build.html">Run and Build</a>
           <a href="./architecture.html">Architecture</a>
           <a href="./modules.html">Modules</a>
           <a href="./extensions.html">Extensions</a>
-          <a href="./impact-areas.html" aria-current="page">Impact areas</a>
+          <a href="./impact-areas.html" aria-current="page">Impact Areas</a>
         </nav>
       </aside>
 
       <main class="content">
-        <p class="eyebrow">Impact review</p>
-        <h1>Use impact maps before fixes, features, and refactors.</h1>
+        <p class="eyebrow">Change Planning</p>
+        <h1>Impact Areas</h1>
         <p class="lead">
-          Good changes identify what they touch before editing. If a change crosses layers, account for every dependent
-          caller and run the checks that prove the boundary still works.
+          Before modifying shared contracts, mode pipelines, storage, providers, or the hostable runtime, trace which
+          callers and boundaries depend on your target module and pick the matching verification checks.
         </p>
 
-        <h2>Impact Brief</h2>
-        <pre><code>Owner:
-Behavior changed:
-Expected impact area:
-Dependent callers:
-Affected modes:
-Rust/TS boundary touched:
-Checks planned:</code></pre>
+        <h2>Impact Brief Template</h2>
+        <pre><code>Owner: &lt;single owning module or plane&gt;
+Behavior changed: &lt;concise summary of the runtime or contract change&gt;
+Expected impact area: &lt;primary feature, engine layer, or Rust crate&gt;
+Dependent callers: &lt;other packages, modes, or adapters that consume this contract&gt;
+Affected modes: &lt;Conversation | Roleplay | Fanfic | Trance | None&gt;
+Rust/TS boundary touched: &lt;Yes (command/DTO/HTTP route) | No&gt;
+Checks planned: &lt;focused tests, typecheck, cargo check, pnpm check:architecture, etc.&gt;</code></pre>
 
-        <h2>Chat And Generation</h2>
+        <h2>1. Chat &amp; Generation</h2>
         <pre class="mermaid">
 flowchart LR
-  ChatUI[features/modes/conversation<br/>+ modes/shared/chat-ui]
-  GenerationHook[features/runtime/generation<br/>use-generate]
-  ChatMode[engine/modes/chat]
-  Generation[engine/generation]
-  GenCore[engine/generation-core]
-  Agents[engine/agents-runtime]
-  Capabilities[engine/capabilities<br/>storage, llm, integrations]
-  LLMApi[shared/api/llm-api]
-  StorageApi[shared/api/storage-api]
-  IntegrationApi[shared/api/integration-gateway]
-  RustLLM[src-tauri crates/llm]
-  RustStorage[src-tauri crates/storage]
+  ConvUI["features/modes/conversation &amp; shared/chat-ui"]
+  GenHook["features/runtime/generation"]
+  EngineGen["engine/generation &amp; generation-core"]
+  Agents["engine/agents-runtime"]
+  Runner["src/runner (hosted jobs)"]
+  LlmApi["src/shared/api/llm-api.ts &amp; storage-api.ts"]
 
-  ChatUI --> GenerationHook
-  GenerationHook --> ChatMode
-  GenerationHook --> Generation
-  GenerationHook --> LLMApi
-  GenerationHook --> StorageApi
-  GenerationHook --> IntegrationApi
-  ChatMode --> Generation
-  Generation --> Capabilities
-  Generation --> GenCore
-  Generation --> Agents
-  Capabilities -. implemented by feature adapter .-> LLMApi
-  Capabilities -. implemented by feature adapter .-> StorageApi
-  Capabilities -. implemented by feature adapter .-> IntegrationApi
-  LLMApi --> RustLLM
-  StorageApi --> RustStorage
+  ConvUI --&gt; GenHook
+  GenHook --&gt; EngineGen
+  EngineGen --&gt; Agents
+  GenHook --&gt; LlmApi
+  GenHook --&gt; Runner
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                Message send, regeneration, autonomous sends, summaries, command side effects, prompt preview, replay,
-                streaming, LLM message shaping.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                Chat UI, generation events, storage writes, agent pre/post hooks, provider payloads, persisted message
-                metadata.
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
               <td>
-                <code>pnpm typecheck</code>; add <code>pnpm build</code> when imports or bundling changed; add Rust
-                check when LLM/storage commands changed.
+                <code>engine/generation-core</code>, <code>engine/generation</code>,
+                <code>features/runtime/generation</code>
+              </td>
+              <td>
+                Prompt assembly order, lorebook/knowledge budgets, streaming cancel/abort, hosted runner reattach, and
+                all 4 mode callers.
+              </td>
+              <td>
+                <code>pnpm typecheck</code>, <code>pnpm test</code>, prompt snapshots, and live streaming
+                send/regenerate/stop.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Roleplay</h2>
+        <h2>2. Roleplay</h2>
         <pre class="mermaid">
 flowchart LR
-  RoleplayUI[features/modes/roleplay]
-  Visuals[features/runtime/visuals]
-  RoleplayMode[engine/modes/roleplay]
-  Generation[engine/generation]
-  Capabilities[engine/capabilities<br/>storage and llm ports]
-  Assets[shared/api/visual-assets-api]
-  Storage[shared/api/storage-api]
-  LLM[shared/api/llm-api]
-  RustAssets[src-tauri crates/assets]
-  RustStorage[src-tauri crates/storage]
+  RpUI["features/modes/roleplay &amp; shared/scene-ui"]
+  RpEngine["engine/modes/roleplay (scene, campaign, director, world-tick, coach, flesh-out, encounter)"]
+  Epistemic["engine/generation (epistemic-access, story-continuity)"]
+  RpApi["src/shared/api/roleplay-*-api.ts &amp; story-continuity-api.ts"]
 
-  RoleplayUI --> RoleplayMode
-  RoleplayUI --> Visuals
-  RoleplayUI --> Storage
-  RoleplayUI --> LLM
-  RoleplayMode --> Capabilities
-  RoleplayMode --> Generation
-  Capabilities -. implemented by roleplay feature adapter .-> Storage
-  Capabilities -. implemented by roleplay feature adapter .-> LLM
-  RoleplayUI --> Assets
-  Assets --> RustAssets
-  Storage --> RustStorage
+  RpUI --&gt; RpEngine
+  RpUI --&gt; RpApi
+  RpEngine --&gt; Epistemic
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                Scenes, scene memory, scene analysis, roleplay encounters, sprites, visual-novel choices, roleplay
-                prompt continuity.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                Roleplay screen, visual primitives, origin chat updates, persisted scene metadata, asset reads/writes.
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
               <td>
-                Typecheck roleplay paths; verify sibling conversation paths only if shared chat/scene UI or lower-layer
-                visual utilities changed.
+                <code>engine/modes/roleplay/*</code>, <code>features/modes/roleplay/*</code>,
+                <code>features/modes/shared/scene-ui</code>
+              </td>
+              <td>
+                Scene origin links, campaign hidden-plan isolation (never leaked to coach/flesh-out), world-tick
+                idempotency, and zero cross-mode imports.
+              </td>
+              <td>
+                <code>pnpm check:architecture</code>, <code>pnpm test</code>, and manual Roleplay scene/campaign checks.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Fanfic And Trance</h2>
+        <h2>3. Fanfic &amp; Trance</h2>
         <pre class="mermaid">
 flowchart LR
-  FanficUI[features/modes/fanfic]
-  TranceUI[features/modes/trance]
-  FanficEngine[engine/modes/fanfic]
-  TranceEngine[engine/modes/trance]
-  Generation[engine/generation]
-  Capabilities[engine/capabilities<br/>storage and llm ports]
-  Runner[src/runner]
-  StorageApi[shared/api/storage-api]
-  LlmApi[shared/api/llm-api]
-  RustStorage[src-tauri crates/storage]
-  RustLLM[src-tauri crates/llm]
+  FicUI["features/modes/fanfic"]
+  FicEngine["engine/modes/fanfic (chapter-refs, polish, batch, comments, bridges)"]
+  TranceUI["features/modes/trance"]
+  TranceEngine["engine/modes/trance (request, pitches, script, share)"]
+  SharedBridge["engine/shared (carry-on, chat-transcript, sound-cues)"]
 
-  FanficUI --> FanficEngine
-  FanficUI --> StorageApi
-  TranceUI --> TranceEngine
-  TranceUI --> StorageApi
-  TranceUI --> LlmApi
-  FanficEngine --> Generation
-  FanficEngine --> Capabilities
-  TranceEngine --> Capabilities
-  Capabilities -. implemented by mode feature or runner adapter .-> StorageApi
-  Capabilities -. implemented by mode feature or runner adapter .-> LlmApi
-  Runner --> Generation
-  Runner --> StorageApi
-  Runner --> LlmApi
-  StorageApi --> RustStorage
-  LlmApi --> RustLLM
+  FicUI --&gt; FicEngine
+  TranceUI --&gt; TranceEngine
+  FicEngine --&gt; SharedBridge
+  TranceEngine --&gt; SharedBridge
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                Fanfic requests, outlines, chapter layout, extras, comments, auto-polish, batch runner jobs, links,
-                exports; or Trance setup, pitches, script player, voice playback, and sharing.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                Mode isolation rules (no cross-mode imports), shared transcript helpers in
-                <code>engine/shared/text</code>, hosted runner handoff, and chapter layout metadata.
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>engine/modes/fanfic</code>, <code>engine/modes/trance</code>, and matching mode UI packages</td>
               <td>
-                <code>pnpm typecheck</code>, <code>pnpm check:architecture</code>, and mode unit tests; add
-                <code>pnpm build:runner</code> when fanfic/generation runner paths changed.
+                Chapter numbering and extra chains, hosted batch chaining, auto-polish versions, Trance single-call beat
+                format, exit controls, and carry-on bridges.
+              </td>
+              <td>
+                <code>pnpm check:architecture</code>, <code>pnpm test</code>, and mode-specific generation/player
+                checks.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Deki-senpai</h2>
+        <h2>4. Deki-senpai</h2>
         <pre class="mermaid">
 flowchart LR
-  Shell[src/app shell]
-  DekiUI[features/shell/deki]
-  DekiEngine[engine/deki]
-  DekiApi[shared/api/deki-api]
-  DekiCommand[src-tauri deki_prompt]
-  DekiRust[src-tauri commands/storage/deki.rs]
-  LLM[src-tauri crates/llm]
-  Storage[src-tauri crates/storage]
+  DekiUI["features/shell/deki"]
+  DekiEngine["engine/deki"]
+  DekiApi["src/shared/api/deki-api.ts"]
+  DekiRust["commands/storage/deki.rs &amp; deki/*"]
+  Stream["Tauri channel &amp; /api/deki/prompt/stream SSE"]
 
-  Shell --> DekiUI
-  DekiUI --> DekiEngine
-  DekiUI --> DekiApi
-  DekiApi --> DekiCommand
-  DekiCommand --> DekiRust
-  DekiRust --> LLM
-  DekiRust --> Storage
+  DekiUI --&gt; DekiEngine
+  DekiUI --&gt; DekiApi
+  DekiApi --&gt; Stream
+  Stream --&gt; DekiRust
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                Deki-senpai shell entry, standalone chat surface, connection/persona context, attachments, read-only
-                creative library tool, native tool calling, or Mari provider errors.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                App shell routing, <code>features/shell/deki</code>, <code>engine/deki</code>,
-                <code>shared/api/deki-api</code>, Rust Deki command, LLM connection support, storage snapshot scope.
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
               <td>
-                <code>pnpm typecheck</code>; add
-                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code> when the Deki JSON command
-                runtime, approval gates, storage snapshot, or provider transport changed.
+                <code>features/shell/deki</code>, <code>engine/deki</code>, <code>src/shared/api/deki-api.ts</code>,
+                <code>src-tauri/src/commands/storage/deki/*</code>
+              </td>
+              <td>
+                Read-only repo bounds (no secrets or external paths), dry-run approval gates, owner-scoped approvals,
+                and SSE/channel parity.
+              </td>
+              <td>
+                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code>, <code>pnpm typecheck</code>,
+                and live workspace activity check.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Storage, Imports, And Assets</h2>
+        <h2>5. Storage, Imports, &amp; Assets</h2>
         <pre class="mermaid">
 flowchart LR
-  FeatureUI[Feature UI]
-  SharedApi[shared/api<br/>storage, import, export, assets]
-  Commands[src-tauri/src/commands/storage]
-  StorageCrate[crates/storage]
-  AssetsCrate[crates/assets]
-  SecurityCrate[crates/security]
-  Files[Local app data and managed files]
+  Catalog["features/catalog/* &amp; features/shell/imports"]
+  StorageApi["src/shared/api/storage-api.ts &amp; sprite-api.ts"]
+  StorageCmds["commands/storage/{chats,characters,imports,exports,profile,sprites,fonts}"]
+  Crates["crates/storage, crates/assets, crates/security"]
 
-  FeatureUI --> SharedApi
-  SharedApi --> Commands
-  Commands --> StorageCrate
-  Commands --> AssetsCrate
-  Commands --> SecurityCrate
-  StorageCrate --> Files
-  AssetsCrate --> Files
-  SecurityCrate --> Files
+  Catalog --&gt; StorageApi
+  StorageApi --&gt; StorageCmds
+  StorageCmds --&gt; Crates
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                Entity CRUD, profile import/export, avatar/background/gallery files, game assets, bulk imports, local
-                file URLs.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                DTO shapes, filename/path validation, atomic writes, frontend adapter response shapes, progress
-                channels.
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
               <td>
-                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code>; run TypeScript checks if
-                adapter contracts changed.
+                <code>crates/storage</code>, <code>crates/assets</code>,
+                <code>commands/storage/{imports,exports,profile,canonical_memory}</code>
+              </td>
+              <td>
+                Atomic writes, rollback-aware profile v2 ZIP import, v1 backward compatibility, path traversal checks,
+                managed folder cleanup, and schema docs.
+              </td>
+              <td>
+                <code>pnpm check:storage-contracts</code>, <code>pnpm check:docs</code>,
+                <code>cargo test --manifest-path src-tauri/Cargo.toml --workspace</code>.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Provider And Integration Transport</h2>
+        <h2>6. Provider &amp; Integration Transport</h2>
         <pre class="mermaid">
 flowchart LR
-  SettingsUI[features/shell/connections and shell/settings]
-  FeatureAdapter[feature/runtime adapter]
-  Engine[engine/generation or mode service]
-  Ports[engine/capabilities]
-  Api[shared/api llm and integrations]
-  Commands[Tauri commands]
-  LLM[crates/llm]
-  Integrations[crates/integrations]
-  Security[crates/security]
-  External[External provider APIs]
+  SettingsUI["features/shell/{connections,music,bot-browser,settings}"]
+  TransportApi["src/shared/api/{llm-api,music-api,bot-browser-command-api,local-sidecar-api}.ts"]
+  Cmds["commands/storage/{llm,http,sidecar,bot_browser,integrations,images}"]
+  Crates["crates/{llm,integrations,sidecar,security}"]
 
-  SettingsUI --> Api
-  FeatureAdapter --> Engine
-  Engine --> Ports
-  Ports -. implemented by feature adapter .-> Api
-  Api --> Commands
-  Commands --> LLM
-  Commands --> Integrations
-  LLM --> Security
-  Integrations --> Security
-  Security --> External
+  SettingsUI --&gt; TransportApi
+  TransportApi --&gt; Cmds
+  Cmds --&gt; Crates
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                LLM providers, connection tests, streaming, image generation transport, Spotify, TTS, and translation.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                Secrets handling, request shaping, provider parameter compatibility, redaction, events/channels, UI
-                error reporting, and whether engine services receive capability ports instead of importing shared API
-                adapters.
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
               <td>
-                Rust check plus TypeScript typecheck when DTOs or adapters changed. Live-account QA may still be
-                required.
+                <code>crates/llm</code>, <code>crates/integrations</code>, <code>crates/sidecar</code>,
+                <code>commands/storage/images/providers/*</code>
+              </td>
+              <td>
+                Secret redaction, outbound safe-fetch policy, SSE framing, Spotify PKCE/token refresh locking, and
+                synthetic <code>sidecar:local</code> materialization.
+              </td>
+              <td>
+                <code>pnpm check:security-policy</code>,
+                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code>, and provider smoke tests.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Hostable Rust Runtime</h2>
+        <h2>7. Hostable Rust Runtime</h2>
         <pre class="mermaid">
 flowchart LR
-  Feature[Feature or shared UI]
-  SharedApi[src/shared/api]
-  RuntimeTransport[Runtime transport<br/>embedded Tauri or remote HTTP]
-  NativePlugin[Tauri plugins<br/>dialog, opener, window, asset URLs]
-  RemoteAllowlist[remote-runtime.ts<br/>command allowlist]
-  RustApi[Rust API facade<br/>Tauri commands, /api/invoke, or dedicated HTTP routes]
-  HttpDispatch[http_dispatch.rs<br/>explicit handlers]
-  RustServices[Rust capability crates]
-  Server[de-koi-server<br/>hostable Rust binary or Docker service]
+  Wrapper["src/shared/api/*"]
+  RemoteClient["remote-runtime.ts allowlist"]
+  HttpServer["http_server.rs (security, CORS/CSRF, SSE, assets)"]
+  Dispatch["http_dispatch.rs"]
+  RunnerSup["runner_supervisor.rs + src/runner"]
+  Capability["commands/storage/* &amp; crates/*"]
 
-  Feature --> SharedApi
-  SharedApi --> RuntimeTransport
-  RuntimeTransport --> RemoteAllowlist
-  RuntimeTransport --> RustApi
-  NativePlugin --> RuntimeTransport
-  RemoteAllowlist --> RustApi
-  RustApi --> HttpDispatch
-  Server --> RustApi
-  HttpDispatch --> RustServices
-  RustApi --> RustServices
+  Wrapper --&gt; RemoteClient
+  RemoteClient --&gt; HttpServer
+  HttpServer --&gt; Dispatch
+  HttpServer --&gt; RunnerSup
+  Dispatch --&gt; Capability
         </pre>
         <table>
-          <tbody>
+          <thead>
             <tr>
               <th>Touching</th>
-              <td>
-                <code>invokeTauri</code>, <code>remote-runtime.ts</code>, <code>llm-api</code> streaming,
-                <code>http_server.rs</code>, <code>http_dispatch.rs</code>, <code>local-file-api</code>, Tauri plugins,
-                file dialogs, managed asset URLs, imports/uploads, native window/titlebar behavior, opener behavior,
-                Spotify OAuth, TTS, or Docker/server build files.
-              </td>
-            </tr>
-            <tr>
               <th>Review</th>
-              <td>
-                Does the feature require desktop-only native access, or can it safely run through the hostable runtime
-                data directory and JSON/SSE HTTP contract? Is the command allowlisted in
-                <code>remote-runtime.ts</code> and handled explicitly in <code>http_dispatch.rs</code> or a dedicated
-                route? Does the feature avoid raw server filesystem paths and silent no-op fallbacks?
-              </td>
-            </tr>
-            <tr>
               <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
               <td>
-                <code>pnpm typecheck</code>, <code>pnpm build</code>,
-                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code>, and an HTTP smoke check when
-                practical: run <code>de-koi-server</code>, hit <code>/health</code>, then exercise the supported shared
-                API path from Settings &gt; Advanced &gt; Remote Runtime URL.
+                <code>src/shared/api/remote-runtime.ts</code>,
+                <code>src-tauri/src/{http_server.rs,http_dispatch.rs,runner_supervisor.rs}</code>
+              </td>
+              <td>
+                Command allowlist parity, fail-closed non-loopback auth/IP checks, CSRF/CORS headers, multipart limits,
+                and runner supervision.
+              </td>
+              <td>
+                <code>pnpm check:architecture</code>, <code>pnpm check:security-policy</code>,
+                <code>cargo check --manifest-path src-tauri/Cargo.toml --workspace</code>.
               </td>
             </tr>
             <tr>
-              <th>Decision</th>
+              <td><strong>Decision: Desktop-only capabilities</strong></td>
               <td>
-                If remote behavior cannot be equivalent, keep the feature desktop-only and document that limit instead
-                of adding silent fallbacks.
+                Keep native features without a safe remote equivalent (such as OS folder pickers or local-only window
+                controls) explicitly desktop-only rather than emulating weak server fallbacks.
+              </td>
+              <td>
+                Confirm remote UI disables or hides desktop-only affordances cleanly without unhandled command errors.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Shared Change Risk</h2>
+        <h2>Shared Change Risks</h2>
         <div class="grid">
-          <div class="panel">
+          <section class="panel">
             <h3><code>engine/contracts</code></h3>
-            <p>Review schemas, DTO consumers, shared API adapters, and any persisted records.</p>
-          </div>
-          <div class="panel">
-            <h3><code>engine/generation-core</code></h3>
-            <p>Review chat, roleplay, game, agents, prompt preview, and replay behavior.</p>
-          </div>
-          <div class="panel">
-            <h3><code>src/shared/api</code></h3>
-            <p>Review all features calling the adapter and the matching Tauri command DTO.</p>
-          </div>
-          <div class="panel">
-            <h3>Hostable runtime</h3>
             <p>
-              Review remote allowlists, HTTP dispatch, asset URL resolution, uploads, streaming, and native-plugin
-              limits.
+              Widest fan-out in TypeScript. Schema or metadata shape edits ripple across storage parsing, imports,
+              generation, and multiple mode surfaces.
             </p>
-          </div>
-          <div class="panel">
+          </section>
+          <section class="panel">
+            <h3><code>engine/generation-core</code></h3>
+            <p>
+              Prompt section ordering, lorebook trigger scoring, regex passes, and token estimates affect Conversation,
+              Roleplay, Fanfic, and prompt snapshot baselines simultaneously.
+            </p>
+          </section>
+          <section class="panel">
+            <h3><code>src/shared/api</code></h3>
+            <p>
+              Every frontend transport change must preserve both embedded Tauri invoke behavior and
+              <code>remote-runtime.ts</code> HTTP dispatch parity.
+            </p>
+          </section>
+          <section class="panel">
+            <h3>Hostable Runtime</h3>
+            <p>
+              Middleware changes in <code>http_server.rs</code> or <code>http_dispatch.rs</code> directly affect
+              fail-closed auth, CSRF/CORS safety, asset URLs, and hosted runner callbacks.
+            </p>
+          </section>
+          <section class="panel">
             <h3><code>engine/deki</code></h3>
-            <p>Review Deki-senpai UI, Deki API wrapper, Rust command request shape, and provider/tool support.</p>
-          </div>
-          <div class="panel">
+            <p>
+              Changes to Deki-senpai contracts or action parsers affect approval cards, live workspace event streams,
+              and repo-boundary safety guarantees.
+            </p>
+          </section>
+          <section class="panel">
             <h3><code>src/shared/components</code></h3>
-            <p>Review every feature surface using the component, including mobile layout.</p>
-          </div>
+            <p>
+              Used across every feature layer and visual theme (including Pond and SillyTavern); verify layout,
+              accessibility, and minimum text size checks after edits.
+            </p>
+          </section>
         </div>
 
-        <p class="footer">
-          If the impact area cannot be named clearly, the change is probably in the wrong owner or too broad for one
-          commit.
-        </p>
+        <footer class="footer">
+          Run <code>pnpm check</code> before opening a PR that crosses multiple impact areas.
+        </footer>
       </main>
     </div>
     <script type="module" src="./shared.js"></script>

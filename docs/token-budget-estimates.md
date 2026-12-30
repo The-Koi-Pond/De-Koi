@@ -1,87 +1,88 @@
 # Token Budget Estimates
 
-De-Koi currently uses deterministic heuristic token estimates in prompt-budget
-paths such as lorebook injection and knowledge retrieval. The default heuristic
-is intentionally simple: roughly four UTF-16 characters per token.
+This note records De-Koi's current approach to prompt token estimation, why tokenizer-backed estimators are not bundled yet, and the contract any future provider-aware tokenizer implementation must meet.
 
-## Current Decision
+## Current Behavior
 
-Do not bundle tokenizer-backed estimators for general chat models until the
-project can choose maintained tokenizer assets for the supported provider/model
-families.
+De-Koi uses a deterministic heuristic of roughly **4 UTF-16 characters per token** across prompt-budgeting paths, including:
 
-Reasons:
+- **Lorebook injection:** Deciding how many triggered lorebook entries fit within the configured budget.
+- **Knowledge retrieval:** Budgeting retrieved document chunks before assembling context.
+- **Agent load costs:** Estimating context usage when loading agent prompts and supporting state.
 
-- provider tokenizers for newer GPT, Claude, Gemini, and other model families are
-  not consistently published as portable local assets;
-- using one tokenizer as a pretend universal tokenizer would create false
-  precision;
-- tokenizer bundles would affect app size and offline distribution;
-- budget behavior must stay React-free and provider-independent inside
-  `src/engine`.
+The heuristic runs synchronously inside `src/engine`, requires no network calls or external data files, and behaves identically across desktop, mobile, and hosted server builds.
 
-## Requirements For Future Tokenizer Support
+## Why Tokenizer-Backed Estimators Are Not Bundled Yet
 
-A future tokenizer-backed implementation should define:
+De-Koi intentionally defers shipping local model tokenizers for four reasons:
 
-- tokenizer availability by provider/model family;
-- local asset source, version, and license;
-- deterministic fallback when a tokenizer is unavailable;
-- Unicode and boundary-string regression coverage;
-- behavior for lorebook prompt injection and knowledge retrieval budgets;
-- app-size impact and whether tokenizer assets are optional downloads.
+1. **Inconsistent portable local assets:** Newer GPT, Claude, and Gemini model families do not share a single portable, cleanly redistributable local tokenizer package that guarantees parity with server-side counting.
+2. **False precision:** Presenting numbers from one local tokenizer (such as a single BPE vocabulary) as exact counts for unrelated model families misleads users — the result looks exact while still being an approximation.
+3. **App size and offline distribution cost:** Bundling multiple tokenizer vocabularies and native or WASM runtimes noticeably increases desktop installer, mobile package, and container image sizes for all users, even when they only use one provider or rely on remote APIs.
+4. **Engine boundary constraints:** Token budgeting lives inside `src/engine`, which must remain React-free, host-independent, and decoupled from provider-specific SDKs.
 
-Until then, token counts shown or used for budgeting should be treated as
-estimates, not provider-exact accounting.
+## Requirements for Future Provider-Aware Tokenizer Support (Design Note)
 
-## Provider-Aware Tokenizer Spike Note
+> **Status:** Design contract for future work only. No local tokenizer assets are bundled today.
 
-This is a design note only. Do not implement tokenizer-backed estimation in this
-PR.
+If De-Koi adds provider-aware token counting in the future, the implementation must satisfy all of the following requirements:
 
-Tokenizer support should be provider-aware instead of global. OpenAI-family,
-Anthropic-family, Gemini-family, Mistral-family, Cohere-family,
-OpenRouter-routed, NanoGPT-routed, xAI, custom OpenAI-compatible, local sidecar,
-and future provider connections may not share a portable tokenizer asset or
-boundary behavior. The estimator contract should accept provider and model
-family metadata, select an exact tokenizer only when a maintained local asset is
-available for that family, and otherwise keep the existing deterministic
-heuristic.
+### 1. Provider and Model-Family Awareness
 
-Candidate tokenizer assets must be documented before bundling or downloading:
+The estimator contract must route by provider and model family across all supported De-Koi connection types:
 
-- upstream project or model-family source;
-- exact version, checksum, and update cadence;
-- license and redistribution terms;
-- whether the asset covers the model family or only a specific model revision;
-- whether the asset is bundled with the app, downloaded on demand, or supplied by
-  the user.
+- OpenAI
+- Anthropic
+- Gemini
+- Mistral
+- Cohere
+- OpenRouter
+- NanoGPT
+- xAI
+- Custom OpenAI-compatible endpoints
+- Local sidecar connections
 
-Fallback behavior must stay deterministic and React-free. If no tokenizer is
-available, if an optional tokenizer download fails, or if a provider/model is
-unknown, prompt budgets should continue to use the current heuristic and label
-the result as an estimate. The fallback must not silently mix a near-enough
-tokenizer into budget enforcement.
+Routing must recognize that aggregators (such as OpenRouter or NanoGPT) and custom endpoints can serve multiple underlying model families, and must never assume a single global tokenizer applies to every connection.
 
-Unicode coverage should include regression rows for ASCII, combining marks,
-emoji with variation selectors, zero-width joiner emoji sequences, CJK text,
-right-to-left text, mixed scripts, code blocks, long whitespace runs, prompt
-separator strings, and model-specific boundary strings. Boundary tests should
-verify that tokenizer selection does not change prompt assembly text or trim
-instructions differently than the heuristic path.
+### 2. Asset Provenance Checklist
 
-Lorebook and knowledge budget behavior should remain conservative. Lorebook
-prompt injection, recursive scanning budgets, knowledge retrieval budgets, and
-agent load-cost displays should all call the same engine-owned estimation
-contract so a provider-exact tokenizer improves accounting without moving budget
-logic into React features or provider UI. When exact tokenization is unavailable,
-these paths should preserve today's deterministic estimates and avoid false
-precision in user-facing labels.
+Before bundling or downloading any tokenizer vocabulary or runtime asset, record and verify:
 
-App-size impact should be measured before any implementation. Tokenizer assets
-can be large, may need per-provider updates, and may complicate offline
-distribution. The default release should avoid bundling broad tokenizer packs
-unless the size, license, and maintenance cost are accepted explicitly. Optional
-downloads or user-supplied assets are preferable for large or provider-specific
-tokenizers, but they require clear offline fallback behavior and release-note
-disclosure.
+- **Upstream source:** Canonical repository or release URL.
+- **Version, checksum, and update cadence:** Pinned release identifier, cryptographic checksum, and how model-family updates will be tracked.
+- **License and redistribution:** Confirmed compatibility with De-Koi's license and distribution channels.
+- **Coverage scope:** Whether the asset covers a whole model family or only specific model revisions.
+- **Delivery model:** Whether the asset is bundled, downloaded on demand, or user-supplied.
+
+### 3. Deterministic, React-Free Fallback
+
+- When a connection targets an unknown model, an unsupported family, or an unavailable offline asset, the estimator must deterministically fall back to the `~4 UTF-16 characters per token` heuristic inside `src/engine`.
+- Fallback counts must be clearly labeled as **estimates** in UI and diagnostics.
+- Budget enforcement must never silently substitute an unrelated provider's tokenizer when the active model's tokenizer is unavailable.
+
+### 4. Unicode and Boundary Regression Coverage
+
+Any tokenizer or heuristic update must ship with automated regression tests covering:
+
+- Plain ASCII prose
+- Combining marks (accented/decomposed characters)
+- Variation-selector emoji
+- ZWJ (Zero-Width Joiner) emoji sequences
+- CJK text
+- Right-to-left (RTL) scripts
+- Mixed-script strings
+- Code blocks and punctuation-heavy text
+- Long whitespace runs
+- Prompt separators and structural delimiters
+- Model boundary / special-token-like strings
+
+Crucially, token estimation must remain strictly read-only with respect to prompt content — swapping or updating an estimator must never mutate assembled prompt text or cause mid-code-point / broken trimming behavior.
+
+### 5. One Shared Conservative Budgeting Contract
+
+Lorebook injection, knowledge retrieval, and agent load budgeting must all call a single shared estimator contract owned by `src/engine`. Budgeting decisions should keep conservative margins when falling back to heuristic estimates so assembled prompts do not silently overflow provider context limits.
+
+### 6. App-Size Measurement and Distribution Preference
+
+- Measure frontend bundle, desktop installer, mobile package, and container image size impact before adopting any tokenizer dependency.
+- Prefer optional on-demand or user-supplied tokenizer downloads over inflating default offline bundles for every user.

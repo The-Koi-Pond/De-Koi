@@ -1,185 +1,231 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Getting Started With De-Koi</title>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>De-Koi Developer Docs — Getting Started</title>
     <link rel="stylesheet" href="./docs.css" />
   </head>
   <body>
     <div class="shell">
       <aside class="sidebar">
         <div class="brand">
-          <strong>De-Koi</strong>
-          <span>Developer docs</span>
+          <a href="./index.html">De-Koi Docs</a>
+          <span>Developer Portal</span>
         </div>
         <nav class="nav" aria-label="Documentation">
           <a href="./index.html">Overview</a>
-          <a href="./getting-started.html" aria-current="page">Getting started</a>
-          <a href="./run-build.html">Run and build</a>
+          <a href="./getting-started.html" aria-current="page">Getting Started</a>
+          <a href="./run-build.html">Run and Build</a>
           <a href="./architecture.html">Architecture</a>
           <a href="./modules.html">Modules</a>
           <a href="./extensions.html">Extensions</a>
-          <a href="./impact-areas.html">Impact areas</a>
+          <a href="./impact-areas.html">Impact Areas</a>
         </nav>
       </aside>
 
       <main class="content">
-        <p class="eyebrow">Agent onboarding</p>
-        <h1>Ask an agent “how do I get started?” and use this path.</h1>
+        <p class="eyebrow">Onboarding</p>
+        <h1>Getting Started</h1>
         <p class="lead">
-          This page gives coding agents and developers the same starting point: run the docs, learn the repo shape, run
-          the desktop app or hostable Rust runtime, test real workflows, then fix bugs from the correct owner.
+          Use this workflow to orient yourself or a coding agent in De-Koi before touching source files: launch the
+          docs, learn the repository layers, run the app, exercise key workflows manually, and capture concrete issues
+          before editing code.
         </p>
 
-        <h2>First Agent Response</h2>
-        <p>When asked how to get started, an agent should do this:</p>
+        <h2>Onboarding Steps</h2>
         <ol>
-          <li>Start the docs server with <code>pnpm docs:dev</code>.</li>
-          <li>Give the user <code>http://127.0.0.1:4174/</code>.</li>
-          <li>Teach the repo shape in a short layered tour.</li>
-          <li>Show how to run the Tauri app and, when needed, the hostable Rust runtime.</li>
-          <li>Guide a manual testing pass through real workflows.</li>
-          <li>When a bug is found, switch into root-cause bug fixing.</li>
+          <li>
+            <strong>Start the docs server:</strong> Run <code>pnpm docs:dev</code> and open
+            <code>http://127.0.0.1:4174/</code>. Read Overview, Run and Build, and Architecture first.
+          </li>
+          <li>
+            <strong>Tour the layered repository:</strong> Map UI features, React-free engine layers, capability ports,
+            shared API wrappers, and Rust capability crates.
+          </li>
+          <li>
+            <strong>Install and run the app:</strong> Run <code>pnpm install</code> and <code>pnpm tauri dev</code> for
+            the embedded desktop app. Start <code>de-koi-server</code> as well when testing hostable remote runtime
+            paths.
+          </li>
+          <li>
+            <strong>Walk through manual testing paths:</strong> Exercise one mode or shell workflow at a time with real
+            or throwaway local data.
+          </li>
+          <li>
+            <strong>Move into bug fixing only with a concrete target:</strong> Stay out of source edits during general
+            onboarding until a reproducible bug or clear feature request is defined.
+          </li>
         </ol>
 
-        <pre><code>pnpm docs:dev
-pnpm install
-pnpm tauri dev</code></pre>
-
-        <h2>Repo Tour</h2>
+        <h2>Repository Tour</h2>
         <pre class="mermaid">
-flowchart TB
-  User[Developer testing the app]
-  UI[src/features<br/>React feature UI]
-  Engine[src/engine<br/>product behavior]
-  Ports[engine/capabilities<br/>ports]
-  API[src/shared/api<br/>runtime adapters]
-  Rust[src-tauri<br/>embedded and hostable capabilities]
-  Data[Local data, files, providers]
+flowchart LR
+  User["User / Tester"]
+  UI["React UI (src/app, src/features)"]
+  Engine["Product Engine (src/engine)"]
+  API["Shared API Wrappers (src/shared/api)"]
+  Ports["Capability Ports (src/engine/capabilities)"]
+  Rust["Rust Runtime &amp; Crates (src-tauri)"]
+  Data["Local Data &amp; Managed Assets"]
 
-  User --> UI
-  UI --> Engine
-  UI --> API
-  Engine --> Ports
-  Ports -. implemented at feature edge .-> API
-  API --> Rust
-  Rust --> Data
+  User --&gt; UI
+  UI --&gt; Engine
+  UI --&gt; API
+  Engine --&gt; Ports
+  Ports -. bound at feature/app edge .-&gt; API
+  API --&gt; Rust
+  Rust --&gt; Data
         </pre>
 
         <table>
           <thead>
             <tr>
-              <th>Area</th>
-              <th>What to teach first</th>
+              <th>Path</th>
+              <th>Role</th>
+              <th>What belongs here</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td><code>src/app</code></td>
-              <td>App shell, providers, startup effects.</td>
+              <td>Application bootstrap</td>
+              <td>Root shell layout, providers, startup effects, top bars, navigation rail, and panel composition.</td>
             </tr>
             <tr>
               <td><code>src/features</code></td>
-              <td>React screens, components, hooks, user workflows.</td>
+              <td>Layered React features</td>
+              <td>
+                Catalog resource editors, shared runtime UI, isolated mode surfaces, and app-level shell tools (<code
+                  >shell -&gt; modes -&gt; runtime -&gt; catalog</code
+                >).
+              </td>
             </tr>
             <tr>
               <td><code>src/engine</code></td>
-              <td>React-free product rules and mode orchestration.</td>
+              <td>Product engine</td>
+              <td>
+                React-free domain logic: contracts, prompt assembly, lorebook/knowledge retrieval, agent execution,
+                generation lifecycle, Deki-senpai contracts, and mode engines.
+              </td>
             </tr>
             <tr>
               <td><code>src/engine/capabilities</code></td>
-              <td>Ports accepted by engine services. Implement them at the feature/app edge.</td>
+              <td>Capability ports</td>
+              <td>
+                Host-independent TypeScript interfaces describing what engine services need from storage, LLM transport,
+                voice, assets, and integrations.
+              </td>
             </tr>
             <tr>
               <td><code>src/shared/api</code></td>
-              <td>Typed bridge to embedded Tauri commands and the configured hostable Rust HTTP runtime.</td>
+              <td>Runtime adapters</td>
+              <td>
+                Focused frontend wrappers routing calls either to embedded Tauri commands/channels or to the configured
+                hostable Rust HTTP runtime.
+              </td>
             </tr>
             <tr>
               <td><code>src-tauri</code></td>
+              <td>Privileged capabilities</td>
               <td>
-                Rust storage, assets, provider transport, integrations, native commands, HTTP server/dispatch, and
-                <code>de-koi-server</code>.
+                Tauri desktop host, <code>de-koi-server</code> HTTP binary, explicit command facades, and workspace
+                crates for storage, security, assets, LLM transport, integrations, and local sidecar.
               </td>
             </tr>
           </tbody>
         </table>
 
-        <h2>Manual Testing Path</h2>
+        <h2>Manual Testing Checklist</h2>
         <div class="grid">
-          <div class="panel">
-            <h3>Chat</h3>
-            <p>
-              Create/select a connection, character, and persona. Send a message, regenerate, retry, swipe/branch, test
-              attachments and summaries.
-            </p>
-          </div>
-          <div class="panel">
+          <section class="panel">
+            <h3>Chat (Conversation)</h3>
+            <ul>
+              <li>Create a conversation via the setup card, send a message, stream a reply, and regenerate/swipe.</li>
+              <li>Check character commands, typing indicator, voice notes, and voice call transitions if enabled.</li>
+            </ul>
+          </section>
+          <section class="panel">
             <h3>Roleplay</h3>
-            <p>Create, fork, and conclude a scene. Test choices, scene memory, sprites, and encounters.</p>
-          </div>
-          <div class="panel">
-            <h3>Fanfic and Trance</h3>
-            <p>
-              Create a fic request, draft an outline, write and revise a chapter, and export; or start a Trance session
-              with a character guide and step through its player and exit controls.
-            </p>
-          </div>
-          <div class="panel">
+            <ul>
+              <li>Start a roleplay chat, verify narrator/character turns, world state, sprites, and backgrounds.</li>
+              <li>Check Roleplay-only tools such as Scene, Coach, Flesh it out, Continuity Director, or Campaigns.</li>
+            </ul>
+          </section>
+          <section class="panel">
+            <h3>Fanfic &amp; Trance</h3>
+            <ul>
+              <li>In Fanfic, draft a request, review the outline, generate a chapter, and check chapter versioning.</li>
+              <li>
+                In Trance (Scripts), start a script, step through progressive reveal, and test the exit control and
+                after-check.
+              </li>
+            </ul>
+          </section>
+          <section class="panel">
             <h3>Deki-senpai</h3>
-            <p>
-              Open Deki-senpai from the shell, select a connection/persona, send text and file attachments, and ask a
-              library question that should use the read-only creative library tool.
-            </p>
-          </div>
-          <div class="panel">
-            <h3>Settings and imports</h3>
-            <p>
-              Create provider connections, test them, import/export core objects, upload avatars/backgrounds/assets, and
-              verify visible errors.
-            </p>
-          </div>
-          <div class="panel">
-            <h3>Remote runtime</h3>
-            <p>
-              Start <code>de-koi-server</code>, set Settings &gt; Advanced &gt; Remote Runtime URL to
-              <code>http://127.0.0.1:8787</code>, and retest supported storage, imports, connection tests, model lists,
-              and LLM generation.
-            </p>
-          </div>
+            <ul>
+              <li>Open Deki-senpai and ask a codebase question to verify read-only search/read workspace activity.</li>
+              <li>Confirm write proposals render approval cards before mutating library records or files.</li>
+            </ul>
+          </section>
+          <section class="panel">
+            <h3>Settings &amp; Imports</h3>
+            <ul>
+              <li>Import a character card or lorebook, configure a connection, and toggle visual themes or modules.</li>
+              <li>Verify backup/profile export and import preflight flows against throwaway data.</li>
+            </ul>
+          </section>
+          <section class="panel">
+            <h3>Remote Runtime</h3>
+            <ul>
+              <li>Start <code>de-koi-server</code> on <code>http://127.0.0.1:8787</code>.</li>
+              <li>
+                Point the UI at it via <strong>Settings &gt; Advanced &gt; Remote Runtime URL</strong> and verify
+                storage reads, streaming generation, and managed asset loading.
+              </li>
+            </ul>
+          </section>
         </div>
 
         <h2>Bug Capture Template</h2>
-        <pre><code>Workflow:
+        <p>When a manual check fails, capture enough detail to locate the owner on the first pass:</p>
+        <pre><code>Workflow: &lt;short name of the task you were trying to complete&gt;
 Steps:
-Expected:
-Actual:
-Mode or feature:
-Data used:
-Screenshot or console error:</code></pre>
+  1. ...
+  2. ...
+Expected: &lt;what should have happened&gt;
+Actual: &lt;what happened instead&gt;
+Mode or feature: &lt;Conversation | Roleplay | Fanfic | Trance | Deki-senpai | Settings | Remote Runtime&gt;
+Data used: &lt;character card, lorebook, provider connection, or throwaway profile details&gt;
+Screenshot or console error: &lt;error text, stack trace, network status, or screenshot path&gt;</code></pre>
 
-        <h2>Fixing Flow</h2>
+        <h2>Bug-Fixing Flow</h2>
         <pre class="mermaid">
 flowchart LR
-  Bug[Bug report]
-  Owner[Identify owner and impact]
-  Trace[Trace UI engine adapter Rust/HTTP boundary]
-  Fix[Fix root cause]
-  Verify[Run targeted checks]
-  Report[Report behavior, files, impact, risk]
+  Repro["Reproduce &amp; Capture"]
+  Owner["Identify True Owner"]
+  Impact["Check Impact Area"]
+  RootCause["Fix Root Cause"]
+  Verify["Run Matching Checks"]
 
-  Bug --> Owner --> Trace --> Fix --> Verify --> Report
+  Repro --&gt; Owner
+  Owner --&gt; Impact
+  Impact --&gt; RootCause
+  RootCause --&gt; Verify
         </pre>
 
         <div class="callout">
-          Agents should not start coding from a vague onboarding request. They should run the docs, teach the repo, help
-          the user test the app, then edit code only after there is a concrete bug or feature request.
+          <strong>Agent onboarding skill:</strong> Coding agents handling onboarding requests should load
+          <code>skills/de-koi-getting-started/SKILL.md</code> alongside
+          <code>skills/de-koi-architecture-guard/SKILL.md</code> and
+          <code>skills/de-koi-bugfix-discipline/SKILL.md</code>.
         </div>
 
-        <p class="footer">
-          The matching repo skill is
-          <code>skills/de-koi-getting-started/SKILL.md</code>.
-        </p>
+        <footer class="footer">
+          Next: see <a href="./run-build.html">Run and Build</a> for environment prerequisites, commands, profiling, and
+          hostable server configuration.
+        </footer>
       </main>
     </div>
     <script type="module" src="./shared.js"></script>

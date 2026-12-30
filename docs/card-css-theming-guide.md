@@ -1,427 +1,343 @@
-# Card CSS Theming Guide
+# Character Card CSS Theming Guide
 
-This guide describes De-Koi's current card CSS support, checked against the app: Creator Notes extraction, the Card Theming setting in Chat Settings, `@chat-mode roleplay` and `@chat-mode conversation` blocks, and the selectors below.
-
-Give your characters a unique visual identity across De-Koi's chat modes. This guide covers how to embed custom CSS in your character cards so they look and feel exactly the way you want.
-
----
+De-Koi lets character card authors include custom CSS directly inside a card so chats take on a distinct look while staying safe, scoped, and easy for users to control.
 
 ## Quick Start
 
-Paste a `<style>` block into your character's **Creator Notes** field (in the character editor, under Advanced). That's it — De-Koi extracts and applies the CSS automatically.
+1. Open a character in **Character Editor > Advanced**.
+2. Add a `<style>` block inside **Creator Notes**.
+3. Save the character and open a chat with **Chat Settings > Card Theming** enabled.
 
 ```html
 <style>
-  [data-card-css] {
-    border-left: 3px solid #ff69b4;
-    background: linear-gradient(90deg, rgba(255, 105, 180, 0.05) 0%, transparent 40%);
+  @chat-mode conversation {
+    [data-card-css] .mari-message-body {
+      background: rgba(15, 118, 110, 0.14);
+      border: 1px solid rgba(15, 118, 110, 0.35);
+      border-radius: 14px;
+    }
   }
 </style>
 ```
 
-This gives your character a pink accent border on their messages.
-
-The selectors in this guide keep their `mari-` prefix from Marinara Engine, which De-Koi grew out of, so card CSS written for Marinara works in De-Koi unchanged.
-
----
+> **Note on class names:** De-Koi intentionally keeps the `mari-` class prefix (`mari-message`, `mari-typing-indicator`, and related selectors) so existing Marinara character cards work without rewriting their stylesheets.
 
 ## How It Works
 
-When a character with CSS in their creator notes is active in a chat, De-Koi:
+When a character is active in a chat, De-Koi:
 
-1. Extracts all `<style>` blocks from the creator notes
-2. Sanitizes the CSS (strips anything dangerous)
-3. Scopes it to the chat area so it can't affect the rest of the app
-4. Injects it into the page
+1. Extracts any `<style>` blocks from the card's **Creator Notes**.
+2. Sanitizes the CSS to block unsafe URLs, scripts, and global theme overrides.
+3. Rewrites and scopes the rules so they only target the chat surface.
+4. Injects the resulting stylesheet according to the user's **Chat Settings > Card Theming** mode:
 
-Users control how the CSS is applied via **Chat Settings > Card Theming**:
+| Mode          | Behavior                                                                                               |
+| ------------- | ------------------------------------------------------------------------------------------------------ |
+| **Disabled**  | Ignores all character card CSS.                                                                        |
+| **Exclusive** | Scopes each character's CSS strictly to that character's own messages and typing indicator.            |
+| **Chat**      | Allows card CSS to style the broader chat view, including shared elements and overall chat atmosphere. |
 
-| Mode          | What it does                                         |
-| ------------- | ---------------------------------------------------- |
-| **Disabled**  | No card CSS is applied — the character looks default |
-| **Exclusive** | Each character's CSS only affects their own messages |
-| **Chat**      | All card CSS affects the entire chat area            |
+## Mode-Specific CSS (`@chat-mode`)
 
-**Exclusive** is ideal for group chats where multiple characters each have their own visual style. **Chat** is better for single-character experiences where the card wants to theme the entire chat surface.
+De-Koi supports two chat presentation modes for card theming: **Roleplay** and **Conversation**. Wrap mode-specific rules inside `@chat-mode` blocks:
 
----
+```css
+/* Shared across both Roleplay and Conversation modes */
+[data-card-css] {
+  --card-accent: #0f766e;
+}
 
-## Mode-Specific CSS with `@chat-mode`
-
-Different chat modes render content differently. Use `@chat-mode` blocks to target specific surfaces:
-
-```html
-<style>
-  /* This applies to ALL modes */
-  .g-box {
-    border: 1px solid #0f0;
-    background: #000;
+@chat-mode roleplay {
+  [data-card-css] .mari-message-assistant {
+    border-left: 3px solid var(--card-accent);
+    padding-left: 1rem;
   }
+}
 
-  /* Only in Roleplay mode */
-  @chat-mode roleplay {
-    .camera-view {
-      border: 2px solid rgba(0, 255, 0, 0.3);
-      box-shadow: 0 0 20px rgba(0, 255, 0, 0.4);
-    }
+@chat-mode conversation {
+  [data-card-css] .mari-message-body {
+    border: 1px solid var(--card-accent);
+    border-radius: 12px;
   }
-
-  /* Only in Conversation mode */
-  @chat-mode conversation {
-    [data-card-css] {
-      border-left: 2px solid #00ff00;
-      border-radius: 1rem;
-      padding: 0.75rem;
-      background: rgba(0, 30, 0, 0.8);
-    }
-  }
-</style>
+}
 ```
 
-CSS outside any `@chat-mode` block applies everywhere. Standard `@media` queries work normally inside `@chat-mode` blocks for responsive layouts. Cards made for Marinara Engine may still carry `@chat-mode game { ... }` blocks; De-Koi has no Game mode, so those rules never apply.
+Key `@chat-mode` behavior:
 
----
+- Rules placed outside any `@chat-mode` block apply globally in both Roleplay and Conversation modes.
+- Standard `@media` queries work inside `@chat-mode` blocks.
+- Legacy `@chat-mode game` blocks from older Marinara cards are ignored because De-Koi does not have a Game mode.
 
-## What You Can Style
+## Roleplay Mode Selectors
 
-### Roleplay Mode
+Use these selectors inside `@chat-mode roleplay` (or globally) to style Roleplay messages and custom regex HTML blocks:
 
-Roleplay mode renders full HTML in messages, so you have the most creative freedom here. Your regex scripts can transform plain text into styled HTML, and your CSS styles it.
+| Selector                  | What It Targets                                                                          |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| `[data-card-css]`         | The scoped root for the card's CSS (character container in Exclusive, chat view in Chat) |
+| `:root`, `body`           | Automatically rewritten to the scoped `[data-card-css]` root                             |
+| `.mari-message`           | Any message container in the Roleplay feed                                               |
+| `.mari-message-narrator`  | Narrator message blocks                                                                  |
+| `.mari-message-assistant` | Character / assistant message blocks                                                     |
+| `.mari-message-user`      | User message blocks                                                                      |
+| `[data-grouped]`          | Consecutive messages grouped under the same speaker                                      |
+| Custom classes            | Any custom class names rendered by regex HTML replacements inside message content        |
 
-**Targetable elements:**
+## Conversation Mode Selectors
 
-| Selector                  | What it targets                                                                                          |
-| ------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `[data-card-css]`         | The message wrapper (targets this character's messages in Exclusive mode, or the chat area in Chat mode) |
-| `:root` or `body`         | Same as `[data-card-css]` — rewritten to the scope automatically                                         |
-| Any custom class          | Classes your regex scripts inject into message HTML (e.g., `.camera-view`, `.terminal-window`)           |
-| `.mari-message`           | A message container                                                                                      |
-| `.mari-message-narrator`  | Narrator messages                                                                                        |
-| `.mari-message-assistant` | Character messages                                                                                       |
-| `.mari-message-user`      | User messages                                                                                            |
-| `[data-grouped]`          | Present on consecutive messages from the same character (grouped/continuation messages)                  |
+Conversation mode renders chat-app style message rows with avatars, metadata, and message bubbles:
 
-**What works well in RP mode:**
+| Selector                     | What It Targets                                                       |
+| ---------------------------- | --------------------------------------------------------------------- |
+| `[data-card-css]`            | The scoped root for the card's CSS                                    |
+| `.mari-message-body`         | The message bubble wrapper containing one or more paragraphs          |
+| `.mari-message-meta`         | Header row holding the speaker name and timestamp                     |
+| `.mari-message-name`         | Speaker display name                                                  |
+| `.mari-message-timestamp`    | Message timestamp label                                               |
+| `.mari-message-content`      | Inner text/HTML container inside the bubble                           |
+| `.mari-message-avatar`       | Outer avatar slot for the message row                                 |
+| `.mari-message-avatar > div` | Visual avatar frame (defaults to a `40px` circle)                     |
+| `p`, `span`                  | Paragraphs and inline spans inside message content                    |
+| `.mari-typing-indicator`     | Typing indicator container when the character is generating a reply   |
+| `[data-grouped]`             | Follow-up messages grouped directly beneath a prior message from self |
 
-- Full HTML structures injected via regex scripts (camera overlays, terminal windows, custom layouts)
-- CSS animations (`@keyframes`, transitions)
-- Pseudo-elements (`::before`, `::after`) for decorative effects
-- Custom backgrounds, borders, shadows, gradients
-- Custom fonts via `font-family` (system/web-safe fonts, or embedded `@font-face` with font `data:` URIs; external font URLs are blocked for security)
-
-### Conversation Mode
-
-Conversation mode renders messages as plain text with markdown — it does not render HTML from regex scripts. CSS theming here focuses on styling the existing message elements.
-
-**Targetable elements:**
-
-| Selector                                  | What it targets                                                                                                                |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `[data-card-css]`                         | The message wrapper div — your main styling target                                                                             |
-| `[data-card-css] .mari-message-body`      | The message "bubble" container — background, border, corners, shadows                                                          |
-| `[data-card-css] .mari-message-meta`      | The header row that holds the name + timestamp                                                                                 |
-| `[data-card-css] .mari-message-name`      | The character's display name                                                                                                   |
-| `[data-card-css] .mari-message-timestamp` | The message timestamp                                                                                                          |
-| `[data-card-css] .mari-message-content`   | The container around the message text                                                                                          |
-| `[data-card-css] .mari-message-avatar`    | The avatar column; `.mari-message-avatar > div` is the avatar circle (override `border-radius` to reshape it)                  |
-| `[data-card-css] p`                       | Paragraph elements in the message text                                                                                         |
-| `[data-card-css] span`                    | Inline text spans                                                                                                              |
-| `[data-card-css] .mari-typing-indicator`  | The "(name) is typing…" indicator (see **Typing Indicator** below)                                                             |
-| `[data-grouped]`                          | Present on consecutive messages from the same character — use `[data-card-css]:not([data-grouped])` for first-in-group styling |
-
-**What works well in Convo mode:**
-
-- Message bubbles (border-radius, background, padding, shadows)
-- Custom text colors and fonts
-- Accent borders (left/top/bottom borders as visual markers)
-- Name styling (color, glow via text-shadow, font changes)
-- Hover effects on the message wrapper
-- Gradient backgrounds
-
-**Example — message bubble:**
+### Concise Conversation Bubble Example
 
 ```css
 @chat-mode conversation {
-  [data-card-css] {
-    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-    border: 1px solid rgba(100, 149, 237, 0.3);
-    border-radius: 1rem;
-    padding: 0.75rem 1rem;
-    margin: 0.25rem 0;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  [data-card-css] .mari-message-body {
+    background: rgba(30, 41, 59, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 16px 16px 16px 4px;
+    padding: 0.65rem 0.9rem;
+  }
+
+  [data-card-css][data-grouped] .mari-message-body {
+    border-radius: 10px 16px 16px 4px;
   }
 
   [data-card-css] .mari-message-name {
-    color: #6495ed;
-    text-shadow: 0 0 8px rgba(100, 149, 237, 0.5);
+    font-weight: 600;
+    letter-spacing: 0.02em;
   }
 
-  [data-card-css] p {
-    color: #e0e0ff;
-    font-family: Georgia, serif;
+  [data-card-css] .mari-message-timestamp {
+    opacity: 0.7;
+    font-size: 0.75rem;
   }
 }
 ```
 
-#### Typing Indicator
+## Typing Indicator
 
-While a character is generating a reply, De-Koi shows a "_(name) is typing…_" indicator, and it's fully themeable. If the message it belongs to already has a bubble on screen (for example, during **regeneration**), the indicator renders **inside that bubble**; otherwise it appears as a **standalone row** below the messages. Both expose the same hooks:
+De-Koi displays typing feedback in two places:
 
-| Selector                                 | What it targets                                                                     |
-| ---------------------------------------- | ----------------------------------------------------------------------------------- |
-| `[data-card-css] .mari-typing-indicator` | The indicator row / container                                                       |
-| `[data-card-css] .mari-typing-dots`      | The animated dots wrapper — style the individual dots with `.mari-typing-dots span` |
-| `[data-card-css] .mari-typing-text`      | The "(name) is typing…" label                                                       |
+- **Standalone row:** Shown at the bottom of the chat while a new reply is generating.
+- **In-bubble indicator:** Shown inside an existing message bubble when regenerating that reply.
 
-The character's name is also exposed on the indicator as a `data-typing-name` attribute, so you can compose your own label with `content: attr(data-typing-name)`.
+### Typing Selectors and Attributes
 
-> **Scoping note:** on the _standalone_ row, `data-card-css` sits **on** the `.mari-typing-indicator` element itself. Target the row with **no space** (`[data-card-css].mari-typing-indicator`) and its children **with a space** (`[data-card-css] .mari-typing-text`). The descendant selectors also match the in-bubble version.
+| Selector / Attribute     | Purpose                                                                      |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `.mari-typing-indicator` | Root element of the typing indicator                                         |
+| `.mari-typing-dots`      | Wrapper around the animated typing dots                                      |
+| `.mari-typing-dots span` | Individual dot elements                                                      |
+| `.mari-typing-text`      | Status text label next to the dots                                           |
+| `data-typing-name`       | Attribute holding the typing character's name for `content: attr(...)` usage |
+
+### Scoping Distinction
+
+Pay attention to the space (or lack of space) when targeting the typing indicator root versus its children:
+
+- **Target the indicator element itself (no space):** `[data-card-css].mari-typing-indicator`
+- **Target descendants inside it (with space):** `[data-card-css] .mari-typing-dots span` and `[data-card-css] .mari-typing-text`
 
 ```css
 @chat-mode conversation {
-  /* Recolor / restyle the default label and dots */
-  [data-card-css] .mari-typing-text {
-    color: #c77b92;
-    font-style: italic;
-    font-family: "Courier New", monospace;
+  [data-card-css].mari-typing-indicator {
+    background: rgba(15, 118, 110, 0.12);
+    border: 1px dashed rgba(15, 118, 110, 0.45);
+    border-radius: 12px;
+    padding: 0.4rem 0.75rem;
   }
+
   [data-card-css] .mari-typing-dots span {
-    background: #e3a8bd;
+    background-color: #14b8a6;
   }
 
-  /* OR replace the label text entirely (including the character's name) */
-  [data-card-css] .mari-typing-text {
-    display: none;
-  }
-  [data-card-css].mari-typing-indicator::after {
-    content: attr(data-typing-name) " is cooking up a reply…";
-    font-style: italic;
-    color: #c77b92;
+  [data-card-css] .mari-typing-text::before {
+    content: attr(data-typing-name) " is composing...";
   }
 }
 ```
 
-> **Group chats (Exclusive mode):** when several characters generate at once, the standalone
-> indicator normally combines their names into one row (e.g. _"Aria, Bryn are typing…"_), which
-> a single character's CSS can't meaningfully restyle. In **Exclusive** card-CSS mode, any
-> character whose CSS targets these hooks (`.mari-typing-*` or `data-typing-name`) is instead
-> given **its own row**, sorted alphabetically, so each custom label renders in isolation;
-> characters without typing CSS stay grouped in the shared row above them. This split only
-> applies in Exclusive mode — Chat mode scopes all card CSS to the shared `.mari-card-css`, so a
-> typing rule there would affect every row identically.
+### Exclusive-Mode Group Chat Behavior
 
-#### Avatar
+In **Exclusive** mode during group chats, any typing character whose card defines typing indicator CSS is split out into its own standalone typing row, sorted alphabetically by character name, so each card's typing style renders cleanly without colliding with other characters.
 
-The avatar is a 40px circle by default — but `border-radius` (and the rest) is yours to override:
+## Avatar, Editing, and Multi-Paragraph Notes
 
-```css
-@chat-mode conversation {
-  [data-card-css] .mari-message-avatar > div {
-    border-radius: 8px; /* square it off — 0 = sharp corners, 50% = back to a circle */
-    box-shadow: 0 0 0 3px #fff; /* white "sticker" border */
-    transform: scale(1.2); /* enlarge slightly */
-  }
-}
+- **Reshaping avatars:** `.mari-message-avatar > div` defaults to a `40px` circle. You can override `border-radius`, `border`, `box-shadow`, or dimensions to create rounded squares, frames, or badges.
+- **Conversation Avatar setting:** Pair avatar CSS with the Colors tab **Conversation Avatar** option (emoji, sprite, gallery image, or hidden). That setting applies in Conversation mode only.
+- **Message editing:** Card CSS is intentionally disabled while a message is in edit mode so custom backgrounds, transforms, or overlays never block text selection or save/cancel controls.
+- **Multi-paragraph messages:** A multi-paragraph reply stays wrapped inside a single `.mari-message-body`, with individual `<p>` elements inside `.mari-message-content`. Style `p + p` margins rather than expecting separate bubbles per paragraph.
+
+## Sanitizer Restrictions
+
+De-Koi sanitizes all card CSS before injecting it. Rules or declarations that violate these limits are rewritten or stripped automatically:
+
+| Feature / Construct | Sanitizer Behavior                                                                                                                                                                                                   |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| External `url(...)` | Blocked (`http://`, `https://`, protocol-relative, etc.). Only safe `url(data:...)` values are allowed.                                                                                                              |
+| `@font-face`        | External font URLs are stripped. Base64 `data:` font URIs are allowed for `font/*`, `application/font*`, and `application/x-font*` MIME types, and font families are rewritten with a namespaced `mc-font-*` prefix. |
+| `@import`           | Blocked completely.                                                                                                                                                                                                  |
+| `:has()`            | Blocked completely.                                                                                                                                                                                                  |
+| `content` property  | Strips `<` and `>` characters and caps length at 200 characters. `attr()` and `counter()` functions are allowed.                                                                                                     |
+| `position: fixed`   | Rewritten to `position: absolute` so cards cannot pin elements over the app chrome.                                                                                                                                  |
+| `!important`        | Stripped from declarations.                                                                                                                                                                                          |
+| App theme tokens    | Core UI custom properties (`--background`, `--primary`, `--foreground`, `--card`, `--muted`, etc.) are stripped to protect the app shell.                                                                            |
+
+## Exclusive vs. Chat Scope Guidance
+
+- **Exclusive mode** is the safest default for character cards, especially cards used in group chats. Every rule stays anchored to that character's messages and typing indicator, so multiple themed characters can share a chat without fighting over backgrounds or typography.
+- **Chat mode** is best for atmospheric or single-character cards that intentionally style the broader chat canvas (for example, styling `.mari-message-narrator`, `.mari-message-user`, or shared typography via `:root`).
+- If you design a Chat-mode theme, still keep message-level rules scoped under `[data-card-css]` and documented `.mari-*` classes so the card degrades gracefully when a user prefers **Exclusive** mode.
+
+## Practical Creator Tips
+
+1. **Build for Exclusive mode first:** Make sure the character's bubbles, borders, and typing state look complete in Exclusive mode before adding optional Chat-mode polish.
+2. **Split layouts with `@chat-mode`:** Roleplay prose and Conversation bubbles have very different structures; keep their layout rules separated inside `@chat-mode roleplay` and `@chat-mode conversation`.
+3. **Favor `rgba()` for light and dark themes:** Translucent fills and borders blend naturally with the user's chosen De-Koi theme instead of clashing with hard-coded solid white or black surfaces.
+4. **Keep animations subtle:** Gentle fades, glows, or typing-dot pulses feel responsive without tiring the reader's eyes over long sessions.
+5. **Stick to documented selectors:** Target `[data-card-css]`, `[data-grouped]`, `.mari-message*`, and `.mari-typing*` instead of brittle internal utility classes that may change across releases.
+6. **Add mobile `@media` rules:** Test narrow widths (for example `@media (max-width: 640px)`) to trim large paddings, margins, or decorative borders on smaller viewports.
+7. **Respect layering and usability:** Avoid oversized `z-index` values, clipped `overflow`, or decorative pseudo-elements without `pointer-events: none` that could block message buttons or links.
+8. **Style the typing state intentionally:** Matching `.mari-typing-indicator` and `.mari-typing-dots span` to the character's palette makes wait states feel cohesive.
+9. **Coordinate avatar framing:** Check how `.mari-message-avatar > div` looks across the Conversation Avatar options (sprite, gallery, emoji, and hidden) so the layout never shifts awkwardly.
+
+## AI Assistant Prompt Template
+
+If you use an AI assistant to draft card CSS for De-Koi, give it the constraints upfront so it generates valid, sanitizer-safe styles on the first try:
+
+```text
+Write a De-Koi character card <style> block for Creator Notes with this visual vibe: [describe aesthetic, colors, mood].
+
+Requirements:
+- Design for Exclusive mode first, using [data-card-css] scoping.
+- Use @chat-mode conversation { ... } for chat-bubble styling and @chat-mode roleplay { ... } for narrative prose styling. Do not use @chat-mode game.
+- Only use documented selectors: [data-card-css], [data-grouped], .mari-message, .mari-message-narrator, .mari-message-assistant, .mari-message-user, .mari-message-body, .mari-message-meta, .mari-message-name, .mari-message-timestamp, .mari-message-content, .mari-message-avatar, .mari-message-avatar > div, .mari-typing-indicator, .mari-typing-dots, .mari-typing-dots span, .mari-typing-text.
+- For the typing indicator root, use [data-card-css].mari-typing-indicator (no space); for descendants, include a space.
+- Follow sanitizer rules: no external url(...), no @import, no :has(), no !important, no position: fixed, no overriding app theme tokens like --background or --primary, and keep any CSS content strings under 200 characters without < or >.
+- Use rgba() colors so text stays legible in both light and dark themes.
+- Include a responsive @media (max-width: 640px) adjustment for smaller screens.
 ```
 
-You can also **swap the avatar image itself**, per character, without any CSS: the editor's **Colors** tab has a **Conversation Avatar** control to set it to an emoji, one of the character's **sprites**, a **gallery** image, or **hide** it entirely (Conversation mode only — Roleplay is unaffected). This pairs nicely with the CSS above — e.g. choose a gallery image, then square it off and add a sticker border. (Sprite/Gallery require a saved character with assets already uploaded; Emoji works any time. The chosen image is center-cropped to the circle/square, so pick a roughly square source for the cleanest result.)
+### Testing Checklist
 
-#### Editing & multi-paragraph messages
+Before sharing a card with custom CSS, verify:
 
-- **While a message is being edited, its card CSS is turned off** so the edit box uses the app's plain style. You don't need to design for the editing state — only the normal display.
-- **A multi-paragraph reply renders as a single `.mari-message-body`**, not several stacked bubbles — so your borders, corners, and `::after` stickers wrap the whole reply cleanly. Use `[data-card-css]:not([data-grouped])` for the first message in a run and `[data-grouped]` for continuations.
+- [ ] **Exclusive mode** renders cleanly in both Roleplay and Conversation modes.
+- [ ] **Chat mode** does not obscure toolbars, scrollbars, or message action buttons.
+- [ ] **Light and dark themes** maintain readable text contrast.
+- [ ] **Grouped messages** (`[data-grouped]`) and multi-paragraph replies space cleanly inside `.mari-message-body`.
+- [ ] **Typing indicator** looks right both as a standalone row and during in-bubble regeneration.
+- [ ] **Message editing** still feels clean and unblocked (card CSS suspends during edit).
+- [ ] **Mobile / narrow viewport** does not cause horizontal overflow or clipped text.
 
----
-
-## What You Cannot Style
-
-These are blocked by the CSS sanitizer for security:
-
-| Blocked                         | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `url(https://...)`              | Prevents network requests that could track users or exfiltrate data. Only `url(data:...)` is allowed for inline images and embedded fonts.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `@font-face` with external URLs | `@font-face` blocks that reference external URLs are stripped. Blocks using only `data:` URIs (base64-embedded fonts) are allowed; the embedded family name is automatically namespaced (e.g. `Inter` → an internal `mc-font-*` name) so it can't override fonts used elsewhere in the app, and your own `font-family` references are rewritten to match. Only font `data:` URIs — `font/*`, `application/font*`, `application/x-font*` — are valid as `@font-face` sources. (The wider `url(data:...)` allowlist that also permits `image/*` applies to general `url()` usage, not font sources.) |
-| `@import`                       | Prevents loading external stylesheets                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `:has()` selectors              | Prevents probing elements outside the chat area                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `content: "text"` with HTML     | `content` text is allowed for decorative labels (e.g., window titles in themed cards) but `<` and `>` characters are stripped and text is capped at 200 characters to prevent UI spoofing. CSS functions such as `attr()` and `counter()` are also permitted (e.g. `content: attr(data-typing-name)`).                                                                                                                                                                                                                                                                                             |
-| `position: fixed`               | Automatically converted to `position: absolute` to prevent full-screen overlays                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `!important`                    | Stripped to prevent overriding the app's own styles                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| App theme tokens                | Declarations like `--background: red` or `--primary: blue` are stripped so card CSS can't repaint the app UI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-
-**Custom fonts:** You can embed fonts directly in your card CSS using base64-encoded `@font-face` blocks with `data:` URIs. External font URLs (like Google Fonts) are blocked for security. You can also use system fonts or web-safe font stacks:
-
-```css
-/* Embedded font (base64) — works */
-@font-face {
-  font-family: "MyPixelFont";
-  src: url(data:font/woff2;base64,d09GMgABAAAAA...) format("woff2");
-}
-
-/* System / web-safe fonts — always works */
-font-family: "Courier New", Consolas, monospace;
-font-family: Georgia, "Times New Roman", serif;
-font-family: "Segoe UI", system-ui, sans-serif;
-```
-
----
-
-## Exclusive vs Chat Mode: Choosing the Right Scope
-
-**Use Exclusive when:**
-
-- You're making a card that might be used in group chats
-- You want each character's visual identity to be independent
-- Your CSS targets `[data-card-css]` (the message wrapper)
-
-**Use Chat when:**
-
-- Your card is designed for 1-on-1 roleplay
-- You want to theme the entire chat background/atmosphere
-- Your CSS targets elements beyond individual messages (e.g., the chat area itself)
-
-In Exclusive mode, `[data-card-css]` targets only THIS character's message wrappers. In Chat mode, it targets the entire `.mari-card-css` container (the whole chat area). Both `:root` and `body` selectors are also rewritten to match the scope, so they work the same way as `[data-card-css]`.
-
----
-
-## Tips for Card Creators
-
-1. **Start with Exclusive mode in mind.** Use `[data-card-css]` as your root selector — it works correctly in both Exclusive and Chat modes.
-
-2. **Use `@chat-mode` blocks.** Don't assume your card will only be used in RP. Even a simple convo-mode section with accent colors makes the character feel alive in every surface.
-
-3. **Test in both light and dark themes.** Use `rgba()` colors with transparency so they blend with whatever background the user has.
-
-4. **Keep animations subtle.** Heavy animations can slow down the chat on lower-end devices. Use `animation` sparingly and prefer `transition` for interactive effects.
-
-5. **Don't rely on specific class names for message content.** The internal class names (like Tailwind utility classes) can change between De-Koi versions. Stick to the documented selectors: `[data-card-css]`, `.mari-message-name`, `.mari-message`, `p`, `span`.
-
-6. **Use `@media` for mobile.** Many users chat on phones or small windows:
-
-   ```css
-   @media (max-width: 768px) {
-     [data-card-css] {
-       padding: 0.5rem;
-       border-radius: 0.5rem;
-     }
-   }
-   ```
-
-7. **Layer your mode CSS.** Put shared styles (keyframes, base classes) outside `@chat-mode` blocks, and mode-specific styling inside them. This avoids duplicating rules.
-
-8. **Theme the "typing…" state.** Style `.mari-typing-text` and `.mari-typing-dots span` so the "(name) is typing…" indicator matches your card — or replace the label entirely with `content: attr(data-typing-name) "…"`. It shows both in-bubble (during regeneration) and as a standalone row, so a little styling here goes a long way.
-
-9. **Reshape the avatar.** The avatar circle is just an overridable `border-radius` on `.mari-message-avatar > div`. Pair it with the per-character **Conversation Avatar** setting (emoji / sprite / gallery / hide) in the editor's Colors tab for a fully custom look.
-
----
-
-## Using an AI Assistant to Create Card CSS
-
-If you're not comfortable writing CSS by hand, you can ask an AI assistant to generate it for you. Here's a prompt template:
-
----
-
-> I'm creating a character card for De-Koi (a Tauri-based AI chat app). The card has a "creator notes" field where I can embed `<style>` blocks with custom CSS. I need CSS that themes the character's messages.
->
-> **Character concept:** [describe your character's aesthetic — e.g., "cyberpunk hacker with neon green terminal vibes" or "soft cottagecore fairy with pink pastels"]
->
-> **Technical constraints:**
->
-> - Use `[data-card-css]` as the selector for the message wrapper element
-> - Use `[data-card-css] .mari-message-body` for the message bubble (background / border / corners) and `[data-card-css] .mari-message-content` for the text area
-> - Use `[data-card-css] .mari-message-name` for the character's display name
-> - Use `[data-card-css] .mari-message-avatar > div` for the avatar circle (override `border-radius` to reshape it)
-> - Use `[data-card-css] p` for message text paragraphs
-> - Style the "typing…" indicator via `[data-card-css] .mari-typing-text` and `[data-card-css] .mari-typing-dots span` (the character name is available as `attr(data-typing-name)` for custom label text)
-> - Wrap roleplay-only CSS in `@chat-mode roleplay { ... }`
-> - Wrap conversation-only CSS in `@chat-mode conversation { ... }`
-> - CSS outside these blocks applies to all modes
-> - `url(https://...)` is blocked — only `url(data:...)` works for inline images and embedded fonts
-> - `@font-face` with external URLs is blocked — use base64-embedded `data:` URIs or system/web-safe fonts
-> - `content: "text"` is allowed for decorative labels but `<>` chars are stripped and text is capped at 200 chars
-> - `[data-grouped]` is present on continuation messages from the same character — use `:not([data-grouped])` to target first-in-group
-> - `position: fixed` is converted to `position: absolute`
-> - `!important` is stripped
-> - `:has()` selectors are blocked
-> - Use `rgba()` colors so they work on both light and dark backgrounds
->
-> **For conversation mode**, create a styled message bubble with:
->
-> - Custom background color/gradient
-> - Rounded corners
-> - Accent border
-> - Styled character name (color + optional text-shadow glow)
-> - Custom font for message text
->
-> **For roleplay mode**, [describe what you want — e.g., "create a camera surveillance overlay with scanlines" or "just use the same bubble style as conversation"]
->
-> Please output a single `<style>` block I can paste into the creator notes field.
-
----
-
-Adjust the character concept and roleplay description to match your vision. The AI should produce a working `<style>` block you can paste directly into the Creator Notes field.
-
-**After generating:**
-
-1. Paste the CSS into Creator Notes
-2. Create a chat with the character
-3. Open Chat Settings > Card Theming
-4. Set mode to Exclusive
-5. Send a test message and check the styling
-6. Try switching between Exclusive and Chat to see the difference
-7. Test in both RP and Convo modes if you used `@chat-mode` blocks
-
----
-
-## Example: Complete Multi-Mode Card CSS
-
-Here's a full example for a cyberpunk character that looks different in each mode:
+## Complete Multi-Mode Example
 
 ```html
 <style>
-  /* Shared animations */
-  @keyframes glow-pulse {
-    0%,
-    100% {
-      box-shadow: 0 0 8px rgba(0, 255, 0, 0.2);
-    }
-    50% {
-      box-shadow: 0 0 16px rgba(0, 255, 0, 0.4);
-    }
+  [data-card-css] {
+    --koi-accent: #0f766e;
+    --koi-accent-soft: rgba(15, 118, 110, 0.14);
+    --koi-border: rgba(20, 184, 166, 0.38);
+    --koi-glow: rgba(20, 184, 166, 0.2);
   }
 
-  /* Roleplay: full immersive theming */
-  @chat-mode roleplay {
-    body {
-      color: #0f0;
-    }
-    .terminal-window {
-      background: #1a1a1a;
-      border: 1px solid #0f0;
-      border-radius: 8px;
-      animation: glow-pulse 3s ease-in-out infinite;
-    }
-  }
-
-  /* Conversation: clean message bubbles */
   @chat-mode conversation {
-    [data-card-css] {
-      background: linear-gradient(135deg, rgba(0, 30, 0, 0.85), rgba(0, 15, 0, 0.7));
-      border: 1px solid rgba(0, 255, 0, 0.3);
-      border-radius: 1rem;
-      padding: 0.75rem 1rem;
-      margin: 0.25rem 0;
+    [data-card-css] .mari-message-body {
+      background: var(--koi-accent-soft);
+      border: 1px solid var(--koi-border);
+      border-radius: 16px 16px 16px 4px;
+      padding: 0.7rem 0.95rem;
+      box-shadow: 0 2px 10px var(--koi-glow);
     }
+
+    [data-card-css][data-grouped] .mari-message-body {
+      border-radius: 8px 16px 16px 4px;
+    }
+
+    [data-card-css] .mari-message-meta {
+      gap: 0.5rem;
+      margin-bottom: 0.25rem;
+    }
+
     [data-card-css] .mari-message-name {
-      color: #00ff00;
-      text-shadow: 0 0 8px rgba(0, 255, 0, 0.6);
-      font-family: "Courier New", monospace;
+      font-weight: 600;
+      letter-spacing: 0.02em;
     }
-    [data-card-css] p {
-      font-family: "Courier New", monospace;
-      color: #c0ffc0;
+
+    [data-card-css] .mari-message-timestamp {
+      opacity: 0.68;
+      font-size: 0.75rem;
     }
-    [data-card-css]:hover {
-      border-color: rgba(0, 255, 0, 0.5);
+
+    [data-card-css] .mari-message-content p + p {
+      margin-top: 0.55rem;
+    }
+
+    [data-card-css] .mari-message-avatar > div {
+      border-radius: 12px;
+      border: 2px solid var(--koi-border);
+      box-shadow: 0 2px 8px var(--koi-glow);
+    }
+
+    [data-card-css].mari-typing-indicator {
+      background: var(--koi-accent-soft);
+      border: 1px dashed var(--koi-border);
+      border-radius: 12px;
+      padding: 0.4rem 0.75rem;
+    }
+
+    [data-card-css] .mari-typing-dots span {
+      background-color: var(--koi-accent);
+    }
+
+    [data-card-css] .mari-typing-text {
+      font-style: italic;
+      opacity: 0.85;
+    }
+
+    @media (max-width: 640px) {
+      [data-card-css] .mari-message-body {
+        padding: 0.55rem 0.75rem;
+        border-radius: 12px 12px 12px 4px;
+      }
+    }
+  }
+
+  @chat-mode roleplay {
+    [data-card-css] .mari-message-assistant {
+      background: var(--koi-accent-soft);
+      border-left: 3px solid var(--koi-accent);
+      border-radius: 0 10px 10px 0;
+      padding: 0.85rem 1rem;
+    }
+
+    [data-card-css][data-grouped] .mari-message-assistant {
+      border-top-right-radius: 4px;
+    }
+
+    [data-card-css] .mari-message-narrator {
+      font-style: italic;
+      opacity: 0.9;
+    }
+
+    @media (max-width: 640px) {
+      [data-card-css] .mari-message-assistant {
+        padding: 0.65rem 0.75rem;
+      }
     }
   }
 </style>
