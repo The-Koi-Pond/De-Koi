@@ -3,33 +3,22 @@ import {
   stripGenerationGuideInstruction,
   type GenerationGuideSource,
 } from "../shared/text/generation-guide";
+import { isRecord, parseRecord, readString } from "./runtime-records";
 import type { AgentInjectionOverride } from "./start-generation-input";
 
-type GenerationReplayGuideSource = GenerationGuideSource;
-const NON_REPLAYABLE_NARRATIVE_AGENT_TYPES = new Set([
+const GENERATION_GUIDE_SOURCE_SET = new Set<string>(GENERATION_GUIDE_SOURCES);
+const EXCLUDED_CACHED_INJECTION_AGENT_TYPES = new Set([
   "narrative-craft",
   "prose-guardian",
   "director",
   "secret-plot-driver",
 ]);
 
-function normalizeReplayableInjection(
-  agentTypeValue: unknown,
-  textValue: unknown,
-  agentNameValue?: unknown,
-): AgentInjectionOverride | null {
-  const agentType = typeof agentTypeValue === "string" ? agentTypeValue.trim() : "";
-  const text = typeof textValue === "string" ? textValue.trim() : "";
-  if (!agentType || NON_REPLAYABLE_NARRATIVE_AGENT_TYPES.has(agentType) || !text) return null;
-  const agentName = typeof agentNameValue === "string" ? agentNameValue.trim() : "";
-  return { agentType, ...(agentName ? { agentName } : {}), text };
-}
-
 export interface GenerationReplay {
   impersonate?: true;
   userMessage?: string | null;
-  generationGuide?: string;
-  generationGuideSource?: GenerationReplayGuideSource;
+  generationGuide?: string | null;
+  generationGuideSource?: GenerationGuideSource | null;
   impersonatePresetId?: string | null;
   impersonateConnectionId?: string | null;
   impersonateBlockAgents?: boolean;
@@ -38,9 +27,9 @@ export interface GenerationReplay {
 
 export interface GenerationReplayInput {
   userMessage?: string | null;
-  impersonate?: boolean;
   generationGuide?: string | null;
-  generationGuideSource?: GenerationReplayGuideSource | null;
+  generationGuideSource?: GenerationGuideSource | null;
+  impersonate?: boolean;
   impersonatePresetId?: string | null;
   impersonateConnectionId?: string | null;
   impersonateBlockAgents?: boolean;
@@ -48,148 +37,121 @@ export interface GenerationReplayInput {
   agentInjectionOverrides?: AgentInjectionOverride[];
 }
 
-const GUIDE_SOURCES = new Set<GenerationReplayGuideSource>(GENERATION_GUIDE_SOURCES);
-
-function asNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
-function asTrimmedNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
-function asGuideSource(value: unknown): GenerationReplayGuideSource | null {
-  return typeof value === "string" && GUIDE_SOURCES.has(value as GenerationReplayGuideSource)
-    ? (value as GenerationReplayGuideSource)
-    : null;
-}
-
-function normalizeCachedContextInjections(value: unknown): AgentInjectionOverride[] {
-  if (!Array.isArray(value)) return [];
-  const injections: AgentInjectionOverride[] = [];
-  for (const entry of value) {
-    if (typeof entry === "string") continue;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const raw = entry as Record<string, unknown>;
-    const normalized = normalizeReplayableInjection(raw.agentType, raw.text, raw.agentName);
-    if (normalized) injections.push(normalized);
-  }
-  return injections;
+function normalizeGenerationGuideSource(value: unknown): GenerationGuideSource | null {
+  const source = readString(value).trim();
+  return GENERATION_GUIDE_SOURCE_SET.has(source) ? (source as GenerationGuideSource) : null;
 }
 
 export function applyCachedContextInjectionsToRegenerateInput(
-  input: GenerationReplayInput,
+  input: GenerationReplayInput | Record<string, unknown>,
   contextInjections: unknown,
 ): boolean {
-  if (Array.isArray(input.agentInjectionOverrides) && input.agentInjectionOverrides.length > 0) return false;
-  const cached = normalizeCachedContextInjections(contextInjections);
-  if (cached.length === 0) return false;
-  input.agentInjectionOverrides = cached;
+  if (Array.isArray(input.agentInjectionOverrides) && input.agentInjectionOverrides.length > 0) {
+    return false;
+  }
+  if (!Array.isArray(contextInjections) || contextInjections.length === 0) {
+    return false;
+  }
+
+  const overrides: AgentInjectionOverride[] = [];
+  for (const entry of contextInjections) {
+    if (!isRecord(entry)) continue;
+    const agentType = readString(entry.agentType).trim();
+    const text = readString(entry.text).trim();
+    if (!agentType || !text || EXCLUDED_CACHED_INJECTION_AGENT_TYPES.has(agentType)) continue;
+    const agentName = readString(entry.agentName).trim();
+    overrides.push(agentName ? { agentType, agentName, text } : { agentType, text });
+  }
+
+  if (overrides.length === 0) return false;
+  input.agentInjectionOverrides = overrides;
   return true;
 }
 
-export function buildGenerationReplay(input: GenerationReplayInput): GenerationReplay | null {
+export function normalizeGenerationReplay(value: unknown): GenerationReplay | null {
+  const raw = parseRecord(value);
   const replay: GenerationReplay = {};
-  const guide = asNonEmptyString(input.generationGuide);
-  const guideSource = asGuideSource(input.generationGuideSource);
 
-  if (guide && guideSource) {
-    replay.generationGuide = guide;
-    replay.generationGuideSource = guideSource;
+  const generationGuide = readString(raw.generationGuide).trim();
+  const generationGuideSource = normalizeGenerationGuideSource(raw.generationGuideSource);
+  if (generationGuide) {
+    replay.generationGuide = generationGuide;
+    if (generationGuideSource) {
+      replay.generationGuideSource = generationGuideSource;
+    }
   }
 
-  if (input.impersonate === true) {
+  if (raw.impersonate === true) {
     replay.impersonate = true;
-    replay.userMessage = asNonEmptyString(input.userMessage);
-
-    const impersonatePresetId = asTrimmedNonEmptyString(input.impersonatePresetId);
+    const userMessage = readString(raw.userMessage).trim();
+    if (userMessage) replay.userMessage = userMessage;
+    const impersonatePresetId = readString(raw.impersonatePresetId).trim();
     if (impersonatePresetId) replay.impersonatePresetId = impersonatePresetId;
-
-    const impersonateConnectionId = asTrimmedNonEmptyString(input.impersonateConnectionId);
+    const impersonateConnectionId = readString(raw.impersonateConnectionId).trim();
     if (impersonateConnectionId) replay.impersonateConnectionId = impersonateConnectionId;
-
-    if (input.impersonateBlockAgents === true) replay.impersonateBlockAgents = true;
-
-    const impersonatePromptTemplate = asNonEmptyString(input.impersonatePromptTemplate);
+    if (typeof raw.impersonateBlockAgents === "boolean") {
+      replay.impersonateBlockAgents = raw.impersonateBlockAgents;
+    }
+    const impersonatePromptTemplate = readString(raw.impersonatePromptTemplate).trim();
     if (impersonatePromptTemplate) replay.impersonatePromptTemplate = impersonatePromptTemplate;
   }
 
   return Object.keys(replay).length > 0 ? replay : null;
 }
 
-export function normalizeGenerationReplay(value: unknown): GenerationReplay | null {
-  if (!value || typeof value !== "object") return null;
-
-  const raw = value as Record<string, unknown>;
-  return buildGenerationReplay({
-    userMessage: asNonEmptyString(raw.userMessage),
-    impersonate: raw.impersonate === true,
-    generationGuide: asNonEmptyString(raw.generationGuide),
-    generationGuideSource: asGuideSource(raw.generationGuideSource),
-    impersonatePresetId: asTrimmedNonEmptyString(raw.impersonatePresetId),
-    impersonateConnectionId: asTrimmedNonEmptyString(raw.impersonateConnectionId),
-    impersonateBlockAgents: raw.impersonateBlockAgents === true,
-    impersonatePromptTemplate: asNonEmptyString(raw.impersonatePromptTemplate),
-  });
+export function buildGenerationReplay(input: GenerationReplayInput | null | undefined): GenerationReplay | null {
+  return normalizeGenerationReplay(input);
 }
 
 export function applyGenerationReplayToRegenerateInput(
-  input: GenerationReplayInput,
-  replay: GenerationReplay | null,
+  input: GenerationReplayInput | Record<string, unknown>,
+  replay: GenerationReplay | null | undefined,
 ): boolean {
   if (!replay) return false;
-
-  let applied = false;
+  let changed = false;
 
   if (replay.impersonate === true) {
     if (input.impersonate !== true) {
       input.impersonate = true;
-      applied = true;
+      changed = true;
     }
 
-    const currentUserMessage = asNonEmptyString(input.userMessage);
-    const explicitGuide = asNonEmptyString(input.generationGuide);
+    const explicitGuide = readString(input.generationGuide).trim();
     if (explicitGuide) {
-      if (!currentUserMessage) {
-        input.userMessage = stripGenerationGuideInstruction(explicitGuide);
-      }
+      input.userMessage = stripGenerationGuideInstruction(explicitGuide);
       input.generationGuide = null;
       input.generationGuideSource = null;
-      applied = true;
-    } else if (!currentUserMessage && replay.userMessage) {
+      changed = true;
+    } else if (!readString(input.userMessage).trim() && replay.userMessage) {
       input.userMessage = replay.userMessage;
-      applied = true;
-    } else if (!currentUserMessage && replay.generationGuide) {
-      input.userMessage = stripGenerationGuideInstruction(replay.generationGuide);
-      applied = true;
+      changed = true;
     }
 
-    if (!asTrimmedNonEmptyString(input.impersonatePresetId) && replay.impersonatePresetId) {
+    if (!readString(input.impersonatePresetId).trim() && replay.impersonatePresetId) {
       input.impersonatePresetId = replay.impersonatePresetId;
-      applied = true;
+      changed = true;
     }
-
-    if (!asTrimmedNonEmptyString(input.impersonateConnectionId) && replay.impersonateConnectionId) {
+    if (!readString(input.impersonateConnectionId).trim() && replay.impersonateConnectionId) {
       input.impersonateConnectionId = replay.impersonateConnectionId;
-      applied = true;
+      changed = true;
     }
-
-    if (input.impersonateBlockAgents !== true && replay.impersonateBlockAgents === true) {
+    if (replay.impersonateBlockAgents === true && input.impersonateBlockAgents !== true) {
       input.impersonateBlockAgents = true;
-      applied = true;
+      changed = true;
+    }
+    if (!readString(input.impersonatePromptTemplate).trim() && replay.impersonatePromptTemplate) {
+      input.impersonatePromptTemplate = replay.impersonatePromptTemplate;
+      changed = true;
     }
 
-    if (!asNonEmptyString(input.impersonatePromptTemplate) && replay.impersonatePromptTemplate) {
-      input.impersonatePromptTemplate = replay.impersonatePromptTemplate;
-      applied = true;
-    }
+    return changed;
   }
 
-  if (replay.impersonate !== true && !asNonEmptyString(input.generationGuide) && replay.generationGuide) {
+  if (!readString(input.generationGuide).trim() && replay.generationGuide) {
     input.generationGuide = replay.generationGuide;
     input.generationGuideSource = replay.generationGuideSource ?? "guide";
-    applied = true;
+    changed = true;
   }
 
-  return applied;
+  return changed;
 }

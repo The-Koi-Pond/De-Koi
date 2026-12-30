@@ -1,9 +1,26 @@
-import { Feather, Maximize2, Sparkles } from "lucide-react";
+import { Clapperboard, Feather, Maximize2 } from "lucide-react";
+import { useRef } from "react";
 
 import { ExpandedTextarea } from "../../../../../../shared/components/ui/ExpandedTextarea";
-import type { ChatSettingsMetadataPatch } from "../../lib/chat-settings-actions";
 import { buildModePromptMetadataPatch } from "../../lib/chat-settings-actions";
 import { ChatSettingsSection as Section } from "./ChatSettingsSections";
+
+const NARRATOR_STYLE_MAX_LENGTH = 2000;
+
+interface ModePromptSettingsSectionsProps {
+  isRoleplayMode: boolean;
+  sceneSystemPrompt: string;
+  narratorStyleDraft: string;
+  narratorStyleInstructions: string;
+  narratorStyleExpanded: boolean;
+  scenePromptDraft: string;
+  scenePromptExpanded: boolean;
+  onNarratorStyleDraftChange: (value: string) => void;
+  onNarratorStyleExpandedChange: (open: boolean) => void;
+  onScenePromptDraftChange: (value: string) => void;
+  onScenePromptExpandedChange: (open: boolean) => void;
+  onMetadataPatch: (patch: Record<string, unknown>) => void;
+}
 
 export function ModePromptSettingsSections({
   isRoleplayMode,
@@ -18,143 +35,154 @@ export function ModePromptSettingsSections({
   onScenePromptDraftChange,
   onScenePromptExpandedChange,
   onMetadataPatch,
-}: {
-  isRoleplayMode: boolean;
-  sceneSystemPrompt: string;
-  narratorStyleDraft: string;
-  narratorStyleInstructions: string;
-  narratorStyleExpanded: boolean;
-  scenePromptDraft: string;
-  scenePromptExpanded: boolean;
-  onNarratorStyleDraftChange: (value: string) => void;
-  onNarratorStyleExpandedChange: (expanded: boolean) => void;
-  onScenePromptDraftChange: (value: string) => void;
-  onScenePromptExpandedChange: (expanded: boolean) => void;
-  onMetadataPatch: (patch: ChatSettingsMetadataPatch) => void;
-}) {
-  const commitModePrompt = (patch: ChatSettingsMetadataPatch | null) => {
+}: ModePromptSettingsSectionsProps) {
+  const latestNarratorDraftRef = useRef(narratorStyleDraft);
+  latestNarratorDraftRef.current = narratorStyleDraft;
+  const latestSceneDraftRef = useRef(scenePromptDraft);
+  latestSceneDraftRef.current = scenePromptDraft;
+
+  const commitNarratorStyle = (draft = latestNarratorDraftRef.current) => {
+    const patch = buildModePromptMetadataPatch({
+      field: "narratorStyleInstructions",
+      draft,
+      stored: narratorStyleInstructions,
+    });
+    if (patch) onMetadataPatch(patch);
+  };
+
+  const commitScenePrompt = (draft = latestSceneDraftRef.current) => {
+    const patch = buildModePromptMetadataPatch({
+      field: "sceneSystemPrompt",
+      draft,
+      stored: sceneSystemPrompt,
+    });
     if (patch) onMetadataPatch(patch);
   };
 
   return (
     <>
       {isRoleplayMode && (
-        <Section
-          label="Narrator Style"
-          icon={<Feather size="0.875rem" />}
-          help="Optional per-chat instructions for the narration voice. This steers descriptive prose without creating an agent, or changing character cards."
-        >
-          <div className="space-y-1.5">
-            <div className="relative">
-              <textarea
-                value={narratorStyleDraft}
-                maxLength={2000}
-                onChange={(event) => onNarratorStyleDraftChange(event.target.value)}
-                onBlur={() =>
-                  commitModePrompt(
-                    buildModePromptMetadataPatch({
-                      field: "narratorStyleInstructions",
-                      draft: narratorStyleDraft,
-                      stored: narratorStyleInstructions,
-                    }),
-                  )
-                }
-                placeholder="e.g. Dry, theatrical, a little sardonic. Describe scenes with lush sensory detail but keep dialogue natural."
-                rows={4}
-                className="w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 pr-8 text-xs leading-relaxed outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40"
-              />
-              <button
-                onClick={() => onNarratorStyleExpandedChange(true)}
-                className="absolute right-1.5 top-1.5 rounded p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-                title="Expand editor"
-              >
-                <Maximize2 size="0.75rem" />
-              </button>
+        <>
+          <Section
+            label="Narrator Style"
+            icon={<Feather size="0.875rem" />}
+            help="Optional instructions for prose voice, tense, pacing, or formatting in this roleplay."
+          >
+            <div className="space-y-2">
+              <div className="relative">
+                <textarea
+                  rows={4}
+                  maxLength={NARRATOR_STYLE_MAX_LENGTH}
+                  aria-label="Narrator Style"
+                  value={narratorStyleDraft}
+                  onChange={(event) => {
+                    const next = event.target.value.slice(0, NARRATOR_STYLE_MAX_LENGTH);
+                    latestNarratorDraftRef.current = next;
+                    onNarratorStyleDraftChange(next);
+                  }}
+                  onBlur={() => commitNarratorStyle()}
+                  placeholder="Describe preferred prose style, POV, pacing, or formatting..."
+                  className="w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 pr-8 text-xs leading-relaxed text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] transition-shadow placeholder:text-[var(--muted-foreground)]/60 focus:ring-[var(--primary)]/40"
+                />
+                <button
+                  type="button"
+                  onClick={() => onNarratorStyleExpandedChange(true)}
+                  title="Expand narrator style editor"
+                  aria-label="Expand narrator style editor"
+                  className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                >
+                  <Maximize2 size="0.75rem" />
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+                <span className="tabular-nums">
+                  {narratorStyleDraft.length} / {NARRATOR_STYLE_MAX_LENGTH}
+                </span>
+                {(narratorStyleDraft.trim().length > 0 || narratorStyleInstructions.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      latestNarratorDraftRef.current = "";
+                      onNarratorStyleDraftChange("");
+                      if (narratorStyleInstructions) {
+                        onMetadataPatch({ narratorStyleInstructions: null });
+                      }
+                    }}
+                    className="rounded-md px-2 py-0.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
-            <p className="de-koi-caption px-0.5">
-              {narratorStyleDraft ? `${narratorStyleDraft.length}/2000 characters` : "No narrator style set"}
-            </p>
-            {narratorStyleDraft && (
-              <button
-                onClick={() => {
-                  onNarratorStyleDraftChange("");
-                  onMetadataPatch({ narratorStyleInstructions: null });
-                }}
-                className="de-koi-control-target rounded-lg bg-[var(--secondary)] px-2.5 text-xs text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
-              >
-                Clear
-              </button>
-            )}
-          </div>
+          </Section>
+
           <ExpandedTextarea
             open={narratorStyleExpanded}
             onClose={() => {
               onNarratorStyleExpandedChange(false);
-              commitModePrompt(
-                buildModePromptMetadataPatch({
-                  field: "narratorStyleInstructions",
-                  draft: narratorStyleDraft,
-                  stored: narratorStyleInstructions,
-                }),
-              );
+              commitNarratorStyle(latestNarratorDraftRef.current);
             }}
             title="Narrator Style"
             value={narratorStyleDraft}
-            onChange={(value) => onNarratorStyleDraftChange(value.slice(0, 2000))}
-            placeholder="Optional narration voice and descriptive prose guidance for this roleplay chat..."
+            onChange={(value) => {
+              const next = value.slice(0, NARRATOR_STYLE_MAX_LENGTH);
+              latestNarratorDraftRef.current = next;
+              onNarratorStyleDraftChange(next);
+            }}
+            placeholder="Describe preferred prose style, POV, pacing, or formatting..."
           />
-        </Section>
+        </>
       )}
 
       {sceneSystemPrompt && (
-        <Section
-          label="Scene Instructions"
-          icon={<Sparkles size="0.875rem" />}
-          help="The system prompt generated for this scene. You can edit it to change the AI's writing style, POV, tone, and focus."
-        >
-          <div className="relative">
-            <textarea
-              value={scenePromptDraft}
-              onChange={(event) => onScenePromptDraftChange(event.target.value)}
-              onBlur={() =>
-                commitModePrompt(
-                  buildModePromptMetadataPatch({
-                    field: "sceneSystemPrompt",
-                    draft: scenePromptDraft,
-                    stored: sceneSystemPrompt,
-                  }),
-                )
-              }
-              placeholder="Scene system prompt..."
-              rows={6}
-              className="w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 pr-8 text-xs leading-relaxed outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40"
-            />
-            <button
-              onClick={() => onScenePromptExpandedChange(true)}
-              className="absolute right-1.5 top-1.5 rounded p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-              title="Expand editor"
-            >
-              <Maximize2 size="0.75rem" />
-            </button>
-          </div>
+        <>
+          <Section
+            label="Scene Instructions"
+            icon={<Clapperboard size="0.875rem" />}
+            help="System instructions scoped specifically to this active scene."
+          >
+            <div className="relative">
+              <textarea
+                rows={4}
+                aria-label="Scene Instructions"
+                value={scenePromptDraft}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  latestSceneDraftRef.current = next;
+                  onScenePromptDraftChange(next);
+                }}
+                onBlur={() => commitScenePrompt()}
+                placeholder="Enter scene-specific instructions..."
+                className="w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 pr-8 text-xs leading-relaxed text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] transition-shadow placeholder:text-[var(--muted-foreground)]/60 focus:ring-[var(--primary)]/40"
+              />
+              <button
+                type="button"
+                onClick={() => onScenePromptExpandedChange(true)}
+                title="Expand scene instructions editor"
+                aria-label="Expand scene instructions editor"
+                className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              >
+                <Maximize2 size="0.75rem" />
+              </button>
+            </div>
+          </Section>
+
           <ExpandedTextarea
             open={scenePromptExpanded}
             onClose={() => {
               onScenePromptExpandedChange(false);
-              commitModePrompt(
-                buildModePromptMetadataPatch({
-                  field: "sceneSystemPrompt",
-                  draft: scenePromptDraft,
-                  stored: sceneSystemPrompt,
-                }),
-              );
+              commitScenePrompt(latestSceneDraftRef.current);
             }}
             title="Scene Instructions"
             value={scenePromptDraft}
-            onChange={onScenePromptDraftChange}
-            placeholder="Scene system prompt..."
+            onChange={(value) => {
+              latestSceneDraftRef.current = value;
+              onScenePromptDraftChange(value);
+            }}
+            placeholder="Enter scene-specific instructions..."
           />
-        </Section>
+        </>
       )}
     </>
   );

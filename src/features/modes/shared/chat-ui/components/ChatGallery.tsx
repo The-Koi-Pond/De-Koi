@@ -1,351 +1,369 @@
-// ──────────────────────────────────────────────
-// Chat Gallery — Image grid for per-chat generated images
-// ──────────────────────────────────────────────
-import { useCallback, useState } from "react";
+import { useState } from "react";
+import { Download, Loader2, Paintbrush, Pin, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
-import { toUserMessage } from "../../../../../shared/lib/error-message";
-import {
-  AlertCircle,
-  ImagePlus,
-  Loader2,
-  Paintbrush,
-  Trash2,
-  X,
-  Download,
-  Sparkles,
-  Pin,
-  Minimize2,
-  RotateCcw,
-} from "lucide-react";
-import {
-  useGalleryImages,
-  useUploadGalleryImage,
-  useDeleteGalleryImage,
-  useRegenerateGalleryImage,
-} from "../../../../catalog/gallery/index";
-import { useGalleryStore } from "../../../../../shared/stores/gallery.store";
-import { ImageUploadDropzone } from "../../../../../shared/components/ui/ImageUploadDropzone";
-import { describeGalleryUploadFailures } from "../../../../../shared/lib/gallery-upload";
-import { ImagePromptPanel } from "./ImagePromptPanel";
-import type { ChatImage } from "../../../../../shared/types/gallery";
+
 import type { Chat } from "../../../../../engine/contracts/types/chat";
+import { ImageUploadDropzone } from "../../../../../shared/components/ui/ImageUploadDropzone";
+import { useEscapeOverlay } from "../../../../../shared/hooks/use-escape-overlay";
+import { toUserMessage } from "../../../../../shared/lib/error-message";
+import { describeGalleryUploadFailures } from "../../../../../shared/lib/gallery-upload";
+import { cn } from "../../../../../shared/lib/utils";
+import { useGalleryStore } from "../../../../../shared/stores/gallery.store";
+import type { ChatImage } from "../../../../../shared/types/gallery";
+import {
+  useDeleteGalleryImage,
+  useGalleryImages,
+  useRegenerateGalleryImage,
+  useUploadGalleryImage,
+} from "../../../../catalog/gallery/index";
 import type { SaveMomentSource } from "../lib/save-moment";
+import { ImagePromptPanel } from "./ImagePromptPanel";
 
 interface ChatGalleryProps {
   chat: Chat;
-  /** Manually trigger the Illustrator agent */
   onIllustrate?: (source?: SaveMomentSource) => void | Promise<void>;
 }
 
-function formatImageMeta(image: ChatImage) {
-  const details: string[] = [];
-  if (image.model) details.push(image.model);
-  if (image.provider) details.push(image.provider.replace(/_/g, " "));
-  if (image.width && image.height) details.push(`${image.width} x ${image.height}`);
-  return details.join(" | ");
-}
-
-function formatIllustrateError(error: unknown) {
-  if (error instanceof Error && error.message.trim()) return error.message;
-  return "Illustration failed. Check your text and image generation settings.";
+function formatImageMeta(image: ChatImage): string | null {
+  const parts: string[] = [];
+  if (image.model?.trim()) parts.push(image.model.trim());
+  else if (image.provider?.trim()) parts.push(image.provider.trim());
+  if (image.width && image.height) parts.push(`${image.width}×${image.height}`);
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 export function ChatGallery({ chat, onIllustrate }: ChatGalleryProps) {
-  const { data: images, isLoading } = useGalleryImages(chat);
-  const upload = useUploadGalleryImage(chat.id);
-  const remove = useDeleteGalleryImage(chat.id);
-  const regenerate = useRegenerateGalleryImage(chat);
-  const [lightbox, setLightbox] = useState<ChatImage | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [illustrateError, setIllustrateError] = useState<string | null>(null);
-  const pinImage = useGalleryStore((s) => s.pinImage);
-  const illustratePending = useGalleryStore((s) => s.illustratingChatIds.includes(chat.id));
-  const runIllustration = useGalleryStore((s) => s.runIllustration);
-  const lightboxPrompt = lightbox?.prompt?.trim() ?? "";
-  const lightboxMeta = lightbox ? formatImageMeta(lightbox) : "";
-  const regeneratingImageId = regenerate.isPending ? regenerate.variables?.id : null;
+  const { data: images = [], isLoading } = useGalleryImages(chat);
+  const uploadMutation = useUploadGalleryImage(chat.id);
+  const deleteMutation = useDeleteGalleryImage(chat.id);
+  const regenerateMutation = useRegenerateGalleryImage(chat);
 
-  const handleUpload = useCallback(
-    (files: File[]) => {
-      if (files.length === 0) return;
-      upload.mutate(files, {
-        onSuccess: ({ failures }) => {
-          if (failures.length > 0) {
-            toast.warning(`Some images didn't upload — ${describeGalleryUploadFailures(failures)} Try those again.`);
-          }
-        },
-        onError: (error) => {
-          toast.error(toUserMessage(error, { fallback: "Couldn't upload the images. Try again." }));
-        },
-      });
+  const pinImage = useGalleryStore((s) => s.pinImage);
+  const isIllustrating = useGalleryStore((s) => s.illustratingChatIds.includes(chat.id));
+  const runIllustration = useGalleryStore((s) => s.runIllustration);
+
+  const [lightboxImage, setLightboxImage] = useState<ChatImage | null>(null);
+  const [confirmDeleteImage, setConfirmDeleteImage] = useState<ChatImage | null>(null);
+  const [illustrateNotice, setIllustrateNotice] = useState<{ tone: "info" | "error"; text: string } | null>(null);
+
+  useEscapeOverlay(
+    () => {
+      if (confirmDeleteImage) {
+        setConfirmDeleteImage(null);
+        return true;
+      }
+      if (lightboxImage) {
+        setLightboxImage(null);
+        return true;
+      }
+      return false;
     },
-    [upload],
+    Boolean(confirmDeleteImage || lightboxImage),
   );
 
-  const handleIllustrate = useCallback(async () => {
-    if (!onIllustrate || illustratePending) return;
-    setIllustrateError(null);
+  const handleIllustrate = async () => {
+    if (!onIllustrate || isIllustrating) return;
+    setIllustrateNotice({ tone: "info", text: "Generating illustration..." });
     try {
       await runIllustration(chat.id, () => onIllustrate());
+      setIllustrateNotice(null);
     } catch (error) {
-      setIllustrateError(formatIllustrateError(error));
+      const message = toUserMessage(error, { fallback: "Could not generate illustration." });
+      setIllustrateNotice({ tone: "error", text: message });
     }
-  }, [chat.id, illustratePending, onIllustrate, runIllustration]);
-
-  const handleDelete = (id: string) => {
-    remove.mutate(id);
-    setConfirmDeleteId(null);
-    if (lightbox?.id === id) setLightbox(null);
   };
 
-  const handleRegenerate = useCallback(
-    (image: ChatImage) => {
-      regenerate.mutate(image, {
-        onSuccess: () => {
-          toast.success("Image regenerated from the saved prompt.");
-        },
-        onError: (error) => {
-          toast.error(toUserMessage(error, { fallback: "Couldn't regenerate the image. Try again." }));
-        },
-      });
-    },
-    [regenerate],
-  );
+  const handleFilesSelected = async (files: File[]) => {
+    try {
+      const result = await uploadMutation.mutateAsync(files);
+      if (result.failures.length > 0) {
+        toast.warning(describeGalleryUploadFailures(result.failures));
+      } else if (result.uploaded.length > 0) {
+        toast.success(
+          result.uploaded.length === 1 ? "Image uploaded to gallery." : `${result.uploaded.length} images uploaded.`,
+        );
+      }
+    } catch (error) {
+      toast.error(toUserMessage(error, { fallback: "Failed to upload gallery image." }));
+    }
+  };
+
+  const handleRegenerate = (image: ChatImage) => {
+    if (!image.prompt?.trim() || regenerateMutation.isPending) return;
+    regenerateMutation.mutate(image, {
+      onSuccess: (created) => {
+        toast.success("Image regenerated.");
+        if (lightboxImage?.id === image.id && created) {
+          setLightboxImage(created);
+        }
+      },
+      onError: (error) => {
+        toast.error(toUserMessage(error, { fallback: "Failed to regenerate image." }));
+      },
+    });
+  };
+
+  const handleConfirmDelete = () => {
+    if (!confirmDeleteImage) return;
+    const target = confirmDeleteImage;
+    deleteMutation.mutate(target.id, {
+      onSuccess: () => {
+        if (lightboxImage?.id === target.id) setLightboxImage(null);
+        setConfirmDeleteImage(null);
+        toast.success("Image deleted.");
+      },
+      onError: (error) => {
+        toast.error(toUserMessage(error, { fallback: "Failed to delete image." }));
+      },
+    });
+  };
 
   return (
-    <div className="flex flex-col gap-3 p-4">
-      {/* Illustrate button */}
+    <div className="flex flex-col gap-3">
       {onIllustrate && (
-        <div className="flex flex-col gap-2">
+        <div className="space-y-1.5">
           <button
             type="button"
+            disabled={isIllustrating}
             aria-label="Illustrate chat gallery"
             onClick={() => void handleIllustrate()}
-            disabled={illustratePending}
-            aria-busy={illustratePending}
-            className="flex items-center justify-center gap-2 rounded-xl bg-[var(--primary)]/15 px-4 py-3 text-xs font-medium text-[var(--primary)] transition-all hover:bg-[var(--primary)]/25 disabled:cursor-wait disabled:opacity-70 disabled:hover:bg-[var(--primary)]/15"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-3 py-2 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
           >
-            {illustratePending ? <Loader2 size="1rem" className="animate-spin" /> : <Paintbrush size="1rem" />}
-            {illustratePending ? "Illustrating..." : "Illustrate"}
+            {isIllustrating ? (
+              <Loader2 size="0.875rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Paintbrush size="0.875rem" aria-hidden="true" />
+            )}
+            <span>{isIllustrating ? "Illustrating..." : "Illustrate"}</span>
           </button>
-          {(illustratePending || illustrateError) && (
+          {illustrateNotice && (
             <p
-              role="status"
-              aria-live="polite"
-              className="flex items-start gap-1.5 rounded-lg bg-[var(--secondary)] px-3 py-2 text-[0.6875rem] leading-snug text-[var(--muted-foreground)]"
-            >
-              {illustratePending ? (
-                <Loader2 size="0.75rem" className="mt-0.5 shrink-0 animate-spin text-[var(--primary)]" />
-              ) : (
-                <AlertCircle size="0.75rem" className="mt-0.5 shrink-0 text-[var(--destructive)]" />
+              role={illustrateNotice.tone === "error" ? "alert" : "status"}
+              className={cn(
+                "rounded-lg px-2.5 py-1.5 text-[0.6875rem]",
+                illustrateNotice.tone === "error"
+                  ? "border border-red-500/30 bg-red-500/10 text-red-300"
+                  : "border border-[var(--border)] bg-[var(--secondary)]/50 text-[var(--muted-foreground)]",
               )}
-              <span>
-                {illustratePending ? "Illustrator is checking the chat and image settings." : illustrateError}
-              </span>
+            >
+              {illustrateNotice.text}
             </p>
           )}
         </div>
       )}
 
       <ImageUploadDropzone
-        label="Upload Images"
-        pending={upload.isPending}
-        pendingLabel="Uploading…"
-        dragLabel="Drop images to upload"
-        onFilesSelected={handleUpload}
-        icon={<ImagePlus size="1rem" />}
+        label="Upload images"
+        icon={<Upload size="0.875rem" aria-hidden="true" />}
+        pending={uploadMutation.isPending}
+        onFilesSelected={(files) => void handleFilesSelected(files)}
+        className="w-full py-3"
       />
 
-      {/* Loading state */}
-      {isLoading && <p className="text-center text-xs text-[var(--muted-foreground)]">Loading gallery…</p>}
-
-      {/* Empty state */}
-      {!isLoading && (!images || images.length === 0) && (
-        <div className="flex flex-col items-center gap-2 py-8 text-[var(--muted-foreground)]">
-          <Sparkles size="1.5rem" className="opacity-40" />
-          <p className="text-xs">No images yet</p>
-          <p className="text-[0.625rem] opacity-60">Upload images or generate them to build your gallery</p>
+      {isLoading ? (
+        <div className="flex items-center justify-center py-8 text-xs text-[var(--muted-foreground)]">
+          <Loader2 size="1rem" className="mr-2 animate-spin" aria-hidden="true" />
+          Loading gallery...
         </div>
-      )}
+      ) : images.length === 0 ? (
+        <div className="rounded-xl border border-[var(--border)]/60 bg-[var(--secondary)]/30 px-3 py-6 text-center text-xs text-[var(--muted-foreground)]">
+          No gallery images yet.
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          {images.map((img) => {
+            const hasPrompt = Boolean(img.prompt?.trim());
+            const isRegeneratingThis = regenerateMutation.isPending && regenerateMutation.variables?.id === img.id;
 
-      {/* Image grid */}
-      {images && images.length > 0 && (
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-2">
-          {images.map((img) => (
-            <div
-              key={img.id}
-              className="group relative overflow-hidden rounded-lg bg-[var(--secondary)] ring-1 ring-transparent transition-all focus-within:ring-2 focus-within:ring-[var(--primary)]/40 hover:ring-[var(--primary)]/40 hover:shadow-lg"
-            >
-              <button
-                type="button"
-                onClick={() => setLightbox(img)}
-                aria-label={img.prompt || "View gallery image"}
-                className="w-full focus:outline-none"
+            return (
+              <div
+                key={img.id}
+                className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--secondary)]/40"
               >
-                <img
-                  src={img.url}
-                  alt={img.prompt || "Gallery image"}
-                  loading="lazy"
-                  decoding="async"
-                  className="aspect-square w-full object-cover transition-transform group-hover:scale-105"
-                />
-              </button>
-              {/* Overlay */}
-              <div className="pointer-events-none absolute inset-0 flex items-end bg-gradient-to-t from-black/60 via-transparent to-transparent opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                <div className="pointer-events-auto flex w-full items-center justify-between p-2">
-                  <div className="flex gap-1">
-                    <button
-                      type="button"
-                      onClick={() => pinImage(img)}
-                      aria-label="Pin image to chat"
-                      className="rounded-md bg-white/20 p-1.5 text-white transition-colors hover:bg-white/30"
-                      title="Pin to chat"
-                    >
-                      <Pin size="0.75rem" />
-                    </button>
-                    {img.prompt?.trim() && (
-                      <button
-                        type="button"
-                        onClick={() => handleRegenerate(img)}
-                        disabled={regenerate.isPending}
-                        aria-label="Regenerate image from prompt"
-                        aria-busy={regeneratingImageId === img.id}
-                        className="rounded-md bg-white/20 p-1.5 text-white transition-colors hover:bg-white/30 disabled:cursor-wait disabled:opacity-60"
-                        title="Regenerate from prompt"
-                      >
-                        {regeneratingImageId === img.id ? (
-                          <Loader2 size="0.75rem" className="animate-spin" />
-                        ) : (
-                          <RotateCcw size="0.75rem" />
-                        )}
-                      </button>
-                    )}
-                  </div>
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(img)}
+                  aria-label="Open gallery image"
+                  className="h-full w-full focus:outline-none focus:ring-2 focus:ring-[var(--primary)]"
+                >
+                  <img
+                    src={img.url}
+                    alt={img.prompt?.trim() || "Gallery image"}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                  />
+                </button>
+
+                <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-end gap-1 bg-gradient-to-b from-black/70 to-transparent p-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 max-md:opacity-100">
                   <button
                     type="button"
-                    onClick={() => setConfirmDeleteId(img.id)}
-                    aria-label="Delete gallery image"
-                    className="rounded-md bg-red-500/40 p-1.5 text-white transition-colors hover:bg-red-500/60"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      pinImage(img);
+                      toast.success("Pinned image.");
+                    }}
+                    aria-label="Pin image"
+                    title="Pin image"
+                    className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-md bg-black/60 text-white/90 transition-colors hover:bg-black/80"
                   >
-                    <Trash2 size="0.75rem" />
+                    <Pin size="0.8125rem" aria-hidden="true" />
+                  </button>
+                  {hasPrompt && (
+                    <button
+                      type="button"
+                      disabled={regenerateMutation.isPending}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleRegenerate(img);
+                      }}
+                      aria-label="Regenerate image"
+                      title="Regenerate image"
+                      className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-md bg-black/60 text-white/90 transition-colors hover:bg-black/80 disabled:opacity-40"
+                    >
+                      {isRegeneratingThis ? (
+                        <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw size="0.8125rem" aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setConfirmDeleteImage(img);
+                    }}
+                    aria-label="Delete image"
+                    title="Delete image"
+                    className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-md bg-black/60 text-red-300 transition-colors hover:bg-red-600/80 hover:text-white"
+                  >
+                    <Trash2 size="0.8125rem" aria-hidden="true" />
                   </button>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
-      {/* Delete confirmation */}
-      {confirmDeleteId && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]">
-          <div className="mx-4 rounded-xl bg-[var(--background)] p-5 shadow-2xl ring-1 ring-[var(--border)]">
-            <p className="mb-4 text-sm font-medium">Delete this image?</p>
-            <div className="flex gap-2">
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Gallery image viewer"
+          className="fixed inset-0 z-[100] flex flex-col items-center justify-center gap-3 bg-black/85 p-4 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div
+            className="flex max-h-[90vh] w-[min(92vw,64rem)] flex-col items-center gap-3"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex w-full items-center justify-end gap-2">
               <button
-                onClick={() => setConfirmDeleteId(null)}
-                className="flex-1 rounded-lg bg-[var(--secondary)] px-4 py-2 text-xs transition-colors hover:bg-[var(--accent)]"
+                type="button"
+                onClick={() => {
+                  pinImage(lightboxImage);
+                  toast.success("Pinned image.");
+                }}
+                aria-label="Pin image"
+                title="Pin image"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-black/80"
               >
-                Cancel
+                <Pin size="0.8125rem" aria-hidden="true" />
+                <span>Pin</span>
               </button>
-              <button
-                onClick={() => handleDelete(confirmDeleteId)}
-                className="flex-1 rounded-lg bg-red-500/20 px-4 py-2 text-xs text-red-400 transition-colors hover:bg-red-500/30"
+              {lightboxImage.prompt?.trim() && (
+                <button
+                  type="button"
+                  disabled={regenerateMutation.isPending}
+                  onClick={() => handleRegenerate(lightboxImage)}
+                  aria-label="Regenerate image"
+                  title="Regenerate image"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-black/80 disabled:opacity-40"
+                >
+                  {regenerateMutation.isPending ? (
+                    <Loader2 size="0.8125rem" className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw size="0.8125rem" aria-hidden="true" />
+                  )}
+                  <span>Regenerate</span>
+                </button>
+              )}
+              <a
+                href={lightboxImage.url}
+                download={lightboxImage.filename || `gallery-${lightboxImage.id}.png`}
+                aria-label="Download image"
+                title="Download image"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-black/80"
               >
-                Delete
+                <Download size="0.8125rem" aria-hidden="true" />
+                <span>Download</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                aria-label="Close image viewer"
+                title="Close"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-white transition-colors hover:bg-black/80"
+              >
+                <X size="1rem" aria-hidden="true" />
               </button>
             </div>
+
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.prompt?.trim() || "Gallery image"}
+              className="max-h-[68vh] max-w-full rounded-xl object-contain shadow-2xl"
+            />
+
+            <ImagePromptPanel
+              prompt={lightboxImage.prompt}
+              meta={formatImageMeta(lightboxImage)}
+              className="w-full max-w-2xl"
+            />
           </div>
         </div>
       )}
 
-      {/* Lightbox */}
-      {lightbox && (
+      {confirmDeleteImage && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 max-md:pt-[env(safe-area-inset-top)]"
-          onClick={() => setLightbox(null)}
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Delete image"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm max-md:pt-[env(safe-area-inset-top)]"
+          onClick={() => {
+            if (!deleteMutation.isPending) setConfirmDeleteImage(null);
+          }}
         >
           <div
-            className="flex max-h-[90vh] w-[min(90vw,64rem)] max-w-[90vw] flex-col items-center gap-2"
-            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs space-y-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--card-foreground)] shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
           >
-            <div className="relative flex min-h-0 max-w-full justify-center">
-              <img
-                src={lightbox.url}
-                alt={lightbox.prompt || "Gallery image"}
-                decoding="async"
-                className={
-                  lightboxPrompt || lightboxMeta
-                    ? "max-h-[calc(90vh-10rem)] max-w-full rounded-lg object-contain shadow-2xl"
-                    : "max-h-[85vh] max-w-full rounded-lg object-contain shadow-2xl"
-                }
-              />
-              {/* Controls */}
-              <div className="absolute right-2 top-2 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    pinImage(lightbox);
-                    setLightbox(null);
-                  }}
-                  aria-label="Pin image to chat"
-                  className="rounded-lg bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
-                  title="Pin to chat"
-                >
-                  <Minimize2 size="0.875rem" />
-                </button>
-                {lightboxPrompt && (
-                  <button
-                    type="button"
-                    onClick={() => handleRegenerate(lightbox)}
-                    disabled={regenerate.isPending}
-                    aria-label="Regenerate image from prompt"
-                    aria-busy={regeneratingImageId === lightbox.id}
-                    className="rounded-lg bg-black/60 p-2 text-white transition-colors hover:bg-black/80 disabled:cursor-wait disabled:opacity-60"
-                    title="Regenerate from prompt"
-                  >
-                    {regeneratingImageId === lightbox.id ? (
-                      <Loader2 size="0.875rem" className="animate-spin" />
-                    ) : (
-                      <RotateCcw size="0.875rem" />
-                    )}
-                  </button>
-                )}
-                <a
-                  href={lightbox.url}
-                  download
-                  aria-label="Download image"
-                  className="rounded-lg bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
-                >
-                  <Download size="0.875rem" />
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setLightbox(null)}
-                  aria-label="Close image"
-                  className="rounded-lg bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
-                >
-                  <X size="0.875rem" />
-                </button>
-              </div>
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-[var(--foreground)]">Delete image?</h3>
+              <p className="text-xs text-[var(--muted-foreground)]">
+                This permanently removes the image from this chat&apos;s gallery.
+              </p>
             </div>
-            {lightboxPrompt && (
+            <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => handleRegenerate(lightbox)}
-                disabled={regenerate.isPending}
-                aria-busy={regeneratingImageId === lightbox.id}
-                className="flex min-h-9 items-center justify-center gap-2 rounded-lg bg-white/10 px-3 text-xs font-medium text-white transition-colors hover:bg-white/15 disabled:cursor-wait disabled:opacity-60"
+                disabled={deleteMutation.isPending}
+                onClick={() => setConfirmDeleteImage(null)}
+                className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
               >
-                {regeneratingImageId === lightbox.id ? (
-                  <Loader2 size="0.875rem" className="animate-spin" />
-                ) : (
-                  <RotateCcw size="0.875rem" />
-                )}
-                <span>{regeneratingImageId === lightbox.id ? "Regenerating..." : "Regenerate from prompt"}</span>
+                Cancel
               </button>
-            )}
-            <ImagePromptPanel prompt={lightboxPrompt} meta={lightboxMeta} className="w-full max-w-3xl" />
+              <button
+                type="button"
+                disabled={deleteMutation.isPending}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500 disabled:opacity-50"
+              >
+                {deleteMutation.isPending && <Loader2 size="0.75rem" className="animate-spin" aria-hidden="true" />}
+                <span>Delete</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

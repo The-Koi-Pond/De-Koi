@@ -9,103 +9,108 @@ export interface CharacterLookupDisplayRow {
   display: CharacterDisplayInfo;
 }
 
-export function normalizeStringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : [];
-}
-
-export function normalizeMaybeJsonStringArray(value: unknown): string[] {
-  if (Array.isArray(value)) return normalizeStringArray(value);
-  if (typeof value !== "string") return [];
-  const trimmed = value.trim();
-  if (!trimmed) return [];
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (typeof parsed === "string") {
-      const parsedTrimmed = parsed.trim();
-      return parsedTrimmed ? [parsedTrimmed] : [];
-    }
-    return normalizeStringArray(parsed);
-  } catch {
-    return [trimmed];
-  }
-}
-
-export function normalizeLookupText(value: string | null | undefined) {
-  return (value ?? "").trim().toLowerCase();
-}
-
-const ALIAS_LOOKUP_KIND_ORDER: readonly CharacterLookupAliasKind[] = [
+const ALIAS_TIER_ORDER: readonly CharacterLookupAliasKind[] = [
   "fullTitle",
   "explicitAlias",
   "parenthetical",
   "titleLead",
 ];
 
-interface LookupCandidate {
-  characterId: string;
-  key: string;
+export function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
 }
 
-function addUniqueLookupTier(candidates: readonly LookupCandidate[], idByLookupText: Map<string, string>) {
-  const idsByKey = new Map<string, Set<string>>();
-  const firstIdByKey = new Map<string, string>();
-
-  for (const candidate of candidates) {
-    if (!candidate.key || idByLookupText.has(candidate.key)) continue;
-
-    firstIdByKey.set(candidate.key, firstIdByKey.get(candidate.key) ?? candidate.characterId);
-
-    const ids = idsByKey.get(candidate.key) ?? new Set<string>();
-    ids.add(candidate.characterId);
-    idsByKey.set(candidate.key, ids);
+export function normalizeMaybeJsonStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return normalizeStringArray(value);
+  }
+  if (typeof value !== "string") {
+    return [];
   }
 
-  for (const [key, ids] of idsByKey) {
-    if (ids.size !== 1 || idByLookupText.has(key)) continue;
+  const trimmed = value.trim();
+  if (!trimmed) return [];
 
-    const characterId = firstIdByKey.get(key);
-    if (characterId) idByLookupText.set(key, characterId);
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return normalizeStringArray(parsed);
+    }
+    if (typeof parsed === "string") {
+      const normalized = parsed.trim();
+      return normalized ? [normalized] : [];
+    }
+    return [];
+  } catch {
+    return [trimmed];
   }
 }
 
-export function addExactNameLookups(
-  candidates: readonly CharacterLookupDisplayRow[],
-  idByLookupText: Map<string, string>,
-) {
-  addUniqueLookupTier(
-    candidates.map(({ character, display }) => ({
-      characterId: character.id,
-      key: normalizeLookupText(display.name),
-    })),
-    idByLookupText,
-  );
+export function normalizeLookupText(value: string | null | undefined): string {
+  return (value ?? "").trim().toLowerCase();
 }
 
-export function addAliasLookups(candidates: readonly CharacterLookupDisplayRow[], idByLookupText: Map<string, string>) {
-  const aliasCandidatesByKind = new Map<CharacterLookupAliasKind, LookupCandidate[]>();
+function registerUnambiguousEntries(candidatesByKey: Map<string, Set<string>>, target: Map<string, string>): void {
+  for (const [key, characterIds] of candidatesByKey) {
+    if (!key || target.has(key) || characterIds.size !== 1) continue;
+    const onlyId = characterIds.values().next().value;
+    if (onlyId) {
+      target.set(key, onlyId);
+    }
+  }
+}
 
-  for (const kind of ALIAS_LOOKUP_KIND_ORDER) aliasCandidatesByKind.set(kind, []);
+export function addExactNameLookups(rows: readonly CharacterLookupDisplayRow[], target: Map<string, string>): void {
+  const byKey = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const key = normalizeLookupText(row.display.name);
+    if (!key || target.has(key)) continue;
+    let ids = byKey.get(key);
+    if (!ids) {
+      ids = new Set<string>();
+      byKey.set(key, ids);
+    }
+    ids.add(row.character.id);
+  }
+  registerUnambiguousEntries(byKey, target);
+}
 
-  for (const { character, display } of candidates) {
-    const nameKey = normalizeLookupText(display.name);
+export function addAliasLookups(rows: readonly CharacterLookupDisplayRow[], target: Map<string, string>): void {
+  const byTier = new Map<CharacterLookupAliasKind, Map<string, Set<string>>>();
+  for (const tier of ALIAS_TIER_ORDER) {
+    byTier.set(tier, new Map<string, Set<string>>());
+  }
 
-    for (const alias of getCharacterLookupAliasCandidates(display)) {
-      const aliasKey = normalizeLookupText(alias.text);
-      if (!aliasKey || aliasKey === nameKey) continue;
-
-      const tier = aliasCandidatesByKind.get(alias.kind);
-      if (tier) {
-        tier.push({
-          characterId: character.id,
-          key: aliasKey,
-        });
+  for (const row of rows) {
+    const candidates = getCharacterLookupAliasCandidates(row.display);
+    for (const candidate of candidates) {
+      const key = normalizeLookupText(candidate.text);
+      if (!key) continue;
+      const tierMap = byTier.get(candidate.kind);
+      if (!tierMap) continue;
+      let ids = tierMap.get(key);
+      if (!ids) {
+        ids = new Set<string>();
+        tierMap.set(key, ids);
       }
+      ids.add(row.character.id);
     }
   }
 
-  for (const kind of ALIAS_LOOKUP_KIND_ORDER) {
-    addUniqueLookupTier(aliasCandidatesByKind.get(kind) ?? [], idByLookupText);
+  for (const tier of ALIAS_TIER_ORDER) {
+    const tierMap = byTier.get(tier);
+    if (tierMap) {
+      registerUnambiguousEntries(tierMap, target);
+    }
   }
 }

@@ -1,5 +1,6 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState, type ChangeEvent, type FocusEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
+
 import { cn } from "../../../../../shared/lib/utils";
 
 interface SwipeJumpControlProps {
@@ -10,7 +11,7 @@ interface SwipeJumpControlProps {
   className?: string;
   buttonClassName?: string;
   inputClassName?: string;
-  iconSize?: string;
+  iconSize?: string | number;
 }
 
 export function SwipeJumpControl({
@@ -23,96 +24,117 @@ export function SwipeJumpControl({
   inputClassName,
   iconSize = "0.75rem",
 }: SwipeJumpControlProps) {
-  const inputId = useId();
-  const [inputValue, setInputValue] = useState(() => String(activeSwipeIndex + 1));
+  const [draft, setDraft] = useState(() => String(activeSwipeIndex + 1));
 
   useEffect(() => {
-    setInputValue(String(activeSwipeIndex + 1));
-  }, [activeSwipeIndex]);
+    setDraft(String(activeSwipeIndex + 1));
+  }, [activeSwipeIndex, swipeCount]);
 
   if (swipeCount <= 1) return null;
 
-  const setActiveIndex = (index: number) => {
-    const nextIndex = Math.min(Math.max(index, 0), swipeCount - 1);
-    setInputValue(String(nextIndex + 1));
-    if (nextIndex !== activeSwipeIndex) {
-      onSetActiveSwipe(nextIndex);
+  const isFirst = activeSwipeIndex <= 0;
+  const isLast = activeSwipeIndex >= swipeCount - 1;
+  const canCreateNext = isLast && Boolean(onCreateNextSwipe);
+  const nextDisabled = isLast && !onCreateNextSwipe;
+
+  const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const raw = event.target.value;
+    setDraft(raw);
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return;
+    const parsed = Number.parseInt(trimmed, 10);
+    if (parsed >= 1 && parsed <= swipeCount && parsed - 1 !== activeSwipeIndex) {
+      onSetActiveSwipe(parsed - 1);
     }
   };
-  const setSwipeByDisplayIndex = (displayIndex: number) => {
-    if (!Number.isFinite(displayIndex)) return;
-    setActiveIndex(displayIndex - 1);
+
+  const handleBlur = () => {
+    setDraft(String(activeSwipeIndex + 1));
   };
-  const parseDisplayIndex = (value: string) => (/^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN);
-  const handleInputChange = (value: string) => {
-    setInputValue(value);
-    const displayIndex = parseDisplayIndex(value);
-    if (Number.isNaN(displayIndex) || displayIndex < 1 || displayIndex > swipeCount) return;
-    setSwipeByDisplayIndex(displayIndex);
+
+  const handleFocus = (event: FocusEvent<HTMLInputElement>) => {
+    event.currentTarget.select();
   };
-  const isLastSwipe = activeSwipeIndex >= swipeCount - 1;
-  const canCreateNextSwipe = Boolean(onCreateNextSwipe);
+
+  const handleInputClick = (event: MouseEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+  };
+
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      event.currentTarget.blur();
+    } else if (event.key === "Escape") {
+      setDraft(String(activeSwipeIndex + 1));
+      event.currentTarget.blur();
+    }
+  };
+
+  const handlePrev = (event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (!isFirst) onSetActiveSwipe(activeSwipeIndex - 1);
+  };
+
+  const handleNext = (event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (!isLast) {
+      onSetActiveSwipe(activeSwipeIndex + 1);
+    } else if (onCreateNextSwipe) {
+      onCreateNextSwipe();
+    }
+  };
 
   return (
-    <div className={cn("mari-message-swipes flex items-center gap-1.5", className)}>
+    <div className={cn("inline-flex items-center gap-1 select-none", className)}>
       <button
         type="button"
-        className={buttonClassName}
-        onClick={(event) => {
-          event.stopPropagation();
-          setActiveIndex(activeSwipeIndex - 1);
-        }}
-        disabled={activeSwipeIndex <= 0}
+        disabled={isFirst}
+        onClick={handlePrev}
         aria-label="Previous swipe"
         title="Previous swipe"
-      >
-        <ChevronLeft size={iconSize} />
-      </button>
-      <label className="sr-only" htmlFor={inputId}>
-        Jump to swipe
-      </label>
-      <input
-        id={inputId}
-        type="text"
-        min={1}
-        max={swipeCount}
-        inputMode="numeric"
-        pattern="[0-9]*"
-        value={inputValue}
-        onChange={(event) => handleInputChange(event.target.value)}
-        onBlur={() => setSwipeByDisplayIndex(parseDisplayIndex(inputValue) || activeSwipeIndex + 1)}
-        onClick={(event) => event.stopPropagation()}
-        onFocus={(event) => event.currentTarget.select()}
-        onKeyDown={(event) => event.stopPropagation()}
         className={cn(
-          "h-[1.625rem] w-[3.25rem] rounded border border-[var(--border)] bg-[var(--background)]/70 px-1 text-center text-[0.75rem] tabular-nums outline-none transition-colors focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)]/40",
-          inputClassName,
+          "inline-flex items-center justify-center rounded p-0.5 transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-30",
+          buttonClassName,
         )}
-        aria-label={`Jump to swipe, 1 through ${swipeCount}`}
-        title={`Jump to swipe 1-${swipeCount}`}
-      />
-      <span className="tabular-nums" aria-hidden="true">
-        /{swipeCount}
-      </span>
+      >
+        <ChevronLeft size={iconSize} aria-hidden="true" />
+      </button>
+
+      <div className="inline-flex items-center gap-0.5">
+        <input
+          type="text"
+          inputMode="numeric"
+          value={draft}
+          onChange={handleInputChange}
+          onBlur={handleBlur}
+          onFocus={handleFocus}
+          onClick={handleInputClick}
+          onKeyDown={handleInputKeyDown}
+          aria-label="Jump to swipe"
+          className={cn(
+            "h-6 w-10 rounded border border-[var(--border)] bg-[var(--secondary)]/60 px-1 text-center text-[0.6875rem] tabular-nums text-[var(--foreground)] outline-none focus:border-[var(--primary)]",
+            inputClassName,
+          )}
+        />
+        <span className="text-[0.6875rem] tabular-nums opacity-75">/{swipeCount}</span>
+      </div>
+
       <span className="sr-only" aria-live="polite">
         Swipe {activeSwipeIndex + 1} of {swipeCount}
       </span>
+
       <button
         type="button"
-        className={buttonClassName}
-        onClick={(event) => {
-          event.stopPropagation();
-          if (isLastSwipe) {
-            onCreateNextSwipe?.();
-            return;
-          }
-          setActiveIndex(activeSwipeIndex + 1);
-        }}
-        disabled={isLastSwipe && !canCreateNextSwipe}
-        aria-label={isLastSwipe && canCreateNextSwipe ? "Generate next swipe" : "Next swipe"}
-        title={isLastSwipe && canCreateNextSwipe ? "Generate next swipe" : "Next swipe"}
+        disabled={nextDisabled}
+        onClick={handleNext}
+        aria-label={canCreateNext ? "Generate next swipe" : "Next swipe"}
+        title={canCreateNext ? "Generate next swipe" : "Next swipe"}
+        className={cn(
+          "inline-flex items-center justify-center rounded p-0.5 transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-30",
+          buttonClassName,
+        )}
       >
-        <ChevronRight size={iconSize} />
+        <ChevronRight size={iconSize} aria-hidden="true" />
       </button>
     </div>
   );

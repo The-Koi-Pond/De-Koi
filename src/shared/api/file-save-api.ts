@@ -1,265 +1,241 @@
 import { triggerDownload, type DownloadPayload } from "./download-payload";
+import { bytesToBase64 } from "./file-payload";
 import { hasEmbeddedTauriIpc, invokeTauri } from "./tauri-client";
-import { errorMessage } from "../../engine/shared/error-text";
-
-type BrowserSaveFilePicker = (options?: {
-  suggestedName?: string;
-  types?: Array<{
-    description?: string;
-    accept: Record<string, string[]>;
-  }>;
-}) => Promise<{
-  createWritable: () => Promise<{
-    write: (data: Blob | string) => Promise<void>;
-    close: () => Promise<void>;
-  }>;
-}>;
-
-type BrowserWindowWithSavePicker = Window & {
-  showSaveFilePicker?: BrowserSaveFilePicker;
-};
-
-const NATIVE_SAVE_CHUNK_BYTES = 1024 * 1024;
 
 export type SaveFileResult = "saved" | "downloaded" | "cancelled";
 export type SaveTextFileResult = SaveFileResult;
 
-type SaveFileFilter = { name: string; extensions: string[]; mimeType?: string };
+interface SaveFileFilter {
+  name: string;
+  extensions: string[];
+  mimeType?: string;
+}
 
-export type SaveFileOptions = {
+export interface SaveFileOptions {
   filename: string;
   blob: Blob;
   title?: string;
   filters?: SaveFileFilter[];
-};
+}
 
-export type SaveTextFileOptions = {
+export interface SaveTextFileOptions {
   filename: string;
   content: string;
   title?: string;
   mimeType?: string;
   filters?: SaveFileFilter[];
-};
+}
 
-export type SaveDownloadPayloadOptions = {
+export interface SaveDownloadPayloadOptions {
   title?: string;
   filters?: SaveFileFilter[];
+}
+
+interface BrowserFileSystemWritableFileStream {
+  write(data: Blob): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface BrowserFileSystemFileHandle {
+  createWritable(): Promise<BrowserFileSystemWritableFileStream>;
+}
+
+interface BrowserSavePickerOptions {
+  suggestedName?: string;
+  types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+}
+
+type BrowserWindowWithSavePicker = Window & {
+  showSaveFilePicker?: (options?: BrowserSavePickerOptions) => Promise<BrowserFileSystemFileHandle>;
 };
 
-function browserExtensions(extensions: string[]): string[] {
-  return extensions.map((extension) => (extension.startsWith(".") ? extension : `.${extension}`));
+const NATIVE_SAVE_CHUNK_BYTES = 1024 * 1024;
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return String(error ?? "Unknown error");
 }
 
-function browserAcceptMimeType(type: string): string {
-  return type.split(";")[0]?.trim() || "application/octet-stream";
-}
-
-function browserFilePickerTypes(filters: SaveFileFilter[], defaultMimeType: string) {
-  return filters.map((filter) => ({
-    description: filter.name,
-    accept: { [browserAcceptMimeType(filter.mimeType ?? defaultMimeType)]: browserExtensions(filter.extensions) },
-  }));
-}
-
-function extensionFromFilename(filename: string): string {
-  const match = /\.([^.\\/]+)$/.exec(filename.trim());
-  return match?.[1] || "bin";
-}
-
-function defaultFilters(filename: string): SaveFileFilter[] {
-  return [{ name: "File", extensions: [extensionFromFilename(filename)] }];
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    const chunk = bytes.subarray(offset, offset + chunkSize);
-    binary += String.fromCharCode(...chunk);
+function generateSaveSessionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
   }
-  return btoa(binary);
+  return `save-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function nativeSaveSessionId(): string {
-  return `save-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+function normalizeExtensions(extensions: string[]): string[] {
+  return extensions.map((ext) => ext.trim().replace(/^\.+/, "")).filter((ext) => ext.length > 0);
 }
 
-type NativeSaveSession = {
-  saveToken: string;
-  sessionId: string;
-  tempMayExist: boolean;
-  committed: boolean;
-};
-
-type NativeSavePickResponse = {
-  cancelled?: unknown;
-  saveToken?: unknown;
-};
-
-async function writeNativeSaveChunk(
-  session: NativeSaveSession,
-  base64: string,
-  append: boolean,
-  complete: boolean,
-): Promise<void> {
-  session.tempMayExist = true;
-  await invokeTauri("local_file_save", {
-    saveToken: session.saveToken,
-    base64,
-    sessionId: session.sessionId,
-    append,
-    complete,
-  });
-  if (complete) session.committed = true;
+function inferNativeFilters(
+  filename: string,
+  filters?: SaveFileFilter[],
+): Array<{ name: string; extensions: string[] }> | undefined {
+  if (filters && filters.length > 0) {
+    const normalized = filters
+      .map((filter) => ({
+        name: filter.name,
+        extensions: normalizeExtensions(filter.extensions),
+      }))
+      .filter((filter) => filter.extensions.length > 0);
+    return normalized.length > 0 ? normalized : undefined;
+  }
+  const dotIndex = filename.lastIndexOf(".");
+  if (dotIndex > 0 && dotIndex < filename.length - 1) {
+    const ext = filename.slice(dotIndex + 1).trim();
+    if (ext) return [{ name: "File", extensions: [ext] }];
+  }
+  return undefined;
 }
 
-async function failNativeSave(session: NativeSaveSession, error: unknown): Promise<never> {
-  if (!session.tempMayExist || session.committed) throw error;
-
-  try {
-    await invokeTauri("local_file_save_cleanup", {
-      saveToken: session.saveToken,
-      sessionId: session.sessionId,
+function buildBrowserPickerTypes(
+  filters: SaveFileFilter[] | undefined,
+  fallbackMimeType: string,
+): Array<{ description?: string; accept: Record<string, string[]> }> | undefined {
+  if (!filters || filters.length === 0) return undefined;
+  const types: Array<{ description?: string; accept: Record<string, string[]> }> = [];
+  for (const filter of filters) {
+    const extensions = normalizeExtensions(filter.extensions).map((ext) => `.${ext}`);
+    if (extensions.length === 0) continue;
+    const mime = filter.mimeType?.trim() || fallbackMimeType || "application/octet-stream";
+    types.push({
+      description: filter.name,
+      accept: { [mime]: extensions },
     });
-  } catch (cleanupError) {
-    throw new AggregateError(
-      [error, cleanupError],
-      `Failed to save file: ${errorMessage(error)}; cleanup also failed: ${errorMessage(cleanupError)}`,
-    );
   }
-  throw error;
-}
-
-async function saveBlobToNativeToken(saveToken: string, blob: Blob): Promise<void> {
-  const session: NativeSaveSession = {
-    saveToken,
-    sessionId: nativeSaveSessionId(),
-    tempMayExist: false,
-    committed: false,
-  };
-  try {
-    if (blob.size === 0) {
-      await writeNativeSaveChunk(session, "", false, true);
-      return;
-    }
-
-    for (let offset = 0; offset < blob.size; offset += NATIVE_SAVE_CHUNK_BYTES) {
-      const chunk = blob.slice(offset, offset + NATIVE_SAVE_CHUNK_BYTES);
-      const bytes = new Uint8Array(await chunk.arrayBuffer());
-      await writeNativeSaveChunk(session, bytesToBase64(bytes), offset > 0, offset + chunk.size >= blob.size);
-    }
-  } catch (error) {
-    await failNativeSave(session, error);
-  }
-}
-
-function canUseEmbeddedNativeFileSave(): boolean {
-  return hasEmbeddedTauriIpc();
+  return types.length > 0 ? types : undefined;
 }
 
 export function canUseEmbeddedNativeTextFileSave(): boolean {
-  return canUseEmbeddedNativeFileSave();
+  return hasEmbeddedTauriIpc();
 }
 
-async function saveFileWithEmbeddedNativeDialog({
-  filename,
-  blob,
-  title = "Save file",
-  filters = defaultFilters(filename),
-}: SaveFileOptions): Promise<SaveFileResult> {
-  if (!canUseEmbeddedNativeFileSave()) {
-    throw new Error("Native file save is only available in the embedded Tauri shell.");
-  }
+export async function saveFileToUserSelectedLocation(options: SaveFileOptions): Promise<SaveFileResult> {
+  if (canUseEmbeddedNativeTextFileSave()) {
+    const nativeFilters = inferNativeFilters(options.filename, options.filters);
+    const picked = await invokeTauri<{ cancelled?: boolean; saveToken?: string; filename?: string }>(
+      "local_file_save_pick",
+      {
+        title: options.title ?? "Save file",
+        defaultPath: options.filename,
+        ...(nativeFilters ? { filters: nativeFilters } : {}),
+      },
+    );
+    if (picked?.cancelled || !picked?.saveToken) {
+      return "cancelled";
+    }
 
-  const picked = await invokeTauri<NativeSavePickResponse>("local_file_save_pick", {
-    title,
-    defaultPath: filename,
-    filters: filters.map(({ name, extensions }) => ({ name, extensions })),
-  });
-  if (picked?.cancelled || typeof picked?.saveToken !== "string" || !picked.saveToken) {
-    return "cancelled";
-  }
-  await saveBlobToNativeToken(picked.saveToken, blob);
-  return "saved";
-}
+    const saveToken = picked.saveToken;
+    const sessionId = generateSaveSessionId();
+    const totalBytes = options.blob.size;
 
-async function saveFileWithBrowserPickerOrDownload({
-  filename,
-  blob,
-  filters = defaultFilters(filename),
-}: SaveFileOptions): Promise<SaveFileResult> {
-  const saveFilePicker = (window as BrowserWindowWithSavePicker).showSaveFilePicker;
-  if (saveFilePicker) {
-    let fileHandle: Awaited<ReturnType<BrowserSaveFilePicker>>;
     try {
-      fileHandle = await saveFilePicker({
-        suggestedName: filename,
-        types: browserFilePickerTypes(filters, blob.type),
+      if (totalBytes === 0) {
+        await invokeTauri("local_file_save", {
+          saveToken,
+          base64: "",
+          sessionId,
+          append: false,
+          complete: true,
+        });
+      } else {
+        for (let offset = 0; offset < totalBytes; offset += NATIVE_SAVE_CHUNK_BYTES) {
+          const end = Math.min(totalBytes, offset + NATIVE_SAVE_CHUNK_BYTES);
+          const slice = options.blob.slice(offset, end);
+          const chunkBytes = new Uint8Array(await slice.arrayBuffer());
+          await invokeTauri("local_file_save", {
+            saveToken,
+            base64: bytesToBase64(chunkBytes),
+            sessionId,
+            append: offset > 0,
+            complete: end >= totalBytes,
+          });
+        }
+      }
+      return "saved";
+    } catch (writeError) {
+      try {
+        await invokeTauri("local_file_save_cleanup", { saveToken, sessionId });
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [writeError, cleanupError],
+          `Failed to save file: ${errorMessage(writeError)}; cleanup also failed: ${errorMessage(cleanupError)}`,
+        );
+      }
+      throw writeError;
+    }
+  }
+
+  const picker = typeof window !== "undefined" ? (window as BrowserWindowWithSavePicker).showSaveFilePicker : undefined;
+
+  if (typeof picker === "function") {
+    const pickerTypes = buildBrowserPickerTypes(options.filters, options.blob.type || "application/octet-stream");
+    let handle: BrowserFileSystemFileHandle;
+    try {
+      handle = await picker({
+        suggestedName: options.filename,
+        ...(pickerTypes ? { types: pickerTypes } : {}),
       });
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
+      if (error && typeof error === "object" && (error as { name?: unknown }).name === "AbortError") {
+        return "cancelled";
+      }
       throw error;
     }
 
-    const writable = await fileHandle.createWritable();
-    let writeError: unknown;
-    let closeError: unknown;
+    const writable = await handle.createWritable();
+    let writeError: unknown = null;
     try {
-      await writable.write(blob);
+      await writable.write(options.blob);
     } catch (error) {
       writeError = error;
     }
 
     try {
       await writable.close();
-    } catch (error) {
-      closeError = error;
+    } catch (closeError) {
+      if (writeError !== null) {
+        throw new AggregateError(
+          [writeError, closeError],
+          `Failed to write saved file: ${errorMessage(writeError)}; close also failed: ${errorMessage(closeError)}`,
+        );
+      }
+      throw closeError;
     }
 
-    if (writeError && closeError) {
-      throw new AggregateError(
-        [writeError, closeError],
-        `Failed to write saved file: ${errorMessage(writeError)}; close also failed: ${errorMessage(closeError)}`,
-      );
+    if (writeError !== null) {
+      throw writeError;
     }
-    if (writeError) throw writeError;
-    if (closeError) throw closeError;
     return "saved";
   }
 
-  triggerDownload({ blob, filename });
+  triggerDownload({ blob: options.blob, filename: options.filename });
   return "downloaded";
 }
 
-export async function saveFileToUserSelectedLocation(options: SaveFileOptions): Promise<SaveFileResult> {
-  if (canUseEmbeddedNativeFileSave()) {
-    return saveFileWithEmbeddedNativeDialog(options);
-  }
-
-  return saveFileWithBrowserPickerOrDownload(options);
-}
-
-export async function saveTextFileToUserSelectedLocation({
-  filename,
-  content,
-  mimeType = "text/plain;charset=utf-8",
-  ...rest
-}: SaveTextFileOptions): Promise<SaveTextFileResult> {
+export async function saveTextFileToUserSelectedLocation(options: SaveTextFileOptions): Promise<SaveTextFileResult> {
+  const mimeType = options.mimeType ?? "text/plain;charset=utf-8";
+  const blob = new Blob([options.content], { type: mimeType });
+  const filters = options.filters?.map((filter) => ({
+    ...filter,
+    mimeType: filter.mimeType ?? options.mimeType,
+  }));
   return saveFileToUserSelectedLocation({
-    ...rest,
-    filename,
-    blob: new Blob([content], { type: mimeType }),
+    filename: options.filename,
+    blob,
+    title: options.title,
+    filters,
   });
 }
 
 export async function saveDownloadPayloadToUserSelectedLocation(
   payload: DownloadPayload,
-  options: SaveDownloadPayloadOptions = {},
+  options?: SaveDownloadPayloadOptions,
 ): Promise<SaveFileResult> {
   return saveFileToUserSelectedLocation({
     filename: payload.filename,
     blob: payload.blob,
-    title: options.title,
-    filters: options.filters,
+    title: options?.title,
+    filters: options?.filters,
   });
 }

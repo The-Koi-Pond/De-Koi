@@ -1,197 +1,218 @@
-import { Component, Suspense, lazy, type ComponentProps, type ErrorInfo, type ReactNode } from "react";
-import type { SpriteSide } from "../../../../../engine/contracts/types/chat";
-import { ChevronUp, ChevronDown, Trash2 } from "lucide-react";
-import { PinnedImageOverlay } from "../../../../runtime/visuals/index";
+import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from "react";
+import { AlertTriangle, Trash2, X } from "lucide-react";
+
+import type { Chat, SpriteSide } from "../../../../../engine/contracts/types/chat";
+import { useEscapeOverlay } from "../../../../../shared/hooks/use-escape-overlay";
 import { recordClientDiagnostic } from "../../../../../shared/lib/client-diagnostics";
+import { PinnedImageOverlay } from "../../../../runtime/visuals/index";
+import type { SaveMomentSource, SaveMomentSummaryDraft } from "../lib/save-moment";
 import type { PeekPromptData } from "../types";
-import type { SaveMomentSource } from "../lib/save-moment";
-import type { SaveMomentSummaryDraft } from "../lib/save-moment";
-import { PeekPromptModal } from "./peek-prompt";
 import { ChatSetupResumeCard } from "./ChatSetupResumeCard";
+import { PeekPromptModal } from "./peek-prompt/PeekPromptModal";
 
-const ChatSettingsDrawer = lazy(async () => {
-  const module = await import("./chat-settings");
-  return { default: module.ChatSettingsDrawer };
-});
+const ChatSettingsDrawer = lazy(() =>
+  import("./chat-settings").then((module) => ({ default: module.ChatSettingsDrawer })),
+);
 
-const SummariesEditorModal = lazy(async () => {
-  const module = await import("./summaries-editor");
-  return { default: module.SummariesEditorModal };
-});
+const SummariesEditorModal = lazy(() =>
+  import("./summaries-editor/SummariesEditorModal").then((module) => ({ default: module.SummariesEditorModal })),
+);
 
-const ChatFilesDrawer = lazy(async () => {
-  const module = await import("./ChatFilesDrawer");
-  return { default: module.ChatFilesDrawer };
-});
+const ChatFilesDrawer = lazy(() => import("./ChatFilesDrawer").then((module) => ({ default: module.ChatFilesDrawer })));
 
-const ChatGalleryDrawer = lazy(async () => {
-  const module = await import("./ChatGalleryDrawer");
-  return { default: module.ChatGalleryDrawer };
-});
+const ChatGalleryDrawer = lazy(() =>
+  import("./ChatGalleryDrawer").then((module) => ({ default: module.ChatGalleryDrawer })),
+);
 
-const ChatSetupWizard = lazy(async () => {
-  const module = await import("./ChatSetupWizard");
-  return { default: module.ChatSetupWizard };
-});
+const ChatSetupWizard = lazy(() => import("./ChatSetupWizard").then((module) => ({ default: module.ChatSetupWizard })));
 
-type ChatData = ComponentProps<typeof ChatSettingsDrawer>["chat"];
-
-type LazyOverlayBoundaryProps = {
-  label: string;
+interface LazyOverlayLoadErrorProps {
+  overlayName: string;
   onClose: () => void;
-  children: ReactNode;
-};
-
-type LazyOverlayBoundaryState = {
-  error: unknown;
-};
-
-function describeOverlayLoadError(error: unknown) {
-  if (error instanceof Error) {
-    return {
-      name: error.name || "Error",
-      message: error.message || "Failed to load overlay",
-      stack: error.stack ?? "",
-    };
-  }
-
-  return {
-    name: "Error",
-    message: typeof error === "string" ? error : "Failed to load overlay",
-    stack: "",
-  };
 }
 
-function LazyOverlayLoadError({ label, onClose }: { label: string; onClose: () => void }) {
-  const reloadApp = () => window.location.reload();
+function LazyOverlayLoadError({ overlayName, onClose }: LazyOverlayLoadErrorProps) {
+  useEscapeOverlay(() => {
+    onClose();
+    return true;
+  }, true);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" role="presentation">
-      <section
-        aria-label={`${label} load error`}
-        aria-modal="true"
-        role="alertdialog"
-        className="mx-4 w-full max-w-sm rounded-lg bg-[var(--card)] p-5 shadow-2xl ring-1 ring-[var(--border)]"
+    <div
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={`Could not open ${overlayName}`}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-sm space-y-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 text-[var(--card-foreground)] shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
       >
-        <p className="mb-2 text-sm font-semibold">Could not open {label}</p>
-        <p className="mb-4 text-sm leading-6 text-[var(--muted-foreground)]">
-          Reload De-Koi to fetch the latest app files, or close this panel and keep working.
-        </p>
-        <div className="flex flex-wrap justify-end gap-2">
+        <div className="flex items-start gap-3">
+          <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
+            <AlertTriangle size="1.125rem" aria-hidden="true" />
+          </span>
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-[var(--foreground)]">Could not open {overlayName}</h3>
+            <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
+              De-Koi could not load this panel. Reloading usually fixes this after an update.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+            className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
           >
             Close
           </button>
           <button
             type="button"
-            onClick={reloadApp}
-            className="rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[var(--primary)]/90"
+            onClick={() => window.location.reload()}
+            className="rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90"
           >
             Reload De-Koi
           </button>
         </div>
-      </section>
+      </div>
     </div>
   );
 }
 
-class LazyOverlayBoundary extends Component<LazyOverlayBoundaryProps, LazyOverlayBoundaryState> {
-  state: LazyOverlayBoundaryState = {
-    error: null,
-  };
+interface LazyOverlayBoundaryProps {
+  overlayName: string;
+  resetKey: string;
+  onClose: () => void;
+  children: ReactNode;
+}
 
-  static getDerivedStateFromError(error: unknown): LazyOverlayBoundaryState {
-    return { error };
+interface LazyOverlayBoundaryState {
+  hasError: boolean;
+}
+
+class LazyOverlayBoundary extends Component<LazyOverlayBoundaryProps, LazyOverlayBoundaryState> {
+  state: LazyOverlayBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): LazyOverlayBoundaryState {
+    return { hasError: true };
   }
 
   componentDidCatch(error: unknown, errorInfo: ErrorInfo) {
-    const details = describeOverlayLoadError(error);
     recordClientDiagnostic({
       level: "error",
-      source: "lazy-overlay",
-      message: `Failed to load ${this.props.label}`,
+      source: "ChatCommonOverlays",
+      message: `Failed to load ${this.props.overlayName} overlay`,
       details: {
-        name: details.name,
-        message: details.message,
-        stack: details.stack,
-        componentStack: errorInfo.componentStack ?? "",
+        error: error instanceof Error ? error.message : String(error),
+        componentStack: errorInfo.componentStack,
       },
     });
   }
 
-  render() {
-    if (this.state.error) {
-      return <LazyOverlayLoadError label={this.props.label} onClose={this.props.onClose} />;
+  componentDidUpdate(prevProps: LazyOverlayBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
     }
+  }
 
+  render() {
+    if (this.state.hasError) {
+      return (
+        <LazyOverlayLoadError
+          overlayName={this.props.overlayName}
+          onClose={() => {
+            this.setState({ hasError: false });
+            this.props.onClose();
+          }}
+        />
+      );
+    }
     return this.props.children;
   }
 }
 
-type SharedSceneSettingsProps = {
-  spriteArrangeMode: boolean;
-  onToggleSpriteArrange: () => void;
-  onResetSpritePlacements: () => void;
-  onSpriteSideChange: (side: SpriteSide) => void;
-};
-
-type DeleteDialogProps = {
-  messageId: string | null;
+interface DeleteConfirmationDialogProps {
   canDeleteSwipe: boolean;
   activeSwipeIndex: number;
   swipeCount: number;
-  onConfirm: () => void;
   onDeleteSwipe: () => void;
+  onDeleteConfirm: () => void;
   onDeleteMore: () => void;
   onClose: () => void;
-};
+}
 
 function DeleteConfirmationDialog({
-  messageId,
   canDeleteSwipe,
   activeSwipeIndex,
   swipeCount,
-  onConfirm,
   onDeleteSwipe,
+  onDeleteConfirm,
   onDeleteMore,
   onClose,
-}: DeleteDialogProps) {
-  if (!messageId) return null;
+}: DeleteConfirmationDialogProps) {
+  useEscapeOverlay(() => {
+    onClose();
+    return true;
+  }, true);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Delete message"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
       <div
-        className="mx-4 w-full max-w-xs rounded-xl bg-[var(--card)] p-5 shadow-2xl ring-1 ring-[var(--border)]"
-        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-xs space-y-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 text-[var(--card-foreground)] shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
       >
-        <p className="mb-4 text-center text-sm font-semibold">How to proceed?</p>
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-[var(--foreground)]">Delete message</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+          >
+            <X size="0.875rem" aria-hidden="true" />
+          </button>
+        </div>
+
+        <p className="text-xs text-[var(--muted-foreground)]">Choose what you want to remove from this chat.</p>
+
         <div className="flex flex-col gap-2">
           {canDeleteSwipe && (
             <button
+              type="button"
               onClick={onDeleteSwipe}
-              className="rounded-lg bg-[var(--secondary)] px-4 py-2 text-xs font-medium transition-colors hover:bg-[var(--accent)]"
+              className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
             >
               Delete only this swipe ({activeSwipeIndex + 1}/{swipeCount})
             </button>
           )}
           <button
-            onClick={onConfirm}
-            className="rounded-lg bg-[var(--destructive)] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--destructive)]/80"
+            type="button"
+            onClick={onDeleteConfirm}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-red-500"
           >
-            Delete this message
+            <Trash2 size="0.8125rem" aria-hidden="true" />
+            <span>Delete this message</span>
           </button>
           <button
+            type="button"
             onClick={onDeleteMore}
-            className="rounded-lg bg-[var(--secondary)] px-4 py-2 text-xs font-medium transition-colors hover:bg-[var(--accent)]"
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--secondary)]/60 px-3 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
           >
             Delete more
           </button>
           <button
+            type="button"
             onClick={onClose}
-            className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
+            className="w-full rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
           >
             Cancel
           </button>
@@ -201,79 +222,88 @@ function DeleteConfirmationDialog({
   );
 }
 
-type MultiSelectBarProps = {
-  open: boolean;
+interface MultiSelectBarProps {
   selectedCount: number;
-  onDelete: () => void;
+  onBulkDelete: () => void;
   onCancel: () => void;
-  onUnselectAll: () => void;
   onSelectAllAbove: () => void;
+  onUnselectAll: () => void;
   onSelectAllBelow: () => void;
-};
+}
 
 function MultiSelectBar({
-  open,
   selectedCount,
-  onDelete,
+  onBulkDelete,
   onCancel,
-  onUnselectAll,
   onSelectAllAbove,
+  onUnselectAll,
   onSelectAllBelow,
 }: MultiSelectBarProps) {
-  if (!open) return null;
+  useEscapeOverlay(() => {
+    onCancel();
+    return true;
+  }, true);
 
   return (
-    <div className="fixed bottom-6 left-1/2 z-50 flex -translate-x-1/2 flex-col items-stretch gap-2 rounded-xl bg-[var(--card)] px-5 py-3 shadow-2xl ring-1 ring-[var(--border)]">
-      <div className="flex items-center gap-3">
-        <span className="text-xs font-medium text-[var(--muted-foreground)]">{selectedCount} selected</span>
-        <button
-          onClick={onDelete}
-          disabled={selectedCount === 0}
-          className="flex items-center gap-1.5 rounded-lg bg-[var(--destructive)] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--destructive)]/80 disabled:opacity-40"
-        >
-          <Trash2 size="0.75rem" />
-          Delete selected
-        </button>
-        <button
-          onClick={onCancel}
-          className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)]"
-        >
-          Cancel
-        </button>
+    <div
+      role="region"
+      aria-label="Multi-select messages"
+      className="fixed bottom-6 left-1/2 z-50 flex w-[min(calc(100vw-1.5rem),34rem)] -translate-x-1/2 flex-col gap-2 rounded-2xl border border-[var(--border)] bg-[var(--card)]/95 p-3 text-[var(--card-foreground)] shadow-2xl backdrop-blur-md"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-[var(--foreground)]">{selectedCount} selected</span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={selectedCount === 0}
+            onClick={onBulkDelete}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Trash2 size="0.8125rem" aria-hidden="true" />
+            <span>Delete selected</span>
+          </button>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+          >
+            Cancel
+          </button>
+        </div>
       </div>
-      <div className="flex items-center justify-center gap-2">
+
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border)]/60 pt-2">
         <button
-          onClick={onSelectAllAbove}
+          type="button"
           disabled={selectedCount === 0}
-          title="Select all messages above"
-          aria-label="Select all messages above"
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
+          onClick={onSelectAllAbove}
+          className="rounded-md border border-[var(--border)] bg-[var(--secondary)]/60 px-2 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
         >
-          <ChevronUp size="0.85rem" />
+          Select all messages above
         </button>
         <button
-          onClick={onUnselectAll}
+          type="button"
           disabled={selectedCount === 0}
-          className="rounded-lg px-3 py-1 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
+          onClick={onUnselectAll}
+          className="rounded-md border border-[var(--border)] bg-[var(--secondary)]/60 px-2 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           Unselect all
         </button>
         <button
-          onClick={onSelectAllBelow}
+          type="button"
           disabled={selectedCount === 0}
-          title="Select all messages below"
-          aria-label="Select all messages below"
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] disabled:opacity-40"
+          onClick={onSelectAllBelow}
+          className="rounded-md border border-[var(--border)] bg-[var(--secondary)]/60 px-2 py-1 text-[0.6875rem] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
         >
-          <ChevronDown size="0.85rem" />
+          Select all messages below
         </button>
       </div>
     </div>
   );
 }
 
-type ChatCommonOverlaysProps = {
-  chat: ChatData | null | undefined;
+interface ChatCommonOverlaysProps {
+  chat: Chat | null | undefined;
   activeChatId: string;
   settingsOpen: boolean;
   settingsDestination?: string | null;
@@ -288,16 +318,19 @@ type ChatCommonOverlaysProps = {
   deleteDialogSwipeCount: number;
   multiSelectMode: boolean;
   selectedMessageCount: number;
-  sceneSettings: SharedSceneSettingsProps;
+  sceneSettings: {
+    spriteArrangeMode: boolean;
+    onToggleSpriteArrange: () => void;
+    onResetSpritePlacements: () => void;
+    onSpriteSideChange: (side: SpriteSide) => void;
+  };
   onCloseSettings: () => void;
   onCloseFiles: () => void;
   onCloseGallery: () => void;
   onOpenContinuityDirector?: () => void;
-  /** Manually trigger the Illustrator agent */
   onIllustrate?: (source?: SaveMomentSource) => void | Promise<void>;
   onWizardFinish: () => void;
   onWizardCancel?: () => void;
-  /** Set only while the active chat is a draft left before setup finished; shows a resume card. */
   onResumeSetup?: () => void;
   onClosePeekPrompt: () => void;
   onCloseSummaryDraft?: () => void;
@@ -310,7 +343,7 @@ type ChatCommonOverlaysProps = {
   onUnselectAllMessages: () => void;
   onSelectAllAboveSelection: () => void;
   onSelectAllBelowSelection: () => void;
-};
+}
 
 export function ChatCommonOverlays({
   chat,
@@ -321,7 +354,7 @@ export function ChatCommonOverlays({
   galleryOpen,
   wizardOpen,
   peekPromptData,
-  summaryDraft,
+  summaryDraft = null,
   deleteDialogMessageId,
   deleteDialogCanDeleteSwipe,
   deleteDialogActiveSwipeIndex,
@@ -352,77 +385,108 @@ export function ChatCommonOverlays({
   return (
     <>
       {chat && settingsOpen && (
-        <LazyOverlayBoundary label="settings" onClose={onCloseSettings}>
+        <LazyOverlayBoundary
+          overlayName="chat settings"
+          resetKey={`settings:${activeChatId}:${settingsOpen}`}
+          onClose={onCloseSettings}
+        >
           <Suspense fallback={null}>
             <ChatSettingsDrawer
               chat={chat}
               open={settingsOpen}
-              settingsDestination={settingsDestination}
               onClose={onCloseSettings}
               spriteArrangeMode={sceneSettings.spriteArrangeMode}
               onToggleSpriteArrange={sceneSettings.onToggleSpriteArrange}
               onResetSpritePlacements={sceneSettings.onResetSpritePlacements}
               onSpriteSideChange={sceneSettings.onSpriteSideChange}
               onOpenContinuityDirector={onOpenContinuityDirector}
+              settingsDestination={settingsDestination}
             />
           </Suspense>
         </LazyOverlayBoundary>
       )}
-      {chat && summaryDraft && (
-        <LazyOverlayBoundary label="summary editor" onClose={onCloseSummaryDraft ?? (() => undefined)}>
+
+      {chat && summaryDraft && onCloseSummaryDraft && (
+        <LazyOverlayBoundary
+          overlayName="summaries"
+          resetKey={`summaries:${activeChatId}:${summaryDraft.dateKey}`}
+          onClose={onCloseSummaryDraft}
+        >
           <Suspense fallback={null}>
             <SummariesEditorModal
               chat={chat}
-              open={!!summaryDraft}
-              onClose={onCloseSummaryDraft ?? (() => undefined)}
+              open={Boolean(summaryDraft)}
+              onClose={onCloseSummaryDraft}
               saveMomentDraft={summaryDraft}
             />
           </Suspense>
         </LazyOverlayBoundary>
       )}
+
       {chat && filesOpen && (
-        <LazyOverlayBoundary label="files" onClose={onCloseFiles}>
+        <LazyOverlayBoundary
+          overlayName="chat files"
+          resetKey={`files:${activeChatId}:${filesOpen}`}
+          onClose={onCloseFiles}
+        >
           <Suspense fallback={null}>
             <ChatFilesDrawer chat={chat} open={filesOpen} onClose={onCloseFiles} />
           </Suspense>
         </LazyOverlayBoundary>
       )}
+
       {chat && galleryOpen && (
-        <LazyOverlayBoundary label="gallery" onClose={onCloseGallery}>
+        <LazyOverlayBoundary
+          overlayName="gallery"
+          resetKey={`gallery:${activeChatId}:${galleryOpen}`}
+          onClose={onCloseGallery}
+        >
           <Suspense fallback={null}>
             <ChatGalleryDrawer chat={chat} open={galleryOpen} onClose={onCloseGallery} onIllustrate={onIllustrate} />
           </Suspense>
         </LazyOverlayBoundary>
       )}
-      {chat && !wizardOpen && onResumeSetup && <ChatSetupResumeCard onResume={onResumeSetup} />}
+
       {chat && wizardOpen && (
-        <LazyOverlayBoundary label="setup" onClose={onWizardCancel ?? onWizardFinish}>
+        <LazyOverlayBoundary
+          overlayName="setup"
+          resetKey={`wizard:${activeChatId}:${wizardOpen}`}
+          onClose={onWizardCancel ?? onWizardFinish}
+        >
           <Suspense fallback={null}>
             <ChatSetupWizard chat={chat} onFinish={onWizardFinish} onCancel={onWizardCancel} />
           </Suspense>
         </LazyOverlayBoundary>
       )}
+
+      {chat && !wizardOpen && onResumeSetup && <ChatSetupResumeCard onResume={onResumeSetup} />}
+
       <PinnedImageOverlay activeChatId={activeChatId} />
+
       {peekPromptData && <PeekPromptModal data={peekPromptData} onClose={onClosePeekPrompt} />}
-      <DeleteConfirmationDialog
-        messageId={deleteDialogMessageId}
-        canDeleteSwipe={deleteDialogCanDeleteSwipe}
-        activeSwipeIndex={deleteDialogActiveSwipeIndex}
-        swipeCount={deleteDialogSwipeCount}
-        onConfirm={onDeleteConfirm}
-        onDeleteSwipe={onDeleteSwipe}
-        onDeleteMore={onDeleteMore}
-        onClose={onCloseDeleteDialog}
-      />
-      <MultiSelectBar
-        open={multiSelectMode}
-        selectedCount={selectedMessageCount}
-        onDelete={onBulkDelete}
-        onCancel={onCancelMultiSelect}
-        onUnselectAll={onUnselectAllMessages}
-        onSelectAllAbove={onSelectAllAboveSelection}
-        onSelectAllBelow={onSelectAllBelowSelection}
-      />
+
+      {deleteDialogMessageId && (
+        <DeleteConfirmationDialog
+          canDeleteSwipe={deleteDialogCanDeleteSwipe}
+          activeSwipeIndex={deleteDialogActiveSwipeIndex}
+          swipeCount={deleteDialogSwipeCount}
+          onDeleteSwipe={onDeleteSwipe}
+          onDeleteConfirm={onDeleteConfirm}
+          onDeleteMore={onDeleteMore}
+          onClose={onCloseDeleteDialog}
+        />
+      )}
+
+      {multiSelectMode && (
+        <MultiSelectBar
+          selectedCount={selectedMessageCount}
+          onBulkDelete={onBulkDelete}
+          onCancel={onCancelMultiSelect}
+          onSelectAllAbove={onSelectAllAboveSelection}
+          onUnselectAll={onUnselectAllMessages}
+          onSelectAllBelow={onSelectAllBelowSelection}
+        />
+      )}
     </>
   );
 }

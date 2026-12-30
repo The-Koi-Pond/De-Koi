@@ -1,13 +1,18 @@
-import { invokeTauri } from "./tauri-client";
 import { invalidateRemoteManagedAssetObjectUrlsAfter } from "./local-file-api";
+import { invokeTauri } from "./tauri-client";
+
+interface NpcAvatarUploadResponse {
+  chatId?: string;
+  name?: string;
+  avatarPath: string;
+  avatarFilePath?: string | null;
+  avatarFilename?: string | null;
+}
 
 export const npcAvatarApi = {
-  upload: (chatId: string, name: string, avatar: string) =>
+  upload: <T = NpcAvatarUploadResponse>(chatId: string, name: string, avatar: string) =>
     invalidateRemoteManagedAssetObjectUrlsAfter(
-      invokeTauri<{ avatarPath: string; avatarFilePath?: string; avatarFilename?: string }>("npc_avatar_upload", {
-        chatId,
-        body: { name, avatar },
-      }),
+      invokeTauri<T>("npc_avatar_upload", { chatId, body: { name, avatar } }),
       ["avatar", "avatar-thumbnail"],
     ),
 };

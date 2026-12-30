@@ -1,215 +1,323 @@
-// ──────────────────────────────────────────────
-// Voice capture for dictation and voice calls
-// ──────────────────────────────────────────────
-// Records the microphone with MediaRecorder for provider speech-to-text (ttsApi.transcribe). Voice calls use
-// `recordUtterance`, which waits for speech and stops after a pause, measured with a WebAudio level meter.
 import type { TTSConfig } from "../../engine/contracts/types/tts";
 import { ttsApi } from "../api/tts-api";
 
-const CONFIG_CACHE_MS = 30_000;
-let configCache: { at: number; config: TTSConfig | null } | null = null;
+export const VOICE_NEEDS_HTTPS_MESSAGE =
+  "Microphone access requires HTTPS or localhost. Open De-Koi over HTTPS (or in the desktop app) and try again.";
+
+export interface UtteranceOptions {
+  guarded?: () => boolean;
+  onLevel?: (level: number) => void;
+  onSpeechStart?: () => void;
+  onSpeechEnd?: (quietForMs: number) => void;
+  speechThreshold?: number;
+  silenceMs?: number;
+  maxWaitMs?: number;
+  maxUtteranceMs?: number;
+}
+
+const SPEECH_CONFIG_CACHE_TTL_MS = 30_000;
+const METER_INTERVAL_MS = 50;
+const DEFAULT_SPEECH_THRESHOLD = 0.035;
+const DEFAULT_SILENCE_MS = 1_200;
+const DEFAULT_MAX_WAIT_MS = 15_000;
+const DEFAULT_MAX_UTTERANCE_MS = 60_000;
+
+const UNGUARDED_REQUIRED_FRAMES = 4;
+const GUARDED_WINDOW_SIZE = 6;
+const GUARDED_REQUIRED_FRAMES = 4;
+const GUARDED_LEVEL_MULTIPLIER = 2;
+
+const PREFERRED_RECORDING_MIME_TYPES = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/ogg;codecs=opus",
+  "audio/mp4",
+] as const;
+
+let cachedSpeechConfig: { config: TTSConfig | null; fetchedAt: number } | null = null;
+let inFlightSpeechConfig: Promise<TTSConfig | null> | null = null;
+
+function createAbortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+function getAudioContextCtor(): (new () => AudioContext) | null {
+  if (typeof globalThis === "undefined") return null;
+  const globalAudio = globalThis as typeof globalThis & {
+    AudioContext?: new () => AudioContext;
+    webkitAudioContext?: new () => AudioContext;
+  };
+  return globalAudio.AudioContext ?? globalAudio.webkitAudioContext ?? null;
+}
+
+function pickRecordingMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return undefined;
+  }
+  return PREFERRED_RECORDING_MIME_TYPES.find((mimeType) => MediaRecorder.isTypeSupported(mimeType));
+}
 
 export async function loadSpeechConfig(force = false): Promise<TTSConfig | null> {
-  if (!force && configCache && Date.now() - configCache.at < CONFIG_CACHE_MS) return configCache.config;
-  let config: TTSConfig | null = null;
-  try {
-    config = await ttsApi.config();
-  } catch (error) {
-    console.warn("[voice] could not read speech settings; using the browser's speech recognition", error);
+  const now = Date.now();
+  if (!force && cachedSpeechConfig && now - cachedSpeechConfig.fetchedAt < SPEECH_CONFIG_CACHE_TTL_MS) {
+    return cachedSpeechConfig.config;
   }
-  configCache = { at: Date.now(), config };
-  return config;
+  if (!force && inFlightSpeechConfig) {
+    return inFlightSpeechConfig;
+  }
+
+  const request = ttsApi
+    .config()
+    .then((config) => {
+      cachedSpeechConfig = { config, fetchedAt: Date.now() };
+      return config;
+    })
+    .catch(() => {
+      cachedSpeechConfig = { config: null, fetchedAt: Date.now() };
+      return null;
+    })
+    .finally(() => {
+      if (inFlightSpeechConfig === request) {
+        inFlightSpeechConfig = null;
+      }
+    });
+
+  inFlightSpeechConfig = request;
+  return request;
 }
 
-/** True when voice input should go to the Text to Speech provider (set in Connections → Text to Speech). */
-export function providerSpeechInputEnabled(config: TTSConfig | null): boolean {
-  return Boolean(config?.speechInputProvider && config.source !== "pockettts" && config.apiKey);
+export function providerSpeechInputEnabled(config: TTSConfig | null | undefined): boolean {
+  if (!config?.speechInputProvider) return false;
+  return config.source === "openai" || config.source === "elevenlabs";
 }
 
-/** Microphone recording needs a secure page (https or localhost) and MediaRecorder. */
 export function canRecordAudio(): boolean {
   return (
     typeof window !== "undefined" &&
-    window.isSecureContext &&
+    typeof navigator !== "undefined" &&
     typeof navigator.mediaDevices?.getUserMedia === "function" &&
     typeof MediaRecorder !== "undefined"
   );
 }
 
-export const VOICE_NEEDS_HTTPS_MESSAGE =
-  "Voice needs De-Koi on an https:// address (or localhost). Plain http pages can't use the microphone.";
-
-function preferredMimeType(): string | undefined {
-  for (const type of ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"]) {
-    if (MediaRecorder.isTypeSupported?.(type)) return type;
-  }
-  return undefined;
-}
-
 export async function openMicrophone(): Promise<MediaStream> {
-  if (!canRecordAudio()) throw new Error(VOICE_NEEDS_HTTPS_MESSAGE);
+  if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getUserMedia !== "function") {
+    if (typeof window !== "undefined" && !window.isSecureContext) {
+      throw new Error(VOICE_NEEDS_HTTPS_MESSAGE);
+    }
+    throw new Error("Audio recording is not supported in this browser.");
+  }
+
   return navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
   });
 }
 
 export function stopStream(stream: MediaStream | null | undefined): void {
-  for (const track of stream?.getTracks() ?? []) track.stop();
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
 }
 
-/** Starts recording; `stop()` resolves with the audio. Used by the dictation button. */
 export function startRecording(stream: MediaStream): { stop: () => Promise<Blob> } {
-  const mimeType = preferredMimeType();
-  const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+  const mimeType = pickRecordingMimeType();
+  const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
   const chunks: Blob[] = [];
+
   recorder.ondataavailable = (event) => {
-    if (event.data.size > 0) chunks.push(event.data);
+    if (event.data && event.data.size > 0) {
+      chunks.push(event.data);
+    }
   };
-  recorder.start(250);
+
+  let stopPromise: Promise<Blob> | null = null;
+  const buildBlob = () => new Blob(chunks, { type: recorder.mimeType || mimeType || "audio/webm" });
+
+  recorder.start();
+
   return {
-    stop: () =>
-      new Promise<Blob>((resolve) => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType || "audio/webm" }));
-        if (recorder.state !== "inactive") recorder.stop();
-        else resolve(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
-      }),
+    stop: () => {
+      if (stopPromise) return stopPromise;
+      if (recorder.state === "inactive") {
+        stopPromise = Promise.resolve(buildBlob());
+        return stopPromise;
+      }
+      stopPromise = new Promise<Blob>((resolve, reject) => {
+        recorder.addEventListener("stop", () => resolve(buildBlob()), { once: true });
+        recorder.addEventListener("error", () => reject(new Error("Audio recording failed.")), { once: true });
+        try {
+          recorder.stop();
+        } catch {
+          resolve(buildBlob());
+        }
+      });
+      return stopPromise;
+    },
   };
 }
 
-export interface UtteranceOptions {
-  /** Level (0-1 RMS) that counts as speech. */
-  speechLevel?: number;
-  /** Silence after speech that ends the utterance. */
-  endSilenceMs?: number;
-  /** Give up when nobody speaks for this long (resolves null). */
-  maxWaitMs?: number;
-  maxUtteranceMs?: number;
-  /** Live input level for the call screen's meter. */
-  onLevel?: (level: number) => void;
-  /** Fires when speech starts (the call screen uses it to interrupt the character). */
-  onSpeechStart?: () => void;
-  /** Fires when the pause that ends the utterance is detected, with how long the speaker had been quiet by then. */
-  onSpeechEnd?: (quietForMs: number) => void;
-  /**
-   * Checked on every frame until speech starts. While it returns true (the character's voice is playing), speech
-   * has to be louder and last longer to count, so the speakers don't start an utterance.
-   */
-  guarded?: () => boolean;
-}
+export function createSpeechStartDetector(
+  threshold = DEFAULT_SPEECH_THRESHOLD,
+): (level: number, guarded: boolean) => boolean {
+  let consecutiveLoud = 0;
+  const guardedWindow: boolean[] = [];
 
-/** While guarded, speech has to be this many times louder than `speechLevel`... */
-const GUARDED_LEVEL_FACTOR = 2;
-/**
- * ...in this many of the last `GUARDED_WINDOW_FRAMES` frames (50 ms each). Not in a row: real speech dips between
- * words, and "8 in a row" took 2.5 s to notice someone talking.
- */
-const GUARDED_LOUD_FRAMES = 4;
-const GUARDED_WINDOW_FRAMES = 6;
-/** Unguarded, speech starts after this many loud frames in a row. */
-const LOUD_FRAMES = 4;
+  return (level: number, guarded: boolean): boolean => {
+    if (guarded) {
+      consecutiveLoud = 0;
+      guardedWindow.push(level >= threshold * GUARDED_LEVEL_MULTIPLIER);
+      if (guardedWindow.length > GUARDED_WINDOW_SIZE) {
+        guardedWindow.shift();
+      }
+      let loudCount = 0;
+      for (const loud of guardedWindow) {
+        if (loud) loudCount += 1;
+      }
+      return loudCount >= GUARDED_REQUIRED_FRAMES;
+    }
 
-/**
- * Fed one level per 50 ms frame; returns true on the frame where speech counts as started. Guarded frames (the
- * reply's voice is playing) need louder speech in most of a short window; others need a few loud frames in a row.
- */
-export function createSpeechStartDetector(speechLevel: number): (level: number, guarded: boolean) => boolean {
-  let loudInARow = 0;
-  const recentGuardedLoud: boolean[] = [];
-  return (level, guarded) => {
-    loudInARow = level >= speechLevel ? loudInARow + 1 : 0;
-    recentGuardedLoud.push(level >= speechLevel * GUARDED_LEVEL_FACTOR);
-    if (recentGuardedLoud.length > GUARDED_WINDOW_FRAMES) recentGuardedLoud.shift();
-    return guarded ? recentGuardedLoud.filter(Boolean).length >= GUARDED_LOUD_FRAMES : loudInARow >= LOUD_FRAMES;
+    guardedWindow.length = 0;
+    if (level >= threshold) {
+      consecutiveLoud += 1;
+    } else {
+      consecutiveLoud = 0;
+    }
+    return consecutiveLoud >= UNGUARDED_REQUIRED_FRAMES;
   };
 }
 
-/**
- * Waits for the user to speak, records until they pause, and resolves with the audio (or null if they never
- * spoke within `maxWaitMs`). Rejects with an AbortError when `signal` aborts.
- */
 export function recordUtterance(
   stream: MediaStream,
   signal: AbortSignal,
   options: UtteranceOptions = {},
 ): Promise<Blob | null> {
-  const speechLevel = options.speechLevel ?? 0.035;
-  const endSilenceMs = options.endSilenceMs ?? 1_100;
-  const maxWaitMs = options.maxWaitMs ?? 60_000;
-  const maxUtteranceMs = options.maxUtteranceMs ?? 45_000;
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new DOMException("Voice capture stopped", "AbortError"));
-      return;
-    }
-    const context = new AudioContext();
-    let source: MediaStreamAudioSourceNode;
-    let analyser: AnalyserNode;
-    let recording: ReturnType<typeof startRecording>;
-    try {
-      source = context.createMediaStreamSource(stream);
-      analyser = context.createAnalyser();
-      analyser.fftSize = 1024;
-      source.connect(analyser);
-      recording = startRecording(stream);
-    } catch (error) {
-      void context.close();
-      reject(error);
-      return;
-    }
-    const samples = new Float32Array(analyser.fftSize);
-    const startedAt = performance.now();
-    let speechStartedAt: number | null = null;
-    let lastSpeechAt = 0;
-    const speechStarts = createSpeechStartDetector(speechLevel);
-    let settled = false;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
 
-    const finish = async (result: "speech" | "silence" | "abort") => {
+  const AudioContextCtor = getAudioContextCtor();
+  if (!AudioContextCtor) {
+    return Promise.reject(new Error("Web Audio is not supported in this browser."));
+  }
+
+  const threshold = options.speechThreshold ?? DEFAULT_SPEECH_THRESHOLD;
+  const silenceMs = options.silenceMs ?? DEFAULT_SILENCE_MS;
+  const maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
+  const maxUtteranceMs = options.maxUtteranceMs ?? DEFAULT_MAX_UTTERANCE_MS;
+
+  return new Promise<Blob | null>((resolve, reject) => {
+    const audioContext = new AudioContextCtor();
+    const source = audioContext.createMediaStreamSource(stream);
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+
+    const recorder = startRecording(stream);
+    const samples = new Float32Array(analyser.fftSize);
+    const detectSpeechStart = createSpeechStartDetector(threshold);
+
+    const startedAt = Date.now();
+    let speaking = false;
+    let speechStartedAt = 0;
+    let lastLoudAt = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanupAudio = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      signal.removeEventListener("abort", handleAbort);
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore disconnect errors during teardown.
+      }
+      void audioContext.close().catch(() => undefined);
+    };
+
+    const finishWithNull = () => {
       if (settled) return;
       settled = true;
-      clearInterval(timer);
-      signal.removeEventListener("abort", onAbort);
-      let audio: Blob | null = null;
-      let stopError: unknown = null;
-      try {
-        audio = await recording.stop();
-      } catch (error) {
-        stopError = error;
-      } finally {
-        source.disconnect();
-        void context.close();
-      }
-      if (result === "abort") reject(new DOMException("Voice capture stopped", "AbortError"));
-      else if (stopError !== null) reject(stopError);
-      else resolve(result === "speech" ? audio : null);
+      cleanupAudio();
+      void recorder.stop().catch(() => undefined);
+      resolve(null);
     };
-    const onAbort = () => void finish("abort");
-    signal.addEventListener("abort", onAbort, { once: true });
 
-    const tick = () => {
+    const finishWithAudio = (quietForMs: number) => {
       if (settled) return;
-      analyser.getFloatTimeDomainData(samples);
-      let sum = 0;
-      for (const sample of samples) sum += sample * sample;
-      const level = Math.sqrt(sum / samples.length);
-      options.onLevel?.(Math.min(1, level * 8));
-      const now = performance.now();
-      if (level >= speechLevel) lastSpeechAt = now;
-      // A few loud frames, so a click or a cough doesn't start an utterance.
-      const started = speechStarts(level, speechStartedAt === null && options.guarded?.() === true);
-      if (speechStartedAt === null && started) {
-        speechStartedAt = now;
-        options.onSpeechStart?.();
-      }
-      if (speechStartedAt !== null && (now - lastSpeechAt > endSilenceMs || now - speechStartedAt > maxUtteranceMs)) {
-        options.onSpeechEnd?.(now - lastSpeechAt);
-        void finish("speech");
+      settled = true;
+      cleanupAudio();
+      options.onSpeechEnd?.(quietForMs);
+      recorder
+        .stop()
+        .then((blob) => {
+          if (signal.aborted) {
+            reject(createAbortError());
+            return;
+          }
+          resolve(blob);
+        })
+        .catch((error) => reject(error));
+    };
+
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanupAudio();
+      void recorder.stop().catch(() => undefined);
+      reject(createAbortError());
+    };
+
+    signal.addEventListener("abort", handleAbort, { once: true });
+
+    const sampleMeter = () => {
+      if (settled) return;
+      if (signal.aborted) {
+        handleAbort();
         return;
       }
-      if (speechStartedAt === null && now - startedAt > maxWaitMs) {
-        void finish("silence");
+
+      analyser.getFloatTimeDomainData(samples);
+      let sumSquares = 0;
+      for (let index = 0; index < samples.length; index += 1) {
+        const sample = samples[index] ?? 0;
+        sumSquares += sample * sample;
+      }
+      const rms = Math.sqrt(sumSquares / samples.length);
+      options.onLevel?.(rms);
+
+      const now = Date.now();
+      if (!speaking) {
+        const guarded = Boolean(options.guarded?.());
+        if (detectSpeechStart(rms, guarded)) {
+          speaking = true;
+          speechStartedAt = now;
+          lastLoudAt = now;
+          options.onSpeechStart?.();
+          return;
+        }
+        if (now - startedAt >= maxWaitMs) {
+          finishWithNull();
+        }
+        return;
+      }
+
+      if (rms >= threshold) {
+        lastLoudAt = now;
+      }
+      const quietForMs = now - lastLoudAt;
+      if (quietForMs >= silenceMs || now - speechStartedAt >= maxUtteranceMs) {
+        finishWithAudio(quietForMs);
       }
     };
-    // A timer rather than animation frames, which stop while the page is in the background.
-    const timer = setInterval(tick, 50);
+
+    timer = setInterval(sampleMeter, METER_INTERVAL_MS);
   });
 }

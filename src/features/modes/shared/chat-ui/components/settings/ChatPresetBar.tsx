@@ -1,9 +1,34 @@
-import { Download, FilePlus2, Pencil, Save, Star, Trash2, Upload } from "lucide-react";
-import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject } from "react";
+import { CopyPlus, Download, Pencil, Save, Star, Trash2, Upload } from "lucide-react";
+import { useRef, type ChangeEvent, type RefObject } from "react";
 
+import type { ChatPreset } from "../../../../../../engine/contracts/types/chat-preset";
+import { boolish } from "../../../../../../engine/generation/runtime-records";
 import { HelpTooltip } from "../../../../../../shared/components/ui/HelpTooltip";
 import { cn } from "../../../../../../shared/lib/utils";
-import type { ChatPreset } from "../../../../../../engine/contracts/types/chat-preset";
+
+interface ChatPresetBarProps {
+  fileInputRef: RefObject<HTMLInputElement | null>;
+  isConversation: boolean;
+  presetList: ChatPreset[];
+  selectedChatPreset: ChatPreset | null;
+  selectedChatPresetIsActive: boolean;
+  selectedChatPresetIsDefault: boolean;
+  renamingPreset: boolean;
+  renamePresetVal: string;
+  defaultTogglePending: boolean;
+  onImportFile: (event: ChangeEvent<HTMLInputElement>) => void;
+  onRenamePresetValChange: (value: string) => void;
+  onCommitRenamePreset: () => void;
+  onCancelRenamePreset: () => void;
+  onSelectPreset: (presetId: string) => void;
+  onToggleDefaultPreset: () => void;
+  onSaveIntoPreset: () => void;
+  onStartRenamePreset: () => void;
+  onSaveAsPreset: () => void;
+  onImportClick: () => void;
+  onExportPreset: () => void;
+  onDeletePreset: () => void;
+}
 
 export function ChatPresetBar({
   fileInputRef,
@@ -27,196 +52,164 @@ export function ChatPresetBar({
   onImportClick,
   onExportPreset,
   onDeletePreset,
-}: {
-  fileInputRef: RefObject<HTMLInputElement | null>;
-  isConversation: boolean;
-  presetList: ChatPreset[];
-  selectedChatPreset: ChatPreset | null;
-  selectedChatPresetIsActive: boolean;
-  selectedChatPresetIsDefault: boolean;
-  renamingPreset: boolean;
-  renamePresetVal: string;
-  defaultTogglePending: boolean;
-  onImportFile: (event: ChangeEvent<HTMLInputElement>) => void;
-  onRenamePresetValChange: (value: string) => void;
-  onCommitRenamePreset: () => void;
-  onCancelRenamePreset: () => void;
-  onSelectPreset: (id: string) => void;
-  onToggleDefaultPreset: () => void;
-  onSaveIntoPreset: () => void;
-  onStartRenamePreset: () => void;
-  onSaveAsPreset: () => void;
-  onImportClick: () => void;
-  onExportPreset: () => void;
-  onDeletePreset: () => void;
-}) {
-  const handleRenameKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") onCommitRenamePreset();
-    else if (event.key === "Escape") onCancelRenamePreset();
-  };
+}: ChatPresetBarProps) {
+  const renameCancelledRef = useRef(false);
+
+  const helpText = isConversation
+    ? "Save and reuse conversation settings (connection, autonomous messaging, memory, and parameters) as presets for texting chats."
+    : "Save and reuse roleplay chat settings (connection, prompt preset, agents, memory, and parameters) as presets.";
+
+  const canModifySelected = Boolean(selectedChatPreset && !selectedChatPresetIsDefault);
 
   return (
-    <div className="flex flex-col gap-2 border-b border-[var(--border)] px-4 py-3">
+    <div className="space-y-2 border-b border-[var(--border)] bg-[var(--secondary)]/35 px-4 py-2.5">
       <input
         ref={fileInputRef}
         type="file"
         accept=".json,application/json"
-        className="hidden"
         onChange={onImportFile}
+        className="hidden"
       />
-      <span className="text-[0.625rem] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
-        Settings preset
-      </span>
-      <div className="flex items-center gap-2">
+
+      <div className="flex items-center gap-1.5">
         {renamingPreset ? (
           <input
-            value={renamePresetVal}
-            onChange={(event) => onRenamePresetValChange(event.target.value)}
-            onBlur={onCommitRenamePreset}
-            onKeyDown={handleRenameKeyDown}
+            type="text"
             autoFocus
-            maxLength={120}
-            className="flex-1 min-w-0 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-[var(--primary)]/40"
+            value={renamePresetVal}
+            aria-label="Rename chat preset"
+            onChange={(event) => onRenamePresetValChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                renameCancelledRef.current = false;
+                onCommitRenamePreset();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                renameCancelledRef.current = true;
+                onCancelRenamePreset();
+              }
+            }}
+            onBlur={() => {
+              if (renameCancelledRef.current) {
+                renameCancelledRef.current = false;
+                return;
+              }
+              onCommitRenamePreset();
+            }}
+            className="min-w-0 flex-1 rounded-md bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--primary)]/50"
           />
         ) : (
           <select
+            aria-label="Chat settings preset"
             value={selectedChatPreset?.id ?? ""}
             onChange={(event) => onSelectPreset(event.target.value)}
-            title="Apply a chat-settings preset to this chat"
-            aria-label="Settings preset"
-            className="flex-1 min-w-0 rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40"
+            className="min-w-0 flex-1 rounded-md bg-[var(--background)] px-2.5 py-1.5 text-xs text-[var(--foreground)] outline-none ring-1 ring-[var(--border)] transition-shadow focus:ring-[var(--primary)]/40"
           >
-            {presetList.length === 0 && <option value="">Loading…</option>}
-            {presetList.map((preset) => (
-              <option key={preset.id} value={preset.id}>
-                {selectedLabel(preset)}
-              </option>
-            ))}
+            {presetList.length === 0 && <option value="">No presets</option>}
+            {presetList.map((preset) => {
+              const isDefault = boolish(preset.isDefault ?? preset.default, false);
+              return (
+                <option key={preset.id} value={preset.id}>
+                  {isDefault ? "Default" : preset.name}
+                </option>
+              );
+            })}
           </select>
         )}
+
         <button
+          type="button"
           onClick={onToggleDefaultPreset}
-          disabled={!selectedChatPreset || selectedChatPresetIsActive || defaultTogglePending}
-          title={
-            !selectedChatPreset
-              ? "Select a preset to mark it as default"
-              : selectedChatPresetIsActive
-                ? "This preset is the default for new chats in this mode"
-                : "Mark this preset as default for new chats in this mode"
-          }
+          disabled={!selectedChatPreset || defaultTogglePending}
           aria-pressed={selectedChatPresetIsActive}
-          aria-label={selectedChatPresetIsActive ? "Default preset" : "Mark as default preset"}
+          aria-label={selectedChatPresetIsActive ? "Active default preset for new chats" : "Set as default preset"}
+          title={selectedChatPresetIsActive ? "Default preset for new chats" : "Set as default for new chats"}
           className={cn(
-            "shrink-0 flex items-center justify-center rounded-md p-1.5 transition-colors disabled:cursor-not-allowed",
+            "flex h-7 w-7 shrink-0 items-center justify-center rounded-md ring-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40",
             selectedChatPresetIsActive
-              ? "text-yellow-400 disabled:opacity-100"
-              : "text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-yellow-400 disabled:opacity-40",
+              ? "bg-amber-400/15 text-amber-400 ring-amber-400/40"
+              : "bg-[var(--background)] text-[var(--muted-foreground)] ring-[var(--border)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
           )}
         >
-          <Star
-            size="0.875rem"
-            fill={selectedChatPresetIsActive ? "currentColor" : "none"}
-            strokeWidth={selectedChatPresetIsActive ? 1.5 : 2}
-          />
+          <Star size="0.8125rem" className={selectedChatPresetIsActive ? "fill-current" : undefined} />
         </button>
-        <HelpTooltip
-          side="left"
-          text={
-            isConversation
-              ? "Presets bundle this chat's connection, tools, translation, memory recall, advanced parameters, and other settings. Prompt presets are not applied in conversation mode. Characters, persona, lorebooks, sprites, summary, tags, and scene prompt stay tied to the chat. Star a preset to use it as the default for new chats in this mode."
-              : "Presets bundle this chat's connection, prompt preset, agents, tools, translation, memory recall, advanced parameters, and other settings. They never touch your characters, persona, lorebooks, sprites, summary, tags, or scene prompt — those stay tied to the chat. Star a preset to use it as the default for new chats in this mode."
-          }
-        />
+
+        <HelpTooltip text={helpText} side="left" />
       </div>
-      <div className="flex items-stretch gap-1">
-        <PresetAction
-          label="Save"
+
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
           onClick={onSaveIntoPreset}
-          disabled={!selectedChatPreset || selectedChatPresetIsDefault}
+          disabled={!canModifySelected}
           title={
             selectedChatPresetIsDefault
-              ? "Cannot save into the Default preset"
+              ? "The built-in Default preset cannot be overwritten"
               : "Save current chat settings into this preset"
           }
+          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--background)] px-2 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <Save size="0.875rem" />
-        </PresetAction>
-        <PresetAction
-          label="Rename"
+          <Save size="0.75rem" />
+          <span>Save</span>
+        </button>
+
+        <button
+          type="button"
           onClick={onStartRenamePreset}
-          disabled={!selectedChatPreset || selectedChatPresetIsDefault}
-          title={selectedChatPresetIsDefault ? "Cannot rename the Default preset" : "Rename preset"}
+          disabled={!canModifySelected}
+          title={selectedChatPresetIsDefault ? "The built-in Default preset cannot be renamed" : "Rename preset"}
+          aria-label="Rename preset"
+          className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--background)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <Pencil size="0.875rem" />
-        </PresetAction>
-        <PresetAction label="Save as" onClick={onSaveAsPreset} title="Save current chat settings as a new preset">
-          <FilePlus2 size="0.875rem" />
-        </PresetAction>
-        <span className="mx-1 w-px shrink-0 self-center h-6 bg-[var(--border)]" aria-hidden />
-        <PresetAction label="Import" onClick={onImportClick} title="Import preset (.json)">
-          <Download size="0.875rem" />
-        </PresetAction>
-        <PresetAction
-          label="Export"
+          <Pencil size="0.75rem" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onSaveAsPreset}
+          title="Save current chat settings as a new preset"
+          aria-label="Save as new preset"
+          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--background)] px-2 text-[0.6875rem] font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)]"
+        >
+          <CopyPlus size="0.75rem" />
+          <span>Save as</span>
+        </button>
+
+        <div className="mx-0.5 h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={onImportClick}
+          aria-label="Import preset"
+          className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--background)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+          title="Import preset (.json)"
+        >
+          <Download size="0.75rem" />
+        </button>
+
+        <button
+          type="button"
           onClick={onExportPreset}
           disabled={!selectedChatPreset}
+          aria-label="Export preset"
+          className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--background)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-40"
           title="Export preset (.json)"
         >
-          <Upload size="0.875rem" />
-        </PresetAction>
-        <PresetAction
-          label="Delete"
-          destructive
+          <Upload size="0.75rem" />
+        </button>
+
+        <button
+          type="button"
           onClick={onDeletePreset}
-          disabled={!selectedChatPreset || selectedChatPresetIsDefault}
-          title={selectedChatPresetIsDefault ? "Cannot delete the Default preset" : "Delete preset"}
+          disabled={!canModifySelected}
+          title={selectedChatPresetIsDefault ? "The built-in Default preset cannot be deleted" : "Delete preset"}
+          aria-label="Delete preset"
+          className="ml-auto flex h-7 w-7 items-center justify-center rounded-md bg-[var(--background)] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)] disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <Trash2 size="0.875rem" />
-        </PresetAction>
+          <Trash2 size="0.75rem" />
+        </button>
       </div>
     </div>
   );
-}
-
-function PresetAction({
-  label,
-  title,
-  onClick,
-  disabled = false,
-  destructive = false,
-  children,
-}: {
-  label: string;
-  title: string;
-  onClick: () => void;
-  disabled?: boolean;
-  destructive?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      title={title}
-      className={cn(
-        "flex flex-1 flex-col items-center justify-center gap-0.5 rounded-md px-1 py-1 text-[var(--muted-foreground)] transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-        destructive
-          ? "hover:bg-[var(--destructive)]/15 hover:text-[var(--destructive)]"
-          : "hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
-      )}
-    >
-      {children}
-      <span className="text-[0.625rem] leading-none">{label}</span>
-    </button>
-  );
-}
-
-function selectedLabel(preset: ChatPreset): string {
-  const isDefault =
-    preset.isDefault === true ||
-    preset.default === true ||
-    String(preset.isDefault ?? "") === "true" ||
-    String(preset.default ?? "") === "true";
-  return isDefault ? "Default" : preset.name;
 }

@@ -1,34 +1,25 @@
-import type { DaySummaryEntry, WeekSummaryEntry } from "../../../../contracts/types/chat";
-import type { LlmGateway, LlmMessage } from "../../../../capabilities/llm";
+import type { LlmGateway, LlmRequest } from "../../../../capabilities/llm";
 import type { StorageGateway } from "../../../../capabilities/storage";
-import type { BaseLLMProvider } from "../../../../generation-core/llm/base-provider.js";
+import type { DaySummaryEntry, WeekSummaryEntry } from "../../../../contracts/types/chat";
 import { extractLeadingThinkingBlocks } from "../../../../generation-core/llm/inline-thinking";
 import { resolveGenerationConnection } from "../../../../generation/context";
-import { chatConnectionRule, noteHelperRun, resolveHelperRoute } from "../../../../generation/helper-runs";
+import {
+  chatConnectionRule,
+  noteHelperRun,
+  resolveHelperRoute,
+  type HelperRunRule,
+} from "../../../../generation/helper-runs";
+import {
+  boolish,
+  isRecord,
+  parseRecord,
+  readNumber,
+  readString,
+  stringArray,
+  type JsonRecord,
+} from "../../../../generation/runtime-records";
 import { formatZonedDate, normalizeUserTimeZone } from "../../../../shared/time/timezone";
-import { readString as stringValue } from "../../../../shared/value-readers";
 import { stripConversationPromptTimestamps } from "./transcript-sanitize.js";
-import { errorMessage } from "../../../../shared/error-text";
-
-interface ConversationSummaryMessage {
-  id?: string;
-  role: string;
-  content: string | null;
-  characterId?: string | null;
-  createdAt?: string | null;
-}
-
-interface ConversationSummaryRunResult {
-  daySummaries: Record<string, DaySummaryEntry>;
-  weekSummaries: Record<string, WeekSummaryEntry>;
-  newlyGeneratedDays: Record<string, DaySummaryEntry>;
-  newlyConsolidatedWeeks: Record<string, WeekSummaryEntry>;
-  failedDays: Array<{ date: string; error: string }>;
-  failedWeeks: Array<{ weekKey: string; error: string }>;
-  missingDayCount: number;
-  processedDayCount: number;
-  remainingMissingDayCount: number;
-}
 
 export interface ConversationSummaryBackfillResult {
   generatedDays: string[];
@@ -42,671 +33,590 @@ export interface ConversationSummaryBackfillResult {
   remainingMissingDayCount: number;
 }
 
-interface ConversationSummaryDayBucket {
-  date: string;
-  msgs: Array<{ role: string; content: string; author: string; ts: Date }>;
+const MS_PER_HOUR = 3_600_000;
+const MS_PER_DAY = 86_400_000;
+const MAX_CHUNK_CHARS = 32_000;
+const MAX_CHUNKS_PER_DAY = 12;
+const SUMMARY_TIMEOUT_MS = 300_000;
+const DATE_KEY_RE = /^(\d{2})\.(\d{2})\.(\d{4})$/;
+
+const DAY_SUMMARY_SYSTEM_PROMPT = [
+  "You summarize one day of a conversation chat for long-term continuity.",
+  "Return strict JSON with the shape:",
+  '{"summary": "Concise paragraph capturing what happened, tone, and emotional beats.", "keyDetails": ["Specific fact, plan, promise, or detail worth remembering."]}',
+  "Do not include markdown fences or commentary outside the JSON object.",
+].join("\n");
+
+const PART_SUMMARY_SYSTEM_PROMPT = [
+  "You summarize one portion of a long conversation day so multiple parts can be combined later.",
+  "Return strict JSON with the shape:",
+  '{"summary": "Concise summary of this portion.", "keyDetails": ["Specific fact, plan, promise, or detail worth remembering."]}',
+  "Do not include markdown fences or commentary outside the JSON object.",
+].join("\n");
+
+const WEEK_SUMMARY_SYSTEM_PROMPT = [
+  "You consolidate daily conversation summaries from one week into a single weekly summary.",
+  "Preserve important arcs, relationship developments, plans, and concrete facts while removing redundancy.",
+  "Return strict JSON with the shape:",
+  '{"summary": "Cohesive overview of the week.", "keyDetails": ["Durable facts, promises, or milestones from the week."]}',
+  "Do not include markdown fences or commentary outside the JSON object.",
+].join("\n");
+
+function createAbortError(): Error {
+  return Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
 }
 
-interface GenerateMissingConversationSummariesOptions {
-  messages: ConversationSummaryMessage[];
-  metadata: Record<string, unknown>;
-  provider: BaseLLMProvider;
-  model: string;
-  personaName: string;
-  charIdToName: Map<string, string>;
-  now?: Date;
-  rolloverHour?: number;
-  timeZone?: string;
-  timeoutMs?: number;
-  maxMissingDays?: number;
-  signal?: AbortSignal;
-  onDayGenerated: (date: string, entry: DaySummaryEntry) => Promise<void>;
+function isAbortError(error: unknown): boolean {
+  if (error instanceof Error) return error.name === "AbortError";
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "AbortError";
 }
 
-interface RunConversationSummaryBackfillInput {
-  chatId: string;
-  maxMissingDays?: number;
-  connectionId?: string | null;
-  timeZone?: string | null;
-  signal?: AbortSignal;
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw createAbortError();
 }
 
-const DEFAULT_SUMMARY_TIMEOUT_MS = 300_000;
-const DAILY_TRANSCRIPT_CHUNK_CHARS = 32_000;
-const MAX_SUMMARY_CHUNKS_PER_DAY = 12;
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "Unknown error");
+}
 
-type JsonRecord = Record<string, unknown>;
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const num = readNumber(value, fallback);
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
 
-function parseRecord(value: unknown): JsonRecord {
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as JsonRecord) : {};
-    } catch {
-      return {};
+function parseDateKeyUtc(dateKey: string): Date | null {
+  const match = DATE_KEY_RE.exec(dateKey.trim());
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null;
+  }
+  return date;
+}
+
+function formatUtcDateKey(date: Date): string {
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const year = date.getUTCFullYear();
+  return `${day}.${month}.${year}`;
+}
+
+function toLogicalDateKey(date: Date, rolloverHour: number, timeZone?: string): string {
+  const shifted = new Date(date.getTime() - rolloverHour * MS_PER_HOUR);
+  const isoDate = formatZonedDate(shifted, timeZone);
+  const [year, month, day] = isoDate.split("-");
+  return `${day}.${month}.${year}`;
+}
+
+function mondayTimestampForDateKey(dateKey: string): number | null {
+  const parsed = parseDateKeyUtc(dateKey);
+  if (!parsed) return null;
+  const offsetToMonday = (parsed.getUTCDay() + 6) % 7;
+  return parsed.getTime() - offsetToMonday * MS_PER_DAY;
+}
+
+function compareDateKeysAsc(a: string, b: string): number {
+  const parsedA = parseDateKeyUtc(a);
+  const parsedB = parseDateKeyUtc(b);
+  if (parsedA && parsedB) return parsedA.getTime() - parsedB.getTime();
+  if (parsedA) return -1;
+  if (parsedB) return 1;
+  return a.localeCompare(b);
+}
+
+function cloneSummaryMap<T extends DaySummaryEntry | WeekSummaryEntry>(raw: unknown): Record<string, T> {
+  const record = parseRecord(raw);
+  const cloned: Record<string, T> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!isRecord(value)) continue;
+    const summary = typeof value.summary === "string" ? value.summary.trim() : "";
+    const keyDetails = Array.isArray(value.keyDetails)
+      ? value.keyDetails
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .map((item) => item.trim())
+      : [];
+    if (summary || keyDetails.length > 0) {
+      cloned[key] = { summary, keyDetails } as T;
     }
   }
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
+  return cloned;
 }
 
-function stringArray(value: unknown): string[] {
-  if (Array.isArray(value))
-    return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value);
-      return stringArray(parsed);
-    } catch {
-      return value.trim() ? [value] : [];
+function chunkTranscriptLines(lines: string[]): string[] {
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const line of lines) {
+    const normalized = line.length > MAX_CHUNK_CHARS ? line.slice(0, MAX_CHUNK_CHARS) : line;
+    if (!current) {
+      current = normalized;
+      continue;
+    }
+    if (current.length + 1 + normalized.length <= MAX_CHUNK_CHARS) {
+      current = `${current}\n${normalized}`;
+    } else {
+      chunks.push(current);
+      if (chunks.length >= MAX_CHUNKS_PER_DAY) return chunks;
+      current = normalized;
     }
   }
-  return [];
+
+  if (current && chunks.length < MAX_CHUNKS_PER_DAY) {
+    chunks.push(current);
+  }
+
+  return chunks;
 }
 
-function numberValue(value: unknown, fallback: number): number {
-  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  return Number.isFinite(parsed) ? parsed : fallback;
+function tryParseSummaryJson(text: string): { summary: string; keyDetails: string[] } | null {
+  const candidates: string[] = [text];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced?.[1]) candidates.push(fenced[1].trim());
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(text.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (!isRecord(parsed)) continue;
+      const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+      const keyDetails = Array.isArray(parsed.keyDetails)
+        ? parsed.keyDetails
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => item.trim())
+        : [];
+      if (summary || keyDetails.length > 0) {
+        return { summary, keyDetails };
+      }
+    } catch {
+      // Try next JSON extraction candidate.
+    }
+  }
+
+  return null;
 }
 
-function extractName(row: JsonRecord | null | undefined, fallback: string): string {
-  if (!row) return fallback;
-  const direct = stringValue(row.name).trim();
-  if (direct) return direct;
-  const data = parseRecord(row.data);
-  return stringValue(data.name).trim() || fallback;
+function parseSummaryEntry(raw: string): DaySummaryEntry {
+  const clean = extractLeadingThinkingBlocks(raw).cleanText.trim();
+  if (!clean) throw new Error("Empty summary response");
+  const parsed = tryParseSummaryJson(clean);
+  if (parsed) {
+    return {
+      summary: parsed.summary || clean,
+      keyDetails: parsed.keyDetails,
+    };
+  }
+  return { summary: clean, keyDetails: [] };
 }
 
-function createSummaryProvider(llm: LlmGateway, connection: JsonRecord): BaseLLMProvider {
-  const connectionId = stringValue(connection.id);
-  const maxTokensOverrideValue = numberValue(connection.maxTokensOverride, NaN);
-  return {
-    maxTokensOverrideValue: Number.isFinite(maxTokensOverrideValue) ? maxTokensOverrideValue : null,
-    async chatComplete(messages, options) {
-      const requestMessages: LlmMessage[] = messages.map((message) => ({
-        role:
-          message.role === "system" || message.role === "assistant" || message.role === "tool" ? message.role : "user",
-        content: String(message.content ?? ""),
-        name: message.name,
-      }));
-      const content = await llm.complete(
-        {
-          connectionId,
-          model: options.model,
-          messages: requestMessages,
-          parameters: {
-            temperature: options.temperature,
-            maxTokens: options.maxTokens,
-          },
-        },
-        options.signal,
-      );
-      return { content: extractLeadingThinkingBlocks(content).cleanText };
-    },
-  };
-}
+async function completeWithTimeout(
+  llm: LlmGateway,
+  request: LlmRequest,
+  signal?: AbortSignal,
+  timeoutMs = SUMMARY_TIMEOUT_MS,
+): Promise<string> {
+  throwIfAborted(signal);
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error("Summary timeout"));
+    }, timeoutMs);
 
-async function resolveSummaryConnection(
-  storage: StorageGateway,
-  chat: JsonRecord,
-  requestedConnectionId?: string | null,
-): Promise<JsonRecord> {
-  // The requested connection is the reply's, not a pick for summaries, so a summaries route wins.
-  const chatId = stringValue(chat.id).trim();
-  const routed = await resolveHelperRoute(storage, "summaries", { job: "daily summary", chatId });
-  const connection =
-    routed ?? (await resolveGenerationConnection(storage, chat, { connectionId: requestedConnectionId }));
-  await noteHelperRun(storage, {
-    task: "summaries",
-    rule: routed ? "route" : chatConnectionRule(connection, requestedConnectionId, chat.connectionId),
-    connectionId: stringValue(connection.id).trim(),
-    connection,
-    job: "daily summary",
-    chatId,
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    llm.complete(request, signal).then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
   });
-  return connection;
 }
 
-async function loadScopedMessages(storage: StorageGateway, chatId: string): Promise<ConversationSummaryMessage[]> {
-  const rows = await storage.listChatMessages<unknown>(chatId);
-  const messages = Array.isArray(rows)
-    ? rows.filter((row): row is JsonRecord => !!row && typeof row === "object" && !Array.isArray(row))
-    : [];
-  let startIndex = 0;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (parseRecord(messages[index]!.extra).isConversationStart === true) {
-      startIndex = index;
-      break;
-    }
-  }
-  return (startIndex > 0 ? messages.slice(startIndex) : messages).map((message) => ({
-    id: stringValue(message.id) || undefined,
-    role: stringValue(message.role) || "assistant",
-    content: typeof message.content === "string" ? message.content : null,
-    characterId: typeof message.characterId === "string" ? message.characterId : null,
-    createdAt: typeof message.createdAt === "string" ? message.createdAt : null,
-  }));
-}
-
-async function loadCharacterNames(storage: StorageGateway, characterIds: string[]): Promise<Map<string, string>> {
+async function loadCharacterNames(storage: StorageGateway, chat: JsonRecord): Promise<Map<string, string>> {
   const names = new Map<string, string>();
-  for (const characterId of characterIds) {
-    const row = await storage.get<JsonRecord>("characters", characterId).catch(() => null);
-    names.set(characterId, extractName(row, "Character"));
+  const characterIds = stringArray(chat.characterIds);
+  for (const id of characterIds) {
+    const row = await storage.get<JsonRecord>("characters", id).catch(() => null);
+    if (!isRecord(row)) continue;
+    const data = parseRecord(row.data);
+    const name = readString(row.name).trim() || readString(data.name).trim();
+    if (name) names.set(id, name);
   }
   return names;
 }
 
-async function loadPersonaName(storage: StorageGateway, chat: JsonRecord): Promise<string> {
-  const personaId = stringValue(chat.personaId).trim();
-  if (personaId) {
-    const persona = await storage.get<JsonRecord>("personas", personaId).catch(() => null);
-    return extractName(persona, "User");
-  }
-  const personas = await storage.list<JsonRecord>("personas").catch(() => []);
-  return extractName(
-    personas.find((persona) => persona.isActive === true || persona.isActive === "true"),
-    "User",
-  );
+function messageAuthor(message: JsonRecord, characterNames: Map<string, string>): string {
+  const explicit =
+    readString(message.characterName).trim() ||
+    readString(message.displayName).trim() ||
+    readString(message.name).trim();
+  if (explicit) return explicit;
+  const characterId = readString(message.characterId).trim();
+  if (characterId && characterNames.has(characterId)) return characterNames.get(characterId)!;
+  const role = readString(message.role).trim().toLowerCase();
+  if (role === "user") return "User";
+  if (role === "assistant") return "Assistant";
+  return role || "Message";
 }
 
-function coerceSummaryEntry(value: unknown): DaySummaryEntry | null {
-  if (typeof value === "string") {
-    const summary = value.trim();
-    return summary ? { summary, keyDetails: [] } : null;
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const summary = typeof record.summary === "string" ? record.summary.trim() : "";
-  const keyDetails = Array.isArray(record.keyDetails)
-    ? record.keyDetails.filter((detail): detail is string => typeof detail === "string" && detail.trim().length > 0)
-    : [];
-  return summary || keyDetails.length > 0 ? { summary, keyDetails } : null;
-}
-
-function normalizeDaySummaries(raw: unknown): Record<string, DaySummaryEntry> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, DaySummaryEntry> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const entry = coerceSummaryEntry(value);
-    if (entry) out[key] = entry;
-  }
-  return out;
-}
-
-function normalizeWeekSummaries(raw: unknown): Record<string, WeekSummaryEntry> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, WeekSummaryEntry> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const entry = coerceSummaryEntry(value);
-    if (entry) out[key] = entry;
-  }
-  return out;
-}
-
-function parseConversationDateKey(dateKey: string): Date {
-  const [dd, mm, yyyy] = dateKey.split(".");
-  return new Date(Number(yyyy), Number(mm) - 1, Number(dd));
-}
-
-function formatConversationDateKey(date: Date): string {
-  return `${String(date.getDate()).padStart(2, "0")}.${String(date.getMonth() + 1).padStart(2, "0")}.${date.getFullYear()}`;
-}
-
-function formatZonedConversationDateKey(date: Date, timeZone?: string): string {
-  if (!timeZone) return formatConversationDateKey(date);
-  const [year, month, day] = formatZonedDate(date, timeZone).split("-");
-  return `${day}.${month}.${year}`;
-}
-
-function getConversationWeekMonday(date: Date): Date {
-  const day = date.getDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + diff);
-}
-
-function logicalDate(date: Date, rolloverHour: number): Date {
-  return new Date(date.getTime() - rolloverHour * 3_600_000);
-}
-
-function logicalDateKey(date: Date, rolloverHour: number, timeZone?: string): string {
-  return formatZonedConversationDateKey(logicalDate(date, rolloverHour), timeZone);
-}
-
-function getMessageAuthor(
-  message: ConversationSummaryMessage,
-  personaName: string,
-  charIdToName: Map<string, string>,
-): string {
-  if (message.role === "user") return personaName;
-  if (message.characterId && charIdToName.has(message.characterId)) return charIdToName.get(message.characterId)!;
-  if (message.role === "assistant") return "Character";
-  if (message.role === "narrator") return "Narrator";
-  return "System";
-}
-
-function buildDayBuckets(
-  messages: ConversationSummaryMessage[],
-  personaName: string,
-  charIdToName: Map<string, string>,
-  rolloverHour: number,
-  timeZone?: string,
-): ConversationSummaryDayBucket[] {
-  const buckets = new Map<string, ConversationSummaryDayBucket>();
-  for (const message of messages) {
-    if (!message.createdAt) continue;
-    const createdAt = new Date(message.createdAt);
-    if (!Number.isFinite(createdAt.getTime())) continue;
-    const content = stripConversationPromptTimestamps((message.content ?? "").trim());
-    if (!content) continue;
-
-    const date = logicalDateKey(createdAt, rolloverHour, timeZone);
-    const bucket = buckets.get(date) ?? { date, msgs: [] };
-    bucket.msgs.push({
-      role: message.role,
-      content,
-      author: getMessageAuthor(message, personaName, charIdToName),
-      ts: createdAt,
-    });
-    buckets.set(date, bucket);
-  }
-
-  return [...buckets.values()].sort(
-    (a, b) => parseConversationDateKey(a.date).getTime() - parseConversationDateKey(b.date).getTime(),
-  );
-}
-
-function abortSummaryError(): Error {
-  return Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
-}
-
-function throwIfSummaryAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw abortSummaryError();
-}
-
-function isAbortError(error: unknown): boolean {
-  return !!error && typeof error === "object" && "name" in error && (error as { name?: unknown }).name === "AbortError";
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      clearTimeout(timeoutId);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const settle = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      callback();
-    };
-    const onAbort = () => {
-      settle(() => reject(abortSummaryError()));
-    };
-    const timeoutId = setTimeout(() => {
-      settle(() => reject(new Error("Summary timeout")));
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        settle(() => resolve(value));
-      },
-      (error) => {
-        settle(() => reject(error));
-      },
-    );
-    if (signal?.aborted) onAbort();
-  });
-}
-
-function cleanJsonishResponse(raw: string): string {
-  const trimmed = raw.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
-  if (fenceMatch) return fenceMatch[1]!.trim();
-  const first = trimmed.indexOf("{");
-  const last = trimmed.lastIndexOf("}");
-  if (first >= 0 && last > first) return trimmed.slice(first, last + 1);
-  return trimmed;
-}
-
-function parseSummaryResponse(raw: string): DaySummaryEntry {
-  const trimmed = raw.trim();
-  try {
-    const parsed = JSON.parse(cleanJsonishResponse(trimmed)) as Record<string, unknown>;
-    return {
-      summary: (typeof parsed.summary === "string" ? parsed.summary : trimmed).trim(),
-      keyDetails: Array.isArray(parsed.keyDetails)
-        ? parsed.keyDetails.filter((detail): detail is string => typeof detail === "string" && detail.trim().length > 0)
-        : [],
-    };
-  } catch {
-    return { summary: trimmed, keyDetails: [] };
-  }
-}
-
-function dailySummarySystemPrompt(date: string, scope: string): string {
-  return [
-    `You are a conversation memory assistant. You will receive ${scope} DM conversation from ${date}.`,
-    `Produce a JSON object with two fields, in this order:`,
-    ``,
-    `1. "keyDetails" — An array of short, specific strings listing things the characters MUST remember going forward. Include:`,
-    `   - Promises or commitments made ("Alice promised to call Bob tomorrow morning")`,
-    `   - Plans or appointments ("They agreed to watch a movie together on Friday")`,
-    `   - Unresolved questions or topics left hanging ("Bob asked about Alice's job interview — she said she'd tell him later")`,
-    `   - Emotional events that would affect future interactions ("Alice confided she's been feeling lonely lately")`,
-    `   - New information revealed ("Bob mentioned he has a sister named Clara")`,
-    `   - Requests or things someone said they'd do ("Alice said she'd send the recipe")`,
-    `   If nothing important needs to be carried forward, use an empty array.`,
-    ``,
-    `2. "summary" — A few short atmospheric notes (1-3 brief sentences, third person). These are terse field notes, NOT prose — no flourishes, no literary phrasing. The summary is consumed by a weekly summarizer that builds a relational arc, so focus on things that aggregate meaningfully across days:`,
-    `   - Setting: when they talked (time of day, how long), where each character was, what they were doing`,
-    `   - Physical or emotional state of each character during the talk ("Alice was sleepy in bed the whole time", "Bob was buzzing with excitement")`,
-    `   - Tonal register and how it shifted ("started playful, turned tender when he opened up")`,
-    `   - The character of events as experienced ("heated argument about boundaries", "quiet check-in", "rapid-fire flirting")`,
-    `   Do NOT restate items already in keyDetails — the summary's job is the felt experience AROUND the facts, not the facts themselves.`,
-    `   Avoid: "A buoyant exchange where the energy bloomed from initial pleasantries into a tender celebration."`,
-    `   Prefer: "Buoyant evening chat. Mood warm throughout, lots of mutual hype."`,
-    `   If the day was uneventful, a single sentence is fine.`,
-    ``,
-    `Respond with ONLY valid JSON. No markdown fences, no extra text.`,
-    `Example: { "keyDetails": ["Alice promised to send Bob the recipe for pasta", "They planned to meet for coffee on Saturday", "Alice mentioned her sister Clara is visiting next week"], "summary": "Evening chat after work. Bob still at the office, Alice in pajamas at home. Warm and easy throughout, Alice tired by the end but in good spirits." }`,
-  ].join("\n");
-}
-
-function chunkTranscriptLines(lines: string[], maxChars: number): string[] {
-  const chunks: string[] = [];
-  let current = "";
-  for (const line of lines) {
-    const next = current ? `${current}\n${line}` : line;
-    if (next.length > maxChars && current) {
-      chunks.push(current);
-      current = line;
-    } else {
-      current = next;
+function formatDaySummaryBlock(date: string, entry: DaySummaryEntry): string {
+  const lines = [`[${date}]`];
+  if (entry.summary) lines.push(entry.summary);
+  if (entry.keyDetails.length > 0) {
+    lines.push("Key details:");
+    for (const detail of entry.keyDetails) {
+      lines.push(`- ${detail}`);
     }
   }
-  if (current) chunks.push(current);
-  return chunks.slice(0, MAX_SUMMARY_CHUNKS_PER_DAY);
+  return lines.join("\n");
 }
 
-async function summarizeTranscript(
-  provider: BaseLLMProvider,
-  model: string,
-  systemPrompt: string,
-  userContent: string,
-  timeoutMs: number,
-  maxTokens = 4096,
-  signal?: AbortSignal,
-): Promise<DaySummaryEntry> {
-  throwIfSummaryAborted(signal);
-  const result = await withTimeout(
-    provider.chatComplete(
-      [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userContent },
-      ],
-      { model, temperature: 0.3, maxTokens, signal },
-    ),
-    timeoutMs,
-    signal,
-  );
-  return parseSummaryResponse(result.content ?? "");
+function emptyBackfillResult(): ConversationSummaryBackfillResult {
+  return {
+    generatedDays: [],
+    consolidatedWeeks: [],
+    generatedDaySummaries: {},
+    consolidatedWeekSummaries: {},
+    failedDays: [],
+    failedWeeks: [],
+    missingDayCount: 0,
+    processedDayCount: 0,
+    remainingMissingDayCount: 0,
+  };
 }
 
-async function summarizeDayBucket(
-  provider: BaseLLMProvider,
-  model: string,
-  bucket: ConversationSummaryDayBucket,
-  timeoutMs: number,
+async function summarizeDayTranscript(
+  llm: LlmGateway,
+  connectionId: string,
+  date: string,
+  lines: string[],
   signal?: AbortSignal,
 ): Promise<DaySummaryEntry> {
-  const transcriptLines = bucket.msgs.map((message) => `${message.author}: ${message.content}`);
-  const chunks = chunkTranscriptLines(transcriptLines, DAILY_TRANSCRIPT_CHUNK_CHARS);
-
+  const chunks = chunkTranscriptLines(lines);
   if (chunks.length <= 1) {
-    return summarizeTranscript(
-      provider,
-      model,
-      dailySummarySystemPrompt(bucket.date, "a full day's"),
-      chunks[0] ?? "",
-      timeoutMs,
-      4096,
+    const raw = await completeWithTimeout(
+      llm,
+      {
+        connectionId,
+        messages: [
+          { role: "system", content: DAY_SUMMARY_SYSTEM_PROMPT },
+          { role: "user", content: `Summarize the conversation from ${date}:\n\n${chunks[0] ?? ""}` },
+        ],
+        parameters: { temperature: 0.3, maxTokens: 4096 },
+      },
       signal,
     );
+    return parseSummaryEntry(raw);
   }
 
-  const partials: DaySummaryEntry[] = [];
-  for (let i = 0; i < chunks.length; i++) {
-    throwIfSummaryAborted(signal);
-    const partial = await summarizeTranscript(
-      provider,
-      model,
-      dailySummarySystemPrompt(bucket.date, `part ${i + 1} of ${chunks.length} of a long day's`),
-      chunks[i]!,
-      timeoutMs,
-      2048,
+  const partSummaries: DaySummaryEntry[] = [];
+  for (let index = 0; index < chunks.length; index += 1) {
+    throwIfAborted(signal);
+    const partRaw = await completeWithTimeout(
+      llm,
+      {
+        connectionId,
+        messages: [
+          { role: "system", content: PART_SUMMARY_SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: `Summarize part ${index + 1} of ${chunks.length} from ${date}:\n\n${chunks[index]}`,
+          },
+        ],
+        parameters: { temperature: 0.3, maxTokens: 2048 },
+      },
       signal,
     );
-    if (partial.summary || partial.keyDetails.length > 0) partials.push(partial);
+    partSummaries.push(parseSummaryEntry(partRaw));
   }
 
-  const combinedInput = partials
-    .map((entry, index) => {
-      const keyDetails = entry.keyDetails.length > 0 ? `\nKey details: ${entry.keyDetails.join("; ")}` : "";
-      return `[Part ${index + 1}]\n${entry.summary}${keyDetails}`;
+  throwIfAborted(signal);
+  const combinedInput = partSummaries
+    .map((part, index) => {
+      const details =
+        part.keyDetails.length > 0 ? `\nKey details:\n${part.keyDetails.map((d) => `- ${d}`).join("\n")}` : "";
+      return `[Part ${index + 1}]\n${part.summary}${details}`;
     })
     .join("\n\n");
 
-  return summarizeTranscript(
-    provider,
-    model,
-    [
-      `You are a conversation memory assistant. You will receive partial summaries for ${bucket.date}.`,
-      `Combine them into one final JSON object with "summary" and "keyDetails".`,
-      `Remove duplicates, preserve unresolved promises/plans, and keep only durable details that matter later.`,
-      `Respond with ONLY valid JSON. No markdown fences, no extra text.`,
-    ].join("\n"),
-    combinedInput,
-    timeoutMs,
-    4096,
+  const finalRaw = await completeWithTimeout(
+    llm,
+    {
+      connectionId,
+      messages: [
+        { role: "system", content: DAY_SUMMARY_SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: `Combine these partial summaries into one cohesive summary for ${date}:\n\n${combinedInput}`,
+        },
+      ],
+      parameters: { temperature: 0.3, maxTokens: 4096 },
+    },
     signal,
   );
-}
-
-function weekSummarySystemPrompt(rangeLabel: string): string {
-  return [
-    `You are a conversation memory assistant. You will receive a week's worth of daily entries (date, terse atmospheric notes, key facts) for the week of ${rangeLabel}.`,
-    `Produce a JSON object with two fields, in this order:`,
-    ``,
-    `1. "keyDetails" — A consolidated array of short, specific strings listing things the characters MUST still remember going forward. Review the daily key details and:`,
-    `   - KEEP details that are still relevant (upcoming plans, ongoing commitments, unresolved topics)`,
-    `   - MERGE duplicates or evolving items into their latest state`,
-    `   - DROP details that were already resolved during the week (e.g. "promised to send recipe" if it was sent later that week)`,
-    `   - ADD any overarching patterns or relationship developments worth remembering`,
-    ``,
-    `2. "summary" — A few terse atmospheric notes (3-5 brief sentences, third person) capturing the week's ARC, not its events. These are field notes, NOT prose — no flourishes, no literary phrasing. The daily entries already cover what felt like what each day; your job is to find the shape across them. Focus on:`,
-    `   - Tonal evolution across the week ("started distant, warmed up by Wednesday")`,
-    `   - Recurring patterns or rhythms ("late-night chats most evenings", "she kept circling back to her recordings")`,
-    `   - Relationship developments worth remembering ("noticeably more openly affectionate by week's end")`,
-    `   - Significant emotional shifts or turning points`,
-    `   Do NOT restate items already in keyDetails — the summary's job is the felt arc AROUND the facts, not the facts themselves. Do not chronicle "Monday they did X, Tuesday they did Y" — that's a list, not an arc.`,
-    `   Avoid: "The week unfolded as a tender progression from initial pleasantries into deeply intimate confessions, with their bond visibly deepening."`,
-    `   Prefer: "Mostly late-evening chats. Tone shifted from playful to tender mid-week after a vulnerable confession. Both more openly affectionate by Sunday."`,
-    ``,
-    `Respond with ONLY valid JSON. No markdown fences, no extra text.`,
-    `Example: { "keyDetails": ["Alice's sister Clara visiting next weekend", "Bob still off alcohol after the tequila incidents", "They agreed to weekend plans on Saturday"], "summary": "Mostly late-evening chats, often past midnight. Alice leaning on him through some recurring work doubts. Tone shifted from playful to tender mid-week after a vulnerable confession. Both more openly affectionate by Sunday." }`,
-  ].join("\n");
-}
-
-async function generateMissingConversationSummaries(
-  options: GenerateMissingConversationSummariesOptions,
-): Promise<ConversationSummaryRunResult> {
-  const rolloverHour = Math.max(0, Math.min(11, Math.floor(options.rolloverHour ?? 4)));
-  const timeZone = normalizeUserTimeZone(options.timeZone);
-  const timeoutMs = options.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS;
-  const now = options.now ?? new Date();
-  const todayDateKey = logicalDateKey(now, rolloverHour, timeZone);
-  const daySummaries = normalizeDaySummaries(options.metadata.daySummaries);
-  const weekSummaries = normalizeWeekSummaries(options.metadata.weekSummaries);
-
-  const buckets = buildDayBuckets(options.messages, options.personaName, options.charIdToName, rolloverHour, timeZone);
-  const pastBuckets = buckets.filter((bucket) => bucket.date !== todayDateKey);
-  const missingBuckets = pastBuckets.filter((bucket) => !daySummaries[bucket.date]);
-  const maxMissingDays =
-    typeof options.maxMissingDays === "number" && Number.isFinite(options.maxMissingDays)
-      ? Math.max(0, Math.floor(options.maxMissingDays))
-      : missingBuckets.length;
-  const bucketsToProcess = missingBuckets.slice(0, maxMissingDays);
-
-  const newlyGeneratedDays: Record<string, DaySummaryEntry> = {};
-  const newlyConsolidatedWeeks: Record<string, WeekSummaryEntry> = {};
-  const failedDays: Array<{ date: string; error: string }> = [];
-  const failedWeeks: Array<{ weekKey: string; error: string }> = [];
-
-  for (const bucket of bucketsToProcess) {
-    try {
-      throwIfSummaryAborted(options.signal);
-      const entry = await summarizeDayBucket(options.provider, options.model, bucket, timeoutMs, options.signal);
-      if (entry.summary || entry.keyDetails.length > 0) {
-        await options.onDayGenerated(bucket.date, entry);
-        daySummaries[bucket.date] = entry;
-        newlyGeneratedDays[bucket.date] = entry;
-      }
-    } catch (error) {
-      if (options.signal?.aborted || isAbortError(error)) throw error;
-      failedDays.push({ date: bucket.date, error: errorMessage(error) });
-    }
-  }
-
-  const messageDaysByWeek = new Map<string, Set<string>>();
-  for (const bucket of pastBuckets) {
-    const weekKey = formatConversationDateKey(getConversationWeekMonday(parseConversationDateKey(bucket.date)));
-    const set = messageDaysByWeek.get(weekKey) ?? new Set<string>();
-    set.add(bucket.date);
-    messageDaysByWeek.set(weekKey, set);
-  }
-
-  const daysByWeek = new Map<string, Array<{ dateKey: string; entry: DaySummaryEntry }>>();
-  for (const [dateKey, entry] of Object.entries(daySummaries)) {
-    const weekKey = formatConversationDateKey(getConversationWeekMonday(parseConversationDateKey(dateKey)));
-    const days = daysByWeek.get(weekKey) ?? [];
-    days.push({ dateKey, entry });
-    daysByWeek.set(weekKey, days);
-  }
-
-  for (const [weekKey, days] of daysByWeek) {
-    if (weekSummaries[weekKey]) continue;
-    const monday = parseConversationDateKey(weekKey);
-    const nextMonday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 7);
-    if (parseConversationDateKey(todayDateKey).getTime() < nextMonday.getTime()) continue;
-
-    const messageDays = messageDaysByWeek.get(weekKey);
-    if (messageDays && [...messageDays].some((dateKey) => !daySummaries[dateKey])) continue;
-
-    try {
-      throwIfSummaryAborted(options.signal);
-      days.sort(
-        (a, b) => parseConversationDateKey(a.dateKey).getTime() - parseConversationDateKey(b.dateKey).getTime(),
-      );
-      const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
-      const rangeLabel = `${weekKey} – ${formatConversationDateKey(sunday)}`;
-      const dayBlocks = days.map((day) => {
-        const keyDetails = day.entry.keyDetails.length > 0 ? `\nKey details: ${day.entry.keyDetails.join("; ")}` : "";
-        return `[${day.dateKey}]\n${day.entry.summary}${keyDetails}`;
-      });
-      const entry = await summarizeTranscript(
-        options.provider,
-        options.model,
-        weekSummarySystemPrompt(rangeLabel),
-        dayBlocks.join("\n\n"),
-        timeoutMs,
-        4096,
-        options.signal,
-      );
-      if (entry.summary || entry.keyDetails.length > 0) {
-        weekSummaries[weekKey] = entry;
-        newlyConsolidatedWeeks[weekKey] = entry;
-      }
-    } catch (error) {
-      if (options.signal?.aborted || isAbortError(error)) throw error;
-      failedWeeks.push({ weekKey, error: errorMessage(error) });
-    }
-  }
-
-  return {
-    daySummaries,
-    weekSummaries,
-    newlyGeneratedDays,
-    newlyConsolidatedWeeks,
-    failedDays,
-    failedWeeks,
-    missingDayCount: missingBuckets.length,
-    processedDayCount: bucketsToProcess.length,
-    remainingMissingDayCount: Math.max(0, missingBuckets.length - bucketsToProcess.length),
-  };
+  return parseSummaryEntry(finalRaw);
 }
 
 export async function backfillConversationSummaries(
   capabilities: { storage: StorageGateway; llm: LlmGateway },
-  input: RunConversationSummaryBackfillInput,
+  input: {
+    chatId: string;
+    maxMissingDays?: number;
+    connectionId?: string | null;
+    timeZone?: string | null;
+    signal?: AbortSignal;
+  },
 ): Promise<ConversationSummaryBackfillResult> {
-  throwIfSummaryAborted(input.signal);
-  const chat = await capabilities.storage.get<JsonRecord>("chats", input.chatId);
-  throwIfSummaryAborted(input.signal);
+  const { storage, llm } = capabilities;
+  const { chatId, signal } = input;
+  throwIfAborted(signal);
+
+  const chat = await storage.get<JsonRecord>("chats", chatId);
   if (!chat) throw new Error("Chat not found");
-  if (chat.mode !== "conversation") {
-    return {
-      generatedDays: [],
-      consolidatedWeeks: [],
-      failedDays: [],
-      failedWeeks: [],
-      missingDayCount: 0,
-      processedDayCount: 0,
-      remainingMissingDayCount: 0,
-      generatedDaySummaries: {},
-      consolidatedWeekSummaries: {},
-    };
+  throwIfAborted(signal);
+
+  const chatMode = readString(chat.mode || chat.chatMode).trim();
+  if (chatMode !== "conversation") {
+    return emptyBackfillResult();
   }
 
   const metadata = parseRecord(chat.metadata);
-  const maxMissingDays = Math.max(1, Math.min(60, Math.floor(numberValue(input.maxMissingDays, 14))));
-  const connection = await resolveSummaryConnection(capabilities.storage, chat, input.connectionId);
-  throwIfSummaryAborted(input.signal);
-  const characterIds = stringArray(chat.characterIds);
-  const result = await generateMissingConversationSummaries({
-    messages: await loadScopedMessages(capabilities.storage, input.chatId),
-    metadata,
-    provider: createSummaryProvider(capabilities.llm, connection),
-    model: stringValue(connection.model),
-    personaName: await loadPersonaName(capabilities.storage, chat),
-    charIdToName: await loadCharacterNames(capabilities.storage, characterIds),
-    rolloverHour: Math.max(0, Math.min(11, Math.floor(numberValue(metadata.dayRolloverHour, 4)))),
-    timeZone: normalizeUserTimeZone(metadata.promptTimeZone) ?? normalizeUserTimeZone(input.timeZone),
-    maxMissingDays,
-    signal: input.signal,
-    onDayGenerated: async (date, entry) => {
-      await capabilities.storage.patchChatSummaries(input.chatId, {
-        daySummaries: { [date]: entry },
-      });
-    },
-  });
+  const maxMissingDays = clampInt(input.maxMissingDays, 14, 1, 60);
+  const rolloverHour = clampInt(metadata.dayRolloverHour, 4, 0, 11);
+  const timeZone = normalizeUserTimeZone(metadata.promptTimeZone) ?? normalizeUserTimeZone(input.timeZone);
 
-  throwIfSummaryAborted(input.signal);
-  if (Object.keys(result.newlyConsolidatedWeeks).length > 0) {
-    await capabilities.storage.patchChatSummaries(input.chatId, {
-      weekSummaries: result.newlyConsolidatedWeeks,
+  const rawMessages = await storage.listChatMessages<JsonRecord>(chatId);
+  throwIfAborted(signal);
+  const allMessages = Array.isArray(rawMessages) ? rawMessages.filter(isRecord) : [];
+
+  let startIndex = 0;
+  for (let i = allMessages.length - 1; i >= 0; i -= 1) {
+    if (boolish(parseRecord(allMessages[i]?.extra).isConversationStart, false)) {
+      startIndex = i;
+      break;
+    }
+  }
+  const scopedMessages = allMessages.slice(startIndex);
+
+  const dayBuckets = new Map<string, Array<{ message: JsonRecord; sanitized: string }>>();
+  for (const message of scopedMessages) {
+    const createdAtRaw = readString(message.createdAt).trim();
+    if (!createdAtRaw) continue;
+    const timestamp = Date.parse(createdAtRaw);
+    if (Number.isNaN(timestamp)) continue;
+    const sanitized = stripConversationPromptTimestamps(readString(message.content));
+    if (!sanitized) continue;
+    const dateKey = toLogicalDateKey(new Date(timestamp), rolloverHour, timeZone);
+    const existing = dayBuckets.get(dateKey);
+    if (existing) existing.push({ message, sanitized });
+    else dayBuckets.set(dateKey, [{ message, sanitized }]);
+  }
+
+  const todayDateKey = toLogicalDateKey(new Date(), rolloverHour, timeZone);
+  const todayUtc = parseDateKeyUtc(todayDateKey);
+  const todayTs = todayUtc ? todayUtc.getTime() : Date.now();
+
+  const pastMessageDays = [...dayBuckets.keys()]
+    .filter((dateKey) => {
+      if (dateKey === todayDateKey) return false;
+      const parsed = parseDateKeyUtc(dateKey);
+      return parsed !== null && parsed.getTime() < todayTs;
+    })
+    .sort(compareDateKeysAsc);
+
+  const daySummaries = cloneSummaryMap<DaySummaryEntry>(metadata.daySummaries);
+  const weekSummaries = cloneSummaryMap<WeekSummaryEntry>(metadata.weekSummaries);
+
+  const missingDays = pastMessageDays.filter((date) => !daySummaries[date]);
+  const missingDayCount = missingDays.length;
+  const daysToProcess = missingDays.slice(0, maxMissingDays);
+  const processedDayCount = daysToProcess.length;
+  const remainingMissingDayCount = Math.max(0, missingDayCount - processedDayCount);
+
+  let resolvedConnectionId: string | null = null;
+  const ensureConnectionId = async (): Promise<string> => {
+    if (resolvedConnectionId) return resolvedConnectionId;
+    const routed = await resolveHelperRoute(storage, "summaries", { job: "daily summary", chatId });
+    throwIfAborted(signal);
+    const connection =
+      routed ?? (await resolveGenerationConnection(storage, chat, { connectionId: input.connectionId }));
+    throwIfAborted(signal);
+    const connectionId = readString(connection.id).trim();
+    if (!connectionId) throw new Error("No connection configured");
+    const rule: HelperRunRule = routed
+      ? "route"
+      : chatConnectionRule(connection, chat.connectionId, input.connectionId);
+    await noteHelperRun(storage, {
+      task: "summaries",
+      rule,
+      connectionId,
+      connection,
+      job: "daily summary",
+      chatId,
     });
+    resolvedConnectionId = connectionId;
+    return connectionId;
+  };
+
+  let characterNames: Map<string, string> | null = null;
+  const ensureCharacterNames = async (): Promise<Map<string, string>> => {
+    if (characterNames) return characterNames;
+    characterNames = await loadCharacterNames(storage, chat);
+    throwIfAborted(signal);
+    return characterNames;
+  };
+
+  const generatedDays: string[] = [];
+  const generatedDaySummaries: Record<string, DaySummaryEntry> = {};
+  const failedDays: Array<{ date: string; error: string }> = [];
+
+  for (const date of daysToProcess) {
+    throwIfAborted(signal);
+    const entries = dayBuckets.get(date) ?? [];
+    if (entries.length === 0) continue;
+
+    const connectionId = await ensureConnectionId();
+    const names = await ensureCharacterNames();
+    const lines = entries.map(({ message, sanitized }) => `${messageAuthor(message, names)}: ${sanitized}`);
+    try {
+      const entry = await summarizeDayTranscript(llm, connectionId, date, lines, signal);
+      throwIfAborted(signal);
+      await storage.patchChatSummaries(chatId, { daySummaries: { [date]: entry } });
+      daySummaries[date] = entry;
+      generatedDays.push(date);
+      generatedDaySummaries[date] = entry;
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw isAbortError(error) ? error : createAbortError();
+      }
+      failedDays.push({ date, error: errorMessage(error) });
+    }
+  }
+
+  // Group past message days and available day summaries by Monday key (DD.MM.YYYY).
+  const pastMessageDaysByWeek = new Map<string, string[]>();
+  for (const date of pastMessageDays) {
+    const mondayTs = mondayTimestampForDateKey(date);
+    if (mondayTs === null) continue;
+    const weekKey = formatUtcDateKey(new Date(mondayTs));
+    const list = pastMessageDaysByWeek.get(weekKey);
+    if (list) list.push(date);
+    else pastMessageDaysByWeek.set(weekKey, [date]);
+  }
+
+  const daySummariesByWeek = new Map<string, { mondayTs: number; dates: string[] }>();
+  for (const date of Object.keys(daySummaries)) {
+    const mondayTs = mondayTimestampForDateKey(date);
+    if (mondayTs === null) continue;
+    const weekKey = formatUtcDateKey(new Date(mondayTs));
+    const existing = daySummariesByWeek.get(weekKey);
+    if (existing) existing.dates.push(date);
+    else daySummariesByWeek.set(weekKey, { mondayTs, dates: [date] });
+  }
+
+  const eligibleWeeks = [...daySummariesByWeek.entries()]
+    .filter(([weekKey, info]) => {
+      if (weekSummaries[weekKey]) return false;
+      const nextMondayTs = info.mondayTs + 7 * MS_PER_DAY;
+      if (nextMondayTs > todayTs) return false;
+      const requiredDays = pastMessageDaysByWeek.get(weekKey) ?? [];
+      return requiredDays.every((date) => Boolean(daySummaries[date]));
+    })
+    .sort((a, b) => a[1].mondayTs - b[1].mondayTs);
+
+  const consolidatedWeeks: string[] = [];
+  const consolidatedWeekSummaries: Record<string, WeekSummaryEntry> = {};
+  const failedWeeks: Array<{ weekKey: string; error: string }> = [];
+
+  for (const [weekKey, info] of eligibleWeeks) {
+    throwIfAborted(signal);
+    const connectionId = await ensureConnectionId();
+    const sortedDates = [...info.dates].sort(compareDateKeysAsc);
+    const sundayKey = formatUtcDateKey(new Date(info.mondayTs + 6 * MS_PER_DAY));
+    const rangeLabel = `${weekKey} – ${sundayKey}`;
+    const blocks = sortedDates.map((date) => formatDaySummaryBlock(date, daySummaries[date]!)).join("\n\n");
+
+    try {
+      const raw = await completeWithTimeout(
+        llm,
+        {
+          connectionId,
+          messages: [
+            { role: "system", content: WEEK_SUMMARY_SYSTEM_PROMPT },
+            {
+              role: "user",
+              content: `Consolidate the daily summaries for week ${rangeLabel}:\n\n${blocks}`,
+            },
+          ],
+          parameters: { temperature: 0.3, maxTokens: 4096 },
+        },
+        signal,
+      );
+      throwIfAborted(signal);
+      const entry = parseSummaryEntry(raw);
+      weekSummaries[weekKey] = entry;
+      consolidatedWeeks.push(weekKey);
+      consolidatedWeekSummaries[weekKey] = entry;
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw isAbortError(error) ? error : createAbortError();
+      }
+      failedWeeks.push({ weekKey, error: errorMessage(error) });
+    }
+  }
+
+  if (consolidatedWeeks.length > 0) {
+    throwIfAborted(signal);
+    try {
+      await storage.patchChatSummaries(chatId, { weekSummaries: consolidatedWeekSummaries });
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw isAbortError(error) ? error : createAbortError();
+      }
+      const message = errorMessage(error);
+      for (const weekKey of consolidatedWeeks) {
+        failedWeeks.push({ weekKey, error: message });
+        delete consolidatedWeekSummaries[weekKey];
+      }
+      consolidatedWeeks.length = 0;
+    }
   }
 
   return {
-    generatedDays: Object.keys(result.newlyGeneratedDays),
-    consolidatedWeeks: Object.keys(result.newlyConsolidatedWeeks),
-    generatedDaySummaries: result.newlyGeneratedDays,
-    consolidatedWeekSummaries: result.newlyConsolidatedWeeks,
-    failedDays: result.failedDays,
-    failedWeeks: result.failedWeeks,
-    missingDayCount: result.missingDayCount,
-    processedDayCount: result.processedDayCount,
-    remainingMissingDayCount: result.remainingMissingDayCount,
+    generatedDays,
+    consolidatedWeeks,
+    generatedDaySummaries,
+    consolidatedWeekSummaries,
+    failedDays,
+    failedWeeks,
+    missingDayCount,
+    processedDayCount,
+    remainingMissingDayCount,
   };
 }

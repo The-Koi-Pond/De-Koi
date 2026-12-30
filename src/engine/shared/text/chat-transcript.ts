@@ -1,152 +1,295 @@
-// ──────────────────────────────────────────────
-// A chat as a plain transcript, for helpers that turn one mode's chat into another
-// ──────────────────────────────────────────────
-import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
+import { isRecord, readString } from "../value-readers";
 
 export interface TranscriptLine {
   role: string;
   name: string;
   content: string;
-  /** A hidden note (a scene summary), not something anyone said. */
   note: boolean;
 }
 
 export interface TranscriptNames {
-  /** Character names by card id. */
-  characters: Map<string, string>;
-  /** The one character's name when the chat has exactly one, for replies with no character id. */
+  characters: ReadonlyMap<string, string>;
   only: string | null;
   persona: string;
 }
 
-/** The chat's messages in order, each with who said it. Hidden notes (scene summaries) stay in, marked as notes. */
-export function chatTranscriptLines(messages: readonly JsonRecord[], names: TranscriptNames): TranscriptLine[] {
-  return [...messages]
-    .filter((message) => ["user", "assistant", "narrator"].includes(readString(message.role)))
-    .filter((message) => readString(message.content).trim())
-    .sort((a, b) => readString(a.createdAt).localeCompare(readString(b.createdAt)))
-    .map((message) => {
-      const role = readString(message.role);
-      const name =
-        role === "user"
-          ? names.persona
-          : role === "narrator"
-            ? "Narrator"
-            : (names.characters.get(readString(message.characterId)) ?? names.only ?? "Character");
-      const extra = parseRecord(message.extra);
-      return { role, name, content: readString(message.content).trim(), note: extra.hiddenFromUser === true };
-    });
+const LEADING_CHAPTER_HEADING = /^\s*(?:#{1,6}\s*)?(?:chapter\s+\d+[^\n]*|#{1,6}\s+[^\n]+)\n+/i;
+
+function parseObject(value: unknown): Record<string, unknown> {
+  if (isRecord(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
-/** The newest lines that fit in `maxChars`, oldest first, and how many earlier ones were left out. */
+function isHiddenFromAi(extra: Record<string, unknown>): boolean {
+  return extra.hiddenFromAI === true || extra.hiddenFromAi === true;
+}
+
+function formatTranscriptLine(line: TranscriptLine): string {
+  return line.name ? `${line.name}: ${line.content}` : line.content;
+}
+
+export function chatTranscriptLines(
+  messages: readonly Record<string, unknown>[],
+  names: TranscriptNames,
+): TranscriptLine[] {
+  const lines: TranscriptLine[] = [];
+
+  for (const message of messages) {
+    const extra = parseObject(message.extra);
+    if (isHiddenFromAi(extra)) continue;
+
+    const role = readString(message.role).trim();
+    const content = readString(message.content).trim();
+    if (!content) continue;
+
+    if (role === "user") {
+      lines.push({ role: "user", name: names.persona, content, note: false });
+      continue;
+    }
+
+    if (role === "assistant") {
+      const characterId = readString(message.characterId).trim();
+      const speaker = (characterId ? names.characters.get(characterId) : undefined) ?? names.only ?? "Character";
+      lines.push({ role: "assistant", name: speaker, content, note: false });
+      continue;
+    }
+
+    if (role === "narrator") {
+      lines.push({ role: "narrator", name: "", content: `(Story note) ${content}`, note: true });
+    }
+  }
+
+  return lines;
+}
+
 export function fitTranscript(lines: readonly TranscriptLine[], maxChars: number): { text: string; left: number } {
+  if (lines.length === 0 || maxChars <= 0) {
+    return { text: "", left: lines.length };
+  }
+
+  const formatted = lines.map(formatTranscriptLine);
   const kept: string[] = [];
-  let used = 0;
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index]!;
-    const text = line.note ? `(Story note) ${line.content}` : `${line.name}: ${line.content}`;
-    if (used + text.length > maxChars && kept.length > 0) return { text: kept.join("\n\n"), left: index + 1 };
-    kept.unshift(text);
-    used += text.length + 2;
+  let usedChars = 0;
+
+  for (let i = formatted.length - 1; i >= 0; i -= 1) {
+    const entry = formatted[i]!;
+    const separatorLength = kept.length > 0 ? 2 : 0;
+    if (usedChars + separatorLength + entry.length <= maxChars) {
+      kept.push(entry);
+      usedChars += separatorLength + entry.length;
+    } else {
+      break;
+    }
   }
-  return { text: kept.join("\n\n"), left: 0 };
+
+  if (kept.length === 0) {
+    const newest = formatted[formatted.length - 1]!;
+    return {
+      text: newest.slice(Math.max(0, newest.length - maxChars)),
+      left: lines.length - 1,
+    };
+  }
+
+  kept.reverse();
+  return {
+    text: kept.join("\n\n"),
+    left: lines.length - kept.length,
+  };
 }
 
-/**
- * A trance session (`metadata.trance`) as transcript lines, so it can be carried on or retold like a chat: what the
- * session was, how the listener felt going in, the script in the guide's voice (one line per part), and what they said
- * after their latest run. Empty until a script is written.
- */
+function describeTranceFinish(finishedBy: string): string {
+  switch (finishedBy) {
+    case "completed":
+      return "I finished the session";
+    case "gentle":
+      return "I left early with the gentle exit";
+    case "calm":
+      return "I left early with the calm exit";
+    case "stop":
+      return "I stopped early";
+    default:
+      return "";
+  }
+}
+
 export function tranceSessionLines(metadata: unknown, names: { guide: string; listener: string }): TranscriptLine[] {
-  const trance = parseRecord(parseRecord(metadata).trance);
-  const request = parseRecord(trance.request);
-  const rawScript = parseRecord(trance.script);
-  const rawBeats = Array.isArray(rawScript.beats) && rawScript.beats.length > 0 ? (rawScript.beats as unknown[]) : null;
-  const entries = rawBeats ?? (Array.isArray(rawScript.lines) ? (rawScript.lines as unknown[]) : []);
-  const parts: Array<{ phase: string; speaker: string; text: string[] }> = [];
-  for (const raw of entries) {
-    const item = parseRecord(raw);
-    const text = readString(item.text).trim();
-    if (!text) continue;
-    const phase = readString(item.phase);
-    const speaker = readString(item.speaker).trim() || names.guide;
-    if (parts.at(-1)?.phase === phase && parts.at(-1)?.speaker === speaker) parts.at(-1)!.text.push(text);
-    else parts.push({ phase, speaker, text: [text] });
+  const trance = parseObject(parseObject(metadata).trance);
+  const script = parseObject(trance.script);
+  const rawBeats = Array.isArray(script.beats) ? script.beats : [];
+  const rawLines = Array.isArray(script.lines) ? script.lines : [];
+
+  const scriptEntries: TranscriptLine[] = [];
+
+  if (rawBeats.length > 0) {
+    let currentPhase = "";
+    let currentGroup: string[] = [];
+    const flushBeatGroup = () => {
+      if (currentGroup.length === 0) return;
+      scriptEntries.push({
+        role: "assistant",
+        name: currentPhase ? `${names.guide} (${currentPhase})` : names.guide,
+        content: currentGroup.join("\n\n"),
+        note: false,
+      });
+      currentGroup = [];
+    };
+
+    for (const rawBeat of rawBeats) {
+      if (!isRecord(rawBeat)) continue;
+      const text = readString(rawBeat.text).trim();
+      if (!text) continue;
+      const phase = readString(rawBeat.phase).trim();
+      if (currentGroup.length > 0 && phase !== currentPhase) {
+        flushBeatGroup();
+      }
+      currentPhase = phase;
+      currentGroup.push(text);
+    }
+    flushBeatGroup();
   }
-  if (parts.length === 0) return [];
-  const say = (role: string, name: string, content: string): TranscriptLine => ({ role, name, content, note: false });
-  const pitch = parseRecord(request.pitch);
-  const about = [readString(pitch.title).trim(), readString(pitch.summary).trim() || readString(request.idea).trim()]
-    .filter(Boolean)
-    .join(": ");
-  const moods = Array.isArray(request.moods) ? request.moods.map((mood) => readString(mood)).filter(Boolean) : [];
-  const felt = [moods.join(", "), readString(request.moodNote).trim()].filter(Boolean).join(". ");
-  const run = parseRecord(Array.isArray(trance.runs) ? trance.runs[0] : null);
-  const rating = typeof run.rating === "number" ? `felt ${run.rating}/10` : "";
-  const after = [
-    run.finishedBy === "completed" ? "finished the session" : run.finishedBy ? "left the session early" : "",
-    rating,
-    run.fullyAwake === false ? "wasn't fully awake at first" : "",
-    readString(run.note).trim() ? `said: ${readString(run.note).trim()}` : "",
-  ].filter(Boolean);
-  return [
-    ...(about ? [say("narrator", "The session", about)] : []),
-    ...(felt ? [say("user", names.listener, `(Before the session, how I feel) ${felt}`)] : []),
-    ...parts.map((part) =>
-      say(
-        "assistant",
-        part.phase ? `${part.speaker} (${part.phase})` : part.speaker,
-        part.text.join(rawBeats ? "\n\n" : " "),
-      ),
-    ),
-    ...(after.length > 0 ? [say("user", names.listener, `(After the session) I ${after.join("; ")}.`)] : []),
-  ];
+
+  if (scriptEntries.length === 0 && rawLines.length > 0) {
+    let currentPhase = "";
+    let currentGroup: string[] = [];
+    const flushLineGroup = () => {
+      if (currentGroup.length === 0) return;
+      scriptEntries.push({
+        role: "assistant",
+        name: currentPhase ? `${names.guide} (${currentPhase})` : names.guide,
+        content: currentGroup.join(" "),
+        note: false,
+      });
+      currentGroup = [];
+    };
+
+    for (const rawLine of rawLines) {
+      if (!isRecord(rawLine)) continue;
+      const text = readString(rawLine.text).trim();
+      if (!text) continue;
+      const phase = readString(rawLine.phase).trim();
+      if (currentGroup.length > 0 && phase !== currentPhase) {
+        flushLineGroup();
+      }
+      currentPhase = phase;
+      currentGroup.push(text);
+    }
+    flushLineGroup();
+  }
+
+  if (scriptEntries.length === 0) {
+    return [];
+  }
+
+  const lines: TranscriptLine[] = [];
+  const request = parseObject(trance.request);
+  const pitch = parseObject(request.pitch);
+  const pitchTitle = readString(pitch.title).trim();
+  const pitchSummary = readString(pitch.summary).trim();
+  const idea = readString(request.idea).trim();
+
+  if (pitchTitle || pitchSummary) {
+    const label = pitchTitle && pitchSummary ? `${pitchTitle}: ${pitchSummary}` : pitchTitle || pitchSummary;
+    lines.push({ role: "system", name: "", content: `The session: ${label}`, note: true });
+  } else if (idea) {
+    lines.push({ role: "system", name: "", content: `The session: ${idea}`, note: true });
+  }
+
+  const moods = Array.isArray(request.moods)
+    ? request.moods
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((s) => s.trim())
+    : [];
+  const moodNote = readString(request.moodNote).trim();
+  const beforeText = [moods.join(", "), moodNote].filter(Boolean).join(". ");
+  if (beforeText) {
+    lines.push({
+      role: "user",
+      name: names.listener,
+      content: `(Before the session, how I feel) ${beforeText}`,
+      note: true,
+    });
+  }
+
+  lines.push(...scriptEntries);
+
+  const runs = Array.isArray(trance.runs) ? trance.runs : [];
+  const latestRun = runs.length > 0 && isRecord(runs[0]) ? runs[0] : null;
+  if (latestRun) {
+    const afterParts: string[] = [];
+    const finishText = describeTranceFinish(readString(latestRun.finishedBy).trim());
+    if (finishText) afterParts.push(finishText);
+    if (typeof latestRun.rating === "number" && Number.isFinite(latestRun.rating)) {
+      afterParts.push(`felt ${latestRun.rating}/10`);
+    }
+    if (latestRun.fullyAwake === false) {
+      afterParts.push("wasn't fully awake after");
+    }
+    const note = readString(latestRun.note).trim();
+    if (note) {
+      afterParts.push(`said: ${note}`);
+    }
+    if (afterParts.length > 0) {
+      const joined = afterParts.join("; ");
+      lines.push({
+        role: "user",
+        name: names.listener,
+        content: `(After the session) ${joined.endsWith(".") ? joined : `${joined}.`}`,
+        note: true,
+      });
+    }
+  }
+
+  return lines;
 }
 
-const FANFIC_LEADING_HEADING = /^\s*(?:#{1,6}\s*)?(?:chapter\s+\d+[^\n]*|#{1,6}\s+[^\n]+)\n+/i;
-
-/**
- * A fanfic's canon chapters in reading order (main chapters followed by their prefix-normalized canon extras,
- * excluding non-canon side stories and orphaned extras). Lives in shared transcript helpers so other modes never
- * import fanfic internals directly.
- */
-export function fanficCanonChapterLines(messages: readonly JsonRecord[]): TranscriptLine[] {
+export function fanficCanonChapterLines(messages: readonly Record<string, unknown>[]): TranscriptLine[] {
   const mains: Array<{ mainNumber: number; content: string }> = [];
   const linked: Array<{ parentChapter: number; canon: boolean; content: string }> = [];
 
   for (const message of messages) {
-    if (readString(message.role) !== "assistant") continue;
-    const content = readString(message.content).replace(FANFIC_LEADING_HEADING, "").trim();
-    const rawExtra = parseRecord(message.extra).fanficExtra;
-    if (isRecord(rawExtra)) {
-      const parent = rawExtra.parentChapter;
-      if (typeof parent === "number" && Number.isInteger(parent) && parent > 0) {
-        linked.push({ parentChapter: parent, canon: rawExtra.canon === true, content });
-        continue;
-      }
+    if (readString(message.role).trim() !== "assistant") continue;
+    const rawContent = readString(message.content).replace(LEADING_CHAPTER_HEADING, "").trim();
+    const extra = parseObject(message.extra);
+    const fanficExtra = parseObject(extra.fanficExtra);
+    const parentChapter = fanficExtra.parentChapter;
+    if (typeof parentChapter === "number" && Number.isInteger(parentChapter) && parentChapter > 0) {
+      linked.push({
+        parentChapter,
+        canon: fanficExtra.canon === true,
+        content: rawContent,
+      });
+    } else {
+      mains.push({ mainNumber: mains.length + 1, content: rawContent });
     }
-    mains.push({ mainNumber: mains.length + 1, content });
   }
 
-  const canonChains = new Map<number, Array<{ canon: boolean; content: string }>>();
+  const chains = new Map<number, Array<{ content: string; canon: boolean }>>();
   for (const entry of linked) {
     if (entry.parentChapter > mains.length) continue;
-    const chain = canonChains.get(entry.parentChapter) ?? [];
+    const chain = chains.get(entry.parentChapter) ?? [];
     const canon = entry.canon && (chain.at(-1)?.canon ?? true);
-    chain.push({ canon, content: entry.content });
-    canonChains.set(entry.parentChapter, chain);
+    chain.push({ content: entry.content, canon });
+    chains.set(entry.parentChapter, chain);
   }
 
-  const lines: TranscriptLine[] = [];
+  const result: TranscriptLine[] = [];
   for (const main of mains) {
     if (main.content) {
-      lines.push({ role: "assistant", name: "Chapter", content: main.content, note: false });
+      result.push({ role: "assistant", name: "Chapter", content: main.content, note: false });
     }
-    for (const extra of canonChains.get(main.mainNumber) ?? []) {
+    const extras = chains.get(main.mainNumber) ?? [];
+    for (const extra of extras) {
       if (extra.canon && extra.content) {
-        lines.push({ role: "assistant", name: "Chapter", content: extra.content, note: false });
+        result.push({ role: "assistant", name: "Chapter", content: extra.content, note: false });
       }
     }
   }
-  return lines;
+
+  return result;
 }

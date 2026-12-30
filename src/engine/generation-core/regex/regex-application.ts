@@ -1,175 +1,171 @@
 import { regexScriptSurfaces } from "../../shared/regex/regex-apply-mode";
 import { applyRegexScriptReplacement } from "../../shared/regex/regex-script-application";
 
-type RegexPlacement = "ai_output" | "user_input";
-
-type RegexScriptLike = {
-  enabled?: unknown;
-  findRegex?: unknown;
-  flags?: unknown;
-  replaceString?: unknown;
-  trimStrings?: unknown;
-  placement?: unknown;
-  promptOnly?: unknown;
-  applyMode?: unknown;
-  minDepth?: unknown;
-  maxDepth?: unknown;
-  characterId?: unknown;
-  targetCharacterIds?: unknown;
-};
-
-export type RegexMessageLike = {
+export interface RegexMessageLike {
   role: string;
   content: string;
   contextKind?: string;
   contextSegments?: Array<{
     role?: string;
     content: string;
+    images?: string[];
     contextKind?: string;
     contextPriority?: number;
     displayName?: string;
   }>;
-};
+}
 
-type RegexMacroResolver = (value: string) => string;
-
-type ApplyRegexScriptOptions = {
-  resolveMacros?: RegexMacroResolver;
+interface ApplyRegexScriptsOptions {
+  resolveMacros?: (value: string) => string;
   targetCharacterId?: string | null;
-};
-
-function isEnabled(value: unknown): boolean {
-  return value === true || value === "true";
 }
 
-function appliesToPrompt(script: RegexScriptLike): boolean {
-  const characterScoped =
-    parseTargetCharacterIds(script.targetCharacterIds).length > 0 ||
-    parseTargetCharacterIds(script.characterId).length > 0;
-  return regexScriptSurfaces(script, characterScoped).prompt;
+function isTruthyFlag(value: unknown): boolean {
+  return value === true || value === "true" || value === 1 || value === "1";
 }
 
-function parsePlacement(value: unknown): RegexPlacement[] {
+function parseStringArray(value: unknown): string[] {
   if (Array.isArray(value)) {
-    return value.filter((entry): entry is RegexPlacement => entry === "ai_output" || entry === "user_input");
+    return value
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
   }
-  if (typeof value !== "string") return [];
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return parsePlacement(parsed);
-  } catch {
-    return value === "ai_output" || value === "user_input" ? [value] : [];
-  }
-}
-
-function parseTrimStrings(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((entry): entry is string => typeof entry === "string");
-  if (typeof value !== "string") return [];
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseTargetCharacterIds(value: unknown): string[] {
-  if (Array.isArray(value))
-    return value.filter((entry): entry is string => typeof entry === "string" && !!entry.trim());
-  if (typeof value !== "string") return [];
-  const trimmed = value.trim();
-  if (!trimmed) return [];
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    return parseTargetCharacterIds(parsed);
-  } catch {
-    return [trimmed];
-  }
-}
-
-function scriptAppliesToTarget(script: RegexScriptLike, options: ApplyRegexScriptOptions | undefined): boolean {
-  const targetIds = [
-    ...parseTargetCharacterIds(script.targetCharacterIds),
-    ...parseTargetCharacterIds(script.characterId),
-  ];
-  if (targetIds.length === 0) return true;
-  const targetCharacterId = options?.targetCharacterId?.trim();
-  return !!targetCharacterId && targetIds.includes(targetCharacterId);
-}
-
-function depthValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function resolveScriptString(value: string, options: ApplyRegexScriptOptions | undefined): string {
-  return options?.resolveMacros ? options.resolveMacros(value) : value;
-}
-
-function applyRegexScriptsToPromptText(
-  text: string,
-  scripts: RegexScriptLike[],
-  placement: RegexPlacement,
-  depth: number,
-  options?: ApplyRegexScriptOptions,
-): string {
-  let result = text;
-  for (const script of scripts) {
-    if (!isEnabled(script.enabled)) continue;
-    if (!appliesToPrompt(script)) continue;
-    if (!scriptAppliesToTarget(script, options)) continue;
-    if (!parsePlacement(script.placement).includes(placement)) continue;
-
-    const minDepth = depthValue(script.minDepth);
-    const maxDepth = depthValue(script.maxDepth);
-    if (minDepth != null && depth < minDepth) continue;
-    if (maxDepth != null && depth > maxDepth) continue;
-
-    const findRegex = typeof script.findRegex === "string" ? resolveScriptString(script.findRegex, options) : "";
-    if (!findRegex) continue;
-
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
     try {
-      const flags = typeof script.flags === "string" ? script.flags : "";
-      const re = new RegExp(findRegex, flags);
-      const replacement = typeof script.replaceString === "string" ? script.replaceString : "";
-      result = applyRegexScriptReplacement(result, re, replacement, parseTrimStrings(script.trimStrings), (value) =>
-        resolveScriptString(value, options),
-      );
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean);
+      }
     } catch {
-      /* invalid regex — skip */
+      return [trimmed];
     }
   }
-  return result;
+  return [];
 }
 
-/**
- * Runs prompt regex scripts over the chat history in an outgoing prompt. Placements name chat messages
- * (User Input and AI Output, as in SillyTavern), so the system prompt, cards, memory and continuity blocks,
- * lore and injections are left alone: a script that cleans chat text must not strip De-Koi's own markup.
- */
-export function applyRegexScriptsToPromptMessages<T extends RegexMessageLike>(
-  messages: T[],
-  scripts: RegexScriptLike[],
-  options?: ApplyRegexScriptOptions,
+function parseNullableDepth(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function targetCharacterIdsForScript(script: Record<string, unknown>): string[] {
+  const ids = new Set<string>();
+  if (typeof script.characterId === "string" && script.characterId.trim()) {
+    ids.add(script.characterId.trim());
+  }
+  for (const id of parseStringArray(script.targetCharacterIds)) {
+    ids.add(id);
+  }
+  return [...ids];
+}
+
+export function applyRegexScriptsToPromptMessages(
+  messages: RegexMessageLike[],
+  scripts: ReadonlyArray<Record<string, unknown>>,
+  options?: ApplyRegexScriptsOptions,
 ): void {
-  if (scripts.length === 0 || messages.length === 0) return;
+  if (messages.length === 0 || scripts.length === 0) return;
+
+  const activeTargetCharacterId =
+    typeof options?.targetCharacterId === "string" && options.targetCharacterId.trim()
+      ? options.targetCharacterId.trim()
+      : null;
+
+  interface PreparedScript {
+    regex: RegExp;
+    replaceString: string;
+    trimStrings: string[];
+    placement: Set<string>;
+    minDepth: number | null;
+    maxDepth: number | null;
+  }
+
+  const prepared: PreparedScript[] = [];
+
+  for (const script of scripts) {
+    if (!isTruthyFlag(script.enabled)) continue;
+
+    const targetIds = targetCharacterIdsForScript(script);
+    const characterScoped = targetIds.length > 0;
+    if (!regexScriptSurfaces(script, characterScoped).prompt) continue;
+
+    if (characterScoped && (!activeTargetCharacterId || !targetIds.includes(activeTargetCharacterId))) {
+      continue;
+    }
+
+    const placement = new Set(parseStringArray(script.placement));
+    if (placement.size === 0) continue;
+
+    const rawPattern = typeof script.findRegex === "string" ? script.findRegex : "";
+    if (!rawPattern) continue;
+
+    const pattern = options?.resolveMacros ? options.resolveMacros(rawPattern) : rawPattern;
+    if (!pattern) continue;
+
+    const flags = typeof script.flags === "string" && script.flags.trim() ? script.flags.trim() : "gi";
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern, flags);
+    } catch {
+      continue;
+    }
+
+    prepared.push({
+      regex,
+      replaceString: typeof script.replaceString === "string" ? script.replaceString : "",
+      trimStrings: parseStringArray(script.trimStrings),
+      placement,
+      minDepth: parseNullableDepth(script.minDepth),
+      maxDepth: parseNullableDepth(script.maxDepth),
+    });
+  }
+
+  if (prepared.length === 0) return;
+
   const totalMessages = messages.length;
-  for (let index = 0; index < totalMessages; index++) {
+
+  for (let index = 0; index < totalMessages; index += 1) {
     const message = messages[index]!;
     if (message.contextKind !== "history") continue;
-    const placement = message.role === "user" ? "user_input" : "ai_output";
+
+    const placementKey = message.role === "user" ? "user_input" : message.role === "assistant" ? "ai_output" : null;
+    if (!placementKey) continue;
+
     const depth = totalMessages - 1 - index;
-    const transformedContent = applyRegexScriptsToPromptText(message.content, scripts, placement, depth, options);
-    if (message.contextSegments?.length && transformedContent !== message.content) {
-      const transformedSegments = message.contextSegments.map((segment) => ({
-        ...segment,
-        content: applyRegexScriptsToPromptText(segment.content, scripts, placement, depth, options),
-      }));
-      if (transformedSegments.map((segment) => segment.content).join("\n\n") === transformedContent) {
-        message.contextSegments = transformedSegments;
-      } else {
-        delete message.contextSegments;
+    const original = message.content;
+    let updated = original;
+
+    for (const script of prepared) {
+      if (!script.placement.has(placementKey)) continue;
+      if (script.minDepth !== null && depth < script.minDepth) continue;
+      if (script.maxDepth !== null && depth > script.maxDepth) continue;
+
+      script.regex.lastIndex = 0;
+      updated = applyRegexScriptReplacement(
+        updated,
+        script.regex,
+        script.replaceString,
+        script.trimStrings,
+        options?.resolveMacros,
+      );
+    }
+
+    if (updated !== original) {
+      message.content = updated;
+      if (message.contextSegments?.length) {
+        if (message.contextSegments.length === 1) {
+          message.contextSegments = [{ ...message.contextSegments[0]!, content: updated }];
+        } else {
+          delete message.contextSegments;
+        }
       }
     }
-    message.content = transformedContent;
   }
 }
