@@ -573,8 +573,8 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        notation: { type: "string", description: "Dice notation to roll, such as 1d20+5 or 2d6." },
-        reason: { type: "string", description: "Optional reason or skill check label for the roll." },
+        notation: { type: "string", description: "Dice notation to roll (e.g. 1d20, 2d6+3)." },
+        reason: { type: "string", description: "Optional reason for the roll." },
       },
       required: ["notation"],
     },
@@ -585,13 +585,17 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        type: { type: "string", description: "Category of state update (world, character, inventory, quest, custom)." },
-        target: { type: "string", description: "Target entity or tracker section." },
-        key: { type: "string", description: "Field or attribute key to update." },
-        value: { type: "string", description: "New value to store." },
-        description: { type: "string", description: "Optional summary of why the state changed." },
+        type: {
+          type: "string",
+          description: "Kind of state update to apply.",
+          enum: ["stat_change", "inventory_add", "inventory_remove", "quest_update", "location_change", "time_advance"],
+        },
+        target: { type: "string", description: "Target character, player, or world scope." },
+        key: { type: "string", description: "Field, stat, item, or quest key to update." },
+        value: { type: "string", description: "New value or delta for the target key." },
+        description: { type: "string", description: "Optional human-readable note for the change." },
       },
-      required: ["type", "target", "key"],
+      required: ["type", "target", "key", "value"],
     },
   },
   {
@@ -600,8 +604,8 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        characterName: { type: "string", description: "Name of the character whose expression is changing." },
-        expression: { type: "string", description: "Target expression label from the character's sprite set." },
+        characterName: { type: "string", description: "Name of the character whose expression should change." },
+        expression: { type: "string", description: "Expression label to display." },
       },
       required: ["characterName", "expression"],
     },
@@ -612,11 +616,25 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        eventType: { type: "string", description: "Short type identifier for the triggered event." },
-        description: { type: "string", description: "Description of what happens in the event." },
+        eventType: {
+          type: "string",
+          description: "Category of event to trigger.",
+          enum: [
+            "npc_entrance",
+            "npc_exit",
+            "quest_start",
+            "quest_complete",
+            "scene_change",
+            "combat_start",
+            "combat_end",
+            "revelation",
+            "custom",
+          ],
+        },
+        description: { type: "string", description: "Summary of the event that occurred." },
         involvedCharacters: {
           type: "array",
-          description: "Optional list of character names involved in the event.",
+          description: "Characters involved in the event.",
           items: { type: "string" },
         },
       },
@@ -629,7 +647,7 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Keywords or topic to search for in active lorebooks." },
+        query: { type: "string", description: "Search query text." },
         category: { type: "string", description: "Optional lorebook category filter." },
       },
       required: ["query"],
@@ -684,7 +702,7 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        key: { type: "string", description: "Variable name to look up." },
+        key: { type: "string", description: "Variable key to read." },
       },
       required: ["key"],
     },
@@ -695,8 +713,8 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        key: { type: "string", description: "Variable name to set." },
-        value: { type: "string", description: "String value to store." },
+        key: { type: "string", description: "Variable key to write." },
+        value: { type: "string", description: "Variable value to store." },
       },
       required: ["key", "value"],
     },
@@ -715,10 +733,19 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Search query, mood, genre, or track name." },
-        limit: { type: "integer", description: "Maximum number of candidates to return." },
+        mood: { type: "string", description: "Target scene mood or atmosphere." },
+        query: { type: "string", description: "Search query for music candidates." },
+        energy: {
+          type: "string",
+          description: "Desired track energy level.",
+          enum: ["low", "medium", "high"],
+        },
+        vocals: {
+          type: "string",
+          description: "Preference for instrumental or vocal tracks.",
+          enum: ["instrumental", "vocals", "either"],
+        },
       },
-      required: ["query"],
     },
   },
   {
@@ -727,11 +754,15 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        trackId: { type: "string", description: "Identifier or URI of the track to play." },
-        title: { type: "string", description: "Optional display title of the track." },
-        artist: { type: "string", description: "Optional artist name." },
+        videoId: { type: "string", description: "Track video identifier to play." },
+        title: { type: "string", description: "Track title." },
+        channel: { type: "string", description: "Track artist or channel name." },
+        durationSeconds: { type: "number", description: "Track duration in seconds." },
+        thumbnailUrl: { type: "string", description: "Thumbnail image URL." },
+        score: { type: "number", description: "Candidate relevance score." },
+        reason: { type: "string", description: "Reason this track fits the scene." },
       },
-      required: ["trackId"],
+      required: ["videoId"],
     },
   },
   {
@@ -740,7 +771,8 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        volume: { type: "number", description: "Target volume level (0 to 100)." },
+        volume: { type: "number", description: "Target playback volume." },
+        reason: { type: "string", description: "Optional reason for changing volume." },
       },
       required: ["volume"],
     },
@@ -751,11 +783,14 @@ export const BUILT_IN_TOOLS: ToolDefinition[] = [
     parameters: {
       type: "object",
       properties: {
-        trackId: { type: "string", description: "Identifier of the track receiving feedback." },
-        rating: { type: "string", description: "Feedback sentiment (e.g. like, dislike, skip)." },
-        note: { type: "string", description: "Optional note explaining the feedback." },
+        action: {
+          type: "string",
+          description: "Feedback action to record.",
+          enum: ["play", "skip", "like", "dislike"],
+        },
+        videoId: { type: "string", description: "Track video identifier." },
       },
-      required: ["trackId", "rating"],
+      required: ["action", "videoId"],
     },
   },
 ];

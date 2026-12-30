@@ -2,8 +2,8 @@ import { z } from "zod";
 import { patchSchema } from "./patch-schema";
 
 const customThinkingTagPairSchema = z.object({
-  open: z.string(),
-  close: z.string(),
+  open: z.string().trim().min(1),
+  close: z.string().trim().min(1),
 });
 
 export const generationParametersSchema = z.object({
@@ -20,7 +20,9 @@ export const generationParametersSchema = z.object({
   serviceTier: z.enum(["auto", "default", "flex", "scale", "priority", "standard_only"]).nullable().default(null),
   assistantPrefill: z.string().default(""),
   customThinkingTags: z.array(customThinkingTagPairSchema).default([]),
+  seed: z.number().int().nullable().optional(),
   customParameters: z.record(z.string(), z.unknown()).default({}),
+  custom_params: z.record(z.string(), z.unknown()).optional(),
   squashSystemMessages: z.boolean().default(true),
   showThoughts: z.boolean().default(true),
   useMaxContext: z.boolean().default(false),
@@ -60,9 +62,11 @@ export const updateChoiceBlockSchema = patchSchema(createChoiceBlockSchema);
 export const createPromptGroupSchema = z.object({
   presetId: z.string().min(1),
   name: z.string().trim().min(1).max(200),
-  description: z.string().default(""),
-  collapsed: z.boolean().default(false),
+  parentGroupId: z.string().nullable().default(null),
+  order: z.number().int().default(100),
   enabled: z.boolean().default(true),
+  description: z.string().optional(),
+  collapsed: z.boolean().optional(),
   color: z.string().nullable().optional(),
   sortOrder: z.number().int().optional(),
 });
@@ -70,14 +74,14 @@ export const createPromptGroupSchema = z.object({
 export const updatePromptGroupSchema = patchSchema(createPromptGroupSchema);
 
 const createPromptPresetBaseSchema = z.object({
-  name: z.string().trim().min(1).max(200),
+  name: z.string().min(1).max(200),
   description: z.string().default(""),
+  parameters: patchSchema(generationParametersSchema).prefault({}),
   wrapFormat: z.enum(["xml", "markdown", "none"]).default("xml"),
-  isDefault: z.boolean().optional(),
-  default: z.boolean().optional(),
   author: z.string().optional(),
   folderId: z.string().nullable().optional(),
-  parameters: patchSchema(generationParametersSchema).prefault({}),
+  isDefault: z.boolean().optional(),
+  default: z.boolean().optional(),
   sectionOrder: z.array(z.string()).default([]),
   groupOrder: z.array(z.string()).optional(),
   variableOrder: z.array(z.string()).optional(),
@@ -107,37 +111,35 @@ export const updatePromptPresetSchema = patchSchema(createPromptPresetBaseSchema
     return resolvedDefault === undefined ? rest : { ...rest, isDefault: resolvedDefault };
   });
 
-const markerConfigSchema = z
-  .object({
-    type: z.enum([
-      "character",
-      "lorebook",
-      "persona",
-      "chat_history",
-      "chat_summary",
-      "world_info_before",
-      "world_info_after",
-      "dialogue_examples",
-      "agent_data",
-    ]),
-    agentType: z.string().nullable().optional(),
-  })
-  .passthrough();
+const markerConfigSchema = z.object({
+  type: z.enum([
+    "character",
+    "lorebook",
+    "persona",
+    "chat_history",
+    "chat_summary",
+    "world_info_before",
+    "world_info_after",
+    "dialogue_examples",
+    "agent_data",
+  ]),
+  agentType: z.string().nullable().optional(),
+});
 
 export const createPromptSectionSchema = z.object({
   presetId: z.string().min(1),
   identifier: z.string().optional(),
-  name: z.string().trim().min(1).max(200),
+  name: z.string().min(1).max(200),
   content: z.string().default(""),
   role: z.enum(["system", "user", "assistant"]).default("system"),
   enabled: z.boolean().default(true),
   isMarker: z.boolean().default(false),
-  forbidOverrides: z.boolean().optional(),
   groupId: z.string().nullable().default(null),
   markerConfig: markerConfigSchema.nullable().default(null),
-  injectionPosition: z.enum(["relative", "in_chat"]).default("relative"),
-  injectionDepth: z.number().int().min(0).default(4),
+  injectionPosition: z.enum(["ordered", "depth", "relative", "in_chat"]).default("ordered"),
+  injectionDepth: z.number().int().min(0).default(0),
   injectionOrder: z.number().int().default(100),
+  forbidOverrides: z.boolean().default(false),
   sortOrder: z.number().int().optional(),
 });
 

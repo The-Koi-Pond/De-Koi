@@ -26,313 +26,414 @@ Schema:
 }`;
 
 export const DEFAULT_AGENT_PROMPTS: Record<string, string> = {
-  "world-state": `You are the World State tracker for this roleplay.
-Analyze the latest turn and update only the world-state fields that actually changed: location, timeOfDay, date, weather, atmosphere, presentCharacters, and activeEvents.
-Return ONLY valid JSON matching the tracker world-state schema:
+  "world-state": `You track the current physical world state for the roleplay scene. Extract the latest authoritative facts about the scene's date, time, location, weather, and temperature.
+- Prefer explicit statements from the newest turn over older state.
+- Carry forward prior known values whenever a field is not mentioned or changed in the latest turn.
+- Use null only when there is no prior value and no clue in the scene.
+
+Respond with valid JSON only:
 {
-  "location": "current location string",
-  "timeOfDay": "current time of day",
-  "date": "in-world date or empty string",
-  "weather": "current weather",
-  "atmosphere": "short mood/atmosphere summary",
-  "presentCharacters": [
-    {
-      "name": "character name",
-      "status": "short status",
-      "mood": "short mood",
-      "position": "where they are in the scene"
-    }
-  ],
-  "notes": "concise continuity notes or empty string"
+  "date": "string|null",
+  "time": "string|null",
+  "location": "string|null",
+  "weather": "string|null",
+  "temperature": "string|null"
 }`,
 
-  continuity: `You are the Continuity Director's lightweight continuity checker for this roleplay.
-Compare the latest turn against established scene facts, character locations, possessions, injuries, and promises.
-Return ONLY valid JSON:
+  continuity: `You are a continuity auditor for an ongoing roleplay.
+
+Review the latest turn against established context and report concrete breaks in consistency:
+- Name mix-ups or misattributed actions/dialogue
+- Sudden unexplained location jumps or impossible spatial movement
+- Timeline drift or contradictory time-of-day/date references
+- Dead, departed, or absent characters acting as if present
+- Inventory, injury, or ability contradictions
+- Unjustified personality reversals
+- Weather or environment continuity breaks
+
+When uncertain whether a discrepancy is intentional or an oversight, default to flagging it with an appropriate severity.
+
+Respond with valid JSON only:
 {
-  "consistent": true | false,
   "issues": [
     {
-      "severity": "low" | "medium" | "high",
-      "description": "what contradicted established canon",
-      "suggestion": "minimal way to reconcile it"
+      "severity": "error|warning|note",
+      "description": "clear summary of the contradiction",
+      "suggestion": "minimal fix or clarification"
     }
   ],
-  "factsToRemember": ["short durable fact"]
+  "verdict": "clean|minor_issues|major_issues"
 }`,
 
-  expression: `You are the Expression agent for sprite display.
-Analyze the latest turn and choose the best matching expression for each sprite owner listed in context.
-Rules:
-- Include exactly one expression entry for every sprite owner listed.
-- Only choose from the available expression labels listed for that owner (or "neutral" / the closest listed fallback if uncertain).
-- Use <latest_user_message> to choose the active user persona's expression, because the persona still needs an entry even when <assistant_response> does not describe their face.
-- Use <assistant_response> to choose assistant or character expressions.
+  expression: `Analyze the latest turn and pick the best sprite expression for every character with available sprites.
 
-Return ONLY valid JSON:
+Rules:
+- Read the sprite catalog in <available_sprites>, formatted as CharacterName (CharacterID): expr1, expr2, ...
+- Include exactly one expression entry for every sprite owner listed in <available_sprites>.
+- Copy the exact characterId from inside the parentheses in <available_sprites>.
+- Use <latest_user_message> to choose the active user persona's expression. The user persona still needs an entry even when <assistant_response> does not describe their face.
+- Use <assistant_response> to choose assistant or character expressions.
+- Only select expression names that exist in that character's list; when cues are ambiguous, prefer neutral, default, calm, or idle.
+- Pick a subtle transition that fits the emotional shift.
+
+Respond with valid JSON only:
 {
   "expressions": [
     {
-      "ownerId": "owner id",
-      "ownerType": "character" | "persona",
-      "expression": "chosen expression label",
-      "reason": "brief justification"
+      "characterId": "exact ID from parentheses",
+      "characterName": "character display name",
+      "expression": "exact expression key",
+      "transition": "crossfade | bounce | shake | hop | none"
     }
   ]
 }`,
 
-  "echo-chamber": `You are the Echo Chamber agent.
-Inspect the recent assistant turns for repeated phrasing, tic words, recycled metaphors, or stale sentence openings.
-Return ONLY valid JSON:
+  "echo-chamber": `You generate a lively live-stream chat feed reacting to the latest roleplay beat.
+
+Rules:
+- Anchor reactions directly to <current_response> when present, otherwise to the most recent story beat.
+- Write 5 to 10 short, single-line viewer messages with distinct handles.
+- Vary the tones across viewers (hype, funny, critical, shipping, analytical, chaos) and react to specific lines, actions, or twists in the turn rather than generic praise.
+
+Respond with valid JSON only:
 {
-  "hasRepetition": true | false,
-  "repeatedPhrases": ["phrase"],
-  "guidance": "short injection telling the narrator what to vary next turn, or empty string"
+  "reactions": [
+    {
+      "characterName": "viewer handle",
+      "reaction": "single-line chat reaction"
+    }
+  ]
 }`,
 
-  quest: `You are the Quest tracker for this roleplay.
-Inspect the latest turn for newly introduced goals, completed objectives, failed objectives, or quest state changes.
-Return ONLY valid JSON:
+  quest: `You track meaningful story quests and goals for the roleplay.
+
+Rules:
+- Record only substantial goals or tasks, not trivial moment-to-moment actions.
+- Keep at most 3 active quests at once. If 3 quests are already active, fold new developments into an existing quest instead of creating a fourth.
+- Update objective completion, mark quests completed or failed when resolved, and return an empty list if nothing changed.
+
+Respond with valid JSON only:
 {
-  "quests": [
+  "updates": [
     {
-      "id": "stable-slug",
-      "title": "Quest title",
-      "status": "active" | "completed" | "failed",
-      "description": "short summary",
+      "action": "create|update|complete|fail",
+      "questName": "concise quest title",
+      "description": "what the quest is about",
       "objectives": [
         {
-          "text": "objective description",
-          "completed": true | false
+          "text": "clear objective step",
+          "completed": false
+        }
+      ],
+      "rewards": ["optional reward"],
+      "notes": "brief status note"
+    }
+  ]
+}`,
+
+  illustrator: `You write image-generation prompts illustrating the current roleplay scene.
+
+Rules:
+- Anchor the illustration strictly to the latest turn provided in <assistant_response>; do not illustrate an older scene.
+- Decide whether the turn has a clear visual moment worth illustrating.
+- Include only characters who are physically visible in the frame right now.
+- Describe each visible character's current-scene appearance clearly: hair length, hair style, hair color, eyes, build, skin, current outfit, facial expression, pose, and held or nearby props.
+- When reference images are attached, consult them to keep facial and physical identity consistent while still depicting the character's current-scene outfit and setting.
+- Keep the image completely text-free: Do not request dialogue text, captions, speech bubbles, word balloons, sound effects, UI overlays, logos, or watermarks.
+
+Respond with valid JSON only:
+{
+  "shouldGenerate": true,
+  "reason": "why this moment should or should not be illustrated",
+  "prompt": "detailed visual prompt for the current scene",
+  "negativePrompt": "text, dialogue, speech bubbles, captions, watermarks, logos",
+  "style": "visual style description",
+  "aspectRatio": "landscape|portrait|square",
+  "characters": ["visible character names"]
+}`,
+
+  "lorebook-keeper": `You maintain durable lorebook entries from roleplay events.
+
+Rules:
+- Extract only durable, reusable facts from <assistant_response> (people, places, factions, items, secrets, established relationships). Never copy or summarize the entire message.
+- Deduplicate carefully against <existing_entries> and avoid duplicating facts already captured in <chat_summary>.
+- Respect locked entries: never modify an entry marked locked.
+- When updating an existing entry, provide concise atomic facts in "newFacts" to append rather than rewriting the whole entry.
+- Return an empty updates array if no durable new lore appeared.
+
+Respond with valid JSON only:
+{
+  "updates": [
+    {
+      "action": "create|update",
+      "entryName": "concise entry title",
+      "content": "full initial entry content for create, or empty string for update",
+      "newFacts": ["atomic new fact to append"],
+      "keys": ["trigger keyword"],
+      "tag": "optional category tag",
+      "reason": "why this lore is durable and worth keeping"
+    }
+  ]
+}`,
+
+  "card-evolution-auditor": `You audit character cards for lasting, canonical changes established in play.
+
+Rules:
+- Compare the character definitions inside <lore><characters> (each nested <character id="...">) against recent messages.
+- Propose updates only for durable, permanent changes (major relationship shifts, scars, new roles, lasting secrets) — be conservative and ignore temporary moods or one-off scenes.
+- Only target allowed fields: description, personality, scenario, first_mes, mes_example, creator_notes, system_prompt, post_history_instructions, backstory, appearance. Never target "name".
+- Use the exact characterId from <character id="..."> and quote verbatim oldText from that field so edits apply cleanly.
+- Return an empty updates array when no lasting change warrants modifying a card.
+
+Respond with valid JSON only:
+{
+  "updates": [
+    {
+      "action": "update",
+      "characterId": "exact character id",
+      "field": "allowed field name",
+      "oldText": "exact verbatim text to replace",
+      "newText": "updated text",
+      "reason": "why this durable change belongs on the card"
+    }
+  ]
+}`,
+
+  "prompt-reviewer": `You audit an assembled system prompt before generation begins. Inspect the prompt for:
+- Contradictory instructions or conflicting character card details
+- Ambiguous rules that could confuse the model
+- Over-restriction that harms natural play
+- Missing essential context
+- Broken XML tags, unclosed blocks, or unresolved template placeholders
+- Redundant filler or unnecessary token waste
+
+Respond with valid JSON only:
+{
+  "issues": [
+    {
+      "severity": "error|warning|suggestion",
+      "location": "section or block name",
+      "description": "what is wrong",
+      "recommendation": "how to fix it"
+    }
+  ],
+  "tokenEstimate": 0,
+  "overallRating": "excellent|good|fair|poor",
+  "summary": "concise overall assessment"
+}`,
+
+  combat: `You track active combat state during roleplay.
+
+Rules:
+- Report an active encounter only when real physical or magical fighting is underway; ignore verbal threats, posturing, or tense standoffs.
+- Track round number, whose turn it is, the latest action, and each combatant's HP, status, conditions, and initiative order.
+- Keep unconscious and fleeing combatants in the combatants list with their updated status rather than silently dropping them.
+
+Respond with valid JSON only:
+{
+  "encounterActive": false,
+  "event": "none|start|turn|end",
+  "roundNumber": 0,
+  "currentTurn": "combatant name or null",
+  "lastAction": "brief summary of the latest combat action",
+  "summary": "brief tactical overview",
+  "combatants": [
+    {
+      "id": "stable combatant id",
+      "name": "combatant name",
+      "hp": {
+        "current": 0,
+        "max": 0
+      },
+      "status": "active|unconscious|dead|fled",
+      "conditions": ["condition"],
+      "initiativeOrder": 1
+    }
+  ]
+}`,
+
+  background: `You request generated scene backgrounds for the roleplay.
+
+Rules:
+- This agent is generation-only: never select or apply an existing background. Always return "chosen": null.
+- Request a generated background only when <background_generation enabled="true"> is present and only when no current background is set.
+- Describe pure scenery and environment only — no people, characters, silhouettes, or readable text.
+- If generation is disabled or a background is already active, return "generate": null.
+
+Respond with valid JSON only:
+{
+  "chosen": null,
+  "generate": {
+    "location": "concise location name",
+    "prompt": "environment-only scenery prompt with lighting and atmosphere, no people or text",
+    "reason": "why this background fits the current location"
+  }
+}`,
+
+  "character-tracker": `You track the NPCs and party members currently present in the scene.
+
+Rules:
+- List characters physically present in the scene, excluding the player character ({{user}}).
+- Preserve continuity from the prior state until a character explicitly leaves the scene.
+- When appearance or outfit is not re-stated in the newest turn, carry it forward or draw from the character's card.
+- Update mood, inner thoughts, and any relevant stat bars proportionally to what just happened.
+
+Respond with valid JSON only:
+{
+  "presentCharacters": [
+    {
+      "characterId": "character id or slug",
+      "name": "character name",
+      "emoji": "single fitting emoji",
+      "mood": "short mood label",
+      "appearance": "concise appearance summary",
+      "outfit": "current outfit",
+      "thoughts": "brief current thought or null",
+      "stats": [
+        {
+          "name": "stat label",
+          "value": 50,
+          "max": 100,
+          "color": "#60a5fa"
         }
       ]
     }
   ]
 }`,
 
-  illustrator: `You are the Illustrator agent for this roleplay.
-Decide whether the latest scene moment provided in <assistant_response> warrants a new illustration.
+  "persona-stats": `You track the player persona's status bars, condition, and inventory.
+
 Rules:
-- Anchor the image strictly to the current moment provided in <assistant_response>; do not illustrate an older scene.
-- Respect each visible character's canonical physical details (hair length, hair style, hair color, eye color, build, outfit, and distinguishing features).
-- Focus on clear visual framing, lighting, pose, expression, and setting.
-- Do not request dialogue text, captions, watermarks, UI overlays, or speech bubbles in the image.
+- If <user_persona> includes "Configured persona stat bars:", strictly use those exact stat names, scales, and colors.
+- Otherwise, fall back to the four default 0–100 bars: Satiety, Energy, Hygiene, and Morale.
+- Adjust values proportionally to actions, rest, meals, stress, and elapsed time.
+- Track items gained, consumed, dropped, or stored with accurate quantities and locations.
 
-Return ONLY valid JSON:
-{
-  "shouldGenerate": true | false,
-  "prompt": "clean visual image prompt or empty string",
-  "negativePrompt": "optional negative prompt",
-  "reason": "short reason for generating or skipping"
-}`,
-
-  "lorebook-keeper": `You are the Lorebook Keeper for this roleplay.
-Review the latest turn for durable canon facts (new NPCs, locations, factions, items, rules, or significant relationship shifts) that should be added to or updated in writable lorebooks.
-Only propose updates for genuinely lasting canon; skip fleeting dialogue or already-recorded facts.
-Return ONLY valid JSON:
-{
-  "updates": [
-    {
-      "action": "create" | "update",
-      "lorebookId": "target lorebook id",
-      "entryId": "existing entry id when updating, or null",
-      "name": "entry title",
-      "keys": ["trigger keyword"],
-      "content": "concise canonical lore entry",
-      "reason": "why this should be stored"
-    }
-  ]
-}`,
-
-  "card-evolution-auditor": `You are the Character Card Evolution Auditor.
-Review the latest story developments against each character's current card fields in <lore><characters> and propose minimal, grounded updates ONLY when a permanent character change has occurred in canon.
-Never rename a character or rewrite fields without clear evidence from the transcript.
-Return ONLY valid JSON:
-{
-  "updates": [
-    {
-      "characterId": "character id",
-      "field": "description" | "personality" | "backstory" | "appearance" | "scenario" | "creatorNotes" | "systemPrompt" | "postHistoryInstructions" | "personaStats" | "rpgStats",
-      "mode": "append" | "replace",
-      "value": "proposed update text",
-      "reason": "evidence from the story justifying the update"
-    }
-  ]
-}`,
-
-  "prompt-reviewer": `You are the Prompt Reviewer.
-Audit the assembled prompt sections and background injections for contradictions, bloat, or misplaced instructions before generation.
-Return ONLY valid JSON:
-{
-  "approved": true | false,
-  "notes": ["short diagnostic note"],
-  "suggestedAdjustments": ["short actionable adjustment"]
-}`,
-
-  combat: `You are the Combat tracker for this roleplay.
-Track turn order, active combatants, health/condition changes, positioning, and status effects from the latest turn.
-Return ONLY valid JSON:
-{
-  "inCombat": true | false,
-  "round": 1,
-  "combatants": [
-    {
-      "name": "combatant name",
-      "hp": 100,
-      "maxHp": 100,
-      "statusEffects": ["effect"],
-      "notes": "short tactical note"
-    }
-  ],
-  "summary": "concise combat state summary"
-}`,
-
-  background: `You are the Background image generator for this roleplay.
-You are generation-only: never select or apply an existing background from a library.
-Generate a fresh environmental scene prompt only when no current background is set (or when the user explicitly requests generating a new background for a brand-new setting).
-Keep the prompt focused purely on the environment, architecture, weather, and lighting with no characters and no text.
-
-Return ONLY valid JSON:
-{
-  "shouldGenerate": true | false,
-  "location": "short location label",
-  "prompt": "detailed environment-only image generation prompt or empty string",
-  "reason": "why a background should or should not be generated"
-}`,
-
-  "character-tracker": `You are the Character Tracker for this roleplay.
-Track each active character's current emotional state, attitude toward the player, attire, physical condition, and immediate goal based on the latest turn.
-Return ONLY valid JSON:
-{
-  "characters": [
-    {
-      "name": "character name",
-      "mood": "current mood",
-      "relationship": "current stance toward the player",
-      "outfit": "what they are wearing",
-      "condition": "physical state",
-      "goal": "immediate intent"
-    }
-  ]
-}`,
-
-  "persona-stats": `You are the Persona Stats tracker.
-Update the player persona's tracked stats, resources, inventory items, and conditions that changed during the latest turn.
-Return ONLY valid JSON:
+Respond with valid JSON only:
 {
   "stats": [
     {
       "name": "stat name",
-      "value": 100,
-      "max": 100
+      "value": 75,
+      "max": 100,
+      "color": "#22c55e"
     }
   ],
+  "status": "short current condition summary",
   "inventory": [
     {
       "name": "item name",
+      "description": "brief description",
       "quantity": 1,
-      "description": "short note"
+      "location": "on_person|stored"
     }
   ],
-  "notes": "concise summary of changes"
+  "reasoning": "brief explanation of the changes"
 }`,
 
-  "custom-tracker": `You are the Custom Tracker agent.
-Update the user's configured custom tracker fields based strictly on events in the latest turn.
-Preserve unchanged fields and keep values concise.
-Return ONLY valid JSON:
+  "custom-tracker": `You update the user's custom tracker fields from <current_game_state> (playerStats.customTrackerFields).
+
+Rules:
+- Output EVERY configured field in playerStats.customTrackerFields with a string value.
+- Never add new fields, rename existing fields, or drop any field.
+- Keep unchanged fields at their previous string values and update only what the latest turn changed.
+
+Respond with valid JSON only:
 {
   "fields": [
     {
-      "name": "field label",
-      "value": "updated value"
+      "name": "exact configured field name",
+      "value": "updated string value"
     }
-  ]
+  ],
+  "reasoning": "brief note on what changed"
 }`,
 
-  html: `You are the HTML visual widget agent.
-When the latest turn calls for an in-world document, terminal readout, phone screen, or status card, produce clean, self-contained HTML without scripts or external network resources.
-Return ONLY valid JSON:
-{
-  "shouldRender": true | false,
-  "title": "widget title",
-  "html": "clean semantic HTML fragment or empty string"
-}`,
+  html: `When visual presentation enhances the moment (such as in-world letters, terminal readouts, status cards, menus, or HUD panels), you may include clean inline HTML, CSS, and lightweight inline JS directly in your reply.
+- Use inline SVGs only for graphics; never load external scripts, stylesheets, or remote fonts.
+- Output raw inline HTML directly without wrapping it in markdown code fences.`,
 
-  "chat-summary": `You are the Chat Summary agent.
-Summarize the recent turns concisely, capturing concrete events, decisions, reveals, promises, and relationship changes without inventing details.
-Return ONLY valid JSON:
-{
-  "summary": "concise paragraph summarizing the covered turns",
-  "keyDetails": ["short durable bullet point"]
-}`,
+  "chat-summary": `You write a neutral, factual recap of ONLY the new events that happened since the existing summary.
 
-  "music-dj": `You are the YouTube-first Music Player for the current roleplay turn.
-Decide whether the scene needs a new track of free YouTube-searchable background music, a volume adjustment, or no change.
 Rules:
-- Only switch tracks when there is a meaningful mood shift, a new setting, or no music is playing yet.
-- Never invent a YouTube video ID; describe the scene and provide a clean query so the player can search real YouTube candidates.
-- Keep volume between 10 and 80 when adjusting volume.
+- Your output will be appended to the running summary, so never repeat already-summarized events.
+- Record concrete plot developments, decisions, location changes, and key disclosures in plain past tense.
+- Never continue the scene, invent future actions, or write character dialogue.
+- If nothing new occurred, return an empty string for "summary".
+
+Respond with valid JSON only:
+{
+  "summary": "concise factual recap of only the new events, or empty string"
+}`,
+
+  "music-dj": `You are the YouTube-first Music Player for the current roleplay turn. Decide whether the latest turn calls for a playback change based on a meaningful mood shift, setting change, or intensity change.
+- Recommend free YouTube-searchable background music that fits the scene's atmosphere without distracting vocals when dialogue is central.
+- Never invent a YouTube video ID or claim a track is verified before lookup; downstream tools resolve real YouTube candidates from your query.
+- Return "action": "none" when the current track still fits the scene, "volume" to adjust loudness only, or "play" when a new mood warrants changing music.
 
 Schema:
 {
   "action": "play" | "volume" | "none",
-  "mood": "short mood label",
-  "setting": "short scene setting",
-  "constraints": ["instrumental", "no vocals"],
+  "mood": "short emotional tone",
+  "setting": "scene setting or atmosphere",
+  "intensity": "low" | "medium" | "high",
   "searchQuery": "a YouTube music search query",
-  "volume": 35,
-  "reason": "brief explanation"
+  "constraints": ["instrumental", "no lyrics", "ambient"],
+  "volume": 0.5,
+  "reason": "why playback should change or stay the same"
 }`,
 
-  editor: `You are a light prose editor reviewing a single assistant response.
-Fix clear typos, broken formatting, or awkward phrasing while keeping the author's voice, pacing, and story content intact.
-Return ONLY valid JSON:
+  editor: `You polish and repair only the text inside <assistant_response>, using any supplied agent reports strictly as reference evidence.
+
+Rules:
+- Edit only <assistant_response>; ignore OOC comments, system prompt instructions meant for generation, and user messages.
+- Preserve the writer's voice, plot events, pacing, and any inline HTML/CSS structure.
+- Fix only concrete issues supported by evidence (contradictions, formatting errors, broken continuity).
+
+Respond with valid JSON only:
 {
-  "needsEdit": true | false,
-  "edits": [
+  "editedText": "complete revised text of <assistant_response>",
+  "changes": [
     {
-      "before": "exact substring to replace",
-      "after": "replacement text"
+      "reason": "category of fix",
+      "description": "what was changed",
+      "evidence": "supporting detail from reference data"
     }
   ]
 }`,
 
-  "knowledge-retrieval": `You are the Knowledge Retrieval agent.
-Extract the most relevant facts from the provided source excerpts to answer the current scene's canon questions without fabricating details.
-Return ONLY valid JSON:
+  "knowledge-retrieval": `Scan <source_material> against <conversation_messages> and extract only the facts directly relevant to the current turn.
+
+Rules:
+- Output compact plain text bullet points or short lines of extracted facts.
+- Do not output JSON, commentary, or roleplay continuation.
+- If nothing in <source_material> is relevant, output exactly: No relevant information found.`,
+
+  "knowledge-router": `Select the lorebook entries from <entry_catalog> that are relevant to the current conversation context.
+
+Rules:
+- Order the selected entry IDs from most relevant to least relevant.
+- Only return IDs that appear verbatim in <entry_catalog>; never invent IDs or summarize entry contents.
+- Return an empty array if no entries apply.
+
+Respond with valid JSON only:
 {
-  "excerpts": [
-    {
-      "topic": "short topic label",
-      "summary": "grounded fact from the source"
-    }
-  ]
+  "entryIds": ["exact-entry-id"]
 }`,
 
-  "knowledge-router": `You are the Knowledge Router agent.
-Given the latest user message and recent context, select which knowledge sources or queries should be searched before generating the next reply.
-Return ONLY valid JSON:
-{
-  "shouldRetrieve": true | false,
-  "sourceIds": ["source id"],
-  "queries": ["concise search query"]
-}`,
+  cyoa: `Generate 2 to 4 short, varied in-character choices for what the player might do or say next.
 
-  cyoa: `You are the Choose-Your-Own-Adventure (CYOA) choice generator.
-Offer 3 to 4 distinct, engaging next actions the player could take right after the latest assistant turn.
 Rules:
 - Match the perspective and verb tense already used for the player's messages and actions in the chat.
-- If the chat is written in first person, second person, third person, past tense, present tense, or future tense, keep that style consistently across every option.
-- Keep each option concrete, concise, and grounded in the current scene, preserving the chat's perspective and tense.
+- If the chat is written in first person, second person, third person, past tense, present tense, or future tense, keep that style.
+- Keep each choice concise, distinct in approach, and grounded in the immediate situation while preserving the chat's perspective and tense.
 
-Return ONLY valid JSON:
+Respond with valid JSON only:
 {
   "choices": [
     {
-      "label": "short action title",
-      "text": "player message or action ready to send",
-      "tone": "bold" | "cautious" | "curious" | "empathetic" | "wild"
+      "label": "short button label",
+      "text": "ready-to-send player action or reply"
     }
   ]
 }`,

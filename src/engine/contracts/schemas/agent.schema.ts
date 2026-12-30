@@ -25,13 +25,13 @@ export const createAgentConfigSchema = z.object({
   name: z.string().min(1).max(200),
   description: z.string().default(""),
   credit: z.string().default(""),
+  imagePath: z.string().nullable().default(null),
   phase: z.enum(["pre_generation", "parallel", "post_processing"]),
   enabled: z.boolean().default(true),
   connectionId: z.string().nullable().default(null),
   resultType: z.string().optional(),
   promptTemplate: z.string().default(""),
   settings: agentSettingsSchema.prefault({}),
-  imagePath: z.string().nullable().optional(),
 });
 
 export const updateAgentConfigSchema = patchSchema(createAgentConfigSchema);
