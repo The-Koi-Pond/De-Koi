@@ -4,6 +4,14 @@ use marinara_core::AppError;
 use serde_json::{json, Value};
 use tauri::State;
 
+async fn run_blocking_chat_task(
+    operation: impl FnOnce() -> Result<Value, AppError> + Send + 'static,
+) -> Result<Value, AppError> {
+    tauri::async_runtime::spawn_blocking(operation)
+        .await
+        .map_err(|error| AppError::new("task_join_error", error.to_string()))?
+}
+
 #[tauri::command]
 pub fn chat_memories_list(
     state: State<'_, AppState>,
@@ -13,13 +21,13 @@ pub fn chat_memories_list(
     exclude_recent_message_ids: Option<Vec<String>>,
     exclude_recent_start_at: Option<String>,
 ) -> Result<Value, AppError> {
-    let exclude_recent_message_ids = exclude_recent_message_ids.unwrap_or_default();
+    let excluded_ids = exclude_recent_message_ids.unwrap_or_default();
     chat_memory::list_chat_memories_excluding_recent(
         &state,
         &chat_id,
         limit.map(|value| value as usize),
         order.as_deref(),
-        &exclude_recent_message_ids,
+        &excluded_ids,
         exclude_recent_start_at.as_deref(),
     )
 }
@@ -89,6 +97,7 @@ pub async fn chat_memory_correct(
 ) -> Result<Value, AppError> {
     chat_memory::correct_chat_memory(&state, &chat_id, &memory_id, body).await
 }
+
 #[tauri::command]
 pub fn chat_memories_clear(state: State<'_, AppState>, chat_id: String) -> Result<Value, AppError> {
     chat_memory::clear_chat_memories(&state, &chat_id)
@@ -139,6 +148,7 @@ pub async fn chat_memory_indexes_rebuild(
 ) -> Result<Value, AppError> {
     chat_memory::rebuild_chat_memory_indexes(&state, &chat_id).await
 }
+
 #[tauri::command]
 pub fn chat_memories_export(
     state: State<'_, AppState>,
@@ -183,15 +193,15 @@ pub async fn chat_group_delete(
     delete_memories: Option<bool>,
 ) -> Result<Value, AppError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if delete_memories.unwrap_or(false) {
+    let delete_memories = delete_memories.unwrap_or(false);
+    run_blocking_chat_task(move || {
+        if delete_memories {
             chats::delete_chat_group_with_options(&state, &group_id, true)
         } else {
             chats::delete_chat_group(&state, &group_id)
         }
     })
     .await
-    .map_err(|error| AppError::new("task_join_error", error.to_string()))?
 }
 
 #[tauri::command]
@@ -248,9 +258,7 @@ pub async fn chat_messages_search(
     body: Value,
 ) -> Result<Value, AppError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || message_search::search_messages(&state, body))
-        .await
-        .map_err(|error| AppError::new("task_join_error", error.to_string()))?
+    run_blocking_chat_task(move || message_search::search_messages(&state, body)).await
 }
 
 #[tauri::command]
@@ -316,7 +324,7 @@ pub async fn chat_message_set_active_swipe(
     index: i64,
 ) -> Result<Value, AppError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking_chat_task(move || {
         Ok(shared::project_timeline_message(chats::set_active_swipe(
             &state,
             &chat_id,
@@ -325,7 +333,6 @@ pub async fn chat_message_set_active_swipe(
         )?))
     })
     .await
-    .map_err(|error| AppError::new("task_join_error", error.to_string()))?
 }
 
 #[tauri::command]
@@ -350,12 +357,8 @@ pub async fn chat_evict_prompt_snapshots(
     keep_last: Option<i64>,
 ) -> Result<Value, AppError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let keep_last = keep_last.unwrap_or(2).max(0) as usize;
-        chats::evict_prompt_snapshots(&state, &chat_id, keep_last)
-    })
-    .await
-    .map_err(|error| AppError::new("task_join_error", error.to_string()))?
+    let keep_last = keep_last.unwrap_or(2).max(0) as usize;
+    run_blocking_chat_task(move || chats::evict_prompt_snapshots(&state, &chat_id, keep_last)).await
 }
 
 #[tauri::command]

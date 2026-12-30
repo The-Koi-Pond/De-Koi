@@ -10,6 +10,7 @@ mod music_settings;
 mod music_spotify;
 #[path = "integrations/tts.rs"]
 mod tts;
+
 pub(crate) use tts::{voice_note_dir_for_chat, VOICE_NOTES_DIR};
 
 pub(crate) async fn tts_call(
@@ -21,8 +22,6 @@ pub(crate) async fn tts_call(
     tts::tts_call(state, method, rest, body).await
 }
 
-/// Music Player commands. Settings are shared by both sources; `provider: "spotify"` goes to the
-/// Spotify source and everything else keeps the YouTube behavior.
 pub(crate) async fn music_call(
     state: &AppState,
     method: &str,
@@ -35,8 +34,8 @@ pub(crate) async fn music_call(
         _ => {}
     }
     if music_spotify::is_spotify_request(&body) {
-        let action = rest.first().copied().unwrap_or("status");
-        return music_spotify::music_call(state, action, body).await;
+        return music_spotify::music_call(state, rest.first().copied().unwrap_or("status"), body)
+            .await;
     }
     music::music_call(state, method, rest, body).await
 }

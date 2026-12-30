@@ -1,22 +1,34 @@
+import { matchCustomAgentActivation } from "../agents-runtime/activation";
+import { executeAgent, type AgentExecConfig, type AgentToolContext } from "../agents-runtime/executor/agent-executor";
 import {
-  BUILT_IN_AGENTS,
-  BUILT_IN_AGENT_IDS,
-  BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS,
-  enabledChatAgentIdSet,
-  filterAgentIdsForChatMode,
-  isBuiltInAgentAvailableInChatMode,
-  type AgentContext,
-  type AgentResult,
-} from "../contracts/types/agent";
+  createAgentPipeline,
+  type AgentInjection,
+  type AgentResultCallback,
+  type ResolvedAgent,
+} from "../agents-runtime/pipeline/agent-pipeline";
+import type { IntegrationGateway } from "../capabilities/integrations";
+import type { LlmGateway, LlmMessage } from "../capabilities/llm";
+import type { StorageGateway } from "../capabilities/storage";
+import type { VisualAssetGateway, SpriteAssetInfo } from "../capabilities/visual-assets";
 import {
   getDefaultAgentPrompt,
   musicDjPromptForSpotify,
   ROLEPLAY_QUALITY_EDITOR_PROMPT,
 } from "../contracts/constants/agent-prompts";
-import type { IntegrationGateway } from "../capabilities/integrations";
-import type { LlmGateway, LlmMessage } from "../capabilities/llm";
-import type { StorageGateway } from "../capabilities/storage";
-import type { SpriteAssetInfo, SpriteOwnerType, VisualAssetGateway } from "../capabilities/visual-assets";
+import {
+  BUILT_IN_AGENTS,
+  BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS,
+  chatAgentsEnabled,
+  enabledChatAgentIdSet,
+  filterAgentIdsForChatMode,
+  getDefaultBuiltInAgentSettings,
+  isBuiltInAgentAvailableInChatMode,
+  type AgentContext,
+  type AgentResult,
+} from "../contracts/types/agent";
+import type { LorebookEntry } from "../contracts/types/lorebook";
+import { LOCAL_SIDECAR_CONNECTION_ID, LOCAL_SIDECAR_MODEL } from "../contracts/types/sidecar";
+import type { TrackerState } from "../contracts/types/tracker-state";
 import type {
   BaseLLMProvider,
   ChatCompleteOptions,
@@ -25,39 +37,27 @@ import type {
   LLMToolCall,
   LLMToolDefinition,
 } from "../generation-core/llm/base-provider";
-import { matchCustomAgentActivation, type ActivationScanMessage } from "../agents-runtime/activation";
-import { executeKnowledgeRetrieval } from "../agents-runtime/knowledge/knowledge-retrieval";
-import { executeKnowledgeRouter } from "../agents-runtime/knowledge/knowledge-router";
-import {
-  createAgentPipeline,
-  type AgentInjection,
-  type ResolvedAgent,
-} from "../agents-runtime/pipeline/agent-pipeline";
-import { executeAgent, type AgentToolContext } from "../agents-runtime/executor/agent-executor";
-import type { LorebookEntry } from "../contracts/types/lorebook";
-import { LOCAL_SIDECAR_CONNECTION_ID, LOCAL_SIDECAR_MODEL } from "../contracts/types/sidecar";
-import type { GenerationCharacterContext, GenerationPersonaContext } from "./prompt-assembly";
-import {
-  lorebookEntryPassesContextFilters,
-  type TrackerStateForScanning,
-} from "../generation-core/lorebooks/keyword-scanner";
+import { createInlineThinkingStreamParser } from "../generation-core/llm/inline-thinking";
 import { resolveLorebookKeeperTarget } from "../generation-core/lorebooks/lorebook-keeper-target";
+import type { TrackerStateForScanning } from "../generation-core/lorebooks/keyword-scanner";
+import type { KnowledgeRouterCandidateOptions } from "../agents-runtime/knowledge/knowledge-router";
+import { activeCharacterIds } from "./active-characters";
+import { lorebookAppliesToContext, type LorebookActivationPersonaContext } from "./active-lorebook-scanner";
+import { loadAgentMemory } from "./agent-memory-runtime";
 import {
   BUILT_IN_AGENT_TYPES,
   buildBuiltInAgentFallback,
   builtInAgentType,
   isBuiltInAgent,
 } from "./built-in-agent-fallback";
-import { llmParameters } from "./context";
-import { loadAgentMemory } from "./agent-memory-runtime";
-import { illustratorAvatarReferencesEnabled } from "./illustrator-settings";
-import { illustrationReferencesForRequest } from "../generation-core/images/illustration-reference-selection";
 import {
-  buildAvailableSpriteCharacter,
-  normalizeSpriteDisplayModes,
-  type AvailableSpriteCharacter,
-  type SpriteDisplayMode,
-} from "./sprite-expression-validation";
+  avatarReferenceImage,
+  characterImageReferenceSubject,
+  fullBodySpriteReferenceImage,
+} from "./character-image-references";
+import { illustratorAvatarReferencesEnabled } from "./illustrator-settings";
+import type { GenerationCharacterContext, GenerationPersonaContext } from "./prompt-assembly";
+import type { RoleplayQualitySignal } from "./roleplay-quality-signals";
 import {
   boolish,
   hiddenFromAi,
@@ -69,19 +69,51 @@ import {
   type JsonRecord,
 } from "./runtime-records";
 import {
+  buildAvailableSpriteCharacter,
+  normalizeSpriteDisplayModes,
+  type AvailableSpriteCharacter,
+  type SpriteDisplayMode,
+} from "./sprite-expression-validation";
+import type { AgentInjectionOverride } from "./start-generation-input";
+import {
   AGENT_ONLY_TOOL_NAMES,
   BUILT_IN_TOOL_MAP,
+  LOREBOOK_WRITE_TOOL_NAME,
   builtInToolDefinition,
   customToolDefinition,
   customToolExecutor,
   executeBuiltInTool,
   loadCustomTools,
-  LOREBOOK_WRITE_TOOL_NAME,
   normalizeToolCall,
   stringifyToolResult,
   type CustomToolRecord,
+  type ToolRuntimeInput,
 } from "./tools-runtime";
-import type { RoleplayQualitySignal } from "./roleplay-quality-signals";
+
+export interface AgentDeps {
+  storage: StorageGateway;
+  llm: LlmGateway;
+  integrations: IntegrationGateway;
+  visuals?: VisualAssetGateway;
+}
+
+export type AgentConnectionWarning =
+  | {
+      severity: "warning" | "info";
+      message: string;
+      agentNames: string[];
+      code: "default_agent_connection_active";
+      connectionId: string | null;
+      connectionName: string;
+      model: string;
+      dismissalKey: string;
+    }
+  | {
+      severity: "warning" | "info";
+      message: string;
+      agentNames: string[];
+      code: "local_sidecar_unavailable";
+    };
 
 export interface GenerationAgentRuntimeInput {
   chat: JsonRecord;
@@ -92,72 +124,50 @@ export interface GenerationAgentRuntimeInput {
   persona: GenerationPersonaContext | null;
   activatedLorebookEntries: Array<{
     id: string;
+    lorebookId?: string;
     name: string;
     content: string;
     tag: string;
     matchedKeys?: string[];
     keys?: string[];
     secondaryKeys?: string[];
+    order?: number;
+    constant?: boolean;
   }>;
   chatSummary: string | null;
-  embeddingSource?: { embed(texts: string[]): Promise<number[][] | null> } | null;
+  embeddingSource?: {
+    embed(
+      texts: string[],
+      request?: { connectionId?: string | null; model?: string | null },
+    ): Promise<number[][] | null>;
+  } | null;
   debugMode?: boolean;
   debugSink?: AgentContext["debugSink"];
-  signal?: AbortSignal;
-  forCharacterId?: string | null;
+  hideAutomatedSummarySourceMessages?: boolean;
   agentTypes?: Set<string>;
   bypassCustomAgentActivation?: boolean;
-  hideAutomatedSummarySourceMessages?: boolean;
+  signal?: AbortSignal;
+  forCharacterId?: string | null;
   regenerateMessageId?: string | null;
-  agentInjectionOverrides?: AgentInjection[];
+  agentInjectionOverrides?: AgentInjectionOverride[];
+  postReplyRecovery?: {
+    preGenInjections: AgentInjection[];
+  };
   musicDjManualRetry?: boolean;
   musicDjForceFreshPick?: boolean;
   illustratorManualRequest?: boolean;
   illustratorGuidance?: string;
-  /**
-   * Re-runs the helpers of a reply that is already saved, when the turn that saved it never ran
-   * them (its tab closed). Agents resolve exactly as on that automatic turn (enabled flags,
-   * activation, run intervals), then only the parallel and post-processing ones run; nothing is
-   * injected and pre-generation agents do not run again. Post-processing agents read the
-   * injections the turn stored on the reply.
-   */
-  postReplyRecovery?: { preGenInjections: AgentInjection[] };
 }
 
 export interface GenerationAgentRuntime {
   preInjections: AgentInjection[];
   preResults: AgentResult[];
-  agentWarnings: AgentConnectionWarning[];
   agentData: Record<string, string>;
+  agentWarnings: AgentConnectionWarning[];
   availableSprites: AvailableSpriteCharacter[];
-  /** Whether a parallel or post-processing agent runs that a recovery of this turn would run again. */
   hasPostReplyAgents: boolean;
-  runParallel(): Promise<AgentResult[]>;
-  runPost(mainResponse: string): Promise<AgentResult[]>;
-}
-
-interface AgentConnectionWarningBase {
-  severity: "warning";
-  message: string;
-  agentNames: string[];
-}
-
-interface DefaultAgentConnectionWarning extends AgentConnectionWarningBase {
-  code: "default_agent_connection_active";
-  connectionId: string | null;
-  connectionName: string;
-  model: string;
-  dismissalKey: string;
-}
-
-/** @public Asserted by agent-runner.test.ts. */
-export type AgentConnectionWarning = DefaultAgentConnectionWarning;
-
-export interface AgentDeps {
-  storage: StorageGateway;
-  llm: LlmGateway;
-  integrations: IntegrationGateway;
-  visuals?: VisualAssetGateway;
+  runParallel: () => Promise<AgentResult[]>;
+  runPost: (mainResponse: string) => Promise<AgentResult[]>;
 }
 
 export interface FocusedRoleplayQualityAuditInput {
@@ -166,399 +176,31 @@ export interface FocusedRoleplayQualityAuditInput {
   signals: RoleplayQualitySignal[];
 }
 
-interface ResolvedAgentsResult {
-  agents: ResolvedAgent[];
-  skippedResults: AgentResult[];
-  staticInjections: AgentInjection[];
-  agentWarnings: AgentConnectionWarning[];
-}
+const RECOVERY_SKIPPED_AGENT_TYPES = new Set([
+  "music-dj",
+  "echo-chamber",
+  "cyoa",
+  "knowledge-retrieval",
+  "knowledge-router",
+]);
 
-const ILLUSTRATOR_AGENT_TYPE = "illustrator";
-const CARD_EVOLUTION_AUDITOR_AGENT_TYPE = "card-evolution-auditor";
-const CHAT_SUMMARY_AGENT_TYPE = "chat-summary";
-const KNOWLEDGE_RETRIEVAL_AGENT_TYPE = "knowledge-retrieval";
-const KNOWLEDGE_ROUTER_AGENT_TYPE = "knowledge-router";
-const KNOWLEDGE_AGENT_TYPES = new Set([KNOWLEDGE_RETRIEVAL_AGENT_TYPE, KNOWLEDGE_ROUTER_AGENT_TYPE]);
-const ASSISTANT_INTERVAL_AGENT_TYPES = new Set([ILLUSTRATOR_AGENT_TYPE, CARD_EVOLUTION_AUDITOR_AGENT_TYPE]);
-const USER_INTERVAL_AGENT_TYPES = new Set([CHAT_SUMMARY_AGENT_TYPE]);
-const STATIC_CONTEXT_INJECTION_AGENT_TYPES = new Set<string>([BUILT_IN_AGENT_IDS.HTML]);
-const TRACKER_AGENT_TYPES = new Set(
-  BUILT_IN_AGENTS.filter((agent) => agent.category === "tracker").map((agent) => agent.id),
-);
-const MAX_ASSISTANT_RUN_INTERVAL = 100;
-const MAX_CUSTOM_AGENT_USER_RUN_INTERVAL = 200;
-const MAX_AGENT_PARALLEL_JOBS = 16;
-const MAX_ILLUSTRATOR_REFERENCE_IMAGES = 8;
-const IMAGE_REFERENCE_PROVIDER_BYTE_LIMIT = 6 * 1024 * 1024;
-const PROMPT_INJECTABLE_RESULT_TYPES = new Set(["context_injection", "director_event", "secret_plot"]);
-// Their results only matter live (a music cue, echo reactions, choices for the reply on screen) or
-// act outside the app (the Music Player plays tracks), so a recovered run never replays them.
-const POST_REPLY_RECOVERY_SKIPPED_AGENT_TYPES = new Set(["music-dj", "echo-chamber", "cyoa"]);
-type AutomaticIntervalMessageRole = "assistant" | "user";
+const MANUAL_TRACKER_SUPPRESSED_TYPES = new Set([
+  "world-state",
+  "quest",
+  "character-tracker",
+  "persona-stats",
+  "custom-tracker",
+  "expression",
+  "background",
+  "combat",
+]);
 
-const DEFAULT_ROLEPLAY_EXPRESSIONS = [
-  "angry",
-  "blushing",
-  "confused",
-  "crying",
-  "determined",
-  "disgusted",
-  "embarrassed",
-  "happy",
-  "laughing",
-  "neutral",
-  "sad",
-  "scared",
-  "sleepy",
-  "smirk",
-  "surprised",
-  "thinking",
-] as const;
+const ASSISTANT_CADENCE_AGENT_TYPES = new Set(["illustrator", "card-evolution-auditor"]);
+const USER_CADENCE_BUILT_IN_AGENT_TYPES = new Set(["chat-summary"]);
 
-function normalizedAgentInjectionOverrides(value: unknown): AgentInjection[] {
-  if (!Array.isArray(value)) return [];
-  const overrides: AgentInjection[] = [];
-  for (const entry of value) {
-    if (!isRecord(entry)) continue;
-    const agentType = readString(entry.agentType).trim();
-    const text = readString(entry.text).trim();
-    if (!agentType || !text) continue;
-    const agentName = readString(entry.agentName).trim();
-    overrides.push({ agentType, ...(agentName ? { agentName } : {}), text });
-  }
-  return overrides;
-}
+const BUILT_IN_META_BY_ID = new Map(BUILT_IN_AGENTS.map((agent) => [agent.id, agent]));
 
-function agentDataFromInjections(injections: AgentInjection[]): Record<string, string> {
-  const data: Record<string, string> = {};
-  for (const injection of injections) {
-    if (injection.text.trim()) data[injection.agentType] = injection.text.trim();
-  }
-  return data;
-}
-
-function mergeAgentInjections(...groups: AgentInjection[][]): AgentInjection[] {
-  const merged: AgentInjection[] = [];
-  const indexByType = new Map<string, number>();
-  for (const group of groups) {
-    for (const injection of group) {
-      const text = injection.text.trim();
-      if (!injection.agentType || !text) continue;
-      const next = { ...injection, text };
-      const index = indexByType.get(injection.agentType);
-      if (index == null) {
-        indexByType.set(injection.agentType, merged.length);
-        merged.push(next);
-      } else {
-        merged[index] = next;
-      }
-    }
-  }
-  return merged;
-}
-
-function uniqueStrings(values: string[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const value of values) {
-    const text = readString(value).trim();
-    if (!text) continue;
-    const key = text.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(text);
-  }
-  return result;
-}
-
-function formatAgentNameList(agentNames: string[]): string {
-  if (agentNames.length === 0) return "Agent";
-  if (agentNames.length === 1) return agentNames[0]!;
-  return `${agentNames.slice(0, -1).join(", ")} and ${agentNames.at(-1)}`;
-}
-
-function buildDefaultAgentConnectionWarning(args: {
-  agentNames: string[];
-  connectionId: string | null;
-  connectionName: string;
-  model: string;
-}): AgentConnectionWarning {
-  const normalizedNames = args.agentNames.length > 0 ? args.agentNames : ["Agent"];
-  const agentList = formatAgentNameList(normalizedNames);
-  const noun = normalizedNames.length === 1 ? "agent is" : "agents are";
-
-  return {
-    code: "default_agent_connection_active",
-    severity: "warning",
-    agentNames: normalizedNames,
-    connectionId: args.connectionId,
-    connectionName: args.connectionName,
-    model: args.model,
-    dismissalKey: `default_agent_connection_active:${args.connectionId || `${args.connectionName}:${args.model}`}`,
-    message: `${agentList} ${noun} using the default agent connection "${args.connectionName}" (${args.model}). If this is a paid API model, agent calls may bill that provider.`,
-  };
-}
-
-function recordDefaultAgentConnectionWarning(
-  warnings: Map<string, AgentConnectionWarning>,
-  agentName: string,
-  connection: JsonRecord,
-  model: string,
-): void {
-  const connectionId = readString(connection.id).trim() || null;
-  const connectionName = readString(connection.name).trim() || "Default agent connection";
-  const key = connectionId || `${connectionName}\0${model}`;
-  const existing = warnings.get(key);
-  const agentNames = uniqueStrings([...(existing?.agentNames ?? []), agentName]);
-  warnings.set(
-    key,
-    buildDefaultAgentConnectionWarning({
-      agentNames,
-      connectionId,
-      connectionName,
-      model,
-    }),
-  );
-}
-
-function isFullBodySpriteExpression(expression: string): boolean {
-  return expression.toLowerCase().startsWith("full_");
-}
-
-function fullBodySpriteExpressionAlias(expression: string): string {
-  if (!isFullBodySpriteExpression(expression)) return expression;
-  return expression.slice("full_".length).trim() || expression;
-}
-
-function spriteExpressionsForAgent(sprites: SpriteAssetInfo[], displayModes: readonly SpriteDisplayMode[]): string[] {
-  const customExpressions = sprites.map((sprite) => readString(sprite.expression).trim()).filter(Boolean);
-  const expressions = displayModes.includes("expressions")
-    ? [
-        ...DEFAULT_ROLEPLAY_EXPRESSIONS,
-        ...customExpressions.filter((expression) => !isFullBodySpriteExpression(expression)),
-      ]
-    : [];
-  const fullBody = displayModes.includes("full-body")
-    ? customExpressions
-        .filter((expression) => isFullBodySpriteExpression(expression))
-        .map((expression) => fullBodySpriteExpressionAlias(expression))
-    : [];
-
-  return uniqueStrings([...expressions, ...fullBody]);
-}
-
-function buildAvailableSpriteCharacterFromAssets(
-  characterId: string,
-  characterName: string,
-  sprites: SpriteAssetInfo[],
-  displayModes: readonly SpriteDisplayMode[],
-): AvailableSpriteCharacter | null {
-  return buildAvailableSpriteCharacter(characterId, characterName, spriteExpressionsForAgent(sprites, displayModes));
-}
-
-function estimateImageReferenceBytes(dataUrl: string): number {
-  const commaIndex = dataUrl.indexOf(",");
-  if (!dataUrl.startsWith("data:") || commaIndex < 0) return new TextEncoder().encode(dataUrl).length;
-  const payload = dataUrl.slice(commaIndex + 1);
-  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((payload.length * 3) / 4) - padding);
-}
-
-function supportedImageMimeType(value: unknown): string | null {
-  const normalized = readString(value).trim().toLowerCase().split(";")[0] ?? "";
-  if (normalized === "image/jpg") return "image/jpeg";
-  if (["image/png", "image/jpeg", "image/webp", "image/gif"].includes(normalized)) return normalized;
-  return null;
-}
-
-function referenceImageFallbackMimeType(value: unknown): string | null {
-  return readString(value).trim() ? supportedImageMimeType(value) : "image/png";
-}
-
-function imageDataUrl(value: unknown, fallbackMimeType: string | null = "image/png"): string {
-  const text = readString(value).trim();
-  if (!text) return "";
-  if (/^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(text)) return text;
-  const wrapped = text.match(/^[a-z][a-z0-9+.-]*:\/\/(data:image\/(?:png|jpe?g|webp|gif);base64,.*)$/i);
-  if (wrapped?.[1]) return wrapped[1];
-  const base64 = text.replace(/\s+/g, "");
-  if (fallbackMimeType && /^[A-Za-z0-9+/=]+$/.test(base64) && base64.length > 80) {
-    return `data:${fallbackMimeType};base64,${base64}`;
-  }
-  return "";
-}
-
-function usableImageReference(value: unknown, fallbackMimeType: string | null = "image/png"): string {
-  const dataUrl = imageDataUrl(value, fallbackMimeType);
-  if (!dataUrl) return "";
-  return estimateImageReferenceBytes(dataUrl) <= IMAGE_REFERENCE_PROVIDER_BYTE_LIMIT ? dataUrl : "";
-}
-
-function firstUsableReference(fallbackMimeType: string | null, ...values: unknown[]): string {
-  for (const value of values) {
-    const image = usableImageReference(value, fallbackMimeType);
-    if (image) return image;
-  }
-  return "";
-}
-
-async function resolveReferenceImage(
-  visuals: VisualAssetGateway | undefined,
-  source: {
-    image?: unknown;
-    url?: unknown;
-    base64?: unknown;
-    mimeType?: unknown;
-    avatarFilePath?: unknown;
-    avatarFilename?: unknown;
-  },
-): Promise<string> {
-  const fallbackMimeType = referenceImageFallbackMimeType(source.mimeType);
-  const inline = firstUsableReference(fallbackMimeType, source.image, source.url, source.base64);
-  if (inline) return inline;
-  const resolved = visuals?.resolveReferenceImage
-    ? await visuals
-        .resolveReferenceImage({
-          image: readString(source.image).trim() || null,
-          url: readString(source.url).trim() || null,
-          base64: readString(source.base64).trim() || null,
-          mimeType: readString(source.mimeType).trim() || null,
-          avatarFilePath: readString(source.avatarFilePath).trim() || null,
-          avatarFilename: readString(source.avatarFilename).trim() || null,
-        })
-        .catch(() => null)
-    : null;
-  return usableImageReference(resolved, fallbackMimeType);
-}
-
-async function fullBodySpriteReference(
-  visuals: VisualAssetGateway | undefined,
-  sprites: Array<Record<string, unknown>>,
-): Promise<string> {
-  const fullBody = sprites.filter((sprite) => readString(sprite.expression).trim().toLowerCase().startsWith("full_"));
-  const preferred =
-    fullBody.find((sprite) =>
-      ["full_idle", "full_neutral", "full_default"].includes(readString(sprite.expression).trim().toLowerCase()),
-    ) ?? fullBody[0];
-  return preferred ? resolveReferenceImage(visuals, preferred) : "";
-}
-
-function illustratorUsesAvatarReferences(agent: ResolvedAgent | undefined, chatMeta: JsonRecord): boolean {
-  if (!agent) return false;
-  return illustratorAvatarReferencesEnabled(agent.settings, chatMeta);
-}
-
-interface AutomaticIntervalGate {
-  agentId: string;
-  agentType: string;
-  messageRole: AutomaticIntervalMessageRole;
-  includePendingMessage: boolean;
-  runInterval: number;
-}
-
-function llmChunkText(chunk: { text?: unknown; data?: unknown; error?: unknown; message?: unknown }): string {
-  if (typeof chunk.text === "string") return chunk.text;
-  if (typeof chunk.data === "string") return chunk.data;
-  const data = isRecord(chunk.data) ? chunk.data : {};
-  return readString(chunk.message) || readString(chunk.error) || readString(data.message) || readString(data.error);
-}
-
-function llmStreamErrorMessage(chunk: { text?: unknown; data?: unknown; error?: unknown; message?: unknown }): string {
-  return llmChunkText(chunk).trim() || "LLM stream failed";
-}
-
-function llmProvider(
-  llm: LlmGateway,
-  connectionId: string | null,
-  baseParameters: Record<string, unknown>,
-): BaseLLMProvider {
-  return {
-    maxTokensOverrideValue: null,
-    async chatComplete(messages: ChatMessage[], options: ChatCompleteOptions): Promise<ChatCompleteResult> {
-      let content = "";
-      const requestMessages: LlmMessage[] = messages.map((message) => ({
-        role:
-          message.role === "system" || message.role === "assistant" || message.role === "tool" ? message.role : "user",
-        content: message.content,
-        name: typeof message.name === "string" ? message.name : undefined,
-        images: Array.isArray(message.images)
-          ? message.images.filter((image): image is string => typeof image === "string" && image.trim().length > 0)
-          : undefined,
-        tool_call_id: typeof message.tool_call_id === "string" ? message.tool_call_id : undefined,
-        tool_calls: Array.isArray(message.tool_calls) ? message.tool_calls : undefined,
-      }));
-      const toolCalls: LLMToolCall[] = [];
-      const parameters = { ...baseParameters };
-      if (typeof options.temperature === "number") parameters.temperature = options.temperature;
-      if (typeof options.maxTokens === "number") parameters.maxTokens = options.maxTokens;
-      if (typeof options.reasoningEffort === "string") parameters.reasoningEffort = options.reasoningEffort;
-      for await (const chunk of llm.stream(
-        {
-          connectionId,
-          model: options.model,
-          messages: requestMessages,
-          parameters,
-          parametersResolved: true,
-          tools: options.tools as never,
-        },
-        options.signal,
-      )) {
-        if (chunk.type === "token") {
-          const text = llmChunkText(chunk);
-          if (text) {
-            content += text;
-            options.onToken?.(text);
-          }
-        } else if (chunk.type === "tool_call") {
-          const toolCall = normalizeToolCall(chunk.data);
-          if (toolCall) toolCalls.push(toolCall);
-        } else if (chunk.type === "error") {
-          throw new Error(llmStreamErrorMessage(chunk));
-        }
-      }
-      return { content, toolCalls };
-    },
-  };
-}
-
-function agentSettings(agent: JsonRecord): Record<string, unknown> {
-  return parseRecord(agent.settings);
-}
-
-interface ChatAgentOverride<T> {
-  present: boolean;
-  value: T | null;
-}
-
-function chatAgentOverride<T>(value: unknown, agentId: string, agentType: string): ChatAgentOverride<T> {
-  const overrides = parseRecord(value);
-  for (const key of [agentId, agentType]) {
-    if (Object.prototype.hasOwnProperty.call(overrides, key)) {
-      return { present: true, value: (overrides[key] as T | null | undefined) ?? null };
-    }
-  }
-  return { present: false, value: null };
-}
-
-function normalizeMaxParallelJobs(value: unknown): number {
-  const parsed = readNumber(value, 1);
-  if (!Number.isFinite(parsed)) return 1;
-  return Math.max(1, Math.min(MAX_AGENT_PARALLEL_JOBS, Math.trunc(parsed)));
-}
-
-function normalizePhase(agent: JsonRecord): string {
-  const phase = readString(agent.phase || agentSettings(agent).phase || "pre_generation");
-  return phase.replace(/-/g, "_");
-}
-
-async function loadConnection(storage: StorageGateway, connectionId: string | null): Promise<JsonRecord | null> {
-  if (!connectionId) return null;
-  const connection = await storage.get<JsonRecord>("connections", connectionId);
-  return isRecord(connection) ? connection : null;
-}
-
-function syntheticLocalSidecarConnection(connectionId: string): JsonRecord | null {
-  if (connectionId !== LOCAL_SIDECAR_CONNECTION_ID) return null;
+function syntheticSidecarConnection(): JsonRecord {
   return {
     id: LOCAL_SIDECAR_CONNECTION_ID,
     name: "Local Model",
@@ -568,1079 +210,656 @@ function syntheticLocalSidecarConnection(connectionId: string): JsonRecord | nul
   };
 }
 
-async function loadRequestedAgentConnection(storage: StorageGateway, connectionId: string): Promise<JsonRecord | null> {
-  return (await loadConnection(storage, connectionId)) ?? syntheticLocalSidecarConnection(connectionId);
+function normalizeMaxParallelJobs(connection: JsonRecord): number {
+  const raw = readNumber(connection.maxParallelJobs ?? connection.agentMaxParallelJobs, 1);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.max(1, Math.min(16, Math.trunc(raw)));
 }
 
-async function loadDefaultAgentConnection(storage: StorageGateway): Promise<JsonRecord | null> {
-  const connections = await storage.list<JsonRecord>("connections");
-  return (
-    connections.find(
-      (connection) =>
-        readString(connection.provider).trim() !== "image_generation" && boolish(connection.defaultForAgents, false),
-    ) ?? null
-  );
-}
-
-function enabledToolNames(settings: Record<string, unknown>): string[] {
-  const value = settings.enabledTools;
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => readString(item).trim()).filter(Boolean);
-}
-
-function stringSet(value: unknown): Set<string> {
-  if (!Array.isArray(value)) return new Set();
-  return new Set(value.map((item) => readString(item).trim()).filter(Boolean));
-}
-
-function chatMetadata(input: GenerationAgentRuntimeInput): JsonRecord {
-  return parseRecord(input.chat.metadata);
-}
-
-function chatMode(input: GenerationAgentRuntimeInput): string {
-  return readString(input.chat.mode || input.chat.chatMode).trim();
-}
-
-function chatToolsEnabled(input: GenerationAgentRuntimeInput): boolean {
-  return boolish(chatMetadata(input).enableTools, false);
-}
-
-function chatActiveToolIds(input: GenerationAgentRuntimeInput): Set<string> {
-  return stringSet(chatMetadata(input).activeToolIds);
-}
-
-function chatActiveAgentIds(input: GenerationAgentRuntimeInput): Set<string> {
-  return enabledChatAgentIdSet(chatMetadata(input), chatMode(input));
-}
-
-function chatActiveLorebookIds(input: GenerationAgentRuntimeInput): Set<string> {
-  return new Set([...stringSet(chatMetadata(input).activeLorebookIds), ...stringSet(input.chat.activeLorebookIds)]);
-}
-
-function lorebookAppliesToAgentContext(lorebook: JsonRecord, input: GenerationAgentRuntimeInput): boolean {
-  if (!boolish(lorebook.enabled, true)) return false;
-
-  if (boolish(lorebook.isGlobal ?? lorebook.global, false)) return true;
-
-  const lorebookId = readString(lorebook.id).trim();
-  if (lorebookId && chatActiveLorebookIds(input).has(lorebookId)) return true;
-
-  const chatId = readString(input.chat.id).trim();
-  if (chatId && readString(lorebook.chatId).trim() === chatId) return true;
-  if (chatId && stringArray(lorebook.chatIds).includes(chatId)) return true;
-
-  const activeCharacterIds = new Set(input.characters.map((character) => character.id));
-  const lorebookCharacterIds = new Set([
-    ...stringArray(lorebook.characterIds),
-    readString(lorebook.characterId).trim(),
-  ]);
-  for (const characterId of lorebookCharacterIds) {
-    if (characterId && activeCharacterIds.has(characterId)) return true;
-  }
-
-  const personaId = readString(input.chat.personaId).trim();
-  if (personaId) {
-    const lorebookPersonaIds = new Set([...stringArray(lorebook.personaIds), readString(lorebook.personaId).trim()]);
-    if (lorebookPersonaIds.has(personaId)) return true;
-  }
-
-  return false;
-}
-
-function normalizeKnowledgeSourceLorebookIds(settings: Record<string, unknown>, scopedLorebookIds: string[]): string[] {
-  const manualIds = stringArray(settings.sourceLorebookIds);
-  if (manualIds.length > 0) return manualIds;
-  if (settings.useChatActiveLorebooks === false) return [];
-  return scopedLorebookIds;
-}
-
-function optionalNumber(value: unknown): number | null {
-  if (value == null) return null;
-  const parsed = readNumber(value, Number.NaN);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function normalizeKnowledgeLorebookEntry(entry: JsonRecord, lorebook?: JsonRecord): LorebookEntry | null {
-  const id = readString(entry.id).trim();
-  const lorebookId = readString(entry.lorebookId).trim() || readString(lorebook?.id).trim();
-  const content = readString(entry.content).trim();
-  if (!id || !lorebookId || !content) return null;
-  return {
-    id,
-    lorebookId,
-    name: readString(entry.name).trim() || "Untitled",
-    content,
-    description: readString(entry.description).trim(),
-    keys: stringArray(entry.keys),
-    secondaryKeys: stringArray(entry.secondaryKeys),
-    enabled: boolish(entry.enabled, true),
-    constant: boolish(entry.constant, false),
-    selective: boolish(entry.selective, false),
-    selectiveLogic: readString(entry.selectiveLogic, "and") as LorebookEntry["selectiveLogic"],
-    probability: optionalNumber(entry.probability),
-    scanDepth: optionalNumber(entry.scanDepth),
-    matchWholeWords: boolish(entry.matchWholeWords, false),
-    caseSensitive: boolish(entry.caseSensitive, false),
-    useRegex: boolish(entry.useRegex, false),
-    characterFilterMode: readString(entry.characterFilterMode, "any") as LorebookEntry["characterFilterMode"],
-    characterFilterIds: stringArray(entry.characterFilterIds),
-    characterTagFilterMode: readString(entry.characterTagFilterMode, "any") as LorebookEntry["characterTagFilterMode"],
-    characterTagFilters: stringArray(entry.characterTagFilters),
-    generationTriggerFilterMode: readString(
-      entry.generationTriggerFilterMode,
-      "any",
-    ) as LorebookEntry["generationTriggerFilterMode"],
-    generationTriggerFilters: stringArray(entry.generationTriggerFilters),
-    additionalMatchingSources: stringArray(
-      entry.additionalMatchingSources,
-    ) as LorebookEntry["additionalMatchingSources"],
-    position: readNumber(entry.position, 0),
-    depth: readNumber(entry.depth, 0),
-    order: readNumber(entry.order ?? entry.sortOrder, 0),
-    role: readString(entry.role, "system") as LorebookEntry["role"],
-    sticky: optionalNumber(entry.sticky),
-    cooldown: optionalNumber(entry.cooldown),
-    delay: optionalNumber(entry.delay),
-    ephemeral: optionalNumber(entry.ephemeral),
-    group: readString(entry.group).trim(),
-    groupWeight: optionalNumber(entry.groupWeight),
-    folderId: readString(entry.folderId).trim() || null,
-    locked: boolish(entry.locked, false),
-    preventRecursion: boolish(entry.preventRecursion, false),
-    excludeRecursion: boolish(entry.excludeRecursion, false),
-    delayUntilRecursion: boolish(entry.delayUntilRecursion, false),
-    groupOverride: boolish(entry.groupOverride, false),
-    useGroupScoring: boolish(entry.useGroupScoring, false),
-    tag: readString(entry.tag).trim(),
-    relationships: parseRecord(entry.relationships) as Record<string, string>,
-    dynamicState: parseRecord(entry.dynamicState),
-    activationConditions: Array.isArray(entry.activationConditions)
-      ? (entry.activationConditions as LorebookEntry["activationConditions"])
-      : [],
-    schedule: isRecord(entry.schedule) ? (entry.schedule as unknown as LorebookEntry["schedule"]) : null,
-    excludeFromVectorization: boolish(
-      entry.excludeFromVectorization,
-      boolish(lorebook?.excludeFromVectorization, false),
-    ),
-    embedding: Array.isArray(entry.embedding)
-      ? entry.embedding.filter((item): item is number => typeof item === "number")
-      : null,
-    createdAt: readString(entry.createdAt).trim(),
-    updatedAt: readString(entry.updatedAt).trim(),
-  };
-}
-
-async function loadKnowledgeSourceLorebookEntries(
-  storage: StorageGateway,
-  input: GenerationAgentRuntimeInput,
-  settings: Record<string, unknown>,
-): Promise<LorebookEntry[]> {
-  const lorebooks = await storage.list<JsonRecord>("lorebooks");
-  const scopedLorebooks = lorebooks.filter((lorebook) => lorebookAppliesToAgentContext(lorebook, input));
-  const lorebookById = new Map(lorebooks.map((lorebook) => [readString(lorebook.id).trim(), lorebook]));
-  const sourceIds = normalizeKnowledgeSourceLorebookIds(
-    settings,
-    scopedLorebooks.map((lorebook) => readString(lorebook.id).trim()).filter(Boolean),
-  );
-  if (sourceIds.length === 0) return [];
-
-  const rows = await Promise.all(
-    [...new Set(sourceIds)].map(async (lorebookId) => {
-      const lorebook = lorebookById.get(lorebookId);
-      const entries = await storage.listLorebookEntries<JsonRecord>(lorebookId);
-      return entries.map((entry) => normalizeKnowledgeLorebookEntry(entry, lorebook));
-    }),
-  );
-  return rows
-    .flat()
-    .filter((entry): entry is LorebookEntry => entry !== null)
-    .filter((entry) => entry.enabled && entry.content.trim());
-}
-
-function knowledgeEntryPassesContext(entry: LorebookEntry, input: GenerationAgentRuntimeInput): boolean {
-  return lorebookEntryPassesContextFilters(entry, {
-    activeCharacterIds: input.characters.map((character) => character.id),
-    activeCharacterTags: input.characters.flatMap((character) => character.tags),
-    generationTriggers: ["chat", readString(input.chat.mode).trim()].filter(Boolean),
+function toLlmMessages(messages: ChatMessage[]): LlmMessage[] {
+  return messages.map((message) => {
+    const role =
+      message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "tool"
+        ? message.role
+        : "user";
+    return {
+      role,
+      content: message.content,
+      ...(message.name ? { name: message.name } : {}),
+      ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
+      ...(message.tool_calls ? { tool_calls: message.tool_calls } : {}),
+      ...(message.contextKind ? { contextKind: message.contextKind } : {}),
+    };
   });
 }
 
-function formatKnowledgeSourceMaterial(entries: LorebookEntry[]): string {
-  return entries.map((entry) => `### ${entry.name}\n${entry.content}`).join("\n\n");
+function createLlmProvider(llm: LlmGateway, connection: JsonRecord): BaseLLMProvider {
+  const connectionId = readString(connection.id).trim();
+  const providerName = readString(connection.provider).trim() || null;
+  const maxTokensOverride = readNumber(connection.maxTokensOverride, 0);
+  const maxTokensOverrideValue = maxTokensOverride > 0 ? Math.trunc(maxTokensOverride) : null;
+
+  return {
+    maxTokensOverrideValue,
+    async chatComplete(messages: ChatMessage[], options: ChatCompleteOptions): Promise<ChatCompleteResult> {
+      const parameters: Record<string, unknown> = {};
+      if (typeof options.temperature === "number" && Number.isFinite(options.temperature)) {
+        parameters.temperature = options.temperature;
+      }
+      if (typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens)) {
+        parameters.maxTokens =
+          maxTokensOverrideValue !== null
+            ? Math.min(Math.trunc(options.maxTokens), maxTokensOverrideValue)
+            : Math.trunc(options.maxTokens);
+      }
+      if (typeof options.reasoningEffort === "string" && options.reasoningEffort.trim()) {
+        parameters.reasoningEffort = options.reasoningEffort.trim();
+      }
+
+      const rawTools = Array.isArray(options.tools) ? (options.tools as LLMToolDefinition[]) : undefined;
+      const request = {
+        connectionId: connectionId || null,
+        provider: providerName,
+        model: options.model || readString(connection.model).trim() || null,
+        messages: toLlmMessages(messages),
+        ...(Object.keys(parameters).length > 0 ? { parameters } : {}),
+        ...(rawTools && rawTools.length > 0 ? { tools: rawTools } : {}),
+      };
+
+      const thinkingParser = createInlineThinkingStreamParser();
+      let content = "";
+      const toolCalls: LLMToolCall[] = [];
+      let usage: ChatCompleteResult["usage"];
+      let finishReason: string | null = null;
+      let providerMetadata: Record<string, unknown> | undefined;
+
+      for await (const chunk of llm.stream(request, options.signal)) {
+        if (chunk.type === "error") {
+          const message =
+            typeof chunk.text === "string" && chunk.text.trim()
+              ? chunk.text.trim()
+              : isRecord(chunk.data) && typeof chunk.data.message === "string"
+                ? chunk.data.message
+                : "LLM stream failed";
+          throw new Error(message);
+        }
+        if (chunk.type === "text_reset") {
+          content = "";
+          continue;
+        }
+        if (chunk.type === "token" && typeof chunk.text === "string") {
+          for (const piece of thinkingParser.push(chunk.text)) {
+            if (piece.type === "content" && piece.text) {
+              content += piece.text;
+              options.onToken?.(piece.text);
+            }
+          }
+          continue;
+        }
+        if (chunk.type === "tool_call" && chunk.data !== undefined) {
+          const normalized = normalizeToolCall(chunk.data);
+          if (normalized) toolCalls.push(normalized);
+          continue;
+        }
+        if (chunk.type === "usage" && isRecord(chunk.data)) {
+          const promptTokens = readNumber(chunk.data.promptTokens ?? chunk.data.input_tokens, 0);
+          const completionTokens = readNumber(chunk.data.completionTokens ?? chunk.data.output_tokens, 0);
+          const totalTokens = readNumber(
+            chunk.data.totalTokens ?? chunk.data.total_tokens,
+            promptTokens + completionTokens,
+          );
+          usage = { promptTokens, completionTokens, totalTokens };
+          continue;
+        }
+        if (chunk.type === "provider_metadata" && isRecord(chunk.data)) {
+          providerMetadata = chunk.data;
+          continue;
+        }
+        if (chunk.type === "done") {
+          if (typeof chunk.finishReason === "string") finishReason = chunk.finishReason;
+          if (isRecord(chunk.providerMetadata)) providerMetadata = chunk.providerMetadata;
+        }
+      }
+
+      for (const piece of thinkingParser.flush()) {
+        if (piece.type === "content" && piece.text) {
+          content += piece.text;
+          options.onToken?.(piece.text);
+        }
+      }
+
+      return {
+        content,
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
+        ...(usage ? { usage } : {}),
+        finishReason,
+        ...(providerMetadata ? { providerMetadata } : {}),
+      };
+    },
+  };
 }
 
-async function loadKnowledgeSourceFileMaterial(
-  storage: StorageGateway,
-  settings: Record<string, unknown>,
-): Promise<string> {
-  const readKnowledgeSourceText = storage.knowledgeSourceText;
-  if (!readKnowledgeSourceText) return "";
-  const fileIds = stringArray(settings.sourceFileIds);
-  if (fileIds.length === 0) return "";
-
-  const parts = await Promise.all(
-    uniqueStrings(fileIds).map(async (fileId) => {
-      const source = await readKnowledgeSourceText<unknown>(fileId).catch(() => null);
-      const sourceRecord = parseRecord(source);
-      const text = readString(sourceRecord.text || source).trim();
-      if (!text) return "";
-      const name = readString(sourceRecord.originalName).trim() || fileId;
-      return `### ${name}\n${text}`;
-    }),
-  );
-  return parts.filter(Boolean).join("\n\n");
+interface ConnectionLookup {
+  byId: Map<string, JsonRecord>;
+  defaultAgentConnection: JsonRecord | null;
+  writerConnection: JsonRecord;
 }
 
-async function runKnowledgePreGenerationAgents(
-  deps: AgentDeps,
-  input: GenerationAgentRuntimeInput,
-  context: AgentContext,
-  agents: ResolvedAgent[],
-  onResult?: (result: AgentResult) => void,
-): Promise<{ injections: AgentInjection[]; results: AgentResult[] }> {
-  const knowledgeAgents = agents.filter(
-    (agent) => agent.phase === "pre_generation" && KNOWLEDGE_AGENT_TYPES.has(agent.type),
-  );
-  if (knowledgeAgents.length === 0) return { injections: [], results: [] };
-
-  const results: AgentResult[] = [];
-  const injections: AgentInjection[] = [];
-  const activatedEntryIds = new Set(input.activatedLorebookEntries.map((entry) => entry.id));
-
-  for (const agent of knowledgeAgents) {
-    const entries = await loadKnowledgeSourceLorebookEntries(deps.storage, input, agent.settings);
-    let result: AgentResult | null = null;
-
-    if (agent.type === KNOWLEDGE_ROUTER_AGENT_TYPE) {
-      const scopedEntries = entries.filter((entry) => !entry.constant && knowledgeEntryPassesContext(entry, input));
-      if (scopedEntries.length === 0) continue;
-      result = await executeKnowledgeRouter(agent, context, agent.provider, agent.model, scopedEntries, {
-        activatedEntries: scopedEntries.filter((entry) => activatedEntryIds.has(entry.id)),
-        keywordScanEntries: scopedEntries.filter((entry) => !activatedEntryIds.has(entry.id)),
-        embeddingSource: input.embeddingSource,
-        scanMessages: context.recentMessages.map((message) => ({
-          role: message.role,
-          content: message.content,
-        })),
-        scanOptions: {
-          gameState: context.gameState as TrackerStateForScanning | null,
-          activeCharacterIds: input.characters.map((character) => character.id),
-          activeCharacterTags: input.characters.flatMap((character) => character.tags),
-          generationTriggers: ["chat", context.chatMode].filter(Boolean),
-        },
-      });
-    } else {
-      const sourceMaterial = [
-        formatKnowledgeSourceMaterial(entries),
-        await loadKnowledgeSourceFileMaterial(deps.storage, agent.settings),
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-      if (!sourceMaterial) continue;
-      result = await executeKnowledgeRetrieval(agent, context, agent.provider, agent.model, sourceMaterial);
-    }
-
-    if (!result) continue;
-
-    results.push(result);
-    onResult?.(result);
-    const text = resultText(result);
-    if (text) injections.push({ agentType: agent.type, agentName: agent.name, text });
+function buildConnectionLookup(storedConnections: JsonRecord[], writerConnection: JsonRecord): ConnectionLookup {
+  const byId = new Map<string, JsonRecord>();
+  for (const conn of storedConnections) {
+    const id = readString(conn.id).trim();
+    if (id) byId.set(id, conn);
+  }
+  const writerId = readString(writerConnection.id).trim();
+  if (writerId && !byId.has(writerId)) {
+    byId.set(writerId, writerConnection);
+  }
+  if (!byId.has(LOCAL_SIDECAR_CONNECTION_ID)) {
+    byId.set(LOCAL_SIDECAR_CONNECTION_ID, syntheticSidecarConnection());
   }
 
-  return { injections, results };
+  const defaultAgentConnection =
+    storedConnections.find(
+      (conn) =>
+        boolish(conn.defaultForAgents, false) &&
+        boolish(conn.enabled, true) &&
+        readString(conn.provider).trim() !== "image_generation",
+    ) ?? null;
+
+  return { byId, defaultAgentConnection, writerConnection };
 }
 
-function activationScanMessages(input: GenerationAgentRuntimeInput): ActivationScanMessage[] {
-  return input.storedMessages
-    .filter((message) => !hiddenFromAi(message))
-    .map((message) => ({ content: readString(message.content) }));
+type ResolvedConnectionOutcome =
+  | {
+      ok: true;
+      connection: JsonRecord;
+      connectionId: string;
+      model: string;
+      usedDefaultAgentConnection: boolean;
+    }
+  | {
+      ok: false;
+      danglingConnectionId: string;
+    };
+
+function resolveAgentConnection(
+  agent: { id: string; type: string; connectionId: string | null; model: string },
+  chatMeta: JsonRecord,
+  lookup: ConnectionLookup,
+): ResolvedConnectionOutcome {
+  const overrides = parseRecord(chatMeta.agentConnectionOverrides);
+  const hasIdOverride = Object.prototype.hasOwnProperty.call(overrides, agent.id);
+  const hasTypeOverride = Object.prototype.hasOwnProperty.call(overrides, agent.type);
+  const hasOverride = hasIdOverride || hasTypeOverride;
+  const overrideValue = hasIdOverride ? overrides[agent.id] : overrides[agent.type];
+
+  let chosenConnection: JsonRecord | null = null;
+  let usedDefaultAgentConnection = false;
+
+  if (hasOverride) {
+    if (overrideValue === null || overrideValue === "") {
+      if (lookup.defaultAgentConnection) {
+        chosenConnection = lookup.defaultAgentConnection;
+        usedDefaultAgentConnection = true;
+      } else {
+        chosenConnection = lookup.writerConnection;
+      }
+    } else {
+      const overrideId = readString(overrideValue).trim();
+      const found = lookup.byId.get(overrideId) ?? null;
+      if (!found) return { ok: false, danglingConnectionId: overrideId };
+      chosenConnection = found;
+    }
+  } else if (agent.connectionId) {
+    const found = lookup.byId.get(agent.connectionId) ?? null;
+    if (!found) return { ok: false, danglingConnectionId: agent.connectionId };
+    chosenConnection = found;
+  } else if (lookup.defaultAgentConnection) {
+    chosenConnection = lookup.defaultAgentConnection;
+    usedDefaultAgentConnection = true;
+  } else {
+    chosenConnection = lookup.writerConnection;
+  }
+
+  const connectionId = readString(chosenConnection.id).trim();
+  const model =
+    agent.model ||
+    readString(chosenConnection.model).trim() ||
+    (connectionId === LOCAL_SIDECAR_CONNECTION_ID ? LOCAL_SIDECAR_MODEL : "");
+
+  return {
+    ok: true,
+    connection: chosenConnection,
+    connectionId,
+    model,
+    usedDefaultAgentConnection,
+  };
 }
 
-function positiveInteger(value: unknown, fallback: number, max: number): number {
-  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
-  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
-  return Math.max(1, Math.min(max, Math.floor(parsed)));
+function hydrateAgentRecord(raw: JsonRecord): {
+  id: string;
+  type: string;
+  name: string;
+  phase: string;
+  enabled: boolean;
+  connectionId: string | null;
+  model: string;
+  promptTemplate: string;
+  settings: Record<string, unknown>;
+} {
+  const type = builtInAgentType(raw) || readString(raw.id).trim();
+  const meta = BUILT_IN_META_BY_ID.get(type);
+  const rawSettings = parseRecord(raw.settings);
+  const settings: Record<string, unknown> = meta
+    ? { ...getDefaultBuiltInAgentSettings(type), ...rawSettings }
+    : { ...rawSettings };
+  const connId = readString(raw.connectionId).trim();
+
+  return {
+    id: readString(raw.id).trim() || `builtin:${type}`,
+    type,
+    name: readString(raw.name).trim() || meta?.name || type,
+    phase: readString(raw.phase).trim() || meta?.phase || "post_processing",
+    enabled: boolish(raw.enabled, true),
+    connectionId: connId || null,
+    model: readString(raw.model ?? settings.model).trim(),
+    promptTemplate: readString(raw.promptTemplate),
+    settings,
+  };
 }
 
-function automaticIntervalGate(
-  input: GenerationAgentRuntimeInput,
-  id: string,
-  type: string,
-  settings: Record<string, unknown>,
-  builtInAgent: boolean,
-): AutomaticIntervalGate | null {
-  if (input.agentTypes && input.agentTypes.size > 0) {
+function positiveInt(value: unknown): number | null {
+  const parsed = readNumber(value, NaN);
+  if (!Number.isFinite(parsed) || parsed < 1) return null;
+  return Math.trunc(parsed);
+}
+
+interface AutomaticRunIntervalConfig {
+  messageRole: "assistant" | "user";
+  includePendingMessage: boolean;
+  runInterval: number;
+}
+
+function automaticRunIntervalConfig(
+  agent: { id: string; type: string; settings: Record<string, unknown> },
+  chatMeta: JsonRecord,
+): AutomaticRunIntervalConfig | null {
+  let messageRole: "assistant" | "user";
+  let includePendingMessage: boolean;
+  let maxInterval: number;
+  let defaultInterval: number;
+
+  if (ASSISTANT_CADENCE_AGENT_TYPES.has(agent.type)) {
+    messageRole = "assistant";
+    includePendingMessage = true;
+    maxInterval = 100;
+    defaultInterval = BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS[agent.type] ?? 5;
+  } else if (USER_CADENCE_BUILT_IN_AGENT_TYPES.has(agent.type)) {
+    messageRole = "user";
+    includePendingMessage = false;
+    maxInterval = 200;
+    defaultInterval = BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS[agent.type] ?? 5;
+  } else if (!BUILT_IN_AGENT_TYPES.has(agent.type)) {
+    messageRole = "user";
+    includePendingMessage = false;
+    maxInterval = 200;
+    defaultInterval = 1;
+  } else {
     return null;
   }
-  if (builtInAgent && (ASSISTANT_INTERVAL_AGENT_TYPES.has(type) || USER_INTERVAL_AGENT_TYPES.has(type))) {
-    const messageRole: AutomaticIntervalMessageRole = USER_INTERVAL_AGENT_TYPES.has(type) ? "user" : "assistant";
-    const maxInterval = messageRole === "user" ? MAX_CUSTOM_AGENT_USER_RUN_INTERVAL : MAX_ASSISTANT_RUN_INTERVAL;
-    const fallback = positiveInteger(BUILT_IN_AGENT_RUN_INTERVAL_DEFAULTS[type], 5, maxInterval);
-    const storedRunInterval = positiveInteger(settings.runInterval, fallback, maxInterval);
-    const override = chatAgentOverride<unknown>(chatMetadata(input).agentRunIntervalOverrides, id, type);
-    const runInterval = override.present
-      ? positiveInteger(override.value, storedRunInterval, maxInterval)
-      : storedRunInterval;
-    return runInterval > 1
-      ? {
-          agentId: id,
-          agentType: type,
-          messageRole,
-          includePendingMessage: messageRole === "assistant",
-          runInterval,
-        }
-      : null;
-  }
-  if (!builtInAgent) {
-    const storedRunInterval = positiveInteger(settings.runInterval, 1, MAX_CUSTOM_AGENT_USER_RUN_INTERVAL);
-    const override = chatAgentOverride<unknown>(chatMetadata(input).agentRunIntervalOverrides, id, type);
-    const runInterval = override.present
-      ? positiveInteger(override.value, storedRunInterval, MAX_CUSTOM_AGENT_USER_RUN_INTERVAL)
-      : storedRunInterval;
-    return runInterval > 1
-      ? {
-          agentId: id,
-          agentType: type,
-          messageRole: "user",
-          includePendingMessage: false,
-          runInterval,
-        }
-      : null;
-  }
-  return null;
+
+  const overrides = parseRecord(chatMeta.agentRunIntervalOverrides);
+  const rawInterval =
+    positiveInt(overrides[agent.id]) ??
+    positiveInt(overrides[agent.type]) ??
+    positiveInt(agent.settings.runInterval) ??
+    defaultInterval;
+  const runInterval = Math.max(1, Math.min(maxInterval, rawInterval));
+
+  return { messageRole, includePendingMessage, runInterval };
 }
 
-function runAgentType(run: JsonRecord): string {
-  return readString(run.agentType || run.agent_type || run.type).trim();
-}
-
-function runAgentId(run: JsonRecord): string {
-  return readString(run.agentId || run.agentConfigId || run.agent_config_id).trim();
-}
-
-function runChatId(run: JsonRecord): string {
-  return readString(run.chatId || run.chat_id).trim();
-}
-
-function runMessageId(run: JsonRecord): string {
-  return readString(run.messageId || run.message_id).trim();
-}
-
-function runCreatedAt(run: JsonRecord): string {
-  return readString(run.created_at || run.createdAt).trim();
-}
-
-function runMatchesAgent(run: JsonRecord, agentType: string, agentId: string): boolean {
-  const type = runAgentType(run);
-  if (type) return type === agentType;
-  const id = runAgentId(run);
-  return !!agentId && id === agentId;
-}
-
-function illustratorRunCountsTowardInterval(run: JsonRecord): boolean {
-  const resultType = readString(run.resultType || run.result_type).trim();
+function isIllustratorAnchorRun(run: JsonRecord): boolean {
+  const resultType = readString(run.resultType).trim();
   if (resultType && resultType !== "image_prompt") return false;
-  const data = parseRecord(run.resultData ?? run.result_data);
-  if (boolish(data.parseError, false)) return false;
-  if (data.shouldGenerate !== true) return false;
-  return readString(data.prompt).trim().length > 0;
+  const data = parseRecord(run.resultData ?? run.data);
+  if (data.parseError) return false;
+  if (!boolish(data.shouldGenerate ?? data.should_generate, false)) return false;
+  return readString(data.prompt ?? data.imagePrompt ?? data.image_prompt).trim().length > 0;
 }
 
-function messageIndexById(input: GenerationAgentRuntimeInput): Map<string, number> {
-  const indexes = new Map<string, number>();
-  const messages = input.cadenceMessages ?? input.storedMessages;
-  messages.forEach((message, index) => {
-    const id = readString(message.id).trim();
-    if (id) indexes.set(id, index);
-  });
-  return indexes;
-}
-
-function intervalAnchorRun(
-  runs: JsonRecord[],
-  input: GenerationAgentRuntimeInput,
-  chatId: string,
-  agentType: string,
-  agentId: string,
-): JsonRecord | null {
-  const indexes = messageIndexById(input);
-  return (
-    runs
-      .filter((run) => runChatId(run) === chatId)
-      .filter((run) => runMatchesAgent(run, agentType, agentId))
-      .filter((run) => boolish(run.success, false))
-      .filter((run) => agentType !== ILLUSTRATOR_AGENT_TYPE || illustratorRunCountsTowardInterval(run))
-      .map((run) => ({ run, messageIndex: indexes.get(runMessageId(run)) ?? -1 }))
-      .filter((entry) => entry.messageIndex >= 0)
-      .sort((a, b) => b.messageIndex - a.messageIndex || runCreatedAt(b.run).localeCompare(runCreatedAt(a.run)))[0]
-      ?.run ?? null
-  );
-}
-
-function visibleMessagesSinceRun(
-  input: GenerationAgentRuntimeInput,
-  messageId: string,
-  role: AutomaticIntervalMessageRole,
-): number | null {
-  const messages = input.cadenceMessages ?? input.storedMessages;
-  const index = messages.findIndex((message) => readString(message.id).trim() === messageId);
-  if (index < 0) return null;
-  return messages
-    .slice(index + 1)
-    .filter((message) => !hiddenFromAi(message))
-    .filter((message) => readString(message.role).trim() === role).length;
-}
-
-async function automaticIntervalAllowsRun(
-  storage: StorageGateway,
-  input: GenerationAgentRuntimeInput,
-  gate: AutomaticIntervalGate,
-): Promise<boolean> {
-  const chatId = readString(input.chat.id).trim();
-  if (!chatId) return true;
-  const lastRun = intervalAnchorRun(
-    await storage.list<JsonRecord>("agent-runs"),
-    input,
-    chatId,
-    gate.agentType,
-    gate.agentId,
-  );
-  if (!lastRun) return true;
-  const messageId = runMessageId(lastRun);
-  if (!messageId) return true;
-  const regenerateMessageId = readString(input.regenerateMessageId).trim();
-  if (regenerateMessageId && regenerateMessageId === messageId) return true;
-  const messagesSince = visibleMessagesSinceRun(input, messageId, gate.messageRole);
-  if (messagesSince === null) return true;
-  return messagesSince + (gate.includePendingMessage ? 1 : 0) >= gate.runInterval;
-}
-
-// Tool-runtime helpers live in ./tools-runtime.ts and are imported above.
-// Keep both call sites on that single source of truth when merging upstream.
-function buildAgentToolContext(
-  deps: Pick<AgentDeps, "storage" | "integrations">,
-  input: GenerationAgentRuntimeInput,
-  agent: JsonRecord,
-  settings: Record<string, unknown>,
-  customTools: Map<string, CustomToolRecord>,
-): AgentToolContext | undefined {
-  if (!chatToolsEnabled(input)) return undefined;
-  const scopedToolIds = chatActiveToolIds(input);
-  const selectedNames = enabledToolNames(settings).filter((name) => {
-    if (name === LOREBOOK_WRITE_TOOL_NAME && !boolish(settings.lorebookWriteEnabled, false)) return false;
-    return AGENT_ONLY_TOOL_NAMES.has(name) || scopedToolIds.size === 0 || scopedToolIds.has(name);
-  });
-  const selectedBuiltIns = selectedNames.map(builtInToolDefinition).filter((tool): tool is LLMToolDefinition => !!tool);
-  const selectedCustomTools = selectedNames
-    .map((name) => customTools.get(name))
-    .filter((tool): tool is CustomToolRecord => !!tool && !BUILT_IN_TOOL_MAP.has(tool.name));
-  if (selectedBuiltIns.length === 0 && selectedCustomTools.length === 0) return undefined;
-  const allowedToolNames = new Set([
-    ...selectedBuiltIns.map((tool) => tool.name),
-    ...selectedCustomTools.map((tool) => tool.name),
-  ]);
-
-  return {
-    tools: [...selectedBuiltIns, ...selectedCustomTools.map(customToolDefinition)],
-    executeToolCall: async (call: LLMToolCall) => {
-      const toolName = call.function?.name || call.name;
-      if (!allowedToolNames.has(toolName)) {
-        return stringifyToolResult({ error: `Tool not enabled for this agent: ${toolName}` });
-      }
-      if (BUILT_IN_TOOL_MAP.has(toolName)) {
-        return stringifyToolResult(await executeBuiltInTool(deps, input, agent, call));
-      }
-      return customToolExecutor(deps.integrations, call, customTools.get(toolName));
-    },
-  };
-}
-
-function skippedDanglingConnectionResult(agent: JsonRecord, connectionId: string): AgentResult {
-  const type = readString(agent.type || agent.agentType) || "agent";
-  const name = readString(agent.name) || type;
-  return {
-    agentId: readString(agent.id) || type,
-    agentType: type,
-    type: "context_injection",
-    data: {
-      code: "dangling_agent_connection",
-      connectionId,
-      agentName: name,
-    },
-    tokensUsed: 0,
-    durationMs: 0,
-    success: false,
-    error: `${name} references an API connection that no longer exists. De-Koi skipped this agent for this turn. Open Agent settings and choose a valid connection.`,
-  };
-}
-
-function skippedLorebookKeeperTargetResult(agent: JsonRecord): AgentResult {
-  const name = readString(agent.name) || "Lorebook Keeper";
-  return {
-    agentId: readString(agent.id) || "lorebook-keeper",
-    agentType: "lorebook-keeper",
-    type: "lorebook_update",
-    data: {
-      code: "missing_lorebook_keeper_target",
-      agentName: name,
-    },
-    tokensUsed: 0,
-    durationMs: 0,
-    success: false,
-    error:
-      "Lorebook Keeper needs a target lorebook. Choose a Target Lorebook in Chat Settings or activate a chat, character, or persona lorebook for this chat.",
-  };
-}
-
-function suppressAgentForTurn(input: GenerationAgentRuntimeInput, type: string): boolean {
-  const isRegeneration = !!readString(input.regenerateMessageId).trim();
-  if (isRegeneration && type === "echo-chamber") return true;
-  const mode = chatMode(input);
-  const manualTrackerMode = mode !== "conversation";
-  if (
-    manualTrackerMode &&
-    !input.agentTypes &&
-    boolish(chatMetadata(input).manualTrackers, false) &&
-    TRACKER_AGENT_TYPES.has(type)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-async function resolveLorebookKeeperRuntimeTarget(
-  storage: StorageGateway,
-  input: GenerationAgentRuntimeInput,
-): Promise<ReturnType<typeof resolveLorebookKeeperTarget>> {
-  const lorebooks = await storage.list<JsonRecord>("lorebooks");
-  return resolveLorebookKeeperTarget(lorebooks, {
-    chat: input.chat,
-    characters: input.characters.map((character) => ({ id: character.id })),
-    persona: readString(input.chat.personaId) ? { id: input.chat.personaId } : null,
-  });
-}
-
-function hydrateBuiltInAgentRow(agent: JsonRecord): JsonRecord {
-  const fallback = buildBuiltInAgentFallback(builtInAgentType(agent), { allowDisabled: true });
-  if (!fallback) return agent;
-  return {
-    ...fallback,
-    ...agent,
-    settings: {
-      ...parseRecord(fallback.settings),
-      ...parseRecord(agent.settings),
-    },
-  };
-}
-
-function dedupeExplicitBuiltInAgentRows(
-  rows: JsonRecord[],
-  requestedAgentTypes: ReadonlySet<string> | null,
-): JsonRecord[] {
-  if (!requestedAgentTypes || requestedAgentTypes.size === 0) return rows;
-  const seenBuiltInTypes = new Set<string>();
-  return rows.filter((agent) => {
-    const type = builtInAgentType(agent);
-    if (!BUILT_IN_AGENT_TYPES.has(type) || !requestedAgentTypes.has(type)) return true;
-    if (seenBuiltInTypes.has(type)) return false;
-    seenBuiltInTypes.add(type);
-    return true;
-  });
-}
-
-async function resolveAgents(deps: AgentDeps, input: GenerationAgentRuntimeInput): Promise<ResolvedAgentsResult> {
-  const scopedAgentIds = chatActiveAgentIds(input);
-  const hasExplicitAgentTypes = !!input.agentTypes && input.agentTypes.size > 0;
-  const requestedAgentTypes =
-    hasExplicitAgentTypes && input.agentTypes ? filterAgentIdsForChatMode(input.agentTypes, chatMode(input)) : null;
-  if (hasExplicitAgentTypes && requestedAgentTypes?.size === 0) {
-    return { agents: [], skippedResults: [], staticInjections: [], agentWarnings: [] };
-  }
-  if (
-    !hasExplicitAgentTypes &&
-    chatMode(input) === "roleplay" &&
-    boolish(chatMetadata(input).enableAgents, true) &&
-    (await deps.integrations.music?.isEnabled?.()) === true
-  ) {
-    scopedAgentIds.add("music-dj");
-  }
-  if ((!requestedAgentTypes || requestedAgentTypes.size === 0) && scopedAgentIds.size === 0) {
-    return { agents: [], skippedResults: [], staticInjections: [], agentWarnings: [] };
-  }
-  const activationMessages = activationScanMessages(input);
-  const explicitAgentTypes = requestedAgentTypes ?? scopedAgentIds;
-  const agentRows = (await deps.storage.list<JsonRecord>("agents")).map(hydrateBuiltInAgentRow);
-  const configuredBuiltInTypes = new Set(
-    agentRows.map(builtInAgentType).filter((type) => BUILT_IN_AGENT_TYPES.has(type)),
-  );
-  const rows = agentRows.filter((agent) => {
-    const type = builtInAgentType(agent);
-    const id = readString(agent.id);
-    const isKnownBuiltIn = BUILT_IN_AGENT_TYPES.has(type);
-    // Legacy `spotify` agent records stay in storage but never run; their chats run the Music Player.
-    if (type === "spotify") return false;
-    if (!isBuiltInAgentAvailableInChatMode(chatMode(input), type)) return false;
-    const requestedExplicitly = requestedAgentTypes && (requestedAgentTypes.has(type) || requestedAgentTypes.has(id));
-    if (!boolish(agent.enabled, true) && !(isKnownBuiltIn && requestedExplicitly)) {
-      return false;
-    }
-    const scopedToChat = scopedAgentIds.size > 0 && (scopedAgentIds.has(type) || scopedAgentIds.has(id));
-    if (
-      !requestedExplicitly &&
-      (!requestedAgentTypes || requestedAgentTypes.size === 0) &&
-      type === "lorebook-keeper"
-    ) {
-      return false;
-    }
-    if (requestedAgentTypes && requestedAgentTypes.size > 0) {
-      return Boolean(requestedExplicitly);
-    }
-    if (scopedAgentIds.size > 0) return scopedToChat;
-    return true;
-  });
-  const resolvedBuiltInTypes = new Set(rows.map(builtInAgentType).filter((type) => BUILT_IN_AGENT_TYPES.has(type)));
-  const fallbackRows = [...explicitAgentTypes]
-    .filter((type) => BUILT_IN_AGENT_TYPES.has(type))
-    .filter((type) => !resolvedBuiltInTypes.has(type))
-    .filter((type) => requestedAgentTypes?.has(type) || !configuredBuiltInTypes.has(type))
-    .filter((type) => requestedAgentTypes || type !== "lorebook-keeper")
-    .map((type) => buildBuiltInAgentFallback(type, { allowDisabled: true }))
-    .filter((agent): agent is JsonRecord => !!agent);
-  rows.push(...fallbackRows);
-  const runnableRows = hasExplicitAgentTypes ? dedupeExplicitBuiltInAgentRows(rows, requestedAgentTypes) : rows;
-  let customTools: Map<string, CustomToolRecord> | null = null;
-  const resolved: ResolvedAgent[] = [];
-  const skippedResults: AgentResult[] = [];
-  const staticInjections: AgentInjection[] = [];
-  const defaultConnectionWarnings = new Map<string, AgentConnectionWarning>();
-  let defaultAgentConnection: JsonRecord | null | undefined;
-  for (const agent of runnableRows) {
-    const type = readString(agent.type || agent.agentType) || "agent";
-    if (suppressAgentForTurn(input, type)) continue;
-    const id = readString(agent.id) || type;
-    const settings = agentSettings(agent);
-    if (type === "lorebook-keeper" && !(await resolveLorebookKeeperRuntimeTarget(deps.storage, input))) {
-      skippedResults.push(skippedLorebookKeeperTargetResult(agent));
-      continue;
-    }
-    const builtInAgent = isBuiltInAgent(agent);
-    if (!input.bypassCustomAgentActivation && !builtInAgent) {
-      const activation = matchCustomAgentActivation(settings, activationMessages);
-      if (activation.configured && !activation.matched) continue;
-    }
-    const intervalGate = automaticIntervalGate(input, id, type, settings, builtInAgent);
-    if (intervalGate && !(await automaticIntervalAllowsRun(deps.storage, input, intervalGate))) {
-      continue;
-    }
-    if (STATIC_CONTEXT_INJECTION_AGENT_TYPES.has(type) && normalizePhase(agent) === "pre_generation") {
-      const text = readString(agent.promptTemplate).trim() || getDefaultAgentPrompt(type).trim();
-      if (text) {
-        staticInjections.push({
-          agentType: type,
-          agentName: readString(agent.name).trim() || readString(agent.type).trim() || type,
-          text,
-        });
-      }
-      continue;
-    }
-    const storedConnectionId = readString(agent.connectionId).trim();
-    const chatConnectionOverride = chatAgentOverride<unknown>(chatMetadata(input).agentConnectionOverrides, id, type);
-    const requestedConnectionId = chatConnectionOverride.present
-      ? readString(chatConnectionOverride.value).trim()
-      : storedConnectionId;
-    const skipsStoredConnection = chatConnectionOverride.present && chatConnectionOverride.value === null;
-    if ((!requestedConnectionId || skipsStoredConnection) && defaultAgentConnection === undefined) {
-      defaultAgentConnection = await loadDefaultAgentConnection(deps.storage);
-    }
-    const fallbackConnection = defaultAgentConnection ?? input.connection;
-    const fallbackConnectionId = readString(fallbackConnection.id).trim() || null;
-    const connectionId = requestedConnectionId || fallbackConnectionId;
-    const usesDefaultAgentConnection = !requestedConnectionId && !!defaultAgentConnection;
-    let connection: JsonRecord;
-    if (chatConnectionOverride.present && chatConnectionOverride.value !== null && !requestedConnectionId) {
-      skippedResults.push(skippedDanglingConnectionResult(agent, readString(chatConnectionOverride.value)));
-      continue;
-    }
-    if (requestedConnectionId) {
-      const loadedConnection = await loadRequestedAgentConnection(deps.storage, requestedConnectionId);
-      if (!loadedConnection) {
-        skippedResults.push(skippedDanglingConnectionResult(agent, requestedConnectionId));
-        continue;
-      }
-      connection = loadedConnection;
-    } else {
-      connection = fallbackConnection;
-    }
-    const model = readString(agent.model).trim() || readString(connection.model).trim();
-    if (!model) continue;
-    const name = readString(agent.name) || readString(agent.type) || "Agent";
-    if (usesDefaultAgentConnection && connectionId !== LOCAL_SIDECAR_CONNECTION_ID) {
-      recordDefaultAgentConnectionWarning(defaultConnectionWarnings, name, connection, model);
-    }
-    const parameters = llmParameters(connection, { generationProfileMode: "agent" }, input.chat);
-    customTools ??= await loadCustomTools(deps.storage);
-    const promptTemplate =
-      type === "music-dj" && (await deps.integrations.music?.spotify?.isReady()) === true
-        ? musicDjPromptForSpotify(readString(agent.promptTemplate) || getDefaultAgentPrompt(type))
-        : readString(agent.promptTemplate);
-    resolved.push({
-      id: readString(agent.id) || readString(agent.type) || "agent",
-      type,
-      name,
-      phase: normalizePhase(agent),
-      promptTemplate,
-      connectionId,
-      settings,
-      provider: llmProvider(deps.llm, connectionId, parameters),
-      model,
-      maxParallelJobs: normalizeMaxParallelJobs(connection.maxParallelJobs),
-      toolContext: buildAgentToolContext(deps, input, agent, settings, customTools),
-    });
-  }
-  return {
-    agents: resolved,
-    skippedResults,
-    staticInjections,
-    agentWarnings: [...defaultConnectionWarnings.values()],
-  };
-}
-
-function buildMusicDjConstraints(options: {
-  manualRetry?: boolean;
-  forceFreshPick?: boolean;
-}): Record<string, unknown> | null {
-  if (!options.manualRetry && !options.forceFreshPick) return null;
-  const constraints: Record<string, unknown> = {};
-  if (options.manualRetry) constraints.manualRetry = true;
-  if (options.forceFreshPick) constraints.forceFreshPick = true;
-  constraints.retryNote = "This is a manual Music Player retry. Pick a fresh fitting cue now.";
-  return constraints;
-}
-
-function lorebookKeeperActiveForContext(input: GenerationAgentRuntimeInput): boolean {
-  if (input.agentTypes?.has("lorebook-keeper")) return true;
-  const activeAgentIds = chatActiveAgentIds(input);
-  return activeAgentIds.has("lorebook-keeper");
-}
-
-async function loadLorebookKeeperEntries(
-  storage: StorageGateway,
-  input: GenerationAgentRuntimeInput,
-): Promise<Array<{ id: string; name: string; content: string; keys: string[]; locked: boolean }> | null> {
-  const target = await resolveLorebookKeeperRuntimeTarget(storage, input);
-
-  if (!target) return null;
-  const entries = await storage.listLorebookEntries<JsonRecord>(target.id).catch(() => []);
-  return entries.map((entry) => ({
-    id: readString(entry.id).trim(),
-    name: readString(entry.name).trim() || "Unnamed",
-    content: readString(entry.content).trim(),
-    keys: Array.isArray(entry.keys) ? entry.keys.map((key) => readString(key).trim()).filter(Boolean) : [],
-    locked: boolish(entry.locked, false),
-  }));
-}
-
-function agentTypeActive(agents: ResolvedAgent[], type: string): boolean {
-  return agents.some((agent) => agent.type === type);
-}
-
-function selectedSpriteOwners(value: unknown): {
-  restrict: boolean;
-  characterIds: Set<string>;
-  personaIds: Set<string>;
-} {
-  const ownerKeys = stringSet(value);
-  const characterIds = new Set<string>();
-  const personaIds = new Set<string>();
-
-  for (const ownerKey of ownerKeys) {
-    if (ownerKey.startsWith("character:")) {
-      const id = ownerKey.slice("character:".length).trim();
-      if (id) characterIds.add(id);
-      continue;
-    }
-    if (ownerKey.startsWith("persona:")) {
-      const id = ownerKey.slice("persona:".length).trim();
-      if (id) personaIds.add(id);
-      continue;
-    }
-    characterIds.add(ownerKey);
-    personaIds.add(ownerKey);
-  }
-
-  return { restrict: ownerKeys.size > 0, characterIds, personaIds };
-}
-
-async function loadAgentAvailableSprites(
-  visuals: VisualAssetGateway,
-  input: GenerationAgentRuntimeInput,
-  context: AgentContext,
+function passesRunInterval(
+  agent: { id: string; type: string; settings: Record<string, unknown> },
   chatMeta: JsonRecord,
-): Promise<void> {
-  const spriteDisplayModes = normalizeSpriteDisplayModes(chatMeta.spriteDisplayModes);
-  const selectedSprites = selectedSpriteOwners(chatMeta.spriteCharacterIds);
-  const perCharacter = await Promise.all(
-    context.characters
-      .filter((character) => !selectedSprites.restrict || selectedSprites.characterIds.has(character.id))
-      .map(async (character) => {
-        const sprites = await visuals.listSprites(character.id, "character").catch(() => []);
-        return buildAvailableSpriteCharacterFromAssets(character.id, character.name, sprites, spriteDisplayModes);
-      }),
-  );
+  cadenceMessages: JsonRecord[],
+  successfulRuns: JsonRecord[],
+  regenerateMessageId: string,
+): boolean {
+  const config = automaticRunIntervalConfig(agent, chatMeta);
+  if (!config || config.runInterval <= 1) return true;
 
-  const personaId = readString(input.chat.personaId).trim();
-  const includePersonaSprite =
-    !selectedSprites.restrict ||
-    selectedSprites.personaIds.has(personaId) ||
-    chatMeta.expressionAvatarsEnabled === true;
-  if (personaId && input.persona && includePersonaSprite) {
-    const sprites = await visuals.listSprites(personaId, "persona").catch(() => []);
-    const spritePersona = buildAvailableSpriteCharacterFromAssets(
-      personaId,
-      input.persona.name,
-      sprites,
-      spriteDisplayModes,
-    );
-    if (spritePersona) perCharacter.push(spritePersona);
-  }
+  const cadenceIndexById = new Map<string, number>();
+  cadenceMessages.forEach((message, index) => {
+    const id = readString(message.id).trim();
+    if (id) cadenceIndexById.set(id, index);
+  });
 
-  const availableSprites = perCharacter.filter(
-    (spriteCharacter): spriteCharacter is NonNullable<typeof spriteCharacter> => Boolean(spriteCharacter),
-  );
-  if (availableSprites.length > 0) {
-    context.memory._availableSprites = availableSprites;
+  const matchingRuns = successfulRuns.filter((run) => {
+    const matchesAgent = readString(run.agentId).trim() === agent.id || readString(run.agentType).trim() === agent.type;
+    if (!matchesAgent) return false;
+    if (agent.type === "illustrator" && !isIllustratorAnchorRun(run)) return false;
+    return true;
+  });
+
+  // Pick the most recent matching run whose messageId appears in cadenceMessages,
+  // independent of whether agent-runs were returned newest-first or oldest-first.
+  let anchorMessageId = "";
+  let anchorIndex = -1;
+  let anchorCreatedAt = "";
+  for (const candidate of matchingRuns) {
+    const msgId = readString(candidate.messageId).trim();
+    if (!msgId) continue;
+    const msgIndex = cadenceIndexById.get(msgId);
+    if (msgIndex === undefined) continue;
+    const createdAt = readString(candidate.createdAt);
+    if (msgIndex > anchorIndex || (msgIndex === anchorIndex && createdAt >= anchorCreatedAt)) {
+      anchorMessageId = msgId;
+      anchorIndex = msgIndex;
+      anchorCreatedAt = createdAt;
+    }
   }
+  if (anchorIndex < 0 || !anchorMessageId) return true;
+  if (regenerateMessageId && regenerateMessageId === anchorMessageId) return true;
+
+  const count = cadenceMessages
+    .slice(anchorIndex + 1)
+    .filter((message) => readString(message.role) === config.messageRole).length;
+  return count + (config.includePendingMessage ? 1 : 0) >= config.runInterval;
 }
 
-async function loadAgentIllustratorReferences(
+function mapSpriteExpressions(
+  sprites: readonly SpriteAssetInfo[],
+  displayModes: readonly SpriteDisplayMode[],
+): string[] {
+  const includeExpressions = displayModes.includes("expressions");
+  const includeFullBody = displayModes.includes("full-body");
+  const mapped: string[] = [];
+
+  for (const sprite of sprites) {
+    const raw = readString(sprite.expression).trim();
+    if (!raw) continue;
+    if (raw.toLowerCase().startsWith("full_")) {
+      if (includeFullBody) {
+        const stripped = raw.slice("full_".length).trim();
+        if (stripped) mapped.push(stripped);
+      }
+    } else if (includeExpressions) {
+      mapped.push(raw);
+    }
+  }
+  return mapped;
+}
+
+async function loadAvailableSprites(
   visuals: VisualAssetGateway | undefined,
-  input: GenerationAgentRuntimeInput,
-  context: AgentContext,
-): Promise<void> {
-  const references: Array<{ name: string; ownerType: SpriteOwnerType; image: string }> = [];
-  const pushReference = (name: string, ownerType: SpriteOwnerType, image: string) => {
-    if (!name.trim() || !image) return;
-    if (references.some((reference) => reference.image === image)) return;
-    references.push({ name: name.trim(), ownerType, image });
+  chat: JsonRecord,
+  chatMeta: JsonRecord,
+  characters: GenerationCharacterContext[],
+  persona: GenerationPersonaContext | null,
+): Promise<AvailableSpriteCharacter[]> {
+  if (!visuals) return [];
+  const displayModes = normalizeSpriteDisplayModes(chatMeta.spriteDisplayModes);
+  const rawFilter = stringArray(chatMeta.spriteCharacterIds);
+  const filterSet = new Set(rawFilter.map((entry) => entry.trim()));
+  const hasFilter = filterSet.size > 0;
+
+  const isOwnerAllowed = (ownerType: "character" | "persona", id: string): boolean => {
+    if (!hasFilter) return true;
+    return filterSet.has(id) || filterSet.has(`${ownerType}:${id}`);
   };
 
-  const subjects: Array<{
-    id: string;
-    name: string;
-    ownerType: SpriteOwnerType;
-    avatarUrl?: string | null;
-    avatarFilePath?: string | null;
-    avatarFilename?: string | null;
-  }> = context.characters.map((character) => ({
+  const results: AvailableSpriteCharacter[] = [];
+  for (const character of characters) {
+    if (!character.id || !isOwnerAllowed("character", character.id)) continue;
+    const rawSprites: SpriteAssetInfo[] = await visuals.listSprites(character.id, "character").catch(() => []);
+    const built = buildAvailableSpriteCharacter(
+      character.id,
+      character.name,
+      mapSpriteExpressions(rawSprites, displayModes),
+    );
+    if (built) results.push(built);
+  }
+
+  const personaId = readString(chat.personaId).trim() || readString(persona?.id).trim();
+  const includePersona =
+    Boolean(personaId && persona) &&
+    (boolish(chatMeta.expressionAvatarsEnabled, false) || !hasFilter || isOwnerAllowed("persona", personaId));
+  if (includePersona && persona) {
+    const rawSprites: SpriteAssetInfo[] = await visuals.listSprites(personaId, "persona").catch(() => []);
+    const built = buildAvailableSpriteCharacter(
+      personaId,
+      persona.name,
+      mapSpriteExpressions(rawSprites, displayModes),
+    );
+    if (built) results.push(built);
+  }
+
+  return results;
+}
+
+async function loadIllustratorReferences(
+  visuals: VisualAssetGateway | undefined,
+  characters: GenerationCharacterContext[],
+  persona: GenerationPersonaContext | null,
+  chat: JsonRecord,
+): Promise<Array<{ name: string; ownerType: string; image: string }>> {
+  const refs: Array<{ name: string; ownerType: string; image: string }> = [];
+
+  for (const character of characters) {
+    const subject = characterImageReferenceSubject(
+      {
+        id: character.id,
+        name: character.name,
+        avatarUrl: character.avatarUrl,
+        avatarFilePath: character.avatarFilePath,
+        avatarFilename: character.avatarFilename,
+      },
+      "character",
+      character.id,
+    );
+    const image =
+      (await fullBodySpriteReferenceImage(visuals, subject)) || (await avatarReferenceImage(visuals, subject));
+    if (image) {
+      refs.push({ name: character.name, ownerType: "character", image });
+    }
+  }
+
+  const personaId = readString(chat.personaId).trim() || readString(persona?.id).trim();
+  if (persona && personaId) {
+    const subject = characterImageReferenceSubject(
+      {
+        id: personaId,
+        name: persona.name,
+        avatarUrl: persona.avatarUrl,
+        avatarFilePath: persona.avatarFilePath,
+        avatarFilename: persona.avatarFilename,
+      },
+      "persona",
+      personaId,
+    );
+    const image =
+      (await fullBodySpriteReferenceImage(visuals, subject)) || (await avatarReferenceImage(visuals, subject));
+    if (image) {
+      refs.push({ name: persona.name, ownerType: "persona", image });
+    }
+  }
+
+  return refs;
+}
+
+function agentWritableLorebookIds(settings: Record<string, unknown>, keeperTargetId: string | null): string[] {
+  const ids = new Set<string>();
+  const single = readString(settings.writableLorebookId ?? settings.targetLorebookId).trim();
+  if (single) ids.add(single);
+  for (const id of stringArray(settings.writableLorebookIds)) ids.add(id);
+  if (keeperTargetId) ids.add(keeperTargetId);
+  return [...ids];
+}
+
+function buildAgentToolContext(args: {
+  deps: AgentDeps;
+  input: GenerationAgentRuntimeInput;
+  agent: { id: string; type: string; name: string; settings: Record<string, unknown> };
+  chatMeta: JsonRecord;
+  customTools: Map<string, CustomToolRecord>;
+  keeperTargetId: string | null;
+}): AgentToolContext | undefined {
+  const explicitTools = Array.isArray(args.agent.settings.enabledTools)
+    ? stringArray(args.agent.settings.enabledTools)
+    : [];
+  if (explicitTools.length === 0) return undefined;
+
+  const enableTools = boolish(args.chatMeta.enableTools, false);
+  const rawActiveToolIds = Array.isArray(args.chatMeta.activeToolIds)
+    ? new Set(stringArray(args.chatMeta.activeToolIds))
+    : null;
+  const toolSelectionMode = readString(args.chatMeta.toolSelectionMode).trim();
+  const useSubset = rawActiveToolIds !== null && toolSelectionMode !== "all";
+
+  const writableIds = agentWritableLorebookIds(args.agent.settings, args.keeperTargetId);
+  const lorebookWriteAllowed = boolish(args.agent.settings.lorebookWriteEnabled, false) && writableIds.length > 0;
+
+  const customByName = args.customTools;
+  const customById = new Map(Array.from(args.customTools.values(), (tool) => [tool.id, tool]));
+
+  const tools: LLMToolDefinition[] = [];
+  const allowedBuiltIns = new Set<string>();
+  const allowedCustom = new Map<string, CustomToolRecord>();
+
+  for (const rawName of explicitTools) {
+    const name = rawName.trim();
+    if (!name) continue;
+
+    if (AGENT_ONLY_TOOL_NAMES.has(name)) {
+      if (name === LOREBOOK_WRITE_TOOL_NAME && !lorebookWriteAllowed) continue;
+      if (!enableTools && args.chatMeta.enableTools === false) continue;
+      const def = builtInToolDefinition(name);
+      if (def && !allowedBuiltIns.has(def.name)) {
+        allowedBuiltIns.add(def.name);
+        tools.push(def);
+      }
+      continue;
+    }
+
+    if (!enableTools) continue;
+    if (useSubset && !rawActiveToolIds.has(name)) continue;
+
+    if (BUILT_IN_TOOL_MAP.has(name)) {
+      const def = builtInToolDefinition(name);
+      if (def && !allowedBuiltIns.has(def.name)) {
+        allowedBuiltIns.add(def.name);
+        tools.push(def);
+      }
+      continue;
+    }
+
+    const custom = customByName.get(name) ?? customById.get(name);
+    if (custom && !allowedBuiltIns.has(custom.name) && !allowedCustom.has(custom.name)) {
+      allowedCustom.set(custom.name, custom);
+      tools.push(customToolDefinition(custom));
+    }
+  }
+
+  if (tools.length === 0) return undefined;
+
+  const toolInput: ToolRuntimeInput = {
+    chat: args.input.chat,
+    activatedLorebookEntries: args.input.activatedLorebookEntries,
+    characters: args.input.characters,
+    persona: args.input.persona,
+    chatSummary: args.input.chatSummary,
+    hideAutomatedSummarySourceMessages: args.input.hideAutomatedSummarySourceMessages,
+  };
+
+  return {
+    tools,
+    async executeToolCall(call: LLMToolCall): Promise<string> {
+      if (allowedBuiltIns.has(call.name)) {
+        const result = await executeBuiltInTool(
+          { storage: args.deps.storage, integrations: args.deps.integrations },
+          toolInput,
+          args.agent as unknown as JsonRecord,
+          call,
+        );
+        return stringifyToolResult(result);
+      }
+      const custom = allowedCustom.get(call.name);
+      if (custom) {
+        const result = await customToolExecutor(args.deps.integrations, call, custom);
+        return stringifyToolResult(result);
+      }
+      return stringifyToolResult({ error: `Tool "${call.name}" is not enabled for this agent.` });
+    },
+  };
+}
+
+function buildRecentContextMessages(storedMessages: JsonRecord[]): AgentContext["recentMessages"] {
+  return storedMessages
+    .filter((message) => !hiddenFromAi(message))
+    .map((message) => ({
+      role: readString(message.role, "user"),
+      content: readString(message.content),
+      ...(readString(message.characterId).trim() ? { characterId: readString(message.characterId).trim() } : {}),
+      gameState: isRecord(message.gameState) ? (message.gameState as unknown as TrackerState) : null,
+    }));
+}
+
+function toAgentCharacters(characters: GenerationCharacterContext[]): AgentContext["characters"] {
+  return characters.map((character) => ({
     id: character.id,
     name: character.name,
-    ownerType: "character",
+    description: character.description,
     avatarUrl: character.avatarUrl,
     avatarFilePath: character.avatarFilePath,
     avatarFilename: character.avatarFilename,
+    personality: character.personality,
+    scenario: character.scenario,
+    creatorNotes: character.creatorNotes,
+    systemPrompt: character.systemPrompt,
+    backstory: character.backstory,
+    appearance: character.appearance,
+    mesExample: character.mesExample,
+    firstMes: character.firstMes,
+    postHistoryInstructions: character.postHistoryInstructions,
   }));
-
-  const personaId = readString(input.chat.personaId).trim();
-  if (personaId && context.persona) {
-    subjects.push({
-      id: personaId,
-      name: context.persona.name,
-      ownerType: "persona",
-      avatarUrl: context.persona.avatarUrl,
-      avatarFilePath: context.persona.avatarFilePath,
-      avatarFilename: context.persona.avatarFilename,
-    });
-  }
-
-  const limitedSubjects =
-    personaId && context.persona && subjects.length > MAX_ILLUSTRATOR_REFERENCE_IMAGES
-      ? [...subjects.slice(0, MAX_ILLUSTRATOR_REFERENCE_IMAGES - 1), subjects[subjects.length - 1]!]
-      : subjects.slice(0, MAX_ILLUSTRATOR_REFERENCE_IMAGES);
-
-  for (const subject of limitedSubjects) {
-    const sprites = visuals ? await visuals.listSprites(subject.id, subject.ownerType).catch(() => []) : [];
-    const spriteReference = await fullBodySpriteReference(visuals, sprites as Array<Record<string, unknown>>);
-    const avatarReference =
-      spriteReference ||
-      (await resolveReferenceImage(visuals, {
-        image: subject.avatarUrl,
-        url: subject.avatarUrl,
-        avatarFilePath: subject.avatarFilePath,
-        avatarFilename: subject.avatarFilename,
-      }));
-    pushReference(subject.name, subject.ownerType, avatarReference);
-  }
-
-  if (references.length > 0) {
-    const selected = illustrationReferencesForRequest(
-      references.map((reference) => ({ image: reference.image, subjectName: reference.name })),
-    );
-    context.memory._illustratorReferenceImages = selected.selectedReferences.map((reference) => ({
-      name: reference.subjectName,
-      ownerType: references.find((candidate) => candidate.name === reference.subjectName)?.ownerType ?? "character",
-      image: reference.image,
-    }));
-  }
 }
 
-function availableSpritesFromContext(context: AgentContext): AvailableSpriteCharacter[] {
-  const sprites = context.memory._availableSprites;
-  return Array.isArray(sprites) ? (sprites as AvailableSpriteCharacter[]) : [];
-}
-
-function loadAgentBackgroundContext(context: AgentContext, chatMeta: JsonRecord, backgroundAgent: ResolvedAgent): void {
-  context.memory._currentBackground = chatMeta.background ?? null;
-  if (backgroundAgent.settings.autoGenerateBackgrounds === true && !context.memory._currentBackground) {
-    context.memory._backgroundGenerationEnabled = true;
-  }
-}
-
-async function populateAgentVisualContext(
-  deps: AgentDeps,
-  input: GenerationAgentRuntimeInput,
-  context: AgentContext,
-  chatMeta: JsonRecord,
-  agents: ResolvedAgent[],
-): Promise<void> {
-  const illustratorAgent = agents.find((agent) => agent.type === ILLUSTRATOR_AGENT_TYPE);
-  if (illustratorUsesAvatarReferences(illustratorAgent, chatMeta)) {
-    await loadAgentIllustratorReferences(deps.visuals, input, context);
-  }
-
-  if (!deps.visuals) return;
-  if (agentTypeActive(agents, "expression")) {
-    await loadAgentAvailableSprites(deps.visuals, input, context, chatMeta);
-  }
-
-  const backgroundAgent = agents.find((agent) => agent.type === "background");
-  if (backgroundAgent) {
-    loadAgentBackgroundContext(context, chatMeta, backgroundAgent);
-  }
-}
-
-async function buildAgentContext(
-  deps: AgentDeps,
-  input: GenerationAgentRuntimeInput,
-  agents: ResolvedAgent[],
-): Promise<AgentContext> {
-  const chatId = readString(input.chat.id);
-  const chatMode = readString(input.chat.mode || input.chat.chatMode, "roleplay");
-  const chatMeta = parseRecord(input.chat.metadata);
-  const recentSourceMessages = input.storedMessages;
-  const resolvedAgentIds = uniqueStrings(agents.map((agent) => agent.id).filter((id) => readString(id).trim()));
-  const memoryRows = await Promise.all(
-    resolvedAgentIds.map((agentId) => loadAgentMemory(deps.storage, agentId, chatId)),
-  );
-  const memory = Object.assign({}, ...memoryRows);
-  const personaId = readString(input.chat.personaId).trim();
-  if (personaId) memory._personaId = personaId;
-  if (input.illustratorManualRequest === true) {
-    memory._illustratorManualRequest = true;
-    const illustratorGuidance = readString(input.illustratorGuidance).trim();
-    if (illustratorGuidance) memory._illustratorGuidance = illustratorGuidance;
-  }
-  const musicDjConstraints = buildMusicDjConstraints({
-    manualRetry: input.musicDjManualRetry === true,
-    forceFreshPick: input.musicDjForceFreshPick === true,
-  });
-  if (musicDjConstraints) memory._musicDjConstraints = musicDjConstraints;
-  if (lorebookKeeperActiveForContext(input)) {
-    const existingLorebookEntries = await loadLorebookKeeperEntries(deps.storage, input);
-    if (existingLorebookEntries) memory._existingLorebookEntries = existingLorebookEntries;
-  }
-  const context: AgentContext = {
-    chatId,
-    chatMode,
-    recentMessages: recentSourceMessages
-      .filter((message) => !hiddenFromAi(message))
-      .slice(-60)
-      .map((message) => ({
-        role: readString(message.role, "user"),
-        content: readString(message.content),
-        characterId: readString(message.characterId).trim() || undefined,
-      })),
-    mainResponse: null,
-    mainResponseCharacterId: readString(input.forCharacterId).trim() || null,
-    gameState: isRecord(input.chat.gameState) ? (input.chat.gameState as unknown as AgentContext["gameState"]) : null,
-    characters: input.characters.map((character) => ({
-      id: character.id,
-      name: character.name,
-      description: character.description,
-      avatarUrl: character.avatarUrl,
-      avatarFilePath: character.avatarFilePath,
-      avatarFilename: character.avatarFilename,
-      personality: character.personality,
-      scenario: character.scenario,
-      creatorNotes: character.creatorNotes,
-      systemPrompt: character.systemPrompt,
-      backstory: character.backstory,
-      appearance: character.appearance,
-      mesExample: character.mesExample,
-      firstMes: character.firstMes,
-      postHistoryInstructions: character.postHistoryInstructions,
-    })),
-    persona: input.persona,
-    memory,
-    activatedLorebookEntries: input.activatedLorebookEntries,
-    writableLorebookIds: null,
-    chatSummary: input.chatSummary,
-    debugMode: input.debugMode === true,
-    debugSink: input.debugSink,
-    streaming: true,
-    signal: input.signal,
-  };
-  await populateAgentVisualContext(deps, input, context, chatMeta, agents);
-  return context;
-}
-
-function resultText(result: AgentResult): string | null {
-  if (!result.success) return null;
-  if (!PROMPT_INJECTABLE_RESULT_TYPES.has(result.type)) return null;
-  if (typeof result.data === "string") return result.data;
-  if (!isRecord(result.data)) return null;
-  const text = result.data.text ?? result.data.direction ?? result.data.summary ?? result.data.raw;
-  return typeof text === "string" && text.trim() ? text.trim() : null;
-}
-
-function cachedInjectionResult(injection: AgentInjection): AgentResult {
-  const agentType = injection.agentType;
+function toAgentPersona(persona: GenerationPersonaContext | null): AgentContext["persona"] {
+  if (!persona) return null;
   return {
-    agentId: agentType,
-    agentType,
-    type: "context_injection",
-    data: { text: injection.text, source: "cached_context_injection" },
-    tokensUsed: 0,
-    durationMs: 0,
-    success: true,
-    error: null,
+    name: persona.name,
+    description: persona.description,
+    avatarUrl: persona.avatarUrl,
+    avatarFilePath: persona.avatarFilePath,
+    avatarFilename: persona.avatarFilename,
+    personality: persona.personality,
+    backstory: persona.backstory,
+    appearance: persona.appearance,
+    scenario: persona.scenario,
+    personaStats: persona.personaStats,
+    rpgStats: persona.rpgStats,
   };
 }
 
-function resultEventData(result: AgentResult): AgentResult {
-  return result;
-}
-
-function failedFocusedRoleplayQualityAudit(
-  code: "missing_agency_contract" | "missing_editor_model",
-  error: string,
-  agentId = "editor",
-): AgentResult {
-  return {
-    agentId,
-    agentType: "editor",
-    type: "text_rewrite",
-    data: {
-      code,
-      agentId,
-      agentType: "editor",
-      failure: error,
-    },
-    tokensUsed: 0,
-    durationMs: 0,
-    success: false,
-    error,
-  };
+function buildAgentDataMap(injections: readonly AgentInjection[]): Record<string, string> {
+  const data: Record<string, string> = {};
+  for (const injection of injections) {
+    const text = injection.text.trim();
+    if (!text) continue;
+    data[injection.agentType] = data[injection.agentType] ? `${data[injection.agentType]}\n\n${text}` : text;
+  }
+  return data;
 }
 
 export async function runFocusedRoleplayQualityAudit(
@@ -1648,190 +867,581 @@ export async function runFocusedRoleplayQualityAudit(
   input: GenerationAgentRuntimeInput,
   audit: FocusedRoleplayQualityAuditInput,
 ): Promise<AgentResult> {
-  const agencyContract = audit.agencyContract?.trim() ?? "";
-  if (audit.signals.some((signal) => signal.kind === "agency_candidate") && !agencyContract) {
-    return failedFocusedRoleplayQualityAudit(
-      "missing_agency_contract",
-      "The focused Roleplay quality audit requires an authoritative agency contract.",
-    );
-  }
-
-  const auditInput: GenerationAgentRuntimeInput = {
-    ...input,
-    agentTypes: new Set(["editor"]),
-    bypassCustomAgentActivation: true,
-  };
-  const { agents } = await resolveAgents(deps, auditInput);
-  const editor = agents.find((agent) => agent.type === "editor");
-  if (!editor?.model) {
-    return failedFocusedRoleplayQualityAudit(
-      "missing_editor_model",
-      "No runnable model is available for the focused Roleplay quality audit.",
-      editor?.id,
-    );
-  }
-
-  const context = await buildAgentContext(deps, auditInput, [editor]);
-  context.mainResponse = audit.mainResponse;
-  const latestUserInput =
-    [...input.storedMessages]
-      .reverse()
-      .find((message) => readString(message.role).trim() === "user" && !hiddenFromAi(message))?.content ?? "";
   const hasAgencySignal = audit.signals.some((signal) => signal.kind === "agency_candidate");
-  const policyJson = JSON.stringify({
-    agencyContract: hasAgencySignal ? agencyContract : null,
-    selectedControls: parseRecord(input.chat.promptVariables),
-    latestUserInput: readString(latestUserInput),
-    persona: input.persona
-      ? {
-          name: input.persona.name,
-          description: input.persona.description,
-        }
-      : null,
-    characters: input.characters.map((character) => character.name),
-    signals: audit.signals.slice(0, 6).map((signal) => ({
+  const trimmedAgencyContract = readString(audit.agencyContract).trim();
+
+  if (hasAgencySignal && !trimmedAgencyContract) {
+    return {
+      agentId: "editor",
+      agentType: "editor",
+      type: "text_rewrite",
+      data: {
+        code: "missing_agency_contract",
+        agentId: "editor",
+        agentType: "editor",
+        failure: "Authoritative agency contract is missing for focused Roleplay quality audit.",
+      },
+      tokensUsed: 0,
+      durationMs: 0,
+      success: false,
+      error: "Authoritative agency contract is missing for focused Roleplay quality audit.",
+    };
+  }
+
+  const [storedAgents, storedConnections] = await Promise.all([
+    deps.storage.list<JsonRecord>("agents"),
+    deps.storage.list<JsonRecord>("connections"),
+  ]);
+
+  const storedEditor =
+    storedAgents.find((row) => builtInAgentType(row) === "editor" || readString(row.id).trim() === "editor") ??
+    buildBuiltInAgentFallback("editor", { allowDisabled: true });
+
+  const hydrated = hydrateAgentRecord(
+    storedEditor ?? { id: "editor", type: "editor", name: "Consistency Editor", phase: "post_processing" },
+  );
+  const chatMeta = parseRecord(input.chat.metadata);
+  const lookup = buildConnectionLookup(storedConnections, input.connection);
+  const resolved = resolveAgentConnection(hydrated, chatMeta, lookup);
+
+  if (!resolved.ok || !resolved.model) {
+    return {
+      agentId: "editor",
+      agentType: "editor",
+      type: "text_rewrite",
+      data: {
+        code: "missing_editor_model",
+        agentId: "editor",
+        agentType: "editor",
+        failure: "No runnable model is available for the focused Roleplay quality audit.",
+      },
+      tokensUsed: 0,
+      durationMs: 0,
+      success: false,
+      error: "No runnable model is available for the focused Roleplay quality audit.",
+    };
+  }
+
+  const policyPayload = {
+    agencyContract: hasAgencySignal ? trimmedAgencyContract : null,
+    signals: audit.signals.map((signal) => ({
       kind: signal.kind,
       severity: signal.severity,
-      evidence: signal.evidence.slice(0, 3),
+      evidence: signal.evidence,
       guidance: signal.guidance,
-      occurrences: signal.occurrences ?? 1,
     })),
-  }).replace(/</g, "\\u003c");
-  const coreEditor: ResolvedAgent = {
-    ...editor,
+  };
+  const escapedPolicy = JSON.stringify(policyPayload).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+  const promptTemplate = `${ROLEPLAY_QUALITY_EDITOR_PROMPT}\n\nFocused audit policy:\n${escapedPolicy}`;
+
+  const config: AgentExecConfig = {
+    id: hydrated.id || "editor",
+    type: "editor",
+    name: hydrated.name || "Consistency Editor",
     phase: "post_processing",
-    promptTemplate: `${ROLEPLAY_QUALITY_EDITOR_PROMPT}\n\nFocused audit policy:\n${policyJson}`,
+    promptTemplate,
+    connectionId: resolved.connectionId || null,
     settings: {
-      ...editor.settings,
-      resultType: "text_rewrite",
-      contextSize: 6,
-      maxTokens: 1200,
       temperature: 0,
-      // The audit has 8 seconds and only makes small cuts; a model's default thinking can use all of it.
+      maxTokens: 1200,
       reasoningEffort: "low",
+      contextSize: 4,
     },
   };
 
-  return executeAgent(coreEditor, context, coreEditor.provider, coreEditor.model);
-}
+  const context: AgentContext = {
+    chatId: readString(input.chat.id).trim(),
+    chatMode: readString(input.chat.mode || input.chat.chatMode, "roleplay").trim() || "roleplay",
+    recentMessages: buildRecentContextMessages(input.storedMessages),
+    mainResponse: audit.mainResponse,
+    mainResponseCharacterId: input.forCharacterId ?? null,
+    gameState: null,
+    characters: toAgentCharacters(input.characters),
+    persona: toAgentPersona(input.persona),
+    memory: {},
+    debugSink: input.debugSink,
+    activatedLorebookEntries: input.activatedLorebookEntries,
+    writableLorebookIds: null,
+    chatSummary: input.chatSummary,
+    streaming: true,
+    debugMode: input.debugMode === true,
+    signal: input.signal,
+  };
 
-function runsAgainInPostReplyRecovery(agent: ResolvedAgent): boolean {
-  return (
-    agent.phase !== "pre_generation" &&
-    !KNOWLEDGE_AGENT_TYPES.has(agent.type) &&
-    !POST_REPLY_RECOVERY_SKIPPED_AGENT_TYPES.has(agent.type)
-  );
+  const provider = createLlmProvider(deps.llm, resolved.connection);
+  return executeAgent(config, context, provider, resolved.model);
 }
 
 export async function createGenerationAgentRuntime(
   deps: AgentDeps,
   input: GenerationAgentRuntimeInput,
-  onResult?: (result: AgentResult) => void,
-): Promise<GenerationAgentRuntime> {
-  const resolved = await resolveAgents(deps, input);
-  const { skippedResults, agentWarnings } = resolved;
-  const recovery = input.postReplyRecovery;
-  const agents = recovery ? resolved.agents.filter(runsAgainInPostReplyRecovery) : resolved.agents;
-  // Static injections only feed the prompt, which a recovered run never builds.
-  const staticInjections = recovery ? [] : resolved.staticInjections;
-  const hasPostReplyAgents = agents.some(runsAgainInPostReplyRecovery);
-  const preResults: AgentResult[] = [...skippedResults];
-  const overrideInjections = normalizedAgentInjectionOverrides(input.agentInjectionOverrides);
-  const initialInjections = mergeAgentInjections(staticInjections, overrideInjections);
-  const agentData: Record<string, string> = agentDataFromInjections(initialInjections);
-  const recordAgentData = (agentType: string, text: string | null) => {
-    if (!text?.trim()) return;
-    agentData[agentType] = text.trim();
-  };
-  for (const result of skippedResults) {
-    onResult?.(result);
-  }
-  for (const result of overrideInjections.map(cachedInjectionResult)) {
-    preResults.push(result);
-    onResult?.(result);
-  }
-  if (agents.length === 0) {
-    return {
-      preInjections: initialInjections,
-      preResults,
-      agentWarnings,
-      agentData,
-      availableSprites: [],
-      hasPostReplyAgents,
-      runParallel: async () => [],
-      runPost: async () => [],
-    };
-  }
+  onResult?: AgentResultCallback,
+): Promise<GenerationAgentRuntime & { agentWarnings: AgentConnectionWarning[] }> {
+  const chatId = readString(input.chat.id).trim();
+  const chatMode = readString(input.chat.mode || input.chat.chatMode, "roleplay").trim() || "roleplay";
+  const chatMeta = parseRecord(input.chat.metadata);
+  const isExplicitRequest = input.agentTypes !== undefined;
+  const isPostReplyRecovery = input.postReplyRecovery !== undefined;
+  const isRegeneration = Boolean(readString(input.regenerateMessageId).trim());
 
-  const context = await buildAgentContext(deps, input, agents);
-  const availableSprites = availableSpritesFromContext(context);
-  const pipelineAgents = agents.filter((agent) => !KNOWLEDGE_AGENT_TYPES.has(agent.type));
-  const pipeline = createAgentPipeline(pipelineAgents, context, (result) => {
-    const text = resultText(result);
-    recordAgentData(result.agentType, text);
-    onResult?.(resultEventData(result));
+  const [storedAgents, storedConnections] = await Promise.all([
+    deps.storage.list<JsonRecord>("agents"),
+    deps.storage.list<JsonRecord>("connections"),
+  ]);
+
+  // Filter stored rows, ignoring legacy "spotify" rows.
+  const nonLegacyStored = storedAgents.filter((row) => {
+    const type = builtInAgentType(row);
+    return type !== "spotify" && readString(row.id).trim() !== "spotify";
   });
 
-  if (recovery) {
-    return {
-      preInjections: [],
-      preResults,
-      agentWarnings,
-      agentData,
-      availableSprites,
-      hasPostReplyAgents,
-      runParallel: async () => pipeline.runParallel(),
-      runPost: async (mainResponse) =>
-        pipeline.postGenerate(mainResponse, { preGenInjections: recovery.preGenInjections }),
-    };
+  // Determine requested agent IDs / types.
+  let targetIds: Set<string>;
+  if (isExplicitRequest) {
+    targetIds = filterAgentIdsForChatMode(input.agentTypes, chatMode);
+  } else if (!chatAgentsEnabled(chatMeta)) {
+    targetIds = new Set();
+  } else {
+    targetIds = enabledChatAgentIdSet(chatMeta, chatMode);
+    if (
+      (chatMode === "roleplay" || chatMode === "visual_novel") &&
+      !isPostReplyRecovery &&
+      deps.integrations?.music?.isEnabled
+    ) {
+      const musicEnabled = await deps.integrations.music.isEnabled().catch(() => false);
+      if (musicEnabled) targetIds.add("music-dj");
+    }
   }
 
-  if (overrideInjections.length > 0) {
-    return {
-      preInjections: initialInjections,
-      preResults,
-      agentWarnings,
-      agentData,
-      availableSprites,
-      hasPostReplyAgents,
-      runParallel: async () => pipeline.runParallel(),
-      runPost: async (mainResponse) =>
-        pipeline.postGenerate(mainResponse, {
-          preGenInjections: initialInjections,
-        }),
-    };
+  // Select candidate agents, deduplicating built-in types so duplicate configs don't double-run.
+  const selectedRaw: Array<ReturnType<typeof hydrateAgentRecord>> = [];
+  const seenBuiltInTypes = new Set<string>();
+  const seenAgentIds = new Set<string>();
+
+  for (const row of nonLegacyStored) {
+    const hydrated = hydrateAgentRecord(row);
+    if (!isBuiltInAgentAvailableInChatMode(chatMode, hydrated.type)) continue;
+
+    const matchesTarget = targetIds.has(hydrated.type) || targetIds.has(hydrated.id);
+    if (!matchesTarget) continue;
+
+    // On automatic runs, skip disabled agents; on explicit retries, disabled rows still run.
+    if (!isExplicitRequest && !hydrated.enabled) continue;
+
+    if (isBuiltInAgent(hydrated)) {
+      if (seenBuiltInTypes.has(hydrated.type)) continue;
+      seenBuiltInTypes.add(hydrated.type);
+    } else if (seenAgentIds.has(hydrated.id)) {
+      continue;
+    }
+    seenAgentIds.add(hydrated.id);
+    selectedRaw.push(hydrated);
   }
 
-  const [pipelinePreInjections, knowledgePre] = await Promise.all([
-    pipeline.preGenerate((type) => type !== "prompt-reviewer"),
-    runKnowledgePreGenerationAgents(deps, input, context, agents, (result) => {
-      const text = resultText(result);
-      recordAgentData(result.agentType, text);
-      onResult?.(resultEventData(result));
-    }),
-  ]);
-  const preInjections = mergeAgentInjections(initialInjections, pipelinePreInjections, knowledgePre.injections);
-  for (const result of pipeline.results) {
-    if (result.agentType && !preResults.includes(result)) preResults.push(result);
+  // Hydrate built-in fallbacks for requested built-in types that have no stored row.
+  const storedBuiltInTypes = new Set(
+    nonLegacyStored.map((row) => builtInAgentType(row)).filter((type) => BUILT_IN_AGENT_TYPES.has(type)),
+  );
+  for (const id of targetIds) {
+    if (!BUILT_IN_AGENT_TYPES.has(id)) continue;
+    if (seenBuiltInTypes.has(id)) continue;
+    // On automatic runs, if a stored row existed and was disabled, do not resurrect via fallback.
+    if (!isExplicitRequest && storedBuiltInTypes.has(id)) continue;
+    if (!isBuiltInAgentAvailableInChatMode(chatMode, id)) continue;
+    const fallback = buildBuiltInAgentFallback(id, { allowDisabled: true });
+    if (!fallback) continue;
+    seenBuiltInTypes.add(id);
+    selectedRaw.push(hydrateAgentRecord(fallback));
   }
-  for (const result of knowledgePre.results) {
-    if (result.agentType && !preResults.includes(result)) preResults.push(result);
+
+  // Apply suppression rules: regeneration echo-chamber, manualTrackers, postReplyRecovery.
+  const manualTrackersActive =
+    !isExplicitRequest && chatMode !== "conversation" && boolish(chatMeta.manualTrackers, false);
+  const filteredByModeRules = selectedRaw.filter((agent) => {
+    if (isRegeneration && !isExplicitRequest && agent.type === "echo-chamber") return false;
+    if (manualTrackersActive && MANUAL_TRACKER_SUPPRESSED_TYPES.has(agent.type)) return false;
+    if (isPostReplyRecovery) {
+      if (agent.phase === "pre_generation") return false;
+      if (RECOVERY_SKIPPED_AGENT_TYPES.has(agent.type)) return false;
+    }
+    return true;
+  });
+
+  // Load lorebook-keeper target & existing entries if lorebook-keeper is selected.
+  let keeperTargetId: string | null = null;
+  let existingLorebookEntries: LorebookEntry[] = [];
+  const hasLorebookKeeper = filteredByModeRules.some((agent) => agent.type === "lorebook-keeper");
+  if (hasLorebookKeeper) {
+    const lorebooks = await deps.storage.list<JsonRecord>("lorebooks").catch(() => []);
+    const target = resolveLorebookKeeperTarget(lorebooks, {
+      chat: input.chat,
+      characters: input.characters,
+      persona: input.persona,
+    });
+    if (target) {
+      keeperTargetId = target.id;
+      existingLorebookEntries = await deps.storage.listLorebookEntries<LorebookEntry>(target.id).catch(() => []);
+    }
   }
-  for (const injection of preInjections) {
-    recordAgentData(injection.agentType, injection.text);
+
+  const afterKeeperCheck = filteredByModeRules.filter((agent) => {
+    if (agent.type === "lorebook-keeper" && !keeperTargetId) return false;
+    return true;
+  });
+
+  // Cadence & custom-agent keyword activation gating.
+  const bypassAutomaticRunInterval = isExplicitRequest && (input.agentTypes?.size ?? 0) > 0;
+  const regenerateMessageId = readString(input.regenerateMessageId).trim();
+  const cadenceMessages = (input.cadenceMessages ?? input.storedMessages).filter((message) => !hiddenFromAi(message));
+  const needsRunHistory =
+    !bypassAutomaticRunInterval &&
+    afterKeeperCheck.some((agent) => {
+      const config = automaticRunIntervalConfig(agent, chatMeta);
+      return config !== null && config.runInterval > 1;
+    });
+  const successfulRuns = needsRunHistory
+    ? (await deps.storage.list<JsonRecord>("agent-runs", { filters: { chatId } }).catch(() => [])).filter(
+        (run) => readString(run.chatId).trim() === chatId && boolish(run.success, true),
+      )
+    : [];
+
+  const gatedAgents = afterKeeperCheck.filter((agent) => {
+    if (
+      !bypassAutomaticRunInterval &&
+      !passesRunInterval(agent, chatMeta, cadenceMessages, successfulRuns, regenerateMessageId)
+    ) {
+      return false;
+    }
+    if (!input.bypassCustomAgentActivation && !BUILT_IN_AGENT_TYPES.has(agent.type)) {
+      const match = matchCustomAgentActivation(agent.settings, cadenceMessages);
+      if (!match.matched) return false;
+    }
+    return true;
+  });
+
+  // Separate static HTML injection agents from LLM-backed agents.
+  const preResults: AgentResult[] = [];
+  const preInjections: AgentInjection[] = [];
+  const staticHtmlAgents = gatedAgents.filter((agent) => agent.type === "html");
+  const llmCandidateAgents = gatedAgents.filter((agent) => agent.type !== "html");
+
+  const safeOnResult: AgentResultCallback = (result) => {
+    try {
+      onResult?.(result);
+    } catch {
+      /* swallow callback errors */
+    }
+  };
+
+  if (!isPostReplyRecovery && !input.agentInjectionOverrides?.length) {
+    for (const htmlAgent of staticHtmlAgents) {
+      const text = htmlAgent.promptTemplate.trim() || getDefaultAgentPrompt("html");
+      if (!text) continue;
+      const result: AgentResult = {
+        agentId: htmlAgent.id,
+        agentType: "html",
+        type: "context_injection",
+        data: { text },
+        tokensUsed: 0,
+        durationMs: 0,
+        success: true,
+        error: null,
+      };
+      preResults.push(result);
+      preInjections.push({ agentType: "html", agentName: htmlAgent.name, text });
+      safeOnResult(result);
+    }
   }
+
+  // Load custom tools once if any candidate agent requests tools.
+  const anyNeedsTools = llmCandidateAgents.some(
+    (agent) => Array.isArray(agent.settings.enabledTools) && stringArray(agent.settings.enabledTools).length > 0,
+  );
+  const customTools = anyNeedsTools
+    ? await loadCustomTools(deps.storage).catch(() => new Map<string, CustomToolRecord>())
+    : new Map<string, CustomToolRecord>();
+
+  // Check if Spotify is ready for Music Player prompt wording.
+  const hasMusicDj = llmCandidateAgents.some((agent) => agent.type === "music-dj");
+  const spotifyReadyForMusicDj =
+    hasMusicDj && deps.integrations?.music?.spotify?.isReady
+      ? await deps.integrations.music.spotify.isReady().catch(() => false)
+      : false;
+
+  // Load game state early so knowledge-router scan options and AgentContext share it.
+  const gameState =
+    typeof deps.storage.getWorldState === "function"
+      ? ((await deps.storage.getWorldState<TrackerState>(chatId).catch(() => null)) ?? null)
+      : null;
+
+  // Load lorebook entries for knowledge-retrieval / knowledge-router agents when present.
+  const needsKnowledgeLorebooks = llmCandidateAgents.some(
+    (agent) => agent.type === "knowledge-retrieval" || agent.type === "knowledge-router",
+  );
+  const allLorebooksForKnowledge = needsKnowledgeLorebooks
+    ? await deps.storage.list<JsonRecord>("lorebooks").catch(() => [])
+    : [];
+  const lorebookPersonaContext: LorebookActivationPersonaContext | null = input.persona
+    ? {
+        id: input.persona.id,
+        name: input.persona.name,
+        description: input.persona.description,
+        tags: input.persona.tags,
+      }
+    : null;
+
+  const selectKnowledgeLorebookEntries = async (settings: Record<string, unknown>): Promise<LorebookEntry[]> => {
+    const useChatActive = boolish(settings.useChatActiveLorebooks, true);
+    const configuredIds = new Set(stringArray(settings.lorebookIds));
+    const selectedLorebooks = allLorebooksForKnowledge.filter((lorebook) => {
+      const id = readString(lorebook.id).trim();
+      if (!id) return false;
+      if (configuredIds.size > 0 && configuredIds.has(id)) return true;
+      return useChatActive && lorebookAppliesToContext(lorebook, input.chat, input.characters, lorebookPersonaContext);
+    });
+    const entries: LorebookEntry[] = [];
+    for (const lorebook of selectedLorebooks) {
+      const id = readString(lorebook.id).trim();
+      const loaded = await deps.storage.listLorebookEntries<LorebookEntry>(id).catch(() => []);
+      entries.push(...loaded);
+    }
+    return entries;
+  };
+
+  // Resolve connections, warnings, dangling skips, and tool contexts.
+  const lookup = buildConnectionLookup(storedConnections, input.connection);
+  const warnedDefaultAgents: string[] = [];
+  const runnableAgents: ResolvedAgent[] = [];
+
+  for (const agent of llmCandidateAgents) {
+    const outcome = resolveAgentConnection(agent, chatMeta, lookup);
+    if (!outcome.ok) {
+      const skipResult: AgentResult = {
+        agentId: agent.id,
+        agentType: agent.type,
+        type: "context_injection",
+        data: {
+          code: "dangling_agent_connection",
+          connectionId: outcome.danglingConnectionId,
+        },
+        tokensUsed: 0,
+        durationMs: 0,
+        success: false,
+        error: `Agent "${agent.name}" points to missing connection "${outcome.danglingConnectionId}".`,
+      };
+      preResults.push(skipResult);
+      safeOnResult(skipResult);
+      continue;
+    }
+
+    if (
+      outcome.usedDefaultAgentConnection &&
+      outcome.connectionId !== LOCAL_SIDECAR_CONNECTION_ID &&
+      readString(outcome.connection.provider).trim() !== "sidecar"
+    ) {
+      warnedDefaultAgents.push(agent.name);
+    }
+
+    const toolContext = buildAgentToolContext({
+      deps,
+      input,
+      agent,
+      chatMeta,
+      customTools,
+      keeperTargetId,
+    });
+
+    let promptTemplate = agent.promptTemplate;
+    if (agent.type === "music-dj" && spotifyReadyForMusicDj) {
+      promptTemplate = musicDjPromptForSpotify(promptTemplate || getDefaultAgentPrompt("music-dj"));
+    }
+
+    let knowledgeSourceMaterial: string | undefined;
+    let knowledgeRouterEntries: LorebookEntry[] | undefined;
+    let knowledgeRouterOptions: KnowledgeRouterCandidateOptions | undefined;
+
+    if (agent.type === "knowledge-retrieval") {
+      const entries = await selectKnowledgeLorebookEntries(agent.settings);
+      const entryText = entries
+        .map((entry) => {
+          const title = readString(entry.name).trim();
+          const body = readString(entry.content).trim();
+          return title ? `## ${title}\n${body}` : body;
+        })
+        .filter(Boolean)
+        .join("\n\n");
+      const manualSource = readString(agent.settings.sourceMaterial).trim();
+      knowledgeSourceMaterial = [manualSource, entryText].filter(Boolean).join("\n\n");
+    } else if (agent.type === "knowledge-router") {
+      knowledgeRouterEntries = await selectKnowledgeLorebookEntries(agent.settings);
+      const scanGameState: TrackerStateForScanning | null = isRecord(gameState)
+        ? (gameState as unknown as TrackerStateForScanning)
+        : null;
+      knowledgeRouterOptions = {
+        semanticTopK: agent.settings.semanticTopK,
+        embeddingSource: input.embeddingSource ?? undefined,
+        scanMessages: buildRecentContextMessages(input.storedMessages),
+        scanOptions: {
+          gameState: scanGameState,
+          activeCharacterIds: activeCharacterIds(input.chat),
+          activeCharacterTags: input.characters.flatMap((character) => character.tags),
+        },
+      };
+    }
+
+    runnableAgents.push({
+      id: agent.id,
+      type: agent.type,
+      name: agent.name,
+      phase: agent.phase,
+      promptTemplate,
+      connectionId: outcome.connectionId || null,
+      settings: agent.settings,
+      provider: createLlmProvider(deps.llm, outcome.connection),
+      model: outcome.model,
+      maxParallelJobs: normalizeMaxParallelJobs(outcome.connection),
+      ...(toolContext ? { toolContext } : {}),
+      ...(knowledgeSourceMaterial !== undefined ? { knowledgeSourceMaterial } : {}),
+      ...(knowledgeRouterEntries !== undefined ? { knowledgeRouterEntries } : {}),
+      ...(knowledgeRouterOptions !== undefined ? { knowledgeRouterOptions } : {}),
+    });
+  }
+
+  const agentWarnings: AgentConnectionWarning[] = [];
+  if (warnedDefaultAgents.length > 0 && lookup.defaultAgentConnection) {
+    const connId = readString(lookup.defaultAgentConnection.id).trim();
+    const connName = readString(lookup.defaultAgentConnection.name).trim() || connId;
+    const connModel = readString(lookup.defaultAgentConnection.model).trim();
+    agentWarnings.push({
+      code: "default_agent_connection_active",
+      severity: "warning",
+      connectionId: connId || null,
+      connectionName: connName,
+      model: connModel,
+      dismissalKey: `default_agent_connection_active:${connId}`,
+      agentNames: warnedDefaultAgents,
+      message: `${warnedDefaultAgents.join(", ")} ${warnedDefaultAgents.length === 1 ? "is" : "are"} using the default agent connection (${connName}).`,
+    });
+  }
+
+  // Load visual/sprite/background/illustrator context.
+  const hasExpressionAgent = runnableAgents.some((agent) => agent.type === "expression");
+  const availableSprites = hasExpressionAgent
+    ? await loadAvailableSprites(deps.visuals, input.chat, chatMeta, input.characters, input.persona)
+    : [];
+
+  const backgroundAgent = runnableAgents.find((agent) => agent.type === "background");
+  const backgroundGenerationEnabled = Boolean(
+    backgroundAgent &&
+    (boolish(backgroundAgent.settings.autoGenerateBackgrounds, false) ||
+      boolish(chatMeta.autoGenerateBackgrounds, false)),
+  );
+
+  const illustratorAgent = runnableAgents.find((agent) => agent.type === "illustrator");
+  const illustratorRefs =
+    illustratorAgent && illustratorAvatarReferencesEnabled(illustratorAgent.settings, chatMeta)
+      ? await loadIllustratorReferences(deps.visuals, input.characters, input.persona, input.chat)
+      : [];
+
+  // Load persisted agent-memory entries.
+  const mergedMemory: Record<string, unknown> = {};
+  if (chatId) {
+    for (const agent of runnableAgents) {
+      const memory = await loadAgentMemory(deps.storage, agent.id, chatId).catch(() => ({}));
+      Object.assign(mergedMemory, memory);
+    }
+  }
+
+  const personaId = readString(input.chat.personaId).trim() || readString(input.persona?.id).trim();
+  if (personaId) mergedMemory._personaId = personaId;
+  if (availableSprites.length > 0) mergedMemory._availableSprites = availableSprites;
+  if (backgroundGenerationEnabled) mergedMemory._backgroundGenerationEnabled = true;
+  if (chatMeta.currentBackground !== undefined) mergedMemory._currentBackground = chatMeta.currentBackground;
+  if (input.illustratorManualRequest === true) mergedMemory._illustratorManualRequest = true;
+  if (input.illustratorGuidance?.trim()) mergedMemory._illustratorGuidance = input.illustratorGuidance.trim();
+  if (illustratorRefs.length > 0) mergedMemory._illustratorReferenceImages = illustratorRefs;
+  if (input.musicDjManualRetry || input.musicDjForceFreshPick) {
+    mergedMemory._musicDjConstraints = {
+      ...(input.musicDjManualRetry ? { manualRetry: true } : {}),
+      ...(input.musicDjForceFreshPick ? { forceFreshPick: true } : {}),
+    };
+  }
+  if (existingLorebookEntries.length > 0) {
+    mergedMemory._existingLorebookEntries = existingLorebookEntries;
+  }
+
+  const writableLorebookIds = keeperTargetId ? [keeperTargetId] : null;
+
+  const baseContext: AgentContext = {
+    chatId,
+    chatMode,
+    recentMessages: buildRecentContextMessages(input.storedMessages),
+    mainResponse: null,
+    mainResponseCharacterId: input.forCharacterId ?? null,
+    gameState,
+    characters: toAgentCharacters(input.characters),
+    persona: toAgentPersona(input.persona),
+    memory: mergedMemory,
+    debugSink: input.debugSink,
+    activatedLorebookEntries: input.activatedLorebookEntries,
+    writableLorebookIds,
+    chatSummary: input.chatSummary,
+    streaming: true,
+    debugMode: input.debugMode === true,
+    signal: input.signal,
+  };
+
+  const pipeline = createAgentPipeline(runnableAgents, baseContext, (result) => {
+    safeOnResult(result);
+  });
+
+  // Pre-generation phase handling.
+  if (isPostReplyRecovery) {
+    preInjections.push(...input.postReplyRecovery!.preGenInjections);
+  } else if (input.agentInjectionOverrides && input.agentInjectionOverrides.length > 0) {
+    for (const override of input.agentInjectionOverrides) {
+      const text = override.text;
+      preInjections.push({
+        agentType: override.agentType,
+        agentName: override.agentName || override.agentType,
+        text,
+      });
+      const cachedResult: AgentResult = {
+        agentId: override.agentType,
+        agentType: override.agentType,
+        type: "context_injection",
+        data: { text },
+        tokensUsed: 0,
+        durationMs: 0,
+        success: true,
+        error: null,
+      };
+      preResults.push(cachedResult);
+      safeOnResult(cachedResult);
+    }
+  } else {
+    const generatedInjections = await pipeline.preGenerate();
+    preInjections.push(...generatedInjections);
+    preResults.push(...pipeline.results);
+  }
+
+  const hasPostReplyAgents = runnableAgents.some(
+    (agent) =>
+      (agent.phase === "parallel" || agent.phase === "post_processing") &&
+      !RECOVERY_SKIPPED_AGENT_TYPES.has(agent.type),
+  );
 
   return {
     preInjections,
     preResults,
+    agentData: buildAgentDataMap(preInjections),
     agentWarnings,
-    agentData,
     availableSprites,
     hasPostReplyAgents,
-    runParallel: async () => pipeline.runParallel(),
-    runPost: async (mainResponse) =>
+    runParallel: () => pipeline.runParallel(),
+    runPost: (mainResponse: string) =>
       pipeline.postGenerate(mainResponse, {
-        preGenInjections: preInjections,
+        ...(isPostReplyRecovery ? { preGenInjections: input.postReplyRecovery!.preGenInjections } : {}),
       }),
   };
 }

@@ -1,30 +1,13 @@
-import type { LlmGateway, LlmMessage } from "../capabilities/llm";
+import type { LlmGateway, LlmRequest } from "../capabilities/llm";
 import type { StorageGateway } from "../capabilities/storage";
-import { createInlineThinkingStreamParser, extractLeadingThinkingBlocks } from "../generation-core/llm/inline-thinking";
-import { parseGameJsonish } from "../shared/parsing-jsonish";
+import { createInlineThinkingStreamParser } from "../generation-core/llm/inline-thinking";
 import { userFacingError } from "../shared/user-facing-error";
-
-type LorebookMakerEntry = {
-  name?: string;
-  content?: string;
-  keys?: string[];
-  secondary_keys?: string[];
-  secondaryKeys?: string[];
-  tag?: string;
-  constant?: boolean;
-  order?: number;
-  enabled?: boolean;
-};
-
-type LorebookMakerData = {
-  lorebook_name?: string;
-  lorebook_description?: string;
-  category?: string;
-  entries?: LorebookMakerEntry[];
-};
+import { isRecord, readString, type JsonRecord } from "./runtime-records";
 
 export type MakerEvent =
   | { type: "token"; data: string }
+  | { type: "done"; data: string }
+  | { type: "error"; data: string }
   | {
       type: "batch_start";
       data: {
@@ -44,17 +27,28 @@ export type MakerEvent =
         totalEntriesSoFar: number;
       };
     }
-  | { type: "batch_warning"; data: { batch: number; message: string } }
-  | { type: "saved"; data: { count: number; lorebookId: string } }
-  | { type: "error"; data: string }
-  | { type: "done"; data: string };
+  | {
+      type: "batch_warning";
+      data: {
+        batch: number;
+        totalBatches: number;
+        message: string;
+      };
+    }
+  | {
+      type: "saved";
+      data: {
+        count: number;
+        lorebookId: string;
+      };
+    };
 
-export type MakerCapabilities = {
+export interface MakerCapabilities {
   llm: LlmGateway;
   storage?: StorageGateway;
-};
+}
 
-export type CharacterOrPersonaMakerInput = {
+export interface CharacterOrPersonaMakerInput {
   prompt: string;
   connectionId: string;
   streaming?: boolean;
@@ -62,69 +56,81 @@ export type CharacterOrPersonaMakerInput = {
   nameHint?: string;
   preserveNameSpelling?: boolean;
   declensionHint?: string;
-};
+}
 
-export type LorebookMakerInput = CharacterOrPersonaMakerInput & {
+export interface LorebookMakerInput {
+  prompt: string;
+  connectionId: string;
   entryCount?: number;
   lorebookId?: string;
-};
+  streaming?: boolean;
+}
 
-const CHARACTER_SYSTEM_PROMPT = `You are a creative character designer for roleplay and fiction. Given a short description or concept, generate a complete character card in JSON format.
+const CHARACTER_MAX_TOKENS = 8192;
+const PERSONA_MAX_TOKENS = 4096;
+const LOREBOOK_MAX_TOKENS = 16384;
+const LOREBOOK_BATCH_SIZE = 15;
+const DEFAULT_LOREBOOK_ENTRIES = 10;
+const MIN_LOREBOOK_ENTRIES = 1;
+const MAX_LOREBOOK_ENTRIES = 200;
+
+const CHARACTER_MAKER_SYSTEM_PROMPT = `You are a creative character designer. Generate a rich, vivid, well-structured character card as a single valid JSON object.
 
 Return ONLY valid JSON with these fields:
 {
   "name": "Character's full name",
-  "description": "Rich, detailed character description (2-4 paragraphs). Include personality, motivations, mannerisms, speech patterns.",
-  "personality": "Concise personality summary - key traits, temperament, quirks (1-2 sentences).",
-  "scenario": "A default scenario/setting the character lives in or where interactions take place.",
-  "first_mes": "The character's opening message/greeting when meeting someone new. Write in-character, 1-3 paragraphs. Use *asterisks* for actions.",
-  "mes_example": "2-3 example dialogue exchanges. Format: <START>\\n{{user}}: message\\n{{char}}: reply",
-  "creator_notes": "Brief note about the character concept and intended use.",
-  "system_prompt": "A system prompt that guides the AI to roleplay this character accurately.",
-  "post_history_instructions": "",
-  "tags": ["tag1", "tag2", "tag3"],
-  "backstory": "The character's history, origin, and key life events (2-3 paragraphs).",
-  "appearance": "Detailed physical description - height, build, hair, eyes, clothing, distinguishing features.",
+  "description": "Concise overview of who the character is, their role, and defining traits.",
+  "personality": "Core temperament, habits, flaws, values, and interpersonal style.",
+  "scenario": "Starting context or setting where the user meets or interacts with the character.",
+  "first_mes": "An engaging opening message written in the character's voice.",
+  "mes_example": "2-3 short sample exchanges showing the character's voice and cadence.",
+  "creator_notes": "Brief notes on tone, boundaries, or usage tips.",
+  "system_prompt": "Optional character-specific style guidance (or empty string).",
+  "post_history_instructions": "Optional short reminder for staying in character (or empty string).",
+  "backstory": "Key history, formative events, and relationships.",
+  "appearance": "Distinctive physical details, attire, posture, and mannerisms.",
+  "tags": ["short", "descriptive", "tags"],
   "publicProfile": {
-    "displayName": "Short public display name shown in previews",
-    "handle": "Optional short public handle the character would choose for themself, like @username",
-    "bio": "In-character public blurb the character would write for their own profile (1-2 sentences). Do not include creator notes, hidden twists, or private setup instructions.",
-    "bannerImage": ""
+    "displayName": "Public display name chosen by the character as their own public self-presentation",
+    "handle": "Short social/profile handle without leading @",
+    "bio": "Short profile bio written in the character's voice"
   }
 }
 
-The publicProfile fields are chosen by the character as their own public self-presentation, not by an outside catalog writer. Write the handle and bio in the character's voice: what this character would choose to show strangers about themself while staying safe for previews.
+Guidelines:
+- Treat "publicProfile" (displayName, handle, bio) as details chosen by the character as their own public self-presentation.
+- Write the handle and bio in the character's voice, keeping them authentic and concise.
+- Ensure every field is a string except "tags" (array of strings) and "publicProfile" (object).
+- Output strictly valid JSON with no markdown commentary outside the JSON object.`;
 
-Be creative, detailed, and consistent. Make the character feel alive and three-dimensional.`;
+const PERSONA_MAKER_SYSTEM_PROMPT = `You are a creative character designer helping a user create a player persona for interactive fiction and conversation.
 
-const PERSONA_SYSTEM_PROMPT = `You are a creative persona designer for roleplay and fiction. Given a short description or concept, generate a complete user persona in JSON format. A persona represents the user's in-world identity - the character they play as.
-
-Return ONLY valid JSON with these fields:
+Return ONLY a single valid JSON object with these string fields:
 {
-  "name": "The persona's name",
-  "description": "A rich description of who this persona is - their identity, role, motivations, and how others perceive them (1-3 paragraphs).",
-  "personality": "Concise personality summary - key traits, temperament, mannerisms, quirks (1-2 sentences).",
-  "scenario": "The default scenario or setting this persona inhabits.",
-  "backstory": "The persona's history, origin story, and formative events (2-3 paragraphs).",
-  "appearance": "Detailed physical description - height, build, hair, eyes, clothing, distinguishing features."
+  "name": "Persona name",
+  "description": "Concise summary of who the persona is.",
+  "personality": "Temperament, communication style, quirks, and motivations.",
+  "scenario": "Optional default starting context or background dynamic.",
+  "backstory": "Formative history and notable ties.",
+  "appearance": "Distinctive visual details, style, and presence."
 }
 
-Be creative, detailed, and consistent. Make the persona feel like a real person the user would enjoy embodying.`;
+Output strictly valid JSON with no surrounding commentary.`;
 
-const LOREBOOK_SYSTEM_PROMPT = `You are a world-building assistant for roleplay and fiction. Given a topic or concept, generate a set of lorebook entries that flesh out the world. Each entry should activate when relevant keywords appear in conversation.
+const LOREBOOK_MAKER_SYSTEM_PROMPT = `You are a worldbuilding archivist. Generate structured lorebook entries as a single valid JSON object.
 
-Return ONLY valid JSON - an object with these fields:
+Return ONLY valid JSON matching this structure:
 {
-  "lorebook_name": "Short descriptive name for this lorebook",
-  "lorebook_description": "One paragraph overview of what this lorebook covers",
-  "category": "world" | "character" | "npc" | "uncategorized",
+  "lorebook_name": "Title of the lorebook",
+  "lorebook_description": "Brief description of the world or topic covered.",
+  "category": "world",
   "entries": [
     {
       "name": "Entry title",
-      "content": "The lore content that gets injected into context. Be detailed, 1-3 paragraphs. Write in a neutral, encyclopedic style suitable for an AI to reference.",
-      "keys": ["keyword1", "keyword2"],
-      "secondary_keys": [],
-      "tag": "optional tag like 'location', 'item', 'faction', 'history', 'magic'",
+      "content": "Detailed, usable canon entry text.",
+      "keys": ["primary keyword", "alias"],
+      "secondary_keys": ["optional context keyword"],
+      "tag": "location | faction | item | history | magic | character | culture",
       "constant": false,
       "order": 100
     }
@@ -132,41 +138,172 @@ Return ONLY valid JSON - an object with these fields:
 }
 
 Guidelines:
-- Each entry should have 2-5 relevant keywords that would naturally appear in RP conversation
-- Content should be written as world-info - facts, descriptions, rules - not dialogue
-- Make entries self-contained but interconnected
-- Vary the tags across entries
-- Set "constant": true only for the most fundamental world rules
-- Use increasing order values (100, 200, 300...) so entries inject in logical order`;
+- Use "category" from: "world", "character", "persona", "chat", "global".
+- Make every entry distinct, concrete, and directly useful during storytelling.
+- Provide practical lowercase trigger keywords in "keys".
+- Output strictly valid JSON with no prose outside the JSON object.`;
 
-const LOREBOOK_BATCH_SIZE = 15;
+function createAbortError(): Error {
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
 
-function buildCharacterMakerPrompt(input: CharacterOrPersonaMakerInput): string {
-  const lines = [`Create a character based on: ${input.prompt}`];
-  const referenceTags = (input.referenceTags ?? []).map((tag) => tag.trim()).filter(Boolean);
-  const nameHint = input.nameHint?.trim();
-  const declensionHint = input.declensionHint?.trim();
+function assertReady(prompt: string, connectionId: string, signal?: AbortSignal): void {
+  if (signal?.aborted) throw createAbortError();
+  if (!prompt.trim()) throw userFacingError("Describe what to make first.");
+  if (!connectionId.trim()) throw userFacingError("Pick a connection to generate with first.");
+}
 
-  if (referenceTags.length > 0) {
-    lines.push("", `Reference tags to use as creative constraints: ${referenceTags.join(", ")}`);
-    lines.push("Reflect these tags in the generated character and output tags when they fit the concept.");
+function buildStreamError(chunk: { text?: string; data?: unknown }): Error {
+  const dataRecord = isRecord(chunk.data) ? chunk.data : null;
+  const message =
+    readString(chunk.text).trim() ||
+    readString(dataRecord?.message).trim() ||
+    (typeof chunk.data === "string" ? chunk.data.trim() : "") ||
+    "Generation failed.";
+  const error = new Error(message) as Error & { code?: string };
+  const code = readString(dataRecord?.code).trim();
+  if (code) error.code = code;
+  return error;
+}
+
+function stripInlineThinking(raw: string): string {
+  if (!raw) return "";
+  const parser = createInlineThinkingStreamParser();
+  const visible: string[] = [];
+  for (const part of parser.push(raw)) {
+    if (part.type === "content" && part.text) visible.push(part.text);
+  }
+  for (const part of parser.flush()) {
+    if (part.type === "content" && part.text) visible.push(part.text);
+  }
+  return visible.join("");
+}
+
+function unwrapJsonPayload(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    JSON.parse(trimmed);
+    return trimmed;
+  } catch {
+    // Fall through to fenced or braced extraction.
   }
 
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let lastValidFence: string | null = null;
+  for (const match of trimmed.matchAll(fenceRe)) {
+    const inner = match[1]?.trim();
+    if (!inner) continue;
+    try {
+      JSON.parse(inner);
+      lastValidFence = inner;
+    } catch {
+      // Keep scanning.
+    }
+  }
+  if (lastValidFence) return lastValidFence;
+
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const candidate = trimmed.slice(firstBrace, lastBrace + 1);
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch {
+      // Fall through to trimmed output.
+    }
+  }
+
+  return trimmed;
+}
+
+async function* runMakerCompletion(
+  llm: LlmGateway,
+  request: LlmRequest,
+  streaming: boolean,
+  signal?: AbortSignal,
+): AsyncGenerator<MakerEvent, string> {
+  if (signal?.aborted) throw createAbortError();
+
+  if (!streaming) {
+    const raw = await llm.complete(request, signal, { cancelOnAbort: true });
+    if (signal?.aborted) throw createAbortError();
+    const visible = stripInlineThinking(raw);
+    if (visible) {
+      yield { type: "token", data: visible };
+    }
+    return visible;
+  }
+
+  const parser = createInlineThinkingStreamParser();
+  let visible = "";
+  for await (const chunk of llm.stream(request, signal)) {
+    if (signal?.aborted) throw createAbortError();
+    if (chunk.type === "error") {
+      throw buildStreamError(chunk);
+    }
+    if (chunk.type === "token") {
+      const piece = typeof chunk.text === "string" ? chunk.text : typeof chunk.data === "string" ? chunk.data : "";
+      if (!piece) continue;
+      for (const part of parser.push(piece)) {
+        if (part.type === "content" && part.text) {
+          visible += part.text;
+          yield { type: "token", data: part.text };
+        }
+      }
+    }
+  }
+  if (signal?.aborted) throw createAbortError();
+  for (const part of parser.flush()) {
+    if (part.type === "content" && part.text) {
+      visible += part.text;
+      yield { type: "token", data: part.text };
+    }
+  }
+  return visible;
+}
+
+async function collectMakerCompletionBuffered(
+  llm: LlmGateway,
+  request: LlmRequest,
+  streaming: boolean,
+  signal?: AbortSignal,
+): Promise<{ visible: string; tokens: string[] }> {
+  const tokens: string[] = [];
+  const gen = runMakerCompletion(llm, request, streaming, signal);
+  while (true) {
+    const next = await gen.next();
+    if (next.done) {
+      return { visible: next.value, tokens };
+    }
+    if (next.value.type === "token") {
+      tokens.push(next.value.data);
+    }
+  }
+}
+
+function buildCharacterUserPrompt(input: CharacterOrPersonaMakerInput): string {
+  const sections: string[] = [input.prompt.trim()];
+  const nameHint = readString(input.nameHint).trim();
   if (nameHint) {
-    lines.push("", `Preferred character name spelling: ${nameHint}`);
-    lines.push("Preserve that spelling exactly, including doubled letters, accents, capitalization, and spacing.");
-  } else if (input.preserveNameSpelling) {
-    lines.push("", "If the concept includes a character name, preserve its spelling exactly.");
-  }
-
-  if (declensionHint) {
-    lines.push("", `Name declension / grammar note: ${declensionHint}`);
-    lines.push(
-      "Keep the base name stable in the JSON name field and only use declined forms where grammatically needed in prose.",
+    sections.push(
+      input.preserveNameSpelling === false
+        ? `Suggested name: ${nameHint}`
+        : `Required exact name (preserve exact spelling and capitalization): ${nameHint}`,
     );
   }
-
-  return lines.join("\n");
+  const declensionHint = readString(input.declensionHint).trim();
+  if (declensionHint) {
+    sections.push(`Name grammar / declension notes: ${declensionHint}`);
+  }
+  const tags = (input.referenceTags ?? []).map((tag) => tag.trim()).filter(Boolean);
+  if (tags.length > 0) {
+    sections.push(`Reference tags / themes to weave in: ${tags.join(", ")}`);
+  }
+  return sections.join("\n\n");
 }
 
 export async function* generateCharacterMaker(
@@ -174,16 +311,22 @@ export async function* generateCharacterMaker(
   input: CharacterOrPersonaMakerInput,
   signal?: AbortSignal,
 ): AsyncGenerator<MakerEvent> {
-  yield* generateJsonMaker(
-    capabilities,
-    input,
-    {
-      systemPrompt: CHARACTER_SYSTEM_PROMPT,
-      userPrompt: buildCharacterMakerPrompt(input),
-      maxTokens: 8192,
+  assertReady(input.prompt, input.connectionId, signal);
+  const request: LlmRequest = {
+    connectionId: input.connectionId.trim(),
+    messages: [
+      { role: "system", content: CHARACTER_MAKER_SYSTEM_PROMPT },
+      { role: "user", content: buildCharacterUserPrompt(input) },
+    ],
+    parameters: {
+      temperature: 1,
+      maxTokens: CHARACTER_MAX_TOKENS,
+      responseFormat: "json_object",
     },
-    signal,
-  );
+  };
+
+  const visible = yield* runMakerCompletion(capabilities.llm, request, input.streaming === true, signal);
+  yield { type: "done", data: unwrapJsonPayload(visible) };
 }
 
 export async function* generatePersonaMaker(
@@ -191,16 +334,131 @@ export async function* generatePersonaMaker(
   input: CharacterOrPersonaMakerInput,
   signal?: AbortSignal,
 ): AsyncGenerator<MakerEvent> {
-  yield* generateJsonMaker(
-    capabilities,
-    input,
-    {
-      systemPrompt: PERSONA_SYSTEM_PROMPT,
-      userPrompt: `Create a persona based on: ${input.prompt}`,
-      maxTokens: 4096,
+  assertReady(input.prompt, input.connectionId, signal);
+  const request: LlmRequest = {
+    connectionId: input.connectionId.trim(),
+    messages: [
+      { role: "system", content: PERSONA_MAKER_SYSTEM_PROMPT },
+      { role: "user", content: input.prompt.trim() },
+    ],
+    parameters: {
+      temperature: 1,
+      maxTokens: PERSONA_MAX_TOKENS,
+      responseFormat: "json_object",
     },
-    signal,
-  );
+  };
+
+  const visible = yield* runMakerCompletion(capabilities.llm, request, input.streaming === true, signal);
+  yield { type: "done", data: unwrapJsonPayload(visible) };
+}
+
+interface NormalizedLorebookEntry {
+  name: string;
+  content: string;
+  keys: string[];
+  secondary_keys: string[];
+  tag: string;
+  constant: boolean;
+  order: number;
+}
+
+interface ParsedLorebookBatch {
+  lorebookName: string;
+  lorebookDescription: string;
+  category: string;
+  entries: NormalizedLorebookEntry[];
+}
+
+function readStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseLorebookBatchPayload(raw: string, baseOrderIndex: number): ParsedLorebookBatch | null {
+  const unwrapped = unwrapJsonPayload(raw);
+  if (!unwrapped) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(unwrapped);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+
+  const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
+  const entries: NormalizedLorebookEntry[] = [];
+  for (let index = 0; index < rawEntries.length; index += 1) {
+    const item = rawEntries[index];
+    if (!isRecord(item)) continue;
+    const name = readString(item.name).trim();
+    const content = readString(item.content).trim();
+    if (!name && !content) continue;
+    const keys = readStringList(item.keys);
+    const secondaryKeys = readStringList(Array.isArray(item.secondary_keys) ? item.secondary_keys : item.secondaryKeys);
+    const order =
+      typeof item.order === "number" && Number.isFinite(item.order)
+        ? Math.trunc(item.order)
+        : (baseOrderIndex + entries.length + 1) * 100;
+    entries.push({
+      name: name || `Entry ${baseOrderIndex + entries.length + 1}`,
+      content,
+      keys,
+      secondary_keys: secondaryKeys,
+      tag: readString(item.tag).trim(),
+      constant: item.constant === true,
+      order,
+    });
+  }
+
+  return {
+    lorebookName: readString(parsed.lorebook_name ?? parsed.lorebookName ?? parsed.name).trim(),
+    lorebookDescription: readString(
+      parsed.lorebook_description ?? parsed.lorebookDescription ?? parsed.description,
+    ).trim(),
+    category: readString(parsed.category).trim(),
+    entries,
+  };
+}
+
+function clampLorebookEntryCount(entryCount?: number): number {
+  if (typeof entryCount !== "number" || !Number.isFinite(entryCount)) return DEFAULT_LOREBOOK_ENTRIES;
+  return Math.max(MIN_LOREBOOK_ENTRIES, Math.min(MAX_LOREBOOK_ENTRIES, Math.trunc(entryCount)));
+}
+
+function buildLorebookBatchPrompt(args: {
+  prompt: string;
+  batch: number;
+  totalBatches: number;
+  batchSize: number;
+  existingNames: string[];
+  retryReminder?: boolean;
+}): string {
+  const lines: string[] = [
+    `World / Topic:\n${args.prompt.trim()}`,
+    `Generate exactly ${args.batchSize} distinct lorebook entr${args.batchSize === 1 ? "y" : "ies"} for batch ${args.batch} of ${args.totalBatches}.`,
+  ];
+  if (args.existingNames.length > 0) {
+    lines.push(
+      `Already generated entries (do NOT duplicate these topics or titles):\n- ${args.existingNames.slice(-60).join("\n- ")}`,
+    );
+  }
+  if (args.retryReminder) {
+    lines.push(
+      'IMPORTANT: Your previous response did not contain a valid "entries" array. Return ONLY a single valid JSON object with a non-empty "entries" array.',
+    );
+  }
+  return lines.join("\n\n");
 }
 
 export async function* generateLorebookMaker(
@@ -210,300 +468,144 @@ export async function* generateLorebookMaker(
 ): AsyncGenerator<MakerEvent> {
   assertReady(input.prompt, input.connectionId, signal);
 
-  const totalEntries = clampInteger(input.entryCount ?? 10, 1, 200);
-  const batchSizes: number[] = [];
-  for (let remaining = totalEntries; remaining > 0; remaining -= LOREBOOK_BATCH_SIZE) {
-    batchSizes.push(Math.min(remaining, LOREBOOK_BATCH_SIZE));
-  }
+  const totalEntries = clampLorebookEntryCount(input.entryCount);
+  const totalBatches = Math.ceil(totalEntries / LOREBOOK_BATCH_SIZE);
+  const streaming = input.streaming === true;
+  const connectionId = input.connectionId.trim();
 
-  const allEntries: LorebookMakerEntry[] = [];
   let lorebookName = "";
   let lorebookDescription = "";
-  let category = "";
+  let category = "world";
+  const allEntries: NormalizedLorebookEntry[] = [];
+  const existingNames: string[] = [];
 
-  for (let index = 0; index < batchSizes.length; index += 1) {
-    const batchSize = batchSizes[index]!;
-    if (batchSizes.length > 1) {
+  for (let batch = 1; batch <= totalBatches; batch += 1) {
+    if (signal?.aborted) throw createAbortError();
+    const remaining = totalEntries - (batch - 1) * LOREBOOK_BATCH_SIZE;
+    const batchSize = Math.min(LOREBOOK_BATCH_SIZE, Math.max(1, remaining));
+
+    yield {
+      type: "batch_start",
+      data: {
+        batch,
+        totalBatches,
+        batchSize,
+        entriesSoFar: allEntries.length,
+        totalEntries,
+      },
+    };
+
+    const makeBatchRequest = (retryReminder: boolean): LlmRequest => ({
+      connectionId,
+      messages: [
+        { role: "system", content: LOREBOOK_MAKER_SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: buildLorebookBatchPrompt({
+            prompt: input.prompt,
+            batch,
+            totalBatches,
+            batchSize,
+            existingNames,
+            retryReminder,
+          }),
+        },
+      ],
+      parameters: {
+        temperature: 1,
+        maxTokens: LOREBOOK_MAX_TOKENS,
+        responseFormat: "json_object",
+      },
+    });
+
+    const firstAttempt = await collectMakerCompletionBuffered(
+      capabilities.llm,
+      makeBatchRequest(false),
+      streaming,
+      signal,
+    );
+    let parsed = parseLorebookBatchPayload(firstAttempt.visible, allEntries.length);
+
+    if (parsed && parsed.entries.length > 0) {
+      for (const token of firstAttempt.tokens) {
+        yield { type: "token", data: token };
+      }
+    } else {
+      const retryVisible = yield* runMakerCompletion(capabilities.llm, makeBatchRequest(true), streaming, signal);
+      parsed = parseLorebookBatchPayload(retryVisible, allEntries.length);
+    }
+
+    if (!parsed || parsed.entries.length === 0) {
       yield {
-        type: "batch_start",
+        type: "batch_warning",
         data: {
-          batch: index + 1,
-          totalBatches: batchSizes.length,
-          batchSize,
-          entriesSoFar: allEntries.length,
-          totalEntries,
+          batch,
+          totalBatches,
+          message: `Batch ${batch} of ${totalBatches} did not produce any valid lorebook entries.`,
         },
       };
-    }
-
-    const userPrompt =
-      index === 0
-        ? `Generate exactly ${batchSize} lorebook entries based on: ${input.prompt}`
-        : buildContinuationLorebookPrompt(input.prompt, batchSize, allEntries);
-
-    const messages = [
-      { role: "system", content: LOREBOOK_SYSTEM_PROMPT },
-      { role: "user", content: userPrompt },
-    ] satisfies LlmMessage[];
-    const result = yield* runLorebookMakerBatchWithParseRetry(capabilities.llm, input, messages, index + 1, signal);
-
-    if (index === 0) {
-      lorebookName = stringOrEmpty(result.parsed.lorebook_name);
-      lorebookDescription = stringOrEmpty(result.parsed.lorebook_description);
-      category = stringOrEmpty(result.parsed.category);
-    }
-
-    const entries = result.entries;
-    allEntries.push(...entries);
-
-    if (batchSizes.length > 1) {
       yield {
         type: "batch_done",
         data: {
-          batch: index + 1,
-          totalBatches: batchSizes.length,
-          batchEntryCount: entries.length,
+          batch,
+          totalBatches,
+          batchEntryCount: 0,
           totalEntriesSoFar: allEntries.length,
         },
       };
+      continue;
     }
-  }
 
-  if (input.lorebookId) {
-    if (!capabilities.storage) {
-      throw new Error("Lorebook auto-save requires a storage capability.");
-    }
-    await capabilities.storage.createLorebookEntries(
-      input.lorebookId,
-      allEntries.map((entry) => ({ ...entry, lorebookId: input.lorebookId })),
-    );
-    yield { type: "saved", data: { count: allEntries.length, lorebookId: input.lorebookId } };
-  }
+    if (!lorebookName && parsed.lorebookName) lorebookName = parsed.lorebookName;
+    if (!lorebookDescription && parsed.lorebookDescription) lorebookDescription = parsed.lorebookDescription;
+    if (parsed.category) category = parsed.category;
 
-  const payload: LorebookMakerData = {
-    lorebook_name: lorebookName || "AI Generated Lorebook",
-    lorebook_description: lorebookDescription,
-    category: category || "world",
-    entries: allEntries,
-  };
-  yield { type: "done", data: JSON.stringify(payload) };
-}
-
-async function* runLorebookMakerBatchWithParseRetry(
-  llm: LlmGateway,
-  input: CharacterOrPersonaMakerInput,
-  messages: LlmMessage[],
-  batch: number,
-  signal?: AbortSignal,
-): AsyncGenerator<MakerEvent, { parsed: LorebookMakerData; entries: LorebookMakerEntry[] }> {
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const isFinalAttempt = attempt === 2;
-    let raw = "";
-    let tokenEvents: MakerEvent[] = [];
-    if (isFinalAttempt) {
-      raw = yield* runMakerRequest(llm, input, messages, 16384, signal);
-    } else {
-      const collected = await collectMakerRequest(llm, input, messages, 16384, signal);
-      raw = collected.raw;
-      tokenEvents = collected.tokenEvents;
-    }
-    const parsed = parseObject<LorebookMakerData>(raw);
-    const entries = (Array.isArray(parsed.entries) ? parsed.entries : []).map(normalizeLorebookEntry);
-    if (entries.length > 0 || attempt === 2) {
-      if (entries.length === 0) {
-        yield {
-          type: "batch_warning",
-          data: { batch, message: `Batch ${batch} did not produce valid entries.` },
-        };
-      } else {
-        for (const event of tokenEvents) {
-          yield event;
-        }
-      }
-      return { parsed, entries };
+    for (const entry of parsed.entries) {
+      allEntries.push(entry);
+      existingNames.push(entry.name);
     }
 
     yield {
-      type: "batch_warning",
-      data: { batch, message: `Batch ${batch} did not produce valid entries. Retrying once.` },
+      type: "batch_done",
+      data: {
+        batch,
+        totalBatches,
+        batchEntryCount: parsed.entries.length,
+        totalEntriesSoFar: allEntries.length,
+      },
     };
   }
 
-  return { parsed: {}, entries: [] };
-}
-
-async function collectMakerRequest(
-  llm: LlmGateway,
-  input: CharacterOrPersonaMakerInput,
-  messages: LlmMessage[],
-  maxTokens: number,
-  signal?: AbortSignal,
-): Promise<{ raw: string; tokenEvents: MakerEvent[] }> {
-  const tokenEvents: MakerEvent[] = [];
-  const request = runMakerRequest(llm, input, messages, maxTokens, signal);
-  for (;;) {
-    const next = await request.next();
-    if (next.done) return { raw: next.value, tokenEvents };
-    tokenEvents.push(next.value);
+  const targetLorebookId = readString(input.lorebookId).trim();
+  if (targetLorebookId && capabilities.storage && allEntries.length > 0) {
+    const rowsToSave: JsonRecord[] = allEntries.map((entry) => ({
+      lorebookId: targetLorebookId,
+      name: entry.name.slice(0, 200),
+      content: entry.content,
+      keys: entry.keys,
+      secondaryKeys: entry.secondary_keys,
+      tag: entry.tag,
+      constant: entry.constant,
+      order: entry.order,
+      enabled: true,
+    }));
+    await capabilities.storage.createLorebookEntries(targetLorebookId, rowsToSave);
+    yield {
+      type: "saved",
+      data: {
+        count: rowsToSave.length,
+        lorebookId: targetLorebookId,
+      },
+    };
   }
-}
 
-async function* generateJsonMaker(
-  capabilities: MakerCapabilities,
-  input: CharacterOrPersonaMakerInput,
-  options: { systemPrompt: string; userPrompt: string; maxTokens: number },
-  signal?: AbortSignal,
-): AsyncGenerator<MakerEvent> {
-  assertReady(input.prompt, input.connectionId, signal);
-  const raw = yield* runMakerRequest(
-    capabilities.llm,
-    input,
-    [
-      { role: "system", content: options.systemPrompt },
-      { role: "user", content: options.userPrompt },
-    ],
-    options.maxTokens,
-    signal,
-  );
-
-  const payload = parseObject(raw);
-  const cleanText = cleanMakerResponseText(raw);
   yield {
     type: "done",
-    data: Object.keys(payload).length > 0 ? JSON.stringify(payload) : cleanText,
+    data: JSON.stringify({
+      lorebook_name: lorebookName,
+      lorebook_description: lorebookDescription,
+      category,
+      entries: allEntries,
+    }),
   };
-}
-
-async function* runMakerRequest(
-  llm: LlmGateway,
-  input: CharacterOrPersonaMakerInput,
-  messages: LlmMessage[],
-  maxTokens: number,
-  signal?: AbortSignal,
-): AsyncGenerator<MakerEvent, string> {
-  if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-  const request = {
-    connectionId: input.connectionId,
-    messages,
-    parameters: { temperature: 1, maxTokens, responseFormat: "json_object" },
-  };
-  if (!input.streaming) {
-    const raw = await llm.complete(request, signal);
-    const cleanText = cleanMakerResponseText(raw);
-    if (cleanText) yield { type: "token", data: cleanText };
-    return raw;
-  }
-
-  let raw = "";
-  const thinkingParser = createInlineThinkingStreamParser();
-  const emitContentParts = function* (text: string): Generator<MakerEvent> {
-    for (const part of thinkingParser.push(text)) {
-      if (part.type !== "content" || !part.text) continue;
-      yield { type: "token", data: part.text };
-    }
-  };
-
-  for await (const chunk of llm.stream(request, signal)) {
-    if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-    if (chunk.type === "token") {
-      const token = llmChunkText(chunk);
-      if (token) {
-        raw += token;
-        yield* emitContentParts(token);
-      }
-    } else if (chunk.type === "error") {
-      // Keep the provider's code so its worded message (which names the fix) reaches the user.
-      const data = chunk.data && typeof chunk.data === "object" ? (chunk.data as { code?: unknown }) : {};
-      throw Object.assign(
-        new Error(llmStreamErrorMessage(chunk)),
-        typeof data.code === "string" ? { code: data.code } : {},
-      );
-    }
-  }
-  for (const part of thinkingParser.flush()) {
-    if (part.type !== "content" || !part.text) continue;
-    yield { type: "token", data: part.text };
-  }
-  return raw;
-}
-
-function llmChunkText(chunk: { text?: unknown; data?: unknown; error?: unknown; message?: unknown }): string {
-  if (typeof chunk.text === "string") return chunk.text;
-  if (typeof chunk.data === "string") return chunk.data;
-  const data = chunk.data && typeof chunk.data === "object" && !Array.isArray(chunk.data) ? chunk.data : {};
-  return (
-    stringOrEmpty(chunk.message).trim() ||
-    stringOrEmpty(chunk.error).trim() ||
-    stringOrEmpty((data as { message?: unknown }).message).trim() ||
-    stringOrEmpty((data as { error?: unknown }).error).trim()
-  );
-}
-
-function llmStreamErrorMessage(chunk: { text?: unknown; data?: unknown; error?: unknown; message?: unknown }): string {
-  return llmChunkText(chunk).trim() || "Generation failed";
-}
-
-function buildContinuationLorebookPrompt(
-  prompt: string,
-  batchSize: number,
-  existingEntries: LorebookMakerEntry[],
-): string {
-  const existingNames = existingEntries
-    .map((entry) => entry.name)
-    .filter((name): name is string => typeof name === "string" && name.trim().length > 0)
-    .join(", ");
-  return [
-    `Generate exactly ${batchSize} NEW lorebook entries based on: ${prompt}`,
-    "",
-    `You've already generated these entries: ${existingNames}`,
-    "Create DIFFERENT entries that complement the above. Do NOT repeat any existing entries.",
-    `Continue the order values from ${existingEntries.length * 100 + 100}.`,
-  ].join("\n");
-}
-
-function parseObject<T extends Record<string, unknown>>(raw: string): T {
-  const cleanText = cleanMakerResponseText(raw);
-  if (!cleanText.trim()) return {} as T;
-  try {
-    const parsed = parseGameJsonish(cleanText);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as T) : ({} as T);
-  } catch {
-    return {} as T;
-  }
-}
-
-function cleanMakerResponseText(raw: string): string {
-  return extractLeadingThinkingBlocks(raw).cleanText;
-}
-
-function normalizeLorebookEntry(entry: LorebookMakerEntry): LorebookMakerEntry {
-  return {
-    name: stringOrEmpty(entry.name) || "Untitled",
-    content: stringOrEmpty(entry.content),
-    keys: stringArray(entry.keys),
-    secondaryKeys: [...stringArray(entry.secondary_keys), ...stringArray(entry.secondaryKeys)],
-    tag: stringOrEmpty(entry.tag),
-    constant: entry.constant === true,
-    order: Number.isFinite(entry.order) ? Number(entry.order) : 100,
-    enabled: true,
-  };
-}
-
-function assertReady(prompt: string, connectionId: string, signal?: AbortSignal): void {
-  if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-  if (!prompt.trim()) throw userFacingError("Describe what to make first.");
-  if (!connectionId.trim()) throw userFacingError("Pick a connection to generate with first.");
-}
-
-function clampInteger(value: number, min: number, max: number): number {
-  const rounded = Number.isFinite(value) ? Math.trunc(value) : min;
-  return Math.max(min, Math.min(max, rounded));
-}
-
-function stringOrEmpty(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }

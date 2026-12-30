@@ -1,63 +1,33 @@
-// ──────────────────────────────────────────────
-// Agent Executor — Single & Batched LLM execution
-// ──────────────────────────────────────────────
-import type {
-  BaseLLMProvider,
-  ChatCompleteOptions,
-  ChatMessage,
-  LLMToolCall,
-  LLMToolDefinition,
-} from "../../generation-core/llm/base-provider.js";
-import type { AgentResult, AgentContext, AgentResultType } from "../../contracts/types/agent";
 import { getDefaultAgentPrompt } from "../../contracts/constants/agent-prompts";
 import {
   DEFAULT_AGENT_CONTEXT_SIZE,
   DEFAULT_AGENT_MAX_TOKENS,
   MAX_AGENT_MAX_TOKENS,
   MIN_AGENT_MAX_TOKENS,
+  type AgentContext,
+  type AgentResult,
+  type AgentResultType,
 } from "../../contracts/types/agent";
-import { createAgentRuntimeDebug, type AgentRuntimeDebugEntry, type AgentRuntimeDebugLogger } from "../debug.js";
-import { stripAvatarPathsReplacer } from "../strip-avatar-paths";
+import type { TrackerState } from "../../contracts/types/tracker-state";
+import type {
+  BaseLLMProvider,
+  ChatCompleteOptions,
+  ChatCompleteResult,
+  ChatMessage,
+  LLMToolCall,
+  LLMToolDefinition,
+} from "../../generation-core/llm/base-provider";
 import { worldStatePatchFromAgentData } from "../../generation/world-state-agent-result";
 import { compactQuestProgressForContext } from "../../shared/tracker-state/player-stats";
-import { loreFieldsForAgentTypes } from "./agent-context-profile";
+import { createAgentRuntimeDebug, type AgentRuntimeDebugLogger } from "../debug";
+import { stripAvatarPathsReplacer } from "../strip-avatar-paths";
+import { loreFieldsForAgentTypes, type AgentLoreField } from "./agent-context-profile";
 
-const MAX_AGENT_CONTEXT_MESSAGES = 200;
-const EXPRESSION_AGENT_RECENT_CONTEXT_MESSAGES = 2;
-const EXPRESSION_AGENT_CONTEXT_CHAR_LIMIT = 1200;
-const EXPRESSION_AGENT_RESPONSE_CHAR_LIMIT = 6000;
-const ECHO_AGENT_RECENT_CONTEXT_MESSAGES = 6;
-const ECHO_AGENT_CONTEXT_CHAR_LIMIT = 1200;
-const ECHO_AGENT_RESPONSE_CHAR_LIMIT = 6000;
-const ILLUSTRATOR_AGENT_TYPE = "illustrator";
-
-async function yieldToHost(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    const host = globalThis as {
-      requestAnimationFrame?: (callback: () => void) => unknown;
-      setTimeout?: (callback: () => void, delay?: number) => unknown;
-    };
-    if (typeof host.requestAnimationFrame === "function") {
-      host.requestAnimationFrame(() => resolve());
-      return;
-    }
-    if (typeof host.setTimeout === "function") {
-      host.setTimeout(() => resolve(), 0);
-      return;
-    }
-    resolve();
-  });
+export interface AgentToolContext {
+  tools: LLMToolDefinition[];
+  executeToolCall: (call: LLMToolCall) => Promise<string>;
 }
 
-/** Strip HTML/XML-style tags (e.g. <div style="..."> <br> <speaker>) from text to save tokens. */
-function stripHtmlTags(text: string): string {
-  return text
-    .replace(/<\/?[a-zA-Z][^>]*>/g, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-/** Minimal agent config needed for execution. */
 export interface AgentExecConfig {
   id: string;
   type: string;
@@ -69,1853 +39,15 @@ export interface AgentExecConfig {
   toolContext?: AgentToolContext;
 }
 
-/** Optional tool context for agents that need function calling. */
-export interface AgentToolContext {
-  tools: LLMToolDefinition[];
-  executeToolCall: (call: LLMToolCall) => Promise<string>;
-}
-
-function normalizeAgentContextSize(value: unknown, fallback = DEFAULT_AGENT_CONTEXT_SIZE): number {
-  const parsed =
-    typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : fallback;
-  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
-  return Math.max(1, Math.min(MAX_AGENT_CONTEXT_MESSAGES, Math.trunc(parsed)));
-}
-
-function redactSensitiveValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => redactSensitiveValue(item));
-  }
-
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-
-  const redacted: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
-    if (/(token|secret|password|api[_-]?key|authorization|cookie|credential)/i.test(key)) {
-      redacted[key] = "[REDACTED]";
-      continue;
-    }
-    redacted[key] = redactSensitiveValue(entry);
-  }
-  return redacted;
-}
-
-function formatToolPayloadForLog(payload: string, maxLength = 400): string {
-  const truncate = (value: string) => (value.length > maxLength ? `${value.slice(0, maxLength)}...` : value);
-  const scrubSensitiveText = (value: string) =>
-    value
-      .replace(/(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, "$1[REDACTED]")
-      .replace(/((?:access|refresh|id)?[_-]?token["'\s:=]+)([^,\s"']+)/gi, "$1[REDACTED]")
-      .replace(
-        /((?:api[_-]?key|password|secret|authorization|cookie|credential)["'\s:=]+)([^,\s"']+)/gi,
-        "$1[REDACTED]",
-      );
-
-  try {
-    const parsed = JSON.parse(payload);
-    const formatted = JSON.stringify(redactSensitiveValue(parsed));
-    return truncate(scrubSensitiveText(formatted));
-  } catch {
-    const scrubbed = scrubSensitiveText(payload);
-    return truncate(scrubbed);
-  }
-}
-
-function normalizeAgentMaxTokens(value: unknown, fallback = DEFAULT_AGENT_MAX_TOKENS): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.max(MIN_AGENT_MAX_TOKENS, Math.min(MAX_AGENT_MAX_TOKENS, Math.trunc(value)));
-}
-
-function applyProviderMaxTokensOverride(provider: BaseLLMProvider, maxTokens: number): number {
-  return provider.maxTokensOverrideValue !== null ? Math.min(maxTokens, provider.maxTokensOverrideValue) : maxTokens;
-}
-
-function agentTemperature(config: Pick<AgentExecConfig, "settings">): number | undefined {
-  const value = config.settings.temperature;
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function batchAgentTemperature(configs: Array<Pick<AgentExecConfig, "settings">>): number | undefined {
-  const temperatures = configs.map(agentTemperature).filter((value): value is number => typeof value === "number");
-  return temperatures.length > 0 ? Math.min(...temperatures) : undefined;
-}
-
-function shouldCompactQuestContext(agentTypes: readonly string[]): boolean {
-  return agentTypes.includes("quest");
-}
-
-function compactQuestPlayerStatsForAgentContext(playerStats: unknown, agentTypes: readonly string[]): unknown {
-  if (!shouldCompactQuestContext(agentTypes) || !isJsonRecord(playerStats) || playerStats.activeQuests === undefined) {
-    return playerStats;
-  }
-
-  return {
-    ...playerStats,
-    activeQuests: compactQuestProgressForContext(playerStats.activeQuests),
-  };
-}
-
-function compactQuestTrackerStateForAgentContext(gameState: unknown, agentTypes: readonly string[]): unknown {
-  if (!shouldCompactQuestContext(agentTypes) || !isJsonRecord(gameState) || !isJsonRecord(gameState.playerStats)) {
-    return gameState;
-  }
-
-  return {
-    ...gameState,
-    playerStats: compactQuestPlayerStatsForAgentContext(gameState.playerStats, agentTypes),
-  };
-}
-
-function buildChatCompleteOptions(options: ChatCompleteOptions): ChatCompleteOptions {
-  const { model, temperature, maxTokens, stream, onToken, signal, ...extra } = options;
-  const normalized: ChatCompleteOptions = { model, ...extra };
-  if (typeof temperature === "number") normalized.temperature = temperature;
-  if (typeof maxTokens === "number") normalized.maxTokens = maxTokens;
-  if (typeof stream === "boolean") normalized.stream = stream;
-  if (onToken) normalized.onToken = onToken;
-  if (signal) normalized.signal = signal;
-  return normalized;
-}
-
-/**
- * Execute a single agent: build prompt → call LLM → parse response.
- * If toolContext is provided, the agent can make tool calls in a loop.
- */
-export async function executeAgent(
-  config: AgentExecConfig,
-  context: AgentContext,
-  provider: BaseLLMProvider,
-  model: string,
-  toolContext?: AgentToolContext,
-): Promise<AgentResult> {
-  const startTime = Date.now();
-  const logger = createAgentRuntimeDebug(context);
-  const emit = (entry: AgentRuntimeDebugEntry) => logger.emit(entry);
-
-  try {
-    const template = config.promptTemplate || getDefaultAgentPrompt(config.type);
-    if (!template) {
-      return makeError(config, "No prompt template configured", startTime);
-    }
-
-    const messages =
-      config.type === "expression"
-        ? buildExpressionAgentMessages(template, context)
-        : config.type === "echo-chamber"
-          ? buildEchoChamberAgentMessages(config, template, context)
-          : config.type === "knowledge-retrieval"
-            ? buildKnowledgeRetrievalAgentMessages(config, template, context)
-            : config.type === "music-dj"
-              ? buildMusicDjAgentMessages(config, template, context)
-              : buildStandardAgentMessages(config, template, context);
-
-    const temperature = agentTemperature(config);
-    const maxTokens = applyProviderMaxTokensOverride(provider, normalizeAgentMaxTokens(config.settings.maxTokens));
-    const streamResponses = context.streaming !== false;
-
-    // If tools are available, use the tool call loop
-    if (toolContext && toolContext.tools.length > 0) {
-      return executeAgentWithTools(
-        config,
-        messages,
-        provider,
-        model,
-        temperature,
-        maxTokens,
-        toolContext,
-        streamResponses,
-        startTime,
-        context,
-        context.signal,
-      );
-    }
-
-    // Call LLM (streaming to avoid proxy timeouts, no tools)
-    logger.info(`[agent] ${config.type} (${config.name}) — ${model}`);
-    emit({
-      level: "info",
-      phase: config.phase,
-      message: "agent-start",
-      args: [config.type, config.name, model],
-    });
-    for (const msg of messages) {
-      logger.debug(`[agent] [${msg.role}] ${msg.content}`);
-      emit({ level: "debug", phase: config.phase, message: "prompt-message", args: [msg.role, msg.content] });
-    }
-    logger.debug(`[agent] ═══ END PROMPT — temperature=${temperature ?? "connection"} maxTokens=${maxTokens} ═══\n`);
-    emit({ level: "debug", phase: config.phase, message: "prompt-end", args: [temperature, maxTokens] });
-
-    let responseText = "";
-    const result = await provider.chatComplete(
-      messages,
-      buildChatCompleteOptions({
-        model,
-        temperature,
-        maxTokens,
-        stream: streamResponses,
-        onToken: streamResponses
-          ? (chunk) => {
-              responseText += chunk;
-            }
-          : undefined,
-        signal: context.signal,
-        ...(typeof config.settings.reasoningEffort === "string"
-          ? { reasoningEffort: config.settings.reasoningEffort }
-          : {}),
-      }),
-    );
-
-    if (!responseText && result.content) responseText = result.content;
-    responseText = responseText.trim();
-    let durationMs = Date.now() - startTime;
-    let totalTokens = 0;
-    if (!responseText) {
-      return makeError(config, `${config.name} returned an empty response.`, startTime);
-    }
-
-    logger.info(`[agent] ${config.type} done (${responseText.length} chars, ${durationMs}ms)`);
-    logger.debug(`[agent] ${config.type} raw response: ${responseText.slice(0, 500)}`);
-    emit({
-      level: "info",
-      phase: config.phase,
-      message: "agent-complete",
-      args: [config.type, responseText.length, durationMs],
-    });
-    emit({
-      level: "debug",
-      phase: config.phase,
-      message: "raw-response",
-      args: [config.type, responseText.slice(0, 500)],
-    });
-
-    const retryParsed = await parseAgentResponseWithInvalidJsonRetry({
-      config,
-      messages,
-      responseText,
-      provider,
-      model,
-      temperature,
-      maxTokens,
-      streamResponses,
-      totalTokens,
-      responseTokens: result.usage?.totalTokens ?? 0,
-      durationMs,
-      startTime,
-      signal: context.signal,
-      logger,
-      emit,
-    });
-    let { parsed } = retryParsed;
-    totalTokens = retryParsed.totalTokens;
-    durationMs = retryParsed.durationMs;
-    if (parsed.error) {
-      return makeError(config, formatAgentParseError(config, parsed.error), startTime);
-    }
-
-    const promptRepair = await repairManualIllustratorPromptResponse({
-      config,
-      context,
-      messages,
-      parsed,
-      provider,
-      model,
-      temperature,
-      maxTokens,
-      streamResponses,
-      totalTokens,
-      durationMs,
-      startTime,
-      logger,
-      emit,
-    });
-    if (promptRepair) {
-      parsed = promptRepair.parsed;
-      totalTokens = promptRepair.totalTokens;
-      durationMs = promptRepair.durationMs;
-    }
-
-    return {
-      agentId: config.id,
-      agentType: config.type,
-      type: parsed.type,
-      data: parsed.data,
-      tokensUsed: totalTokens,
-      durationMs,
-      success: true,
-      error: null,
-    };
-  } catch (err) {
-    return makeError(config, extractErrorMessage(err), startTime);
-  }
-}
-
-/**
- * Execute an agent with tool-calling support.
- * Loops: call LLM → handle tool calls → feed results back → repeat until final response.
- */
-async function executeAgentWithTools(
-  config: AgentExecConfig,
-  initialMessages: ChatMessage[],
-  provider: BaseLLMProvider,
-  model: string,
-  temperature: number | undefined,
-  maxTokens: number,
-  toolContext: AgentToolContext,
-  streamResponses: boolean,
-  startTime: number,
-  context: AgentContext,
-  signal?: AbortSignal,
-): Promise<AgentResult> {
-  const MAX_TOOL_ROUNDS = 5;
-  const loopMessages = [...initialMessages];
-  let totalTokens = 0;
-  const logger = createAgentRuntimeDebug(context);
-  const debugAgentsEnabled = logger.isLevelEnabled("debug");
-  const emit = (entry: AgentRuntimeDebugEntry) => logger.emit(entry);
-
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const result = await provider.chatComplete(
-      loopMessages,
-      buildChatCompleteOptions({
-        model,
-        temperature,
-        maxTokens,
-        stream: streamResponses,
-        tools: toolContext.tools,
-        signal,
-      }),
-    );
-
-    // No tool calls → final response
-    if (!result.toolCalls || result.toolCalls.length === 0) {
-      const responseText = result.content?.trim() ?? "";
-      if (!responseText) {
-        return makeError(config, `${config.name} returned an empty response.`, startTime);
-      }
-      const { parsed, totalTokens: retryTotalTokens } = await parseAgentResponseWithInvalidJsonRetry({
-        config,
-        messages: loopMessages,
-        responseText,
-        provider,
-        model,
-        temperature,
-        maxTokens,
-        streamResponses,
-        totalTokens,
-        responseTokens: result.usage?.totalTokens ?? 0,
-        durationMs: Date.now() - startTime,
-        startTime,
-        signal,
-        logger,
-        emit,
-      });
-      totalTokens = retryTotalTokens;
-      if (parsed.error) {
-        return makeError(config, formatAgentParseError(config, parsed.error), startTime);
-      }
-      return {
-        agentId: config.id,
-        agentType: config.type,
-        type: parsed.type,
-        data: parsed.data,
-        tokensUsed: totalTokens,
-        durationMs: Date.now() - startTime,
-        success: true,
-        error: null,
-      };
-    }
-    totalTokens += result.usage?.totalTokens ?? 0;
-
-    // Append assistant message with tool calls
-    loopMessages.push({
-      role: "assistant",
-      content: result.content ?? "",
-      tool_calls: result.toolCalls,
-      ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}),
-    });
-
-    // Execute each tool call and append results
-    for (const tc of result.toolCalls) {
-      logger.info("[agent-tools] %s calling: %s", config.type, tc.function.name);
-      emit({
-        level: "info",
-        phase: config.phase,
-        message: "tool-call",
-        toolCall: { name: tc.function.name, arguments: formatToolPayloadForLog(tc.function.arguments), allowed: true },
-      });
-      if (debugAgentsEnabled) {
-        logger.debug("[agent-tools] %s args: %s", config.type, formatToolPayloadForLog(tc.function.arguments));
-      }
-      let toolResult: string;
-      let toolSucceeded = true;
-      try {
-        toolResult = await toolContext.executeToolCall(tc);
-      } catch (err) {
-        // Cancellation must abort the whole turn — re-throw so the outer
-        // makeError(...) path is skipped and the run unwinds cleanly.
-        if (isAgentCancellation(err, signal)) throw err;
-        // Any other tool failure is recoverable: feed the error back to the
-        // model as a role:"tool" result so it can self-correct within the
-        // remaining tool rounds, mirroring the main loop in start-generation.ts.
-        logger.error(err, "[agent-tools] %s %s failed", config.type, tc.function.name);
-        toolSucceeded = false;
-        toolResult = JSON.stringify({ error: extractErrorMessage(err, `Tool ${tc.function.name} failed`) });
-      }
-      if (toolSucceeded) {
-        logger.info("[agent-tools] %s %s completed", config.type, tc.function.name);
-      }
-      emit({
-        level: "info",
-        phase: config.phase,
-        message: "tool-result",
-        toolResult: { name: tc.function.name, result: formatToolPayloadForLog(toolResult), success: toolSucceeded },
-      });
-      if (debugAgentsEnabled) {
-        logger.debug("[agent-tools] %s result: %s", config.type, formatToolPayloadForLog(toolResult));
-      }
-      loopMessages.push({
-        role: "tool",
-        content: toolResult,
-        tool_call_id: tc.id,
-      });
-    }
-  }
-
-  // Exhausted tool rounds — make one final call without tools to get JSON response
-  const finalResult = await provider.chatComplete(
-    loopMessages,
-    buildChatCompleteOptions({
-      model,
-      temperature,
-      maxTokens,
-      stream: streamResponses,
-      signal,
-    }),
-  );
-  const responseText = finalResult.content?.trim() ?? "";
-  if (!responseText) {
-    return makeError(config, `${config.name} returned an empty response.`, startTime);
-  }
-  const { parsed, totalTokens: retryTotalTokens } = await parseAgentResponseWithInvalidJsonRetry({
-    config,
-    messages: loopMessages,
-    responseText,
-    provider,
-    model,
-    temperature,
-    maxTokens,
-    streamResponses,
-    totalTokens,
-    responseTokens: finalResult.usage?.totalTokens ?? 0,
-    durationMs: Date.now() - startTime,
-    startTime,
-    signal,
-    logger,
-    emit,
-  });
-  totalTokens = retryTotalTokens;
-  if (parsed.error) {
-    return makeError(config, formatAgentParseError(config, parsed.error), startTime);
-  }
-  return {
-    agentId: config.id,
-    agentType: config.type,
-    type: parsed.type,
-    data: parsed.data,
-    tokensUsed: totalTokens,
-    durationMs: Date.now() - startTime,
-    success: true,
-    error: null,
-  };
-}
-
-function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-// ──────────────────────────────────────────────
-// Batched Execution — Multiple agents in one LLM call
-// ──────────────────────────────────────────────
-
-/**
- * Execute multiple agents in a single LLM call.
- * Combines all agent prompts into one request using XML-delimited sections,
- * then parses the combined response back into individual AgentResults.
- *
- * All agents in the batch MUST share the same provider+model.
- * Falls back to individual calls if the batch response can't be parsed.
- */
-export async function executeAgentBatch(
-  configs: AgentExecConfig[],
-  context: AgentContext,
-  provider: BaseLLMProvider,
-  model: string,
-): Promise<AgentResult[]> {
-  if (configs.length === 0) return [];
-  const logger = createAgentRuntimeDebug(context);
-  const emit = (entry: AgentRuntimeDebugEntry) => logger.emit(entry);
-  const isolatedConfigs = configs.filter(shouldRunAgentIndividually);
-  if (isolatedConfigs.length === configs.length) {
-    logger.info(
-      "[agent-batch] Running %d isolated agent(s) individually: [%s]",
-      isolatedConfigs.length,
-      isolatedConfigs.map((c) => c.type).join(", "),
-    );
-    const isolatedSettled = await Promise.allSettled(
-      isolatedConfigs.map((config) => executeAgent(config, context, provider, model)),
-    );
-    return isolatedSettled.map((entry, index) =>
-      entry.status === "fulfilled"
-        ? entry.value
-        : makeError(
-            isolatedConfigs[index]!,
-            entry.reason instanceof Error ? entry.reason.message : "Agent execution failed",
-            Date.now(),
-          ),
-    );
-  }
-  if (isolatedConfigs.length > 0 && isolatedConfigs.length < configs.length) {
-    logger.info(
-      "[agent-batch] Running %d compact agent(s) outside batch: [%s]",
-      isolatedConfigs.length,
-      isolatedConfigs.map((c) => c.type).join(", "),
-    );
-    const batchedConfigs = configs.filter((config) => !shouldRunAgentIndividually(config));
-    const [batchedResults, isolatedSettled] = await Promise.all([
-      executeAgentBatch(batchedConfigs, context, provider, model),
-      Promise.allSettled(isolatedConfigs.map((config) => executeAgent(config, context, provider, model))),
-    ]);
-    const isolatedResults = isolatedSettled.map((entry, index) =>
-      entry.status === "fulfilled"
-        ? entry.value
-        : makeError(
-            isolatedConfigs[index]!,
-            entry.reason instanceof Error ? entry.reason.message : "Agent execution failed",
-            Date.now(),
-          ),
-    );
-    return [...batchedResults, ...isolatedResults];
-  }
-  if (configs.length === 1) {
-    logger.info(`[agent-batch] Only 1 agent (${configs[0]!.type}), running individually`);
-    return [await executeAgent(configs[0]!, context, provider, model)];
-  }
-
-  logger.info(`[agent-batch] Batching ${configs.length} agents: [${configs.map((c) => c.type).join(", ")}]`);
-
-  const startTime = Date.now();
-
-  try {
-    // Build merged system prompt (includes lore + agent extras)
-    const systemPrompt = buildBatchSystemPrompt(configs, context);
-    // Batch uses the max contextSize among its members
-    const batchContextSize = Math.max(...configs.map((c) => normalizeAgentContextSize(c.settings.contextSize)));
-    const messages = buildAgentMessages(systemPrompt, context, "__batch__", batchContextSize, {
-      contextAgentTypes: configs.map((config) => config.type),
-      finalInstruction: buildBatchFinalInstruction(configs),
-    });
-
-    // Each agent reserves its own configured output budget. The context fitter
-    // may still reduce this further if the prompt needs more room.
-    const perAgentTokens = configs.map((c) => normalizeAgentMaxTokens(c.settings.maxTokens));
-    const temperature = batchAgentTemperature(configs);
-    const rawBatchMaxTokens = Math.min(
-      perAgentTokens.reduce((sum, tokens) => sum + tokens, 0),
-      MAX_AGENT_MAX_TOKENS,
-    );
-    const batchMaxTokens = applyProviderMaxTokensOverride(provider, rawBatchMaxTokens);
-    const streamResponses = context.streaming !== false;
-    logger.info(
-      `[agent-batch] maxTokens: ${batchMaxTokens} (sum=${rawBatchMaxTokens} from [${perAgentTokens.join(", ")}]${provider.maxTokensOverrideValue !== null ? `, capped at ${provider.maxTokensOverrideValue}` : ""})`,
-    );
-    emit({
-      level: "info",
-      phase: configs[0]!.phase,
-      message: "batch-start",
-      agents: configs.map((c) => ({
-        type: c.type,
-        name: c.name,
-        model,
-        maxTokens: normalizeAgentMaxTokens(c.settings.maxTokens),
-      })),
-      batchMaxTokens,
-    });
-
-    logger.debug(`\n[agent-batch] ═══ BATCH PROMPT — [${configs.map((c) => c.type).join(", ")}] — ${model} ═══`);
-    for (const msg of messages) {
-      logger.debug(`[agent-batch] [${msg.role}] ${msg.content}`);
-      emit({
-        level: "debug",
-        phase: configs[0]!.phase,
-        message: "batch-prompt-message",
-        args: [msg.role, msg.content],
-      });
-    }
-    logger.debug(
-      `[agent-batch] ═══ END BATCH PROMPT — temperature=${temperature ?? "connection"} maxTokens=${batchMaxTokens} ═══\n`,
-    );
-    emit({
-      level: "debug",
-      phase: configs[0]!.phase,
-      message: "batch-prompt-end",
-      args: [temperature, batchMaxTokens],
-    });
-
-    // Use streaming (onToken) to keep the connection alive — avoids proxy
-    // timeouts (e.g. Cloudflare 524) on large batch responses.
-    let responseText = "";
-    const result = await provider.chatComplete(
-      messages,
-      buildChatCompleteOptions({
-        model,
-        temperature,
-        maxTokens: batchMaxTokens,
-        stream: streamResponses,
-        onToken: streamResponses
-          ? (chunk) => {
-              responseText += chunk;
-            }
-          : undefined,
-        signal: context.signal,
-      }),
-    );
-
-    // chatComplete also accumulates content, but streaming via onToken is
-    // the primary path — use whichever is populated.
-    if (!responseText && result.content) responseText = result.content;
-    responseText = responseText.trim();
-    const durationMs = Date.now() - startTime;
-    const totalTokens = result.usage?.totalTokens ?? 0;
-
-    logger.info(`[agent-batch] Got response (${responseText.length} chars, ${durationMs}ms, ${totalTokens} tokens)`);
-    logger.debug(`[agent-batch] ${responseText}`);
-    emit({
-      level: "info",
-      phase: configs[0]!.phase,
-      message: "batch-response",
-      args: [responseText.length, durationMs, totalTokens],
-    });
-    emit({ level: "debug", phase: configs[0]!.phase, message: "batch-raw-response", args: [responseText] });
-
-    // Parse the batched response into individual results
-    await yieldToHost();
-    const { parsed, failed } = await parseBatchResponse(configs, responseText, durationMs, totalTokens);
-
-    logger.info(
-      "[agent-batch] Batch parse: %d parsed, %d failed %s",
-      parsed.length,
-      failed.length,
-      failed.length > 0 ? `Failed: [${failed.map((f) => f.type).join(", ")}]` : "",
-    );
-
-    // Retry failed agents individually (batch fallback)
-    if (failed.length > 0) {
-      logger.info(`[agent-batch] Retrying ${failed.length} failed agents individually...`);
-      const retrySettled = await Promise.allSettled(
-        failed.map((config) => executeAgent(config, context, provider, model)),
-      );
-      const retries: AgentResult[] = [];
-      for (let i = 0; i < retrySettled.length; i++) {
-        const entry = retrySettled[i]!;
-        if (entry.status === "fulfilled") {
-          retries.push(entry.value);
-        } else {
-          // Individual retry also failed — produce error result
-          logger.error(entry.reason, "[agent-batch] Individual retry FAILED for %s", failed[i]!.type);
-          retries.push(
-            makeError(failed[i]!, entry.reason instanceof Error ? entry.reason.message : "Retry failed", startTime),
-          );
-        }
-      }
-      return [...parsed, ...retries];
-    }
-
-    return parsed;
-  } catch (err) {
-    // On failure, return errors for all agents in the batch
-    const errMsg = err instanceof Error ? err.message : "Batch execution failed";
-    logger.error(err, "[agent-batch] Batch call FAILED: %s", errMsg);
-    return configs.map((c) => makeError(c, errMsg, startTime));
-  }
-}
-
-/**
- * Build a combined system prompt for a batch of agents.
- * Structure: <role> + <lore> + <agents> + extras
- */
-function buildBatchSystemPrompt(configs: AgentExecConfig[], context: AgentContext): string {
-  const parts: string[] = [];
-
-  // ── Role ──
-  parts.push(`<role>`);
-  parts.push(
-    `You are a collection of ${configs.length} specialized agents. Fulfill all tasks and return all requested outputs.`,
-  );
-  parts.push(
-    `You MUST wrap each task's output in a <result> tag with the agent ID. Output ALL ${configs.length} result blocks.`,
-  );
-  parts.push(`</role>`);
-
-  // ── Lore ──
-  parts.push(``);
-  parts.push(
-    buildLoreBlock(
-      context,
-      configs.map((config) => config.type),
-    ),
-  );
-
-  // ── Agents ──
-  parts.push(``);
-  parts.push(`<agents>`);
-  parts.push(`Fulfill each of the requested tasks here and return the outputs in the formats they're specified:`);
-  for (const config of configs) {
-    const template = config.promptTemplate || getDefaultAgentPrompt(config.type);
-    parts.push(``);
-    parts.push(`<agent_task id="${config.type}" name="${config.name}">`);
-    parts.push(template);
-    parts.push(`</agent_task>`);
-  }
-  parts.push(`</agents>`);
-
-  // ── Agent-specific extras (sprites, backgrounds, etc.) ──
-  const extras = buildAgentExtras(
-    context,
-    configs.map((c) => c.type),
-  );
-  if (extras) {
-    parts.push(``);
-    parts.push(extras);
-  }
-
-  // ── Output format ──
-  parts.push(``);
-  parts.push(`─── REQUIRED OUTPUT FORMAT ───`);
-  for (const config of configs) {
-    const isJson = agentResponseIsJson(config);
-    parts.push(
-      `<result agent="${config.type}">`,
-      isJson ? `{ ... valid JSON ... }` : `... your text output ...`,
-      `</result>`,
-    );
-  }
-  parts.push(``);
-  parts.push(
-    `CRITICAL: Output ALL ${configs.length} result blocks. Use exact agent IDs: ${configs.map((c) => c.type).join(", ")}. JSON agents must output valid JSON (no markdown fences). No text outside <result> blocks.`,
-  );
-
-  return parts.join("\n");
-}
-
-function buildBatchFinalInstruction(configs: AgentExecConfig[]): string {
-  return [
-    "Now return the requested outputs.",
-    `Output all ${configs.length} result blocks using the exact agent IDs: ${configs.map((config) => config.type).join(", ")}.`,
-    "Use the required formats from the system instructions. JSON agents must return valid JSON without markdown fences. Do not add text outside the result blocks.",
-  ].join("\n");
-}
-
-/**
- * Parse a batched LLM response into individual AgentResults.
- * Looks for <result agent="type">...</result> blocks.
- */
-async function parseBatchResponse(
-  configs: AgentExecConfig[],
-  responseText: string,
-  totalDurationMs: number,
-  totalTokens: number = 0,
-): Promise<{ parsed: AgentResult[]; failed: AgentExecConfig[] }> {
-  const perAgentDuration = Math.round(totalDurationMs / configs.length);
-  const perAgentTokens = Math.round(totalTokens / configs.length);
-  const resultBlocks = extractResultBlocks(responseText);
-  const parsed: AgentResult[] = [];
-  const failed: AgentExecConfig[] = [];
-
-  for (let index = 0; index < configs.length; index++) {
-    const config = configs[index]!;
-    if (index > 0) await yieldToHost();
-    const matchedOutput =
-      resultBlocks.get(normalizeResultAgentId(config.type)) ?? findLegacyResultBlock(responseText, config.type);
-
-    if (matchedOutput !== null) {
-      const parsedResult = parseAgentResponse(config, matchedOutput);
-      if (parsedResult.error) {
-        failed.push(config);
-        continue;
-      }
-      parsed.push({
-        agentId: config.id,
-        agentType: config.type,
-        type: parsedResult.type,
-        data: parsedResult.data,
-        tokensUsed: perAgentTokens,
-        durationMs: perAgentDuration,
-        success: true,
-        error: null,
-      });
-    } else {
-      // Could not find this agent's output — mark for individual retry
-      failed.push(config);
-    }
-  }
-
-  return { parsed, failed };
-}
-
-function extractResultBlocks(responseText: string): Map<string, string> {
-  const blocks = new Map<string, string>();
-  const starts: Array<{ agent: string; index: number; contentStart: number }> = [];
-  const openTagPattern = /<result\s+agent\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))\s*>/gi;
-  let match: RegExpExecArray | null;
-
-  while ((match = openTagPattern.exec(responseText)) !== null) {
-    const agent = normalizeResultAgentId(match[1] ?? match[2] ?? match[3] ?? "");
-    if (!agent) continue;
-    starts.push({ agent, index: match.index, contentStart: match.index + match[0].length });
-  }
-
-  for (let index = 0; index < starts.length; index++) {
-    const current = starts[index]!;
-    if (blocks.has(current.agent)) continue;
-    const nextStart = starts[index + 1]?.index ?? responseText.length;
-    const segment = responseText.slice(current.contentStart, nextStart);
-    const closeIndex = segment.search(/<\/result\s*>/i);
-    const content = (closeIndex >= 0 ? segment.slice(0, closeIndex) : segment).trim();
-    blocks.set(current.agent, content);
-  }
-
-  return blocks;
-}
-
-function findLegacyResultBlock(responseText: string, agentType: string): string | null {
-  const escaped = escapeRegex(agentType);
-  const patterns = [
-    new RegExp(`<result_${escaped}>([\\s\\S]*?)</result_${escaped}>`, "i"),
-    new RegExp(`<${escaped}>([\\s\\S]*?)</${escaped}>`, "i"),
-  ];
-
-  for (const pattern of patterns) {
-    const match = responseText.match(pattern);
-    if (match) return match[1]!.trim();
-  }
-  return null;
-}
-
-function normalizeResultAgentId(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-// ── Helpers ──
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-function xmlText(tag: string, value: unknown): string | null {
-  const text = typeof value === "string" ? value.trim() : "";
-  return text ? `<${tag}>${escapeXml(text)}</${tag}>` : null;
-}
-
-function pushXmlText(parts: string[], tag: string, value: unknown): void {
-  const line = xmlText(tag, value);
-  if (line) parts.push(line);
-}
-
-function makeError(config: AgentExecConfig, error: string, startTime: number): AgentResult {
-  return {
-    agentId: config.id,
-    agentType: config.type,
-    type: resolveAgentResultType(config),
-    data: null,
-    tokensUsed: 0,
-    durationMs: Date.now() - startTime,
-    success: false,
-    error,
-  };
-}
-
-function formatAgentParseError(config: Pick<AgentExecConfig, "name">, error: string): string {
-  return `${config.name} returned malformed JSON: ${error}`;
-}
-
-async function parseAgentResponseWithInvalidJsonRetry(args: {
-  config: AgentExecConfig;
-  messages: ChatMessage[];
-  responseText: string;
-  provider: BaseLLMProvider;
-  model: string;
-  temperature: number | undefined;
-  maxTokens: number;
-  streamResponses: boolean;
-  totalTokens: number;
-  responseTokens: number;
-  durationMs: number;
-  startTime: number;
-  signal?: AbortSignal;
-  logger: AgentRuntimeDebugLogger;
-  emit: (entry: AgentRuntimeDebugEntry) => void;
-}): Promise<{
-  parsed: ReturnType<typeof parseAgentResponse>;
-  totalTokens: number;
-  durationMs: number;
-}> {
-  let parsed = parseAgentResponse(args.config, args.responseText);
-  let totalTokens = args.totalTokens + args.responseTokens;
-  let durationMs = args.durationMs;
-  if (!parsed.error || !shouldRetryInvalidJsonAgent(args.config) || args.signal?.aborted) {
-    return { parsed, totalTokens, durationMs };
-  }
-
-  args.logger.warn("[agent] %s returned malformed JSON; retrying once with strict JSON reminder", args.config.type);
-  args.emit({
-    level: "warn",
-    phase: args.config.phase,
-    message: "json-retry",
-    args: [args.config.type, parsed.error],
-  });
-  args.logger.debug(
-    "[agent] %s malformed JSON response before retry: %s",
-    args.config.type,
-    args.responseText.slice(0, 500),
-  );
-  args.emit({
-    level: "debug",
-    phase: args.config.phase,
-    message: "json-retry-malformed-response",
-    args: [args.config.type, args.responseText.slice(0, 500)],
-  });
-  let retryResponseText = "";
-  const retryResult = await args.provider.chatComplete(
-    buildInvalidJsonRetryMessages(args.messages, parsed.type),
-    buildChatCompleteOptions({
-      model: args.model,
-      temperature: args.temperature,
-      maxTokens: args.maxTokens,
-      stream: args.streamResponses,
-      onToken: args.streamResponses
-        ? (chunk) => {
-            retryResponseText += chunk;
-          }
-        : undefined,
-      signal: args.signal,
-    }),
-  );
-  totalTokens += retryResult.usage?.totalTokens ?? 0;
-  if (!retryResponseText && retryResult.content) retryResponseText = retryResult.content;
-  retryResponseText = retryResponseText.trim();
-  durationMs = Date.now() - args.startTime;
-  args.logger.info(
-    "[agent] %s JSON retry done (%d chars, %dms)",
-    args.config.type,
-    retryResponseText.length,
-    durationMs,
-  );
-  args.logger.debug("[agent] %s JSON retry raw response: %s", args.config.type, retryResponseText.slice(0, 500));
-  args.emit({
-    level: "info",
-    phase: args.config.phase,
-    message: "json-retry-complete",
-    args: [args.config.type, retryResponseText.length, durationMs],
-  });
-  args.emit({
-    level: "debug",
-    phase: args.config.phase,
-    message: "json-retry-raw-response",
-    args: [args.config.type, retryResponseText.slice(0, 500)],
-  });
-  parsed = parseAgentResponse(args.config, retryResponseText);
-  return { parsed, totalTokens, durationMs };
-}
-
-function manualIllustratorPromptText(data: unknown): string {
-  if (!isJsonRecord(data)) return "";
-  const value =
-    data.prompt ??
-    data.imagePrompt ??
-    data.image_prompt ??
-    data.positivePrompt ??
-    data.positive_prompt ??
-    data.promptText ??
-    data.prompt_text;
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function manualIllustratorShouldGenerate(data: unknown): boolean {
-  if (!isJsonRecord(data)) return false;
-  const value =
-    data.shouldGenerate ??
-    data.should_generate ??
-    data.generateImage ??
-    data.generate_image ??
-    data.createImage ??
-    data.create_image ??
-    data.generate;
-  if (value === undefined || value === null) return false;
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value !== 0;
-  if (typeof value !== "string") return false;
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) return false;
-  return !["false", "0", "no", "off"].includes(normalized);
-}
-
-function manualIllustratorHasUsablePrompt(data: unknown): boolean {
-  return manualIllustratorShouldGenerate(data) && manualIllustratorPromptText(data).length > 0;
-}
-
-function shouldRepairManualIllustratorPrompt(args: {
-  config: Pick<AgentExecConfig, "type">;
-  context: Pick<AgentContext, "memory" | "signal">;
-  parsed: ReturnType<typeof parseAgentResponse>;
-}): boolean {
-  return (
-    args.config.type === ILLUSTRATOR_AGENT_TYPE &&
-    args.context.memory._illustratorManualRequest === true &&
-    !args.context.signal?.aborted &&
-    !args.parsed.error &&
-    !manualIllustratorHasUsablePrompt(args.parsed.data)
-  );
-}
-
-function buildManualIllustratorPromptRepairMessages(messages: ChatMessage[]): ChatMessage[] {
-  return [
-    ...messages,
-    {
-      role: "user",
-      content: [
-        "Your previous Illustrator response did not include a usable image prompt for this manual paintbrush request.",
-        "The selected assistant_response is still the source of truth. The user explicitly clicked the paintbrush to illustrate that message.",
-        "Return ONLY one valid JSON object with shouldGenerate true and a concrete prompt for any drawable visual content in the selected assistant_response.",
-        "Return shouldGenerate false only if the selected assistant_response is blank, pure metadata, or impossible to represent visually.",
-        "Do not include markdown fences, XML tags, commentary, explanations, or any text before or after the JSON.",
-      ].join("\n"),
-    },
-  ];
-}
-
-async function repairManualIllustratorPromptResponse(args: {
-  config: AgentExecConfig;
-  context: AgentContext;
-  messages: ChatMessage[];
-  parsed: ReturnType<typeof parseAgentResponse>;
-  provider: BaseLLMProvider;
-  model: string;
-  temperature: number | undefined;
-  maxTokens: number;
-  streamResponses: boolean;
-  totalTokens: number;
-  durationMs: number;
-  startTime: number;
-  logger: AgentRuntimeDebugLogger;
-  emit: (entry: AgentRuntimeDebugEntry) => void;
-}): Promise<{
-  parsed: ReturnType<typeof parseAgentResponse>;
-  totalTokens: number;
-  durationMs: number;
-} | null> {
-  if (!shouldRepairManualIllustratorPrompt(args)) return null;
-
-  args.logger.warn(
-    "[agent] illustrator manual response omitted an image prompt; retrying once with strict prompt reminder",
-  );
-  args.emit({
-    level: "warn",
-    phase: args.config.phase,
-    message: "manual-illustrator-prompt-retry",
-    args: [args.config.type],
-  });
-
-  let repairResponseText = "";
-  const repairResult = await args.provider.chatComplete(
-    buildManualIllustratorPromptRepairMessages(args.messages),
-    buildChatCompleteOptions({
-      model: args.model,
-      temperature: args.temperature,
-      maxTokens: args.maxTokens,
-      stream: args.streamResponses,
-      onToken: args.streamResponses
-        ? (chunk) => {
-            repairResponseText += chunk;
-          }
-        : undefined,
-      signal: args.context.signal,
-    }),
-  );
-  const totalTokens = args.totalTokens + (repairResult.usage?.totalTokens ?? 0);
-  if (!repairResponseText && repairResult.content) repairResponseText = repairResult.content;
-  repairResponseText = repairResponseText.trim();
-  const durationMs = Date.now() - args.startTime;
-
-  args.logger.info(
-    "[agent] illustrator manual prompt retry done (%d chars, %dms)",
-    repairResponseText.length,
-    durationMs,
-  );
-  args.logger.debug("[agent] illustrator manual prompt retry raw response: %s", repairResponseText.slice(0, 500));
-  args.emit({
-    level: "info",
-    phase: args.config.phase,
-    message: "manual-illustrator-prompt-retry-complete",
-    args: [args.config.type, repairResponseText.length, durationMs],
-  });
-  args.emit({
-    level: "debug",
-    phase: args.config.phase,
-    message: "manual-illustrator-prompt-retry-raw-response",
-    args: [args.config.type, repairResponseText.slice(0, 500)],
-  });
-
-  const repaired = parseAgentResponse(args.config, repairResponseText);
-  if (repaired.error || !manualIllustratorHasUsablePrompt(repaired.data)) {
-    return { parsed: args.parsed, totalTokens, durationMs };
-  }
-  return { parsed: repaired, totalTokens, durationMs };
-}
-function shouldRetryInvalidJsonAgent(config: Pick<AgentExecConfig, "type" | "settings">): boolean {
-  return agentResponseIsJson(config);
-}
-
-function buildInvalidJsonRetryMessages(messages: ChatMessage[], resultType: AgentResultType): ChatMessage[] {
-  return [
-    ...messages,
-    {
-      role: "user",
-      content: [
-        `Your previous response was not valid JSON for the requested ${resultType} format.`,
-        "Return ONLY one valid JSON object that matches the required output format.",
-        "Do not include markdown fences, XML tags, commentary, explanations, or any text before or after the JSON.",
-      ].join("\n"),
-    },
-  ];
-}
-
-export function shouldRunAgentIndividually(config: Pick<AgentExecConfig, "type">): boolean {
-  // These agents need compact prompts, private extras, or per-type context shaping
-  // that must not be shared with unrelated batched agent requests. Quest prompts
-  // compact quest progress, while non-quest prompts keep full quest state.
-  return (
-    config.type === "expression" ||
-    config.type === "echo-chamber" ||
-    config.type === ILLUSTRATOR_AGENT_TYPE ||
-    config.type === "quest" ||
-    config.type === "lorebook-keeper"
-  );
-}
-
-function illustratorReferenceEntries(context: AgentContext): Array<{ name: string; ownerType: string; image: string }> {
-  const entries = context.memory._illustratorReferenceImages;
-  if (!Array.isArray(entries)) return [];
-  return entries
-    .filter((entry): entry is { name?: unknown; ownerType?: unknown; image?: unknown } => isJsonRecord(entry))
-    .map((entry) => ({
-      name: typeof entry.name === "string" ? entry.name.trim() : "",
-      ownerType: typeof entry.ownerType === "string" ? entry.ownerType.trim() : "character",
-      image: typeof entry.image === "string" ? entry.image.trim() : "",
-    }))
-    .filter((entry) => entry.name && entry.image);
-}
-
-function buildStandardAgentMessages(config: AgentExecConfig, template: string, context: AgentContext): ChatMessage[] {
-  // Build the agent's system prompt with <role> + <lore> + <agents> + extras
-  const systemParts: string[] = [];
-  systemParts.push(`<role>`);
-  systemParts.push(`You are a specialized agent. Fulfill your task and return the requested output.`);
-  systemParts.push(`</role>`);
-  systemParts.push(``);
-  systemParts.push(buildLoreBlock(context, [config.type]));
-  systemParts.push(``);
-  systemParts.push(`<agents>`);
-  systemParts.push(`Fulfill the requested task here and return the output in the format specified:`);
-  systemParts.push(template);
-  systemParts.push(`</agents>`);
-  const extras = buildAgentExtras(context, [config.type]);
-  if (extras) {
-    systemParts.push(``);
-    systemParts.push(extras);
-  }
-
-  // Build multi-turn message array for this agent (sliced to its own contextSize)
-  const agentContextSize = normalizeAgentContextSize(config.settings.contextSize);
-  return buildAgentMessages(systemParts.join("\n"), context, config.type, agentContextSize);
-}
-
-function buildKnowledgeRetrievalAgentMessages(
-  config: AgentExecConfig,
-  template: string,
-  context: AgentContext,
-): ChatMessage[] {
-  const systemParts: string[] = [];
-  systemParts.push(`<role>`);
-  systemParts.push(
-    `You are a specialized knowledge retrieval agent. Extract relevant facts from source material; do not roleplay, continue the conversation, write dialogue, or answer as any character.`,
-  );
-  systemParts.push(`</role>`);
-  systemParts.push(``);
-  systemParts.push(`<agents>`);
-  systemParts.push(template);
-  systemParts.push(`</agents>`);
-  const extras = buildAgentExtras(context, [config.type]);
-  if (extras) {
-    systemParts.push(``);
-    systemParts.push(extras);
-  }
-
-  const agentContextSize = normalizeAgentContextSize(config.settings.contextSize);
-  const recent = context.recentMessages.slice(-agentContextSize).filter((message) => message.content.trim());
-  const userParts: string[] = [];
-
-  if (recent.length > 0) {
-    userParts.push(`<conversation_messages>`);
-    for (const message of recent) {
-      const speaker = knowledgeRetrievalSpeakerLabel(message, context);
-      userParts.push(`${speaker}: ${truncateAgentText(message.content, 2000)}`);
-    }
-    userParts.push(`</conversation_messages>`);
-    userParts.push(``);
-  }
-
-  userParts.push(
-    `Use the conversation messages only to identify which source-material facts are relevant. Return a concise factual summary from <source_material>. If no source material is relevant, output: "No relevant information found."`,
-  );
-  userParts.push(`Now return the requested format.`);
-
-  return [
-    { role: "system", content: systemParts.join("\n"), contextKind: "prompt" },
-    { role: "user", content: userParts.join("\n"), contextKind: "history" },
-  ];
-}
-
-function knowledgeRetrievalSpeakerLabel(
-  message: { role: string; characterId?: string },
-  context: AgentContext,
-): string {
-  if (message.role === "user") return context.persona?.name?.trim() || "User";
-  if (message.role === "assistant") {
-    if (message.characterId) {
-      const character = context.characters.find((entry) => entry.id === message.characterId);
-      if (character?.name?.trim()) return character.name.trim();
-    }
-    return context.characters[0]?.name?.trim() || "Assistant";
-  }
-  return message.role || "Message";
-}
-
-function truncateAgentText(text: string, maxChars: number): string {
-  const cleaned = stripHtmlTags(text);
-  const chars = Array.from(cleaned);
-  if (chars.length <= maxChars) return cleaned;
-
-  const marker = "\n\n[Trimmed to keep this agent request compact]\n\n";
-  const available = Math.max(0, maxChars - marker.length);
-  const head = Math.floor(available * 0.4);
-  const tail = available - head;
-  return chars.slice(0, head).join("") + marker + chars.slice(-tail).join("");
-}
-
-function formatMainResponseForAgent(agentType: string, text: string): string {
-  return agentType === "editor" ? text.trim() : stripHtmlTags(text);
-}
-
-function findLatestAssistantMessage(context: AgentContext): { index: number; content: string } | null {
-  for (let index = context.recentMessages.length - 1; index >= 0; index--) {
-    const message = context.recentMessages[index]!;
-    if (message.role === "assistant" && message.content.trim()) {
-      return { index, content: message.content };
-    }
-  }
-  return null;
-}
-
-function findLatestUserMessage(
-  context: AgentContext,
-  beforeIndex = context.recentMessages.length,
-): { index: number; content: string } | null {
-  const startIndex = Math.min(context.recentMessages.length, beforeIndex) - 1;
-  for (let index = startIndex; index >= 0; index--) {
-    const message = context.recentMessages[index]!;
-    if (message.role === "user" && message.content.trim()) {
-      return { index, content: message.content };
-    }
-  }
-  return null;
-}
-
-function characterNameForId(context: AgentContext, characterId?: string | null): string | null {
-  const id = characterId?.trim();
-  if (!id) return null;
-  return context.characters.find((character) => character.id === id)?.name?.trim() || null;
-}
-
-function agentSpeakerLabel(message: { role: string; characterId?: string }, context: AgentContext): string {
-  if (message.role === "user") return context.persona?.name?.trim() || "User";
-  if (message.role === "assistant") {
-    return characterNameForId(context, message.characterId) || context.characters[0]?.name?.trim() || "Assistant";
-  }
-  return message.role || "Message";
-}
-
-function mainResponseSpeakerLabel(context: AgentContext): string {
-  return (
-    characterNameForId(context, context.mainResponseCharacterId) || context.characters[0]?.name?.trim() || "Assistant"
-  );
-}
-
-function buildMusicDjAgentMessages(config: AgentExecConfig, template: string, context: AgentContext): ChatMessage[] {
-  const constraints = context.memory._musicDjConstraints;
-  const base = buildStandardAgentMessages(config, template, context);
-  if (!constraints) return base;
-  return base.map((message, index) =>
-    index === 0
-      ? {
-          ...message,
-          content: `${message.content}\n\n<music_dj_constraints>\n${JSON.stringify(constraints)}\n</music_dj_constraints>`,
-        }
-      : message,
-  );
-}
-function buildEchoChamberAgentMessages(
-  config: AgentExecConfig,
-  template: string,
-  context: AgentContext,
-): ChatMessage[] {
-  const systemParts: string[] = [];
-  systemParts.push(`<role>`);
-  systemParts.push(`You are a specialized Echo Chamber agent. Keep the request compact and return only JSON.`);
-  systemParts.push(`</role>`);
-  systemParts.push(``);
-  systemParts.push(`<agents>`);
-  systemParts.push(`Fulfill the requested task here and return the output in the format specified:`);
-  systemParts.push(template);
-  systemParts.push(`</agents>`);
-
-  const agentContextSize = normalizeAgentContextSize(config.settings.contextSize, ECHO_AGENT_RECENT_CONTEXT_MESSAGES);
-  const recentContext = context.recentMessages
-    .slice(-Math.min(agentContextSize, ECHO_AGENT_RECENT_CONTEXT_MESSAGES))
-    .filter((message) => message.content.trim());
-  const responseText = context.mainResponse?.trim() || findLatestAssistantMessage(context)?.content || "";
-  const responseSpeaker = mainResponseSpeakerLabel(context);
-  const userParts: string[] = [];
-
-  if (recentContext.length > 0) {
-    userParts.push(`<recent_context_for_continuity>`);
-    for (const message of recentContext) {
-      const speaker = agentSpeakerLabel(message, context);
-      userParts.push(`${speaker}: ${truncateAgentText(message.content, ECHO_AGENT_CONTEXT_CHAR_LIMIT)}`);
-    }
-    userParts.push(`</recent_context_for_continuity>`);
-    userParts.push(``);
-  }
-
-  userParts.push(`<current_response speaker="${escapeXml(responseSpeaker)}">`);
-  userParts.push(truncateAgentText(responseText, ECHO_AGENT_RESPONSE_CHAR_LIMIT));
-  userParts.push(`</current_response>`);
-  userParts.push(``);
-  userParts.push(
-    `React ONLY to <current_response>. Use <recent_context_for_continuity> only for names, callbacks, and setup. Do not treat earlier assistant messages as the latest beat, especially when multiple group-chat assistants answer one after another.`,
-  );
-  userParts.push(`Now return the requested format.`);
-
-  return [
-    { role: "system", content: systemParts.join("\n"), contextKind: "prompt" },
-    { role: "user", content: userParts.join("\n"), contextKind: "history" },
-  ];
-}
-
-function buildExpressionAgentMessages(template: string, context: AgentContext): ChatMessage[] {
-  const systemParts: string[] = [];
-  systemParts.push(`<role>`);
-  systemParts.push(`You are a specialized expression-selection agent. Keep the request compact and return only JSON.`);
-  systemParts.push(
-    `Return exactly one expression for every owner in <available_sprites>. Use <latest_user_message> for the active user persona, and still include the persona when listed even if <assistant_response> does not describe their face. Use <assistant_response> for assistant or character expressions.`,
-  );
-  systemParts.push(`</role>`);
-  systemParts.push(``);
-  systemParts.push(`<agents>`);
-  systemParts.push(`Fulfill the requested task here and return the output in the format specified:`);
-  systemParts.push(template);
-  systemParts.push(`</agents>`);
-
-  const spritesBlock = buildAvailableSpritesBlock(context);
-  if (spritesBlock) {
-    systemParts.push(``);
-    systemParts.push(spritesBlock);
-  }
-
-  const latestAssistant = findLatestAssistantMessage(context);
-  const responseText = context.mainResponse?.trim() || latestAssistant?.content || "";
-  const contextEndIndex = context.mainResponse?.trim() ? context.recentMessages.length : (latestAssistant?.index ?? 0);
-  const latestUser = findLatestUserMessage(context, contextEndIndex);
-  const recentContext = context.recentMessages
-    .slice(0, contextEndIndex)
-    .slice(-EXPRESSION_AGENT_RECENT_CONTEXT_MESSAGES)
-    .filter((message) => message.content.trim());
-
-  const userParts: string[] = [];
-  if (recentContext.length > 0) {
-    userParts.push(`<recent_context>`);
-    for (const message of recentContext) {
-      const role = message.role === "assistant" ? "assistant" : "user";
-      userParts.push(`[${role}] ${truncateAgentText(message.content, EXPRESSION_AGENT_CONTEXT_CHAR_LIMIT)}`);
-    }
-    userParts.push(`</recent_context>`);
-    userParts.push(``);
-  }
-
-  if (latestUser) {
-    userParts.push(`<latest_user_message>`);
-    userParts.push(truncateAgentText(latestUser.content, EXPRESSION_AGENT_CONTEXT_CHAR_LIMIT));
-    userParts.push(`</latest_user_message>`);
-    userParts.push(``);
-  }
-
-  userParts.push(`<assistant_response>`);
-  userParts.push(truncateAgentText(responseText, EXPRESSION_AGENT_RESPONSE_CHAR_LIMIT));
-  userParts.push(`</assistant_response>`);
-  userParts.push(``);
-  userParts.push(
-    `Now return the requested format with exactly one expression entry for every owner listed in <available_sprites>.`,
-  );
-
-  return [
-    { role: "system", content: systemParts.join("\n"), contextKind: "prompt" },
-    { role: "user", content: userParts.join("\n"), contextKind: "history" },
-  ];
-}
-
-/** Extract a useful message from fetch/network errors (preserves err.cause). */
-/** True when an error represents user/host cancellation (vs. a recoverable tool failure). */
-function isAgentCancellation(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  return err instanceof Error && err.name === "AbortError";
-}
-
-function extractErrorMessage(err: unknown, fallback = "Agent execution failed"): string {
-  if (!(err instanceof Error)) return fallback;
-  const cause = (err as { cause?: unknown }).cause;
-  if (cause instanceof Error) {
-    return `${err.message}: ${cause.message}`;
-  }
-  return err.message || fallback;
-}
-
-/**
- * Build the full multi-turn message array for an agent call.
- *
- * Layout (matches the canonical agent prompt structure):
- *
- *   SYSTEM MESSAGE:
- *     <role> ... </role>
- *     <lore> lorebook entries, characters, persona </lore>
- *     <agents> agent instructions </agents>
- *     (plus any agent-specific context: sprites, backgrounds, source material, etc.)
- *
- *   USER/ASSISTANT MESSAGES:
- *     Recent chat history as proper multi-turn messages
- *     (committed tracker state appended to last 3 assistant messages)
- *
- *   FINAL USER MESSAGE:
- *     assistant_response (if post-processing) + "Now return the requested format(s)."
- */
-function buildAgentMessages(
-  systemPrompt: string,
-  context: AgentContext,
-  agentType: string,
-  contextSize = 5,
-  options: { contextAgentTypes?: readonly string[]; finalInstruction?: string } = {},
-): ChatMessage[] {
-  // ── 1. System message — already contains <role>, <lore>, <agents>, and extras ──
-  const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }];
-
-  // ── 2. Chat history as proper multi-turn messages ──
-  // Slice to this agent's own contextSize (the shared pool may be larger)
-  const recent = context.recentMessages.slice(-contextSize);
-  const contextAgentTypes = options.contextAgentTypes ?? [agentType];
-  // Text-output agents evaluate pacing/writing quality and do NOT need raw
-  // committed tracker JSON. Including it makes
-  // the input look like `[assistant] roleplay + <committed_tracker_state>{...}`
-  // — a pattern small/fine-tuned models mimic into their response, leaking
-  // roleplay and tracker JSON that gets injected into the main prompt.
-  const skipTrackerAppend = isTextOutputAgentType(agentType);
-  if (recent.length > 0) {
-    // Only attach committed tracker state to the last 3 assistant messages to save tokens
-    const assistantIndices: number[] = [];
-    for (let i = 0; i < recent.length; i++) {
-      if (recent[i]!.role === "assistant" && recent[i]!.gameState) {
-        assistantIndices.push(i);
-      }
-    }
-    const trackerEligible = new Set(assistantIndices.slice(-3));
-
-    for (let msgIdx = 0; msgIdx < recent.length; msgIdx++) {
-      const msg = recent[msgIdx]!;
-      const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
-      let content = stripHtmlTags(msg.content).slice(0, 2000);
-
-      // Append committed tracker data only to the last 3 assistant messages,
-      // and only for agents whose output is structured (not text agents — see above).
-      if (!skipTrackerAppend && msg.gameState && trackerEligible.has(msgIdx)) {
-        const gs = msg.gameState;
-        const trackerSummary: Record<string, unknown> = {};
-        if (gs.date || gs.time || gs.location || gs.weather || gs.temperature) {
-          trackerSummary.scene = {
-            ...(gs.date ? { date: gs.date } : {}),
-            ...(gs.time ? { time: gs.time } : {}),
-            ...(gs.location ? { location: gs.location } : {}),
-            ...(gs.weather ? { weather: gs.weather } : {}),
-            ...(gs.temperature ? { temperature: gs.temperature } : {}),
-          };
-        }
-        if (gs.presentCharacters?.length) trackerSummary.presentCharacters = gs.presentCharacters;
-        if (gs.recentEvents?.length) trackerSummary.recentEvents = gs.recentEvents;
-        if (gs.playerStats) {
-          trackerSummary.playerStats = compactQuestPlayerStatsForAgentContext(gs.playerStats, contextAgentTypes);
-        }
-        if (gs.personaStats?.length) trackerSummary.personaStats = gs.personaStats;
-        if (Object.keys(trackerSummary).length > 0) {
-          content += `\n\n<committed_tracker_state>\n${JSON.stringify(trackerSummary, stripAvatarPathsReplacer)}\n</committed_tracker_state>`;
-        }
-      }
-
-      // Merge consecutive messages with the same role (API requirement)
-      const last = messages[messages.length - 1]!;
-      if (last.role === role) {
-        messages[messages.length - 1] = { ...last, content: last.content + "\n\n" + content };
-      } else {
-        messages.push({ role, content });
-      }
-    }
-  }
-
-  // ── 3. Final instruction (user message) ──
-  const finalParts: string[] = [];
-
-  if (context.mainResponse) {
-    finalParts.push(`<assistant_response>`);
-    finalParts.push(formatMainResponseForAgent(agentType, context.mainResponse));
-    finalParts.push(`</assistant_response>`);
-  }
-
-  if (context.preGenInjections?.length) {
-    finalParts.push(`\n<pre_generation_injections>`);
-    finalParts.push(JSON.stringify(context.preGenInjections));
-    finalParts.push(`</pre_generation_injections>`);
-  }
-
-  if (context.parallelResults?.length) {
-    finalParts.push(`\n<parallel_agent_results>`);
-    finalParts.push(JSON.stringify(context.parallelResults));
-    finalParts.push(`</parallel_agent_results>`);
-  }
-
-  if (context.memory._agentResults) {
-    finalParts.push(`\n<agent_results>`);
-    finalParts.push(JSON.stringify(context.memory._agentResults));
-    finalParts.push(`</agent_results>`);
-  }
-
-  // Echo-chamber in group chat produces history ending on assistant turn. Anthropic
-  // rejects trailing assistant messages (invalid prefill), so always push a user instruction.
-  const requiresTerminalUserInstruction = finalParts.length > 0 || contextAgentTypes.includes("echo-chamber");
-  const finalInstruction =
-    options.finalInstruction ?? (requiresTerminalUserInstruction ? "Now return the requested format(s)." : "");
-  if (finalParts.length > 0 || finalInstruction) {
-    if (finalInstruction) finalParts.push(`\n${finalInstruction}`);
-    const finalContent = finalParts.join("\n").trim();
-    const last = messages[messages.length - 1]!;
-    if (last.role === "user") {
-      messages[messages.length - 1] = { ...last, content: last.content + "\n\n" + finalContent };
-    } else {
-      messages.push({ role: "user", content: finalContent });
-    }
-  }
-
-  return messages;
-}
-
-/**
- * Build the lore block for the system message from the agent context.
- * Contains character and persona context. Runtime lorebook entries are
- * intentionally excluded to keep non-lorebook agent prompts compact.
- */
-function buildLoreBlock(context: AgentContext, agentTypes: readonly string[]): string {
-  const parts: string[] = [];
-  const fields = loreFieldsForAgentTypes(agentTypes);
-  parts.push(`<lore>`);
-
-  if (context.characters.length > 0) {
-    parts.push(`<characters>`);
-    for (const char of context.characters) {
-      parts.push(`<character id="${escapeXml(char.id)}" name="${escapeXml(char.name)}">`);
-      pushXmlText(parts, "name", char.name);
-      if (fields.has("description")) pushXmlText(parts, "description", char.description);
-      if (fields.has("personality")) pushXmlText(parts, "personality", char.personality);
-      if (fields.has("backstory")) pushXmlText(parts, "backstory", char.backstory);
-      if (fields.has("appearance")) pushXmlText(parts, "appearance", char.appearance);
-      if (fields.has("scenario")) pushXmlText(parts, "scenario", char.scenario);
-      if (fields.has("firstMes")) pushXmlText(parts, "first_mes", char.firstMes);
-      if (fields.has("mesExample")) pushXmlText(parts, "mes_example", char.mesExample);
-      if (fields.has("creatorNotes")) pushXmlText(parts, "creator_notes", char.creatorNotes);
-      if (fields.has("systemPrompt")) pushXmlText(parts, "system_prompt", char.systemPrompt);
-      if (fields.has("postHistoryInstructions")) {
-        pushXmlText(parts, "post_history_instructions", char.postHistoryInstructions);
-      }
-      parts.push(`</character>`);
-    }
-    parts.push(`</characters>`);
-  }
-
-  if (context.persona) {
-    parts.push(`<user_persona name="${escapeXml(context.persona.name)}">`);
-    pushXmlText(parts, "name", context.persona.name);
-    if (fields.has("description")) pushXmlText(parts, "description", context.persona.description);
-    if (fields.has("personality")) pushXmlText(parts, "personality", context.persona.personality);
-    if (fields.has("backstory")) pushXmlText(parts, "backstory", context.persona.backstory);
-    if (fields.has("appearance")) pushXmlText(parts, "appearance", context.persona.appearance);
-    if (fields.has("scenario")) pushXmlText(parts, "scenario", context.persona.scenario);
-    if (
-      fields.has("personaStats") &&
-      context.persona.personaStats?.enabled &&
-      context.persona.personaStats.bars.length > 0
-    ) {
-      parts.push(`<persona_stats>`);
-      for (const bar of context.persona.personaStats.bars) {
-        parts.push(
-          `<stat name="${escapeXml(bar.name)}" value="${bar.value}" max="${bar.max}" color="${escapeXml(bar.color)}" />`,
-        );
-      }
-      parts.push(`</persona_stats>`);
-    }
-    if (fields.has("rpgStats") && context.persona.rpgStats?.enabled) {
-      const rpg = context.persona.rpgStats;
-      parts.push(`<rpg_stats>`);
-      parts.push(`<hp value="${rpg.hp.value}" max="${rpg.hp.max}" />`);
-      if (rpg.attributes.length > 0) {
-        parts.push(`<attributes>`);
-        for (const attr of rpg.attributes) {
-          parts.push(`<attribute name="${escapeXml(attr.name)}" value="${attr.value}" />`);
-        }
-        parts.push(`</attributes>`);
-      }
-      parts.push(`</rpg_stats>`);
-    }
-    parts.push(`</user_persona>`);
-  }
-
-  parts.push(`</lore>`);
-  return parts.join("\n");
-}
-
-function buildAvailableSpritesBlock(context: AgentContext): string {
-  if (!context.memory._availableSprites) return "";
-
-  const sprites = context.memory._availableSprites as Array<{
-    characterId: string;
-    characterName: string;
-    expressions: string[];
-    expressionChoices?: string[];
-  }>;
-  const personaId = typeof context.memory._personaId === "string" ? context.memory._personaId : "";
-  const parts: string[] = [`<available_sprites>`];
-  for (const char of sprites) {
-    const choices = char.expressionChoices?.length ? char.expressionChoices : char.expressions;
-    const label = char.characterId === personaId ? " [active user persona]" : "";
-    parts.push(`${char.characterName} (${char.characterId})${label}: ${choices.join(", ")}`);
-  }
-  parts.push(`</available_sprites>`);
-  return parts.join("\n");
-}
-
-/**
- * Build agent-specific context blocks (sprites, backgrounds, source material, etc.)
- * that go into the system message after lore.
- */
-function buildAgentExtras(context: AgentContext, agentTypes: string[] = []): string {
-  const parts: string[] = [];
-
-  if (context.gameState) {
-    parts.push(`<current_game_state>`);
-    parts.push(
-      JSON.stringify(compactQuestTrackerStateForAgentContext(context.gameState, agentTypes), stripAvatarPathsReplacer),
-    );
-    parts.push(`</current_game_state>`);
-  }
-
-  if (agentTypes.includes("expression")) {
-    const availableSpritesBlock = buildAvailableSpritesBlock(context);
-    if (availableSpritesBlock) parts.push(availableSpritesBlock);
-  }
-
-  if (agentTypes.includes("background") && context.memory._backgroundGenerationEnabled === true) {
-    parts.push(`<background_generation enabled="true">`);
-    parts.push(
-      `No current background is set. Request one generated reusable location background when the scene has a concrete setting.`,
-    );
-    parts.push(`</background_generation>`);
-  }
-
-  if (agentTypes.includes(ILLUSTRATOR_AGENT_TYPE) && context.memory._illustratorManualRequest === true) {
-    parts.push(`<manual_illustration_request>`);
-    parts.push(
-      `This is a manual paintbrush request for the selected message. Manual paintbrush requests override the normal key narrative moment gate: the user explicitly asked to illustrate this assistant_response. Do not return shouldGenerate false merely because the selected message is ordinary, comedic, subtle, conversational, messy, or not a major reveal. Return shouldGenerate true and write a concrete image prompt for any drawable visual content in the selected assistant_response. Return shouldGenerate false only when the selected message contains no drawable visual content at all, such as purely abstract metadata, a blank/empty response, or text that cannot be represented visually.`,
-    );
-    const guidance = xmlText("user_illustration_guidance", context.memory._illustratorGuidance);
-    if (guidance) {
-      parts.push(
-        "Treat the following as private user art direction for what or how to depict from the selected scene. It does not describe a new event and does not replace established scene facts.",
-      );
-      parts.push(guidance);
-    }
-    parts.push(`</manual_illustration_request>`);
-  }
-
-  if (agentTypes.includes(ILLUSTRATOR_AGENT_TYPE)) {
-    const references = illustratorReferenceEntries(context);
-    if (references.length > 0) {
-      parts.push(`<visual_references>`);
-      parts.push(
-        `Avatar and sprite reference images will be passed directly to the image generator after you return the prompt. Use the character/profile text for prompt wording, and write the prompt to preserve visible identity details for these reference subjects:`,
-      );
-      for (let index = 0; index < references.length; index += 1) {
-        const reference = references[index]!;
-        parts.push(`${index + 1}. ${reference.name} (${reference.ownerType})`);
-      }
-      parts.push(`</visual_references>`);
-    }
-  }
-
-  if (agentTypes.includes("music-dj") && context.memory._musicDjConstraints) {
-    parts.push(`<music_dj_constraints>`);
-    parts.push(JSON.stringify(context.memory._musicDjConstraints));
-    parts.push(`</music_dj_constraints>`);
-  }
-
-  if (agentTypes.includes("lorebook-keeper") && context.memory._existingLorebookEntries) {
-    const rawEntries = context.memory._existingLorebookEntries as Array<
-      string | { id?: string; name?: string; content?: string; keys?: string[]; locked?: boolean }
-    >;
-    const entries = rawEntries
-      .map((entry) => {
-        if (typeof entry === "string") return entry;
-        if (!entry || typeof entry !== "object") return null;
-
-        const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : "Unnamed";
-        const id = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : "";
-        const content = typeof entry.content === "string" ? entry.content.trim() : "";
-        const keys = Array.isArray(entry.keys) ? entry.keys.filter((key) => typeof key === "string") : [];
-        const attrs = [
-          id ? `id="${escapeXml(id)}"` : "",
-          `name="${escapeXml(name)}"`,
-          keys.length > 0 ? `keys="${escapeXml(keys.join(", "))}"` : "",
-          entry.locked === true ? `locked="true"` : "",
-        ].filter(Boolean);
-        return [`<entry ${attrs.join(" ")}>`, `<content>${escapeXml(content)}</content>`, `</entry>`].join("\n");
-      })
-      .filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
-
-    if (entries.length > 0) {
-      parts.push(`<existing_entries>`);
-      parts.push(entries.join("\n"));
-      parts.push(`</existing_entries>`);
-    }
-  }
-
-  if (context.chatSummary) {
-    parts.push(`<chat_summary>`);
-    parts.push(context.chatSummary);
-    parts.push(`</chat_summary>`);
-  }
-
-  if (context.memory._sourceMaterial) {
-    parts.push(`<source_material>`);
-    parts.push(context.memory._sourceMaterial as string);
-    parts.push(`</source_material>`);
-  }
-
-  if (context.memory._routerCatalog) {
-    parts.push(`<entry_catalog>`);
-    parts.push(context.memory._routerCatalog as string);
-    parts.push(`</entry_catalog>`);
-  }
-
-  if (context.memory._chunkInfo) {
-    const info = context.memory._chunkInfo as { current: number; total: number };
-    parts.push(
-      `<chunk_info>Chunk ${info.current} of ${info.total} — extract relevant information from this chunk.</chunk_info>`,
-    );
-  }
-
-  if (context.memory._previousExtractions) {
-    const extractions = context.memory._previousExtractions as string[];
-    parts.push(`<previous_extractions>`);
-    parts.push(
-      `The following relevant excerpts were extracted from prior chunks of the same source material. Consolidate them into a single, coherent summary along with any new relevant information from the current chunk.`,
-    );
-    for (let i = 0; i < extractions.length; i++) {
-      parts.push(`\n--- Chunk ${i + 1} ---`);
-      parts.push(extractions[i]!);
-    }
-    parts.push(`</previous_extractions>`);
-  }
-
-  if (context.memory._connectedDevices) {
-    const devices = context.memory._connectedDevices as Array<{ name: string; index: number; capabilities: string[] }>;
-    parts.push(`<connected_devices>`);
-    for (const d of devices) {
-      parts.push(`- ${d.name} (index ${d.index}): ${d.capabilities.join(", ")}`);
-    }
-    parts.push(`</connected_devices>`);
-  }
-
-  if (context.memory._lastCyoaChoices) {
-    const lastChoices = context.memory._lastCyoaChoices as Array<{ label: string; text: string }>;
-    parts.push(`<previous_cyoa_choices>`);
-    parts.push(
-      `These are the choices you generated last time. Do NOT repeat them — provide fresh, meaningfully different options.`,
-    );
-    for (const c of lastChoices) {
-      parts.push(`- ${c.label}: ${c.text}`);
-    }
-    parts.push(`</previous_cyoa_choices>`);
-  }
-
-  return parts.join("\n");
-}
-
-/** Map agent type → its primary result type. */
-const AGENT_RESULT_TYPE_MAP: Record<string, AgentResultType> = {
-  "world-state": "game_state_update",
-  continuity: "continuity_check",
-  expression: "sprite_change",
-  "echo-chamber": "echo_message",
-  quest: "quest_update",
-  illustrator: "image_prompt",
-  "lorebook-keeper": "lorebook_update",
-  "card-evolution-auditor": "character_card_update",
-  "prompt-reviewer": "prompt_review",
-  combat: "game_state_update",
-  background: "background_change",
-  "character-tracker": "character_tracker_update",
-  "persona-stats": "persona_stats_update",
-  "custom-tracker": "custom_tracker_update",
-  "chat-summary": "chat_summary",
-  "music-dj": "music_control",
-  editor: "text_rewrite",
-  "knowledge-retrieval": "context_injection",
-  cyoa: "cyoa_choices",
-};
-
-const AGENT_RESULT_TYPES = new Set<AgentResultType>([
+const INDIVIDUAL_ONLY_AGENTS = new Set<string>([
+  "expression",
+  "echo-chamber",
+  "illustrator",
+  "quest",
+  "lorebook-keeper",
+]);
+
+const VALID_AGENT_RESULT_TYPES = new Set<AgentResultType>([
   "game_state_update",
   "text_rewrite",
   "sprite_change",
@@ -1933,41 +65,43 @@ const AGENT_RESULT_TYPES = new Set<AgentResultType>([
   "persona_stats_update",
   "custom_tracker_update",
   "chat_summary",
+  "music_control",
   "cyoa_choices",
   "secret_plot",
 ]);
 
-const TEXT_RESULT_TYPES = new Set<AgentResultType>(["context_injection", "director_event"]);
+const AGENT_RESULT_TYPE_MAP: Record<string, AgentResultType> = {
+  "world-state": "game_state_update",
+  continuity: "continuity_check",
+  expression: "sprite_change",
+  "echo-chamber": "echo_message",
+  quest: "quest_update",
+  illustrator: "image_prompt",
+  "lorebook-keeper": "lorebook_update",
+  "card-evolution-auditor": "character_card_update",
+  "prompt-reviewer": "prompt_review",
+  combat: "game_state_update",
+  background: "background_change",
+  "character-tracker": "character_tracker_update",
+  "persona-stats": "persona_stats_update",
+  "custom-tracker": "custom_tracker_update",
+  html: "context_injection",
+  "chat-summary": "chat_summary",
+  "music-dj": "music_control",
+  editor: "text_rewrite",
+  "knowledge-retrieval": "context_injection",
+  "knowledge-router": "context_injection",
+  "schedule-planner": "context_injection",
+  "response-orchestrator": "context_injection",
+  "autonomous-messenger": "context_injection",
+  cyoa: "cyoa_choices",
+  director: "director_event",
+  "prose-guardian": "context_injection",
+  "narrative-craft": "context_injection",
+  "secret-plot-driver": "secret_plot",
+};
 
-function resolveAgentResultType(config: Pick<AgentExecConfig, "type" | "settings">): AgentResultType {
-  const configured = config.settings?.resultType;
-  if (typeof configured === "string" && AGENT_RESULT_TYPES.has(configured as AgentResultType)) {
-    return configured as AgentResultType;
-  }
-  return AGENT_RESULT_TYPE_MAP[config.type] ?? "context_injection";
-}
-
-function agentResponseIsJson(config: Pick<AgentExecConfig, "type" | "settings">): boolean {
-  const resultType = resolveAgentResultType(config);
-  return JSON_AGENTS.has(config.type) || !TEXT_RESULT_TYPES.has(resultType);
-}
-
-/**
- * Whether a built-in agent type's primary output is plain text rather than
- * structured JSON. Used to suppress
- * inputs/outputs that text agents may pattern-mimic into their response.
- *
- * Returns false for unknown types (custom agents, "__batch__"): the safe
- * default keeps full context; tracker-leak sanitization runs on the output side.
- */
-function isTextOutputAgentType(agentType: string): boolean {
-  const resultType = AGENT_RESULT_TYPE_MAP[agentType];
-  if (!resultType) return false;
-  return TEXT_RESULT_TYPES.has(resultType);
-}
-
-/** Agents that return structured JSON. */
-const JSON_AGENTS = new Set([
+const JSON_AGENTS = new Set<string>([
   "world-state",
   "continuity",
   "expression",
@@ -1983,214 +117,1648 @@ const JSON_AGENTS = new Set([
   "persona-stats",
   "custom-tracker",
   "chat-summary",
+  "music-dj",
   "editor",
   "cyoa",
 ]);
 
-/**
- * Strip leaked synthetic tags from a text agent's response.
- *
- * Background: when a text agent is shown chat
- * history that ends in `<committed_tracker_state>{...}</committed_tracker_state>`,
- * smaller models will continue the pattern and emit roleplay + tracker JSON
- * before/around their intended directive. That leaked content gets injected
- * into the main prompt as a system block, then converted to a user message
- * by `prepareProviderMessages`, causing the main AI to respond to the leak.
- */
-function sanitizeTextAgentResponse(text: string): string {
+const MAX_TOOL_ROUNDS = 5;
+const MAX_TOOL_LOG_CHARS = 400;
+const SENSITIVE_KEY_PATTERN = /token|secret|password|api[_-]?key|authorization|cookie|credential/i;
+
+const ILLUSTRATOR_GENERATE_KEYS = [
+  "shouldGenerate",
+  "should_generate",
+  "generateImage",
+  "generate_image",
+  "createImage",
+  "create_image",
+  "generate",
+] as const;
+
+const ILLUSTRATOR_PROMPT_KEYS = [
+  "prompt",
+  "imagePrompt",
+  "image_prompt",
+  "positivePrompt",
+  "positive_prompt",
+  "promptText",
+  "prompt_text",
+] as const;
+
+interface AvailableSpriteEntry {
+  characterId: string;
+  characterName: string;
+  expressions: string[];
+  expressionChoices?: string[];
+}
+
+interface ReferenceImageEntry {
+  name?: string;
+  ownerType?: string;
+}
+
+interface ExistingLorebookEntry {
+  id?: string;
+  name?: string;
+  content?: string;
+  keys?: string[];
+  locked?: boolean;
+}
+
+interface ParseOutcome {
+  ok: boolean;
+  data: unknown;
+  error: string | null;
+}
+
+export function shouldRunAgentIndividually(config: Pick<AgentExecConfig, "type">): boolean {
+  return INDIVIDUAL_ONLY_AGENTS.has(config.type);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripHtmlTags(text: string): string {
   return text
-    .replace(/<committed_tracker_state>[\s\S]*?<\/committed_tracker_state>/gi, "")
-    .replace(/<assistant_response>[\s\S]*?<\/assistant_response>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<[^>]+>/g, "")
     .trim();
 }
 
-/**
- * Parse the raw LLM response into a typed result.
- */
-function parseAgentResponse(
-  config: Pick<AgentExecConfig, "type" | "settings">,
-  responseText: string,
-): {
-  type: AgentResultType;
-  data: unknown;
-  error: string | null;
-} {
-  const resultType = resolveAgentResultType(config);
+function stripLeakedAgentTags(text: string): string {
+  return text
+    .replace(/<committed_tracker_state>[\s\S]*?<\/committed_tracker_state>/gi, "")
+    .replace(/<\/?committed_tracker_state>/gi, "")
+    .replace(/<\/?assistant_response>/gi, "")
+    .trim();
+}
 
-  if (agentResponseIsJson(config)) {
-    try {
-      const jsonStr = extractJson(responseText);
-      const data = JSON.parse(jsonStr);
-      return { type: resultType, data, error: null };
-    } catch (error) {
-      const fallback = coerceMalformedJsonAgentResponse(config.type, responseText);
-      if (fallback !== null) {
-        return { type: resultType, data: fallback, error: null };
+function normalizeContextSize(value: unknown): number {
+  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_AGENT_CONTEXT_SIZE;
+  return Math.max(1, Math.min(200, Math.trunc(parsed)));
+}
+
+function normalizeMaxTokens(value: unknown): number {
+  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_AGENT_MAX_TOKENS;
+  return Math.max(MIN_AGENT_MAX_TOKENS, Math.min(MAX_AGENT_MAX_TOKENS, Math.trunc(parsed)));
+}
+
+function applyProviderMaxTokensOverride(maxTokens: number, provider: BaseLLMProvider): number {
+  const override = provider.maxTokensOverrideValue;
+  if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+    return Math.min(maxTokens, Math.trunc(override));
+  }
+  return maxTokens;
+}
+
+function normalizeTemperature(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  return undefined;
+}
+
+function normalizeReasoningEffort(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim().length > 0) {
+    return value.trim();
+  }
+  return undefined;
+}
+
+function resolveAgentResultType(config: Pick<AgentExecConfig, "type" | "settings">): AgentResultType {
+  const configured = config.settings?.resultType;
+  if (typeof configured === "string" && VALID_AGENT_RESULT_TYPES.has(configured as AgentResultType)) {
+    return configured as AgentResultType;
+  }
+  return AGENT_RESULT_TYPE_MAP[config.type] ?? "context_injection";
+}
+
+function isTextOnlyAgent(config: Pick<AgentExecConfig, "type" | "settings">, resultType: AgentResultType): boolean {
+  return (resultType === "context_injection" || resultType === "director_event") && !JSON_AGENTS.has(config.type);
+}
+
+function resolvePromptTemplate(config: Pick<AgentExecConfig, "type" | "promptTemplate">): string {
+  const configured = typeof config.promptTemplate === "string" ? config.promptTemplate.trim() : "";
+  if (configured) return configured;
+  return getDefaultAgentPrompt(config.type).trim();
+}
+
+function compactQuestTrackerStateForAgentContext(gameState: TrackerState, agentTypes: readonly string[]): TrackerState {
+  if (!agentTypes.includes("quest") || !gameState.playerStats) {
+    return gameState;
+  }
+  return {
+    ...gameState,
+    playerStats: {
+      ...gameState.playerStats,
+      activeQuests: compactQuestProgressForContext(gameState.playerStats.activeQuests),
+    },
+  };
+}
+
+function formatAvailableSpritesBlock(context: AgentContext): string {
+  const rawSprites = context.memory._availableSprites;
+  if (!Array.isArray(rawSprites) || rawSprites.length === 0) return "";
+  const personaId = typeof context.memory._personaId === "string" ? context.memory._personaId.trim() : "";
+  const lines: string[] = [];
+
+  for (const item of rawSprites as AvailableSpriteEntry[]) {
+    if (!item || typeof item !== "object") continue;
+    const characterId = typeof item.characterId === "string" ? item.characterId.trim() : "";
+    const characterName = typeof item.characterName === "string" ? item.characterName.trim() : "";
+    if (!characterId || !characterName) continue;
+    const choices =
+      Array.isArray(item.expressionChoices) && item.expressionChoices.length > 0
+        ? item.expressionChoices
+        : Array.isArray(item.expressions)
+          ? item.expressions
+          : [];
+    const cleaned = choices.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+    if (cleaned.length === 0) continue;
+    const personaMarker = personaId && characterId === personaId ? " [active user persona]" : "";
+    lines.push(`${characterName} (${characterId})${personaMarker}: ${cleaned.join(", ")}`);
+  }
+
+  if (lines.length === 0) return "";
+  return `<available_sprites>\n${lines.join("\n")}\n</available_sprites>`;
+}
+
+function formatMusicDjConstraintsBlock(context: AgentContext): string {
+  const constraints = context.memory._musicDjConstraints;
+  if (constraints === undefined || constraints === null) return "";
+  const serialized = typeof constraints === "string" ? constraints.trim() : JSON.stringify(constraints);
+  if (!serialized) return "";
+  return `<music_dj_constraints>\n${serialized}\n</music_dj_constraints>`;
+}
+
+function buildLoreXml(context: AgentContext, agentTypes: readonly string[]): string {
+  const allowedFields = loreFieldsForAgentTypes(agentTypes);
+  if (allowedFields.size === 0) return "";
+
+  const sections: string[] = [];
+  const characterFieldSpecs: ReadonlyArray<
+    readonly [AgentLoreField, keyof AgentContext["characters"][number], string]
+  > = [
+    ["description", "description", "description"],
+    ["personality", "personality", "personality"],
+    ["scenario", "scenario", "scenario"],
+    ["firstMes", "firstMes", "first_mes"],
+    ["mesExample", "mesExample", "mes_example"],
+    ["creatorNotes", "creatorNotes", "creator_notes"],
+    ["systemPrompt", "systemPrompt", "system_prompt"],
+    ["postHistoryInstructions", "postHistoryInstructions", "post_history_instructions"],
+    ["backstory", "backstory", "backstory"],
+    ["appearance", "appearance", "appearance"],
+  ];
+
+  if (Array.isArray(context.characters) && context.characters.length > 0) {
+    const characterBlocks: string[] = [];
+    for (const character of context.characters) {
+      const fields: string[] = [];
+      for (const [loreField, prop, tag] of characterFieldSpecs) {
+        if (!allowedFields.has(loreField)) continue;
+        const value = character[prop];
+        if (typeof value === "string" && value.trim().length > 0) {
+          fields.push(`<${tag}>${value}</${tag}>`);
+        }
       }
-      return { type: resultType, data: null, error: extractErrorMessage(error, "Invalid JSON response") };
+      const idAttr = escapeXml(character.id);
+      const nameAttr = escapeXml(character.name);
+      if (fields.length > 0) {
+        characterBlocks.push(`<character id="${idAttr}" name="${nameAttr}">\n${fields.join("\n")}\n</character>`);
+      } else {
+        characterBlocks.push(`<character id="${idAttr}" name="${nameAttr}" />`);
+      }
+    }
+    if (characterBlocks.length > 0) {
+      sections.push(`<characters>\n${characterBlocks.join("\n")}\n</characters>`);
     }
   }
 
-  // Sanitize text output before injection so leaked tracker/roleplay content
-  // cannot reach the main prompt.
-  return { type: resultType, data: { text: sanitizeTextAgentResponse(responseText) }, error: null };
+  if (context.persona) {
+    const persona = context.persona;
+    const personaFields: string[] = [];
+    const personaFieldSpecs: ReadonlyArray<
+      readonly [AgentLoreField, "description" | "personality" | "backstory" | "appearance" | "scenario", string]
+    > = [
+      ["description", "description", "description"],
+      ["personality", "personality", "personality"],
+      ["backstory", "backstory", "backstory"],
+      ["appearance", "appearance", "appearance"],
+      ["scenario", "scenario", "scenario"],
+    ];
+    for (const [loreField, prop, tag] of personaFieldSpecs) {
+      if (!allowedFields.has(loreField)) continue;
+      const value = persona[prop];
+      if (typeof value === "string" && value.trim().length > 0) {
+        personaFields.push(`<${tag}>${value}</${tag}>`);
+      }
+    }
+
+    if (allowedFields.has("personaStats") && persona.personaStats?.enabled && persona.personaStats.bars.length > 0) {
+      const barSummary = persona.personaStats.bars
+        .map((bar) => `${bar.name} (${bar.value}/${bar.max}, color: ${bar.color})`)
+        .join("; ");
+      personaFields.push(`<persona_stats>Configured persona stat bars: ${barSummary}</persona_stats>`);
+    }
+
+    if (allowedFields.has("rpgStats") && persona.rpgStats?.enabled) {
+      const attrSummary = persona.rpgStats.attributes.map((attr) => `${attr.name}: ${attr.value}`).join(", ");
+      const hpSummary = `HP: ${persona.rpgStats.hp.value}/${persona.rpgStats.hp.max}`;
+      personaFields.push(`<rpg_stats>${hpSummary}${attrSummary ? `; Attributes: ${attrSummary}` : ""}</rpg_stats>`);
+    }
+
+    const personaNameAttr = escapeXml(persona.name);
+    if (personaFields.length > 0) {
+      sections.push(`<user_persona name="${personaNameAttr}">\n${personaFields.join("\n")}\n</user_persona>`);
+    } else if (persona.name.trim()) {
+      sections.push(`<user_persona name="${personaNameAttr}" />`);
+    }
+  }
+
+  if (Array.isArray(context.activatedLorebookEntries) && context.activatedLorebookEntries.length > 0) {
+    const entryBlocks = context.activatedLorebookEntries
+      .filter((entry) => entry && typeof entry.content === "string" && entry.content.trim().length > 0)
+      .map(
+        (entry) =>
+          `<entry id="${escapeXml(entry.id)}" name="${escapeXml(entry.name)}"${entry.tag ? ` tag="${escapeXml(entry.tag)}"` : ""}>${entry.content.trim()}</entry>`,
+      );
+    if (entryBlocks.length > 0) {
+      sections.push(`<lorebook_entries>\n${entryBlocks.join("\n")}\n</lorebook_entries>`);
+    }
+  }
+
+  if (sections.length === 0) return "";
+  return `<lore>${sections.join("\n")}</lore>`;
 }
 
-function coerceMalformedJsonAgentResponse(agentType: string, responseText: string): unknown | null {
-  if (agentType === "world-state") return worldStatePatchFromAgentData(responseText);
-  if (agentType !== "echo-chamber") return null;
-  const lines = responseText
-    .replace(/```[\s\S]*?```/g, "")
-    .split(/\n+/)
-    .map((line) => line.replace(/^[-*•\d.)\s]+/, "").trim())
-    .filter(Boolean)
-    .slice(0, 10);
-  const reactions = lines
-    .map((line, index) => {
-      const [maybeName, ...rest] = line.split(":");
-      const reaction = rest.length > 0 ? rest.join(":").trim() : line;
-      const characterName = rest.length > 0 && maybeName.trim().length <= 40 ? maybeName.trim() : `viewer_${index + 1}`;
-      return reaction ? { characterName, reaction } : null;
+function buildAgentExtras(context: AgentContext, agentTypes: readonly string[]): string {
+  const parts: string[] = [];
+  const memory = context.memory ?? {};
+
+  if (context.gameState && !agentTypes.every((type) => type === "knowledge-retrieval")) {
+    const compacted = compactQuestTrackerStateForAgentContext(context.gameState, agentTypes);
+    const serialized = JSON.stringify(compacted, stripAvatarPathsReplacer);
+    if (serialized) {
+      parts.push(`<current_game_state>\n${serialized}\n</current_game_state>`);
+    }
+  }
+
+  if (agentTypes.includes("expression")) {
+    const spritesBlock = formatAvailableSpritesBlock(context);
+    if (spritesBlock) parts.push(spritesBlock);
+  }
+
+  if (agentTypes.includes("background") && memory._backgroundGenerationEnabled === true) {
+    parts.push(
+      '<background_generation enabled="true">\nAutomatic background generation is enabled and no background is currently set. Always return "chosen": null and provide a scenery-only "generate" prompt when appropriate.\n</background_generation>',
+    );
+  }
+
+  if (agentTypes.includes("illustrator")) {
+    if (memory._illustratorManualRequest === true) {
+      parts.push(
+        "<manual_illustration_request>\nThis is a manual paintbrush request from the user for this message. Return shouldGenerate true and a concrete visual prompt depicting this scene.\n</manual_illustration_request>",
+      );
+      const rawGuidance =
+        typeof memory._illustratorGuidance === "string"
+          ? memory._illustratorGuidance
+          : typeof memory._userIllustrationGuidance === "string"
+            ? memory._userIllustrationGuidance
+            : "";
+      const trimmedGuidance = rawGuidance.trim();
+      if (trimmedGuidance) {
+        parts.push(`<user_illustration_guidance>${escapeXml(trimmedGuidance)}</user_illustration_guidance>`);
+      }
+    }
+
+    const rawRefs = memory._illustratorReferenceImages;
+    if (Array.isArray(rawRefs) && rawRefs.length > 0) {
+      const refLines: string[] = [];
+      for (const ref of rawRefs as ReferenceImageEntry[]) {
+        if (!ref || typeof ref !== "object") continue;
+        const name = typeof ref.name === "string" ? ref.name.trim() : "";
+        if (!name) continue;
+        const ownerType = typeof ref.ownerType === "string" && ref.ownerType.trim() ? ref.ownerType.trim() : "subject";
+        refLines.push(`- ${name} (${ownerType})`);
+      }
+      if (refLines.length > 0) {
+        parts.push(
+          `<visual_references>\nReference images for the following subjects are passed directly to the image generator; describe their current-scene pose, expression, outfit, and environment clearly:\n${refLines.join("\n")}\n</visual_references>`,
+        );
+      }
+    }
+  }
+
+  if (agentTypes.includes("music-dj")) {
+    const musicBlock = formatMusicDjConstraintsBlock(context);
+    if (musicBlock) parts.push(musicBlock);
+  }
+
+  if (agentTypes.includes("lorebook-keeper")) {
+    const rawEntries = memory._existingLorebookEntries ?? memory._existingEntries;
+    if (typeof rawEntries === "string" && rawEntries.trim()) {
+      parts.push(`<existing_entries>\n${rawEntries.trim()}\n</existing_entries>`);
+    } else if (Array.isArray(rawEntries) && rawEntries.length > 0) {
+      const entryLines: string[] = [];
+      for (const entry of rawEntries as ExistingLorebookEntry[]) {
+        if (!entry || typeof entry !== "object") continue;
+        const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : "Unnamed";
+        const idPart = typeof entry.id === "string" && entry.id.trim() ? `[${entry.id.trim()}] ` : "";
+        const lockedPart = entry.locked ? " [LOCKED]" : "";
+        const keysPart = Array.isArray(entry.keys) && entry.keys.length > 0 ? ` (keys: ${entry.keys.join(", ")})` : "";
+        const contentPart =
+          typeof entry.content === "string" && entry.content.trim() ? `: ${entry.content.trim()}` : "";
+        entryLines.push(`- ${idPart}${name}${lockedPart}${keysPart}${contentPart}`);
+      }
+      if (entryLines.length > 0) {
+        parts.push(`<existing_entries>\n${entryLines.join("\n")}\n</existing_entries>`);
+      }
+    }
+  }
+
+  if (typeof context.chatSummary === "string" && context.chatSummary.trim().length > 0) {
+    parts.push(`<chat_summary>\n${context.chatSummary.trim()}\n</chat_summary>`);
+  }
+
+  if (typeof memory._sourceMaterial === "string" && memory._sourceMaterial.trim().length > 0) {
+    parts.push(`<source_material>\n${memory._sourceMaterial.trim()}\n</source_material>`);
+  }
+
+  if (typeof memory._routerCatalog === "string" && memory._routerCatalog.trim().length > 0) {
+    parts.push(`<entry_catalog>\n${memory._routerCatalog.trim()}\n</entry_catalog>`);
+  }
+
+  if (isPlainRecord(memory._chunkInfo)) {
+    const current = Number(memory._chunkInfo.current);
+    const total = Number(memory._chunkInfo.total);
+    if (Number.isFinite(current) && Number.isFinite(total) && current >= 1 && total >= 1) {
+      const suffix =
+        current === total
+          ? " (final chunk: consolidate all relevant extracted facts from this chunk and <previous_extractions>)"
+          : "";
+      parts.push(`<chunk_info>Chunk ${current} of ${total}${suffix}</chunk_info>`);
+    }
+  }
+
+  const prevExtractions = memory._previousExtractions;
+  if (typeof prevExtractions === "string" && prevExtractions.trim().length > 0) {
+    parts.push(`<previous_extractions>\n${prevExtractions.trim()}\n</previous_extractions>`);
+  } else if (Array.isArray(prevExtractions)) {
+    const cleaned = prevExtractions
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => item.trim());
+    if (cleaned.length > 0) {
+      parts.push(`<previous_extractions>\n${cleaned.join("\n\n")}\n</previous_extractions>`);
+    }
+  }
+
+  const connectedDevices = memory._connectedDevices;
+  if (connectedDevices !== undefined && connectedDevices !== null) {
+    const serialized =
+      typeof connectedDevices === "string" ? connectedDevices.trim() : JSON.stringify(connectedDevices);
+    if (serialized && serialized !== "[]" && serialized !== "{}") {
+      parts.push(`<connected_devices>\n${serialized}\n</connected_devices>`);
+    }
+  }
+
+  const prevCyoa = memory._previousCyoaChoices;
+  if (prevCyoa !== undefined && prevCyoa !== null) {
+    const serialized = typeof prevCyoa === "string" ? prevCyoa.trim() : JSON.stringify(prevCyoa);
+    if (serialized && serialized !== "[]" && serialized !== "{}") {
+      parts.push(`<previous_cyoa_choices>\n${serialized}\n</previous_cyoa_choices>`);
+    }
+  }
+
+  return parts.join("\n\n");
+}
+
+function appendOrMergeMessage(messages: ChatMessage[], role: "user" | "assistant", content: string): void {
+  const trimmed = content.trim();
+  if (!trimmed) return;
+  const last = messages[messages.length - 1];
+  if (last && last.role === role) {
+    last.content = `${last.content}\n\n${trimmed}`;
+  } else {
+    messages.push({ role, content: trimmed });
+  }
+}
+
+function buildExpressionMessages(config: AgentExecConfig, template: string, context: AgentContext): ChatMessage[] {
+  const systemParts: string[] = [
+    "<role>\nYou are a background roleplay expression engine. Return exactly one expression for every owner in <available_sprites>.\n</role>",
+    `<agents>\n${template}\n</agents>`,
+  ];
+  const spritesBlock = formatAvailableSpritesBlock(context);
+  if (spritesBlock) {
+    systemParts.push(spritesBlock);
+  }
+
+  const recentMessages = context.recentMessages ?? [];
+  let assistantText = "";
+  let priorMessages = recentMessages;
+
+  if (typeof context.mainResponse === "string" && context.mainResponse.trim().length > 0) {
+    assistantText = stripHtmlTags(context.mainResponse).slice(0, 6000);
+  } else {
+    for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+      if (recentMessages[i]?.role === "assistant") {
+        assistantText = stripHtmlTags(recentMessages[i]!.content).slice(0, 6000);
+        priorMessages = recentMessages.slice(0, i);
+        break;
+      }
+    }
+  }
+
+  let latestUserMessage = "";
+  for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+    if (recentMessages[i]?.role === "user") {
+      latestUserMessage = stripHtmlTags(recentMessages[i]!.content).slice(0, 1200);
+      break;
+    }
+  }
+
+  const recentContextLines = priorMessages
+    .slice(-2)
+    .map((msg) => {
+      const cleaned = stripHtmlTags(msg.content).slice(0, 1200);
+      return cleaned ? `${msg.role}: ${cleaned}` : "";
     })
-    .filter((entry): entry is { characterName: string; reaction: string } => entry !== null);
+    .filter(Boolean);
+
+  const userParts: string[] = [];
+  if (recentContextLines.length > 0) {
+    userParts.push(`<recent_context>\n${recentContextLines.join("\n")}\n</recent_context>`);
+  }
+  if (latestUserMessage) {
+    userParts.push(`<latest_user_message>\n${latestUserMessage}\n</latest_user_message>`);
+  }
+  if (assistantText) {
+    userParts.push(`<assistant_response>\n${assistantText}\n</assistant_response>`);
+  }
+  userParts.push("Now return the requested format(s).");
+
+  // Keep config referenced consistently even when expression uses fixed compact windowing.
+  void config;
+
+  return [
+    { role: "system", content: systemParts.join("\n\n") },
+    { role: "user", content: userParts.join("\n\n") },
+  ];
+}
+
+function buildEchoChamberMessages(config: AgentExecConfig, template: string, context: AgentContext): ChatMessage[] {
+  const systemContent = [
+    "<role>\nYou are a background roleplay echo-chamber reaction generator. Output valid JSON only.\n</role>",
+    `<agents>\n${template}\n</agents>`,
+  ].join("\n\n");
+
+  const configuredContextSize =
+    config.settings.contextSize !== undefined ? normalizeContextSize(config.settings.contextSize) : 6;
+  const limit = Math.min(configuredContextSize, 6);
+  const recentMessages = context.recentMessages ?? [];
+
+  let currentResponse = "";
+  let contextPool = recentMessages;
+  if (typeof context.mainResponse === "string" && context.mainResponse.trim().length > 0) {
+    currentResponse = stripHtmlTags(context.mainResponse).slice(0, 6000);
+  } else {
+    for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+      if (recentMessages[i]?.role === "assistant") {
+        currentResponse = stripHtmlTags(recentMessages[i]!.content).slice(0, 6000);
+        contextPool = recentMessages.slice(0, i);
+        break;
+      }
+    }
+  }
+
+  const recentLines = contextPool
+    .slice(-limit)
+    .map((msg) => {
+      const cleaned = stripHtmlTags(msg.content).slice(0, 1200);
+      return cleaned ? `${msg.role}: ${cleaned}` : "";
+    })
+    .filter(Boolean);
+
+  let speaker = "Assistant";
+  if (context.mainResponseCharacterId) {
+    const matched = context.characters.find((character) => character.id === context.mainResponseCharacterId);
+    if (matched?.name.trim()) speaker = matched.name.trim();
+  } else if (context.characters.length === 1 && context.characters[0]!.name.trim()) {
+    speaker = context.characters[0]!.name.trim();
+  }
+
+  const userParts: string[] = [];
+  if (recentLines.length > 0) {
+    userParts.push(`<recent_context_for_continuity>\n${recentLines.join("\n")}\n</recent_context_for_continuity>`);
+  }
+  if (currentResponse) {
+    userParts.push(`<current_response speaker="${escapeXml(speaker)}">\n${currentResponse}\n</current_response>`);
+  }
+  userParts.push("Now return the requested format(s).");
+
+  return [
+    { role: "system", content: systemContent },
+    { role: "user", content: userParts.join("\n\n") },
+  ];
+}
+
+function buildKnowledgeRetrievalMessages(
+  config: AgentExecConfig,
+  template: string,
+  context: AgentContext,
+): ChatMessage[] {
+  const systemParts: string[] = [
+    "<role>\nYou are a focused knowledge retrieval assistant. Extract only facts directly relevant to the current conversation.\n</role>",
+    `<agents>\n${template}\n</agents>`,
+  ];
+  const extras = buildAgentExtras(context, ["knowledge-retrieval"]);
+  if (extras) systemParts.push(extras);
+
+  const contextSize = normalizeContextSize(config.settings.contextSize);
+  const lines = (context.recentMessages ?? [])
+    .slice(-contextSize)
+    .map((msg) => {
+      const cleaned = stripHtmlTags(msg.content).slice(0, 2000);
+      return cleaned ? `${msg.role}: ${cleaned}` : "";
+    })
+    .filter(Boolean);
+
+  const userContent = `<conversation_messages>\n${lines.join("\n")}\n</conversation_messages>`;
+
+  return [
+    { role: "system", content: systemParts.join("\n\n") },
+    { role: "user", content: userContent },
+  ];
+}
+
+function buildAgentMessages(
+  systemContent: string,
+  context: AgentContext,
+  options: {
+    contextSize: number;
+    contextAgentTypes: readonly string[];
+    textOnly: boolean;
+  },
+): ChatMessage[] {
+  const messages: ChatMessage[] = [{ role: "system", content: systemContent }];
+  const sliced = (context.recentMessages ?? []).slice(-options.contextSize);
+
+  const trackerIndices = new Set<number>();
+  if (!options.textOnly) {
+    const assistantStateIndices: number[] = [];
+    for (let i = 0; i < sliced.length; i += 1) {
+      if (sliced[i]?.role === "assistant" && sliced[i]?.gameState) {
+        assistantStateIndices.push(i);
+      }
+    }
+    for (const idx of assistantStateIndices.slice(-3)) {
+      trackerIndices.add(idx);
+    }
+  }
+
+  for (let i = 0; i < sliced.length; i += 1) {
+    const msg = sliced[i]!;
+    const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
+    let body = stripHtmlTags(msg.content).slice(0, 2000);
+    if (trackerIndices.has(i) && msg.gameState) {
+      const compacted = compactQuestTrackerStateForAgentContext(msg.gameState, options.contextAgentTypes);
+      const serialized = JSON.stringify(compacted, stripAvatarPathsReplacer);
+      if (serialized) {
+        const trackerBlock = `<committed_tracker_state>\n${serialized}\n</committed_tracker_state>`;
+        body = body ? `${body}\n\n${trackerBlock}` : trackerBlock;
+      }
+    }
+    appendOrMergeMessage(messages, role, body);
+  }
+
+  const finalParts: string[] = [];
+
+  if (typeof context.mainResponse === "string" && context.mainResponse.trim().length > 0) {
+    const isEditor = options.contextAgentTypes.includes("editor");
+    const responseBody = isEditor ? context.mainResponse.trim() : stripHtmlTags(context.mainResponse);
+    if (responseBody) {
+      finalParts.push(`<assistant_response>\n${responseBody}\n</assistant_response>`);
+    }
+  }
+
+  if (Array.isArray(context.preGenInjections) && context.preGenInjections.length > 0) {
+    const injectionLines = context.preGenInjections
+      .filter((item) => item && typeof item.text === "string" && item.text.trim().length > 0)
+      .map((item) => `[${item.agentName?.trim() || item.agentType}]\n${item.text.trim()}`);
+    if (injectionLines.length > 0) {
+      finalParts.push(`<pre_generation_injections>\n${injectionLines.join("\n\n")}\n</pre_generation_injections>`);
+    }
+  }
+
+  if (Array.isArray(context.parallelResults) && context.parallelResults.length > 0) {
+    const resultLines = context.parallelResults
+      .filter((item) => item && item.success && item.data !== null && item.data !== undefined)
+      .map((item) => `[${item.agentType}]\n${JSON.stringify(item.data, stripAvatarPathsReplacer)}`);
+    if (resultLines.length > 0) {
+      finalParts.push(`<parallel_agent_results>\n${resultLines.join("\n\n")}\n</parallel_agent_results>`);
+    }
+  }
+
+  const extraAgentResults = context.memory?._agentResults;
+  if (extraAgentResults !== undefined && extraAgentResults !== null) {
+    const serialized =
+      typeof extraAgentResults === "string"
+        ? extraAgentResults.trim()
+        : JSON.stringify(extraAgentResults, stripAvatarPathsReplacer);
+    if (serialized && serialized !== "[]" && serialized !== "{}") {
+      finalParts.push(`<agent_results>\n${serialized}\n</agent_results>`);
+    }
+  }
+
+  if (finalParts.length > 0 || options.contextAgentTypes.includes("echo-chamber")) {
+    finalParts.push("Now return the requested format(s).");
+  }
+
+  if (finalParts.length > 0) {
+    appendOrMergeMessage(messages, "user", finalParts.join("\n\n"));
+  } else if (messages.length === 1 || messages[messages.length - 1]?.role !== "user") {
+    appendOrMergeMessage(messages, "user", "Now return the requested format(s).");
+  }
+
+  return messages;
+}
+
+function buildStandardSingleMessages(
+  config: AgentExecConfig,
+  template: string,
+  context: AgentContext,
+  textOnly: boolean,
+): ChatMessage[] {
+  const agentTypes = [config.type];
+  const systemParts: string[] = [
+    `<role>\nYou are a background roleplay analysis agent (${config.name}). Follow the task instructions in <agents> precisely.\n</role>`,
+  ];
+  const loreXml = buildLoreXml(context, agentTypes);
+  if (loreXml) systemParts.push(loreXml);
+  systemParts.push(`<agents>\n${template}\n</agents>`);
+  const extras = buildAgentExtras(context, agentTypes);
+  if (extras) systemParts.push(extras);
+
+  let systemContent = systemParts.join("\n\n");
+  if (config.type === "music-dj" && !systemContent.includes("<music_dj_constraints>")) {
+    const musicBlock = formatMusicDjConstraintsBlock(context);
+    if (musicBlock) {
+      systemContent = `${systemContent}\n\n${musicBlock}`;
+    }
+  }
+
+  return buildAgentMessages(systemContent, context, {
+    contextSize: normalizeContextSize(config.settings.contextSize),
+    contextAgentTypes: agentTypes,
+    textOnly,
+  });
+}
+
+function buildMessagesForAgent(
+  config: AgentExecConfig,
+  template: string,
+  context: AgentContext,
+  textOnly: boolean,
+): ChatMessage[] {
+  if (config.type === "expression") {
+    return buildExpressionMessages(config, template, context);
+  }
+  if (config.type === "echo-chamber") {
+    return buildEchoChamberMessages(config, template, context);
+  }
+  if (config.type === "knowledge-retrieval") {
+    return buildKnowledgeRetrievalMessages(config, template, context);
+  }
+  return buildStandardSingleMessages(config, template, context, textOnly);
+}
+
+function scrubSensitiveString(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:sk|pk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[REDACTED]")
+    .replace(
+      /(["']?(?:token|secret|password|api[_-]?key|authorization|cookie|credential)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}&]+)/gi,
+      "$1[REDACTED]",
+    );
+}
+
+function redactValueDeep(value: unknown, depth = 0): unknown {
+  if (depth > 8) return value;
+  if (typeof value === "string") return scrubSensitiveString(value);
+  if (Array.isArray(value)) return value.map((item) => redactValueDeep(item, depth + 1));
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = SENSITIVE_KEY_PATTERN.test(key) ? "[REDACTED]" : redactValueDeep(entry, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function redactSensitiveForLog(raw: string): string {
+  let processed = raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    processed = JSON.stringify(redactValueDeep(parsed));
+  } catch {
+    processed = scrubSensitiveString(raw);
+  }
+  processed = scrubSensitiveString(processed);
+  if (processed.length > MAX_TOOL_LOG_CHARS) {
+    return `${processed.slice(0, MAX_TOOL_LOG_CHARS)}...`;
+  }
+  return processed;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof Error) {
+    if (error.name === "AbortError") return true;
+    if (/\b(?:aborted|cancelled|canceled)\b/i.test(error.message)) return true;
+  }
+  if (typeof error === "object" && "name" in error && (error as { name?: unknown }).name === "AbortError") {
+    return true;
+  }
+  return false;
+}
+
+function formatErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message || error.name;
+  return String(error);
+}
+
+async function callProviderOnce(
+  provider: BaseLLMProvider,
+  messages: ChatMessage[],
+  baseOptions: ChatCompleteOptions,
+): Promise<{ content: string; toolCalls: LLMToolCall[]; tokensUsed: number; rawResult: ChatCompleteResult }> {
+  let streamed = "";
+  const options: ChatCompleteOptions = {
+    ...baseOptions,
+    ...(baseOptions.stream
+      ? {
+          onToken: (chunk: string) => {
+            streamed += chunk;
+          },
+        }
+      : {}),
+  };
+
+  const result = await provider.chatComplete(messages, options);
+  const content = typeof result.content === "string" && result.content.length > 0 ? result.content : streamed;
+  const toolCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
+  const tokensUsed = typeof result.usage?.totalTokens === "number" ? result.usage.totalTokens : 0;
+
+  return { content, toolCalls, tokensUsed, rawResult: result };
+}
+
+function repairJsonOutsideStrings(input: string): string {
+  let stripped = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (inString) {
+      stripped += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stripped += ch;
+      continue;
+    }
+
+    if (ch === "/" && input[i + 1] === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") {
+        i += 1;
+      }
+      if (i < input.length && input[i] === "\n") {
+        stripped += "\n";
+      }
+      continue;
+    }
+
+    if (ch === "/" && input[i + 1] === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 1;
+      stripped += " ";
+      continue;
+    }
+
+    if (ch === "." && input[i + 1] === "." && input[i + 2] === ".") {
+      i += 2;
+      continue;
+    }
+
+    stripped += ch;
+  }
+
+  let repaired = "";
+  inString = false;
+  escaped = false;
+
+  for (let i = 0; i < stripped.length; i += 1) {
+    const ch = stripped[i]!;
+    if (inString) {
+      repaired += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      repaired += ch;
+      continue;
+    }
+
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < stripped.length && /\s/.test(stripped[j]!)) {
+        j += 1;
+      }
+      const next = stripped[j];
+      if (next === "}" || next === "]" || next === ",") {
+        continue;
+      }
+    }
+
+    repaired += ch;
+  }
+
+  return repaired;
+}
+
+function tryParseJsonCandidate(candidate: string): { ok: true; data: unknown } | { ok: false; error: string } {
+  const trimmed = candidate.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Empty JSON candidate" };
+  }
+  try {
+    return { ok: true, data: JSON.parse(trimmed) };
+  } catch (firstError) {
+    const repaired = repairJsonOutsideStrings(trimmed).trim();
+    if (repaired && repaired !== trimmed) {
+      try {
+        return { ok: true, data: JSON.parse(repaired) };
+      } catch {
+        // Fall through to report the original error.
+      }
+    }
+    return { ok: false, error: formatErrorMessage(firstError) };
+  }
+}
+
+function extractFirstBalancedJson(text: string): string | null {
+  let start = -1;
+  let openChar = "";
+  let closeChar = "";
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      start = i;
+      openChar = ch;
+      closeChar = ch === "{" ? "}" : "]";
+      break;
+    }
+  }
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractAndParseJson(rawText: string): ParseOutcome {
+  const trimmed = rawText.trim();
+  const candidates: string[] = [trimmed];
+
+  const outerFenceMatch = trimmed.match(/^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n([\s\S]*?)\r?\n?```$/);
+  if (outerFenceMatch?.[1]) {
+    candidates.push(outerFenceMatch[1].trim());
+  }
+
+  const innerFenceRegex = /```(?:[a-zA-Z0-9_-]+)?\s*([\s\S]*?)```/g;
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = innerFenceRegex.exec(trimmed)) !== null) {
+    if (fenceMatch[1]?.trim()) {
+      candidates.push(fenceMatch[1].trim());
+    }
+  }
+
+  const balanced = extractFirstBalancedJson(trimmed);
+  if (balanced) {
+    candidates.push(balanced);
+  }
+
+  const objStart = trimmed.indexOf("{");
+  const objEnd = trimmed.lastIndexOf("}");
+  if (objStart !== -1 && objEnd > objStart) {
+    candidates.push(trimmed.slice(objStart, objEnd + 1));
+  }
+
+  const arrStart = trimmed.indexOf("[");
+  const arrEnd = trimmed.lastIndexOf("]");
+  if (arrStart !== -1 && arrEnd > arrStart) {
+    candidates.push(trimmed.slice(arrStart, arrEnd + 1));
+  }
+
+  const seen = new Set<string>();
+  let lastError = "Unable to parse JSON";
+
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const attempt = tryParseJsonCandidate(candidate);
+    if (attempt.ok) {
+      return { ok: true, data: attempt.data, error: null };
+    }
+    lastError = attempt.error;
+  }
+
+  return { ok: false, data: null, error: lastError };
+}
+
+function parseEchoChamberFallback(
+  rawText: string,
+): { reactions: Array<{ characterName: string; reaction: string }> } | null {
+  const lines = rawText
+    .replace(/```(?:[a-zA-Z0-9_-]+)?/g, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const reactions: Array<{ characterName: string; reaction: string }> = [];
+  for (const line of lines) {
+    const cleaned = line.replace(/^(?:[-*•]+|\d+[.)])\s*/, "").trim();
+    const match = cleaned.match(/^\*{0,2}([^:\n*]{1,60})\*{0,2}\s*:\s*(.+)$/);
+    if (!match) continue;
+    const characterName = match[1]!.trim();
+    const reaction = match[2]!.trim();
+    if (characterName && reaction) {
+      reactions.push({ characterName, reaction });
+    }
+  }
+
   return reactions.length > 0 ? { reactions } : null;
 }
 
-/** Extract JSON from a response that may contain markdown fences. */
-function extractJson(text: string): string {
-  const trimmed = text.trim();
-  try {
-    JSON.parse(trimmed);
-    return trimmed;
-  } catch {
-    // Not raw JSON — fall through to fence/substring extraction.
+function parseAgentResponse(
+  config: Pick<AgentExecConfig, "type" | "settings">,
+  resultType: AgentResultType,
+  rawContent: string,
+  context: AgentContext,
+): ParseOutcome {
+  if (isTextOnlyAgent(config, resultType)) {
+    return {
+      ok: true,
+      data: { text: stripLeakedAgentTags(rawContent) },
+      error: null,
+    };
   }
 
-  // Prefer an outer wrapping markdown code fence before an inner fence match.
-  const outerFenceMatch = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/);
-  const fenceMatch = outerFenceMatch ?? trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
-  if (fenceMatch) {
-    text = fenceMatch[1]!.trim();
-  } else {
-    // Try to find a bare JSON object or array
-    const jsonMatch = trimmed.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
-    if (jsonMatch) text = jsonMatch[1]!;
-    else text = trimmed;
+  const parsed = extractAndParseJson(rawContent);
+  if (parsed.ok) {
+    return parsed;
   }
 
-  try {
-    JSON.parse(text);
-    return text;
-  } catch {
-    // Repair only after parse failure so valid strings containing // survive.
+  if (config.type === "world-state") {
+    const patch = worldStatePatchFromAgentData(rawContent, {
+      allowFreeform: true,
+      sourceText: context.mainResponse,
+      previousWorldState: context.gameState,
+    });
+    if (patch && Object.keys(patch).length > 0) {
+      return { ok: true, data: patch, error: null };
+    }
   }
 
-  return repairJson(text);
+  if (config.type === "echo-chamber") {
+    const coerced = parseEchoChamberFallback(rawContent);
+    if (coerced) {
+      return { ok: true, data: coerced, error: null };
+    }
+  }
+
+  return parsed;
 }
 
-/** Fix common LLM JSON mistakes: trailing commas, comments, ellipsis placeholders. */
-function repairJson(str: string): string {
-  return removeEllipsesOutsideJsonStrings(
-    removeTrailingCommasOutsideJsonStrings(removeJsonCommentsOutsideStrings(str)),
+function isTruthyFlag(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) && value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
+  }
+  return false;
+}
+
+function hasUsableIllustratorPrompt(data: unknown): boolean {
+  if (!isPlainRecord(data)) return false;
+  const shouldGenerate = ILLUSTRATOR_GENERATE_KEYS.some((key) => isTruthyFlag(data[key]));
+  if (!shouldGenerate) return false;
+  return ILLUSTRATOR_PROMPT_KEYS.some((key) => typeof data[key] === "string" && data[key].trim().length > 0);
+}
+
+async function runToolAwareCompletion(
+  config: AgentExecConfig,
+  messages: ChatMessage[],
+  provider: BaseLLMProvider,
+  baseOptions: ChatCompleteOptions,
+  toolContext: AgentToolContext | undefined,
+  context: AgentContext,
+  debug: AgentRuntimeDebugLogger,
+): Promise<{ content: string; tokensUsed: number; conversation: ChatMessage[] }> {
+  const conversation: ChatMessage[] = messages.map((msg) => ({ ...msg }));
+  let totalTokens = 0;
+
+  if (!toolContext || toolContext.tools.length === 0) {
+    const single = await callProviderOnce(provider, conversation, baseOptions);
+    totalTokens += single.tokensUsed;
+    return { content: single.content, tokensUsed: totalTokens, conversation };
+  }
+
+  const optionsWithTools: ChatCompleteOptions = {
+    ...baseOptions,
+    tools: toolContext.tools,
+  };
+
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+    const response = await callProviderOnce(provider, conversation, optionsWithTools);
+    totalTokens += response.tokensUsed;
+
+    if (response.toolCalls.length === 0) {
+      return { content: response.content, tokensUsed: totalTokens, conversation };
+    }
+
+    conversation.push({
+      role: "assistant",
+      content: response.content,
+      tool_calls: response.toolCalls,
+    });
+
+    for (const call of response.toolCalls) {
+      if (context.signal?.aborted) {
+        const abortError = new Error("Agent tool execution aborted");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+
+      const callName = call.name || call.function?.name || "unknown_tool";
+      const rawArgs = typeof call.arguments === "string" ? call.arguments : (call.function?.arguments ?? "");
+      const redactedArgs = redactSensitiveForLog(rawArgs);
+
+      debug.debug(`[agent:${config.type}] tool call ${callName}`, redactedArgs);
+      debug.emit({
+        level: "info",
+        phase: config.phase,
+        toolCall: { name: callName, arguments: redactedArgs, allowed: true },
+      });
+
+      let toolOutput: string;
+      let toolSuccess = true;
+      try {
+        toolOutput = await toolContext.executeToolCall(call);
+      } catch (toolError) {
+        if (context.signal?.aborted || isAbortError(toolError)) {
+          throw toolError;
+        }
+        toolSuccess = false;
+        toolOutput = JSON.stringify({ error: formatErrorMessage(toolError) });
+      }
+
+      const redactedResult = redactSensitiveForLog(toolOutput);
+      debug.debug(`[agent:${config.type}] tool result ${callName}`, redactedResult);
+      debug.emit({
+        level: toolSuccess ? "info" : "warn",
+        phase: config.phase,
+        toolResult: { name: callName, result: redactedResult, success: toolSuccess },
+      });
+
+      conversation.push({
+        role: "tool",
+        tool_call_id: call.id ?? callName,
+        name: callName,
+        content: toolOutput,
+      });
+    }
+  }
+
+  const finalResponse = await callProviderOnce(provider, conversation, baseOptions);
+  totalTokens += finalResponse.tokensUsed;
+  return { content: finalResponse.content, tokensUsed: totalTokens, conversation };
+}
+
+export async function executeAgent(
+  config: AgentExecConfig,
+  context: AgentContext,
+  provider: BaseLLMProvider,
+  model: string,
+  toolContext?: AgentToolContext,
+): Promise<AgentResult> {
+  const startTime = Date.now();
+  const resultType = resolveAgentResultType(config);
+  const template = resolvePromptTemplate(config);
+
+  if (!template) {
+    return {
+      agentId: config.id,
+      agentType: config.type,
+      type: resultType,
+      data: null,
+      tokensUsed: 0,
+      durationMs: Date.now() - startTime,
+      success: false,
+      error: "No prompt template configured",
+    };
+  }
+
+  const debug = createAgentRuntimeDebug(context);
+  const textOnly = isTextOnlyAgent(config, resultType);
+  const effectiveToolContext = toolContext ?? config.toolContext;
+  const maxTokens = applyProviderMaxTokensOverride(normalizeMaxTokens(config.settings.maxTokens), provider);
+  const temperature = normalizeTemperature(config.settings.temperature);
+  const reasoningEffort = normalizeReasoningEffort(config.settings.reasoningEffort);
+  const messages = buildMessagesForAgent(config, template, context, textOnly);
+
+  const baseOptions: ChatCompleteOptions = {
+    model,
+    maxTokens,
+    stream: context.streaming !== false,
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(context.signal ? { signal: context.signal } : {}),
+  };
+
+  debug.emit({
+    level: "debug",
+    phase: config.phase,
+    message: `Executing agent ${config.name} (${config.type})`,
+    agents: [{ type: config.type, name: config.name, model, maxTokens }],
+  });
+
+  let totalTokens = 0;
+
+  try {
+    const completion = await runToolAwareCompletion(
+      config,
+      messages,
+      provider,
+      baseOptions,
+      effectiveToolContext,
+      context,
+      debug,
+    );
+    totalTokens += completion.tokensUsed;
+    let rawContent = completion.content;
+
+    if (!rawContent.trim()) {
+      return {
+        agentId: config.id,
+        agentType: config.type,
+        type: resultType,
+        data: null,
+        tokensUsed: totalTokens,
+        durationMs: Date.now() - startTime,
+        success: false,
+        error: `${config.name} returned an empty response.`,
+      };
+    }
+
+    let parsed = parseAgentResponse(config, resultType, rawContent, context);
+
+    if (!parsed.ok && !textOnly && !context.signal?.aborted) {
+      debug.warn(`[agent:${config.type}] invalid JSON response; retrying once`, parsed.error);
+      const retryMessages: ChatMessage[] = [
+        ...completion.conversation,
+        { role: "assistant", content: rawContent },
+        {
+          role: "user",
+          content:
+            "Your previous response was not valid JSON. Return valid JSON only matching the requested schema, with no markdown fences, comments, or extra prose.",
+        },
+      ];
+      const retryCall = await callProviderOnce(provider, retryMessages, baseOptions);
+      totalTokens += retryCall.tokensUsed;
+      rawContent = retryCall.content;
+      if (rawContent.trim()) {
+        parsed = parseAgentResponse(config, resultType, rawContent, context);
+      }
+    }
+
+    if (!parsed.ok) {
+      return {
+        agentId: config.id,
+        agentType: config.type,
+        type: resultType,
+        data: null,
+        tokensUsed: totalTokens,
+        durationMs: Date.now() - startTime,
+        success: false,
+        error: `${config.name} returned malformed JSON: ${parsed.error ?? "Invalid JSON"}`,
+      };
+    }
+
+    if (
+      config.type === "illustrator" &&
+      context.memory?._illustratorManualRequest === true &&
+      !context.signal?.aborted &&
+      !hasUsableIllustratorPrompt(parsed.data)
+    ) {
+      debug.info("[agent:illustrator] manual request lacked usable prompt; retrying once for repair");
+      const repairMessages: ChatMessage[] = [
+        ...completion.conversation,
+        { role: "assistant", content: rawContent },
+        {
+          role: "user",
+          content:
+            'This is a manual illustration request from the user. Do not decline. Respond with valid JSON containing "shouldGenerate": true and a concrete, detailed visual "prompt" depicting the current scene.',
+        },
+      ];
+      const repairCall = await callProviderOnce(provider, repairMessages, baseOptions);
+      totalTokens += repairCall.tokensUsed;
+      if (repairCall.content.trim()) {
+        const repaired = parseAgentResponse(config, resultType, repairCall.content, context);
+        if (repaired.ok && hasUsableIllustratorPrompt(repaired.data)) {
+          parsed = repaired;
+        }
+      }
+    }
+
+    const result: AgentResult = {
+      agentId: config.id,
+      agentType: config.type,
+      type: resultType,
+      data: parsed.data,
+      tokensUsed: totalTokens,
+      durationMs: Date.now() - startTime,
+      success: true,
+      error: null,
+    };
+
+    debug.emit({
+      level: "debug",
+      phase: config.phase,
+      message: `Completed agent ${config.name} (${config.type})`,
+      results: [result],
+    });
+
+    return result;
+  } catch (error) {
+    const message = formatErrorMessage(error);
+    debug.error(`[agent:${config.type}] execution failed`, message);
+    return {
+      agentId: config.id,
+      agentType: config.type,
+      type: resultType,
+      data: null,
+      tokensUsed: totalTokens,
+      durationMs: Date.now() - startTime,
+      success: false,
+      error: message,
+    };
+  }
+}
+
+function extractBatchResultBlock(content: string, agentType: string): string | null {
+  const escapedType = escapeRegex(agentType);
+
+  const resultTagRegex = new RegExp(
+    `<result\\s+agent\\s*=\\s*(?:"${escapedType}"|'${escapedType}'|${escapedType})(?:\\s+[^>]*)?>([\\s\\S]*?)<\\/result>`,
+    "i",
   );
-}
-
-function removeJsonCommentsOutsideStrings(str: string): string {
-  let result = "";
-  let inString = false;
-  let escaped = false;
-
-  for (let index = 0; index < str.length; index += 1) {
-    const char = str[index]!;
-    const next = str[index + 1];
-    if (inString) {
-      result += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-
-    if (char === '"') {
-      inString = true;
-      result += char;
-      continue;
-    }
-    if (char === "/" && next === "/") {
-      index += 2;
-      while (index < str.length && str[index] !== "\n" && str[index] !== "\r") index += 1;
-      index -= 1;
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      index += 2;
-      while (index < str.length && !(str[index] === "*" && str[index + 1] === "/")) index += 1;
-      index += 1;
-      continue;
-    }
-    result += char;
+  const directMatch = content.match(resultTagRegex);
+  if (directMatch?.[1] && directMatch[1].trim().length > 0) {
+    return directMatch[1].trim();
   }
 
-  return result;
-}
-
-function removeTrailingCommasOutsideJsonStrings(str: string): string {
-  let result = "";
-  let inString = false;
-  let escaped = false;
-
-  for (let index = 0; index < str.length; index += 1) {
-    const char = str[index]!;
-    if (inString) {
-      result += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-
-    if (char === '"') {
-      inString = true;
-      result += char;
-      continue;
-    }
-    if (char === ",") {
-      let lookahead = index + 1;
-      while (/\s/.test(str[lookahead] ?? "")) lookahead += 1;
-      if (str[lookahead] === "}" || str[lookahead] === "]") continue;
-    }
-    result += char;
+  const legacyPrefixedRegex = new RegExp(`<result_${escapedType}>([\\s\\S]*?)<\\/result_${escapedType}>`, "i");
+  const legacyPrefixedMatch = content.match(legacyPrefixedRegex);
+  if (legacyPrefixedMatch?.[1] && legacyPrefixedMatch[1].trim().length > 0) {
+    return legacyPrefixedMatch[1].trim();
   }
 
-  return result;
-}
-
-function removeEllipsesOutsideJsonStrings(str: string): string {
-  let result = "";
-  let inString = false;
-  let escaped = false;
-
-  for (let index = 0; index < str.length; index += 1) {
-    const char = str[index]!;
-    if (inString) {
-      result += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-
-    if (char === '"') {
-      inString = true;
-      result += char;
-      continue;
-    }
-    if (char === "." && str.slice(index, index + 3) === "...") {
-      index += 2;
-      continue;
-    }
-    result += char;
+  const legacyDirectRegex = new RegExp(`<${escapedType}>([\\s\\S]*?)<\\/${escapedType}>`, "i");
+  const legacyDirectMatch = content.match(legacyDirectRegex);
+  if (legacyDirectMatch?.[1] && legacyDirectMatch[1].trim().length > 0) {
+    return legacyDirectMatch[1].trim();
   }
 
-  return result;
+  return null;
+}
+
+async function runCombinedBatch(
+  batchConfigs: AgentExecConfig[],
+  context: AgentContext,
+  provider: BaseLLMProvider,
+  model: string,
+): Promise<AgentResult[]> {
+  const startTime = Date.now();
+  const debug = createAgentRuntimeDebug(context);
+  const resultsByIndex = new Map<number, AgentResult>();
+  const runnableEntries: Array<{ index: number; config: AgentExecConfig; template: string }> = [];
+
+  for (let i = 0; i < batchConfigs.length; i += 1) {
+    const config = batchConfigs[i]!;
+    const template = resolvePromptTemplate(config);
+    if (!template) {
+      resultsByIndex.set(i, {
+        agentId: config.id,
+        agentType: config.type,
+        type: resolveAgentResultType(config),
+        data: null,
+        tokensUsed: 0,
+        durationMs: Date.now() - startTime,
+        success: false,
+        error: "No prompt template configured",
+      });
+    } else {
+      runnableEntries.push({ index: i, config, template });
+    }
+  }
+
+  if (runnableEntries.length === 0) {
+    return batchConfigs.map((_, index) => resultsByIndex.get(index)!);
+  }
+
+  if (runnableEntries.length === 1) {
+    const only = runnableEntries[0]!;
+    resultsByIndex.set(only.index, await executeAgent(only.config, context, provider, model, only.config.toolContext));
+    return batchConfigs.map((_, index) => resultsByIndex.get(index)!);
+  }
+
+  const agentTypes = runnableEntries.map((entry) => entry.config.type);
+  const taskBlocks = runnableEntries.map(
+    ({ config, template }) =>
+      `<agent_task id="${escapeXml(config.type)}" name="${escapeXml(config.name)}">\n${template}\n</agent_task>`,
+  );
+  const expectedResultTags = runnableEntries
+    .map(({ config }) => `<result agent="${config.type}">...</result>`)
+    .join("\n");
+
+  const systemParts: string[] = [
+    `<role>\nYou are executing multiple independent roleplay analysis agents in a single response. For EVERY <agent_task> in <agents>, wrap that agent's output inside its own <result agent="...">...</result> block matching the exact task id.\n\nRequired output blocks:\n${expectedResultTags}\n</role>`,
+  ];
+  const loreXml = buildLoreXml(context, agentTypes);
+  if (loreXml) systemParts.push(loreXml);
+  systemParts.push(`<agents>\n${taskBlocks.join("\n\n")}\n</agents>`);
+  const extras = buildAgentExtras(context, agentTypes);
+  if (extras) systemParts.push(extras);
+
+  const batchContextSize = Math.max(
+    ...runnableEntries.map(({ config }) => normalizeContextSize(config.settings.contextSize)),
+  );
+  const allTextOnly = runnableEntries.every(({ config }) => isTextOnlyAgent(config, resolveAgentResultType(config)));
+  const messages = buildAgentMessages(systemParts.join("\n\n"), context, {
+    contextSize: batchContextSize,
+    contextAgentTypes: agentTypes,
+    textOnly: allTextOnly,
+  });
+
+  const finiteTemperatures = runnableEntries
+    .map(({ config }) => normalizeTemperature(config.settings.temperature))
+    .filter((value): value is number => value !== undefined);
+  const temperature = finiteTemperatures.length > 0 ? Math.min(...finiteTemperatures) : undefined;
+  const sumMaxTokens = runnableEntries.reduce(
+    (sum, { config }) => sum + normalizeMaxTokens(config.settings.maxTokens),
+    0,
+  );
+  const batchMaxTokens = applyProviderMaxTokensOverride(Math.min(sumMaxTokens, MAX_AGENT_MAX_TOKENS), provider);
+  const reasoningEffort = runnableEntries
+    .map(({ config }) => normalizeReasoningEffort(config.settings.reasoningEffort))
+    .find((value): value is string => value !== undefined);
+
+  const options: ChatCompleteOptions = {
+    model,
+    maxTokens: batchMaxTokens,
+    stream: context.streaming !== false,
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(context.signal ? { signal: context.signal } : {}),
+  };
+
+  debug.emit({
+    level: "debug",
+    phase: runnableEntries[0]!.config.phase,
+    message: `Executing agent batch (${agentTypes.join(", ")})`,
+    batchMaxTokens,
+    agents: runnableEntries.map(({ config }) => ({
+      type: config.type,
+      name: config.name,
+      model,
+      maxTokens: normalizeMaxTokens(config.settings.maxTokens),
+    })),
+  });
+
+  try {
+    const response = await callProviderOnce(provider, messages, options);
+    const batchDuration = Date.now() - startTime;
+    const perAgentTokens = runnableEntries.length > 0 ? Math.round(response.tokensUsed / runnableEntries.length) : 0;
+    const fallbackEntries: Array<{ index: number; config: AgentExecConfig }> = [];
+
+    for (const entry of runnableEntries) {
+      const resultType = resolveAgentResultType(entry.config);
+      const block = extractBatchResultBlock(response.content, entry.config.type);
+      if (block === null) {
+        fallbackEntries.push({ index: entry.index, config: entry.config });
+        continue;
+      }
+
+      const parsed = parseAgentResponse(entry.config, resultType, block, context);
+      if (!parsed.ok) {
+        fallbackEntries.push({ index: entry.index, config: entry.config });
+        continue;
+      }
+
+      resultsByIndex.set(entry.index, {
+        agentId: entry.config.id,
+        agentType: entry.config.type,
+        type: resultType,
+        data: parsed.data,
+        tokensUsed: perAgentTokens,
+        durationMs: batchDuration,
+        success: true,
+        error: null,
+      });
+    }
+
+    if (fallbackEntries.length > 0) {
+      if (context.signal?.aborted) {
+        for (const entry of fallbackEntries) {
+          resultsByIndex.set(entry.index, {
+            agentId: entry.config.id,
+            agentType: entry.config.type,
+            type: resolveAgentResultType(entry.config),
+            data: null,
+            tokensUsed: 0,
+            durationMs: Date.now() - startTime,
+            success: false,
+            error: "Aborted before individual fallback",
+          });
+        }
+      } else {
+        debug.warn(
+          `[agent-batch] falling back to individual execution for: ${fallbackEntries.map((entry) => entry.config.type).join(", ")}`,
+        );
+        const fallbackResults = await Promise.all(
+          fallbackEntries.map((entry) =>
+            executeAgent(entry.config, context, provider, model, entry.config.toolContext),
+          ),
+        );
+        for (let i = 0; i < fallbackEntries.length; i += 1) {
+          resultsByIndex.set(fallbackEntries[i]!.index, fallbackResults[i]!);
+        }
+      }
+    }
+
+    const orderedResults = batchConfigs.map((_, index) => resultsByIndex.get(index)!);
+    debug.emit({
+      level: "debug",
+      phase: runnableEntries[0]!.config.phase,
+      message: `Completed agent batch (${agentTypes.join(", ")})`,
+      results: orderedResults,
+    });
+    return orderedResults;
+  } catch (error) {
+    const message = formatErrorMessage(error);
+    debug.error(`[agent-batch] batch execution failed`, message);
+    const durationMs = Date.now() - startTime;
+    for (const entry of runnableEntries) {
+      resultsByIndex.set(entry.index, {
+        agentId: entry.config.id,
+        agentType: entry.config.type,
+        type: resolveAgentResultType(entry.config),
+        data: null,
+        tokensUsed: 0,
+        durationMs,
+        success: false,
+        error: message,
+      });
+    }
+    return batchConfigs.map((_, index) => resultsByIndex.get(index)!);
+  }
+}
+
+export async function executeAgentBatch(
+  configs: AgentExecConfig[],
+  context: AgentContext,
+  provider: BaseLLMProvider,
+  model: string,
+): Promise<AgentResult[]> {
+  if (configs.length === 0) return [];
+  if (configs.length === 1) {
+    const only = configs[0]!;
+    return [await executeAgent(only, context, provider, model, only.toolContext)];
+  }
+
+  const individualEntries: Array<{ index: number; config: AgentExecConfig }> = [];
+  const batchEntries: Array<{ index: number; config: AgentExecConfig }> = [];
+
+  for (let i = 0; i < configs.length; i += 1) {
+    const config = configs[i]!;
+    if (shouldRunAgentIndividually(config)) {
+      individualEntries.push({ index: i, config });
+    } else {
+      batchEntries.push({ index: i, config });
+    }
+  }
+
+  const results = new Array<AgentResult>(configs.length);
+
+  const individualPromise = Promise.all(
+    individualEntries.map(async ({ index, config }) => {
+      results[index] = await executeAgent(config, context, provider, model, config.toolContext);
+    }),
+  );
+
+  const batchPromise =
+    batchEntries.length === 0
+      ? Promise.resolve()
+      : batchEntries.length === 1
+        ? (async () => {
+            const only = batchEntries[0]!;
+            results[only.index] = await executeAgent(only.config, context, provider, model, only.config.toolContext);
+          })()
+        : (async () => {
+            const batchResults = await runCombinedBatch(
+              batchEntries.map((entry) => entry.config),
+              context,
+              provider,
+              model,
+            );
+            for (let i = 0; i < batchEntries.length; i += 1) {
+              results[batchEntries[i]!.index] = batchResults[i]!;
+            }
+          })();
+
+  await Promise.all([individualPromise, batchPromise]);
+  return results;
 }

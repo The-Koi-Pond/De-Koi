@@ -8,18 +8,47 @@ import {
   resolveRecommendedGenerationProfile,
   type RecommendedGenerationProfile,
 } from "./recommended-generation-profile";
-import { parseRecord, readNonNegativeInteger, readNumber, readString } from "./runtime-records";
+import {
+  boolish,
+  isRecord,
+  parseRecord,
+  readNonNegativeInteger,
+  readNumber,
+  readString,
+  type JsonRecord,
+} from "./runtime-records";
+
+export { getAttachmentFilename, type PromptAttachment };
 
 export type StoredGenerationParameters = Partial<GenerationParameters>;
-export type { PromptAttachment };
-export { getAttachmentFilename };
 
-export type SimplePromptMessage = { role: "system" | "user" | "assistant"; content: string; images?: string[] };
+export type SimplePromptMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+  images?: string[];
+};
 
-const TEXT_ATTACHMENT_CHAR_LIMIT = 60_000;
-const IMAGE_ATTACHMENT_PROVIDER_BYTE_LIMIT = 6 * 1024 * 1024;
-const INLINE_IMAGE_DATA_URL_PATTERN = /data:image\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*;base64,[A-Za-z0-9+/=_-]+/gi;
-const TEXT_ATTACHMENT_EXTENSIONS = new Set([
+export const RAW_PARAMETER_ALIASES = {
+  temperature: ["temperature"],
+  topP: ["topP", "top_p"],
+  topK: ["topK", "top_k"],
+  frequencyPenalty: ["frequencyPenalty", "frequency_penalty"],
+  presencePenalty: ["presencePenalty", "presence_penalty"],
+  reasoningEffort: [
+    "reasoningEffort",
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "thinkingConfig",
+    "thinking_config",
+  ],
+  verbosity: ["verbosity"],
+  serviceTier: ["serviceTier", "service_tier"],
+} as const satisfies Partial<Record<keyof GenerationParameters, readonly string[]>>;
+
+const IMAGE_ATTACHMENT_MAX_BYTES = 6 * 1024 * 1024;
+const READABLE_ATTACHMENT_MAX_CHARS = 60_000;
+const READABLE_ATTACHMENT_EXTENSIONS = new Set([
   "csv",
   "json",
   "jsonl",
@@ -31,105 +60,20 @@ const TEXT_ATTACHMENT_EXTENSIONS = new Set([
   "yaml",
   "yml",
 ]);
+const READABLE_ATTACHMENT_MIME_TYPES = new Set([
+  "application/json",
+  "application/ld+json",
+  "application/x-ndjson",
+  "application/xml",
+  "application/yaml",
+  "application/x-yaml",
+]);
+const INLINE_IMAGE_DATA_URL_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/gi;
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
+const storedGenerationParametersSchema = patchSchema(generationParametersSchema);
 
-function mergeCustomParameters(
-  base: Record<string, unknown> | null | undefined,
-  next: Record<string, unknown> | null | undefined,
-): Record<string, unknown> {
-  const merged: Record<string, unknown> = { ...(base ?? {}) };
-  if (!next) return merged;
-  for (const [key, value] of Object.entries(next)) {
-    if (value === undefined) continue;
-    const current = merged[key];
-    if (isPlainRecord(current) && isPlainRecord(value)) {
-      merged[key] = mergeCustomParameters(current, value);
-    } else {
-      merged[key] = value;
-    }
-  }
-  return merged;
-}
-
-export function shouldPreferLatestVisibleTrackerState(input: {
-  attachments?: unknown[] | null;
-  impersonate?: boolean;
-  regenerateMessageId?: string | null;
-  userMessage?: string | null;
-}): boolean {
-  if (input.impersonate === true || !!input.regenerateMessageId) return true;
-  return !input.userMessage?.trim() && !input.attachments?.length;
-}
-
-export function resolveVisibleTrackerStateAnchor(
-  messages: Array<{ role?: unknown; id?: unknown; activeSwipeIndex?: unknown }>,
-): { messageId: string; swipeIndex: number } | null {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]!;
-    if (message.role !== "assistant" || typeof message.id !== "string" || !message.id) continue;
-    const swipeIndex =
-      typeof message.activeSwipeIndex === "number" &&
-      Number.isInteger(message.activeSwipeIndex) &&
-      message.activeSwipeIndex >= 0
-        ? message.activeSwipeIndex
-        : 0;
-    return { messageId: message.id, swipeIndex };
-  }
-  return null;
-}
-
-export function resolveRegenerationTrackerStateAnchor(
-  messages: Array<{ role?: unknown; id?: unknown; activeSwipeIndex?: unknown }>,
-  regenerateMessageId: string | null | undefined,
-): { messageId: string; swipeIndex: number } | null {
-  if (!regenerateMessageId) return resolveVisibleTrackerStateAnchor(messages);
-  const targetIndex = messages.findIndex((message) => message.id === regenerateMessageId);
-  if (targetIndex < 0) return resolveVisibleTrackerStateAnchor(messages);
-  return resolveVisibleTrackerStateAnchor(messages.slice(0, targetIndex));
-}
-
-export function resolveRegenerationTrackerStateFallbackMessageIds(
-  messages: Array<{ role?: unknown; id?: unknown; activeSwipeIndex?: unknown; swipeIndex?: unknown }>,
-  regenerateMessageId: string | null | undefined,
-): Array<{ messageId: string; swipeIndex: number }> | null {
-  if (!regenerateMessageId) return null;
-  const targetIndex = messages.findIndex((message) => message.id === regenerateMessageId);
-  const boundedMessages = targetIndex >= 0 ? messages.slice(0, targetIndex) : messages;
-  const targets = new Map<string, { messageId: string; swipeIndex: number }>();
-  const addTarget = (target: { messageId: string; swipeIndex: number }) =>
-    targets.set(`${target.messageId}\u0000${target.swipeIndex}`, target);
-  addTarget({ messageId: "", swipeIndex: 0 });
-  for (const message of boundedMessages) {
-    if (message.role === "assistant" && typeof message.id === "string" && message.id.trim()) {
-      addTarget({
-        messageId: message.id.trim(),
-        swipeIndex: readNonNegativeInteger(message.activeSwipeIndex ?? message.swipeIndex, 0),
-      });
-    }
-  }
-  return Array.from(targets.values());
-}
-
-function isPromptAttachment(value: unknown): value is PromptAttachment {
-  return isPlainRecord(value);
-}
-
-export function promptAttachmentsFromExtra(extra: unknown): PromptAttachment[] | undefined {
-  const rawAttachments = parseRecord(extra).attachments;
-  if (!Array.isArray(rawAttachments)) return undefined;
-  const attachments = rawAttachments.filter(isPromptAttachment);
-  return attachments.length ? attachments : undefined;
-}
-
-export function extractImageAttachmentDataUrls(attachments: PromptAttachment[] | undefined): string[] {
-  return (attachments ?? [])
-    .filter((attachment) => typeof attachment.type === "string" && attachment.type.startsWith("image/"))
-    .map((attachment) => attachment.data)
-    .filter((data): data is string => typeof data === "string" && data.length > 0)
-    .filter((data) => estimateDataUrlBytes(data) <= IMAGE_ATTACHMENT_PROVIDER_BYTE_LIMIT);
+function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
 }
 
 function estimateDataUrlBytes(dataUrl: string): number {
@@ -146,418 +90,436 @@ function estimateDataUrlBytes(dataUrl: string): number {
     }
   }
 
-  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((payload.length * 3) / 4) - padding);
+  const compact = payload.replace(/\s+/g, "");
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
 }
 
-function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}
-
-function redactInlineImageDataUrls(value: string): string {
-  return value.replace(INLINE_IMAGE_DATA_URL_PATTERN, (match) => {
-    const bytes = estimateDataUrlBytes(match);
-    const size = bytes > 0 ? "; " + bytes.toLocaleString("en-US") + " bytes" : "";
-    return "[redacted inline image data URL" + size + "]";
-  });
-}
-
-function isReadableTextAttachment(attachment: PromptAttachment): boolean {
-  const type = typeof attachment.type === "string" ? attachment.type.toLowerCase() : "";
-  if (type.startsWith("text/")) return true;
-  if (
-    type === "application/json" ||
-    type === "application/ld+json" ||
-    type === "application/xml" ||
-    type === "application/x-yaml" ||
-    type === "application/yaml"
-  ) {
-    return true;
-  }
-
-  const name = getAttachmentFilename(attachment).toLowerCase();
-  const extension = name.includes(".") ? name.split(".").pop() : "";
-  return !!extension && TEXT_ATTACHMENT_EXTENSIONS.has(extension);
-}
-
-function decodeDataUrlText(dataUrl: string): string | null {
-  const commaIndex = dataUrl.indexOf(",");
-  if (!dataUrl.startsWith("data:") || commaIndex < 0) return null;
-
-  const meta = dataUrl.slice(0, commaIndex).toLowerCase();
-  const payload = dataUrl.slice(commaIndex + 1);
+function decodeBase64Utf8(payload: string): string | null {
   try {
-    if (meta.includes(";base64")) {
-      return new TextDecoder("utf-8", { fatal: false }).decode(base64ToBytes(payload));
+    const compact = payload.replace(/\s+/g, "");
+    const binary = atob(compact);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
     }
-    return decodeURIComponent(payload);
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
   } catch {
     return null;
   }
 }
 
-function base64ToBytes(value: string): Uint8Array {
-  const binary = globalThis.atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
+function decodeDataUrlText(dataUrl: string): string | null {
+  const trimmed = dataUrl.trim();
+  if (!trimmed.toLowerCase().startsWith("data:")) return null;
+  const commaIndex = trimmed.indexOf(",");
+  if (commaIndex < 0) return null;
+
+  const meta = trimmed.slice(0, commaIndex).toLowerCase();
+  const payload = trimmed.slice(commaIndex + 1);
+  if (meta.includes(";base64")) return decodeBase64Utf8(payload);
+
+  try {
+    return decodeURIComponent(payload);
+  } catch {
+    return payload;
   }
-  return bytes;
 }
 
-function escapeXmlAttribute(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function attachmentExtension(filename: string): string {
+  const lastDot = filename.lastIndexOf(".");
+  if (lastDot < 0 || lastDot === filename.length - 1) return "";
+  return filename.slice(lastDot + 1).toLowerCase();
 }
 
-function buildReadableAttachmentBlocks(attachments: PromptAttachment[] | undefined): string[] {
-  return (attachments ?? []).flatMap((attachment) => {
-    if (!isReadableTextAttachment(attachment) || typeof attachment.data !== "string") return [];
-    const decoded = decodeDataUrlText(attachment.data);
-    if (!decoded?.trim()) return [];
+function isReadableAttachment(attachment: PromptAttachment): boolean {
+  const rawType = readString(attachment.type).split(";")[0]?.trim().toLowerCase() ?? "";
+  if (rawType.startsWith("text/")) return true;
+  if (
+    READABLE_ATTACHMENT_MIME_TYPES.has(rawType) ||
+    rawType.endsWith("+json") ||
+    rawType.endsWith("+xml") ||
+    rawType.endsWith("+yaml")
+  ) {
+    return true;
+  }
+  const ext = attachmentExtension(getAttachmentFilename(attachment));
+  return ext.length > 0 && READABLE_ATTACHMENT_EXTENSIONS.has(ext);
+}
 
-    const filename = getAttachmentFilename(attachment);
-    const type = typeof attachment.type === "string" && attachment.type.trim() ? attachment.type.trim() : "text/plain";
-    const redacted = redactInlineImageDataUrls(decoded);
-    const trimmed =
-      redacted.length > TEXT_ATTACHMENT_CHAR_LIMIT
-        ? redacted.slice(0, TEXT_ATTACHMENT_CHAR_LIMIT) +
-          "\n\n[Attachment truncated after " +
-          TEXT_ATTACHMENT_CHAR_LIMIT.toString() +
-          " characters.]"
-        : redacted;
+function escapeXmlAttr(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
 
-    return [
-      [
-        `<attached_file name="${escapeXmlAttribute(filename)}" type="${escapeXmlAttribute(type)}">`,
-        trimmed,
-        `</attached_file>`,
-      ].join("\n"),
-    ];
+function redactInlineImageDataUrls(text: string): string {
+  return text.replace(INLINE_IMAGE_DATA_URL_RE, (match) => {
+    const bytes = estimateDataUrlBytes(match);
+    return `[redacted inline image data URL; ${bytes} bytes]`;
   });
 }
 
-export function appendReadableAttachmentsToContent(
-  content: string,
-  attachments: PromptAttachment[] | undefined,
-): string {
-  const blocks = buildReadableAttachmentBlocks(attachments);
+export function shouldPreferLatestVisibleTrackerState(input: {
+  attachments?: PromptAttachment[] | null;
+  impersonate?: boolean | null;
+  regenerateMessageId?: string | null;
+  userMessage?: string | null;
+}): boolean {
+  if (input.impersonate === true) return true;
+  if (readString(input.regenerateMessageId).trim()) return true;
+  const hasMessage = readString(input.userMessage).trim().length > 0;
+  const hasAttachments = Array.isArray(input.attachments) && input.attachments.length > 0;
+  return !hasMessage && !hasAttachments;
+}
+
+export function resolveVisibleTrackerStateAnchor(
+  messages: ReadonlyArray<Record<string, unknown>>,
+): { messageId: string; swipeIndex: number } | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || readString(message.role).trim() !== "assistant") continue;
+    const messageId = readString(message.id).trim();
+    if (!messageId) continue;
+    const swipeIndex = readNonNegativeInteger(message.activeSwipeIndex, 0);
+    return { messageId, swipeIndex };
+  }
+  return null;
+}
+
+function messagesBeforeRegenerateTarget(
+  messages: ReadonlyArray<Record<string, unknown>>,
+  regenerateMessageId?: string | null,
+): ReadonlyArray<Record<string, unknown>> {
+  const targetId = readString(regenerateMessageId).trim();
+  if (!targetId) return messages;
+  const targetIndex = messages.findIndex((message) => readString(message.id).trim() === targetId);
+  return targetIndex >= 0 ? messages.slice(0, targetIndex) : messages;
+}
+
+export function resolveRegenerationTrackerStateAnchor(
+  messages: ReadonlyArray<Record<string, unknown>>,
+  regenerateMessageId?: string | null,
+): { messageId: string; swipeIndex: number } | null {
+  return resolveVisibleTrackerStateAnchor(messagesBeforeRegenerateTarget(messages, regenerateMessageId));
+}
+
+export function resolveRegenerationTrackerStateFallbackMessageIds(
+  messages: ReadonlyArray<Record<string, unknown>>,
+  regenerateMessageId?: string | null,
+): Array<{ messageId: string; swipeIndex: number }> | null {
+  const targetId = readString(regenerateMessageId).trim();
+  if (!targetId) return null;
+
+  const slice = messagesBeforeRegenerateTarget(messages, targetId);
+  const targets: Array<{ messageId: string; swipeIndex: number }> = [{ messageId: "", swipeIndex: 0 }];
+  const seen = new Set<string>(["\u00000"]);
+
+  for (const message of slice) {
+    if (readString(message.role).trim() !== "assistant") continue;
+    const messageId = readString(message.id).trim();
+    if (!messageId) continue;
+    const swipeIndex = readNonNegativeInteger(message.activeSwipeIndex ?? message.swipeIndex, 0);
+    const key = `${messageId}\u0000${swipeIndex}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({ messageId, swipeIndex });
+  }
+
+  return targets;
+}
+
+export function promptAttachmentsFromExtra(extra: unknown): PromptAttachment[] | undefined {
+  const raw = parseRecord(extra).attachments;
+  if (!Array.isArray(raw)) return undefined;
+  const entries = raw.filter(isRecord) as PromptAttachment[];
+  return entries.length > 0 ? entries : undefined;
+}
+
+export function extractImageAttachmentDataUrls(attachments?: PromptAttachment[] | null): string[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const images: string[] = [];
+  for (const attachment of attachments) {
+    if (!readString(attachment.type).trim().toLowerCase().startsWith("image/")) continue;
+    const data = readString(attachment.data).trim();
+    if (!data) continue;
+    if (estimateDataUrlBytes(data) <= IMAGE_ATTACHMENT_MAX_BYTES) {
+      images.push(data);
+    }
+  }
+  return images;
+}
+
+export function appendReadableAttachmentsToContent(content: string, attachments?: PromptAttachment[] | null): string {
+  if (!Array.isArray(attachments) || attachments.length === 0) return content;
+
+  const blocks: string[] = [];
+  for (const attachment of attachments) {
+    if (!isReadableAttachment(attachment)) continue;
+    const rawData = readString(attachment.data).trim();
+    if (!rawData) continue;
+    const decoded = decodeDataUrlText(rawData);
+    if (decoded === null) continue;
+
+    let body = redactInlineImageDataUrls(decoded);
+    if (body.length > READABLE_ATTACHMENT_MAX_CHARS) {
+      body = `${body.slice(0, READABLE_ATTACHMENT_MAX_CHARS)}\n\n[Attachment truncated after ${READABLE_ATTACHMENT_MAX_CHARS} characters.]`;
+    }
+
+    const name = escapeXmlAttr(getAttachmentFilename(attachment));
+    const type = escapeXmlAttr(readString(attachment.type).trim() || "text/plain");
+    blocks.push(`<attached_file name="${name}" type="${type}">\n${body}\n</attached_file>`);
+  }
+
   if (blocks.length === 0) return content;
-  return `${content}${content.trim() ? "\n\n" : ""}${blocks.join("\n\n")}`;
-}
-
-function userRegenerationContentWithAttachments(content: string, attachments: PromptAttachment[] | undefined): string {
-  return appendReadableAttachmentsToContent(content, attachments);
-}
-
-export function buildUserMessageRegenerationInstruction(message: { content?: unknown; extra?: unknown }): string {
-  const original = readString(message.content).trim();
-  const attachments = promptAttachmentsFromExtra(message.extra);
-  const originalWithAttachments = userRegenerationContentWithAttachments(original, attachments);
-  return [
-    "Regenerate the user's previous message as an alternate swipe.",
-    "Write only the replacement user message text.",
-    "Do not answer as the assistant, continue the assistant side, or describe what the assistant does next.",
-    "",
-    "<original_user_message>",
-    originalWithAttachments,
-    "</original_user_message>",
-  ].join("\n");
-}
-
-export function buildUserMessageRegenerationPromptFromSource(source: SimplePromptMessage): SimplePromptMessage {
-  return {
-    role: "user",
-    content: buildUserMessageRegenerationInstruction({ content: source.content }),
-    ...(source.images?.length ? { images: source.images } : {}),
-  };
+  const joined = blocks.join("\n\n");
+  return content.trim().length > 0 ? `${content}\n\n${joined}` : joined;
 }
 
 export function buildUserMessageRegenerationSourceMessage(
-  message: { content?: unknown; extra?: unknown },
+  message: { content?: unknown; extra?: unknown; images?: unknown },
   images?: string[],
 ): SimplePromptMessage {
   const attachments = promptAttachmentsFromExtra(message.extra);
-  const promptImages = images ?? extractImageAttachmentDataUrls(attachments);
+  const content = appendReadableAttachmentsToContent(readString(message.content), attachments);
+  const resolvedImages = (
+    images !== undefined
+      ? images
+      : Array.isArray(message.images)
+        ? message.images
+        : extractImageAttachmentDataUrls(attachments)
+  ).filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+
   return {
     role: "user",
-    content: userRegenerationContentWithAttachments(readString(message.content), attachments),
-    ...(promptImages.length ? { images: promptImages } : {}),
+    content,
+    ...(resolvedImages.length > 0 ? { images: resolvedImages } : {}),
   };
 }
 
-/** Parse connection/chat stored generation parameters without injecting schema defaults. */
-function parseStoredGenerationParameters(raw: unknown): StoredGenerationParameters | null {
-  let parsed = raw;
-  if (typeof parsed === "string") {
+export function buildUserMessageRegenerationPromptFromSource(source: SimplePromptMessage): SimplePromptMessage {
+  const hasImages = Array.isArray(source.images) && source.images.length > 0;
+  const originalContent = source.content;
+  const instruction = originalContent.trim()
+    ? `Rewrite the user's message below from the user's perspective, preserving its intent and tone as an alternative phrasing. Output only the rewritten user message.\n\nOriginal user message:\n${originalContent}`
+    : "Write an alternative user message that matches the attached image(s) and fits the conversation. Output only the rewritten user message.";
+
+  return {
+    role: "user",
+    content: instruction,
+    ...(hasImages ? { images: source.images } : {}),
+  };
+}
+
+export function buildUserMessageRegenerationInstruction(
+  message: { content?: unknown; extra?: unknown; images?: unknown },
+  images?: string[],
+): SimplePromptMessage {
+  return buildUserMessageRegenerationPromptFromSource(buildUserMessageRegenerationSourceMessage(message, images));
+}
+
+function deepMergePlainRecords(target: JsonRecord, patch: JsonRecord): JsonRecord {
+  const next: JsonRecord = { ...target };
+  for (const [key, value] of Object.entries(patch)) {
+    const existing = next[key];
+    if (isRecord(existing) && isRecord(value)) {
+      next[key] = deepMergePlainRecords(existing, value);
+    } else {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
+function parseSingleGenerationParametersSource(source: unknown): StoredGenerationParameters | null {
+  let raw: JsonRecord | null = null;
+  if (isRecord(source)) {
+    raw = source;
+  } else if (typeof source === "string" && source.trim()) {
     try {
-      parsed = JSON.parse(parsed);
+      const parsed = JSON.parse(source) as unknown;
+      if (isRecord(parsed)) raw = parsed;
     } catch {
       return null;
     }
   }
+  if (!raw) return null;
 
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const full = storedGenerationParametersSchema.safeParse(raw);
+  if (full.success) {
+    const parsed: StoredGenerationParameters = {};
+    for (const [key, value] of Object.entries(full.data)) {
+      if (value !== undefined) {
+        (parsed as Record<string, unknown>)[key] = value;
+      }
+    }
+    return Object.keys(parsed).length > 0 ? parsed : null;
+  }
 
-  const result = patchSchema(generationParametersSchema).safeParse(parsed);
-  if (result.success) return result.data;
+  const salvaged: Record<string, unknown> = {};
+  const shape = storedGenerationParametersSchema.shape;
+  for (const [key, fieldSchema] of Object.entries(shape)) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key) || raw[key] === undefined) continue;
+    if (key === "customThinkingTags") {
+      if (Array.isArray(raw[key])) {
+        salvaged[key] = normalizeCustomThinkingTags(raw[key]);
+      }
+      continue;
+    }
+    const result = fieldSchema.safeParse(raw[key]);
+    if (result.success && result.data !== undefined) {
+      salvaged[key] = result.data;
+    }
+  }
 
-  // Older installs or extension callers may leave one malformed field in an
-  // otherwise useful parameter blob. Salvage valid scalar fields instead of
-  // dropping the whole advanced-parameter fallback.
-  const source = parsed as Record<string, unknown>;
-  const out: StoredGenerationParameters = {};
-  for (const key of [
-    "temperature",
-    "topP",
-    "topK",
-    "minP",
-    "maxTokens",
-    "maxContext",
-    "frequencyPenalty",
-    "presencePenalty",
-    "seed",
-  ] as const) {
-    const value = source[key];
-    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
-  }
-  if (
-    source.reasoningEffort === null ||
-    ["none", "minimal", "low", "medium", "high", "xhigh", "maximum"].includes(String(source.reasoningEffort))
-  ) {
-    out.reasoningEffort = source.reasoningEffort as StoredGenerationParameters["reasoningEffort"];
-  }
-  if (source.verbosity === null || ["low", "medium", "high"].includes(String(source.verbosity))) {
-    out.verbosity = source.verbosity as StoredGenerationParameters["verbosity"];
-  }
-  if (
-    source.serviceTier === null ||
-    ["auto", "default", "flex", "scale", "priority", "standard_only"].includes(String(source.serviceTier))
-  ) {
-    out.serviceTier = source.serviceTier as StoredGenerationParameters["serviceTier"];
-  }
-  if (typeof source.assistantPrefill === "string") out.assistantPrefill = source.assistantPrefill;
-  if (Array.isArray(source.customThinkingTags)) {
-    out.customThinkingTags = normalizeCustomThinkingTags(source.customThinkingTags);
-  }
-  if (isPlainRecord(source.customParameters)) {
-    out.customParameters = source.customParameters;
-  }
-  if (isPlainRecord(source.custom_params)) {
-    out.custom_params = source.custom_params;
-  }
-  for (const key of [
-    "squashSystemMessages",
-    "showThoughts",
-    "useMaxContext",
-    "strictRoleFormatting",
-    "singleUserMessage",
-  ] as const) {
-    const value = source[key];
-    if (typeof value === "boolean") out[key] = value;
-  }
-  if (Array.isArray(source.stopSequences) && source.stopSequences.every((item) => typeof item === "string")) {
-    out.stopSequences = source.stopSequences;
-  }
-  return Object.keys(out).length > 0 ? out : null;
+  return Object.keys(salvaged).length > 0 ? (salvaged as StoredGenerationParameters) : null;
 }
 
-export function mergeStoredGenerationParameters(...sources: Array<unknown>): StoredGenerationParameters | null {
-  const merged: StoredGenerationParameters = {};
-
+export function mergeStoredGenerationParameters(...sources: unknown[]): StoredGenerationParameters | null {
+  const merged: Record<string, unknown> = {};
   for (const source of sources) {
-    const parsed = parseStoredGenerationParameters(source);
+    const parsed = parseSingleGenerationParametersSource(source);
     if (!parsed) continue;
-    const { customParameters, custom_params: customParams, ...rest } = parsed;
-    Object.assign(merged, rest);
-    if (customParams) {
-      merged.custom_params = mergeCustomParameters(merged.custom_params, customParams);
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value === undefined) continue;
+      if ((key === "customParameters" || key === "custom_params") && isRecord(value)) {
+        const existing = merged[key];
+        merged[key] = isRecord(existing) ? deepMergePlainRecords(existing, value) : deepMergePlainRecords({}, value);
+      } else {
+        merged[key] = value;
+      }
     }
-    if (customParameters) {
-      merged.customParameters = mergeCustomParameters(merged.customParameters, customParameters);
+  }
+  return Object.keys(merged).length > 0 ? (merged as StoredGenerationParameters) : null;
+}
+
+type GenerationProfileRequestInput =
+  { generationProfileMode?: unknown; parameters?: unknown } | Record<string, unknown> | null | undefined;
+
+export function recommendedGenerationProfileForRequest(
+  connection: Record<string, unknown> | null | undefined,
+  input: GenerationProfileRequestInput,
+  chat?: Record<string, unknown> | null,
+): RecommendedGenerationProfile {
+  const inputRecord = parseRecord(input);
+  const explicitMode = readString(inputRecord.generationProfileMode).trim().toLowerCase();
+  const rawChatMode = readString(chat?.mode ?? chat?.chatMode)
+    .trim()
+    .toLowerCase();
+  const isExplicitProfileMode = explicitMode === "structured" || explicitMode === "agent";
+  const resolvedMode = isExplicitProfileMode
+    ? explicitMode
+    : rawChatMode === "conversation" || rawChatMode === "roleplay" || rawChatMode === "visual_novel"
+      ? rawChatMode
+      : "conversation";
+
+  const capabilities = parseRecord(connection?.capabilities);
+  const maxContext = readNumber(connection?.maxContext, 0);
+
+  return resolveRecommendedGenerationProfile({
+    mode: resolvedMode,
+    ...(!isExplicitProfileMode && rawChatMode ? { chatMode: rawChatMode } : {}),
+    provider: readString(connection?.provider).trim() || null,
+    model: readString(connection?.model).trim() || null,
+    capabilities: Object.keys(capabilities).length > 0 ? capabilities : null,
+    maxContext: maxContext > 0 ? maxContext : null,
+    baseUrl: readString(connection?.baseUrl).trim() || null,
+    metadataStale: boolish(connection?.metadataStale, false),
+  });
+}
+
+function stripSuppressedAliases(container: unknown, aliases: readonly string[]): void {
+  if (!isRecord(container)) return;
+  for (const alias of aliases) {
+    delete container[alias];
+  }
+}
+
+export function inheritedGenerationParameters(
+  connection: Record<string, unknown> | null | undefined,
+  input: GenerationProfileRequestInput,
+  chat?: Record<string, unknown> | null,
+  promptPresetParameters?: unknown,
+): StoredGenerationParameters | null {
+  const profile = recommendedGenerationProfileForRequest(connection, input, chat);
+  const merged = mergeStoredGenerationParameters(
+    ...inheritedGenerationParameterLayers(connection, promptPresetParameters, profile.parameters),
+  );
+  if (!merged) return null;
+
+  if (profile.suppressedParameters && profile.suppressedParameters.length > 0) {
+    const rawAliases = RAW_PARAMETER_ALIASES as Partial<Record<keyof GenerationParameters, readonly string[]>>;
+    for (const suppressed of profile.suppressedParameters) {
+      delete merged[suppressed];
+      const aliases = rawAliases[suppressed] ?? [suppressed];
+      stripSuppressedAliases(merged.customParameters, aliases);
+      stripSuppressedAliases(merged.custom_params, aliases);
     }
   }
 
   return Object.keys(merged).length > 0 ? merged : null;
 }
 
-/** Raw spellings of each parameter; direct calls inherit exactly these keys (`direct-call-parameters.ts`). */
-export const RAW_PARAMETER_ALIASES: Partial<Record<keyof GenerationParameters, readonly string[]>> = {
-  temperature: ["temperature"],
-  topP: ["topP", "top_p"],
-  topK: ["topK", "top_k"],
-  frequencyPenalty: ["frequencyPenalty", "frequency_penalty"],
-  presencePenalty: ["presencePenalty", "presence_penalty"],
-  reasoningEffort: [
-    "reasoningEffort",
-    "reasoning_effort",
-    "reasoning",
-    "thinking",
-    "thinkingBudget",
-    "thinking_budget",
-    "reasoningMaxTokens",
-    "reasoning_max_tokens",
-  ],
-  verbosity: ["verbosity"],
-  serviceTier: ["serviceTier", "service_tier"],
-};
-
-function suppressInheritedGenerationParameter(
-  parameters: StoredGenerationParameters,
-  key: keyof GenerationParameters,
-): void {
-  delete parameters[key];
-  const aliases = RAW_PARAMETER_ALIASES[key] ?? [key];
-  for (const containerKey of ["customParameters", "custom_params"] as const) {
-    const custom = parameters[containerKey];
-    if (!isPlainRecord(custom)) continue;
-    const filtered = { ...custom };
-    for (const alias of aliases) delete filtered[alias];
-    parameters[containerKey] = filtered;
-  }
-}
-
-export function recommendedGenerationProfileForRequest(
-  connection: Record<string, unknown> | null | undefined,
-  input: Record<string, unknown> | null | undefined,
-  chat?: Record<string, unknown> | null,
-): RecommendedGenerationProfile {
-  const providerMetadata = parseRecord(connection?.providerMetadata);
-  const requestedProfileMode = readString(input?.generationProfileMode);
-  const chatMode = readString(chat?.mode);
-  const legacyChatMode = readString(chat?.chatMode);
-  const mode =
-    requestedProfileMode === "structured" || requestedProfileMode === "agent"
-      ? requestedProfileMode
-      : ["conversation", "roleplay", "visual_novel"].includes(chatMode)
-        ? chatMode
-        : ["conversation", "roleplay", "visual_novel"].includes(legacyChatMode)
-          ? legacyChatMode
-          : "conversation";
-  return resolveRecommendedGenerationProfile({
-    mode,
-    chatMode: chatMode || legacyChatMode,
-    provider: readString(connection?.provider),
-    model: readString(connection?.model),
-    capabilities: parseRecord(connection?.capabilities),
-    maxContext: readNumber(connection?.maxContext, 0),
-    baseUrl: readString(connection?.baseUrl),
-    executionTarget: readString(input?.executionTarget) === "remote" ? "remote" : "embedded",
-    metadataStale:
-      providerMetadata.stale === true ||
-      providerMetadata.modelMetadataStale === true ||
-      connection?.capabilitiesStale === true,
-  });
-}
-
-/** The connection, preset and recommended layer, with the profile's suppressed parameters removed. */
-export function inheritedGenerationParameters(
-  connection: Record<string, unknown> | null | undefined,
-  input: Record<string, unknown> | null | undefined,
-  chat?: Record<string, unknown> | null,
-  promptPresetParameters?: unknown,
-): StoredGenerationParameters | null {
-  const profile = recommendedGenerationProfileForRequest(connection, input, chat);
-  // Recommended values replace connection and preset values unless the connection opts out.
-  const inheritedDefaults = mergeStoredGenerationParameters(
-    ...inheritedGenerationParameterLayers(connection, promptPresetParameters, profile.parameters),
-  );
-  for (const key of profile.suppressedParameters ?? []) {
-    if (inheritedDefaults) suppressInheritedGenerationParameter(inheritedDefaults, key);
-  }
-  return inheritedDefaults;
-}
-
 export function generationParameterSources(
   connection: Record<string, unknown> | null | undefined,
-  input: Record<string, unknown> | null | undefined,
+  input: GenerationProfileRequestInput,
   chat?: Record<string, unknown> | null,
   promptPresetParameters?: unknown,
 ): unknown[] {
-  const meta = parseRecord(chat?.metadata);
   return [
     inheritedGenerationParameters(connection, input, chat, promptPresetParameters),
-    meta.chatParameters,
-    input?.parameters,
+    parseRecord(chat?.metadata).chatParameters,
+    parseRecord(input).parameters,
   ];
 }
 
-function trackerCharacterIdKey(character: Record<string, unknown>) {
-  return typeof character.characterId === "string" ? character.characterId.trim().toLowerCase() : "";
-}
-
-function trackerCharacterNameKey(character: Record<string, unknown>) {
-  return typeof character.name === "string" ? character.name.trim().toLowerCase() : "";
-}
-
-function trackerCharacterKey(character: Record<string, unknown>) {
-  return trackerCharacterIdKey(character) || trackerCharacterNameKey(character) || null;
-}
-
-function isManualTrackerCharacterId(value: unknown): boolean {
-  return typeof value === "string" && value.trim().startsWith("manual-");
-}
-
-function canUseManualTrackerNameFallback(character: Record<string, unknown>) {
-  const id = trackerCharacterIdKey(character);
-  if (!id || isManualTrackerCharacterId(id)) return true;
-  const name = trackerCharacterNameKey(character);
-  return !!name && id === name;
-}
-
-function readTrackerAvatarPath(value: unknown) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 export function preserveTrackerCharacterUiFields(
   nextCharacters: Array<Record<string, unknown>>,
-  previousCharacters: Array<Record<string, unknown>>,
+  previousCharacters: ReadonlyArray<Record<string, unknown>>,
 ): void {
-  const previousByKey = new Map<string, Record<string, unknown>>();
-  const previousManualByName = new Map<string, Record<string, unknown>>();
-  const previousNameCounts = new Map<string, number>();
-  for (const character of previousCharacters) {
-    const key = trackerCharacterKey(character);
-    if (key) previousByKey.set(key, character);
-    const name = trackerCharacterNameKey(character);
-    if (name) previousNameCounts.set(name, (previousNameCounts.get(name) ?? 0) + 1);
-    if (name && isManualTrackerCharacterId(character.characterId)) previousManualByName.set(name, character);
+  if (!Array.isArray(nextCharacters) || !Array.isArray(previousCharacters)) return;
+  if (nextCharacters.length === 0 || previousCharacters.length === 0) return;
+
+  const byId = new Map<string, Record<string, unknown>>();
+  const byUniqueName = new Map<string, Record<string, unknown> | null>();
+
+  for (const prev of previousCharacters) {
+    if (!isRecord(prev)) continue;
+    const prevId = readString(prev.characterId).trim().toLowerCase();
+    if (prevId && !byId.has(prevId)) {
+      byId.set(prevId, prev);
+    }
+    const prevName = readString(prev.name).trim().toLowerCase();
+    if (prevName) {
+      byUniqueName.set(prevName, byUniqueName.has(prevName) ? null : prev);
+    }
   }
 
-  for (const character of nextCharacters) {
-    const key = trackerCharacterKey(character);
-    const name = trackerCharacterNameKey(character);
-    const previous =
-      (key ? previousByKey.get(key) : null) ??
-      (name && previousNameCounts.get(name) === 1 && canUseManualTrackerNameFallback(character)
-        ? previousManualByName.get(name)
-        : null);
-    const previousPortraitFocusX = previous?.portraitFocusX;
-    const previousPortraitFocusY = previous?.portraitFocusY;
-    const previousPortraitZoom = previous?.portraitZoom;
-    const previousAvatarPath = readTrackerAvatarPath(previous?.avatarPath);
-    if (!readTrackerAvatarPath(character.avatarPath) && previousAvatarPath) {
-      character.avatarPath = previousAvatarPath;
+  for (const next of nextCharacters) {
+    if (!isRecord(next)) continue;
+    const nextId = readString(next.characterId).trim().toLowerCase();
+    const nextName = readString(next.name).trim().toLowerCase();
+
+    let prev = nextId ? byId.get(nextId) : undefined;
+    if (!prev && nextName && (!nextId || nextId.startsWith("manual-") || nextId === nextName)) {
+      prev = byUniqueName.get(nextName) ?? undefined;
     }
-    if (
-      typeof character.portraitFocusX !== "number" &&
-      typeof previousPortraitFocusX === "number" &&
-      Number.isFinite(previousPortraitFocusX)
-    ) {
-      character.portraitFocusX = previousPortraitFocusX;
+    if (!prev) continue;
+
+    const prevAvatar = readString(prev.avatarPath).trim();
+    if (!readString(next.avatarPath).trim() && prevAvatar) {
+      next.avatarPath = prevAvatar;
     }
-    if (
-      typeof character.portraitFocusY !== "number" &&
-      typeof previousPortraitFocusY === "number" &&
-      Number.isFinite(previousPortraitFocusY)
-    ) {
-      character.portraitFocusY = previousPortraitFocusY;
+    if (!isFiniteNumber(next.portraitFocusX) && isFiniteNumber(prev.portraitFocusX)) {
+      next.portraitFocusX = prev.portraitFocusX;
     }
-    if (
-      (typeof character.portraitZoom !== "number" || !Number.isFinite(character.portraitZoom)) &&
-      typeof previousPortraitZoom === "number" &&
-      Number.isFinite(previousPortraitZoom)
-    ) {
-      character.portraitZoom = previousPortraitZoom;
+    if (!isFiniteNumber(next.portraitFocusY) && isFiniteNumber(prev.portraitFocusY)) {
+      next.portraitFocusY = prev.portraitFocusY;
+    }
+    if (!isFiniteNumber(next.portraitZoom) && isFiniteNumber(prev.portraitZoom)) {
+      next.portraitZoom = prev.portraitZoom;
     }
   }
 }

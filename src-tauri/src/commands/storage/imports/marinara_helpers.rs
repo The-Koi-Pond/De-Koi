@@ -1,95 +1,120 @@
-use super::*;
+use super::super::timestamps::{apply_timestamp_overrides, timestamp_overrides_from_value};
+use crate::storage_commands::media_uploads::is_inline_image_data_url;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
-pub(super) fn data_string_name(record: &Value) -> Option<String> {
-    record
-        .get("data")
-        .and_then(|data| data.get("name"))
+fn trimmed_name_from_object(value: &Value) -> Option<String> {
+    value
+        .get("name")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
         .map(ToOwned::to_owned)
+}
+
+pub(super) fn data_string_name(data: &Value) -> Option<String> {
+    if let Some(name) = trimmed_name_from_object(data) {
+        return Some(name);
+    }
+    if let Some(inner) = data.get("data") {
+        if let Some(name) = trimmed_name_from_object(inner) {
+            return Some(name);
+        }
+        if let Some(name) = inner
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .as_ref()
+            .and_then(trimmed_name_from_object)
+        {
+            return Some(name);
+        }
+    }
+    data.as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .as_ref()
+        .and_then(trimmed_name_from_object)
 }
 
 pub(super) fn data_image_string(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
-        .filter(|value| is_inline_image_data_url(value))
+        .map(str::trim)
+        .filter(|raw| is_inline_image_data_url(raw))
         .map(ToOwned::to_owned)
 }
 
-pub(super) fn remove_fields(value: &mut Value, fields: &[&str]) {
-    if let Some(object) = value.as_object_mut() {
-        for field in fields {
-            object.remove(*field);
+pub(super) fn remove_fields(object: &mut Map<String, Value>, fields: &[&str]) {
+    for field in fields {
+        object.remove(*field);
+    }
+}
+
+pub(super) fn hydrate_metadata_timestamps(data: &mut Value) {
+    let Some((created_at, updated_at)) =
+        timestamp_overrides_from_value(data.pointer("/metadata/timestamps"))
+    else {
+        return;
+    };
+    if let Some(object) = data.as_object_mut() {
+        object.insert("createdAt".to_string(), Value::String(created_at));
+        object.insert("updatedAt".to_string(), Value::String(updated_at));
+    }
+}
+
+pub(super) fn inherit_wrapper_timestamps(target: &mut Value, wrapper: &Value) {
+    let resolved = timestamp_overrides_from_value(
+        wrapper
+            .get("timestampOverrides")
+            .or_else(|| wrapper.get("__timestampOverrides")),
+    )
+    .or_else(|| timestamp_overrides_from_value(wrapper.pointer("/metadata/timestamps")))
+    .or_else(|| {
+        timestamp_overrides_from_value(Some(&json!({
+            "createdAt": wrapper.get("createdAt").cloned().unwrap_or(Value::Null),
+            "updatedAt": wrapper.get("updatedAt").cloned().unwrap_or(Value::Null),
+        })))
+    });
+    let Some((created_at, updated_at)) = resolved else {
+        return;
+    };
+    if let Some(object) = target.as_object_mut() {
+        let missing_created = object
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty());
+        let missing_updated = object
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty());
+        if missing_created {
+            object.insert("createdAt".to_string(), Value::String(created_at));
+        }
+        if missing_updated {
+            object.insert("updatedAt".to_string(), Value::String(updated_at));
         }
     }
 }
 
-pub(super) fn hydrate_metadata_timestamps(value: &mut Value) {
-    let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) else {
-        return;
-    };
-    if metadata.contains_key("timestamps") {
-        return;
-    }
-    let created_at = metadata.get("createdAt").cloned();
-    let updated_at = metadata.get("updatedAt").cloned();
-    if created_at.is_none() && updated_at.is_none() {
-        return;
-    }
-    metadata.insert(
-        "timestamps".to_string(),
-        json!({
-            "createdAt": created_at.unwrap_or(Value::Null),
-            "updatedAt": updated_at.unwrap_or(Value::Null)
-        }),
-    );
+pub(super) fn apply_import_timestamps(record: &mut Value, envelope: &Value, payload: &Value) {
+    apply_timestamp_overrides(record, envelope, payload);
 }
 
-pub(super) fn inherit_wrapper_timestamps(record: &mut Value, wrapper: &Value) {
-    let Some(timestamps) = wrapper
-        .get("metadata")
-        .and_then(|metadata| metadata.get("timestamps"))
-        .cloned()
-    else {
-        return;
-    };
-    let Some(object) = record.as_object_mut() else {
-        return;
-    };
-    let metadata = object
-        .entry("metadata".to_string())
-        .or_insert_with(|| json!({}));
-    if let Some(metadata) = metadata.as_object_mut() {
-        metadata
-            .entry("timestamps".to_string())
-            .or_insert(timestamps);
+pub(super) fn array_from_envelope(data: &Value, keys: &[&str]) -> Vec<Value> {
+    for key in keys {
+        if let Some(items) = data.get(*key).and_then(Value::as_array) {
+            return items.clone();
+        }
     }
-}
-
-pub(super) fn apply_import_timestamps(record: &mut Value, payload: &Value) {
-    let mut timestamp_payload = payload.clone();
-    hydrate_metadata_timestamps(&mut timestamp_payload);
-    apply_timestamp_overrides(record, &Value::Null, &timestamp_payload);
-}
-
-pub(super) fn array_from_envelope(
-    data: &Value,
-    envelope: &Map<String, Value>,
-    key: &str,
-) -> Vec<Value> {
-    data.get(key)
-        .or_else(|| envelope.get(key))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    Vec::new()
 }
 
 pub(super) fn remap_imported_child_order(
-    value: Option<&Value>,
+    order: Option<&Value>,
     id_map: &HashMap<String, String>,
-    fallback: &[String],
+    records: &[Value],
 ) -> Vec<String> {
     let mut ordered = Vec::new();
-    if let Some(items) = value.and_then(Value::as_array) {
+    if let Some(items) = order.and_then(Value::as_array) {
         for item in items {
             let Some(old_id) = item.as_str() else {
                 continue;
@@ -102,9 +127,12 @@ pub(super) fn remap_imported_child_order(
             }
         }
     }
-    for new_id in fallback {
+    for record in records {
+        let Some(new_id) = record.get("id").and_then(Value::as_str) else {
+            continue;
+        };
         if !ordered.iter().any(|id| id == new_id) {
-            ordered.push(new_id.clone());
+            ordered.push(new_id.to_string());
         }
     }
     ordered

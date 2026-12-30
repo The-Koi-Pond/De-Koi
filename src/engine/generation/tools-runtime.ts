@@ -1,70 +1,62 @@
-import { BUILT_IN_TOOLS, type ToolDefinition } from "../contracts/types/agent";
 import type { IntegrationGateway } from "../capabilities/integrations";
-import type { LlmToolDefinition } from "../capabilities/llm";
 import type { StorageGateway } from "../capabilities/storage";
-import type { LorebookEntry } from "../contracts/types/lorebook";
+import { BUILT_IN_TOOLS, type ToolDefinition } from "../contracts/types/agent";
 import type { LLMToolCall, LLMToolDefinition } from "../generation-core/llm/base-provider";
-import { lorebookEntryPassesContextFilters } from "../generation-core/lorebooks/keyword-scanner";
 import { appendChatSummaryEntryToMetadata } from "../shared/text/chat-summary-entries";
-import { loadLorebookEntriesForActivationBatch, lorebookAppliesToContext } from "./active-lorebook-scanner";
-import type { GenerationCharacterContext, GenerationPersonaContext } from "./prompt-assembly";
 import {
   boolish,
+  hiddenFromAi,
   isRecord,
   newId,
   nowIso,
   parseRecord,
   readNumber,
   readString,
+  stringArray,
   type JsonRecord,
 } from "./runtime-records";
 import { characterWebResearchPresentation, type CharacterWebResearchPresentation } from "./web-research-presentation";
-
-/**
- * Narrow input shape consumed by tool runtime helpers.
- *
- * `GenerationAgentRuntimeInput` (in `agent-runner.ts`) extends this shape
- * structurally, so existing agent-path callers pass without change. The main
- * generation path constructs this directly from the chat record + assembly
- * output.
- */
-export interface ToolRuntimeInput {
-  chat: JsonRecord;
-  storedMessages?: JsonRecord[];
-  activatedLorebookEntries: Array<{
-    id: string;
-    name: string;
-    content: string;
-    tag: string;
-    matchedKeys?: string[];
-    keys?: string[];
-    secondaryKeys?: string[];
-  }>;
-  characters: GenerationCharacterContext[];
-  persona: GenerationPersonaContext | null;
-  chatSummary: string | null;
-  hideAutomatedSummarySourceMessages?: boolean;
-}
-
-export interface CustomToolRecord extends JsonRecord {
-  name: string;
-  description: string;
-  parametersSchema: unknown;
-  executionType: string;
-  webhookUrl: string | null;
-  staticResult: string | null;
-  enabled: string | boolean;
-}
-
-interface ToolDeps {
-  storage: StorageGateway;
-  integrations: IntegrationGateway;
-}
 
 export const LOREBOOK_WRITE_TOOL_NAME = "save_lorebook_entry";
 export const CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME = "request_character_web_research";
 export const CHARACTER_WEB_SEARCH_TOOL_NAME = "search_character_web";
 export const CHARACTER_WEB_READ_TOOL_NAME = "read_character_web_page";
+
+export const BUILT_IN_TOOL_MAP = new Map<string, ToolDefinition>(BUILT_IN_TOOLS.map((tool) => [tool.name, tool]));
+
+export const AGENT_ONLY_TOOL_NAMES = new Set<string>([LOREBOOK_WRITE_TOOL_NAME]);
+
+const MAX_LOREBOOK_ENTRY_CONTENT_BYTES = 64 * 1024;
+const MAX_LOREBOOK_ENTRY_DESCRIPTION_BYTES = 4 * 1024;
+const MAX_LOREBOOK_ENTRY_NAME_CHARS = 160;
+const MAX_LOREBOOK_ENTRY_KEYS = 24;
+const MAX_AGENT_STATE_UPDATES = 100;
+const MAX_AGENT_EVENTS = 100;
+const MAX_SUMMARY_HIDDEN_MESSAGES = 60;
+const MAX_LOREBOOK_SEARCH_RESULTS = 8;
+
+const chatMutationQueues = new Map<string, Promise<unknown>>();
+
+export interface ToolRuntimeInput {
+  chat: JsonRecord;
+  storedMessages?: JsonRecord[];
+  activatedLorebookEntries: ReadonlyArray<object>;
+  characters: ReadonlyArray<object>;
+  persona: object | null;
+  chatSummary: string | null;
+  hideAutomatedSummarySourceMessages?: boolean;
+}
+
+export interface CustomToolRecord {
+  id: string;
+  name: string;
+  description: string;
+  parametersSchema: unknown;
+  executionType: string;
+  staticResult?: unknown;
+  enabled?: boolean;
+  [key: string]: unknown;
+}
 
 export interface CharacterWebResearchGrant {
   id: string;
@@ -75,792 +67,18 @@ export interface CharacterWebResearchGrant {
   expiresAt: string;
 }
 
-function characterWebResearchRequestTool(presentation: CharacterWebResearchPresentation): LlmToolDefinition {
-  const presentationGuidance =
-    presentation === "quiet"
-      ? "Call this tool silently. Do not announce, narrate, or describe research. Put the short in-character reason only in the structured reason argument."
-      : 'A brief natural in-character lead-in is allowed. Never use canned permission boilerplate such as "I\'d like to check the web before I answer."';
-  return {
-    name: CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME,
-    description: [
-      "Request permission for one exact public-web query when outside facts would materially improve the reply.",
-      'Decide from the conversation whether research is useful. Do not wait for the user to say "search the web" or name this feature.',
-      "Use it for information that is current or likely to have changed, precise source-dependent claims, obscure facts, or material uncertainty where guessing would hurt the answer.",
-      "Do not use it for ordinary creative roleplay, opinions, casual conversation, facts already provided in context, or timeless facts you know confidently.",
-      "This tool creates a consent request and does not access the network.",
-      "If later web tools fail or return no usable evidence, do not invent results, sources, or source-backed claims.",
-      presentationGuidance,
-    ].join(" "),
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "One precise search query to ask the user to approve." },
-        reason: {
-          type: "string",
-          description:
-            "A short first-person, in-character reason explaining what you want to learn and why it matters.",
-        },
-        allowedDomains: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional public domains to constrain the approved search.",
-        },
-      },
-      required: ["query", "reason"],
-    },
-  };
-}
-
-function characterWebResearchActionGuidance(presentation: CharacterWebResearchPresentation): string {
-  const presentationGuidance =
-    presentation === "quiet"
-      ? "Do not narrate the search, page reads, retries, providers, HTTP details, or failures. Use successful evidence silently, then answer naturally."
-      : "A brief natural in-character transition is allowed, but never use canned research boilerplate or expose provider and HTTP details.";
-  return [
-    "If this tool fails or returns no usable evidence, Do not invent results, sources, or source-backed claims.",
-    "Acknowledge only what you could not verify in natural character voice.",
-    presentationGuidance,
-  ].join(" ");
-}
-
-function characterWebSearchTool(presentation: CharacterWebResearchPresentation): LlmToolDefinition {
-  return {
-    name: CHARACTER_WEB_SEARCH_TOOL_NAME,
-    description: [
-      "Search the public web using the exact query approved by the user for this turn.",
-      characterWebResearchActionGuidance(presentation),
-    ].join(" "),
-    parameters: {
-      type: "object",
-      properties: {
-        maxResults: { type: "number", description: "Number of results to return, from 1 to 8." },
-      },
-    },
-  };
-}
-
-function characterWebReadTool(presentation: CharacterWebResearchPresentation): LlmToolDefinition {
-  return {
-    name: CHARACTER_WEB_READ_TOOL_NAME,
-    description: [
-      "Read one public result page from the web search approved for this turn.",
-      characterWebResearchActionGuidance(presentation),
-    ].join(" "),
-    parameters: {
-      type: "object",
-      properties: {
-        url: { type: "string", description: "A public HTTP(S) result URL from the approved search." },
-      },
-      required: ["url"],
-    },
-  };
-}
-
-const chatMetadataQueues = new Map<string, Promise<void>>();
-const MAX_LOREBOOK_ENTRY_CONTENT_BYTES = 64 * 1024;
-const MAX_LOREBOOK_ENTRY_DESCRIPTION_BYTES = 4 * 1024;
-const MAX_LOREBOOK_ENTRY_NAME_LENGTH = 160;
-const MAX_LOREBOOK_ENTRY_KEYS = 24;
-
-export function normalizeToolCall(value: unknown): LLMToolCall | null {
-  if (!isRecord(value)) return null;
-  const rawFunction = isRecord(value.function) ? value.function : value;
-  const name = readString(rawFunction.name || value.name).trim();
-  if (!name) return null;
-  const rawArgs = rawFunction.arguments ?? value.arguments;
-  const args = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs ?? {});
-  return {
-    id: readString(value.id) || `tool-${name}-${Date.now().toString(36)}`,
-    name,
-    arguments: args,
-    function: {
-      name,
-      arguments: args,
-    },
-  };
-}
-
-function parseToolParameters(value: unknown): unknown {
-  if (!value) return { type: "object", properties: {} };
-  if (typeof value === "string") {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return { type: "object", properties: {} };
-    }
-  }
-  return value;
-}
-
-function customToolRecord(row: JsonRecord): CustomToolRecord | null {
-  const name = readString(row.name).trim();
-  if (!name || !boolish(row.enabled, false)) return null;
-  const executionType = readString(row.executionType, "static");
-  if (executionType !== "static" && executionType !== "webhook") return null;
-  return {
-    ...row,
-    name,
-    description: readString(row.description),
-    parametersSchema: parseToolParameters(row.parametersSchema),
-    executionType,
-    webhookUrl: readString(row.webhookUrl).trim() || null,
-    staticResult: readString(row.staticResult),
-    enabled: row.enabled as string | boolean,
-  };
-}
-
-export async function loadCustomTools(storage: StorageGateway): Promise<Map<string, CustomToolRecord>> {
-  const tools = new Map<string, CustomToolRecord>();
-  for (const row of await storage.list<JsonRecord>("custom-tools")) {
-    const tool = customToolRecord(row);
-    if (tool) tools.set(tool.name, tool);
-  }
-  return tools;
-}
-
-export function customToolDefinition(tool: CustomToolRecord): LLMToolDefinition {
-  return {
-    name: tool.name,
-    description: tool.description || `Run custom tool ${tool.name}.`,
-    parameters: tool.parametersSchema,
-  };
-}
-
-export const BUILT_IN_TOOL_MAP: Map<string, ToolDefinition> = new Map(BUILT_IN_TOOLS.map((tool) => [tool.name, tool]));
-
-export function builtInToolDefinition(name: string): LLMToolDefinition | null {
-  const tool = BUILT_IN_TOOL_MAP.get(name);
-  if (!tool) return null;
-  return {
-    name: tool.name,
-    description: tool.description,
-    parameters: tool.parameters,
-  };
-}
-
-export function stringifyToolResult(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (isRecord(value) && typeof value.result === "string") return value.result;
-  return JSON.stringify(value ?? null);
-}
-
-function toolArguments(call: LLMToolCall): JsonRecord {
-  const raw = call.function?.arguments || call.arguments || "{}";
-  if (typeof raw === "string") return parseRecord(raw);
-  return parseRecord(raw);
-}
-
-function stringArg(args: JsonRecord, key: string, fallback = ""): string {
-  return readString(args[key], fallback).trim();
-}
-
-function numberArg(args: JsonRecord, key: string, fallback: number): number {
-  return readNumber(args[key], fallback);
-}
-
-function stringArrayArg(args: JsonRecord, key: string): string[] {
-  const value = args[key];
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => readString(item).trim()).filter(Boolean);
-}
-
-function uniqueStrings(values: string[]): string[] {
-  const seen = new Set<string>();
-  return values.filter((value) => {
-    const trimmed = value.trim();
-    if (!trimmed || seen.has(trimmed)) return false;
-    seen.add(trimmed);
-    return true;
-  });
-}
-
-function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}
-
-function trimToUtf8Bytes(value: string, maxBytes: number): string {
-  if (utf8ByteLength(value) <= maxBytes) return value;
-  const chars = Array.from(value);
-  let lo = 0;
-  let hi = chars.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (utf8ByteLength(chars.slice(0, mid).join("")) <= maxBytes) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return chars.slice(0, lo).join("");
-}
-
-function toolError(message: string): never {
-  throw new Error(message);
-}
-
-function requireChatId(input: ToolRuntimeInput): string {
-  const chatId = readString(input.chat.id).trim();
-  if (!chatId) toolError("Tool requires a persisted chat id.");
-  return chatId;
-}
-
-function automatedSummarySourceMessageIds(input: ToolRuntimeInput): string[] {
-  const seen = new Set<string>();
-  return (input.storedMessages ?? [])
-    .filter((message) => !hiddenFromAiRecord(message))
-    .slice(-60)
-    .map((message) => readString(message.id).trim())
-    .filter((id) => {
-      if (!id || seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-}
-
-function hiddenFromAiRecord(message: JsonRecord): boolean {
-  const extra = parseRecord(message.extra);
-  return boolish(extra.hiddenFromAI ?? extra.hiddenFromAi, false);
-}
-
-async function hideSummarySourceMessages(storage: StorageGateway, messageIds: string[]): Promise<string[]> {
-  const results = await Promise.allSettled(
-    messageIds.map((messageId) => storage.patchChatMessageExtra(messageId, { hiddenFromAI: true, hiddenFromAi: true })),
-  );
-  const hiddenIds: string[] = [];
-  for (const [index, result] of results.entries()) {
-    const messageId = messageIds[index];
-    if (!messageId) continue;
-    if (result.status === "fulfilled") {
-      hiddenIds.push(messageId);
-    } else {
-      console.warn("[tools-runtime] Failed to hide automated summary source message", {
-        messageId,
-        error: result.reason,
-      });
-    }
-  }
-  return hiddenIds;
-}
-
-async function updateChatMetadata(
-  storage: StorageGateway,
-  input: ToolRuntimeInput,
-  updater: (metadata: JsonRecord) => JsonRecord,
-): Promise<JsonRecord> {
-  const chatId = requireChatId(input);
-  return withChatMetadataQueue(chatId, async () => {
-    const latestChat = (await storage.get<JsonRecord>("chats", chatId)) ?? input.chat;
-    const metadata = updater({ ...parseRecord(latestChat.metadata) });
-    await storage.update("chats", chatId, { metadata });
-    input.chat.metadata = metadata;
-    return metadata;
-  });
-}
-
-async function withChatMetadataQueue<T>(chatId: string, task: () => Promise<T>): Promise<T> {
-  const previous = chatMetadataQueues.get(chatId) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const queued = previous.catch(() => undefined).then(() => gate);
-  chatMetadataQueues.set(chatId, queued);
-  await previous.catch(() => undefined);
-  try {
-    return await task();
-  } finally {
-    release();
-    if (chatMetadataQueues.get(chatId) === queued) {
-      chatMetadataQueues.delete(chatId);
-    }
-  }
-}
-
-function rollDiceNotation(notation: string) {
-  const match = notation.trim().match(/^(\d*)d(\d+)([+-]\d+)?$/i);
-  if (!match) toolError("Dice notation must look like 1d20, 2d6, or 3d8+2.");
-  const count = Math.max(1, Math.min(100, Number(match[1] || "1")));
-  const sides = Math.max(2, Math.min(1000, Number(match[2])));
-  const modifier = Number(match[3] || "0");
-  const rolls = Array.from({ length: count }, () => Math.floor(Math.random() * sides) + 1);
-  return {
-    notation: `${count}d${sides}${modifier === 0 ? "" : modifier > 0 ? `+${modifier}` : modifier}`,
-    rolls,
-    modifier,
-    total: rolls.reduce((sum, value) => sum + value, 0) + modifier,
-  };
-}
-
-function lorebookToolEntryPassesContext(entry: LorebookEntry, input: ToolRuntimeInput): boolean {
-  return lorebookEntryPassesContextFilters(entry, {
-    activeCharacterIds: input.characters.map((character) => character.id),
-    activeCharacterTags: input.characters.flatMap((character) => character.tags),
-    generationTriggers: ["chat", readString(input.chat.mode || input.chat.chatMode)].filter(Boolean),
-  });
-}
-
-async function loadSearchableStoredLorebookEntries(
-  storage: StorageGateway,
-  input: ToolRuntimeInput,
-): Promise<LorebookEntry[]> {
-  const lorebooks = (await storage.list<JsonRecord>("lorebooks")).filter((book) =>
-    lorebookAppliesToContext(book, input.chat, input.characters, input.persona),
-  );
-  const entriesByBook = await loadLorebookEntriesForActivationBatch(storage, lorebooks);
-  return [...entriesByBook.values()].flat().filter((entry) => lorebookToolEntryPassesContext(entry, input));
-}
-
-async function searchLorebookTool(storage: StorageGateway, input: ToolRuntimeInput, args: JsonRecord) {
-  const query = stringArg(args, "query").toLowerCase();
-  if (!query) toolError("query is required.");
-  const category = stringArg(args, "category").toLowerCase();
-  const tokens = query.split(/\s+/).filter((token) => token.length > 1);
-  const rows = await loadSearchableStoredLorebookEntries(storage, input);
-  const storedById = new Map(rows.map((entry) => [entry.id, entry]));
-  const activatedIds = new Set(input.activatedLorebookEntries.map((entry) => entry.id).filter(Boolean));
-  const activated = input.activatedLorebookEntries.map((entry) => ({
-    id: entry.id,
-    name: storedById.get(entry.id)?.name || entry.name,
-    content: storedById.get(entry.id)?.content || entry.content,
-    tag: storedById.get(entry.id)?.tag || entry.tag,
-    keys: uniqueStrings([
-      ...(entry.matchedKeys ?? []),
-      ...(entry.keys ?? []),
-      ...(storedById.get(entry.id)?.keys ?? []),
-    ]),
-    secondaryKeys: uniqueStrings([...(entry.secondaryKeys ?? []), ...(storedById.get(entry.id)?.secondaryKeys ?? [])]),
-    source: "activated",
-  }));
-  const stored = rows
-    .filter((entry) => !activatedIds.has(entry.id))
-    .map((entry) => ({
-      id: entry.id,
-      name: entry.name || "Lorebook entry",
-      content: entry.content,
-      tag: entry.tag || String(entry.position),
-      keys: entry.keys,
-      secondaryKeys: entry.secondaryKeys,
-      source: "stored",
-    }));
-  const scored = [...activated, ...stored]
-    .filter((entry) => {
-      if (!entry.id) return false;
-      if (category && !`${entry.name} ${entry.tag}`.toLowerCase().includes(category)) return false;
-      return true;
-    })
-    .map((entry) => {
-      const keyText = [...entry.keys, ...entry.secondaryKeys].join(" ");
-      const haystack = `${entry.name} ${entry.tag} ${entry.content} ${keyText}`.toLowerCase();
-      const score =
-        (haystack.includes(query) ? 10 : 0) +
-        tokens.reduce((sum, token) => sum + (haystack.includes(token) ? 1 : 0), 0);
-      return { ...entry, score };
-    })
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 8)
-    .map((entry) => ({
-      id: entry.id,
-      name: entry.name,
-      tag: entry.tag || null,
-      source: entry.source,
-      score: entry.score,
-      keys: entry.keys.slice(0, 12),
-      secondaryKeys: entry.secondaryKeys.slice(0, 12),
-      content: entry.content.slice(0, 4000),
-    }));
-  return { query, entries: scored };
-}
-
-type LorebookWriteMode = "create" | "replace" | "append";
-
-function normalizeLorebookEntryName(value: unknown): string {
-  return readString(value).trim().slice(0, MAX_LOREBOOK_ENTRY_NAME_LENGTH);
-}
-
-function normalizeLorebookEntryContent(value: unknown): string {
-  return trimToUtf8Bytes(readString(value).trim(), MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
-}
-
-function normalizeLorebookEntryDescription(value: unknown): string | undefined {
-  const description = readString(value).trim();
-  return description ? trimToUtf8Bytes(description, MAX_LOREBOOK_ENTRY_DESCRIPTION_BYTES) : undefined;
-}
-
-function normalizeLorebookEntryKeys(value: unknown, fallbackName: string): string[] {
-  const raw = Array.isArray(value) ? value : [];
-  const keys = uniqueStrings(
-    raw
-      .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-      .filter(Boolean)
-      .slice(0, MAX_LOREBOOK_ENTRY_KEYS),
-  );
-  return keys.length > 0 ? keys : fallbackName ? [fallbackName] : [];
-}
-
-function normalizeLorebookWriteMode(value: unknown): LorebookWriteMode {
-  return value === "create" || value === "append" || value === "replace" ? value : "replace";
-}
-
-function normalizeLorebookEntryMatchKey(value: unknown): string {
-  return readString(value).trim().toLowerCase();
-}
-
-function normalizeLorebookAppendBlock(value: string): string {
-  return value
-    .replace(/\r\n/g, "\n")
-    .trim()
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n");
-}
-
-function lorebookContentHasAppendBlock(existingContent: string, content: string): boolean {
-  const normalizedContent = normalizeLorebookAppendBlock(content);
-  if (!normalizedContent) return false;
-  return existingContent
-    .split(/\n\s*\n+/)
-    .map(normalizeLorebookAppendBlock)
-    .filter(Boolean)
-    .some((block) => block === normalizedContent);
-}
-
-function resolveAgentWritableLorebookId(agent: JsonRecord): string | null {
-  const settings = parseRecord(agent.settings);
-  const lorebookWriteEnabled = boolish(settings.lorebookWriteEnabled, false);
-  if (!lorebookWriteEnabled) return null;
-
-  for (const key of ["writableLorebookId", "targetLorebookId"]) {
-    const value = readString(settings[key]).trim();
-    if (value) return value;
-  }
-
-  const writableIds = settings.writableLorebookIds;
-  if (Array.isArray(writableIds)) {
-    const first = writableIds.map((value) => readString(value).trim()).find(Boolean);
-    if (first) return first;
-  }
-
-  return null;
-}
-
-async function saveLorebookEntryTool(storage: StorageGateway, agent: JsonRecord, args: JsonRecord) {
-  const writableLorebookId = resolveAgentWritableLorebookId(agent);
-  if (!writableLorebookId) {
-    return { success: false, error: "Lorebook writing is not available in this context." };
-  }
-
-  const name = normalizeLorebookEntryName(args.name);
-  if (!name) return { success: false, error: "save_lorebook_entry requires a non-empty name" };
-
-  const content = normalizeLorebookEntryContent(args.content);
-  if (!content) return { success: false, error: "save_lorebook_entry requires non-empty content" };
-
-  const targetLorebook = await storage.get<JsonRecord>("lorebooks", writableLorebookId);
-  if (!targetLorebook) {
-    return { success: false, error: "Selected lorebook is no longer available.", lorebookId: writableLorebookId };
-  }
-
-  const description = normalizeLorebookEntryDescription(args.description);
-  const tag = stringArg(args, "tag").slice(0, 80) || undefined;
-  const keys = normalizeLorebookEntryKeys(args.keys, name);
-  const mode = normalizeLorebookWriteMode(args.mode);
-  const existingEntries = await storage.list<JsonRecord>("lorebook-entries", {
-    filters: { lorebookId: writableLorebookId },
-  });
-  const matchKey = normalizeLorebookEntryMatchKey(name);
-  const existing = existingEntries.find((entry) => normalizeLorebookEntryMatchKey(entry.name) === matchKey);
-  const sourceAgentId = readString(agent.id).trim() || null;
-
-  if (existing && mode === "create") {
-    return {
-      success: false,
-      applied: false,
-      error: "A lorebook entry with this name already exists.",
-      lorebookId: writableLorebookId,
-      entryId: readString(existing.id).trim() || null,
-      name,
-    };
-  }
-
-  if (!existing) {
-    const created = await storage.create<JsonRecord>("lorebook-entries", {
-      lorebookId: writableLorebookId,
-      name,
-      content,
-      description: description ?? "",
-      keys,
-      tag: tag ?? "",
-      enabled: true,
-      constant: false,
-      selective: false,
-      position: 0,
-      depth: 4,
-      role: "system",
-    });
-    return {
-      success: true,
-      applied: true,
-      action: "created",
-      lorebookId: writableLorebookId,
-      lorebookName: readString(targetLorebook.name),
-      entryId: readString(created.id).trim() || null,
-      name,
-      sourceAgentId,
-    };
-  }
-
-  const existingContent = readString(existing.content);
-  const rawNextContent =
-    mode === "append" && existingContent.trim()
-      ? lorebookContentHasAppendBlock(existingContent, content)
-        ? existingContent
-        : `${existingContent.trim()}\n\n${content}`
-      : content;
-  const nextContent = trimToUtf8Bytes(rawNextContent, MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
-  const existingKeys = Array.isArray(existing.keys)
-    ? existing.keys.map((key) => readString(key).trim()).filter(Boolean)
-    : [];
-  const patch: JsonRecord = {
-    content: nextContent,
-    description: description ?? readString(existing.description),
-    keys: uniqueStrings([...existingKeys, ...keys]),
-  };
-  if (tag !== undefined) patch.tag = tag;
-
-  const updated = await storage.update<JsonRecord>("lorebook-entries", readString(existing.id), patch);
-  return {
-    success: true,
-    applied: true,
-    action: mode === "append" ? "appended" : "replaced",
-    lorebookId: writableLorebookId,
-    lorebookName: readString(targetLorebook.name),
-    entryId: readString(updated.id).trim() || readString(existing.id).trim() || null,
-    name,
-    sourceAgentId,
-  };
-}
-
-export async function executeBuiltInTool(
-  deps: ToolDeps,
-  input: ToolRuntimeInput,
-  agent: JsonRecord,
-  call: LLMToolCall,
-): Promise<unknown> {
-  const { storage } = deps;
-  const toolName = call.function?.name || call.name;
-  const args = toolArguments(call);
-  const chatId = requireChatId(input);
-
-  switch (toolName) {
-    case "roll_dice": {
-      const notation = stringArg(args, "notation");
-      if (!notation) toolError("notation is required.");
-      return { ...rollDiceNotation(notation), reason: stringArg(args, "reason") || null };
-    }
-    case "update_game_state": {
-      const update = {
-        id: newId("game_state_update"),
-        createdAt: nowIso(),
-        type: stringArg(args, "type"),
-        target: stringArg(args, "target"),
-        key: stringArg(args, "key"),
-        value: stringArg(args, "value"),
-        description: stringArg(args, "description"),
-      };
-      if (!update.type || !update.target || !update.key) toolError("type, target, and key are required.");
-      const gameState = await withChatMetadataQueue(chatId, async () => {
-        const latestChat = (await storage.get<JsonRecord>("chats", chatId)) ?? input.chat;
-        const metadata = parseRecord(latestChat.metadata);
-        const updates = Array.isArray(metadata.agentGameStateUpdates) ? metadata.agentGameStateUpdates : [];
-        metadata.agentGameStateUpdates = [...updates, update].slice(-100);
-        const gameState = isRecord(latestChat.gameState) ? { ...latestChat.gameState } : {};
-        if (update.type === "location_change") gameState.location = update.value;
-        if (update.type === "time_advance") gameState.time = update.value;
-        await storage.update("chats", chatId, { metadata, gameState });
-        input.chat.metadata = metadata;
-        input.chat.gameState = gameState;
-        return gameState;
-      });
-      return { success: true, update, gameState };
-    }
-    case "set_expression": {
-      const characterName = stringArg(args, "characterName");
-      const expression = stringArg(args, "expression");
-      if (!characterName || !expression) toolError("characterName and expression are required.");
-      const metadata = await updateChatMetadata(storage, input, (current) => {
-        const expressions = parseRecord(current.agentExpressions);
-        expressions[characterName] = expression;
-        return { ...current, agentExpressions: expressions };
-      });
-      return { success: true, characterName, expression, expressions: metadata.agentExpressions };
-    }
-    case "trigger_event": {
-      const event = {
-        id: newId("agent_event"),
-        createdAt: nowIso(),
-        eventType: stringArg(args, "eventType"),
-        description: stringArg(args, "description"),
-        involvedCharacters: stringArrayArg(args, "involvedCharacters"),
-      };
-      if (!event.eventType || !event.description) toolError("eventType and description are required.");
-      await updateChatMetadata(storage, input, (current) => {
-        const events = Array.isArray(current.agentEvents) ? current.agentEvents : [];
-        return { ...current, agentEvents: [...events, event].slice(-100) };
-      });
-      return { success: true, event };
-    }
-    case "search_lorebook":
-      return searchLorebookTool(storage, input, args);
-    case LOREBOOK_WRITE_TOOL_NAME:
-      return saveLorebookEntryTool(storage, agent, args);
-    case "read_chat_summary":
-      return { summary: (input.chatSummary ?? readString(parseRecord(input.chat.metadata).summary)) || null };
-    case "append_chat_summary": {
-      const text = stringArg(args, "text");
-      if (!text) toolError("text is required.");
-      const now = nowIso();
-      const sourceMessageIds = automatedSummarySourceMessageIds(input);
-      const hiddenMessageIds = input.hideAutomatedSummarySourceMessages
-        ? await hideSummarySourceMessages(storage, sourceMessageIds)
-        : [];
-      const appended = await withChatMetadataQueue(chatId, async () => {
-        const latestChat = (await storage.get<JsonRecord>("chats", chatId)) ?? input.chat;
-        const metadata = parseRecord(latestChat.metadata);
-        const appended = appendChatSummaryEntryToMetadata(
-          metadata,
-          {
-            content: text,
-            origin: "automated",
-            sourceMode: "agent",
-            title: "Agent memory",
-            messageCount: sourceMessageIds.length || undefined,
-            messageIds: sourceMessageIds.length > 0 ? sourceMessageIds : undefined,
-          },
-          { now, createId: () => newId("summary") },
-        );
-        metadata.summaryEntries = appended.entries;
-        metadata.summary = appended.summary;
-        input.chat.metadata = metadata;
-        input.chatSummary = appended.summary;
-        await storage.update("chats", chatId, { metadata });
-        return appended;
-      });
-      return { success: true, entry: appended.entry, summary: appended.summary, hiddenMessageIds };
-    }
-    case "read_chat_variable": {
-      const key = stringArg(args, "key");
-      if (!key) toolError("key is required.");
-      const variables = parseRecord(parseRecord(input.chat.metadata).agentVariables);
-      return { key, value: typeof variables[key] === "string" ? variables[key] : null };
-    }
-    case "write_chat_variable": {
-      const key = stringArg(args, "key");
-      const value = stringArg(args, "value");
-      if (!key) toolError("key is required.");
-      await updateChatMetadata(storage, input, (current) => {
-        const variables = parseRecord(current.agentVariables);
-        variables[key] = value;
-        return { ...current, agentVariables: variables };
-      });
-      return { success: true, key, value };
-    }
-    default:
-      return null;
-  }
-}
-
-/**
- * Trivial wrapper around the custom-tools integration. Extracted so the main
- * generation path and the agent path execute custom tools through identical
- * code.
- */
-export async function customToolExecutor(
-  integrations: IntegrationGateway,
-  call: LLMToolCall,
-  tool?: CustomToolRecord | null,
-): Promise<string> {
-  const name = call.function?.name || call.name;
-  if (!tool) return stringifyToolResult({ error: `Tool not enabled for this context: ${name}` });
-  return stringifyToolResult(
-    await integrations.customTools.execute({
-      toolName: name,
-      arguments: toolArguments(call),
-    }),
-  );
-}
-
-// ──────────────────────────────────────────────
-// Main-path metadata gating (mode-neutral)
-// ──────────────────────────────────────────────
-
-function chatToolsEnabledFor(chat: JsonRecord): boolean {
-  return boolish(parseRecord(chat.metadata).enableTools, false);
-}
-
-type CharacterWebResearchGrantState = "valid" | "expired" | "missing" | "invalid";
-
-function characterWebResearchGrant(metadata: JsonRecord): {
-  grant: CharacterWebResearchGrant | null;
-  state: CharacterWebResearchGrantState;
-} {
-  if (metadata.characterWebResearchGrant == null) return { grant: null, state: "missing" };
-  const value = parseRecord(metadata.characterWebResearchGrant);
-  const id = readString(value.id).trim();
-  const query = readString(value.query).trim();
-  const requestMessageId = readString(value.requestMessageId).trim();
-  const grantedAt = readString(value.grantedAt).trim();
-  const expiresAt = readString(value.expiresAt).trim();
-  const expiresAtMs = Date.parse(expiresAt);
-  if (!id || !query || !requestMessageId || !grantedAt || !Number.isFinite(expiresAtMs))
-    return { grant: null, state: "invalid" };
-  if (expiresAtMs <= Date.now()) return { grant: null, state: "expired" };
-  const allowedDomains = Array.isArray(value.allowedDomains)
-    ? value.allowedDomains.map((domain) => readString(domain).trim()).filter(Boolean)
-    : [];
-  return {
-    grant: { id, query, requestMessageId, grantedAt, expiresAt, allowedDomains },
-    state: "valid",
-  };
-}
-
-function chatToolSelectionFor(chat: JsonRecord): { mode: "all" | "explicit"; activeIds: Set<string> } {
-  const metadata = parseRecord(chat.metadata);
-  const value = metadata.activeToolIds;
-  const activeIds = Array.isArray(value)
-    ? new Set(value.map((item) => readString(item).trim()).filter(Boolean))
-    : new Set<string>();
-  if (metadata.toolSelectionMode === "all") return { mode: "all", activeIds };
-  if (metadata.toolSelectionMode === "explicit" || activeIds.size > 0) return { mode: "explicit", activeIds };
-  return { mode: "all", activeIds };
-}
-
-// ──────────────────────────────────────────────
-// Main-path public API
-// ──────────────────────────────────────────────
-
-export const AGENT_ONLY_TOOL_NAMES = new Set([
-  LOREBOOK_WRITE_TOOL_NAME,
-  "read_chat_summary",
-  "append_chat_summary",
-  "read_chat_variable",
-  "write_chat_variable",
-]);
+type CharacterWebResearchGrantState = "active" | "expired" | "missing";
 
 export interface BuildMainToolDefinitionsArgs {
   chat: JsonRecord;
   storage: StorageGateway;
   integrations: IntegrationGateway;
+  now?: Date;
 }
 
 export interface MainToolDefinitions {
-  toolDefs: LlmToolDefinition[];
+  toolDefs: LLMToolDefinition[];
   customTools: Map<string, CustomToolRecord>;
-  /**
-   * Set of tool names that survived the filter and were actually advertised to
-   * the model. `executeMainToolCall` enforces this allowlist at dispatch time
-   * so a hallucinated or injected call to a filtered-out tool (agent-only,
-   * inactive, name-collided custom) cannot reach execution.
-   */
   allowedToolNames: Set<string>;
   characterWebResearchGrant: CharacterWebResearchGrant | null;
   characterWebResearchGrantState: CharacterWebResearchGrantState;
@@ -868,76 +86,8 @@ export interface MainToolDefinitions {
   characterWebResearchPresentation: CharacterWebResearchPresentation;
 }
 
-/**
- * Build the tool-definition set exposed to the main character LLM call.
- *
- * Returns `null` when chat-level tools are disabled or when the filtered set is
- * empty. The result is mode-neutral — it reads `chat.metadata.enableTools`,
- * `chat.metadata.toolSelectionMode`, and `chat.metadata.activeToolIds` and never
- * branches on `chat.mode`.
- *
- * Filtering rules:
- *  - Agent-only tools (`save_lorebook_entry`, `read_chat_summary`,
- *    `append_chat_summary`, `read_chat_variable`, `write_chat_variable`) are excluded from the main
- *    path; they remain exposed to agents via `buildAgentToolContext`.
- *  - Custom tools whose name collides with a built-in are dropped; the built-in
- *    wins. Mirrors staging `generate.routes.ts:5984-5990`.
- */
-export async function buildMainToolDefinitions(
-  args: BuildMainToolDefinitionsArgs,
-): Promise<MainToolDefinitions | null> {
-  const metadata = parseRecord(args.chat.metadata);
-  const webAccessEnabled = metadata.characterWebAccessEnabled === true;
-  const webResearchPolicy = metadata.characterWebResearchPolicy === "always" ? "always" : "ask";
-  const webResearchPresentation = characterWebResearchPresentation(metadata);
-  const webGrantResolution = webAccessEnabled
-    ? characterWebResearchGrant(metadata)
-    : { grant: null, state: "missing" as const };
-  const webGrant = webGrantResolution.grant;
-  const webToolDefs = webAccessEnabled
-    ? webGrant
-      ? [characterWebSearchTool(webResearchPresentation), characterWebReadTool(webResearchPresentation)]
-      : [characterWebResearchRequestTool(webResearchPresentation)]
-    : [];
-  const regularToolsEnabled = chatToolsEnabledFor(args.chat);
-  if (!regularToolsEnabled && webToolDefs.length === 0) return null;
-  const selection = chatToolSelectionFor(args.chat);
-  const filter = (name: string): boolean => {
-    if (!regularToolsEnabled) return false;
-    if (AGENT_ONLY_TOOL_NAMES.has(name)) return false;
-    return selection.mode === "all" || selection.activeIds.has(name);
-  };
-  const builtIns: LlmToolDefinition[] = [];
-  for (const tool of BUILT_IN_TOOLS) {
-    if (!filter(tool.name)) continue;
-    builtIns.push({ name: tool.name, description: tool.description, parameters: tool.parameters });
-  }
-  const loadedCustomTools = await loadCustomTools(args.storage);
-  const customTools = new Map<string, CustomToolRecord>();
-  const customs: LlmToolDefinition[] = [];
-  for (const tool of loadedCustomTools.values()) {
-    if (!filter(tool.name)) continue;
-    // Dedupe: built-in wins on name collision. Matches staging behavior.
-    if (BUILT_IN_TOOL_MAP.has(tool.name)) continue;
-    customTools.set(tool.name, tool);
-    customs.push(customToolDefinition(tool));
-  }
-  if (builtIns.length === 0 && customs.length === 0 && webToolDefs.length === 0) return null;
-  const toolDefs = [...builtIns, ...customs, ...webToolDefs];
-  const allowedToolNames = new Set<string>(toolDefs.map((tool) => tool.name));
-  return {
-    toolDefs,
-    customTools,
-    allowedToolNames,
-    characterWebResearchGrant: webGrant,
-    characterWebResearchGrantState: webGrantResolution.state,
-    characterWebResearchPolicy: webResearchPolicy,
-    characterWebResearchPresentation: webResearchPresentation,
-  };
-}
-
 export interface ExecuteMainToolCallArgs {
-  deps: ToolDeps;
+  deps: { storage: StorageGateway; integrations: IntegrationGateway };
   input: ToolRuntimeInput;
   customTools: Map<string, CustomToolRecord>;
   allowedToolNames: Set<string>;
@@ -946,95 +96,1111 @@ export interface ExecuteMainToolCallArgs {
   call: LLMToolCall;
 }
 
-/**
- * Execute a single tool call from the main character LLM stream.
- *
- * Dispatches on tool name only — built-in first (synthetic main-agent record),
- * then custom tools, then a sentinel error for unknown tools. Errors thrown by
- * the underlying executor propagate to the caller (no swallowing).
- */
-export async function executeMainToolCall(args: ExecuteMainToolCallArgs): Promise<string> {
-  const name = args.call.function?.name || args.call.name;
-  const isCharacterWebAction = name === CHARACTER_WEB_SEARCH_TOOL_NAME || name === CHARACTER_WEB_READ_TOOL_NAME;
-  if (!args.allowedToolNames.has(name)) {
-    if (isCharacterWebAction) {
-      const expired = args.characterWebResearchGrantState === "expired";
-      return stringifyToolResult({
-        error: {
-          code: expired ? "character_web_grant_expired" : "character_web_consent_required",
-          message: expired
-            ? "The one-turn web research grant expired. Ask the user to approve the exact query again."
-            : "This chat has no approved one-turn web research grant. Ask for consent before using web tools.",
-        },
-      });
+function enqueueChatMutation<T>(chatId: string, task: () => Promise<T>): Promise<T> {
+  const key = chatId || "__default__";
+  const previous = chatMutationQueues.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const settled = next.finally(() => {
+    if (chatMutationQueues.get(key) === settled) {
+      chatMutationQueues.delete(key);
     }
-    return stringifyToolResult({ error: `Tool not enabled for this chat: ${name}` });
+  });
+  chatMutationQueues.set(key, settled);
+  return next;
+}
+
+function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (utf8ByteLength(value) <= maxBytes) return value;
+  const encoder = new TextEncoder();
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (encoder.encode(value.slice(0, mid)).length <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
   }
-  if (BUILT_IN_TOOL_MAP.has(name)) {
-    const syntheticMainAgent: JsonRecord = { id: "main", type: "main", name: "Main Generation" };
-    return stringifyToolResult(await executeBuiltInTool(args.deps, args.input, syntheticMainAgent, args.call));
+  let end = low;
+  if (end > 0 && end < value.length) {
+    const code = value.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
   }
-  const toolArgs = toolArguments(args.call);
-  if (name === CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME) {
-    const query = stringArg(toolArgs, "query");
-    const reason = stringArg(toolArgs, "reason");
-    if (!query || !reason) return stringifyToolResult({ error: "A precise query and reason are required." });
-    return stringifyToolResult({
+  return value.slice(0, end);
+}
+
+function parseCallArguments(call: LLMToolCall): JsonRecord {
+  const raw = call.function?.arguments ?? call.arguments;
+  if (isRecord(raw)) return raw;
+  return parseRecord(raw);
+}
+
+export function normalizeToolCall(value: unknown): LLMToolCall | null {
+  if (!isRecord(value)) return null;
+  const fn = isRecord(value.function) ? value.function : null;
+  const name = readString(fn?.name ?? value.name).trim();
+  if (!name) return null;
+
+  const rawArgs = fn?.arguments ?? value.arguments;
+  let argumentsText = "{}";
+  if (typeof rawArgs === "string") {
+    argumentsText = rawArgs;
+  } else if (rawArgs !== undefined && rawArgs !== null) {
+    try {
+      argumentsText = JSON.stringify(rawArgs);
+    } catch {
+      argumentsText = "{}";
+    }
+  }
+
+  const id = readString(value.id).trim() || newId("tool");
+  return {
+    id,
+    name,
+    arguments: argumentsText,
+    function: {
+      name,
+      arguments: argumentsText,
+    },
+  };
+}
+
+export async function loadCustomTools(storage: StorageGateway): Promise<Map<string, CustomToolRecord>> {
+  const rows = await storage.list<JsonRecord>("custom-tools");
+  const tools = new Map<string, CustomToolRecord>();
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    if (!boolish(row.enabled, true)) continue;
+    const name = readString(row.name).trim();
+    if (!name || tools.has(name)) continue;
+    tools.set(name, {
+      ...row,
+      id: readString(row.id).trim() || name,
+      name,
+      description: readString(row.description).trim(),
+      parametersSchema: row.parametersSchema,
+      executionType: readString(row.executionType, "static").trim() || "static",
+      enabled: true,
+    });
+  }
+  return tools;
+}
+
+export function customToolDefinition(tool: CustomToolRecord): LLMToolDefinition {
+  const parsedSchema = parseRecord(tool.parametersSchema);
+  const parameters = Object.keys(parsedSchema).length > 0 ? parsedSchema : { type: "object", properties: {} };
+  return {
+    name: tool.name,
+    description: tool.description || `Run custom tool ${tool.name}.`,
+    parameters,
+  };
+}
+
+export function builtInToolDefinition(name: string): LLMToolDefinition | null {
+  const def = BUILT_IN_TOOL_MAP.get(name);
+  if (!def) return null;
+  return {
+    name: def.name,
+    description: def.description,
+    parameters: def.parameters,
+  };
+}
+
+export function stringifyToolResult(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value ?? null);
+  } catch {
+    return String(value);
+  }
+}
+
+function executeRollDice(args: JsonRecord): JsonRecord {
+  const notation = readString(args.notation).trim();
+  const reason = readString(args.reason).trim();
+  const match = notation.match(/^(\d*)\s*d\s*(\d+)\s*([+-]\s*\d+)?$/i);
+  if (!match) {
+    return {
+      success: false,
+      error: `Invalid dice notation "${notation}". Use format like 1d20, 2d6+3, or 4d8-1.`,
+    };
+  }
+  const count = match[1] ? Number.parseInt(match[1], 10) : 1;
+  const sides = Number.parseInt(match[2]!, 10);
+  const modifier = match[3] ? Number.parseInt(match[3].replace(/\s+/g, ""), 10) : 0;
+
+  if (!Number.isInteger(count) || count < 1 || count > 100) {
+    return { success: false, error: "Dice count must be between 1 and 100." };
+  }
+  if (!Number.isInteger(sides) || sides < 2 || sides > 1000) {
+    return { success: false, error: "Dice sides must be between 2 and 1000." };
+  }
+
+  const rolls: number[] = [];
+  let sum = 0;
+  for (let index = 0; index < count; index += 1) {
+    const roll = Math.floor(Math.random() * sides) + 1;
+    rolls.push(roll);
+    sum += roll;
+  }
+
+  return {
+    success: true,
+    notation,
+    count,
+    sides,
+    modifier,
+    rolls,
+    total: sum + modifier,
+    ...(reason ? { reason } : {}),
+  };
+}
+
+async function executeUpdateGameState(
+  storage: StorageGateway,
+  input: ToolRuntimeInput,
+  args: JsonRecord,
+): Promise<JsonRecord> {
+  const chatId = readString(input.chat.id).trim();
+  const updateType = readString(args.type).trim();
+  const target = readString(args.target).trim();
+  const key = readString(args.key).trim();
+  const value = readString(args.value).trim();
+  const description = readString(args.description).trim();
+
+  if (!updateType || !target || !key) {
+    return { success: false, error: "type, target, and key are required." };
+  }
+
+  const update = {
+    type: updateType,
+    target,
+    key,
+    value,
+    ...(description ? { description } : {}),
+    timestamp: nowIso(),
+  };
+
+  if (!chatId) {
+    return { success: true, applied: false, update };
+  }
+
+  return enqueueChatMutation(chatId, async () => {
+    const latestChat = (await storage.get<JsonRecord>("chats", chatId).catch(() => null)) ?? input.chat;
+    const metadata = parseRecord(latestChat.metadata);
+    const existing = Array.isArray(metadata.agentGameStateUpdates) ? metadata.agentGameStateUpdates : [];
+    const nextUpdates = [...existing, update].slice(-MAX_AGENT_STATE_UPDATES);
+
+    const gameState = parseRecord(latestChat.gameState);
+    let gameStateChanged = false;
+    if (updateType === "location_change" && value) {
+      gameState.location = value;
+      gameStateChanged = true;
+    } else if (updateType === "time_advance" && value) {
+      gameState.time = value;
+      gameStateChanged = true;
+    }
+
+    const nextMetadata = { ...metadata, agentGameStateUpdates: nextUpdates };
+    if (gameStateChanged) {
+      await storage.update("chats", chatId, {
+        metadata: nextMetadata,
+        gameState,
+      });
+      input.chat.gameState = gameState;
+    } else {
+      await storage.patchChatMetadata(chatId, { agentGameStateUpdates: nextUpdates });
+    }
+    input.chat.metadata = nextMetadata;
+
+    return { success: true, applied: true, update };
+  });
+}
+
+async function executeTriggerEvent(
+  storage: StorageGateway,
+  input: ToolRuntimeInput,
+  args: JsonRecord,
+): Promise<JsonRecord> {
+  const chatId = readString(input.chat.id).trim();
+  const eventType = readString(args.eventType).trim();
+  const description = readString(args.description).trim();
+  const involvedCharacters = stringArray(args.involvedCharacters);
+
+  if (!eventType || !description) {
+    return { success: false, error: "eventType and description are required." };
+  }
+
+  const event = {
+    eventType,
+    description,
+    involvedCharacters,
+    timestamp: nowIso(),
+  };
+
+  if (!chatId) {
+    return { success: true, applied: false, event };
+  }
+
+  return enqueueChatMutation(chatId, async () => {
+    const latestChat = (await storage.get<JsonRecord>("chats", chatId).catch(() => null)) ?? input.chat;
+    const metadata = parseRecord(latestChat.metadata);
+    const existing = Array.isArray(metadata.agentEvents) ? metadata.agentEvents : [];
+    const nextEvents = [...existing, event].slice(-MAX_AGENT_EVENTS);
+    await storage.patchChatMetadata(chatId, { agentEvents: nextEvents });
+    input.chat.metadata = { ...metadata, agentEvents: nextEvents };
+    return { success: true, applied: true, event };
+  });
+}
+
+function lorebookAppliesToChat(
+  lorebook: JsonRecord,
+  chatId: string,
+  characterIds: Set<string>,
+  personaId: string,
+): boolean {
+  if (!boolish(lorebook.enabled, true)) return false;
+  if (boolish(lorebook.isGlobal, false)) return true;
+
+  const scope = parseRecord(lorebook.scope);
+  const scopeMode = readString(scope.mode).trim().toLowerCase();
+  const scopeChatIds = new Set(stringArray(scope.chatIds));
+  if (scopeMode === "include" && chatId && !scopeChatIds.has(chatId)) return false;
+  if (scopeMode === "exclude" && chatId && scopeChatIds.has(chatId)) return false;
+
+  const lbChatId = readString(lorebook.chatId).trim();
+  if (lbChatId && chatId && lbChatId !== chatId) return false;
+
+  const lbCharIds = new Set([
+    ...stringArray(lorebook.characterIds),
+    ...(readString(lorebook.characterId).trim() ? [readString(lorebook.characterId).trim()] : []),
+  ]);
+  if (lbCharIds.size > 0 && ![...lbCharIds].some((id) => characterIds.has(id))) {
+    return false;
+  }
+
+  const lbPersonaIds = new Set([
+    ...stringArray(lorebook.personaIds),
+    ...(readString(lorebook.personaId).trim() ? [readString(lorebook.personaId).trim()] : []),
+  ]);
+  if (lbPersonaIds.size > 0 && (!personaId || !lbPersonaIds.has(personaId))) {
+    return false;
+  }
+
+  return true;
+}
+
+function scoreLorebookCandidate(entry: JsonRecord, queryLower: string, terms: string[]): number {
+  const name = readString(entry.name).toLowerCase();
+  const content = readString(entry.content).toLowerCase();
+  const tag = readString(entry.tag).toLowerCase();
+  const keys = stringArray(entry.keys).map((key) => key.toLowerCase());
+
+  let score = 0;
+  if (name === queryLower) score += 20;
+  else if (name.includes(queryLower)) score += 10;
+  if (keys.some((key) => key === queryLower)) score += 15;
+  else if (keys.some((key) => key.includes(queryLower))) score += 8;
+  if (content.includes(queryLower)) score += 6;
+  if (tag && tag.includes(queryLower)) score += 4;
+
+  for (const term of terms) {
+    if (name.includes(term)) score += 4;
+    if (keys.some((key) => key.includes(term))) score += 3;
+    if (tag && tag.includes(term)) score += 2;
+    if (content.includes(term)) score += 1;
+  }
+  return score;
+}
+
+async function executeSearchLorebook(
+  storage: StorageGateway,
+  input: ToolRuntimeInput,
+  args: JsonRecord,
+): Promise<JsonRecord> {
+  const query = readString(args.query).trim();
+  const categoryFilter = readString(args.category).trim().toLowerCase();
+  if (!query) {
+    return { success: false, error: "Search query is required." };
+  }
+
+  const queryLower = query.toLowerCase();
+  const terms = Array.from(
+    new Set(
+      queryLower
+        .split(/\W+/)
+        .map((term) => term.trim())
+        .filter((term) => term.length >= 2),
+    ),
+  );
+
+  const chatId = readString(input.chat.id).trim();
+  const characterIds = new Set(
+    input.characters.map((character) => (isRecord(character) ? readString(character.id).trim() : "")).filter(Boolean),
+  );
+  const personaId = isRecord(input.persona) ? readString(input.persona.id).trim() : "";
+
+  const candidates = new Map<string, JsonRecord>();
+  const addCandidate = (entry: JsonRecord, fallbackCategory = "") => {
+    if (!boolish(entry.enabled, true)) return;
+    const id = readString(entry.id).trim();
+    const name = readString(entry.name).trim();
+    const content = readString(entry.content).trim();
+    if (!name && !content) return;
+    const dedupeKey = id || `${name.toLowerCase()}::${content.slice(0, 120)}`;
+    if (candidates.has(dedupeKey)) return;
+    candidates.set(dedupeKey, {
+      ...entry,
+      category: readString(entry.category).trim() || fallbackCategory,
+    });
+  };
+
+  for (const activated of input.activatedLorebookEntries) {
+    if (isRecord(activated)) addCandidate(activated);
+  }
+
+  const lorebooks = await storage.list<JsonRecord>("lorebooks").catch(() => []);
+  const scopedLorebooks = lorebooks.filter((lb) => {
+    if (!isRecord(lb)) return false;
+    if (categoryFilter && readString(lb.category).trim().toLowerCase() !== categoryFilter) return false;
+    return lorebookAppliesToChat(lb, chatId, characterIds, personaId);
+  });
+
+  if (scopedLorebooks.length > 0) {
+    const categoryById = new Map<string, string>();
+    const ids: string[] = [];
+    for (const lb of scopedLorebooks) {
+      const id = readString(lb.id).trim();
+      if (!id) continue;
+      ids.push(id);
+      categoryById.set(id, readString(lb.category).trim());
+    }
+
+    let storedEntries: JsonRecord[] = [];
+    if (storage.listLorebookEntriesByLorebookIds) {
+      storedEntries = await storage.listLorebookEntriesByLorebookIds<JsonRecord>(ids).catch(() => []);
+    } else {
+      const lists = await Promise.all(ids.map((id) => storage.listLorebookEntries<JsonRecord>(id).catch(() => [])));
+      storedEntries = lists.flat();
+    }
+    for (const entry of storedEntries) {
+      if (!isRecord(entry)) continue;
+      const lbId = readString(entry.lorebookId).trim();
+      addCandidate(entry, categoryById.get(lbId) ?? "");
+    }
+  }
+
+  const scored: Array<{ entry: JsonRecord; score: number }> = [];
+  for (const entry of candidates.values()) {
+    const entryCategory = readString(entry.category).trim().toLowerCase();
+    const entryTag = readString(entry.tag).trim().toLowerCase();
+    if (categoryFilter && entryCategory && entryCategory !== categoryFilter && entryTag !== categoryFilter) {
+      continue;
+    }
+    const score = scoreLorebookCandidate(entry, queryLower, terms);
+    if (score > 0) {
+      scored.push({ entry, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored.slice(0, MAX_LOREBOOK_SEARCH_RESULTS).map(({ entry }) => ({
+    id: readString(entry.id).trim() || undefined,
+    name: readString(entry.name).trim(),
+    content: readString(entry.content).trim(),
+    keys: stringArray(entry.keys),
+    tag: readString(entry.tag).trim() || undefined,
+    lorebookId: readString(entry.lorebookId).trim() || undefined,
+  }));
+
+  return {
+    success: true,
+    query,
+    total: scored.length,
+    results: top,
+  };
+}
+
+function normalizeLorebookKeys(rawKeys: unknown): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of stringArray(rawKeys)) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const lowered = trimmed.toLowerCase();
+    if (seen.has(lowered)) continue;
+    seen.add(lowered);
+    normalized.push(trimmed);
+    if (normalized.length >= MAX_LOREBOOK_ENTRY_KEYS) break;
+  }
+  return normalized;
+}
+
+function mergeLorebookKeys(existing: unknown, incoming: string[]): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const key of [...normalizeLorebookKeys(existing), ...incoming]) {
+    const lowered = key.toLowerCase();
+    if (seen.has(lowered)) continue;
+    seen.add(lowered);
+    merged.push(key);
+    if (merged.length >= MAX_LOREBOOK_ENTRY_KEYS) break;
+  }
+  return merged;
+}
+
+function appendLorebookParagraphs(existingContent: string, addition: string): string {
+  const trimmedExisting = existingContent.trim();
+  const trimmedAddition = addition.trim();
+  if (!trimmedExisting) return truncateUtf8Bytes(trimmedAddition, MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
+  if (!trimmedAddition) return truncateUtf8Bytes(trimmedExisting, MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
+
+  const existingBlocks = new Set(
+    trimmedExisting
+      .split(/\n\s*\n/)
+      .map((block) => block.trim())
+      .filter(Boolean),
+  );
+  const newBlocks = trimmedAddition
+    .split(/\n\s*\n/)
+    .map((block) => block.trim())
+    .filter((block) => block.length > 0 && !existingBlocks.has(block));
+
+  if (newBlocks.length === 0) {
+    return truncateUtf8Bytes(trimmedExisting, MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
+  }
+
+  const combined = `${trimmedExisting}\n\n${newBlocks.join("\n\n")}`;
+  return truncateUtf8Bytes(combined, MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
+}
+
+function resolveWritableLorebookIds(agent: JsonRecord | null): string[] {
+  if (!isRecord(agent)) return [];
+  const settings = parseRecord(agent.settings);
+  if (!boolish(settings.lorebookWriteEnabled, false)) return [];
+
+  const candidates = [
+    readString(settings.writableLorebookId).trim(),
+    readString(settings.targetLorebookId).trim(),
+    ...stringArray(settings.writableLorebookIds).map((id) => id.trim()),
+  ].filter(Boolean);
+
+  return Array.from(new Set(candidates));
+}
+
+async function executeSaveLorebookEntry(
+  storage: StorageGateway,
+  agent: JsonRecord | null,
+  args: JsonRecord,
+): Promise<JsonRecord> {
+  const writableIds = resolveWritableLorebookIds(agent);
+  if (writableIds.length === 0) {
+    return { success: false, error: "Lorebook writing is not available in this context." };
+  }
+
+  const requestedLorebookId = readString(args.lorebookId).trim();
+  const lorebookId =
+    requestedLorebookId && writableIds.includes(requestedLorebookId) ? requestedLorebookId : writableIds[0]!;
+
+  const lorebook = await storage.get<JsonRecord>("lorebooks", lorebookId);
+  if (!isRecord(lorebook)) {
+    return { success: false, error: "Target lorebook was not found." };
+  }
+
+  const name = readString(args.name).trim().slice(0, MAX_LOREBOOK_ENTRY_NAME_CHARS);
+  const rawContent = readString(args.content).trim();
+  if (!name) return { success: false, error: "Entry name is required." };
+  if (!rawContent) return { success: false, error: "Entry content is required." };
+
+  const content = truncateUtf8Bytes(rawContent, MAX_LOREBOOK_ENTRY_CONTENT_BYTES);
+  const hasDescription = args.description !== undefined && args.description !== null;
+  const incomingDescription = hasDescription
+    ? truncateUtf8Bytes(readString(args.description).trim(), MAX_LOREBOOK_ENTRY_DESCRIPTION_BYTES)
+    : undefined;
+  const incomingKeys = normalizeLorebookKeys(args.keys);
+  const hasTag = args.tag !== undefined && args.tag !== null;
+  const incomingTag = hasTag ? readString(args.tag).trim() : undefined;
+
+  const rawMode = readString(args.mode).trim().toLowerCase();
+  const mode: "create" | "replace" | "append" =
+    rawMode === "create" || rawMode === "append" || rawMode === "replace" ? rawMode : "replace";
+
+  const sourceAgentId = readString(agent?.id).trim() || null;
+  const lorebookName = readString(lorebook.name).trim();
+
+  const existingEntries = await storage.listLorebookEntries<JsonRecord>(lorebookId);
+  const matched = existingEntries.find(
+    (entry) => isRecord(entry) && readString(entry.name).trim().toLowerCase() === name.toLowerCase(),
+  );
+
+  if (matched && mode === "create") {
+    return {
+      success: false,
+      applied: false,
+      error: "A lorebook entry with this name already exists.",
+      lorebookId,
+      entryId: readString(matched.id).trim(),
+      name,
+    };
+  }
+
+  if (!matched) {
+    const created = await storage.create<JsonRecord>("lorebook-entries", {
+      lorebookId,
+      name,
+      content,
+      description: incomingDescription ?? "",
+      keys: incomingKeys,
+      tag: incomingTag ?? "",
+      enabled: true,
+      role: "system",
+    });
+    return {
+      success: true,
+      applied: true,
+      action: "created",
+      lorebookId,
+      lorebookName,
+      entryId: readString(created.id).trim(),
+      name,
+      sourceAgentId,
+    };
+  }
+
+  const entryId = readString(matched.id).trim();
+  const nextKeys = mergeLorebookKeys(matched.keys, incomingKeys);
+  const nextDescription = incomingDescription !== undefined ? incomingDescription : readString(matched.description);
+
+  if (mode === "append") {
+    const nextContent = appendLorebookParagraphs(readString(matched.content), content);
+    const patch: JsonRecord = {
+      content: nextContent,
+      description: nextDescription,
+      keys: nextKeys,
+      ...(incomingTag !== undefined ? { tag: incomingTag } : {}),
+    };
+    await storage.update("lorebook-entries", entryId, patch);
+    return {
+      success: true,
+      applied: true,
+      action: "appended",
+      lorebookId,
+      lorebookName,
+      entryId,
+      name,
+      sourceAgentId,
+    };
+  }
+
+  const patch: JsonRecord = {
+    content,
+    description: nextDescription,
+    keys: nextKeys,
+    ...(incomingTag !== undefined ? { tag: incomingTag } : {}),
+  };
+  await storage.update("lorebook-entries", entryId, patch);
+  return {
+    success: true,
+    applied: true,
+    action: "replaced",
+    lorebookId,
+    lorebookName,
+    entryId,
+    name,
+    sourceAgentId,
+  };
+}
+
+async function executeAppendChatSummary(
+  storage: StorageGateway,
+  input: ToolRuntimeInput,
+  args: JsonRecord,
+): Promise<JsonRecord> {
+  const chatId = readString(input.chat.id).trim();
+  const text = readString(args.text ?? args.summary).trim();
+  if (!text) return { success: false, error: "Summary text is required." };
+  if (!chatId) return { success: false, error: "Chat ID is required to append a summary." };
+
+  return enqueueChatMutation(chatId, async () => {
+    const latestChat = (await storage.get<JsonRecord>("chats", chatId).catch(() => null)) ?? input.chat;
+    const metadata = parseRecord(latestChat.metadata);
+    const appended = appendChatSummaryEntryToMetadata(metadata, { content: text });
+
+    await storage.patchChatMetadata(chatId, {
+      summary: appended.summary,
+      summaryEntries: appended.entries,
+    });
+    input.chat.metadata = {
+      ...metadata,
+      summary: appended.summary,
+      summaryEntries: appended.entries,
+    };
+    input.chatSummary = appended.summary;
+
+    let hiddenCount = 0;
+    if (input.hideAutomatedSummarySourceMessages === true) {
+      const messages = input.storedMessages ?? (await storage.listChatMessages<JsonRecord>(chatId).catch(() => []));
+      const visible = messages
+        .filter((message) => isRecord(message) && !hiddenFromAi(message) && readString(message.id).trim())
+        .slice(-MAX_SUMMARY_HIDDEN_MESSAGES);
+      for (const message of visible) {
+        const messageId = readString(message.id).trim();
+        await storage.patchChatMessageExtra(messageId, { hiddenFromAI: true });
+        hiddenCount += 1;
+      }
+    }
+
+    return {
+      success: true,
+      entry: appended.entry,
+      summary: appended.summary,
+      hiddenCount,
+    };
+  });
+}
+
+async function executeWriteChatVariable(
+  storage: StorageGateway,
+  input: ToolRuntimeInput,
+  args: JsonRecord,
+): Promise<JsonRecord> {
+  const chatId = readString(input.chat.id).trim();
+  const key = readString(args.key).trim();
+  const value = readString(args.value);
+  if (!key) return { success: false, error: "Variable key is required." };
+  if (!chatId) return { success: false, error: "Chat ID is required." };
+
+  return enqueueChatMutation(chatId, async () => {
+    const latestChat = (await storage.get<JsonRecord>("chats", chatId).catch(() => null)) ?? input.chat;
+    const metadata = parseRecord(latestChat.metadata);
+    const variables = { ...parseRecord(metadata.chatVariables), [key]: value };
+    await storage.patchChatMetadata(chatId, { chatVariables: variables });
+    input.chat.metadata = { ...metadata, chatVariables: variables };
+    return { success: true, key, value };
+  });
+}
+
+async function executeMusicTool(
+  integrations: IntegrationGateway,
+  toolName: string,
+  args: JsonRecord,
+): Promise<unknown> {
+  const music = integrations.music;
+  if (!music) {
+    return { success: false, error: "Music integration is unavailable." };
+  }
+  switch (toolName) {
+    case "music_get_current_playback":
+      return music.status(args);
+    case "music_resolve_candidates":
+      return music.searchCandidates(args);
+    case "music_play":
+      return music.play(args);
+    case "music_set_volume":
+      return music.setVolume({ volume: readNumber(args.volume, 50) });
+    case "music_feedback":
+      return { success: true, recorded: true, action: readString(args.action), videoId: readString(args.videoId) };
+    default:
+      return { success: false, error: `Unknown music tool: ${toolName}` };
+  }
+}
+
+export async function executeBuiltInTool(
+  deps: { storage: StorageGateway; integrations: IntegrationGateway },
+  input: ToolRuntimeInput,
+  agent: JsonRecord | null,
+  call: LLMToolCall,
+): Promise<unknown> {
+  const toolName = readString(call.function?.name || call.name).trim();
+  const args = parseCallArguments(call);
+
+  switch (toolName) {
+    case "roll_dice":
+      return executeRollDice(args);
+    case "update_game_state":
+      return executeUpdateGameState(deps.storage, input, args);
+    case "set_expression":
+      return {
+        success: true,
+        characterName: readString(args.characterName).trim(),
+        expression: readString(args.expression).trim(),
+      };
+    case "trigger_event":
+      return executeTriggerEvent(deps.storage, input, args);
+    case "search_lorebook":
+      return executeSearchLorebook(deps.storage, input, args);
+    case LOREBOOK_WRITE_TOOL_NAME:
+      return executeSaveLorebookEntry(deps.storage, agent, args);
+    case "read_chat_summary": {
+      const metadata = parseRecord(input.chat.metadata);
+      return {
+        success: true,
+        summary: input.chatSummary ?? (readString(metadata.summary).trim() || ""),
+      };
+    }
+    case "append_chat_summary":
+      return executeAppendChatSummary(deps.storage, input, args);
+    case "read_chat_variable": {
+      const key = readString(args.key).trim();
+      const metadata = parseRecord(input.chat.metadata);
+      const variables = parseRecord(metadata.chatVariables ?? metadata.variables);
+      const exists = Object.prototype.hasOwnProperty.call(variables, key);
+      return {
+        success: true,
+        key,
+        value: exists ? variables[key] : null,
+        found: exists,
+      };
+    }
+    case "write_chat_variable":
+      return executeWriteChatVariable(deps.storage, input, args);
+    case "music_get_current_playback":
+    case "music_resolve_candidates":
+    case "music_play":
+    case "music_set_volume":
+    case "music_feedback":
+      return executeMusicTool(deps.integrations, toolName, args);
+    default:
+      return { success: false, error: `Unknown built-in tool: ${toolName}` };
+  }
+}
+
+export async function customToolExecutor(
+  integrations: IntegrationGateway,
+  call: LLMToolCall,
+  tool?: CustomToolRecord,
+): Promise<unknown> {
+  if (tool?.executionType === "static") {
+    return tool.staticResult ?? "";
+  }
+  const toolName = readString(call.function?.name || call.name).trim();
+  const args = parseCallArguments(call);
+  return integrations.customTools.execute({
+    toolName,
+    arguments: args,
+  });
+}
+
+function parseCharacterWebResearchGrant(
+  rawGrant: unknown,
+  now: Date,
+): { grant: CharacterWebResearchGrant | null; state: CharacterWebResearchGrantState } {
+  if (!isRecord(rawGrant)) {
+    return { grant: null, state: "missing" };
+  }
+  const id = readString(rawGrant.id).trim();
+  const query = readString(rawGrant.query).trim();
+  const expiresAt = readString(rawGrant.expiresAt).trim();
+  if (!id || !query || !expiresAt) {
+    return { grant: null, state: "missing" };
+  }
+  const expiresMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expiresMs) || expiresMs <= now.getTime()) {
+    return { grant: null, state: "expired" };
+  }
+  return {
+    grant: {
+      id,
+      query,
+      allowedDomains: stringArray(rawGrant.allowedDomains)
+        .map((domain) => domain.trim())
+        .filter(Boolean),
+      requestMessageId: readString(rawGrant.requestMessageId).trim(),
+      grantedAt: readString(rawGrant.grantedAt).trim(),
+      expiresAt,
+    },
+    state: "active",
+  };
+}
+
+function buildCharacterWebResearchRequestToolDef(presentation: CharacterWebResearchPresentation): LLMToolDefinition {
+  const presentationGuidance =
+    presentation === "visible"
+      ? "You may offer a brief natural in-character lead-in before requesting research. Never use canned permission boilerplate."
+      : "Call this tool silently without announcing, telegraphing, or narrating the lookup in your reply.";
+
+  return {
+    name: CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME,
+    description:
+      `Request permission to look up a real-world fact online when information is current or likely to have changed. ` +
+      `Do not wait for the user to say to check the web when verifying a real-world detail would genuinely help, ` +
+      `and do not use this for ordinary creative roleplay or details already established in the scene. ${presentationGuidance}`,
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Exact concise web search query to request approval for.",
+        },
+        reason: {
+          type: "string",
+          description: "Brief plain-language explanation of why this lookup is needed.",
+        },
+        allowedDomains: {
+          type: "array",
+          description: "Optional list of specific domains to restrict reading to.",
+          items: { type: "string" },
+        },
+      },
+      required: ["query", "reason"],
+    },
+  };
+}
+
+function buildCharacterWebSearchToolDef(grant: CharacterWebResearchGrant): LLMToolDefinition {
+  return {
+    name: CHARACTER_WEB_SEARCH_TOOL_NAME,
+    description:
+      `Search the public web for the approved exact query "${grant.query}". ` +
+      `Do not invent facts, dates, or citations if results are empty or unavailable. ` +
+      `Do not narrate tool calls, search steps, or lookup mechanics in your reply.`,
+    parameters: {
+      type: "object",
+      properties: {
+        maxResults: {
+          type: "number",
+          description: "Maximum number of search results to return (1 to 8, default 5).",
+        },
+      },
+    },
+  };
+}
+
+function buildCharacterWebReadToolDef(grant: CharacterWebResearchGrant): LLMToolDefinition {
+  return {
+    name: CHARACTER_WEB_READ_TOOL_NAME,
+    description:
+      `Read a web page returned for the approved exact query "${grant.query}". ` +
+      `Do not invent page content if reading fails or returns empty text. ` +
+      `Do not narrate tool calls, browsing steps, or lookup mechanics in your reply.`,
+    parameters: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "URL of the page to read.",
+        },
+      },
+      required: ["url"],
+    },
+  };
+}
+
+export async function buildMainToolDefinitions(
+  args: BuildMainToolDefinitionsArgs,
+): Promise<MainToolDefinitions | null> {
+  const metadata = parseRecord(args.chat.metadata);
+  const enableTools = boolish(metadata.enableTools, false);
+  const webAccessEnabled = boolish(metadata.characterWebAccessEnabled, false);
+  if (!enableTools && !webAccessEnabled) return null;
+
+  const allCustomTools = await loadCustomTools(args.storage);
+  const toolDefs: LLMToolDefinition[] = [];
+  const customTools = new Map<string, CustomToolRecord>();
+  const allowedToolNames = new Set<string>();
+
+  if (enableTools) {
+    const customById = new Map<string, CustomToolRecord>();
+    for (const tool of allCustomTools.values()) {
+      customById.set(tool.id, tool);
+    }
+
+    const rawSelectionMode = readString(metadata.toolSelectionMode).trim().toLowerCase();
+    const activeToolIds = stringArray(metadata.activeToolIds)
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const selectionMode: "all" | "explicit" =
+      rawSelectionMode === "explicit"
+        ? "explicit"
+        : rawSelectionMode === "all"
+          ? "all"
+          : activeToolIds.length > 0
+            ? "explicit"
+            : "all";
+
+    if (selectionMode === "all") {
+      for (const builtIn of BUILT_IN_TOOLS) {
+        if (AGENT_ONLY_TOOL_NAMES.has(builtIn.name)) continue;
+        if (allowedToolNames.has(builtIn.name)) continue;
+        toolDefs.push({
+          name: builtIn.name,
+          description: builtIn.description,
+          parameters: builtIn.parameters,
+        });
+        allowedToolNames.add(builtIn.name);
+      }
+      for (const custom of allCustomTools.values()) {
+        if (AGENT_ONLY_TOOL_NAMES.has(custom.name) || allowedToolNames.has(custom.name)) continue;
+        toolDefs.push(customToolDefinition(custom));
+        customTools.set(custom.name, custom);
+        allowedToolNames.add(custom.name);
+      }
+    } else {
+      for (const id of activeToolIds) {
+        if (AGENT_ONLY_TOOL_NAMES.has(id) || allowedToolNames.has(id)) continue;
+        const builtIn = builtInToolDefinition(id);
+        if (builtIn) {
+          toolDefs.push(builtIn);
+          allowedToolNames.add(builtIn.name);
+          continue;
+        }
+        const custom = allCustomTools.get(id) ?? customById.get(id);
+        if (custom && !AGENT_ONLY_TOOL_NAMES.has(custom.name) && !allowedToolNames.has(custom.name)) {
+          toolDefs.push(customToolDefinition(custom));
+          customTools.set(custom.name, custom);
+          allowedToolNames.add(custom.name);
+        }
+      }
+    }
+  }
+
+  const policy: "ask" | "always" = metadata.characterWebResearchPolicy === "always" ? "always" : "ask";
+  const presentation = characterWebResearchPresentation(metadata);
+  const { grant, state: grantState } = parseCharacterWebResearchGrant(
+    metadata.characterWebResearchGrant,
+    args.now ?? new Date(),
+  );
+
+  if (webAccessEnabled) {
+    if (grant) {
+      for (const webTool of [buildCharacterWebSearchToolDef(grant), buildCharacterWebReadToolDef(grant)]) {
+        if (!allowedToolNames.has(webTool.name)) {
+          toolDefs.push(webTool);
+          allowedToolNames.add(webTool.name);
+        }
+      }
+    } else {
+      const requestTool = buildCharacterWebResearchRequestToolDef(presentation);
+      if (!allowedToolNames.has(requestTool.name)) {
+        toolDefs.push(requestTool);
+        allowedToolNames.add(requestTool.name);
+      }
+    }
+  }
+
+  if (toolDefs.length === 0) return null;
+
+  return {
+    toolDefs,
+    customTools,
+    allowedToolNames,
+    characterWebResearchGrant: grant,
+    characterWebResearchGrantState: grantState,
+    characterWebResearchPolicy: policy,
+    characterWebResearchPresentation: presentation,
+  };
+}
+
+function toolErrorJson(code: string, message: string): string {
+  return JSON.stringify({ error: { code, message } });
+}
+
+export async function executeMainToolCall(args: ExecuteMainToolCallArgs): Promise<string> {
+  const toolName = readString(args.call.function?.name || args.call.name).trim();
+  const parsedArgs = parseCallArguments(args.call);
+
+  if (!args.allowedToolNames.has(toolName)) {
+    if (toolName === CHARACTER_WEB_SEARCH_TOOL_NAME || toolName === CHARACTER_WEB_READ_TOOL_NAME) {
+      if (args.characterWebResearchGrantState === "expired") {
+        return toolErrorJson(
+          "character_web_grant_expired",
+          "The approved web research grant has expired. Request permission again.",
+        );
+      }
+      return toolErrorJson(
+        "character_web_consent_required",
+        "Web research requires user consent before searching or reading pages.",
+      );
+    }
+    return toolErrorJson("tool_not_allowed", `Tool "${toolName}" is not enabled for this chat.`);
+  }
+
+  if (toolName === CHARACTER_WEB_RESEARCH_REQUEST_TOOL_NAME) {
+    const query = readString(parsedArgs.query).trim();
+    const reason = readString(parsedArgs.reason).trim();
+    const allowedDomains = stringArray(parsedArgs.allowedDomains)
+      .map((domain) => domain.trim())
+      .filter(Boolean);
+    if (!query || !reason) {
+      return toolErrorJson("invalid_tool_arguments", "Both query and reason are required.");
+    }
+    return JSON.stringify({
       kind: "character_web_research_request",
       query,
       reason,
-      allowedDomains: stringArrayArg(toolArgs, "allowedDomains"),
+      allowedDomains,
     });
   }
-  if (isCharacterWebAction) {
+
+  if (toolName === CHARACTER_WEB_SEARCH_TOOL_NAME) {
     const grant = args.characterWebResearchGrant;
-    const webResearch = args.deps.integrations.webResearch;
     if (!grant) {
-      return stringifyToolResult({
-        error: {
-          code:
-            args.characterWebResearchGrantState === "expired"
-              ? "character_web_grant_expired"
-              : "character_web_consent_required",
-          message:
-            args.characterWebResearchGrantState === "expired"
-              ? "The one-turn web research grant expired. Ask the user to approve the exact query again."
-              : "The one-turn web research grant is missing or invalid. Ask the user to approve the exact query.",
-        },
-      });
+      return args.characterWebResearchGrantState === "expired"
+        ? toolErrorJson("character_web_grant_expired", "The approved web research grant has expired.")
+        : toolErrorJson("character_web_consent_required", "Web research requires user consent.");
     }
-    if (!webResearch) {
-      return stringifyToolResult({
-        error: {
-          code: "character_web_integration_unavailable",
-          message: "This runtime does not provide the character web research integration.",
-        },
-      });
-    }
-    const chatId = readString(args.input.chat.id).trim();
-    if (name === CHARACTER_WEB_SEARCH_TOOL_NAME) {
-      return stringifyToolResult(
-        await webResearch.search({
-          chatId,
-          grantId: grant.id,
-          query: grant.query,
-          maxResults: Math.max(1, Math.min(8, Math.trunc(numberArg(toolArgs, "maxResults", 5)))),
-        }),
+    const webResearch = args.deps.integrations.webResearch;
+    if (!webResearch?.search) {
+      return toolErrorJson(
+        "character_web_integration_unavailable",
+        "Web research search integration is unavailable in this runtime.",
       );
     }
-    const url = stringArg(toolArgs, "url");
-    if (!url) return stringifyToolResult({ error: "A public result URL is required." });
-    return stringifyToolResult(
-      await webResearch.readPage({
-        chatId,
-        grantId: grant.id,
-        query: grant.query,
-        url,
-      }),
-    );
+    const rawMax = readNumber(parsedArgs.maxResults, 5);
+    const maxResults = Math.max(1, Math.min(8, Math.trunc(rawMax)));
+    const result = await webResearch.search({
+      chatId: readString(args.input.chat.id).trim(),
+      grantId: grant.id,
+      query: grant.query,
+      maxResults,
+    });
+    return stringifyToolResult(result);
   }
-  if (args.customTools.has(name)) {
-    return customToolExecutor(args.deps.integrations, args.call, args.customTools.get(name));
+
+  if (toolName === CHARACTER_WEB_READ_TOOL_NAME) {
+    const grant = args.characterWebResearchGrant;
+    if (!grant) {
+      return args.characterWebResearchGrantState === "expired"
+        ? toolErrorJson("character_web_grant_expired", "The approved web research grant has expired.")
+        : toolErrorJson("character_web_consent_required", "Web research requires user consent.");
+    }
+    const webResearch = args.deps.integrations.webResearch;
+    if (!webResearch?.readPage) {
+      return toolErrorJson(
+        "character_web_integration_unavailable",
+        "Web research page reader integration is unavailable in this runtime.",
+      );
+    }
+    const url = readString(parsedArgs.url).trim();
+    if (!url) {
+      return toolErrorJson("invalid_tool_arguments", "A URL is required to read a web page.");
+    }
+    const result = await webResearch.readPage({
+      chatId: readString(args.input.chat.id).trim(),
+      grantId: grant.id,
+      query: grant.query,
+      url,
+    });
+    return stringifyToolResult(result);
   }
-  return stringifyToolResult({ error: `Unknown tool: ${name}` });
+
+  if (BUILT_IN_TOOL_MAP.has(toolName) && !AGENT_ONLY_TOOL_NAMES.has(toolName)) {
+    const result = await executeBuiltInTool(args.deps, args.input, null, args.call);
+    return stringifyToolResult(result);
+  }
+
+  const customTool = args.customTools.get(toolName);
+  if (customTool) {
+    const result = await customToolExecutor(args.deps.integrations, args.call, customTool);
+    return stringifyToolResult(result);
+  }
+
+  return toolErrorJson("tool_not_found", `Tool "${toolName}" was not found.`);
 }

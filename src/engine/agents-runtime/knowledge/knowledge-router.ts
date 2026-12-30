@@ -1,56 +1,18 @@
 import type { AgentContext, AgentResult } from "../../contracts/types/agent";
 import type { LorebookEntry } from "../../contracts/types/lorebook";
-import type { BaseLLMProvider } from "../../generation-core/llm/base-provider.js";
-import { createAgentRuntimeDebug } from "../debug.js";
-import { executeAgent, type AgentExecConfig } from "../executor/agent-executor.js";
-import { stripAvatarPathsReplacer } from "../strip-avatar-paths.js";
+import type { BaseLLMProvider } from "../../generation-core/llm/base-provider";
+import {
+  semanticShortlistLorebookEntries,
+  type LorebookEmbeddingOptions,
+} from "../../generation-core/lorebooks/embeddings";
 import {
   scanForActivatedEntries,
   type ScanMessage,
   type ScanOptions,
-} from "../../generation-core/lorebooks/keyword-scanner.js";
-import {
-  semanticShortlistLorebookEntries,
-  type LorebookEmbeddingOptions,
-  type SemanticLorebookMatch,
-} from "../../generation-core/lorebooks/embeddings.js";
-
-const logger = {
-  debug: (..._args: unknown[]) => {},
-  warn: (..._args: unknown[]) => {},
-  error: (..._args: unknown[]) => {},
-};
-
-/** Approx ~4 chars per token for English text. Used for the content fallback budget. */
-const FALLBACK_TOKEN_BUDGET = 60;
-/** How many primary keys to surface per catalog entry. */
-const KEYS_PER_ENTRY = 3;
-/**
- * Maximum number of candidate entries the router will route over in a single
- * call. Prevents context-window blowups on extremely large lorebooks (e.g. a
- * 5,000-entry world bible would otherwise build a ~150k-token catalog and
- * either overflow smaller models or burn an enormous amount of input tokens).
- *
- * 400 is conservative — at the default ~30 tokens per catalog row plus
- * ~400 tokens of agent overhead, it stays comfortably under 13k input tokens
- * even before the conversation context. Real-world lorebooks rarely approach
- * this scale; when they do, the router truncates and logs a warning.
- */
-const MAX_ROUTER_CANDIDATES = 400;
-const DEFAULT_SEMANTIC_TOP_K = 40;
-
-/** Single catalog row the LLM sees for routing. */
-interface CatalogItem {
-  id: string;
-  name: string;
-  keys: string[];
-  /** Short summary — user-written description, or content fallback. */
-  summary: string;
-}
-
-interface RouterResponse {
-  entryIds: string[];
-}
+} from "../../generation-core/lorebooks/keyword-scanner";
+import { createAgentRuntimeDebug } from "../debug";
+import { executeAgent, type AgentExecConfig } from "../executor/agent-executor";
+import { stripAvatarPathsReplacer } from "../strip-avatar-paths";
 
 export interface KnowledgeRouterCandidateOptions extends LorebookEmbeddingOptions {
   semanticTopK?: unknown;
@@ -68,198 +30,275 @@ export interface KnowledgeRouterCandidateOptions extends LorebookEmbeddingOption
   keywordScanEntries?: LorebookEntry[];
 }
 
-/** Take the first ~N tokens of text (rough char-count approximation). */
-function firstNTokens(text: string, n: number): string {
-  return text.slice(0, n * 4).trim();
+const DEFAULT_SEMANTIC_TOP_K = 40;
+const MAX_ROUTER_CANDIDATES = 400;
+const MAX_ROUTER_SUMMARY_CHARS = 60 * 4;
+const MAX_CATALOG_KEYS = 3;
+const RECENT_MESSAGES_FOR_QUERY = 10;
+
+function normalizePositiveInteger(value: unknown, fallback: number): number {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : fallback;
 }
 
-/**
- * Build the catalog the router sees. For each entry:
- *   - If `description` is non-empty, use it verbatim.
- *   - Otherwise fall back to the first ~60 tokens of content.
- *   - If both are empty, the entry still appears with name + keys only.
- */
-function buildCatalog(entries: LorebookEntry[]): CatalogItem[] {
-  return entries.map((entry) => {
-    const description = entry.description?.trim() ?? "";
-    const summary = description.length > 0 ? description : firstNTokens(entry.content, FALLBACK_TOKEN_BUDGET);
-    return {
-      id: entry.id,
-      name: entry.name,
-      keys: (entry.keys ?? []).slice(0, KEYS_PER_ENTRY),
-      summary,
-    };
-  });
+function mergeUniqueEntries(...groups: LorebookEntry[][]): LorebookEntry[] {
+  const seen = new Set<string>();
+  const merged: LorebookEntry[] = [];
+  for (const group of groups) {
+    for (const entry of group) {
+      if (!entry || !entry.id || seen.has(entry.id)) {
+        continue;
+      }
+      seen.add(entry.id);
+      merged.push(entry);
+    }
+  }
+  return merged;
 }
 
-/** Render the catalog as the text the LLM sees inside <entry_catalog> tags. */
-function formatCatalogForPrompt(items: CatalogItem[]): string {
-  return items
-    .map((item) => {
-      const keyAttr = item.keys.length > 0 ? ` keys="${escapeXmlAttr(item.keys.join(", "))}"` : "";
-      const body = item.summary.length > 0 ? escapeXmlText(item.summary) : "(no description)";
-      return `<entry id="${escapeXmlAttr(item.id)}" name="${escapeXmlAttr(item.name)}"${keyAttr}>\n${body}\n</entry>`;
+function buildSemanticQuery(context: AgentContext): string {
+  const parts: string[] = [];
+  if (context.chatSummary?.trim()) {
+    parts.push(context.chatSummary.trim());
+  }
+
+  const recentMessages = context.recentMessages.slice(-RECENT_MESSAGES_FOR_QUERY);
+  for (const message of recentMessages) {
+    const content = message.content?.trim();
+    if (content) {
+      parts.push(`${message.role}: ${content}`);
+    }
+  }
+
+  if (context.gameState) {
+    try {
+      const serialized = JSON.stringify(context.gameState, stripAvatarPathsReplacer);
+      if (serialized && serialized !== "{}") {
+        parts.push(serialized);
+      }
+    } catch {
+      // Skip non-serializable tracker state in semantic query construction.
+    }
+  }
+
+  return parts.join("\n\n");
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function summarizeEntry(entry: LorebookEntry): string {
+  const description = entry.description?.trim();
+  if (description) {
+    return description;
+  }
+  const content = entry.content?.trim();
+  if (content) {
+    return content.slice(0, MAX_ROUTER_SUMMARY_CHARS).trim();
+  }
+  return "(no description)";
+}
+
+function buildEntryCatalog(entries: LorebookEntry[]): string {
+  return entries
+    .map((entry) => {
+      const keys = Array.isArray(entry.keys)
+        ? entry.keys
+            .filter((key): key is string => typeof key === "string" && key.trim().length > 0)
+            .slice(0, MAX_CATALOG_KEYS)
+            .join(", ")
+        : "";
+      const summary = summarizeEntry(entry);
+      return `<entry id="${escapeXml(entry.id)}" name="${escapeXml(entry.name)}" keys="${escapeXml(keys)}">${escapeXml(summary)}</entry>`;
     })
     .join("\n");
 }
 
-/** Escape characters that would break an XML attribute value (double-quote delimited). */
-function escapeXmlAttr(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function extractEntryIdsFromObject(parsed: unknown): string[] | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const entryIds = (parsed as { entryIds?: unknown }).entryIds;
+  if (!Array.isArray(entryIds)) {
+    return null;
+  }
+  return entryIds.filter((value): value is string => typeof value === "string");
 }
 
-/**
- * Escape characters that would break XML element content. Notably we don't have
- * to escape `"` here (no attribute delimiter context), but `&` and `<` would
- * still confuse a parser.
- */
-function escapeXmlText(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-/**
- * Parse the LLM response into a list of entry IDs.
- * Tolerates markdown code fences and extra prose around the JSON.
- */
-function parseRouterResponse(text: string): string[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-
-  // Strip ```json … ``` or ``` … ``` fences if the model wrapped its output.
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  const candidate = fenced ? fenced[1]! : trimmed;
-
-  // Find the first { and last } to be robust to leading/trailing prose.
-  const firstBrace = candidate.indexOf("{");
-  const lastBrace = candidate.lastIndexOf("}");
-  if (firstBrace === -1 || lastBrace === -1 || lastBrace < firstBrace) return [];
-  const jsonSlice = candidate.slice(firstBrace, lastBrace + 1);
-
+function tryParseJson(raw: string): unknown {
   try {
-    const parsed = JSON.parse(jsonSlice) as RouterResponse;
-    if (!parsed || !Array.isArray(parsed.entryIds)) return [];
-    // Trim each id — the model occasionally returns `" entry-1 "` or includes
-    // a trailing newline. Whitespace would survive the type check below but
-    // fail the exact Map.get lookup at the executor layer.
-    return parsed.entryIds
-      .map((id) => (typeof id === "string" ? id.trim() : ""))
-      .filter((id): id is string => id.length > 0);
+    return JSON.parse(raw);
   } catch {
+    return null;
+  }
+}
+
+function parseSelectedEntryIds(data: unknown): string[] {
+  const direct = extractEntryIdsFromObject(data);
+  if (direct) {
+    return direct;
+  }
+
+  let rawText = "";
+  if (typeof data === "string") {
+    rawText = data;
+  } else if (data && typeof data === "object" && typeof (data as { text?: unknown }).text === "string") {
+    rawText = (data as { text: string }).text;
+  }
+
+  const trimmed = rawText.trim();
+  if (!trimmed) {
     return [];
   }
-}
 
-function normalizePositiveInteger(value: unknown, fallback: number): number {
-  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  if (!Number.isFinite(numeric) || numeric < 1) return fallback;
-  return Math.max(1, Math.trunc(numeric));
-}
+  const candidatesToParse: string[] = [trimmed];
 
-function buildKnowledgeRouterQuery(context: AgentContext): string {
-  const parts = context.recentMessages
-    .slice(-10)
-    .map((message) => message.content.trim())
-    .filter(Boolean);
-  if (context.chatSummary?.trim()) parts.unshift(context.chatSummary.trim());
-  if (context.gameState) parts.push(JSON.stringify(context.gameState, stripAvatarPathsReplacer));
-  return parts.join("\n\n");
-}
-
-async function buildKeywordActivatedRouterEntries(
-  entries: LorebookEntry[],
-  messages: ScanMessage[],
-  options: KnowledgeRouterCandidateOptions["scanOptions"] = {},
-): Promise<LorebookEntry[]> {
-  const activatedEntries = await scanForActivatedEntries(messages, entries, {
-    ...options,
-    scanDepth: 0,
-    ignoreTiming: true,
-  });
-  return activatedEntries.map((activated) => activated.entry);
-}
-
-function mergeKnowledgeRouterCandidates(
-  semanticMatches: SemanticLorebookMatch[],
-  activatedEntries: LorebookEntry[],
-): LorebookEntry[] {
-  const candidates: LorebookEntry[] = [];
-  const seen = new Set<string>();
-  for (const match of semanticMatches) {
-    if (seen.has(match.entry.id)) continue;
-    seen.add(match.entry.id);
-    candidates.push(match.entry);
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = fenceRegex.exec(trimmed)) !== null) {
+    const inner = fenceMatch[1]?.trim();
+    if (inner) {
+      candidatesToParse.push(inner);
+    }
   }
-  for (const entry of activatedEntries) {
-    if (seen.has(entry.id)) continue;
-    seen.add(entry.id);
-    candidates.push(entry);
+
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidatesToParse.push(trimmed.slice(firstBrace, lastBrace + 1));
   }
-  return candidates;
+
+  for (const candidate of candidatesToParse) {
+    const ids = extractEntryIdsFromObject(tryParseJson(candidate));
+    if (ids) {
+      return ids;
+    }
+  }
+
+  for (let start = 0; start < trimmed.length; start += 1) {
+    if (trimmed[start] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let end = start; end < trimmed.length; end += 1) {
+      const ch = trimmed[end]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const ids = extractEntryIdsFromObject(tryParseJson(trimmed.slice(start, end + 1)));
+          if (ids) {
+            return ids;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return [];
 }
 
-async function prepareKnowledgeRouterCandidates(
+async function prepareCandidateEntries(
+  config: AgentExecConfig,
+  baseContext: AgentContext,
   entries: LorebookEntry[],
-  context: AgentContext,
-  options: KnowledgeRouterCandidateOptions = {},
+  options: KnowledgeRouterCandidateOptions,
+  debug: ReturnType<typeof createAgentRuntimeDebug>,
 ): Promise<LorebookEntry[]> {
-  if (entries.length === 0) return [];
-  const scanMessages =
-    options.scanMessages ??
-    context.recentMessages.map((message) => ({
-      role: message.role,
-      content: message.content,
-    }));
-  const activatedEntries =
-    options.activatedEntries ??
-    (await buildKeywordActivatedRouterEntries(
-      options.keywordScanEntries ?? entries,
-      scanMessages,
-      options.scanOptions,
-    ));
-  const keywordScanEntries =
-    options.activatedEntries && options.keywordScanEntries
-      ? await buildKeywordActivatedRouterEntries(options.keywordScanEntries, scanMessages, options.scanOptions)
-      : [];
-  const fallbackCandidates = mergeKnowledgeRouterCandidates(
-    [],
-    [...activatedEntries, ...keywordScanEntries, ...entries],
-  );
-  const query = buildKnowledgeRouterQuery(context);
-  let semanticMatches: SemanticLorebookMatch[] | null;
+  const preActivated = options.activatedEntries ?? [];
+  const entriesToScan =
+    options.keywordScanEntries !== undefined
+      ? options.keywordScanEntries
+      : options.activatedEntries !== undefined
+        ? []
+        : entries;
+
+  let keywordScanned: LorebookEntry[] = [];
+  if (entriesToScan.length > 0) {
+    const scanMessages: ScanMessage[] =
+      options.scanMessages ??
+      baseContext.recentMessages.map((message) => ({
+        role: message.role,
+        content: message.content,
+      }));
+    const scanOptions: ScanOptions = {
+      ...options.scanOptions,
+      gameState: options.scanOptions?.gameState ?? (baseContext.gameState as ScanOptions["gameState"]),
+      scanDepth: 0,
+      ignoreTiming: true,
+    };
+
+    try {
+      const activated = await scanForActivatedEntries(scanMessages, entriesToScan, scanOptions);
+      keywordScanned = activated.map((item) => item.entry);
+    } catch (error) {
+      debug.warn("[knowledge-router] Keyword scan failed, continuing with available entries:", error);
+    }
+  }
+
+  const keywordActivated = mergeUniqueEntries(preActivated, keywordScanned);
+  const query = buildSemanticQuery(baseContext);
+  const topK = normalizePositiveInteger(options.semanticTopK ?? config.settings.semanticTopK, DEFAULT_SEMANTIC_TOP_K);
+
+  let semanticMatches: LorebookEntry[] | null = null;
   try {
-    semanticMatches = await semanticShortlistLorebookEntries(entries, query, {
-      topK: normalizePositiveInteger(options.semanticTopK, DEFAULT_SEMANTIC_TOP_K),
+    const shortlist = await semanticShortlistLorebookEntries(entries, query, {
+      ...options,
+      topK,
       localEmbedder: options.localEmbedder,
       embeddingSource: options.embeddingSource,
     });
-  } catch (err) {
-    logger.warn(err, "[knowledge-router] semantic shortlist failed; using fallback candidates");
-    return fallbackCandidates;
+    semanticMatches = shortlist ? shortlist.map((match) => match.entry) : null;
+  } catch (error) {
+    debug.warn("[knowledge-router] Semantic shortlist failed, falling back to candidate merge:", error);
+    semanticMatches = null;
   }
 
+  let candidates: LorebookEntry[];
   if (semanticMatches === null) {
-    logger.debug("[knowledge-router] semantic shortlist unavailable; using filtered router entries");
-    return fallbackCandidates;
+    candidates = mergeUniqueEntries(preActivated, keywordScanned, entries);
+  } else {
+    const merged = mergeUniqueEntries(semanticMatches, keywordActivated);
+    candidates = merged.length > 0 ? merged : mergeUniqueEntries(entries);
   }
 
-  const candidates = mergeKnowledgeRouterCandidates(semanticMatches, [...activatedEntries, ...keywordScanEntries]);
-  if (candidates.length === 0) return entries;
+  if (candidates.length > MAX_ROUTER_CANDIDATES) {
+    const totalCandidates = candidates.length;
+    candidates = candidates.slice(0, MAX_ROUTER_CANDIDATES);
+    debug.warn(
+      `[knowledge-router] Candidate catalog truncated from ${totalCandidates} to ${MAX_ROUTER_CANDIDATES} entries.`,
+    );
+    debug.emit({
+      level: "warn",
+      phase: "knowledge-router-truncated",
+      message: `Truncated knowledge router candidates from ${totalCandidates} to ${MAX_ROUTER_CANDIDATES}.`,
+      args: [{ totalCandidates, maxCandidates: MAX_ROUTER_CANDIDATES }],
+    });
+  }
+
   return candidates;
 }
 
-/**
- * Execute the knowledge-router agent.
- *
- *   1. Build a catalog (one short row per candidate entry).
- *   2. Run the agent LLM with the catalog injected as <entry_catalog>.
- *   3. Parse {"entryIds": [...]} from the response.
- *   4. Look up the selected entries and return their content verbatim,
- *      joined into a single context_injection text block.
- *
- * The route layer is responsible for pre-filtering entries (e.g. dropping
- * `constant: true` entries — those are already injected unconditionally
- * by the standard activation pipeline, so routing them would duplicate).
- */
 export async function executeKnowledgeRouter(
   config: AgentExecConfig,
   baseContext: AgentContext,
@@ -268,10 +307,6 @@ export async function executeKnowledgeRouter(
   entries: LorebookEntry[],
   options: KnowledgeRouterCandidateOptions = {},
 ): Promise<AgentResult> {
-  const startTime = Date.now();
-  const logger = createAgentRuntimeDebug(baseContext);
-
-  // Empty input → no work, no LLM call.
   if (entries.length === 0) {
     return {
       agentId: config.id,
@@ -279,115 +314,58 @@ export async function executeKnowledgeRouter(
       type: "context_injection",
       data: { text: "" },
       tokensUsed: 0,
-      durationMs: Date.now() - startTime,
+      durationMs: 0,
       success: true,
       error: null,
     };
   }
 
-  const routerEntries = await prepareKnowledgeRouterCandidates(entries, baseContext, {
-    ...options,
-    semanticTopK: options.semanticTopK ?? config.settings.semanticTopK,
-  });
+  const debug = createAgentRuntimeDebug(baseContext);
+  const candidates = await prepareCandidateEntries(config, baseContext, entries, options, debug);
+  const catalog = buildEntryCatalog(candidates);
 
-  // Cap candidates to protect against context-window blowups on huge lorebooks.
-  // The router still works on truncated input — it just sees the first N entries.
-  // A future enhancement could rank or paginate before truncating; for now the
-  // truncation is order-preserving (matches `listEntriesByLorebooks` order).
-  const candidates =
-    routerEntries.length > MAX_ROUTER_CANDIDATES ? routerEntries.slice(0, MAX_ROUTER_CANDIDATES) : routerEntries;
-  if (routerEntries.length > MAX_ROUTER_CANDIDATES) {
-    logger.warn(
-      "[knowledge-router] catalog truncated to %d/%d entries (MAX_ROUTER_CANDIDATES)",
-      candidates.length,
-      routerEntries.length,
-    );
-    logger.emit({
-      level: "warn",
-      phase: config.phase,
-      message: "knowledge-router-truncated",
-      args: [candidates.length, routerEntries.length],
-    });
-  }
-
-  const catalog = buildCatalog(candidates);
-  const catalogText = formatCatalogForPrompt(catalog);
-
-  const context: AgentContext = {
+  const routerContext: AgentContext = {
     ...baseContext,
     memory: {
       ...baseContext.memory,
-      _routerCatalog: catalogText,
+      _routerCatalog: catalog,
     },
   };
 
-  const result = await executeAgent(config, context, provider, model);
-
+  const result = await executeAgent(config, routerContext, provider, model, config.toolContext);
   if (!result.success) {
-    // result.error is `string | null` per AgentResult — wrap in an Error so Pino
-    // can serialize a stack-aware payload via its err-first signature.
-    const err = new Error(result.error ?? "unknown error");
-    logger.error(err, "[knowledge-router] agent execution failed");
-    logger.emit({
-      level: "error",
-      phase: config.phase,
-      message: "knowledge-router-error",
-      args: [result.error ?? "unknown error"],
+    debug.warn(`[knowledge-router] Agent execution failed: ${result.error ?? "unknown error"}`);
+    debug.emit({
+      level: "warn",
+      phase: "knowledge-router",
+      message: result.error ?? "Knowledge router execution failed.",
+      results: [result],
     });
     return result;
   }
 
-  const responseText =
-    typeof result.data === "string" ? result.data : ((result.data as { text?: string } | null)?.text ?? "");
-  const selectedIds = parseRouterResponse(responseText);
+  const candidateById = new Map<string, LorebookEntry>(candidates.map((entry) => [entry.id, entry]));
+  const rawSelectedIds = parseSelectedEntryIds(result.data);
+  const seenIds = new Set<string>();
+  const selectedEntries: LorebookEntry[] = [];
 
-  // Dedupe IDs in case the model repeats one — we don't want to inject the same
-  // entry's content twice (token waste + confusing context).
-  const dedupedIds = [...new Set(selectedIds)];
-
-  // Build the verbatim injection text from the entries the router picked.
-  // Lookup is restricted to `candidates` (the truncated set the LLM actually saw)
-  // so a hallucinated id from outside that set can't slip through.
-  const entriesById = new Map(candidates.map((e) => [e.id, e]));
-  const selectedEntries = dedupedIds
-    .map((id) => entriesById.get(id))
-    .filter((entry): entry is LorebookEntry => entry !== undefined);
-
-  if (selectedEntries.length === 0) {
-    logger.debug("[knowledge-router] no entries selected from %d candidates", candidates.length);
-    logger.emit({
-      level: "debug",
-      phase: config.phase,
-      message: "knowledge-router-empty",
-      args: [candidates.length],
-    });
-    return {
-      ...result,
-      type: "context_injection",
-      data: { text: "" },
-    };
+  for (const rawId of rawSelectedIds) {
+    const id = rawId.trim();
+    if (!id || seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+    const matched = candidateById.get(id);
+    if (matched) {
+      selectedEntries.push(matched);
+    }
   }
 
-  const injectionText = selectedEntries.map((entry) => `### ${entry.name}\n${entry.content}`).join("\n\n");
-
-  logger.debug(
-    "[knowledge-router] selected %d/%d entries (%d ids returned, %d unique, %d unknown)",
-    selectedEntries.length,
-    candidates.length,
-    selectedIds.length,
-    dedupedIds.length,
-    dedupedIds.length - selectedEntries.length,
-  );
-  logger.emit({
-    level: "debug",
-    phase: config.phase,
-    message: "knowledge-router-selected",
-    args: [selectedEntries.length, candidates.length, selectedIds.length, dedupedIds.length],
-  });
+  const formattedText = selectedEntries.map((entry) => `### ${entry.name}\n${entry.content}`).join("\n\n");
 
   return {
     ...result,
     type: "context_injection",
-    data: { text: injectionText },
+    data: { text: formattedText },
   };
 }

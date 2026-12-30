@@ -1,8 +1,18 @@
-import type { StorageEntity, StorageGateway } from "../capabilities/storage";
 import type { IntegrationGateway } from "../capabilities/integrations";
 import type { LlmGateway } from "../capabilities/llm";
+import type { StorageGateway } from "../capabilities/storage";
 import type { VisualAssetGateway } from "../capabilities/visual-assets";
+import { connectionImagePromptWording } from "../contracts/constants/image-generation-defaults";
 import { normalizeGeneratedImageResult } from "../contracts/generated-image";
+import type { GenerationEvent } from "../contracts/types/generation";
+import { illustrationReferencesForRequest } from "../generation-core/images/illustration-reference-selection";
+import { extractLeadingThinkingBlocks } from "../generation-core/llm/inline-thinking";
+import {
+  commandCapabilityEnabled,
+  conversationCommandCapabilities,
+  conversationCommandPromptEnabled,
+  conversationSelfieCommandEnabled,
+} from "../modes/chat/commands/activation";
 import {
   parseCharacterCommands,
   parseDirectMessageCommands,
@@ -16,25 +26,27 @@ import {
   type UpdateLorebookCommand,
   type UpdatePersonaCommand,
 } from "../modes/chat/commands/character-commands";
-import { conversationCommandPromptEnabled, conversationSelfieCommandEnabled } from "../modes/chat/commands/activation";
+import { readMessageReactions, withMessageReaction } from "../modes/chat/core/message-reactions";
+import { stripConversationPromptTimestamps } from "../modes/chat/core/summaries/transcript-sanitize";
 import { isSelfieAttachment } from "../modes/chat/selfies/selfie-attachment";
-import { extractLeadingThinkingBlocks } from "../generation-core/llm/inline-thinking";
-import { resolveConversationSelfieSystemPrompt } from "./prompt-overrides";
-import { illustrationReferencesForRequest } from "../generation-core/images/illustration-reference-selection";
+import { sceneRequestFromTag, startRoleplayScene } from "../modes/roleplay/scene/scene-start";
+import { MUSIC_RECENT_TRACKS_KEY, readChatMusicRecentTracks, withMusicRecentTrack } from "../shared/music/chat-music";
+import { userFacingError } from "../shared/user-facing-error";
+import { activeCharacterIds } from "./active-characters";
 import {
   appendSelfieReferenceGuidance,
-  referenceGuidanceSuitsImageConnection,
   avatarReferenceImage,
   characterImageReferenceSubject,
   fullBodySpriteReferenceImage,
+  referenceGuidanceSuitsImageConnection,
 } from "./character-image-references";
-import { connectionImagePromptWording } from "../contracts/constants/image-generation-defaults";
+import { sha256MemoryId } from "./deterministic-memory-id";
 import {
   compileImagePrompt,
   createDefaultImageStyleProfileSettings,
-  normalizeImageStyleProfileSettings,
   type ImageStyleProfileSettings,
 } from "./image-style-profiles";
+import { resolveConversationSelfieSystemPrompt } from "./prompt-overrides";
 import {
   boolish,
   isRecord,
@@ -47,1904 +59,976 @@ import {
   stringArray,
   type JsonRecord,
 } from "./runtime-records";
-import { characterExtensionsPatch } from "../entities/character-extensions-patch";
-import { readMessageReactions, withMessageReaction } from "../modes/chat/core/message-reactions";
-import { MUSIC_RECENT_TRACKS_KEY, readChatMusicRecentTracks, withMusicRecentTrack } from "../shared/music/chat-music";
-import { sceneRequestFromTag, startRoleplayScene } from "../modes/roleplay/scene/scene-start";
-
-type ConnectedCommandEvent =
-  | { type: "cross_post"; data: JsonRecord }
-  | { type: "assistant_action"; data: JsonRecord }
-  | { type: "ooc_posted"; data: JsonRecord }
-  | { type: "selfie"; data: JsonRecord }
-  | { type: "selfie_error"; data: JsonRecord }
-  | { type: "command_error"; data: JsonRecord }
-  | { type: "scene_created"; data: JsonRecord }
-  | { type: "message_reaction"; data: JsonRecord }
-  | { type: "music_now_playing"; data: JsonRecord };
 
 export interface ConnectedCommandResult {
   displayContent: string;
   createdNotes: JsonRecord[];
   executedCommands: string[];
-  events: ConnectedCommandEvent[];
+  events: GenerationEvent[];
   assistantAttachments: JsonRecord[];
-  suppressAssistantMessage?: boolean;
+  suppressAssistantMessage: boolean;
 }
 
-type ImagePromptSettings = {
+interface SelfieImagePromptSettings {
   includeAppearances?: boolean;
   format?: "descriptive" | "tags";
   styleProfileId?: string | null;
   styleProfiles?: ImageStyleProfileSettings;
-};
+}
 
-type SelfieCommand = Extract<CharacterCommand, { type: "selfie" }>;
-
-type ConnectedCommandOptions = {
+interface PersistConnectedCommandOptions {
   pendingSelfieIntent?: boolean;
-  /** The user's message asking for the selfie, so the picture shows what they asked for. */
   selfieRequest?: string;
-  /** The user message this reply answers and the replying character, for [react: ...] tapbacks. */
   reactionTarget?: { messageId: string; reactorId: string } | null;
-  /** Texts-first only: "send" means this message carries a photo, "withhold" means it carries none. */
   textsFirstPhoto?: "send" | "withhold";
-  /** Texts-first only: the character texting, whose photo it is (in a group, not always the first character). */
   textsFirstCharacterId?: string | null;
-  /** The character whose reply carries the commands; a scene it starts names them as its initiator. */
   replyingCharacterId?: string | null;
-};
-
-const CONVERSATION_NOTES_BUDGET_CHARS = 4000;
-const LEGACY_ASSISTANT_CONTEXT_METADATA_KEY = "mariContext";
-const SELFIE_WORD_RE = /\b(?:selfie|photo|pic|picture|image)\b/i;
-const ASSISTANT_SELFIE_CLAIM_RE =
-  /\b(?:send|sent|sending|show|showing|share|shares|shared|attach|attaches|attached|post|posts|posted|take|takes|took|snap|snaps|snapped|here's|here is)\b[\s\S]{0,120}\b(?:selfie|photo|pic|picture)\b|\[\s*[^\]]{0,80}\b(?:send|sends|sent|show|shows|share|shares|take|takes|snap|snaps)\b[^\]]{0,120}\b(?:selfie|photo|pic|picture)\b[^\]]*\]/i;
-// Handing the photo over without naming it, right after the user asked for one: "Here.", "I'm already taking it".
-const ASSISTANT_PHOTO_HANDOVER_RE =
-  /(?:^|[.!?…]\s+|\n\s*)(?:here|there)\s*[.!…]|\b(?:here you go|here it is|there you go|(?:taking|took|snapping|snapped|sending|sent) (?:it|one|this one))\b/i;
-// A selfie that changes what the character is wearing: their usual outfit is then a default, not a rule.
-const SELFIE_OUTFIT_CHANGE_RE =
-  /\b(?:shirtless|topless|nude|naked|nsfw|undress(?:ed|ing)?|unclothed|bare[- ]?chest(?:ed)?|no shirt|without (?:a |his |her |their |the )?(?:shirt|clothes|costume|outfit)|out of (?:his |her |their |the )?(?:clothes|costume|outfit)|underwear|boxers|briefs|lingerie|towel|bath|bathtub|shower|showering|pajamas|pyjamas|sleepwear|bathrobe|robe|stripped|stripping)\b/i;
-// A selfie that asks for the character's hat or hood to be off.
-const SELFIE_HEADWEAR_OFF_RE =
-  /\b(?:no (?:hat|hood|cap)|(?:hat|hood|cap) off|hood down|hatless|bare[- ]?headed|without (?:a |his |her |their |the |your )?(?:hat|hood|cap)|(?:take|took|taking) (?:off )?(?:your |his |her |their |the )?(?:hat|hood|cap)(?: off)?)\b/i;
-// Nudity or sex: image models such as NovelAI keep it suggestive unless the prompt carries the nsfw tag.
-const SELFIE_EXPLICIT_RE = /\b(?:nude|naked|nsfw|explicit|lewd|porn\w*)\b/i;
-const ASSISTANT_SELFIE_DECLINE_RE =
-  /\b(?:can't|cannot|can not|won't|will not|unable|not able|do not|don't|rather not|prefer not to)\b[\s\S]{0,120}\b(?:send|show|share|take|attach|post|give|have)?[\s\S]{0,40}\b(?:selfie|photo|pic|picture|image)s?\b|\b(?:selfie|photo|pic|picture|image)s?\b[\s\S]{0,80}\b(?:not available|not possible|can't|cannot|unable|rather not|prefer not)\b/i;
-
-function parseData(row: JsonRecord | null | undefined): JsonRecord {
-  const raw = row?.data;
-  if (typeof raw === "string") {
-    try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as JsonRecord) : {};
-    } catch {
-      return {};
-    }
-  }
-  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as JsonRecord) : {};
 }
 
-function nameOf(row: JsonRecord): string {
-  return readString(row.name) || readString(parseData(row).name);
+const DEFAULT_SELFIE_WIDTH = 512;
+const DEFAULT_SELFIE_HEIGHT = 768;
+const SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+
+const SELFIE_DECLINE_RE =
+  /(?:^|[.!?]\s*)(?:not yet|nope|nah)\b|\b(?:can(?:not|'t)|won't|will not|unable to|refuse to|rather not|do not|don't)\s+(?:have\s+(?:a\s+)?(?:selfie|photo|pic|picture)|send|share|take|snap|give|show)\b|\b(?:aren't|are not|not)\s+getting\s+(?:one|a\s+(?:selfie|photo|pic|picture))\b|\bno\s+(?:selfie|photo|pic|picture)s?\b/i;
+
+const SELFIE_CLAIM_OR_HANDOVER_RE =
+  /(?:\b(?:send(?:ing)?|shar(?:e|ing)|tak(?:e|ing)|snapp?(?:ing)?|attach(?:ing)?|here(?:'s| is))\s+(?:you\s+)?(?:a\s+|my\s+|this\s+|one\s+|another\s+|quick\s+)?(?:selfie|photo|pic|picture|shot|one|it)\b|\balready\s+(?:taking|snapping|sending)\s+(?:it|one)\b|\b(?:here|there)\s+you\s+(?:go|are)\b|(?:^|[.!?]\s*)here[.!,](?:\s|$)|\blook\s+(?:at\s+this|closely)\b)/i;
+
+const SELFIE_NSFW_REQUEST_RE = /\b(?:nude|naked|nsfw|unclothed|no clothes|nothing on|undressed|explicit)\b/i;
+
+const SELFIE_CLOTHING_CHANGE_RE =
+  /\b(?:shirtless|topless|bottomless|underwear|lingerie|swimsuit|bikini|pajamas|pyjamas|robe|towel|bathrobe|wearing\s+\w+|dressed\s+(?:in|as)|outfit|costume|uniform|suit|dress|hoodie|sweater|jeans|shorts|without\s+(?:your\s+|their\s+|his\s+|her\s+)?(?:shirt|jacket|coat|cape|armor|armour|clothes))\b/i;
+
+const SELFIE_REMOVE_HEADWEAR_RE =
+  /\b(?:hat\s+off|no\s+hat|without\s+(?:your\s+|their\s+|his\s+|her\s+)?(?:hat|hood|cap|helmet|crown|mask|headwear|glasses)|bareheaded|bare-headed)\b/i;
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-function matchesName(row: JsonRecord, name: string): boolean {
-  return nameOf(row).trim().toLowerCase() === name.trim().toLowerCase();
-}
-
-async function findByName(storage: StorageGateway, entity: StorageEntity, name: string): Promise<JsonRecord | null> {
-  const rows = await storage.list<JsonRecord>(entity);
-  return rows.find((row) => matchesName(row, name)) ?? null;
-}
-
-async function findConversationChatByTarget(
-  storage: StorageGateway,
-  sourceChatId: string,
-  target: string,
-): Promise<JsonRecord | null> {
-  const normalized = target.trim().toLowerCase();
-  if (!normalized) return null;
-  const rows = await storage.list<JsonRecord>("chats");
-  return (
-    rows.find((chat) => {
-      if (readString(chat.id) === sourceChatId) return false;
-      if (readString(chat.mode) !== "conversation") return false;
-      const id = readString(chat.id).toLowerCase();
-      const name = readString(chat.name).toLowerCase();
-      return id === normalized || name.includes(normalized);
-    }) ?? null
-  );
-}
-
-function roleplayDirectMessageCommandsEnabled(chat: JsonRecord): boolean {
-  const mode = readString(chat.mode || chat.chatMode);
-  return mode === "roleplay" && boolish(parseRecord(chat.metadata).roleplayDmCommandsEnabled, false);
-}
-
-function cleanCommandContent(content: string): string {
-  return content.replace(/\n{3,}/g, "\n\n").trim();
-}
-
-function inferSelfieContextFromResponse(response: string): string | undefined {
-  const compact = response.replace(/\s+/g, " ").trim();
-  if (!compact) return undefined;
-  const bracketMatch = compact.match(/\[[^\]]*\b(?:selfie|photo|pic|picture)\b[^\]]*\]/i);
-  const source = bracketMatch?.[0] ?? compact;
-  const context = source
-    .replace(/^\[/, "")
-    .replace(/\]$/, "")
-    .replace(/^.*?\b(?:selfie|photo|pic|picture)\b[:\s-]*/i, "")
-    .trim()
-    .slice(0, 240);
-  return context || undefined;
-}
-
-/**
- * Texting first, the photo roll decides: "withhold" drops any [selfie] the model wrote anyway (the frequency and
- * one-per-burst cap hold), "send" keeps exactly one, adding it when the model left the tag out.
- */
-function textsFirstPhotoCommands(
-  commands: CharacterCommand[],
-  response: string,
-  decision: "send" | "withhold" | undefined,
-): CharacterCommand[] {
-  if (!decision) return commands;
-  const others = commands.filter((command) => command.type !== "selfie");
-  if (decision === "withhold") return others;
-  const selfie = commands.find((command): command is SelfieCommand => command.type === "selfie");
-  return [...others, selfie ?? { type: "selfie", context: inferSelfieContextFromResponse(response) }];
-}
-
-function recoverImplicitSelfieCommand(args: {
-  response: string;
-  pendingSelfieIntent: boolean;
-  imageGenerationEnabled: boolean;
-  existingCommands: CharacterCommand[];
-}): SelfieCommand | null {
-  if (!args.imageGenerationEnabled) return null;
-  if (args.existingCommands.some((command) => command.type === "selfie")) return null;
-  if (!args.pendingSelfieIntent) return null;
-  const response = args.response.trim();
-  if (ASSISTANT_SELFIE_DECLINE_RE.test(response)) return null;
-  const assistantClaimsSelfie =
-    (SELFIE_WORD_RE.test(response) && ASSISTANT_SELFIE_CLAIM_RE.test(response)) ||
-    ASSISTANT_PHOTO_HANDOVER_RE.test(response);
-  if (!assistantClaimsSelfie) return null;
-  return { type: "selfie", context: inferSelfieContextFromResponse(response) };
-}
-
-function replaceFirstLiteral(content: string, search: string, replacement: string): string {
-  const index = search ? content.indexOf(search) : -1;
-  if (index < 0) return content;
-  return `${content.slice(0, index)}${replacement}${content.slice(index + search.length)}`;
-}
-
-function roleplayDmThreadMetadata(sourceChatId: string, targetCharacterId: string): JsonRecord {
-  return {
-    roleplayDmThread: true,
-    dmOriginChatId: sourceChatId,
-    dmTargetCharacterId: targetCharacterId,
-  };
-}
-
-function matchesRoleplayDmThread(chat: JsonRecord, sourceChatId: string, targetCharacterId: string): boolean {
-  const metadata = parseRecord(chat.metadata);
-  return (
-    readString(chat.mode) === "conversation" &&
-    stringArray(chat.characterIds).includes(targetCharacterId) &&
-    boolish(metadata.roleplayDmThread, false) &&
-    readString(metadata.dmOriginChatId) === sourceChatId &&
-    readString(metadata.dmTargetCharacterId) === targetCharacterId
-  );
-}
-
-function isLinkedConversationForTarget(
-  chat: JsonRecord | null | undefined,
-  targetCharacterId: string,
-): chat is JsonRecord {
-  return (
-    !!chat && readString(chat.mode) === "conversation" && stringArray(chat.characterIds).includes(targetCharacterId)
-  );
-}
-
-function hasRoleplayDmThreadMetadata(chat: JsonRecord, sourceChatId: string, targetCharacterId: string): boolean {
-  const metadata = parseRecord(chat.metadata);
-  return (
-    boolish(metadata.roleplayDmThread, false) &&
-    readString(metadata.dmOriginChatId) === sourceChatId &&
-    readString(metadata.dmTargetCharacterId) === targetCharacterId
-  );
-}
-
-type IsolatedDirectMessageCommand = DirectMessageCommand & { placeholder: string };
-
-function isolateRoleplayDirectMessageContent(
-  content: string,
-  commands: DirectMessageCommand[],
-  invalidCommandRaws: string[],
-): { content: string; commands: IsolatedDirectMessageCommand[] } {
-  let isolatedContent = content;
-  const isolatedCommands = commands.map((command, index) => {
-    const placeholder = `__DE_KOI_ROLEPLAY_DM_PLACEHOLDER_${index}__`;
-    isolatedContent = replaceFirstLiteral(isolatedContent, readString(command.raw), placeholder);
-    return { ...command, placeholder };
-  });
-  for (const raw of invalidCommandRaws) {
-    isolatedContent = replaceFirstLiteral(isolatedContent, raw, "");
-  }
-  return { content: isolatedContent, commands: isolatedCommands };
-}
-
-async function findRoleplayDirectMessageChat(
-  storage: StorageGateway,
-  sourceChat: JsonRecord,
-  targetCharacterId: string,
-): Promise<JsonRecord | null> {
-  const sourceChatId = readString(sourceChat.id);
-  const linkedChatId = readString(sourceChat.connectedChatId).trim();
-  if (linkedChatId && linkedChatId !== sourceChatId) {
-    const linked = await storage.get<JsonRecord>("chats", linkedChatId).catch(() => null);
-    if (isLinkedConversationForTarget(linked, targetCharacterId)) return linked;
-  }
-
-  const rows = await storage.list<JsonRecord>("chats");
-  return rows.find((candidate) => matchesRoleplayDmThread(candidate, sourceChatId, targetCharacterId)) ?? null;
-}
-
-async function resolveRoleplayDirectMessageCommands(
-  storage: StorageGateway,
-  visibleContent: string,
-  commands: IsolatedDirectMessageCommand[],
-): Promise<{ cleanContent: string; commands: DirectMessageCommand[] }> {
-  let cleanContent = visibleContent;
-  const resolvedCommands: DirectMessageCommand[] = [];
-
-  for (const command of commands) {
-    const character = await findByName(storage, "characters", command.character);
-    const characterId = readString(character?.id);
-    if (!character || !characterId) {
-      cleanContent = replaceFirstLiteral(cleanContent, command.placeholder, command.message);
-      continue;
-    }
-
-    resolvedCommands.push({
-      ...command,
-      resolvedCharacterId: characterId,
-      resolvedCharacterName: nameOf(character) || command.character,
-    });
-    cleanContent = replaceFirstLiteral(cleanContent, command.placeholder, "");
-  }
-
-  return { cleanContent: cleanCommandContent(cleanContent), commands: resolvedCommands };
-}
-
-async function parseConnectedCommands(
-  storage: StorageGateway,
-  chat: JsonRecord,
-  content: string,
-): Promise<{
-  cleanContent: string;
-  commands: CharacterCommand[];
-  parseEvents: ConnectedCommandEvent[];
-  strippedHiddenContent: boolean;
-}> {
-  const allowAngleMemoryCommands = readString(chat.mode || chat.chatMode) === "conversation";
-  if (!roleplayDirectMessageCommandsEnabled(chat)) {
-    const parsed = parseCharacterCommands(content, { allowAngleMemoryCommands });
-    return {
-      ...parsed,
-      parseEvents: [],
-      strippedHiddenContent: parsed.cleanContent !== content,
-    };
-  }
-
-  const directMessages = parseDirectMessageCommands(content);
-  const isolated = isolateRoleplayDirectMessageContent(
-    content,
-    directMessages.commands,
-    directMessages.invalidCommandRaws,
-  );
-  const parsed = parseCharacterCommands(isolated.content, { allowAngleMemoryCommands });
-  const resolvedDirectMessages = await resolveRoleplayDirectMessageCommands(
-    storage,
-    parsed.cleanContent,
-    isolated.commands,
-  );
-  const parseEvents: ConnectedCommandEvent[] =
-    directMessages.invalidCommands > 0
-      ? [
-          {
-            type: "command_error",
-            data: {
-              command: "dm",
-              error: "Direct-message command must include both character and message.",
-            },
-          },
-        ]
-      : [];
-  return {
-    cleanContent: resolvedDirectMessages.cleanContent,
-    commands: [...parsed.commands, ...resolvedDirectMessages.commands],
-    parseEvents,
-    strippedHiddenContent: resolvedDirectMessages.cleanContent !== content || parsed.cleanContent !== content,
-  };
-}
-
-function messageDefaults(chatId: string, value: Record<string, unknown>): Record<string, unknown> {
-  const content = readString(value.content);
-  return {
-    ...value,
-    chatId,
-    content,
-    activeSwipeIndex: value.activeSwipeIndex ?? 0,
-    extra: value.extra ?? {},
-    swipes: value.swipes ?? [{ content }],
-  };
-}
-
-async function connectedNoteStorageChatId(storage: StorageGateway, chat: JsonRecord): Promise<string> {
-  const sourceChatId = readString(chat.id);
-  const connectedChatId = readString(chat.connectedChatId).trim();
-  const mode = readString(chat.mode || chat.chatMode);
-  if (!sourceChatId || !connectedChatId || mode !== "conversation") return sourceChatId;
-  const target = await storage.get<JsonRecord>("chats", connectedChatId).catch(() => null);
-  const targetMode = readString(target?.mode || target?.chatMode);
-  return target && targetMode === "roleplay" ? readString(target.id) || connectedChatId : sourceChatId;
-}
-
-function durableConnectedNoteTargetsChat(note: JsonRecord, chatId: string): boolean {
-  if (readString(note.type) !== "note") return false;
+function connectedNoteTargetsChat(note: JsonRecord, chatId: string): boolean {
   const targetChatId = readString(note.targetChatId).trim();
   return !targetChatId || targetChatId === chatId;
 }
 
-export function pruneConnectedConversationNotes(
-  notes: JsonRecord[],
-  chatId: string,
-  budgetChars = CONVERSATION_NOTES_BUDGET_CHARS,
-): JsonRecord[] {
-  const budget = Math.max(0, Math.floor(budgetChars));
-  const retainedIndexes = new Set<number>();
-  let retainedDurableNotes = 0;
+function connectedNoteStorageChatId(chat: JsonRecord): string {
+  const connectedChatId = readString(chat.connectedChatId).trim();
+  return connectedChatId || readString(chat.id).trim();
+}
+
+export function pruneConnectedConversationNotes(notes: JsonRecord[], chatId: string, budgetChars = 4000): JsonRecord[] {
+  const limit = Math.max(0, Math.floor(budgetChars));
+  const keepIndexes = new Set<number>();
   let usedChars = 0;
+  let keptNewest = false;
 
   for (let index = notes.length - 1; index >= 0; index -= 1) {
-    const note = notes[index];
-    if (!durableConnectedNoteTargetsChat(note, chatId)) continue;
-    const contentLength = readString(note.content).length;
-    if (retainedDurableNotes === 0 || usedChars + contentLength <= budget) {
-      retainedIndexes.add(index);
-      retainedDurableNotes += 1;
-      usedChars += contentLength;
+    const note = notes[index]!;
+    if (readString(note.type) !== "note" || !connectedNoteTargetsChat(note, chatId)) {
+      keepIndexes.add(index);
+      continue;
+    }
+    const noteChars = readString(note.content).length;
+    if (!keptNewest) {
+      keepIndexes.add(index);
+      usedChars += noteChars;
+      keptNewest = true;
+      continue;
+    }
+    if (usedChars + noteChars <= limit) {
+      keepIndexes.add(index);
+      usedChars += noteChars;
     }
   }
 
-  return notes.filter((note, index) => !durableConnectedNoteTargetsChat(note, chatId) || retainedIndexes.has(index));
-}
-
-async function persistNoteWrites(
-  storage: StorageGateway,
-  sourceChat: JsonRecord,
-  writes: Array<{ chatId: string; note: JsonRecord }>,
-): Promise<void> {
-  const byChat = new Map<string, JsonRecord[]>();
-  for (const write of writes) {
-    if (!write.chatId) continue;
-    byChat.set(write.chatId, [...(byChat.get(write.chatId) ?? []), write.note]);
-  }
-  for (const [chatId, notes] of byChat) {
-    const baseChat =
-      chatId === readString(sourceChat.id)
-        ? sourceChat
-        : await storage.get<JsonRecord>("chats", chatId).then((row) => (isRecord(row) ? row : null));
-    if (!baseChat) continue;
-    const existingNotes = parseArray(baseChat.notes).filter(
-      (entry): entry is JsonRecord => !!entry && typeof entry === "object" && !Array.isArray(entry),
-    );
-    await storage.update("chats", chatId, {
-      notes: pruneConnectedConversationNotes([...existingNotes, ...notes], chatId),
-    });
-  }
-}
-
-function existingChatMemories(chat: JsonRecord): JsonRecord[] {
-  return parseArray(chat.memories).filter(isRecord);
-}
-
-function commandMemoryContent(command: Extract<CharacterCommand, { type: "memory" }>, targetName: string): string {
-  return [`Memory for ${targetName || command.target}:`, stripConversationCommandTimestamps(command.summary)]
-    .filter(Boolean)
-    .join(" ");
-}
-
-function stripConversationCommandTimestamps(value: string): string {
-  return value.replace(/^\s*\[[^\]]+\]\s*/g, "").trim();
-}
-
-function commandMemoryKey(chatId: string, target: string, summary: string): string {
-  return [chatId, target.trim().toLowerCase(), summary].join("\n");
-}
-
-function sameCommandMemory(memory: JsonRecord, key: string): boolean {
-  return readString(memory.commandMemoryKey).trim() === key;
-}
-
-async function persistTargetCharacterMemory(
-  storage: StorageGateway,
-  target: JsonRecord | null,
-  chat: JsonRecord,
-  memory: JsonRecord,
-  summary: string,
-  key: string,
-): Promise<void> {
-  const targetCharacterId = readString(target?.id).trim();
-  if (!target || !targetCharacterId) return;
-  const data = parseData(target);
-  const extensions = parseRecord(data.extensions);
-  const existing = parseArray(extensions.characterMemories).filter(isRecord);
-  const characterMemory = {
-    commandMemoryId: readString(memory.id).trim() || null,
-    commandMemoryKey: key,
-    from: readString(chat.name).trim() || readString(chat.id).trim() || "Conversation",
-    fromCharId: stringArray(chat.characterIds)[0] ?? null,
-    sourceChatId: readString(chat.id).trim() || null,
-    summary,
-    createdAt: readString(memory.createdAt).trim(),
-  };
-  const deduped = existing.filter((entry) => {
-    const entryMemoryId = readString(entry.commandMemoryId).trim();
-    return entryMemoryId
-      ? entryMemoryId !== readString(memory.id).trim()
-      : readString(entry.commandMemoryKey).trim() !== key;
-  });
-  await storage.update(
-    "characters",
-    targetCharacterId,
-    characterExtensionsPatch({ characterMemories: [...deduped, characterMemory].slice(-100) }),
-  );
-}
-
-async function persistCommandMemory(
-  storage: StorageGateway,
-  chat: JsonRecord,
-  command: Extract<CharacterCommand, { type: "memory" }>,
-): Promise<JsonRecord | null> {
-  const chatId = readString(chat.id).trim();
-  if (!chatId) return null;
-  const target = await findByName(storage, "characters", command.target);
-  const targetCharacterId = readString(target?.id).trim();
-  const targetCharacterName = nameOf(target ?? {}) || command.target;
-  const createdAt = nowIso();
-  const summary = stripConversationCommandTimestamps(command.summary);
-  const key = commandMemoryKey(chatId, command.target, summary);
-  const currentChat = (await storage.get<JsonRecord>("chats", chatId).catch(() => null)) ?? chat;
-  const existingMemories = existingChatMemories(currentChat);
-  const existingMemory = existingMemories.find((candidate) => sameCommandMemory(candidate, key));
-  const memory: JsonRecord =
-    existingMemory ??
-    ({
-      id: newId("memory"),
-      chatId,
-      content: commandMemoryContent(command, targetCharacterName),
-      commandMemoryKey: key,
-      messageCount: 0,
-      messageIds: [],
-      firstMessageAt: createdAt,
-      lastMessageAt: createdAt,
-      createdAt,
-      hasEmbedding: false,
-      embeddingStatus: "unavailable",
-      embeddingSource: "command",
-      source: "connected_command",
-      sourceChatId: chatId,
-      target: command.target,
-      targetCharacterName,
-      targetCharacterId: targetCharacterId || null,
-    } satisfies JsonRecord);
-  if (!existingMemory) {
-    await storage.update("chats", chatId, { memories: [...existingMemories, memory] });
-  }
-  await persistTargetCharacterMemory(storage, target, chat, memory, summary, key);
-  return memory;
+  return notes.filter((_note, index) => keepIndexes.has(index));
 }
 
 export async function consumePendingConnectedInfluences(storage: StorageGateway, chat: JsonRecord): Promise<void> {
   const chatId = readString(chat.id).trim();
-  const mode = readString(chat.mode || chat.chatMode);
+  const mode = readString(chat.mode || chat.chatMode, "conversation").trim();
   const meta = parseRecord(chat.metadata);
   if (!chatId || (mode !== "roleplay" && mode !== "conversation") || !readString(chat.connectedChatId).trim()) {
     return;
   }
   if (readString(meta.sceneStatus) === "active") return;
+
   const notes = parseArray(chat.notes).filter(isRecord);
   let changed = false;
   const consumedAt = nowIso();
-  const next = notes.map((note) => {
-    const targetChatId = readString(note.targetChatId).trim();
-    const targetsThisChat = !targetChatId || targetChatId === chatId;
-    if (readString(note.type) !== "influence" || boolish(note.consumed, false) || !targetsThisChat) return note;
+  const nextNotes = notes.map((note) => {
+    if (
+      readString(note.type) !== "influence" ||
+      !connectedNoteTargetsChat(note, chatId) ||
+      boolish(note.consumed, false)
+    ) {
+      return note;
+    }
     changed = true;
     return { ...note, consumed: true, consumedAt };
   });
-  if (changed) await storage.update("chats", chatId, { notes: next });
+
+  if (!changed) return;
+  await storage.update("chats", chatId, { notes: nextNotes });
 }
 
-function formatFetchedRow(type: string, row: JsonRecord, related: JsonRecord[] = []): string {
-  if (type === "chat") {
-    const messages = related
-      .map((message) => `${readString(message.role, "message")}: ${readString(message.content)}`)
-      .join("\n");
-    return [`Chat: ${readString(row.name)}`, messages].filter(Boolean).join("\n\n");
+export async function spotifyCommandAvailable(chat: JsonRecord, integrations?: IntegrationGateway): Promise<boolean> {
+  if (!conversationCommandPromptEnabled(chat)) return false;
+  if (!commandCapabilityEnabled(conversationCommandCapabilities(chat), ["spotify", "music"])) return false;
+  const spotify = integrations?.music?.spotify;
+  if (!spotify?.isReady) return false;
+  return spotify.isReady().catch(() => false);
+}
+
+function parseResolution(
+  value: unknown,
+  fallbackWidth = DEFAULT_SELFIE_WIDTH,
+  fallbackHeight = DEFAULT_SELFIE_HEIGHT,
+): {
+  width: number;
+  height: number;
+} {
+  const text = readString(value).trim();
+  const match = text.match(/^(\d{2,4})\s*[x×]\s*(\d{2,4})$/i);
+  if (!match) return { width: fallbackWidth, height: fallbackHeight };
+  const width = Number.parseInt(match[1]!, 10);
+  const height = Number.parseInt(match[2]!, 10);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 64 || height < 64) {
+    return { width: fallbackWidth, height: fallbackHeight };
   }
-  if (type === "lorebook") {
-    const entries = related
-      .map((entry) => {
-        const keys = stringArray(entry.keys).join(", ");
-        return `- ${readString(entry.name)}${keys ? ` (${keys})` : ""}: ${readString(entry.content)}`;
-      })
-      .join("\n");
-    return [`Lorebook: ${readString(row.name)}`, readString(row.description), entries].filter(Boolean).join("\n\n");
+  return { width, height };
+}
+
+function joinUniqueTags(parts: readonly (string | null | undefined)[]): string {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    for (const raw of part.split(",")) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(trimmed);
+    }
   }
-  const data = parseData(row);
-  return JSON.stringify({ id: row.id, name: nameOf(row), ...data }, null, 2);
+  return result.join(", ");
 }
 
-async function fetchCommandContext(storage: StorageGateway, command: Extract<CharacterCommand, { type: "fetch" }>) {
-  const entity =
-    command.fetchType === "character"
-      ? "characters"
-      : command.fetchType === "persona"
-        ? "personas"
-        : command.fetchType === "lorebook"
-          ? "lorebooks"
-          : command.fetchType === "preset"
-            ? "prompts"
-            : "chats";
-  const row = await findByName(storage, entity, command.name);
-  if (!row) return null;
-  const related =
-    command.fetchType === "chat"
-      ? await storage.list<JsonRecord>("messages", { filters: { chatId: readString(row.id) }, limit: 30 })
-      : command.fetchType === "lorebook"
-        ? await storage.list<JsonRecord>("lorebook-entries", { filters: { lorebookId: readString(row.id) } })
-        : [];
-  return {
-    key: `${command.fetchType}:${readString(row.id) || command.name}`,
-    label: `${command.fetchType} ${nameOf(row) || command.name}`,
-    content: formatFetchedRow(command.fetchType, row, related),
-  };
+function characterDisplayName(character: JsonRecord | null | undefined, fallback = "Character"): string {
+  if (!character) return fallback;
+  const data = parseRecord(character.data);
+  return readString(data.name).trim() || readString(character.name).trim() || fallback;
 }
 
-function activeCharacterId(chat: JsonRecord): string | null {
-  return stringArray(chat.characterIds)[0] ?? null;
+function characterAppearanceText(character: JsonRecord | null | undefined): string {
+  if (!character) return "";
+  const data = parseRecord(character.data);
+  const extensions = parseRecord(data.extensions);
+  return (
+    readString(extensions.appearance).trim() ||
+    readString(data.appearance).trim() ||
+    readString(data.description).trim()
+  );
 }
 
-/**
- * The connection a character's selfie is made with: the character's own Selfie connection when it still exists (in a
- * group chat each character can have their own, like a LoRA made for them), else the chat's. Returns the connection too.
- */
 async function resolveSelfieImageConnection(
   storage: StorageGateway,
-  chatConnectionId: string,
-  characterId: string | null,
-): Promise<{ id: string; connection: JsonRecord | null }> {
-  const character = characterId ? await storage.get<JsonRecord>("characters", characterId) : null;
-  const ownId = readString(parseRecord(parseData(character ?? undefined).extensions).selfieImageConnectionId).trim();
-  if (ownId && ownId !== chatConnectionId) {
-    const own = await storage.get<JsonRecord>("connections", ownId);
-    if (own) return { id: ownId, connection: own };
+  chatMeta: JsonRecord,
+  character: JsonRecord | null,
+): Promise<{ connectionId: string; connection: JsonRecord | null }> {
+  const extensions = parseRecord(parseRecord(character?.data).extensions);
+  const charConnectionId = readString(extensions.selfieImageConnectionId).trim();
+  if (charConnectionId) {
+    const charConnection = await storage.get<unknown>("connections", charConnectionId).catch(() => null);
+    if (isRecord(charConnection)) {
+      return { connectionId: charConnectionId, connection: charConnection };
+    }
   }
-  return { id: chatConnectionId, connection: await storage.get<JsonRecord>("connections", chatConnectionId) };
-}
-
-const SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-
-type ScheduleUpdateCommand = Extract<CharacterCommand, { type: "schedule_update" }>;
-
-type PatchedScheduleUpdate = {
-  schedule: JsonRecord;
-  status: string;
-  activity: string;
-};
-
-function conversationSchedulesEnabled(meta: JsonRecord): boolean {
-  if (typeof meta.conversationSchedulesEnabled === "boolean") return meta.conversationSchedulesEnabled;
-  return Object.keys(parseRecord(meta.characterSchedules)).length > 0;
-}
-
-function currentScheduleDayName(now: Date): string {
-  return SCHEDULE_DAYS[(now.getDay() + 6) % 7]!;
-}
-
-function parseScheduleTimeMinutes(value: string): number | null {
-  const match = value.trim().match(/^(\d{1,2}):(\d{2})$/);
-  if (!match) return null;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59) return null;
-  if (hour === 24) return minute === 0 ? 24 * 60 : null;
-  if (hour < 0 || hour > 23) return null;
-  return hour * 60 + minute;
-}
-
-function scheduleBlockIncludesMinutes(block: JsonRecord, currentMinutes: number): boolean {
-  const [startRaw, endRaw] = readString(block.time)
-    .split("-")
-    .map((part) => part.trim());
-  const start = parseScheduleTimeMinutes(startRaw ?? "");
-  const end = parseScheduleTimeMinutes(endRaw ?? "");
-  if (start === null || end === null) return false;
-  if (start <= end) return start <= currentMinutes && currentMinutes < end;
-  return currentMinutes >= start || currentMinutes < end;
-}
-
-function patchCurrentScheduleBlock(
-  scheduleValue: unknown,
-  command: ScheduleUpdateCommand,
-  now: Date,
-): PatchedScheduleUpdate | null {
-  if (!command.status && command.activity === undefined) return null;
-  const schedule = parseRecord(scheduleValue);
-  const days = parseRecord(schedule.days);
-  const dayName = currentScheduleDayName(now);
-  const daySchedule = parseArray(days[dayName]);
-  if (daySchedule.length === 0) return null;
-
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
-  let patchedStatus = "";
-  let patchedActivity = "";
-  let patched = false;
-  const patchedDaySchedule = daySchedule.map((block) => {
-    if (patched || !isRecord(block) || !scheduleBlockIncludesMinutes(block, currentMinutes)) return block;
-    const next = { ...block };
-    if (command.status) next.status = command.status;
-    if (command.activity !== undefined) next.activity = command.activity;
-    patchedStatus = readString(next.status);
-    patchedActivity = readString(next.activity);
-    patched = true;
-    return next;
-  });
-
-  if (!patched) return null;
+  const chatConnectionId = readString(chatMeta.imageGenConnectionId).trim();
+  if (!chatConnectionId) return { connectionId: "", connection: null };
+  const chatConnection = await storage.get<unknown>("connections", chatConnectionId).catch(() => null);
   return {
-    schedule: {
-      ...schedule,
-      days: {
-        ...days,
-        [dayName]: patchedDaySchedule,
-      },
-    },
-    status: patchedStatus,
-    activity: patchedActivity,
+    connectionId: chatConnectionId,
+    connection: isRecord(chatConnection) ? chatConnection : null,
   };
 }
 
-async function syncScheduleUpdateToSiblingChats(
-  storage: StorageGateway,
-  sourceChatId: string,
-  characterId: string,
-  command: ScheduleUpdateCommand,
-  now: Date,
-): Promise<void> {
-  const chats = await storage.list<JsonRecord>("chats");
-  for (const chat of chats) {
-    const chatId = readString(chat.id);
-    if (!chatId || chatId === sourceChatId || readString(chat.mode) !== "conversation") continue;
-    if (!stringArray(chat.characterIds).includes(characterId)) continue;
-    const meta = parseRecord(chat.metadata);
-    if (!conversationSchedulesEnabled(meta)) continue;
-    const schedules = parseRecord(meta.characterSchedules);
-    const updated = patchCurrentScheduleBlock(schedules[characterId], command, now);
-    if (!updated) continue;
-    schedules[characterId] = updated.schedule;
-    await storage.patchChatMetadata(chatId, { characterSchedules: schedules });
-  }
-}
-
-function isIllustratorAgent(agent: JsonRecord): boolean {
-  return (
-    readString(agent.id).trim() === "illustrator" || readString(agent.type || agent.agentType).trim() === "illustrator"
-  );
-}
-
-async function resolveIllustratorLlmConnectionId(
-  storage: StorageGateway,
-  fallbackConnectionId: string | null | undefined,
-): Promise<string | null> {
-  const agents = await storage.list<JsonRecord>("agents");
-  const illustratorAgent = agents.find(isIllustratorAgent);
-  const agentConnectionId = readString(illustratorAgent?.connectionId).trim();
-  if (agentConnectionId) return agentConnectionId;
-
-  const connections = await storage.list<JsonRecord>("connections");
-  const defaultAgentConnection = connections.find(
-    (connection) =>
-      readString(connection.provider).trim() !== "image_generation" && boolish(connection.defaultForAgents, false),
-  );
-  return readString(defaultAgentConnection?.id).trim() || readString(fallbackConnectionId).trim() || null;
-}
-
-function parseSelfieSize(value: unknown): { width: number; height: number } {
-  const text = readString(value).trim();
-  const match = text.match(/^(\d{2,5})x(\d{2,5})$/i);
-  if (!match) return { width: 512, height: 768 };
-  return {
-    width: Math.max(64, Math.min(4096, Number(match[1]))),
-    height: Math.max(64, Math.min(4096, Number(match[2]))),
-  };
-}
-
-function selfieTagsBlock(positive: string): string {
-  return positive ? `\n\nAlways include these tags or modifiers: ${positive}` : "";
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function promptContainsTag(prompt: string, tag: string): boolean {
-  return new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escapeRegExp(tag)}(?=$|[^\\p{L}\\p{N}_])`, "iu").test(prompt);
-}
-
-function appendMissingPositiveTags(prompt: string, positive: string): string {
-  const basePrompt = prompt.trim();
-  const tags = positive
-    .split(",")
-    .map((tag) => tag.trim())
-    .filter(Boolean);
-  if (!basePrompt || tags.length === 0) return basePrompt;
-
-  const missing = tags.filter((tag) => !promptContainsTag(basePrompt, tag));
-  return missing.length > 0 ? `${basePrompt}, ${missing.join(", ")}` : basePrompt;
-}
-
-async function buildSelfiePrompt(args: {
-  storage: StorageGateway;
-  llm?: LlmGateway;
-  llmConnectionId?: string | null;
-  chat: JsonRecord;
-  commandContext?: string;
-  selfieRequest?: string;
-  characterId: string | null;
-  imagePromptSettings?: ImagePromptSettings;
-  /** The image connection's own Prompt wording, which wins over the app setting. */
-  connectionPromptWording?: "tags" | "descriptive" | null;
-}): Promise<{ prompt: string; negativePrompt: string; characterName: string; character: JsonRecord | null }> {
-  const character = args.characterId ? await args.storage.get<JsonRecord>("characters", args.characterId) : null;
-  const data = parseData(character ?? undefined);
-  const characterName = nameOf(character ?? {}) || readString(data.name, "character") || "character";
-  const includeAppearances = args.imagePromptSettings?.includeAppearances !== false;
-  const promptFormat =
-    (args.connectionPromptWording ?? args.imagePromptSettings?.format) === "tags" ? "tags" : "descriptive";
-  const appearance = includeAppearances
-    ? readString(parseRecord(data.extensions).appearance).trim() ||
-      readString(data.appearance).trim() ||
-      readString(data.description).trim()
-    : "";
-  const metadata = parseRecord(args.chat.metadata);
-  const chatPositive = readString(metadata.selfiePositivePrompt).trim() || stringArray(metadata.selfieTags).join(", ");
-  // The character's own look tags go into every selfie, so the details that make them recognizable never get dropped.
-  // Their usual outfit does too, unless this selfie changes what they are wearing.
-  const extensions = parseRecord(data.extensions);
-  const lookTags = readString(extensions.selfieLookTags).trim();
-  const outfitTags = readString(extensions.selfieOutfitTags).trim();
-  // Headwear is the prompt writer's call (on unless the moment calls for it off); avoid tags are this character's negatives.
-  const headwearTags = readString(extensions.selfieHeadwearTags).trim();
-  const avoidTags = readString(extensions.selfieAvoidTags).trim();
-  const request = readString(args.selfieRequest).replace(/\s+/g, " ").trim().slice(0, 400);
-  const asked = [args.commandContext, request].filter(Boolean).join(" ");
-  const outfitChanged = SELFIE_OUTFIT_CHANGE_RE.test(asked);
-  const headwearOff = SELFIE_HEADWEAR_OFF_RE.test(asked);
-  const explicit = SELFIE_EXPLICIT_RE.test(asked);
-  const positive = [explicit ? "nsfw" : "", lookTags, outfitChanged ? "" : outfitTags, chatPositive]
-    .filter(Boolean)
-    .join(", ");
-  const template = readString(metadata.selfiePrompt).trim();
-  const systemPrompt = await resolveConversationSelfieSystemPrompt({
-    storage: args.storage,
-    chatPromptTemplate: template,
-    appearance,
-    charName: characterName,
-    selfieTagsBlock: selfieTagsBlock(positive),
-  });
-  const formatInstruction =
-    promptFormat === "tags"
-      ? "Write the final image prompt as concise comma-separated image tags. Put the subject, outfit, expression, pose, camera, and quality tags first."
-      : "Write the final image prompt as a clear natural-language description suitable for an image model.";
-  const userPrompt = args.commandContext
-    ? `Context for the selfie: ${args.commandContext}`
-    : `Generate a casual selfie of ${characterName} based on the current conversation context.`;
-
-  let prompt = "";
-  const promptConnectionId = args.llm
-    ? await resolveIllustratorLlmConnectionId(args.storage, args.llmConnectionId)
-    : null;
-  if (args.llm && promptConnectionId) {
-    prompt = extractLeadingThinkingBlocks(
-      await args.llm.complete({
-        connectionId: promptConnectionId,
-        messages: [
-          { role: "system", content: systemPrompt },
-          {
-            role: "user",
-            content: [
-              `Character: ${characterName}`,
-              appearance ? `Appearance: ${appearance}` : "",
-              positive ? `Required image tags: ${positive}` : "",
-              outfitTags && outfitChanged
-                ? `Usual outfit: ${outfitTags}. This selfie changes what they are wearing, so follow the request and the context instead.`
-                : "",
-              headwearTags
-                ? headwearOff
-                  ? `Usual headwear: ${headwearTags}. The request takes it off, so leave it out.`
-                  : `Usual headwear: ${headwearTags}. Include it unless the moment calls for it off (for example bathing, asleep, or hair let down).`
-                : "",
-              formatInstruction,
-              "Include the setting, pose and how dressed they are from the request and context.",
-              request ? `What the user asked for: ${request}` : "",
-              userPrompt,
-            ]
-              .filter(Boolean)
-              .join("\n"),
-          },
-        ],
-        parameters: { temperature: 0.7, maxTokens: 800 },
-      }),
-    ).cleanText.trim();
-    if (prompt && positive) prompt = appendMissingPositiveTags(prompt, positive);
-  }
-  if (!prompt) {
-    prompt = [
-      `selfie of ${characterName}`,
-      appearance,
-      args.commandContext,
-      promptFormat === "tags"
-        ? "selfie, casual camera angle, expressive face, detailed lighting"
-        : "casual camera angle, expressive face, detailed lighting",
-      positive,
-      headwearOff ? "" : headwearTags,
-    ]
-      .filter((part) => readString(part).trim())
-      .join(", ");
-  }
-  const compiled = compileImagePrompt({
-    kind: "selfie",
-    prompt,
-    negativePrompt: [readString(metadata.selfieNegativePrompt).trim(), avoidTags].filter(Boolean).join(", "),
-    styleProfileId: args.imagePromptSettings?.styleProfileId,
-    styleProfiles: normalizeImageStyleProfileSettings(
-      args.imagePromptSettings?.styleProfiles ?? createDefaultImageStyleProfileSettings(),
-    ),
-    userPositive: positive,
-  });
-  return { prompt: compiled.prompt, negativePrompt: compiled.negativePrompt, characterName, character };
-}
-
-/**
- * The character's full-body sprite when there is one, else their avatar. Same rule as illustrations: a sprite is the
- * reference picture of the character, while an avatar can be any art (fan art, a crop, another artist's style), and
- * sending both makes the model blend two different looks.
- */
-async function selfieReferenceImages(
+async function resolveSelfieReferenceImages(
   visuals: VisualAssetGateway | undefined,
-  character: JsonRecord,
+  chatMeta: JsonRecord,
+  character: JsonRecord | null,
+  characterId: string,
   characterName: string,
 ): Promise<string[]> {
-  const subject = { ...characterImageReferenceSubject(character, "character"), name: characterName };
-  const reference =
-    (await fullBodySpriteReferenceImage(visuals, subject)) || (await avatarReferenceImage(visuals, subject));
-  // Drops an empty or oversized image.
-  return illustrationReferencesForRequest([{ image: reference, subjectName: characterName }]).referenceImages;
+  if (!boolish(chatMeta.selfieUseAvatarReferences, false) || !character) return [];
+  const subject = characterImageReferenceSubject(character, "character", characterId);
+  const spriteRef = await fullBodySpriteReferenceImage(visuals, subject);
+  const chosenRef = spriteRef || (await avatarReferenceImage(visuals, subject));
+  if (!chosenRef) return [];
+  return illustrationReferencesForRequest([{ image: chosenRef, subjectName: characterName }]).referenceImages;
 }
 
-async function generateSelfie(args: {
-  storage: StorageGateway;
-  integrations: IntegrationGateway | undefined;
-  llm?: LlmGateway;
-  llmConnectionId?: string | null;
-  chat: JsonRecord;
-  command: Extract<CharacterCommand, { type: "selfie" }>;
-  events: ConnectedCommandEvent[];
-  assistantAttachments: JsonRecord[];
-  imagePromptSettings?: ImagePromptSettings;
-  /** Sent while texting first, not because the user asked. */
-  unprompted?: boolean;
-  /** Whose selfie it is; defaults to the chat's first character. */
-  characterId?: string | null;
-  visuals?: VisualAssetGateway;
-  /** The user's message asking for this selfie, when they asked. */
-  selfieRequest?: string;
-}): Promise<boolean> {
-  const metadata = parseRecord(args.chat.metadata);
-  const chatImageConnectionId = readString(metadata.imageGenConnectionId).trim();
-  const characterId = args.characterId || activeCharacterId(args.chat);
-  if (!chatImageConnectionId) {
-    eventsPushSelfieError(args.events, characterId, "No image generation connection configured for this chat.");
-    return false;
-  }
-  if (!args.integrations?.image) {
-    eventsPushSelfieError(args.events, characterId, "Image generation is not available.");
-    return false;
-  }
-
-  try {
-    const { id: imageConnectionId, connection: imageConnection } = await resolveSelfieImageConnection(
-      args.storage,
-      chatImageConnectionId,
-      characterId,
-    );
-    const built = await buildSelfiePrompt({
-      storage: args.storage,
-      llm: args.llm,
-      llmConnectionId: args.llmConnectionId,
-      chat: args.chat,
-      commandContext: args.command.context,
-      selfieRequest: args.selfieRequest,
-      characterId,
-      imagePromptSettings: args.imagePromptSettings,
-      connectionPromptWording: connectionImagePromptWording(imageConnection),
-    });
-    const { negativePrompt, characterName } = built;
-    const referenceImages =
-      boolish(metadata.selfieUseAvatarReferences, false) && built.character
-        ? await selfieReferenceImages(args.visuals, built.character, characterName)
-        : [];
-    const prompt =
-      referenceImages.length > 0 && referenceGuidanceSuitsImageConnection(imageConnection)
-        ? appendSelfieReferenceGuidance(built.prompt, characterName)
-        : built.prompt;
-    const size = parseSelfieSize(metadata.selfieResolution);
-    const image = await args.integrations.image.generate({
-      connectionId: imageConnectionId,
-      kind: "selfie",
-      reviewId: `selfie:${readString(args.chat.id)}:${characterId ?? "active"}`,
-      reviewTitle: `Selfie: ${characterName}`,
-      prompt,
-      negativePrompt: negativePrompt || undefined,
-      width: size.width,
-      height: size.height,
-      ...(referenceImages.length > 0 ? { referenceImages } : {}),
-    });
-    const stored = await storeSelfieImage({
-      storage: args.storage,
-      chatId: readString(args.chat.id),
-      characterName,
-      image,
-      prompt,
-      size,
-    });
-    const description = args.command.context?.replace(/\s+/g, " ").trim();
-    const attachment = {
-      type: "image",
-      // What a later "Regenerate image" needs to make this selfie again.
-      kind: "selfie",
-      url: stored.url,
-      filename: stored.filename,
-      prompt,
-      ...(negativePrompt ? { negativePrompt } : {}),
-      ...(characterId ? { characterId } : {}),
-      width: size.width,
-      height: size.height,
-      galleryId: stored.galleryId,
-      // What the character meant to show, so later prompts can say what was sent.
-      ...(description ? { description } : {}),
-      ...(args.unprompted ? { unprompted: true } : {}),
-    };
-    args.assistantAttachments.push(attachment);
-    args.events.push({
-      type: "selfie",
-      data: {
-        characterId,
-        characterName,
-        imageUrl: stored.url,
-        prompt,
-        galleryId: stored.galleryId,
-      },
-    });
-    return true;
-  } catch (error) {
-    eventsPushSelfieError(
-      args.events,
-      characterId,
-      error instanceof Error ? error.message : "Image generation failed.",
-    );
-    return false;
-  }
+function buildSelfieFilename(characterName: string, ext: string): string {
+  const slug = characterName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `selfie_${slug || "character"}_${Date.now()}.${ext}`;
 }
 
-type GeneratedImage = Awaited<ReturnType<NonNullable<IntegrationGateway["image"]>["generate"]>>;
-
-/** Saves a generated selfie to the chat's gallery; the chat finds the picture by the stored url and filename. */
-async function storeSelfieImage(args: {
-  storage: StorageGateway;
-  chatId: string;
-  characterName: string;
-  image: GeneratedImage;
-  prompt: string;
-  size: { width: number; height: number };
-}): Promise<{ url: string; filename: string; galleryId: string | null }> {
-  const normalizedImage = normalizeGeneratedImageResult(args.image);
-  const imageUrl = normalizedImage.dataUrl;
-  if (!imageUrl) throw new Error("Image provider returned no image data.");
-  const filename = `selfie_${args.characterName.toLowerCase().replace(/\s+/g, "_")}.${normalizedImage.ext}`;
-  const gallery = await args.storage.create<JsonRecord>("gallery", {
-    chatId: args.chatId,
-    filePath: filename,
-    filename,
-    url: imageUrl,
-    prompt: args.prompt,
-    provider: args.image.provider ?? "image_generation",
-    model: args.image.model ?? null,
-    width: args.size.width,
-    height: args.size.height,
-  });
-  return {
-    url: readString(gallery.url).trim() || imageUrl,
-    // The gallery may store the file under a cleaned-up, de-duplicated name.
-    filename: readString(gallery.filename).trim() || filename,
-    galleryId: readString(gallery.id) || null,
-  };
-}
-
-function sameAttachment(attachment: JsonRecord, target: { galleryId?: string | null; url?: string | null }): boolean {
-  const galleryId = readString(target.galleryId).trim();
-  if (galleryId) return readString(attachment.galleryId) === galleryId;
-  const url = readString(target.url).trim();
-  return !!url && readString(attachment.url) === url;
-}
-
-function messageAttachments(extra: unknown): JsonRecord[] {
-  const attachments = parseRecord(extra).attachments;
-  return Array.isArray(attachments) ? attachments.filter(isRecord) : [];
-}
-
-/**
- * Makes a new picture for a selfie already in the chat: same prompt, the chat's selfie connection and the selfie's
- * size, and the character's reference picture when the chat uses one. The old picture is swapped out only once the
- * new one is saved, so a failed try leaves the message as it was. Throws with a message the user can act on.
- */
 export async function regenerateSelfieAttachment(args: {
   storage: StorageGateway;
-  integrations: IntegrationGateway | undefined;
+  integrations: IntegrationGateway;
   visuals?: VisualAssetGateway;
   chatId: string;
   messageId: string;
-  /** Which picture on the message: its gallery id, else its url. */
   attachment: { galleryId?: string | null; url?: string | null };
 }): Promise<JsonRecord> {
   const chat = await args.storage.get<JsonRecord>("chats", args.chatId);
+  if (!isRecord(chat)) throw userFacingError("Chat not found.");
   const message = await args.storage.getChatMessage<JsonRecord>(args.messageId);
-  if (!chat || !message || readString(message.chatId) !== args.chatId) throw new Error("That message is gone.");
-  const original = messageAttachments(message.extra).find((attachment) => sameAttachment(attachment, args.attachment));
-  if (!original || !isSelfieAttachment(original)) throw new Error("That picture isn't a selfie on this message.");
-  const prompt = readString(original.prompt).trim();
-  if (!prompt) throw new Error("This selfie has no saved prompt to make it again.");
-  const metadata = parseRecord(chat.metadata);
-  const chatImageConnectionId = readString(metadata.imageGenConnectionId).trim();
-  if (!chatImageConnectionId) throw new Error("Choose an image connection for selfies in this chat's settings first.");
-  if (!args.integrations?.image) throw new Error("Image generation is not available.");
+  if (!isRecord(message)) throw userFacingError("Message not found.");
 
+  const extra = parseRecord(message.extra);
+  const attachments = parseArray(extra.attachments).filter(isRecord);
+  const targetGalleryId = readString(args.attachment.galleryId).trim();
+  const targetUrl = readString(args.attachment.url).trim();
+
+  const targetIndex = attachments.findIndex((entry) => {
+    if (!isSelfieAttachment(entry)) return false;
+    if (targetGalleryId && readString(entry.galleryId).trim() === targetGalleryId) return true;
+    if (targetUrl && readString(entry.url).trim() === targetUrl) return true;
+    return false;
+  });
+  if (targetIndex < 0) throw userFacingError("Selfie attachment was not found on this message.");
+
+  const target = attachments[targetIndex]!;
+  const chatMeta = parseRecord(chat.metadata);
   const characterId =
-    readString(original.characterId).trim() || readString(message.characterId).trim() || activeCharacterId(chat);
+    readString(target.characterId).trim() ||
+    readString(message.characterId).trim() ||
+    activeCharacterIds(chat)[0] ||
+    "";
   const character = characterId ? await args.storage.get<JsonRecord>("characters", characterId) : null;
-  const { id: imageConnectionId } = await resolveSelfieImageConnection(
+  const characterName = characterDisplayName(character);
+
+  const { connectionId } = await resolveSelfieImageConnection(
     args.storage,
-    chatImageConnectionId,
-    characterId,
+    chatMeta,
+    isRecord(character) ? character : null,
   );
-  const characterName = nameOf(character ?? {}) || "character";
-  const size =
-    typeof original.width === "number" && typeof original.height === "number"
-      ? { width: original.width, height: original.height }
-      : parseSelfieSize(metadata.selfieResolution);
-  // A selfie saved before its negative prompt was kept gets the chat's and the character's own negatives.
-  const avoidTags = readString(parseRecord(parseData(character ?? undefined).extensions).selfieAvoidTags).trim();
+  if (!connectionId) {
+    throw userFacingError("Choose an image connection for selfies in chat or character settings first.");
+  }
+
+  const prompt = readString(target.prompt).trim();
+  if (!prompt) throw userFacingError("This selfie has no saved prompt to regenerate from.");
+
+  const savedNegativePrompt = typeof target.negativePrompt === "string" ? target.negativePrompt.trim() : "";
+  const extensions = parseRecord(parseRecord(character?.data).extensions);
   const negativePrompt =
-    readString(original.negativePrompt).trim() ||
-    [readString(metadata.selfieNegativePrompt).trim(), avoidTags].filter(Boolean).join(", ");
-  const referenceImages =
-    boolish(metadata.selfieUseAvatarReferences, false) && character
-      ? await selfieReferenceImages(args.visuals, character, characterName)
-      : [];
-  const image = await args.integrations.image.generate({
-    connectionId: imageConnectionId,
+    savedNegativePrompt ||
+    joinUniqueTags([readString(chatMeta.selfieNegativePrompt).trim(), readString(extensions.selfieAvoidTags).trim()]);
+
+  const savedWidth = Math.trunc(readNumber(target.width, 0));
+  const savedHeight = Math.trunc(readNumber(target.height, 0));
+  const { width, height } =
+    savedWidth >= 64 && savedHeight >= 64
+      ? { width: savedWidth, height: savedHeight }
+      : parseResolution(chatMeta.selfieResolution);
+
+  const referenceImages = await resolveSelfieReferenceImages(
+    args.visuals,
+    chatMeta,
+    isRecord(character) ? character : null,
+    characterId,
+    characterName,
+  );
+
+  const generated = await args.integrations.image.generate({
+    connectionId,
     kind: "selfie",
-    reviewId: `selfie:${args.chatId}:${characterId ?? "active"}`,
+    reviewId: newId("selfie"),
     reviewTitle: `Selfie: ${characterName}`,
     prompt,
-    negativePrompt: negativePrompt || undefined,
-    width: size.width,
-    height: size.height,
+    negativePrompt,
+    width,
+    height,
     ...(referenceImages.length > 0 ? { referenceImages } : {}),
   });
-  const stored = await storeSelfieImage({
-    storage: args.storage,
+
+  const normalized = normalizeGeneratedImageResult(generated);
+  if (!normalized.dataUrl) throw userFacingError("Image provider returned an empty selfie.");
+
+  const fallbackFilename = buildSelfieFilename(characterName, normalized.ext);
+  const description = readString(target.description).trim();
+  const galleryRow = await args.storage.create<JsonRecord>("gallery", {
     chatId: args.chatId,
-    characterName,
-    image,
+    filename: fallbackFilename,
+    dataUrl: normalized.dataUrl,
+    mimeType: normalized.mimeType,
     prompt,
-    size,
-  });
-  const replacement: JsonRecord = {
-    ...original,
+    negativePrompt,
+    width,
+    height,
     kind: "selfie",
-    url: stored.url,
-    filename: stored.filename,
-    galleryId: stored.galleryId,
-    width: size.width,
-    height: size.height,
-    ...(negativePrompt ? { negativePrompt } : {}),
+    ...(characterId ? { characterId } : {}),
+    ...(description ? { description } : {}),
+  });
+
+  const storedFilename =
+    readString(galleryRow?.filename).trim() || readString(galleryRow?.filePath).trim() || fallbackFilename;
+  const storedUrl = readString(galleryRow?.url).trim() || normalized.dataUrl;
+  const nextAttachment: JsonRecord = {
+    ...target,
+    type: "image",
+    kind: "selfie",
+    galleryId: readString(galleryRow?.id).trim() || readString(target.galleryId).trim(),
+    url: storedUrl,
+    filename: storedFilename,
+    prompt,
+    negativePrompt,
+    width,
+    height,
     ...(characterId ? { characterId } : {}),
   };
-  // Read again: the message may have changed while the picture was being made.
-  const latest = await args.storage.getChatMessage<JsonRecord>(args.messageId);
-  const attachments = messageAttachments(latest?.extra);
-  const at = attachments.findIndex((attachment) => sameAttachment(attachment, args.attachment));
-  if (at < 0)
-    throw new Error("The selfie was removed while the new one was being made; the new one is in the gallery.");
-  attachments[at] = replacement;
-  await args.storage.patchChatMessageExtra(args.messageId, { attachments });
-  return replacement;
+
+  const nextAttachments = attachments.map((entry, index) => (index === targetIndex ? nextAttachment : entry));
+  await args.storage.patchChatMessageExtra(args.messageId, { attachments: nextAttachments });
+  return nextAttachment;
 }
 
-function eventsPushSelfieError(events: ConnectedCommandEvent[], characterId: string | null, error: string): void {
-  events.push({ type: "selfie_error", data: { characterId, error } });
+function findCharacterByNameOrId(characters: readonly JsonRecord[], query: string): JsonRecord | null {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return null;
+  for (const character of characters) {
+    if (readString(character.id).trim().toLowerCase() === needle) return character;
+  }
+  for (const character of characters) {
+    const dataName = readString(parseRecord(character.data).name).trim().toLowerCase();
+    const topName = readString(character.name).trim().toLowerCase();
+    if (dataName === needle || topName === needle) return character;
+  }
+  return null;
 }
 
-function eventsPushCommandError(events: ConnectedCommandEvent[], command: string, error: string): void {
-  events.push({ type: "command_error", data: { command, error } });
+function findRecordByName(records: readonly JsonRecord[], name: string): JsonRecord | null {
+  const needle = name.trim().toLowerCase();
+  if (!needle) return null;
+  for (const record of records) {
+    const dataName = readString(parseRecord(record.data).name).trim().toLowerCase();
+    const topName = readString(record.name).trim().toLowerCase();
+    if (dataName === needle || topName === needle) return record;
+  }
+  return null;
 }
 
-/** Puts the replying character's tapback on the user message the reply answers (one reaction per character). */
-async function applyCharacterReaction(
+function parseMinutes(value: string): number | null {
+  const match = value.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hours = Number.parseInt(match[1]!, 10);
+  const minutes = Number.parseInt(match[2]!, 10);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || hours < 0 || hours > 24 || minutes < 0 || minutes > 59) {
+    return null;
+  }
+  if (hours === 24 && minutes !== 0) return null;
+  return hours * 60 + minutes;
+}
+
+function scheduleBlockContainsMinute(timeRange: string, minuteOfDay: number): boolean {
+  const parts = timeRange.split("-");
+  if (parts.length !== 2) return false;
+  const start = parseMinutes(parts[0]!);
+  const end = parseMinutes(parts[1]!);
+  if (start === null || end === null || end <= start) return false;
+  return minuteOfDay >= start && minuteOfDay < end;
+}
+
+function patchScheduleCurrentBlock(
+  schedule: JsonRecord,
+  dayName: string,
+  minuteOfDay: number,
+  update: { status?: string; activity?: string },
+): JsonRecord | null {
+  const days = parseRecord(schedule.days);
+  const rawBlocks = parseArray(days[dayName]).filter(isRecord);
+  if (rawBlocks.length === 0) return null;
+
+  let matched = false;
+  const nextBlocks = rawBlocks.map((block) => {
+    if (matched || !scheduleBlockContainsMinute(readString(block.time), minuteOfDay)) return block;
+    matched = true;
+    return {
+      ...block,
+      ...(update.status ? { status: update.status } : {}),
+      ...(update.activity ? { activity: update.activity } : {}),
+    };
+  });
+  if (!matched) return null;
+
+  return {
+    ...schedule,
+    days: {
+      ...days,
+      [dayName]: nextBlocks,
+    },
+  };
+}
+
+function buildCharacterData(
+  command: CreateCharacterCommand | UpdateCharacterCommand,
+  existingData: JsonRecord = {},
+): JsonRecord {
+  const isUpdate = command.type === "update_character";
+  const nextData: JsonRecord = isUpdate ? { ...existingData } : { name: command.name };
+  const existingExtensions = parseRecord(existingData.extensions);
+  const nextExtensions: JsonRecord = { ...existingExtensions };
+
+  // Migrate legacy top-level extension keys onto data.extensions and delete top-level copies.
+  const legacyTopKeys = ["backstory", "appearance", "fav", "world"] as const;
+  for (const key of legacyTopKeys) {
+    if (nextData[key] !== undefined && nextExtensions[key] === undefined) {
+      nextExtensions[key] = nextData[key];
+    }
+    delete nextData[key];
+  }
+
+  // Normalize legacy depth_prompt fields (top-level or flat in extensions) into structured depth_prompt object.
+  const rawDepthPrompt = nextExtensions.depth_prompt ?? nextData.depth_prompt;
+  const existingDepthObj = isRecord(rawDepthPrompt) ? rawDepthPrompt : {};
+  const legacyDepthText = typeof rawDepthPrompt === "string" ? rawDepthPrompt : undefined;
+  const legacyDepthNum = nextExtensions.depth_prompt_depth ?? nextData.depth_prompt_depth ?? existingDepthObj.depth;
+  const legacyDepthRole = nextExtensions.depth_prompt_role ?? nextData.depth_prompt_role ?? existingDepthObj.role;
+  delete nextData.depth_prompt;
+  delete nextData.depth_prompt_depth;
+  delete nextData.depth_prompt_role;
+  delete nextExtensions.depth_prompt_depth;
+  delete nextExtensions.depth_prompt_role;
+
+  if (!isUpdate) {
+    nextData.name = command.name;
+  }
+
+  if (command.description !== undefined) nextData.description = command.description;
+  if (command.personality !== undefined) nextData.personality = command.personality;
+  if (command.firstMessage !== undefined) nextData.first_mes = command.firstMessage;
+  if (command.scenario !== undefined) nextData.scenario = command.scenario;
+  if (command.mesExample !== undefined) nextData.mes_example = command.mesExample;
+  if (command.creatorNotes !== undefined) nextData.creator_notes = command.creatorNotes;
+  if (command.systemPrompt !== undefined) nextData.system_prompt = command.systemPrompt;
+  if (command.postHistoryInstructions !== undefined) {
+    nextData.post_history_instructions = command.postHistoryInstructions;
+  }
+  if (command.creator !== undefined) nextData.creator = command.creator;
+  if (command.characterVersion !== undefined) nextData.character_version = command.characterVersion;
+  if (command.tags !== undefined) nextData.tags = command.tags;
+  if (command.alternateGreetings !== undefined) nextData.alternate_greetings = command.alternateGreetings;
+
+  if (command.backstory !== undefined) nextExtensions.backstory = command.backstory;
+  if (command.appearance !== undefined) nextExtensions.appearance = command.appearance;
+  if (command.fav !== undefined) nextExtensions.fav = command.fav;
+  if (command.world !== undefined) nextExtensions.world = command.world;
+  if (command.talkativeness !== undefined) nextExtensions.talkativeness = command.talkativeness;
+
+  const hasDepthInput =
+    command.depthPrompt !== undefined ||
+    command.depthPromptDepth !== undefined ||
+    command.depthPromptRole !== undefined;
+  const hasExistingDepth =
+    rawDepthPrompt !== undefined || legacyDepthNum !== undefined || legacyDepthRole !== undefined;
+
+  if (hasDepthInput || hasExistingDepth) {
+    const parsedLegacyDepth = Math.max(0, Math.floor(readNumber(legacyDepthNum, 4)));
+    const parsedLegacyRole =
+      legacyDepthRole === "user" || legacyDepthRole === "assistant" || legacyDepthRole === "system"
+        ? legacyDepthRole
+        : "system";
+    const promptText =
+      command.depthPrompt !== undefined
+        ? command.depthPrompt
+        : typeof existingDepthObj.prompt === "string"
+          ? existingDepthObj.prompt
+          : (legacyDepthText ?? "");
+    nextExtensions.depth_prompt = {
+      prompt: promptText,
+      depth: command.depthPromptDepth !== undefined ? command.depthPromptDepth : parsedLegacyDepth,
+      role: command.depthPromptRole !== undefined ? command.depthPromptRole : parsedLegacyRole,
+    };
+  }
+
+  nextData.extensions = nextExtensions;
+  return nextData;
+}
+
+async function executeCreatePersona(
   storage: StorageGateway,
-  chatId: string,
-  emoji: string,
-  target: { messageId: string; reactorId: string } | null,
-  events: ConnectedCommandEvent[],
-): Promise<boolean> {
-  if (!target?.messageId || !target.reactorId) {
-    eventsPushCommandError(events, "react", "There is no message of yours to react to.");
-    return false;
-  }
-  const message = await storage.getChatMessage<JsonRecord>(target.messageId);
-  if (!message || readString(message.chatId) !== chatId || readString(message.role) !== "user") {
-    eventsPushCommandError(events, "react", "The message to react to is gone.");
-    return false;
-  }
-  const current = readMessageReactions(message.extra);
-  // A character re-sending the same tapback keeps it (only the user toggles by tapping again).
-  if (current.some((reaction) => reaction.by === target.reactorId && reaction.emoji === emoji)) return true;
-  const reactions = withMessageReaction(current, target.reactorId, emoji, nowIso());
-  await storage.patchChatMessageExtra(target.messageId, { reactions });
-  events.push({ type: "message_reaction", data: { chatId, messageId: target.messageId, reactions } });
-  return true;
+  cmd: CreatePersonaCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const created = await storage.create<JsonRecord>("personas", {
+    name: cmd.name,
+    data: {
+      name: cmd.name,
+      description: cmd.description ?? "",
+      personality: cmd.personality ?? "",
+      appearance: cmd.appearance ?? "",
+    },
+  });
+  events.push({
+    type: "assistant_action",
+    data: {
+      action: "persona_created",
+      personaId: readString(created?.id),
+      personaName: cmd.name,
+    },
+  });
 }
 
-const SPOTIFY_NOT_CONNECTED_MESSAGE = "Spotify isn't connected. Open Music Player settings to connect it.";
-
-/**
- * Whether characters may use `[spotify: …]` in this chat: a Conversation chat with
- * character commands on, while Spotify is the Music Player source and connected.
- */
-export async function spotifyCommandAvailable(
-  chat: JsonRecord,
-  integrations: IntegrationGateway | undefined,
-): Promise<boolean> {
-  if (!conversationCommandPromptEnabled(chat)) return false;
-  const spotify = integrations?.music?.spotify;
-  return spotify ? await spotify.isReady() : false;
-}
-
-/** Plays the character's song on repeat, records it in the chat's recent history and makes it the widget's track. */
-async function playSpotifyCommand(
+async function executeUpdatePersona(
   storage: StorageGateway,
-  integrations: IntegrationGateway | undefined,
-  chat: JsonRecord,
-  command: Extract<CharacterCommand, { type: "spotify" }>,
-  events: ConnectedCommandEvent[],
-): Promise<boolean> {
-  if (!conversationCommandPromptEnabled(chat)) return false;
-  if (!command.title || !command.artist) {
-    eventsPushCommandError(events, "spotify", "The Spotify command needs both a title and an artist.");
-    return false;
-  }
-  const spotify = integrations?.music?.spotify;
-  if (!spotify || !(await spotify.isReady())) {
-    eventsPushCommandError(events, "spotify", SPOTIFY_NOT_CONNECTED_MESSAGE);
-    return false;
-  }
-  const track = await spotify.findTrack<JsonRecord>({ title: command.title, artist: command.artist });
-  const playback = parseRecord(await spotify.playOnRepeat<JsonRecord>({ track }));
-  const chatId = readString(chat.id);
-  const trackId = readString(track.id).trim();
-  if (chatId && trackId) {
-    const current = await storage.get<JsonRecord>("chats", chatId);
-    const history = readChatMusicRecentTracks(current?.metadata ?? chat.metadata);
-    await storage.patchChatMetadata(chatId, {
-      [MUSIC_RECENT_TRACKS_KEY]: withMusicRecentTrack(history, { provider: "spotify", id: trackId }),
+  cmd: UpdatePersonaCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const personas = await storage.list<JsonRecord>("personas");
+  const existing = findRecordByName(personas, cmd.name);
+  if (!existing) throw new Error(`Persona "${cmd.name}" not found.`);
+  const existingId = readString(existing.id).trim();
+  const data = { ...parseRecord(existing.data) };
+  if (cmd.description !== undefined) data.description = cmd.description;
+  if (cmd.personality !== undefined) data.personality = cmd.personality;
+  if (cmd.appearance !== undefined) data.appearance = cmd.appearance;
+  if (cmd.scenario !== undefined) data.scenario = cmd.scenario;
+  if (cmd.backstory !== undefined) data.backstory = cmd.backstory;
+  await storage.update("personas", existingId, { data });
+  events.push({
+    type: "assistant_action",
+    data: {
+      action: "persona_updated",
+      personaId: existingId,
+      personaName: readString(data.name).trim() || cmd.name,
+    },
+  });
+}
+
+async function executeCreateCharacter(
+  storage: StorageGateway,
+  cmd: CreateCharacterCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const data = buildCharacterData(cmd);
+  const created = await storage.create<JsonRecord>("characters", {
+    name: cmd.name,
+    data,
+  });
+  events.push({
+    type: "assistant_action",
+    data: {
+      action: "character_created",
+      characterId: readString(created?.id),
+      characterName: cmd.name,
+    },
+  });
+}
+
+async function executeUpdateCharacter(
+  storage: StorageGateway,
+  cmd: UpdateCharacterCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const characters = await storage.list<JsonRecord>("characters");
+  const existing = findCharacterByNameOrId(characters, cmd.name);
+  if (!existing) throw new Error(`Character "${cmd.name}" not found.`);
+  const existingId = readString(existing.id).trim();
+  const nextData = buildCharacterData(cmd, parseRecord(existing.data));
+  await storage.update("characters", existingId, { data: nextData });
+  events.push({
+    type: "assistant_action",
+    data: {
+      action: "character_updated",
+      characterId: existingId,
+      characterName: characterDisplayName({ ...existing, data: nextData }, cmd.name),
+    },
+  });
+}
+
+async function executeCreateLorebook(
+  storage: StorageGateway,
+  cmd: CreateLorebookCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const created = await storage.create<JsonRecord>("lorebooks", {
+    name: cmd.name,
+    description: cmd.description ?? "",
+    category: cmd.category ?? "",
+    tags: cmd.tags ?? [],
+  });
+  const lorebookId = readString(created?.id).trim();
+  for (const entry of cmd.entries ?? []) {
+    await storage.create("lorebook-entries", {
+      lorebookId,
+      name: entry.name,
+      content: entry.content ?? entry.description ?? "",
+      keys: entry.keys ?? [],
+      secondaryKeys: entry.secondaryKeys ?? [],
+      enabled: true,
+      constant: entry.constant ?? false,
+      selective: entry.selective ?? false,
+      tag: entry.tag ?? "",
+      order: 0,
     });
   }
   events.push({
-    type: "music_now_playing",
-    data: { chatId, track, message: readString(playback.message).trim() || null },
+    type: "assistant_action",
+    data: {
+      action: "lorebook_created",
+      lorebookId,
+      lorebookName: cmd.name,
+    },
   });
-  return true;
 }
 
-async function applyScheduleUpdate(
+async function executeUpdateLorebook(
   storage: StorageGateway,
-  chat: JsonRecord,
-  command: ScheduleUpdateCommand,
-): Promise<boolean> {
-  const characterId = activeCharacterId(chat);
-  const chatId = readString(chat.id);
-  if (!characterId || !chatId) return false;
-  const metadata = parseRecord(chat.metadata);
-  const schedules = parseRecord(metadata.characterSchedules);
-  const now = new Date(nowIso());
-  const updated = patchCurrentScheduleBlock(schedules[characterId], command, now);
-  if (updated) {
-    schedules[characterId] = updated.schedule;
-    await storage.patchChatMetadata(chatId, { characterSchedules: schedules });
-    await syncScheduleUpdateToSiblingChats(storage, chatId, characterId, command, now);
-  }
-  const row = await storage.get<JsonRecord>("characters", characterId);
-  let characterUpdated = false;
-  if (row?.id) {
-    const data = parseData(row);
-    const extensions = parseRecord(data.extensions);
-    const status =
-      readString(updated?.status).trim() ||
-      command.status ||
-      readString(extensions.conversationStatus).trim() ||
-      "online";
-    const activity =
-      updated?.activity ??
-      (command.activity !== undefined ? command.activity : readString(extensions.conversationActivity));
-    await storage.update(
-      "characters",
-      characterId,
-      characterExtensionsPatch({
-        conversationStatus: status,
-        conversationActivity: activity,
-        conversationStatusSource: "schedule",
-      }),
-    );
-    characterUpdated = true;
-  }
-  return !!updated || characterUpdated;
-}
+  cmd: UpdateLorebookCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const lorebooks = await storage.list<JsonRecord>("lorebooks");
+  const existing = findRecordByName(lorebooks, cmd.name);
+  if (!existing) throw new Error(`Lorebook "${cmd.name}" not found.`);
+  const lorebookId = readString(existing.id).trim();
 
-function characterDataFromCreate(command: CreateCharacterCommand): JsonRecord {
-  const extensions: JsonRecord = {
-    ...(command.talkativeness != null ? { talkativeness: command.talkativeness } : {}),
-    ...(command.backstory !== undefined ? { backstory: command.backstory } : {}),
-    ...(command.appearance !== undefined ? { appearance: command.appearance } : {}),
-    ...(command.fav !== undefined ? { fav: command.fav } : {}),
-    ...(command.world !== undefined ? { world: command.world } : {}),
-  };
-  const depthPrompt = depthPromptFromCommand(command);
-  if (depthPrompt) extensions.depth_prompt = depthPrompt;
-
-  return {
-    name: command.name,
-    description: command.description ?? "",
-    personality: command.personality ?? "",
-    first_mes: command.firstMessage ?? "",
-    scenario: command.scenario ?? "",
-    mes_example: command.mesExample ?? "",
-    creator_notes: command.creatorNotes ?? "",
-    system_prompt: command.systemPrompt ?? "",
-    post_history_instructions: command.postHistoryInstructions ?? "",
-    creator: command.creator ?? "",
-    character_version: command.characterVersion ?? "1.0",
-    tags: command.tags ?? [],
-    alternate_greetings: command.alternateGreetings ?? [],
-    extensions,
-    character_book: null,
-  };
-}
-
-function isDepthPromptRole(value: unknown): value is "system" | "user" | "assistant" {
-  return value === "system" || value === "user" || value === "assistant";
-}
-
-function hasOwn(record: JsonRecord, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(record, key);
-}
-
-function depthPromptFromCommand(
-  command: Pick<
-    CreateCharacterCommand | UpdateCharacterCommand,
-    "depthPrompt" | "depthPromptDepth" | "depthPromptRole"
-  >,
-  current?: { depthPrompt?: unknown; depth?: unknown; role?: unknown },
-): JsonRecord | null {
-  const currentDepthPrompt = current?.depthPrompt;
-  const currentObject = parseRecord(currentDepthPrompt);
-  const currentPrompt = readString(currentObject.prompt) || readString(currentDepthPrompt);
-  const currentDepthValue = currentObject.depth ?? current?.depth;
-  const currentRoleValue = currentObject.role ?? current?.role;
-  if (
-    command.depthPrompt === undefined &&
-    command.depthPromptDepth === undefined &&
-    command.depthPromptRole === undefined &&
-    !currentPrompt &&
-    currentDepthValue === undefined &&
-    currentRoleValue === undefined
-  ) {
-    return null;
+  const lorebookPatch: JsonRecord = {};
+  if (cmd.newName) lorebookPatch.name = cmd.newName;
+  if (cmd.description !== undefined) lorebookPatch.description = cmd.description;
+  if (cmd.category !== undefined) lorebookPatch.category = cmd.category;
+  if (cmd.tags !== undefined) lorebookPatch.tags = cmd.tags;
+  if (Object.keys(lorebookPatch).length > 0) {
+    await storage.update("lorebooks", lorebookId, lorebookPatch);
   }
 
-  const currentDepth = readNumber(currentDepthValue, 4);
-  return {
-    prompt: command.depthPrompt ?? currentPrompt,
-    depth: command.depthPromptDepth ?? currentDepth,
-    role: command.depthPromptRole ?? (isDepthPromptRole(currentRoleValue) ? currentRoleValue : "system"),
-  };
-}
-
-const EXTENSION_TOP_LEVEL_CHARACTER_FIELDS = [
-  "backstory",
-  "appearance",
-  "fav",
-  "world",
-  "depth_prompt",
-  "depth_prompt_depth",
-  "depth_prompt_role",
-] as const;
-
-function characterDataPatch(data: JsonRecord, command: UpdateCharacterCommand): JsonRecord {
-  const next: JsonRecord = { ...data, name: command.name || readString(data.name) };
-  const fieldMap: Array<[keyof UpdateCharacterCommand, string]> = [
-    ["description", "description"],
-    ["personality", "personality"],
-    ["firstMessage", "first_mes"],
-    ["scenario", "scenario"],
-    ["mesExample", "mes_example"],
-    ["creatorNotes", "creator_notes"],
-    ["systemPrompt", "system_prompt"],
-    ["postHistoryInstructions", "post_history_instructions"],
-    ["creator", "creator"],
-    ["characterVersion", "character_version"],
-  ];
-  for (const [from, to] of fieldMap) {
-    if (command[from] !== undefined) next[to] = command[from];
-  }
-  if (command.tags !== undefined) next.tags = command.tags;
-  if (command.alternateGreetings !== undefined) next.alternate_greetings = command.alternateGreetings;
-  const extensions = {
-    ...(data.extensions && typeof data.extensions === "object" && !Array.isArray(data.extensions)
-      ? (data.extensions as JsonRecord)
-      : {}),
-  };
-  for (const key of EXTENSION_TOP_LEVEL_CHARACTER_FIELDS) {
-    if (!hasOwn(extensions, key) && hasOwn(data, key)) extensions[key] = data[key];
-    delete next[key];
-  }
-  if (command.talkativeness !== undefined) extensions.talkativeness = command.talkativeness;
-  if (command.backstory !== undefined) extensions.backstory = command.backstory;
-  if (command.appearance !== undefined) extensions.appearance = command.appearance;
-  if (command.fav !== undefined) extensions.fav = command.fav;
-  if (command.world !== undefined) extensions.world = command.world;
-  const depthPrompt = depthPromptFromCommand(command, {
-    depthPrompt: extensions.depth_prompt,
-    depth: extensions.depth_prompt_depth,
-    role: extensions.depth_prompt_role,
-  });
-  if (depthPrompt) extensions.depth_prompt = depthPrompt;
-  delete extensions.depth_prompt_depth;
-  delete extensions.depth_prompt_role;
-  next.extensions = extensions;
-  return next;
-}
-
-function personaPatch(command: CreatePersonaCommand | UpdatePersonaCommand): JsonRecord {
-  return {
-    name: command.name,
-    ...(command.description !== undefined ? { description: command.description } : {}),
-    ...(command.personality !== undefined ? { personality: command.personality } : {}),
-    ...(command.appearance !== undefined ? { appearance: command.appearance } : {}),
-    ...("scenario" in command && command.scenario !== undefined ? { scenario: command.scenario } : {}),
-    ...("backstory" in command && command.backstory !== undefined ? { backstory: command.backstory } : {}),
-  };
-}
-
-async function createLorebookEntries(
-  storage: StorageGateway,
-  lorebookId: string,
-  command: CreateLorebookCommand | UpdateLorebookCommand,
-) {
-  if (!command.entries?.length) return;
-  for (const entry of command.entries) {
-    await storage.create("lorebook-entries", lorebookEntryCreateValue(lorebookId, entry));
-  }
-}
-
-type LorebookEntryCommand =
-  NonNullable<CreateLorebookCommand["entries"]>[number] | NonNullable<UpdateLorebookCommand["entries"]>[number];
-type UpdateLorebookEntry = NonNullable<UpdateLorebookCommand["entries"]>[number];
-
-function normalizeEntryName(name: string): string {
-  return name.trim().toLowerCase();
-}
-
-function lorebookEntryCreateValue(lorebookId: string, entry: LorebookEntryCommand): JsonRecord {
-  return {
-    lorebookId,
-    name: entry.name,
-    content: entry.content ?? entry.description ?? "",
-    keys: entry.keys ?? [],
-    secondaryKeys: entry.secondaryKeys ?? [],
-    enabled: true,
-    constant: entry.constant ?? false,
-    selective: entry.selective ?? false,
-    tag: entry.tag ?? "",
-    order: 0,
-  };
-}
-
-function lorebookEntryUpdatePatch(entry: UpdateLorebookEntry): JsonRecord {
-  const patch: JsonRecord = { name: entry.name };
-  const content = entry.content ?? entry.description;
-  if (content !== undefined) patch.content = content;
-  if (entry.keys !== undefined) patch.keys = entry.keys;
-  if (entry.secondaryKeys !== undefined) patch.secondaryKeys = entry.secondaryKeys;
-  if (entry.constant !== undefined) patch.constant = entry.constant;
-  if (entry.selective !== undefined) patch.selective = entry.selective;
-  if (entry.tag !== undefined) patch.tag = entry.tag;
-  return patch;
-}
-
-async function upsertLorebookEntries(storage: StorageGateway, lorebookId: string, command: UpdateLorebookCommand) {
-  if (!command.entries?.length) return;
-
-  const existing = await storage.list<JsonRecord>("lorebook-entries", { filters: { lorebookId } });
-  const entriesByName = new Map<string, JsonRecord>();
-  for (const row of existing) {
-    const key = normalizeEntryName(readString(row.name));
-    if (key && !entriesByName.has(key)) entriesByName.set(key, row);
-  }
-
-  for (const entry of command.entries) {
-    const matchKey = normalizeEntryName(entry.matchName || entry.name);
-    const matched = entriesByName.get(matchKey);
-    const matchedId = readString(matched?.id);
-    if (matched && matchedId) {
-      const patch = lorebookEntryUpdatePatch(entry);
-      await storage.update("lorebook-entries", matchedId, patch);
-      entriesByName.delete(matchKey);
-      entriesByName.set(normalizeEntryName(entry.name), { ...matched, ...patch, id: matchedId });
-      continue;
+  if (cmd.entries && cmd.entries.length > 0) {
+    const existingEntries = await storage.listLorebookEntries<JsonRecord>(lorebookId);
+    for (const incoming of cmd.entries) {
+      const lookupName = (incoming.matchName || incoming.name).trim().toLowerCase();
+      const matched = existingEntries.find((entry) => readString(entry.name).trim().toLowerCase() === lookupName);
+      const nextContent = incoming.content !== undefined ? incoming.content : incoming.description;
+      if (matched) {
+        const patch: JsonRecord = { name: incoming.name };
+        if (nextContent !== undefined) patch.content = nextContent;
+        if (incoming.keys !== undefined) patch.keys = incoming.keys;
+        if (incoming.secondaryKeys !== undefined) patch.secondaryKeys = incoming.secondaryKeys;
+        if (incoming.constant !== undefined) patch.constant = incoming.constant;
+        if (incoming.selective !== undefined) patch.selective = incoming.selective;
+        if (incoming.tag !== undefined) patch.tag = incoming.tag;
+        await storage.update("lorebook-entries", readString(matched.id).trim(), patch);
+      } else {
+        const createdEntry = await storage.create<JsonRecord>("lorebook-entries", {
+          lorebookId,
+          name: incoming.name,
+          content: nextContent ?? "",
+          keys: incoming.keys ?? [],
+          secondaryKeys: incoming.secondaryKeys ?? [],
+          enabled: true,
+          constant: incoming.constant ?? false,
+          selective: incoming.selective ?? false,
+          tag: incoming.tag ?? "",
+          order: 0,
+        });
+        if (isRecord(createdEntry)) existingEntries.push(createdEntry);
+      }
     }
-
-    const created = await storage.create<JsonRecord>("lorebook-entries", lorebookEntryCreateValue(lorebookId, entry));
-    const createdKey = normalizeEntryName(readString(created.name) || entry.name);
-    if (createdKey) entriesByName.set(createdKey, created);
   }
+
+  events.push({
+    type: "assistant_action",
+    data: {
+      action: "lorebook_updated",
+      lorebookId,
+      lorebookName: cmd.newName || cmd.name,
+    },
+  });
 }
 
-function promptIdentifierFromName(name: string, index: number): string {
-  const identifier = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  return identifier || `section_${index + 1}`;
-}
-
-type CreatePresetGroup = NonNullable<CreatePresetCommand["groups"]>[number];
-type CreatePresetSection = NonNullable<CreatePresetCommand["sections"]>[number];
-type CreatePresetChoiceBlock = NonNullable<CreatePresetCommand["choiceBlocks"]>[number];
-
-function presetGroupKey(group: CreatePresetGroup, index: number): string {
-  return readString(group.id).trim() || readString(group.name).trim() || `group-${index}`;
-}
-
-function sectionGroupId(groupIdByCommandKey: Map<string, string>, section: CreatePresetSection): string | null {
-  const groupId = readString(section.groupId).trim();
-  if (!groupId) return null;
-  return groupIdByCommandKey.get(groupId) ?? null;
-}
-
-async function createPresetGroups(
+async function executeCreatePreset(
   storage: StorageGateway,
-  presetId: string,
-  groups: CreatePresetGroup[],
-): Promise<{ groupIds: string[]; groupIdByCommandKey: Map<string, string> }> {
-  const groupIds: string[] = [];
-  const groupIdByCommandKey = new Map<string, string>();
+  cmd: CreatePresetCommand,
+  events: GenerationEvent[],
+): Promise<void> {
+  const createdPreset = await storage.create<JsonRecord>("prompts", {
+    name: cmd.name,
+    description: cmd.description ?? "",
+    wrapFormat: cmd.wrapFormat ?? "xml",
+    author: cmd.author ?? "",
+    ...(cmd.variableGroups ? { variableGroups: cmd.variableGroups } : {}),
+    ...(cmd.variableValues ? { variableValues: cmd.variableValues } : {}),
+    ...(cmd.defaultChoices ? { defaultChoices: cmd.defaultChoices } : {}),
+    ...(cmd.parameters ? { parameters: cmd.parameters } : {}),
+  });
+  const presetId = readString(createdPreset?.id).trim();
 
-  for (const [index, group] of groups.entries()) {
-    const created = await storage.create<JsonRecord>("prompt-groups", {
+  const groupIdMap = new Map<string, string>();
+  for (const [index, group] of (cmd.groups ?? []).entries()) {
+    const parentGroupId = group.parentGroupId ? (groupIdMap.get(group.parentGroupId) ?? group.parentGroupId) : null;
+    const createdGroup = await storage.create<JsonRecord>("prompt-groups", {
       presetId,
       name: group.name,
-      parentGroupId: null,
-      order: group.order ?? index * 100,
+      parentGroupId,
+      order: group.order ?? index * 10,
       enabled: group.enabled ?? true,
     });
-    const groupId = readString(created.id).trim();
-    if (!groupId) continue;
-    const key = presetGroupKey(group, index);
-    groupIds.push(groupId);
-    groupIdByCommandKey.set(key, groupId);
-    groupIdByCommandKey.set(group.name, groupId);
+    const createdGroupId = readString(createdGroup?.id).trim();
+    if (group.id && createdGroupId) groupIdMap.set(group.id, createdGroupId);
   }
 
-  for (const [index, group] of groups.entries()) {
-    const parentKey = readString(group.parentGroupId).trim();
-    if (!parentKey) continue;
-    const groupId = groupIdByCommandKey.get(presetGroupKey(group, index));
-    const parentGroupId = groupIdByCommandKey.get(parentKey);
-    if (groupId && parentGroupId) await storage.update("prompt-groups", groupId, { parentGroupId });
-  }
-
-  return { groupIds, groupIdByCommandKey };
-}
-
-async function createPresetSections(
-  storage: StorageGateway,
-  presetId: string,
-  sections: CreatePresetSection[],
-  groupIdByCommandKey: Map<string, string>,
-): Promise<string[]> {
-  const sectionIds: string[] = [];
-  for (const [index, section] of sections.entries()) {
-    const created = await storage.create<JsonRecord>("prompt-sections", {
+  for (const [index, section] of (cmd.sections ?? []).entries()) {
+    const mappedGroupId = section.groupId ? (groupIdMap.get(section.groupId) ?? section.groupId) : null;
+    await storage.create("prompt-sections", {
       presetId,
-      identifier: readString(section.identifier).trim() || promptIdentifierFromName(section.name, index),
+      identifier: section.identifier ?? newId("sec"),
       name: section.name,
       content: section.content ?? "",
       role: section.role ?? "system",
       enabled: section.enabled ?? true,
       isMarker: section.isMarker ?? false,
-      groupId: sectionGroupId(groupIdByCommandKey, section),
+      groupId: mappedGroupId,
       markerConfig: section.markerConfig ?? null,
       injectionPosition: section.injectionPosition ?? "ordered",
       injectionDepth: section.injectionDepth ?? 0,
-      injectionOrder: section.injectionOrder ?? section.order ?? index * 100,
+      injectionOrder: section.injectionOrder ?? section.order ?? index * 10,
+      order: section.order ?? index * 10,
       forbidOverrides: section.forbidOverrides ?? false,
     });
-    const sectionId = readString(created.id).trim();
-    if (sectionId) sectionIds.push(sectionId);
   }
-  return sectionIds;
-}
 
-async function createPresetChoiceBlocks(
-  storage: StorageGateway,
-  presetId: string,
-  choiceBlocks: CreatePresetChoiceBlock[],
-): Promise<string[]> {
-  const choiceBlockIds: string[] = [];
-  for (const [index, block] of choiceBlocks.entries()) {
-    const created = await storage.create<JsonRecord>("prompt-variables", {
+  for (const [index, block] of (cmd.choiceBlocks ?? []).entries()) {
+    await storage.create("prompt-variables", {
       presetId,
       variableName: block.variableName,
       question: block.question,
-      options: block.options.map((option, optionIndex) => ({
-        id: readString(option.id).trim() || newId("opt"),
-        label: option.label,
-        value: option.value,
-        sortOrder: optionIndex * 100,
-      })),
+      options: block.options,
       multiSelect: block.multiSelect ?? false,
       separator: block.separator ?? ", ",
       randomPick: block.randomPick ?? false,
-      sortOrder: block.sortOrder ?? index * 100,
+      sortOrder: block.sortOrder ?? index,
     });
-    const choiceBlockId = readString(created.id).trim();
-    if (choiceBlockId) choiceBlockIds.push(choiceBlockId);
   }
-  return choiceBlockIds;
-}
-
-async function createPromptPresetFromCommand(
-  storage: StorageGateway,
-  command: CreatePresetCommand,
-  events: ConnectedCommandEvent[],
-): Promise<JsonRecord | null> {
-  const preset = await storage.create<JsonRecord>("prompts", {
-    name: command.name,
-    description: command.description ?? "",
-    variableGroups: command.variableGroups ?? [],
-    variableValues: command.variableValues ?? {},
-    parameters: command.parameters ?? {},
-    wrapFormat: command.wrapFormat ?? "xml",
-    isDefault: false,
-    author: command.author ?? "",
-  });
-  const presetId = readString(preset.id).trim();
-  if (!presetId) return null;
-
-  const { groupIds, groupIdByCommandKey } = await createPresetGroups(storage, presetId, command.groups ?? []);
-  const sectionIds = await createPresetSections(storage, presetId, command.sections ?? [], groupIdByCommandKey);
-  const choiceBlockIds = await createPresetChoiceBlocks(storage, presetId, command.choiceBlocks ?? []);
-  await storage.update("prompts", presetId, {
-    sectionOrder: sectionIds,
-    groupOrder: groupIds,
-    defaultChoices: command.defaultChoices ?? {},
-  });
 
   events.push({
     type: "assistant_action",
     data: {
       action: "preset_created",
       presetId,
-      presetName: command.name,
-      groupCount: groupIds.length,
-      sectionCount: sectionIds.length,
-      choiceBlockCount: choiceBlockIds.length,
+      presetName: cmd.name,
     },
   });
-  return { ...preset, id: presetId };
 }
 
-async function executeCommand(
-  storage: StorageGateway,
-  integrations: IntegrationGateway | undefined,
-  llm: LlmGateway | undefined,
-  llmConnectionId: string | null | undefined,
-  chat: JsonRecord,
-  command: CharacterCommand,
-  createdNotes: JsonRecord[],
-  pendingNoteWrites: Array<{ chatId: string; note: JsonRecord }>,
-  events: ConnectedCommandEvent[],
-  assistantAttachments: JsonRecord[],
-  visibleContent: string,
-  imagePromptSettings?: ImagePromptSettings,
-  visuals?: VisualAssetGateway,
-  options?: ConnectedCommandOptions,
-): Promise<{ name: string; suppressSourceMessage?: boolean } | null> {
-  const chatId = readString(chat.id);
-  switch (command.type) {
-    case "react":
-      return (await applyCharacterReaction(storage, chatId, command.emoji, options?.reactionTarget ?? null, events))
-        ? { name: "react" }
-        : null;
-    case "spotify":
-      return (await playSpotifyCommand(storage, integrations, chat, command, events)) ? { name: "spotify" } : null;
-    case "scene": {
-      // Planning or creating failures throw, so the command error event carries the real reason.
-      if (!llm) throw new Error("A scene can't be planned here because no model is available.");
-      const started = await startRoleplayScene(
-        { storage, llm },
-        {
-          originChatId: chatId,
-          request: sceneRequestFromTag(command),
-          initiatorCharId: options?.replyingCharacterId ?? null,
-          connectionId: llmConnectionId ?? null,
-        },
-      );
-      events.push({
-        type: "scene_created",
-        data: {
-          chatId: started.scene.chatId,
-          chatName: started.scene.chatName,
-          originChatId: chatId,
-          background: null,
-          openingGenerationGuide: started.openingGenerationGuide,
-        },
-      });
-      return { name: "scene" };
-    }
-    case "note":
-    case "influence": {
-      const storageChatId = await connectedNoteStorageChatId(storage, chat);
-      const targetChatId = storageChatId && storageChatId !== chatId ? storageChatId : null;
-      const note = {
-        id: newId(command.type),
-        type: command.type,
-        content: command.content,
-        sourceChatId: chatId,
-        targetChatId,
-        ...(command.type === "influence" ? { consumed: false } : {}),
-        createdAt: nowIso(),
-      };
-      createdNotes.push(note);
-      pendingNoteWrites.push({ chatId: storageChatId || chatId, note });
-      return { name: command.type };
-    }
-    case "memory": {
-      const memory = await persistCommandMemory(storage, chat, command);
-      if (!memory) {
-        eventsPushCommandError(events, command.type, "Could not resolve a chat for the memory command.");
-        return null;
-      }
-      return { name: "memory" };
-    }
-    case "create_persona":
-      await storage.create("personas", personaPatch(command));
-      return { name: "create_persona" };
-    case "update_persona": {
-      const row = await findByName(storage, "personas", command.name);
-      if (!row?.id) return null;
-      await storage.update("personas", readString(row.id), personaPatch(command));
-      return { name: "update_persona" };
-    }
-    case "create_character":
-      await storage.create("characters", { name: command.name, data: characterDataFromCreate(command) });
-      return { name: "create_character" };
-    case "update_character": {
-      const row = await findByName(storage, "characters", command.name);
-      if (!row?.id) return null;
-      await storage.update("characters", readString(row.id), {
-        name: command.name,
-        data: characterDataPatch(parseData(row), command),
-      });
-      return { name: "update_character" };
-    }
-    case "create_lorebook": {
-      const lorebook = await storage.create<JsonRecord>("lorebooks", {
-        name: command.name,
-        description: command.description ?? "",
-        category: command.category ?? "uncategorized",
-        tags: command.tags ?? [],
-      });
-      await createLorebookEntries(storage, readString(lorebook.id), command);
-      return { name: "create_lorebook" };
-    }
-    case "update_lorebook": {
-      const row = await findByName(storage, "lorebooks", command.name);
-      if (!row?.id) return null;
-      const lorebookId = readString(row.id);
-      await storage.update("lorebooks", lorebookId, {
-        ...(command.newName ? { name: command.newName } : {}),
-        ...(command.description !== undefined ? { description: command.description } : {}),
-        ...(command.category !== undefined ? { category: command.category } : {}),
-        ...(command.tags !== undefined ? { tags: command.tags } : {}),
-      });
-      await upsertLorebookEntries(storage, lorebookId, command);
-      return { name: "update_lorebook" };
-    }
-    case "create_preset":
-      return (await createPromptPresetFromCommand(storage, command, events)) ? { name: "create_preset" } : null;
-    case "create_chat": {
-      const character = await findByName(storage, "characters", command.character);
-      await storage.create("chats", {
-        name: command.character,
-        mode: command.mode ?? "conversation",
-        characterIds: character?.id ? [readString(character.id)] : [],
-        folderId: chat.folderId ?? null,
-        metadata: {},
-      });
-      return { name: "create_chat" };
-    }
-    case "cross_post": {
-      const target = await findConversationChatByTarget(storage, chatId, command.target);
-      const content = visibleContent.trim();
-      if (!target?.id || !content) return null;
-      const targetChatId = readString(target.id);
-      await storage.createChatMessage(
-        targetChatId,
-        messageDefaults(targetChatId, {
-          role: "assistant",
-          characterId: stringArray(chat.characterIds)[0] ?? null,
-          content,
-        }),
-      );
-      events.push({
-        type: "cross_post",
-        data: {
-          targetChatId,
-          targetChatName: readString(target.name),
-          sourceChatId: chatId,
-          characterId: stringArray(chat.characterIds)[0] ?? null,
-        },
-      });
-      return { name: "cross_post", suppressSourceMessage: true };
-    }
-    case "navigate":
-      events.push({
-        type: "assistant_action",
-        data: { action: "navigate", panel: command.panel, tab: command.tab ?? null },
-      });
-      return { name: "navigate" };
-    case "fetch": {
-      const fetched = await fetchCommandContext(storage, command);
-      if (!fetched || !chatId) return null;
-      const metadata = parseRecord(chat.metadata);
-      const assistantContext = parseRecord(metadata[LEGACY_ASSISTANT_CONTEXT_METADATA_KEY]);
-      assistantContext[fetched.key] = fetched.content;
-      await storage.patchChatMetadata(chatId, { [LEGACY_ASSISTANT_CONTEXT_METADATA_KEY]: assistantContext });
-      events.push({
-        type: "assistant_action",
-        data: {
-          action: "data_fetched",
-          key: fetched.key,
-          label: fetched.label,
-          content: fetched.content,
-        },
-      });
-      return { name: "fetch" };
-    }
-    case "dm": {
-      const characterId = readString(command.resolvedCharacterId);
-      if (!characterId) {
-        eventsPushCommandError(
-          events,
-          command.type,
-          `No character named "${command.character}" was found for the direct-message command.`,
-        );
-        return null;
-      }
-      const sourceChatId = readString(chat.id);
-      const metadata = roleplayDmThreadMetadata(sourceChatId, characterId);
-      let targetChat = await findRoleplayDirectMessageChat(storage, chat, characterId);
-      const createdChat = !targetChat;
-      if (!targetChat) {
-        const characterName = readString(command.resolvedCharacterName) || command.character;
-        targetChat = await storage.create<JsonRecord>("chats", {
-          name: characterName,
-          mode: "conversation",
-          characterIds: [characterId],
-          folderId: chat.folderId ?? null,
-          metadata,
-        });
-      }
-      const targetChatId = readString(targetChat.id);
-      if (!targetChatId) {
-        eventsPushCommandError(
-          events,
-          command.type,
-          "Could not resolve a conversation for the direct-message command.",
-        );
-        return null;
-      }
-      if (!createdChat && !hasRoleplayDmThreadMetadata(targetChat, sourceChatId, characterId)) {
-        await storage.patchChatMetadata(targetChatId, metadata);
-      }
-      const targetChatName =
-        readString(targetChat.name) || readString(command.resolvedCharacterName) || command.character;
-      await storage.createChatMessage(
-        targetChatId,
-        messageDefaults(targetChatId, {
-          role: "assistant",
-          characterId,
-          content: command.message,
-        }),
-      );
-      events.push({
-        type: "ooc_posted",
-        data: {
-          chatId: targetChatId,
-          chatName: targetChatName,
-          count: 1,
-          createdChat,
-          roleplayDmThread: true,
-          sourceChatId,
-          targetCharacterId: characterId,
-        },
-      });
-      return { name: "dm", suppressSourceMessage: !visibleContent.trim() };
-    }
-    case "schedule_update":
-      return (await applyScheduleUpdate(storage, chat, command)) ? { name: "schedule_update" } : null;
-    case "selfie":
-      return (await generateSelfie({
-        storage,
-        integrations,
-        llm,
-        llmConnectionId,
-        chat,
-        command,
-        events,
-        assistantAttachments,
-        imagePromptSettings,
-        unprompted: options?.textsFirstPhoto === "send",
-        // Whoever is replying: in a group chat the selfie is theirs, not the first character's.
-        characterId:
-          options?.textsFirstPhoto === "send" ? options.textsFirstCharacterId : (options?.replyingCharacterId ?? null),
-        visuals,
-        selfieRequest: options?.textsFirstPhoto === "send" ? undefined : options?.selfieRequest,
-      }))
-        ? { name: "selfie" }
-        : null;
+async function executeSelfieCommand(args: {
+  storage: StorageGateway;
+  chat: JsonRecord;
+  displayContent: string;
+  context?: string;
+  integrations?: IntegrationGateway;
+  llm?: LlmGateway;
+  llmConnectionId?: string | null;
+  imagePromptSettings?: SelfieImagePromptSettings;
+  visuals?: VisualAssetGateway;
+  options?: PersistConnectedCommandOptions;
+}): Promise<{ attachment: JsonRecord; event: GenerationEvent } | null> {
+  const chatId = readString(args.chat.id).trim();
+  const chatMeta = parseRecord(args.chat.metadata);
+  const characterId =
+    readString(args.options?.textsFirstCharacterId).trim() ||
+    readString(args.options?.replyingCharacterId).trim() ||
+    activeCharacterIds(args.chat)[0] ||
+    "";
+  const character = characterId ? await args.storage.get<JsonRecord>("characters", characterId) : null;
+  const charRecord = isRecord(character) ? character : null;
+  const charName = characterDisplayName(charRecord);
+
+  const { connectionId, connection } = await resolveSelfieImageConnection(args.storage, chatMeta, charRecord);
+  if (!connectionId || !args.integrations?.image?.generate) {
+    return null;
   }
+
+  const charData = parseRecord(charRecord?.data);
+  const extensions = parseRecord(charData.extensions);
+  const appearance = characterAppearanceText(charRecord);
+  const lookTags = readString(extensions.selfieLookTags).trim();
+  const outfitTags = readString(extensions.selfieOutfitTags).trim();
+  const headwearTags = readString(extensions.selfieHeadwearTags).trim();
+  const avoidTags = readString(extensions.selfieAvoidTags).trim();
+  const chatPositive = readString(chatMeta.selfiePositivePrompt).trim();
+  const chatNegative = readString(chatMeta.selfieNegativePrompt).trim();
+  const chatPromptTemplate = readString(chatMeta.selfiePromptTemplate).trim();
+
+  const requestText = [args.options?.selfieRequest, args.context].filter(Boolean).join(" ");
+  const requestsNsfw = SELFIE_NSFW_REQUEST_RE.test(requestText);
+  const changesClothing = requestsNsfw || SELFIE_CLOTHING_CHANGE_RE.test(requestText);
+  const removesHeadwear = SELFIE_REMOVE_HEADWEAR_RE.test(requestText);
+
+  const requiredPositiveTags = joinUniqueTags([
+    lookTags,
+    changesClothing ? "" : outfitTags,
+    requestsNsfw ? "nsfw" : "",
+    chatPositive,
+  ]);
+  const combinedNegativeTags = joinUniqueTags([chatNegative, avoidTags]);
+
+  const effectiveWording = connectionImagePromptWording(connection) ?? args.imagePromptSettings?.format ?? "tags";
+
+  let rawPrompt = "";
+  if (args.llm && args.llmConnectionId) {
+    const selfieTagsBlock = requiredPositiveTags
+      ? `\n\nAlways include these tags or modifiers: ${requiredPositiveTags}`
+      : "";
+    const systemPrompt = await resolveConversationSelfieSystemPrompt({
+      storage: args.storage,
+      chatPromptTemplate,
+      appearance,
+      charName,
+      selfieTagsBlock,
+    });
+
+    const userLines: string[] = [`Character: ${charName}`];
+    if (appearance) userLines.push(`Appearance: ${appearance}`);
+    if (requiredPositiveTags) userLines.push(`Required image tags: ${requiredPositiveTags}`);
+    if (outfitTags && changesClothing) {
+      userLines.push(
+        "This selfie changes what they are wearing; omit their usual outfit and follow what was requested.",
+      );
+    }
+    if (headwearTags) {
+      userLines.push(
+        removesHeadwear
+          ? `Usual headwear: ${headwearTags}. The request takes it off, so leave it out.`
+          : `Usual headwear: ${headwearTags}. Include it unless the moment or request makes taking it off more natural.`,
+      );
+    }
+    if (args.options?.selfieRequest?.trim()) {
+      userLines.push(`What the user asked for: ${args.options.selfieRequest.trim()}`);
+    }
+    if (args.context?.trim()) {
+      userLines.push(`Selfie context: ${args.context.trim()}`);
+    }
+    if (args.displayContent.trim()) {
+      userLines.push(`Message accompanying the selfie: ${args.displayContent.trim()}`);
+    }
+    userLines.push(
+      effectiveWording === "descriptive"
+        ? "Format: Write a concise natural-language description."
+        : "Format: Write concise comma-separated image tags.",
+    );
+
+    try {
+      const completed = await args.llm.complete({
+        connectionId: args.llmConnectionId,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userLines.join("\n") },
+        ],
+        parameters: { temperature: 0.7, maxTokens: 300 },
+      });
+      rawPrompt = extractLeadingThinkingBlocks(completed).cleanText.trim();
+    } catch {
+      rawPrompt = "";
+    }
+  }
+
+  if (!rawPrompt) {
+    rawPrompt = [appearance, args.context?.trim(), "selfie"].filter(Boolean).join(", ") || `${charName}, selfie`;
+  }
+
+  const styleProfiles = args.imagePromptSettings?.styleProfiles ?? createDefaultImageStyleProfileSettings();
+  const compiled = compileImagePrompt({
+    kind: "selfie",
+    prompt: rawPrompt,
+    styleProfiles,
+    styleProfileId: args.imagePromptSettings?.styleProfileId,
+    userPositive: requiredPositiveTags,
+    userNegative: combinedNegativeTags,
+  });
+
+  const referenceImages = await resolveSelfieReferenceImages(args.visuals, chatMeta, charRecord, characterId, charName);
+  const finalPrompt =
+    referenceImages.length > 0 && referenceGuidanceSuitsImageConnection(connection)
+      ? appendSelfieReferenceGuidance(compiled.prompt, charName)
+      : compiled.prompt;
+
+  const { width, height } = parseResolution(chatMeta.selfieResolution);
+  const generated = await args.integrations.image.generate({
+    connectionId,
+    kind: "selfie",
+    reviewId: newId("selfie"),
+    reviewTitle: `Selfie: ${charName}`,
+    prompt: finalPrompt,
+    negativePrompt: compiled.negativePrompt,
+    width,
+    height,
+    ...(referenceImages.length > 0 ? { referenceImages } : {}),
+  });
+
+  const normalized = normalizeGeneratedImageResult(generated);
+  if (!normalized.dataUrl) {
+    throw new Error("Image provider returned an empty selfie.");
+  }
+
+  const fallbackFilename = buildSelfieFilename(charName, normalized.ext);
+  const description = args.context?.trim() || "";
+  const galleryRow = await args.storage.create<JsonRecord>("gallery", {
+    chatId,
+    filename: fallbackFilename,
+    dataUrl: normalized.dataUrl,
+    mimeType: normalized.mimeType,
+    prompt: finalPrompt,
+    negativePrompt: compiled.negativePrompt,
+    width,
+    height,
+    kind: "selfie",
+    ...(characterId ? { characterId } : {}),
+    ...(description ? { description } : {}),
+  });
+
+  const storedFilename =
+    readString(galleryRow?.filename).trim() || readString(galleryRow?.filePath).trim() || fallbackFilename;
+  const storedUrl = readString(galleryRow?.url).trim() || normalized.dataUrl;
+  const attachment: JsonRecord = {
+    type: "image",
+    kind: "selfie",
+    ...(readString(galleryRow?.id).trim() ? { galleryId: readString(galleryRow?.id).trim() } : {}),
+    url: storedUrl,
+    filename: storedFilename,
+    prompt: finalPrompt,
+    negativePrompt: compiled.negativePrompt,
+    width,
+    height,
+    ...(characterId ? { characterId } : {}),
+    ...(description ? { description } : {}),
+    ...(args.options?.textsFirstPhoto === "send" ? { unprompted: true } : {}),
+  };
+
+  return {
+    attachment,
+    event: {
+      type: "selfie",
+      data: {
+        chatId,
+        characterId,
+        characterName: charName,
+        attachment,
+      },
+    },
+  };
+}
+
+function shouldRecoverImplicitSelfie(displayContent: string): boolean {
+  const trimmed = displayContent.trim();
+  if (!trimmed) return false;
+  if (SELFIE_DECLINE_RE.test(trimmed)) return false;
+  return SELFIE_CLAIM_OR_HANDOVER_RE.test(trimmed);
 }
 
 export async function persistConnectedCommandTags(
@@ -1954,76 +1038,666 @@ export async function persistConnectedCommandTags(
   integrations?: IntegrationGateway,
   llm?: LlmGateway,
   llmConnectionId?: string | null,
-  imagePromptSettings?: ImagePromptSettings,
+  imagePromptSettings?: SelfieImagePromptSettings,
   visuals?: VisualAssetGateway,
-  options?: ConnectedCommandOptions,
+  options?: PersistConnectedCommandOptions,
 ): Promise<ConnectedCommandResult> {
-  const createdNotes: JsonRecord[] = [];
-  const pendingNoteWrites: Array<{ chatId: string; note: JsonRecord }> = [];
-  const parsed = await parseConnectedCommands(storage, chat, content);
-  const metadata = parseRecord(chat.metadata);
-  const recoveredSelfie = recoverImplicitSelfieCommand({
-    response: parsed.cleanContent,
-    pendingSelfieIntent: options?.pendingSelfieIntent === true,
-    imageGenerationEnabled:
-      readString(metadata.imageGenConnectionId).trim().length > 0 && conversationSelfieCommandEnabled(chat),
-    existingCommands: parsed.commands,
-  });
-  const commands = textsFirstPhotoCommands(
-    recoveredSelfie ? [...parsed.commands, recoveredSelfie] : parsed.commands,
-    parsed.cleanContent,
-    options?.textsFirstPhoto,
-  );
-  const executedCommands: string[] = [];
-  const events: ConnectedCommandEvent[] = [...parsed.parseEvents];
-  const assistantAttachments: JsonRecord[] = [];
-  let suppressAssistantMessage = false;
+  const chatId = readString(chat.id).trim();
+  const mode = readString(chat.mode || chat.chatMode, "conversation").trim();
+  const chatMeta = parseRecord(chat.metadata);
 
-  for (const command of commands) {
-    try {
-      const executed = await executeCommand(
+  // Isolate Roleplay DM commands before parsing other commands so command-shaped
+  // text inside a DM payload is never interpreted as commands on the source chat.
+  const dmEnabled =
+    (mode === "roleplay" || mode === "visual_novel") && boolish(chatMeta.roleplayDmCommandsEnabled, false);
+  const dmPlaceholders: Array<{ token: string; command: DirectMessageCommand }> = [];
+  let contentForCommandParsing = content;
+  let hadInvalidDmCommands = false;
+
+  if (dmEnabled) {
+    const parsedDm = parseDirectMessageCommands(content);
+    if (parsedDm.commands.length > 0 || parsedDm.invalidCommands > 0) {
+      let isolated = content;
+      parsedDm.commands.forEach((dmCommand, index) => {
+        if (!dmCommand.raw) return;
+        const token = `__DEKOI_DM_PLACEHOLDER_${index}__`;
+        isolated = isolated.replace(dmCommand.raw, token);
+        dmPlaceholders.push({ token, command: dmCommand });
+      });
+      for (const invalidRaw of parsedDm.invalidCommandRaws) {
+        isolated = isolated.replace(invalidRaw, "");
+        hadInvalidDmCommands = true;
+      }
+      contentForCommandParsing = isolated;
+    }
+  }
+
+  const parsed = parseCharacterCommands(contentForCommandParsing, {
+    allowAngleMemoryCommands: mode === "conversation",
+  });
+
+  let displayContent = parsed.cleanContent;
+  const commands: CharacterCommand[] = [...parsed.commands];
+  let resolvedDmCount = 0;
+
+  if (dmPlaceholders.length > 0) {
+    const characters = await storage.list<JsonRecord>("characters");
+    for (const { token, command } of dmPlaceholders) {
+      const targetCharacter = findCharacterByNameOrId(characters, command.character);
+      if (targetCharacter) {
+        command.resolvedCharacterId = readString(targetCharacter.id).trim();
+        command.resolvedCharacterName = characterDisplayName(targetCharacter, command.character);
+        commands.push(command);
+        displayContent = displayContent.replace(token, "");
+        resolvedDmCount += 1;
+      } else {
+        displayContent = displayContent.replace(token, command.message);
+      }
+    }
+    if (resolvedDmCount > 0 || hadInvalidDmCommands) {
+      displayContent = displayContent.replace(/\n{3,}/g, "\n\n").trim();
+    }
+  } else if (hadInvalidDmCommands) {
+    displayContent = displayContent.replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  // Handle texts-first photo decisions & implicit selfie recovery.
+  let effectiveCommands: CharacterCommand[];
+  if (options?.textsFirstPhoto === "withhold") {
+    effectiveCommands = commands.filter((command) => command.type !== "selfie");
+  } else {
+    effectiveCommands = [...commands];
+    const hasSelfie = effectiveCommands.some((command) => command.type === "selfie");
+    if (!hasSelfie && options?.textsFirstPhoto === "send") {
+      effectiveCommands.push({ type: "selfie" });
+    } else if (
+      !hasSelfie &&
+      options?.pendingSelfieIntent === true &&
+      conversationSelfieCommandEnabled(chat) &&
+      shouldRecoverImplicitSelfie(displayContent)
+    ) {
+      const replyingCharId = readString(options.replyingCharacterId).trim() || activeCharacterIds(chat)[0] || "";
+      const replyingChar = replyingCharId ? await storage.get<JsonRecord>("characters", replyingCharId) : null;
+      const { connectionId } = await resolveSelfieImageConnection(
         storage,
-        integrations,
-        llm,
-        llmConnectionId,
-        chat,
-        command,
-        createdNotes,
-        pendingNoteWrites,
-        events,
-        assistantAttachments,
-        parsed.cleanContent,
-        imagePromptSettings,
-        visuals,
-        options,
+        chatMeta,
+        isRecord(replyingChar) ? replyingChar : null,
       );
-      if (executed) {
-        executedCommands.push(executed.name);
-        suppressAssistantMessage = suppressAssistantMessage || executed.suppressSourceMessage === true;
+      if (connectionId && integrations?.image?.generate) {
+        effectiveCommands.push({ type: "selfie" });
+      }
+    }
+  }
+
+  const createdNotes: JsonRecord[] = [];
+  const executedCommands: string[] = [];
+  const events: GenerationEvent[] = [];
+  const assistantAttachments: JsonRecord[] = [];
+  let requestedSuppression = false;
+
+  const hadRemovedCommands = parsed.commands.length > 0 || resolvedDmCount > 0 || hadInvalidDmCommands;
+
+  for (const cmd of effectiveCommands) {
+    try {
+      switch (cmd.type) {
+        case "react": {
+          const target = options?.reactionTarget;
+          if (!target?.messageId || !target.reactorId) break;
+          const message = await storage.getChatMessage<JsonRecord>(target.messageId);
+          if (!isRecord(message)) break;
+          const currentReactions = readMessageReactions(message.extra);
+          const alreadySame = currentReactions.some(
+            (reaction) => reaction.by === target.reactorId && reaction.emoji === cmd.emoji,
+          );
+          const nextReactions = alreadySame
+            ? currentReactions
+            : withMessageReaction(currentReactions, target.reactorId, cmd.emoji, nowIso());
+          await storage.patchChatMessageExtra(target.messageId, { reactions: nextReactions });
+          executedCommands.push("react");
+          events.push({
+            type: "message_reaction",
+            data: {
+              chatId,
+              messageId: target.messageId,
+              reactorId: target.reactorId,
+              emoji: cmd.emoji,
+              reactions: nextReactions,
+            },
+          });
+          break;
+        }
+
+        case "spotify": {
+          if (!cmd.title.trim()) {
+            events.push({
+              type: "command_error",
+              data: { command: "spotify", error: "Spotify command is missing a song title." },
+            });
+            break;
+          }
+          const spotify = integrations?.music?.spotify;
+          const ready = spotify?.isReady ? await spotify.isReady().catch(() => false) : false;
+          if (!spotify || !ready) {
+            events.push({
+              type: "command_error",
+              data: {
+                command: "spotify",
+                error: "Spotify isn't connected. Open Music Player settings to connect it.",
+              },
+            });
+            break;
+          }
+          const track = await spotify.findTrack<JsonRecord>({ title: cmd.title, artist: cmd.artist });
+          const playback = await spotify.playOnRepeat<JsonRecord>({ track });
+          const latestChat = (await storage.get<JsonRecord>("chats", chatId)) ?? chat;
+          const trackId = readString(track?.id).trim();
+          const provider = readString(track?.provider, "spotify").trim() || "spotify";
+          if (trackId) {
+            const history = readChatMusicRecentTracks(latestChat.metadata);
+            await storage.patchChatMetadata(chatId, {
+              [MUSIC_RECENT_TRACKS_KEY]: withMusicRecentTrack(history, { provider, id: trackId }),
+            });
+          }
+          executedCommands.push("spotify");
+          events.push({
+            type: "music_now_playing",
+            data: {
+              chatId,
+              track,
+              message: readString(playback?.message).trim() || null,
+            },
+          });
+          break;
+        }
+
+        case "scene": {
+          if (!llm) {
+            throw new Error("There's no model connection for this scene.");
+          }
+          const initiatorCharId =
+            readString(options?.replyingCharacterId).trim() || activeCharacterIds(chat)[0] || null;
+          const started = await startRoleplayScene(
+            { storage, llm },
+            {
+              originChatId: chatId,
+              request: sceneRequestFromTag(cmd),
+              initiatorCharId,
+              connectionId: llmConnectionId ?? null,
+            },
+          );
+          executedCommands.push("scene");
+          events.push({
+            type: "scene_created",
+            data: {
+              chatId: started.scene.chatId,
+              chatName: started.scene.chatName,
+              originChatId: chatId,
+              background: started.scene.background,
+              openingGenerationGuide: started.openingGenerationGuide,
+            },
+          });
+          break;
+        }
+
+        case "note":
+        case "influence": {
+          const storageChatId = connectedNoteStorageChatId(chat);
+          if (!storageChatId) break;
+          const targetChat = (await storage.get<JsonRecord>("chats", storageChatId)) ?? chat;
+          const existingNotes = parseArray(targetChat.notes).filter(isRecord);
+          const noteRecord: JsonRecord = {
+            id: newId(cmd.type),
+            type: cmd.type,
+            content: cmd.content,
+            sourceChatId: chatId,
+            targetChatId: storageChatId,
+            createdAt: nowIso(),
+            ...(cmd.type === "influence" ? { consumed: false } : {}),
+          };
+          const combined = [...existingNotes, noteRecord];
+          const nextNotes = cmd.type === "note" ? pruneConnectedConversationNotes(combined, storageChatId) : combined;
+          await storage.update("chats", storageChatId, { notes: nextNotes });
+          createdNotes.push(noteRecord);
+          executedCommands.push(cmd.type);
+          break;
+        }
+
+        case "memory": {
+          const cleanSummary = stripConversationPromptTimestamps(cmd.summary)
+            .replace(/^\[\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\]\s*/g, "")
+            .trim();
+          if (!cleanSummary) break;
+          const characters = await storage.list<JsonRecord>("characters");
+          const targetCharacter = findCharacterByNameOrId(characters, cmd.target);
+          const targetName = targetCharacter ? characterDisplayName(targetCharacter, cmd.target) : cmd.target.trim();
+          const targetCharacterId = targetCharacter ? readString(targetCharacter.id).trim() : "";
+          const commandMemoryKey = `${chatId}::${(targetCharacterId || targetName).toLowerCase()}::${cleanSummary.toLowerCase()}`;
+          const commandMemoryId = await sha256MemoryId("cmd-mem", commandMemoryKey);
+          const timestamp = nowIso();
+
+          const latestChat = (await storage.get<JsonRecord>("chats", chatId)) ?? chat;
+          const existingChatMemories = parseArray(latestChat.memories).filter(isRecord);
+          const alreadyInChat = existingChatMemories.some(
+            (entry) =>
+              readString(entry.commandMemoryKey) === commandMemoryKey || readString(entry.id) === commandMemoryId,
+          );
+          if (!alreadyInChat) {
+            const chatMemoryEntry: JsonRecord = {
+              id: commandMemoryId,
+              chatId,
+              content: `Memory for ${targetName}: ${cleanSummary}`,
+              messageCount: 0,
+              messageIds: [],
+              hasEmbedding: false,
+              embeddingStatus: "unavailable",
+              embeddingSource: "command",
+              source: "connected_command",
+              sourceChatId: chatId,
+              commandMemoryKey,
+              target: targetName,
+              targetCharacterName: targetName,
+              ...(targetCharacterId ? { targetCharacterId } : {}),
+              createdAt: timestamp,
+            };
+            await storage.update("chats", chatId, {
+              memories: [...existingChatMemories, chatMemoryEntry],
+            });
+          }
+
+          if (targetCharacter && targetCharacterId) {
+            const freshChar = (await storage.get<JsonRecord>("characters", targetCharacterId)) ?? targetCharacter;
+            const charData = parseRecord(freshChar.data);
+            const charExtensions = parseRecord(charData.extensions);
+            const existingCharMemories = parseArray(charExtensions.characterMemories).filter(isRecord);
+            const alreadyInChar = existingCharMemories.some(
+              (entry) =>
+                readString(entry.commandMemoryKey) === commandMemoryKey ||
+                readString(entry.commandMemoryId) === commandMemoryId,
+            );
+            if (!alreadyInChar) {
+              const charMemoryEntry: JsonRecord = {
+                from: readString(latestChat.name).trim() || "Conversation",
+                fromCharId: targetCharacterId,
+                sourceChatId: chatId,
+                commandMemoryId,
+                commandMemoryKey,
+                summary: cleanSummary,
+                createdAt: timestamp,
+              };
+              await storage.update("characters", targetCharacterId, {
+                data: {
+                  ...charData,
+                  extensions: {
+                    ...charExtensions,
+                    characterMemories: [...existingCharMemories, charMemoryEntry],
+                  },
+                },
+              });
+            }
+          }
+
+          executedCommands.push("memory");
+          break;
+        }
+
+        case "schedule_update": {
+          const characterId = readString(options?.replyingCharacterId).trim() || activeCharacterIds(chat)[0] || "";
+          if (!characterId) break;
+          const now = new Date();
+          const dayName = SCHEDULE_DAYS[(now.getDay() + 6) % 7]!;
+          const minuteOfDay = now.getHours() * 60 + now.getMinutes();
+
+          const currentSchedules = parseRecord(chatMeta.characterSchedules);
+          const ownSchedule = parseRecord(currentSchedules[characterId]);
+          const patchedOwn = Object.keys(ownSchedule).length
+            ? patchScheduleCurrentBlock(ownSchedule, dayName, minuteOfDay, cmd)
+            : null;
+          if (patchedOwn) {
+            await storage.patchChatMetadata(chatId, {
+              characterSchedules: {
+                ...currentSchedules,
+                [characterId]: patchedOwn,
+              },
+            });
+          }
+
+          const allChats = await storage.list<JsonRecord>("chats");
+          for (const sibling of allChats) {
+            const siblingId = readString(sibling.id).trim();
+            if (!siblingId || siblingId === chatId) continue;
+            if (readString(sibling.mode || sibling.chatMode) !== "conversation") continue;
+            const siblingMeta = parseRecord(sibling.metadata);
+            const siblingSchedules = parseRecord(siblingMeta.characterSchedules);
+            const siblingSchedule = siblingSchedules[characterId];
+            if (!isRecord(siblingSchedule)) continue;
+            const patchedSibling = patchScheduleCurrentBlock(siblingSchedule, dayName, minuteOfDay, cmd);
+            if (!patchedSibling) continue;
+            await storage.patchChatMetadata(siblingId, {
+              characterSchedules: {
+                ...siblingSchedules,
+                [characterId]: patchedSibling,
+              },
+            });
+          }
+
+          const character = await storage.get<JsonRecord>("characters", characterId);
+          if (isRecord(character)) {
+            const charData = parseRecord(character.data);
+            const charExtensions = parseRecord(charData.extensions);
+            await storage.update("characters", characterId, {
+              data: {
+                ...charData,
+                extensions: {
+                  ...charExtensions,
+                  ...(cmd.status ? { conversationStatus: cmd.status } : {}),
+                  ...(cmd.activity ? { conversationActivity: cmd.activity } : {}),
+                  conversationStatusSource: "schedule",
+                },
+              },
+            });
+          }
+
+          executedCommands.push("schedule_update");
+          break;
+        }
+
+        case "create_persona": {
+          await executeCreatePersona(storage, cmd, events);
+          executedCommands.push("create_persona");
+          break;
+        }
+
+        case "update_persona": {
+          await executeUpdatePersona(storage, cmd, events);
+          executedCommands.push("update_persona");
+          break;
+        }
+
+        case "create_character": {
+          await executeCreateCharacter(storage, cmd, events);
+          executedCommands.push("create_character");
+          break;
+        }
+
+        case "update_character": {
+          await executeUpdateCharacter(storage, cmd, events);
+          executedCommands.push("update_character");
+          break;
+        }
+
+        case "create_lorebook": {
+          await executeCreateLorebook(storage, cmd, events);
+          executedCommands.push("create_lorebook");
+          break;
+        }
+
+        case "update_lorebook": {
+          await executeUpdateLorebook(storage, cmd, events);
+          executedCommands.push("update_lorebook");
+          break;
+        }
+
+        case "create_preset": {
+          await executeCreatePreset(storage, cmd, events);
+          executedCommands.push("create_preset");
+          break;
+        }
+
+        case "create_chat": {
+          const characters = await storage.list<JsonRecord>("characters");
+          const character = findCharacterByNameOrId(characters, cmd.character);
+          if (!character) throw new Error(`Character "${cmd.character}" not found.`);
+          const targetCharId = readString(character.id).trim();
+          const targetCharName = characterDisplayName(character, cmd.character);
+          const createdChat = await storage.create<JsonRecord>("chats", {
+            name: targetCharName,
+            mode: cmd.mode ?? "conversation",
+            characterIds: [targetCharId],
+            metadata: {},
+          });
+          executedCommands.push("create_chat");
+          events.push({
+            type: "assistant_action",
+            data: {
+              action: "chat_created",
+              chatId: readString(createdChat?.id),
+              chatName: targetCharName,
+              mode: cmd.mode ?? "conversation",
+            },
+          });
+          break;
+        }
+
+        case "navigate": {
+          executedCommands.push("navigate");
+          events.push({
+            type: "assistant_action",
+            data: {
+              action: "navigate",
+              panel: cmd.panel,
+              ...(cmd.tab ? { tab: cmd.tab } : {}),
+            },
+          });
+          break;
+        }
+
+        case "fetch": {
+          const entityMap = {
+            character: "characters",
+            persona: "personas",
+            lorebook: "lorebooks",
+            chat: "chats",
+            preset: "prompts",
+          } as const;
+          const entity = entityMap[cmd.fetchType];
+          const records = await storage.list<JsonRecord>(entity);
+          const found =
+            cmd.fetchType === "character"
+              ? findCharacterByNameOrId(records, cmd.name)
+              : findRecordByName(records, cmd.name);
+          if (!found) throw new Error(`Could not find ${cmd.fetchType} "${cmd.name}".`);
+
+          const latestChat = (await storage.get<JsonRecord>("chats", chatId)) ?? chat;
+          const latestMeta = parseRecord(latestChat.metadata);
+          const existingContext = parseArray(latestMeta.mariContext).filter(isRecord);
+          const nextEntry: JsonRecord = {
+            type: cmd.fetchType,
+            id: readString(found.id).trim(),
+            name: readString(parseRecord(found.data).name).trim() || readString(found.name).trim() || cmd.name,
+            data: found,
+            fetchedAt: nowIso(),
+          };
+          const filteredContext = existingContext.filter(
+            (item) => !(readString(item.type) === cmd.fetchType && readString(item.id) === readString(nextEntry.id)),
+          );
+          await storage.patchChatMetadata(chatId, {
+            mariContext: [...filteredContext, nextEntry].slice(-10),
+          });
+          executedCommands.push("fetch");
+          events.push({
+            type: "assistant_action",
+            data: {
+              action: "data_fetched",
+              fetchType: cmd.fetchType,
+              id: nextEntry.id,
+              name: nextEntry.name,
+              label: `${cmd.fetchType}: ${String(nextEntry.name)}`,
+            },
+          });
+          break;
+        }
+
+        case "cross_post": {
+          const allChats = await storage.list<JsonRecord>("chats");
+          const needle = cmd.target.trim().toLowerCase();
+          let targetChat: JsonRecord | null = null;
+          if (needle === "group") {
+            targetChat =
+              allChats.find(
+                (candidate) =>
+                  readString(candidate.id).trim() !== chatId &&
+                  readString(candidate.mode || candidate.chatMode) === "conversation" &&
+                  stringArray(candidate.characterIds).length > 1,
+              ) ?? null;
+          } else {
+            targetChat =
+              allChats.find(
+                (candidate) =>
+                  readString(candidate.id).trim() !== chatId &&
+                  readString(candidate.name).trim().toLowerCase() === needle,
+              ) ?? null;
+            if (!targetChat) {
+              const characters = await storage.list<JsonRecord>("characters");
+              const char = findCharacterByNameOrId(characters, cmd.target);
+              const targetCharId = readString(char?.id).trim();
+              if (targetCharId) {
+                targetChat =
+                  allChats.find(
+                    (candidate) =>
+                      readString(candidate.id).trim() !== chatId &&
+                      readString(candidate.mode || candidate.chatMode) === "conversation" &&
+                      stringArray(candidate.characterIds).includes(targetCharId),
+                  ) ?? null;
+              }
+            }
+          }
+          if (!targetChat) throw new Error(`Cross-post target "${cmd.target}" not found.`);
+          const targetChatId = readString(targetChat.id).trim();
+          const targetChatName = readString(targetChat.name).trim() || cmd.target;
+          const speakerId = readString(options?.replyingCharacterId).trim() || activeCharacterIds(chat)[0] || undefined;
+          if (displayContent.trim()) {
+            await storage.createChatMessage(targetChatId, {
+              role: "assistant",
+              ...(speakerId ? { characterId: speakerId } : {}),
+              content: displayContent.trim(),
+            });
+          }
+          requestedSuppression = true;
+          executedCommands.push("cross_post");
+          events.push({
+            type: "cross_post",
+            data: {
+              sourceChatId: chatId,
+              targetChatId,
+              targetChatName,
+            },
+          });
+          break;
+        }
+
+        case "dm": {
+          const targetCharId = readString(cmd.resolvedCharacterId).trim();
+          const targetCharName = readString(cmd.resolvedCharacterName).trim() || cmd.character;
+          if (!targetCharId) break;
+
+          const allChats = await storage.list<JsonRecord>("chats");
+          let dmChat =
+            allChats.find((candidate) => {
+              if (readString(candidate.mode || candidate.chatMode) !== "conversation") return false;
+              const meta = parseRecord(candidate.metadata);
+              return (
+                boolish(meta.roleplayDmThread, false) &&
+                readString(meta.dmOriginChatId).trim() === chatId &&
+                readString(meta.dmTargetCharacterId).trim() === targetCharId
+              );
+            }) ?? null;
+
+          if (!dmChat) {
+            const linkedChatId = readString(chat.connectedChatId).trim();
+            const linkedChat = linkedChatId
+              ? (allChats.find((candidate) => readString(candidate.id).trim() === linkedChatId) ?? null)
+              : null;
+            if (
+              linkedChat &&
+              readString(linkedChat.mode || linkedChat.chatMode) === "conversation" &&
+              stringArray(linkedChat.characterIds).includes(targetCharId)
+            ) {
+              await storage.patchChatMetadata(linkedChatId, {
+                roleplayDmThread: true,
+                dmOriginChatId: chatId,
+                dmTargetCharacterId: targetCharId,
+              });
+              dmChat = linkedChat;
+            }
+          }
+
+          if (!dmChat) {
+            const folderId = readString(chat.folderId).trim();
+            dmChat = await storage.create<JsonRecord>("chats", {
+              name: targetCharName,
+              mode: "conversation",
+              characterIds: [targetCharId],
+              ...(folderId ? { folderId } : {}),
+              metadata: {
+                roleplayDmThread: true,
+                dmOriginChatId: chatId,
+                dmTargetCharacterId: targetCharId,
+              },
+            });
+          }
+
+          const dmChatId = readString(dmChat.id).trim();
+          const dmChatName = readString(dmChat.name).trim() || targetCharName;
+          await storage.createChatMessage(dmChatId, {
+            role: "assistant",
+            characterId: targetCharId,
+            content: cmd.message,
+          });
+          executedCommands.push("dm");
+          events.push({
+            type: "ooc_posted",
+            data: {
+              chatId: dmChatId,
+              chatName: dmChatName,
+              count: 1,
+              roleplayDmThread: true,
+              sourceChatId: chatId,
+              targetCharacterId: targetCharId,
+            },
+          });
+          break;
+        }
+
+        case "selfie": {
+          const selfie = await executeSelfieCommand({
+            storage,
+            chat,
+            displayContent,
+            context: cmd.context,
+            integrations,
+            llm,
+            llmConnectionId,
+            imagePromptSettings,
+            visuals,
+            options,
+          });
+          if (selfie) {
+            assistantAttachments.push(selfie.attachment);
+            executedCommands.push("selfie");
+            events.push(selfie.event);
+          }
+          break;
+        }
       }
     } catch (error) {
-      eventsPushCommandError(
-        events,
-        command.type,
-        error instanceof Error ? error.message : "Command execution failed.",
+      events.push(
+        cmd.type === "selfie"
+          ? { type: "selfie_error", data: { error: errorText(error) } }
+          : { type: "command_error", data: { command: cmd.type, error: errorText(error) } },
       );
     }
   }
 
-  if (pendingNoteWrites.length > 0) {
-    await persistNoteWrites(storage, chat, pendingNoteWrites);
-  }
-
-  const hasVisibleSourceOutput = parsed.cleanContent.trim().length > 0 || assistantAttachments.length > 0;
-  const suppressEmptyHiddenCommandSource =
-    !hasVisibleSourceOutput && parsed.strippedHiddenContent && content.trim().length > 0;
+  const suppressAssistantMessage = Boolean(
+    requestedSuppression || (hadRemovedCommands && !displayContent.trim() && assistantAttachments.length === 0),
+  );
 
   return {
-    displayContent: parsed.cleanContent,
+    displayContent,
     createdNotes,
     executedCommands,
     events,
     assistantAttachments,
-    suppressAssistantMessage: suppressAssistantMessage || suppressEmptyHiddenCommandSource,
+    suppressAssistantMessage,
   };
 }
