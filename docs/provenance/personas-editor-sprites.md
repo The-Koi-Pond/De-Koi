@@ -7,6 +7,7 @@ Issue: `#1580` (Batch TA-6b — completes remaining unrebuilt files under `src/f
 Rebuild these 16 files under `src/features/catalog/personas/` strictly from this specification and non-deleted neighbor interfaces inside the worktree:
 
 ### Editor Tabs & Header (5 files)
+
 1. `src/features/catalog/personas/components/editor/PersonaEditorSectionHeader.tsx`
 2. `src/features/catalog/personas/components/editor/PersonaDescriptionTab.tsx`
 3. `src/features/catalog/personas/components/editor/PersonaColorsTab.tsx`
@@ -14,6 +15,7 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 5. `src/features/catalog/personas/components/editor/PersonaGalleryTab.tsx`
 
 ### Sprites Tab & Helpers (5 files)
+
 6. `src/features/catalog/personas/components/sprites/PersonaSpritesTab.tsx`
 7. `src/features/catalog/personas/components/sprites/PersonaSpriteUploadPanel.tsx`
 8. `src/features/catalog/personas/components/sprites/PersonaSpriteGrid.tsx`
@@ -21,6 +23,7 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 10. `src/features/catalog/personas/components/sprites/PersonaSpriteEditors.tsx`
 
 ### Panel Filter Bar, Lib Models & Barrel (6 files)
+
 11. `src/features/catalog/personas/components/panel/PersonasFilterBar.tsx`
 12. `src/features/catalog/personas/lib/personas-panel-model.ts`
 13. `src/features/catalog/personas/lib/persona-summary-fields.ts`
@@ -29,12 +32,14 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 16. `src/features/catalog/personas/index.ts`
 
 ## Global Constraints
+
 - Follow ESLint, Prettier, `tsc -b`, `knip`, and `dependency-cruiser` rules.
 - Never import `useMutation` directly from `@tanstack/react-query` (use `src/shared/hooks/use-mutation` if needed).
 - Never use font sizes below `0.5625rem` (9px).
 - Preserve all existing unit tests under `src/features/catalog/personas/`.
 
 ## Portals / Z-Index / Mobile (`390x844`) Contract
+
 - **Lightbox (`PersonaGalleryTab`)**: renders fixed fullscreen modal overlay (`fixed inset-0 z-[100]`, `role="dialog"`, `aria-modal="true"`), accounts for safe-area top inset on mobile (`max-md:pt-[env(safe-area-inset-top)]`), traps Tab focus inside the dialog, closes on Escape or backdrop click (not inner image click), and restores focus to the previously active element on unmount.
 - **Delete dialog (`PersonaSpriteDeleteDialog`)**: delegates to shared `Modal` (`width="max-w-sm"`); ignores backdrop/Escape close while `deletingSprites` is non-null; action buttons wrap cleanly without horizontal overflow at `390px`.
 - **Export dropdown (`PersonaSpriteUploadPanel`)**: absolutely positioned below Export button (`right-0 top-[calc(100%+0.35rem)] z-30 min-w-44`); action buttons wrap into a 2-column flex grid on mobile (`max-md:flex-1 max-md:basis-[calc(50%-0.25rem)]`).
@@ -45,10 +50,12 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 ## Component & Module Contracts
 
 ### 1. `components/editor/PersonaEditorSectionHeader.tsx`
+
 - Export `PersonaEditorSectionHeader({ title, subtitle }: { title: string; subtitle?: string })`.
 - Renders a header block (`mb-4`) with `<h3>` (`text-sm font-semibold`) and optional subtitle `<p>` (`mt-0.5 text-xs text-[var(--muted-foreground)]`).
 
 ### 2. `components/editor/PersonaDescriptionTab.tsx`
+
 - Export `PersonaDescriptionTab({ formData, updateField, avatarPreview })` where `formData: PersonaFormData`, `updateField: <K extends keyof PersonaFormData>(key: K, value: PersonaFormData[K]) => void`, `avatarPreview: string | null`.
 - When `avatarPreview` is non-null, renders `AvatarCropWidget` (`src={avatarPreview}`, `alt={formData.name}`, `crop={formData.avatarCrop}`, `onChange={(next) => updateField("avatarCrop", next)}`).
 - **Description section**: heading `"Description"`, subtitle explaining it is sent in every prompt, expand button (`title="Expand editor"`, `aria-label="Expand description editor"`), 12-row resizable `<textarea>` bound to `formData.description`, and live character counter (`{length} characters`).
@@ -60,6 +67,7 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 - Renders `ExpandedTextarea` modals for `"description"` and for each extension entry keyed by `description.id`, controlled by local `expandedField: "description" | string | null`.
 
 ### 3. `components/editor/PersonaColorsTab.tsx`
+
 - Export `PersonaColorsTab({ formData, updateField, avatarUrl }: { formData: PersonaFormData; updateField: ...; avatarUrl: string | null })`.
 - Header via `PersonaEditorSectionHeader` (`"Persona Colors"`).
 - **"Extract Colors from Avatar" button**: disabled when `!avatarUrl || extracting`; shows `"Extracting..."` with spinner while running, `"Extract Colors from Avatar"` when avatar exists, or `"Upload an avatar first"` otherwise. Calls `extractColorsFromImage(avatarUrl)` which returns `[nameColor, , boxColor]`, sets both via `updateField`. On error, converts via `toUserMessage(error, { fallback: "Avatar color extraction failed. Try again." })`, shows inline `aria-live="polite"` destructive message AND `toast.error`.
@@ -68,6 +76,7 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 - Explanatory info card `"How colors work"`.
 
 ### 4. `components/editor/PersonaStatsTab.tsx`
+
 - Export `PersonaStatsTab({ formData, updateField })`.
 - Reads `parsed = formData.personaStats ?? DEFAULT_PERSONA_STATS` and `rpgStats = parsed.rpgStats ?? DEFAULT_RPG_STATS`.
 - **Status Bars section**:
@@ -86,6 +95,7 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
     - Info card `"How RPG attributes work"`.
 
 ### 5. `components/editor/PersonaGalleryTab.tsx`
+
 - Export `PersonaGalleryTab({ personaId, personaName }: { personaId: string; personaName?: string })`.
 - Hooks: `usePersonaGalleryImages(personaId)`, `useUploadPersonaGalleryImage(personaId)`, `useDeletePersonaGalleryImage(personaId)`, `useTagPersonaGalleryImage(personaId)`.
 - Header `"Persona Gallery"` with `HelpTooltip` explaining custom emoji (`<=256x256px`) and sticker (`<=512x512px`) tagging.
@@ -98,6 +108,7 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 - Lightbox overlay obeys the Portals / Z-Index / Mobile contract above, with download link and close button.
 
 ### 6. `components/sprites/PersonaSpritesTab.tsx`
+
 - Export `PersonaSpritesTab({ personaId, defaultAppearance, defaultAvatarUrl, imageConnections })`.
 - Queries & mutations from `../../../sprites/index`: `usePersonaSprites(personaId)`, `useSpriteCapabilities()`, `useUploadSprite()`, `useUploadSprites()`, `useDeleteSprite()`, `useExportSpritesArchive()`, `useCleanupSavedSprites()`, `useRestoreSpriteCleanupPoint()`, plus `SpriteGenerationDialog`, `spriteKeys`, `restoreSpritePointAskingFirst`.
 - Category segmented toggle: `"Facial Expressions"` (`"expressions"`) vs `"Full-body"` (`"full-body"`).
@@ -109,10 +120,13 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
 - **Export archive**: `exportSpritesArchive.mutateAsync` -> `triggerDownload(downloadPayloadFromApiValue(result, "sprites.zip", "application/zip"))`; on error shows `showAlertDialog({ title: "Export Failed", tone: "destructive" })`.
 - **Background cleanup**: confirms via `showConfirmDialog` with visible count, mode label, and `savedCleanupStrength` (default `35`); calls `cleanupSavedSprites.mutateAsync({ ..., engine: "auto" })`; stores `lastCleanupRestorePointId` and clears `lastEditedSprite` when `result.processed > 0`; toasts processed and failed counts.
 - **Restore last cleanup / edit**: uses `restoreSpritePointAskingFirst` + `restoreSpriteCleanupPoint.mutateAsync`, clearing `lastCleanupRestorePointId` when `result.failed.length === 0`.
-- **Frame & Wand Cleanup editors**: renders `PersonaSpriteEditors`; on apply calls `uploadSprite.mutateAsync({ ..., keepRestorePoint: true })`, updates `lastCleanupRestorePointId` and `lastEditedSprite = displayExpression(expression)` via `rememberEditRestorePoint`, toasts success, and closes the editor.
+- **Frame & Wand Cleanup editors**: renders `PersonaSpriteEditors`; on apply calls `uploadSprite.mutateAsync({ ..., keepRestorePoint: true })`, updates `lastCleanupRestorePointId` and `lastEditedSprite = displayExpression(expression)` via `rememberEditRestorePoint`, and closes the editor:
+  - Frame apply success toast: `Framed ${displayExpression(expression)} sprite.`; failure catches error and calls `toast.error(getErrorMessage(error, "Couldn't save framed sprite. Try again."))`.
+  - Wand cleanup apply success toast: `Cleaned ${displayExpression(expression)} sprite.`; failure catches error and calls `toast.error(getErrorMessage(error, "Couldn't save cleaned sprite. Try again."))`.
 - **SpriteGenerationDialog**: wired with `entityId={personaId}`, `entityKind="persona"`, `initialSpriteType`, `existingExpressionNames={portraitExpressionNames}`, `savedSpriteNames={allSprites.map(s => s.expression)}`, `onSpritesGenerated` invalidating `spriteKeys.list(personaId, "persona")`.
 
 ### 7. `components/sprites/PersonaSpriteUploadPanel.tsx`
+
 - Export `PersonaSpriteUploadPanel(props)` matching the prop contract passed by `PersonaSpritesTab`.
 - Renders `"Add Sprite"` card with:
   - 4 action buttons: `"Generate Sprite"` (disabled when `spriteGenerationUnavailable`), `"Upload Folder"` (disabled while `folderProgress`), `"Clean Backgrounds"` / `"Cleaning..."` (disabled when cleaning, unavailable, or `visibleSpritesCount === 0`), and `"Export"` / `"Exporting..."` dropdown (`"Full-body only"` / `"Expressions only"` and `"All sprites"`).
@@ -122,27 +136,32 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
   - When `category === "expressions"` and `suggestedExpressions.length > 0`, renders `"Quick add:"` chips for up to 12 suggestions.
 
 ### 8. `components/sprites/PersonaSpriteGrid.tsx`
+
 - Export `PersonaSpriteGrid(props)`:
   - Loading state: 4 `aspect-[3/4]` shimmer cards.
   - Empty state: dashed `"No sprites yet"` card with category-specific hint.
   - Grid (`grid-cols-2 sm:grid-cols-3 md:grid-cols-4`): each sprite card has clickable preview button (`title="Open wand cleanup"`) displaying the sprite image + floating wand badge, expression label (`displayExpression`), and 4 action icon buttons (`title="Frame"`, `title="Download"`, `title="Replace"`, `title="Delete"`).
 
 ### 9. `components/sprites/PersonaSpriteDeleteDialog.tsx`
+
 - Export `PersonaSpriteDeleteDialog(props)`: returns `null` when `!deleteSpriteRequest`.
 - Renders `Modal` (`open`, `title="Delete Sprite"`, `width="max-w-sm"`, blocks close while `deletingSprites` is set).
 - Prompt text: `Delete sprite for "${displayExpression(deleteSpriteRequest.expression)}"?`
 - When `visibleSpriteCount > 1`, shows `"Delete All Full-Body"` or `"Delete All Expressions"` button on the left; `"Cancel"` and destructive `"Delete"` buttons on the right with spinner states for `"all"` / `"single"`.
 
 ### 10. `components/sprites/PersonaSpriteEditors.tsx`
+
 - Export `PersonaSpriteEditors(props)`: conditionally mounts `SpriteFrameEditor` when `framingSprite` is non-null and `SpriteCleanupEditor` when `wandCleanupSprite` is non-null, passing `imageUrl`, `label={displayExpression(sprite.expression)}`, `filename`, `applying`, `onApply`, `onClose`.
 
 ### 11. `components/panel/PersonasFilterBar.tsx`
+
 - Export `PersonasFilterBar(props)`:
   - `CatalogSearchStrip` with placeholder `"Search personas"` and 5 sort options (`name-asc` `"A-Z"`, `name-desc` `"Z-A"`, `newest` `"Newest"`, `oldest` `"Oldest"`, `tokens` `"Tokens"`).
   - `CatalogFilterRow` (`label="Filter personas"`) with `"All"`, `"Active"` (with `Star` icon), `"Inactive"` pills (`tone="jade"`), optional `"Tags (N)"` toggle pill when `allTags.length > 0` showing `tagFilterSummary(tagFilters)` and rotating chevron, and right-aligned `HelpTooltip`.
   - Expandable tag chip bar using `TagFilterClear` (when `hasTagFilters(tagFilters)`) and `TagFilterChip` (`tone="jade"`) for each tag.
 
 ### 12. `lib/personas-panel-model.ts`
+
 - Export types `PersonaPanelRow`, `PersonaGroupRow`, `PersonaPanelGroup`, `SortOption` (`"name-asc" | "name-desc" | "newest" | "oldest" | "tokens"`), `PersonaActiveFilter` (`"all" | "active" | "inactive"`).
 - Export functions:
   - `isPersonaActive(persona)`: returns `persona.isActive === true || persona.isActive === "true"`.
@@ -154,17 +173,21 @@ Rebuild these 16 files under `src/features/catalog/personas/` strictly from this
   - `sortPersonas(personas, sort)`: returns sorted copy (`name-asc`, `name-desc`, `newest`/`oldest` by `createdAt ?? ""`, `tokens` descending by `Math.ceil((description+personality+scenario+backstory+appearance).length / 4)`).
 
 ### 13. `lib/persona-summary-fields.ts`
+
 - Export `PERSONA_SUMMARY_FIELDS` `as const`:
   `["id", "name", "comment", "description", "personality", "scenario", "backstory", "appearance", "tags", "avatarPath", "avatarFilePath", "avatarFilename", "avatarCrop", "isActive", "active", "createdAt", "nameColor", "dialogueColor", "boxColor"]`.
 
 ### 14. `lib/persona-token-count.ts`
+
 - Export `PersonaTokenData` and `estimatePersonaCardTokens(data)`:
   - Returns `0` for null/undefined.
   - Collects trimmed non-empty strings from `name`, `description`, `personality`, `backstory`, `appearance`, `scenario`, plus `content` of any `altDescriptions` array object whose `active === true`.
   - Joins collected parts with `"\n"` and returns `estimateTextTokens(...)` from `../../lib/card-token-recommendation`.
 
 ### 15. `lib/persona-avatar-url.ts`
+
 - Export `PersonaAvatarSource` (`{ avatarPath?: string | null; avatarFilePath?: string | null; avatarFilename?: string | null }`) and `personaAvatarUrl(source)`: returns `null` for null/undefined, else `avatarFileUrlFromPath(source.avatarFilename, source.avatarFilePath) ?? source.avatarPath ?? null`.
 
 ### 16. `index.ts`
+
 - Barrel re-exporting `*` from `./query-keys`, `./hooks/use-personas`, `./lib/persona-avatar-url`, and `./components/PersonaAvatarImage`.
