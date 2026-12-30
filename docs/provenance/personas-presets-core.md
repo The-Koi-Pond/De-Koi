@@ -7,6 +7,7 @@ Issue: `#1580` (Batch TA-6a)
 Rebuild the following 21 files from this specification alone without copying legacy source text:
 
 ### Group 1 — Presets & Chat-Presets (9 files)
+
 1. `src/features/catalog/presets/query-keys.ts`
 2. `src/features/catalog/presets/shell.ts`
 3. `src/features/catalog/presets/hooks/use-presets.ts`
@@ -18,6 +19,7 @@ Rebuild the following 21 files from this specification alone without copying leg
 9. `src/features/catalog/chat-presets/hooks/use-chat-presets.ts`
 
 ### Group 2 — Personas Core, Libs & Modals (7 files)
+
 10. `src/features/catalog/personas/query-keys.ts`
 11. `src/features/catalog/personas/hooks/use-personas.ts`
 12. `src/features/catalog/personas/lib/persona-editor-model.ts`
@@ -28,6 +30,7 @@ Rebuild the following 21 files from this specification alone without copying leg
 17. `src/features/catalog/personas/components/modals/PersonaMakerModal.tsx`
 
 ### Group 3 — Personas Panel (4 files)
+
 18. `src/features/catalog/personas/components/panel/PersonasSelectionToolbar.tsx`
 19. `src/features/catalog/personas/components/panel/PersonaListItem.tsx`
 20. `src/features/catalog/personas/components/panel/PersonaGroupsSection.tsx`
@@ -55,7 +58,9 @@ Rebuild the following 21 files from this specification alone without copying leg
 ## Group 1: Presets & Chat-Presets
 
 ### 1. `src/features/catalog/presets/query-keys.ts`
+
 Exports `presetKeys`:
+
 - `all: ["presets"] as const`
 - `list: () => [...presetKeys.all, "list"] as const`
 - `presence: () => [...presetKeys.all, "presence"] as const`
@@ -67,11 +72,14 @@ Exports `presetKeys`:
 - `defaultSummary: () => [...presetKeys.default(), "summary"] as const`
 
 ### 2. `src/features/catalog/presets/shell.ts`
+
 Re-exports `*` from `./components/CreatePresetModal`, `./components/ImportPresetModal`, `./components/PresetEditor`, `./components/PresetsPanel`.
 
 ### 3. `src/features/catalog/presets/hooks/use-presets.ts`
+
 Re-exports `presetKeys`.
 Exports types `PromptPresetSummary` and `PresetFullData` (`{ preset: PromptPreset; sections: PromptSection[]; groups: PromptGroup[]; choiceBlocks: ChoiceBlock[] }`).
+
 - `PRESET_SUMMARY_OPTIONS = { fields: ["id", "name", "description", "wrapFormat", "isDefault", "default", "author", "folderId", "sectionOrder"] }`.
 - Serializes per-preset order-array updates (`presetOrderQueues`) when creating nested entities (`prompt-groups` -> `groupOrder`, `prompt-sections` -> `sectionOrder`, `prompt-variables` -> `variableOrder`), appending the created ID via `storageApi.update("prompts", presetId, updatePromptPresetSchema.parse({ [orderField]: [...currentOrder, newId] }))` if not already present.
 - Validates create/update payloads with `createPromptGroupSchema`, `createPromptSectionSchema`, `createChoiceBlockSchema`, `updatePromptGroupSchema`, `updatePromptSectionSchema`, `updateChoiceBlockSchema`, `updatePromptPresetSchema`.
@@ -86,20 +94,26 @@ Exports types `PromptPresetSummary` and `PresetFullData` (`{ preset: PromptPrese
   - `useCreateVariable()`, `useUpdateVariable()`, `useDeleteVariable()`, `useReorderVariables()` (calls `promptNestedApi.reorder({ presetId, kind: "variables", ids: variableIds })`, with optimistic `choiceBlocks` sort update + rollback + invalidate).
 
 ### 4. `src/features/catalog/presets/components/CreatePresetModal.tsx`
+
 Exports `CreatePresetModal({ open, onClose })`.
+
 - Uses `useMutation` from `../../../../shared/hooks/use-mutation` calling `storageApi.create("prompts", createPromptPresetSchema.parse(data))`, invalidating `["presets"]`.
 - Default parameters: `{ temperature: 0.9, maxTokens: 8192, topP: 0.95, frequencyPenalty: 0, presencePenalty: 0, assistantPrefill: "", customParameters: {} }`.
 - Renders `<Modal open={open} onClose={onClose} title="Create Preset" width="max-w-sm">` with Name `*` (`autoFocus`, Enter submits), Description (Enter submits), Cancel and Create buttons.
 - On success: closes modal, resets fields, and opens `openPresetDetail(presetId)` if an `id` was returned. Shows error toast via `toUserMessage`.
 
 ### 5. `src/features/catalog/presets/components/ImportPresetModal.tsx`
+
 Exports `ImportPresetModal({ open, onClose })`.
+
 - Multi-file `.json` drag-and-drop & file picker inside `<Modal title="Import Preset">`.
 - Detects Marinara v1 envelope (`json.version === 1 && typeof json.type === "string" && json.type.startsWith("marinara_")`) -> calls `importApi.marinara` with `timestampOverrides`; otherwise calls `importApi.stPreset` with `__filename` (sans `.json`) and `timestampOverrides`.
 - Invalidates all queries (`qc.invalidateQueries()`) if any file succeeded; displays summary banner and scrollable per-file list; resets state on close.
 
 ### 6. `src/features/catalog/presets/components/ChoiceSelectionModal.tsx`
+
 Exports `ChoiceSelectionModal({ open, onClose, presetId, chatId, existingChoices = {} })`.
+
 - Loads `usePresetFull(presetId)`, `useUpdateChatMetadata()`, `useUpdatePreset()`.
 - Normalizes choice blocks (supporting both camelCase and legacy snake_case `variable_name`, `multi_select`, `random_pick`, `visibility_rule`, `default_choices`, and JSON-stringified `options`).
 - Computes `baseSelections` from `existingChoices` -> `defaultChoices` -> `[]` (multiSelect) or first option value (single-select), sanitizing invalid/stale values against current options (preserving `""` for single-option boolean toggle).
@@ -111,7 +125,9 @@ Exports `ChoiceSelectionModal({ open, onClose, presetId, chatId, existingChoices
 - Pinned sticky footer (`className="sticky -bottom-4 z-10 ..."`): `"Save as default"` switch (`role="switch"`), `"Skip"` button, and `"Confirm Choices"` button calling `updateMetadata.mutate({ id: chatId, presetChoices: selections }, { onSuccess: () => onClose() })` (and `updatePreset.mutate({ id: presetId, defaultChoices: selections })` when `saveAsDefault` is enabled).
 
 ### 7. `src/features/catalog/presets/components/PresetsPanel.tsx`
+
 Exports `PresetsPanel()`.
+
 - Uses `CatalogActionBar` (`tone="koi"`, Create/Import/Select), `CatalogSearchStrip` (`placeholder="Search presets"`), bulk selection toolbar (`Select visible`, `Clear`, `Move to folder…`, `Delete`, `Export ZIP` via `exportApi.promptsBulk`, `Done`), library folders (`useLibraryFolders("presets")`, create/inline-rename/delete/collapse, drag-and-drop with `application/x-de-koi-preset-id`, `data-preset-library-folder-id`, `data-preset-library-root`), loading shimmers, folder error retry + flat fallback.
 - Preset switching (`selectPreset`):
   - Rejects conversation mode with toast.
@@ -125,10 +141,13 @@ Exports `PresetsPanel()`.
 - Below presets list: renders `<RegexScriptsSection title="Regexes" className="mt-1" />`, collapsible `"Functions"` `PanelSection` listing `customToolRows` (create `+`, name/type/param count/script-disabled badge, toggle enabled via `setCustomToolEnabled.setEnabled`, edit, confirm-delete), and `<ChoiceSelectionModal>` when `activeChat` exists.
 
 ### 8. `src/features/catalog/chat-presets/query-keys.ts`
+
 Exports `chatPresetKeys`: `all: ["chat-presets"] as const`, `list: (mode?: ChatMode | null) => [...chatPresetKeys.all, "list", mode ?? "all"] as const`, `detail: (id: string) => [...chatPresetKeys.all, "detail", id] as const`, `active: (mode: ChatMode) => [...chatPresetKeys.all, "active", mode] as const`.
 
 ### 9. `src/features/catalog/chat-presets/hooks/use-chat-presets.ts`
+
 Exports:
+
 - `sanitizeChatPresetSettings(settings, mode?)`: preserves `connectionId`, preserves `promptPresetId` unless `mode === "conversation"`, filters `settings.metadata` to strip `CHAT_PRESET_EXCLUDED_METADATA_KEYS` and any key starting with `"scene"`, validates with `chatPresetSettingsSchema.parse`.
 - `createChatPresetExportEnvelope(preset)` -> `{ type: "marinara_chat_preset", version: 1, exportedAt, data: { name, mode, settings: sanitizeChatPresetSettings(...) } }`.
 - `parseChatPresetImportEnvelope(envelope)`: validates envelope object, `type === "marinara_chat_preset"`, trimmed name (max 120, non-empty), `chatModeSchema.parse(data.mode)`, sanitized settings, returns `createChatPresetSchema.parse(...)`.
@@ -150,10 +169,13 @@ Exports:
 ## Group 2: Personas Core, Libs & Modals
 
 ### 10. `src/features/catalog/personas/query-keys.ts`
+
 Exports `personaKeys`: `list`, `summaries`, `presence`, `summaryDetail(id)`, `detail(id)`, `gallery(id)`, `activeSummary`, `groups`, `groupDetail(id)`.
 
 ### 11. `src/features/catalog/personas/hooks/use-personas.ts`
+
 Re-exports `personaKeys`. Exports `PersonaSummary`, `PersonaGalleryImage`, `invalidatePersonaCollectionQueries`, and hooks:
+
 - `usePersonas`, `usePersonaSummaries`, `usePersonaSummary`, `usePersona`, `useActivePersonaSummary`.
 - Normalizes `avatarPath` via `personaAvatarUrl` on list/get responses.
 - `invalidatePersonaCollectionQueries(qc)` invalidates `presence`, `list`, `summaries`, and `activeSummary` (each with `exact: true`).
@@ -162,22 +184,31 @@ Re-exports `personaKeys`. Exports `PersonaSummary`, `PersonaGalleryImage`, `inva
 - Group hooks: `usePersonaGroups`, `useCreatePersonaGroup`, `useUpdatePersonaGroup`, `useDeletePersonaGroup`.
 
 ### 12. `src/features/catalog/personas/lib/persona-editor-model.ts`
+
 Exports `AltDescriptionEntry`, `PersonaRPGStats`, `PersonaStatsData`, `PersonaFormData`, `PersonaSavePayload`, `PersonaRow`, `DEFAULT_RPG_STATS`, `DEFAULT_PERSONA_STATS`, `buildPersonaFormData`, `buildPersonaSavePayload`.
+
 - Normalizes tags via `normalizePersonaTags`, parses `avatarCrop` via `parseAvatarCropJson`, parses `personaStats` (string or object, defaulting missing `bars`/`rpgStats`/`hp` from cloned defaults), formats text fields and `altDescriptions` via `formatTextQuotes(value, quoteFormat)` on save.
 
 ### 13. `src/features/catalog/personas/lib/persona-sprites-model.ts`
+
 Exports `PersonaSpriteCategory = "expressions" | "full-body"`, `normalizeSpriteExpression`, `displaySpriteExpression`, `getPortraitExpressionNames`, `getVisibleSprites`, `getExistingSpriteExpressions`, `getSuggestedSpriteExpressions`.
+
 - Uses `full_` prefix convention (`/^full_/i`) for `"full-body"` category; 12 default expressions (`neutral`, `happy`, `sad`, `angry`, `surprised`, `scared`, `disgusted`, `thinking`, `laughing`, `crying`, `blushing`, `smirk`).
 
 ### 14. `src/features/catalog/personas/components/PersonaAvatarImage.tsx`
+
 Exports `PersonaAvatarImageSource` and `PersonaAvatarImage` delegating to shared `<AvatarImage>` with `src={persona.avatarPath}`, `avatarFilePath`, `avatarFilename`, `alt={alt ?? persona.name ?? ""}`, `crop={persona.avatarCrop}`, `className`, `draggable = false`, `imageStyle={style}`, `thumbnailSize`.
 
 ### 15. `src/features/catalog/personas/components/modals/CreatePersonaModal.tsx`
+
 Exports `CreatePersonaModal({ open, onClose })`.
+
 - `<Modal title="Create Persona" width="max-w-sm">`: Name `*` input (`autoFocus`, Enter submits), calls `useCreatePersona().mutateAsync({ name: name.trim(), description: "" })`, closes, resets, calls `openPersonaDetail(personaId)`, toasts on error.
 
 ### 16. `src/features/catalog/personas/components/modals/ImportPersonaModal.tsx`
+
 Exports `ImportPersonaModal({ open, onClose })`.
+
 - Multi-file `.json,.marinara` drop zone & picker inside `<Modal title="Import Persona">`.
 - Detects ZIP magic bytes (`0x50 0x4b`) -> `importApi.marinaraFile` with JSON `timestampOverrides`.
 - Detects Marinara v1 JSON envelope (`version === 1 && type.startsWith("marinara_")`) -> `importApi.marinara` with `timestampOverrides`.
@@ -185,7 +216,9 @@ Exports `ImportPersonaModal({ open, onClose })`.
 - Calls `invalidatePersonaCollectionQueries(qc)` when any import succeeds; displays summary and scrollable per-file list; resets on close.
 
 ### 17. `src/features/catalog/personas/components/modals/PersonaMakerModal.tsx`
+
 Exports `PersonaMakerModal({ open, onClose })`.
+
 - Filters language connections via `filterLanguageGenerationConnections`, auto-selects first connection, streams `generatePersonaMaker({ llm: llmApi }, { prompt, connectionId, streaming: enableStreaming }, abort.signal)`, shows `<DekiWorkingWindow visible={streaming || saving} />`, streaming preview (last 500 chars), error banner, and generated preview card with `"Save & Edit Persona"` button calling `useCreatePersona` and `openPersonaDetail(personaId)`. Aborts active stream on modal close.
 
 ---
@@ -193,13 +226,17 @@ Exports `PersonaMakerModal({ open, onClose })`.
 ## Group 3: Personas Panel
 
 ### 18. `src/features/catalog/personas/components/panel/PersonasSelectionToolbar.tsx`
+
 Exports `PersonasSelectionToolbar` (`selectedCount`, `visibleCount`, `exportingSelected`, `onSelectVisible`, `onClearSelection`, `onOpenExportDialog`, `onDone`).
 
 ### 19. `src/features/catalog/personas/components/panel/PersonaListItem.tsx`
+
 Exports `PersonaListItem`: emerald active ring + badge, selection checkbox, avatar upload button (`Change avatar for ...`), keyboard-accessible `role="button" data-row-action` content block (Enter/Space ignoring repeat), right-edge `<CatalogRowActions>` (`Set as active` when not active, `Duplicate`, `Delete`), drag support, and folder-assignment highlight state.
 
 ### 20. `src/features/catalog/personas/components/panel/PersonaGroupsSection.tsx`
+
 Exports `PersonaGroupDropTarget` and `PersonaGroupsSection`: collapsible `"Folders (N)"` section with create-folder inline input, per-group expand/collapse/rename/delete (confirm via `showConfirmDialog`)/assign-members (`UserPlus`), drag-drop target highlighting (treating synthetic group as `{ kind: "root" }`), member list with `<PersonaAvatarImage thumbnailSize={64} />` and remove button (`UserMinus`), and active assignment banner.
 
 ### 21. `src/features/catalog/personas/components/panel/PersonasPanel.tsx`
+
 Exports `PersonasPanel`: composes `CatalogActionBar` (`tone="jade"`), `PersonasFilterBar`, `PersonasSelectionToolbar`, `ExportFormatDialog` (`exportApi.personasBulk`), hidden avatar `<input type="file" accept="image/*" />`, `PersonaGroupsSection`, loading shimmers, empty state, and `data-persona-group-root` drop container mapping `PersonaListItem`. Uses `applyGroupMembershipChangesWithRollback` / `buildGroupMembershipMoveChanges` for folder membership moves and `application/x-de-koi-persona-id` drag MIME. Prunes stale tag filters once personas load and supports confirmed tag deletion across personas.
