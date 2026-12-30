@@ -1183,12 +1183,9 @@ export async function createGenerationAgentRuntime(
     : [];
   const lorebookPersonaContext: LorebookActivationPersonaContext | null = input.persona
     ? {
+        id: input.persona.id,
         name: input.persona.name,
         description: input.persona.description,
-        personality: input.persona.personality,
-        backstory: input.persona.backstory,
-        appearance: input.persona.appearance,
-        scenario: input.persona.scenario,
         tags: input.persona.tags,
       }
     : null;
