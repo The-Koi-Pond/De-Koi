@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { BookOpen, Feather, MessageSquare, Orbit } from "lucide-react";
 
-import type { ChatMode } from "../../../../engine/contracts/types/chat";
+import type { ChatMode } from "../../../catalog/chats";
 import { ModeIcon, useIsPondTheme } from "../../../../shared/components/ModeIcon";
 import { getChatDisplayName, normalizeChatCharacterIds } from "../../../../shared/lib/chat-display";
 import { cn } from "../../../../shared/lib/utils";
