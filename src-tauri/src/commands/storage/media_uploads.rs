@@ -186,10 +186,18 @@ pub(crate) fn optimize_avatar_image_bytes(bytes: &[u8], mime: &str) -> AppResult
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| {
-            AppError::invalid_input(format!("Failed to read avatar image: {error}"))
+            AppError::with_details(
+                INVALID_IMAGE_CODE,
+                INVALID_IMAGE_MESSAGE,
+                json!({ "detail": error.to_string() }),
+            )
         })?;
     let image = reader.decode().map_err(|error| {
-        AppError::invalid_input(format!("Failed to decode avatar image: {error}"))
+        AppError::with_details(
+            INVALID_IMAGE_CODE,
+            INVALID_IMAGE_MESSAGE,
+            json!({ "detail": error.to_string() }),
+        )
     })?;
     if image.width() <= MAX_STORED_AVATAR_EDGE && image.height() <= MAX_STORED_AVATAR_EDGE {
         return Ok(bytes.to_vec());
@@ -202,7 +210,7 @@ pub(crate) fn optimize_avatar_image_bytes(bytes: &[u8], mime: &str) -> AppResult
                 .write_to(&mut output, ImageFormat::Jpeg)
                 .map_err(|error| {
                     AppError::new(
-                        "image_encode_error",
+                        "avatar_resize_error",
                         format!("Failed to encode avatar JPEG: {error}"),
                     )
                 })?;
@@ -210,7 +218,7 @@ pub(crate) fn optimize_avatar_image_bytes(bytes: &[u8], mime: &str) -> AppResult
         format => {
             resized.write_to(&mut output, format).map_err(|error| {
                 AppError::new(
-                    "image_encode_error",
+                    "avatar_resize_error",
                     format!("Failed to encode avatar image: {error}"),
                 )
             })?;
@@ -951,6 +959,17 @@ mod tests {
         let svg_out =
             optimize_avatar_image_bytes(svg, "image/svg+xml").expect("svg should pass untouched");
         assert_eq!(svg_out, svg);
+
+        let truncated_err = optimize_avatar_image_bytes(b"\x89PNG\r\n\x1a\n", "image/png")
+            .expect_err("truncated png should fail with invalid_image");
+        assert_eq!(truncated_err.code, INVALID_IMAGE_CODE);
+        assert_eq!(truncated_err.message, INVALID_IMAGE_MESSAGE);
+        assert!(truncated_err
+            .details
+            .as_ref()
+            .and_then(|value| value.get("detail"))
+            .and_then(Value::as_str)
+            .is_some());
     }
 
     #[test]

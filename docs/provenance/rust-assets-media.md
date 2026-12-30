@@ -206,3 +206,8 @@ Constants & `pub(crate)` exports:
 - `pub(crate) fn safe_filename(value: &str) -> String`: replaces chars outside `[A-Za-z0-9._-]` with `_`, trims `_`, falls back to `new_id()`.
 - `pub(crate) fn unique_file_path(target: &Path) -> AppResult<PathBuf>`: `stem-1.ext` .. `stem-9999.ext`, else `invalid_input("Could not allocate image filename")`.
 - Include comprehensive unit tests covering raster/SVG validation (safe SVG accepted; scripts, namespaced `<s:script>`, `foreignObject`, `onload`, entity-encoded `javascript:`, `<animate href>`, `<!ENTITY`, `<?xml-stylesheet` rejected), avatar resizing, `gallery_file_path` traversal/symlink rejection, `file_path_asset_url` encoding, and `managed_record_file_path` containment.
+
+## CI Error Code Clarification (`media_uploads.rs`)
+
+- Invalid or undecodable images (empty bytes, unsafe SVG, unrecognized format in `validate_image_bytes_for_mime`, and unreadable/undecodable raster bytes in `optimize_avatar_image_bytes`) MUST return error code `"invalid_image"` with message `"That file isn't an image De-Koi can use. Pick a PNG, JPG, WEBP or GIF file."` (with `json!({ "detail": error.to_string() })` details on decode errors in `optimize_avatar_image_bytes`).
+- Re-encode errors in `optimize_avatar_image_bytes` return code `"avatar_resize_error"`.
