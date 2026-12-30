@@ -1,0 +1,262 @@
+import type { BackgroundJobsGateway } from "./background-jobs";
+import type { StorageEntity } from "./storage-collections";
+import type { ChatMemoryChunk } from "../contracts/types/chat";
+import type {
+  CanonicalMemoryInput,
+  CanonicalMemoryPatch,
+  CanonicalMemoryQuery,
+  CanonicalMemoryRecord,
+  CanonicalMemorySemanticMatch,
+  CanonicalMemorySemanticQuery,
+  KnowledgeEdge,
+  KnowledgeEdgeInput,
+  KnowledgeEdgeQuery,
+  MemoryIndexHealth,
+  MemoryLexicalRebuildResult,
+  StoryProjectionJob,
+} from "../contracts/types/memory";
+
+export type { StorageEntity } from "./storage-collections";
+
+export interface StorageListBaseOptions {
+  orderBy?: string;
+  descending?: boolean;
+  limit?: number;
+  offset?: number;
+  before?: string;
+  fields?: string[];
+  fieldSelections?: Record<string, string[]>;
+}
+
+export type StorageListOptions = StorageListBaseOptions &
+  (
+    | { filters?: Record<string, unknown>; whereIn?: undefined }
+    | { filters?: undefined; whereIn: { field: string; values: readonly unknown[] } }
+  );
+
+export type StorageReadOptions = Pick<StorageListBaseOptions, "fields" | "fieldSelections">;
+
+export interface ChatMessageListOptions extends StorageListBaseOptions {
+  role?: string;
+  characterId?: string;
+}
+
+export type ChatMessageReadOptions = StorageReadOptions;
+
+export type ChatMemoryListOrder = "stored" | "recent";
+
+export interface ListChatMemoriesOptions {
+  limit?: number;
+  order?: ChatMemoryListOrder;
+  excludeRecentMessageIds?: string[];
+  excludeRecentStartAt?: string | null;
+}
+
+export interface RefreshChatMemoriesOptions {
+  sourceMessageIds?: string[];
+}
+
+export interface ChatMemoryCapturePreview {
+  version: 1;
+  chatId: string;
+  sourceMessageIds: string[];
+  fingerprint: string;
+  candidate: ChatMemoryChunk | null;
+}
+
+export interface CommitChatMemoryCaptureInput {
+  version: 1;
+  chatId: string;
+  sourceMessageIds: string[];
+  fingerprint: string;
+  leaseId: string;
+}
+
+export interface CommitChatMemoryCaptureResult {
+  operation: "created" | "updated" | "unchanged" | "skipped" | (string & {});
+  memory?: ChatMemoryChunk | null;
+}
+
+export interface AddChatMessageSwipeOptions {
+  extra?: Record<string, unknown>;
+  activate?: boolean;
+  characterId?: string | null;
+}
+
+export interface SiblingConversationContextQuery {
+  chatId: string;
+  characterIds: string[];
+  candidateLimit?: number;
+  maxChats?: number;
+  messagesPerChat?: number;
+}
+
+export interface SiblingConversationContextRecord<TChat = Record<string, unknown>, TMessage = Record<string, unknown>> {
+  chat: TChat;
+  messages: TMessage[];
+}
+
+export interface StorageImageAttachmentReference {
+  data?: string | null;
+  url?: string | null;
+  imageUrl?: string | null;
+  galleryId?: string | null;
+  filename?: string | null;
+  filePath?: string | null;
+}
+
+export interface StorageDeleteOptions {
+  force?: boolean;
+  deleteMemories?: boolean;
+}
+
+export interface MemoryCleanupResult {
+  requested: boolean;
+  completed: boolean;
+  deleted: number;
+  retainedShared: number;
+  errorCode?: string;
+}
+
+export interface StorageDeleteResult {
+  deleted: boolean;
+  deletedChatIds?: string[];
+  memoryCleanup?: MemoryCleanupResult;
+}
+
+export interface GenericStorageGateway {
+  list<T = unknown>(entity: StorageEntity, options?: StorageListOptions): Promise<T[]>;
+  get<T = unknown>(entity: StorageEntity, id: string, options?: StorageReadOptions): Promise<T | null>;
+  create<T = unknown>(entity: StorageEntity, value: Record<string, unknown>): Promise<T>;
+  update<T = unknown>(entity: StorageEntity, id: string, patch: Record<string, unknown>): Promise<T>;
+  delete(entity: StorageEntity, id: string, options?: StorageDeleteOptions): Promise<StorageDeleteResult>;
+}
+
+export interface ChatTranscriptPort {
+  listChatMessages<T = unknown>(chatId: string, options?: ChatMessageListOptions): Promise<T[]>;
+  getChatMessage<T = unknown>(messageId: string, options?: ChatMessageReadOptions): Promise<T | null>;
+  createChatMessage<T = unknown>(chatId: string, value: Record<string, unknown>): Promise<T>;
+  updateChatMessage<T = unknown>(messageId: string, patch: Record<string, unknown>): Promise<T>;
+  updateChatMessageContentIfUnchanged?<T = unknown>(
+    chatId: string,
+    messageId: string,
+    expectedContent: string,
+    content: string,
+  ): Promise<{ updated: boolean; message?: T }>;
+  deleteChatMessage(messageId: string): Promise<{ deleted: boolean }>;
+  bulkDeleteChatMessages?(chatId: string, messageIds: string[]): Promise<{ deleted: number }>;
+  patchChatMessageExtra<T = unknown>(messageId: string, patch: Record<string, unknown>): Promise<T>;
+  resolveImageAttachmentDataUrl?(attachment: StorageImageAttachmentReference): Promise<string | null>;
+  addChatMessageSwipe<T = unknown>(
+    chatId: string,
+    messageId: string,
+    content: string,
+    options?: AddChatMessageSwipeOptions,
+  ): Promise<T>;
+  deleteChatMessageSwipe?<T = unknown>(chatId: string, messageId: string, index: number): Promise<T>;
+  setChatMessageActiveSwipe?<T = unknown>(chatId: string, messageId: string, index: number): Promise<T>;
+  evictPromptSnapshots?(chatId: string, keepLast: number): Promise<{ evicted: number }>;
+}
+
+export interface ChatSummaryMapsPatch {
+  daySummaries?: Record<string, unknown>;
+  weekSummaries?: Record<string, unknown>;
+  deleteDayKeys?: string[];
+  deleteWeekKeys?: string[];
+}
+
+export interface ChatMetadataPort {
+  patchChatMetadata<T = unknown>(chatId: string, patch: Record<string, unknown>): Promise<T>;
+  updateChatIfUnchanged?<T = unknown>(
+    chatId: string,
+    expected: Record<string, unknown>,
+    patch: Record<string, unknown>,
+  ): Promise<{ updated: boolean; chat: T }>;
+  patchChatSummaries<T = unknown>(chatId: string, patch: ChatSummaryMapsPatch): Promise<T>;
+}
+
+export interface TrackerSnapshotTargetQuery {
+  messageId: string;
+  swipeIndex?: number;
+}
+
+export interface TrackerSnapshotSelectionQuery {
+  preferLatestVisible?: boolean;
+  visibleAnchor?: TrackerSnapshotTargetQuery | null;
+  fallbackTargets?: readonly TrackerSnapshotTargetQuery[] | null;
+  excludeMessageId?: string | null;
+}
+
+export interface StorageGateway extends GenericStorageGateway, ChatTranscriptPort, ChatMetadataPort {
+  updateAppSettingsIfUnchanged?<T = Record<string, unknown>>(
+    id: string,
+    expectedValue: unknown,
+    value: unknown,
+  ): Promise<{ updated: boolean; record: T }>;
+  backgroundJobs?: BackgroundJobsGateway;
+  listSiblingConversationContext?<T = SiblingConversationContextRecord>(
+    query: SiblingConversationContextQuery,
+  ): Promise<T[]>;
+  acquireMemoryCaptureWorker?(workerId: string, leaseId?: string): Promise<string | null>;
+  releaseMemoryCaptureWorker?(workerId: string, leaseId: string): Promise<void>;
+  updateMemoryCaptureJob?(
+    leaseId: string,
+    jobId: string,
+    patch: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  createMemoryCaptureMemory?(
+    leaseId: string,
+    body: CanonicalMemoryInput,
+    knowledgeEdges?: KnowledgeEdgeInput[],
+  ): Promise<CanonicalMemoryRecord>;
+  updateMemoryCaptureMemory?(
+    leaseId: string,
+    memoryId: string,
+    patch: CanonicalMemoryPatch,
+    knowledgeEdges?: KnowledgeEdgeInput[],
+  ): Promise<CanonicalMemoryRecord>;
+  patchMemoryCaptureMessageExtra?<T = unknown>(
+    leaseId: string,
+    messageId: string,
+    patch: Record<string, unknown>,
+  ): Promise<T>;
+  acquireStoryConsolidationWorker?(workerId: string, leaseId?: string): Promise<string | null>;
+  releaseStoryConsolidationWorker?(workerId: string, leaseId: string): Promise<void>;
+  updateStoryConsolidationJob?(
+    leaseId: string,
+    jobId: string,
+    patch: Record<string, unknown>,
+  ): Promise<StoryProjectionJob>;
+  commitStoryProjection?(
+    leaseId: string,
+    jobId: string,
+    body: CanonicalMemoryInput,
+  ): Promise<{ memory: CanonicalMemoryRecord; job: StoryProjectionJob }>;
+  createMemory?(body: CanonicalMemoryInput): Promise<CanonicalMemoryRecord>;
+  updateMemory?(memoryId: string, patch: CanonicalMemoryPatch): Promise<CanonicalMemoryRecord>;
+  queryMemories?(body?: CanonicalMemoryQuery): Promise<CanonicalMemoryRecord[]>;
+  queryMemoriesBatch?(queries: CanonicalMemoryQuery[]): Promise<CanonicalMemoryRecord[]>;
+  querySemanticMemories?(body: CanonicalMemorySemanticQuery): Promise<CanonicalMemorySemanticMatch[]>;
+  knowledgeEdgeCapabilities?(): Promise<{ knowledge_edges_v1: boolean }>;
+  upsertKnowledgeEdge?(body: KnowledgeEdgeInput): Promise<KnowledgeEdge>;
+  queryKnowledgeEdges?(body?: KnowledgeEdgeQuery): Promise<KnowledgeEdge[]>;
+  approveKnowledgeEdge?(edgeId: string): Promise<KnowledgeEdge>;
+  invalidateKnowledgeEdge?(edgeId: string, reason: string): Promise<KnowledgeEdge>;
+  queryMemoryIndex?(body?: CanonicalMemoryQuery): Promise<CanonicalMemoryRecord[]>;
+  queryMemoryIndexBatch?(queries: CanonicalMemoryQuery[]): Promise<CanonicalMemoryRecord[]>;
+  rebuildMemoryIndex?(body?: CanonicalMemoryQuery): Promise<MemoryLexicalRebuildResult>;
+  memoryIndexHealth?(): Promise<MemoryIndexHealth>;
+  listChatMemories<T = unknown>(chatId: string, options?: ListChatMemoriesOptions): Promise<T[]>;
+  refreshChatMemories?<T = unknown>(chatId: string, options?: RefreshChatMemoriesOptions): Promise<T>;
+  previewChatMemoryCapture?(chatId: string, sourceMessageIds: string[]): Promise<ChatMemoryCapturePreview>;
+  commitChatMemoryCapture?(body: CommitChatMemoryCaptureInput): Promise<CommitChatMemoryCaptureResult>;
+  getWorldState<T = unknown>(chatId: string): Promise<T | null>;
+  getTrackerSnapshot?<T = unknown>(chatId: string, target: TrackerSnapshotTargetQuery): Promise<T | null>;
+  selectTrackerSnapshot?<T = unknown>(chatId: string, query: TrackerSnapshotSelectionQuery): Promise<T | null>;
+  saveTrackerSnapshot<T = unknown>(chatId: string, snapshot: Record<string, unknown>): Promise<T>;
+  listLorebookEntries<T = unknown>(lorebookId: string): Promise<T[]>;
+  listLorebookEntriesByLorebookIds?<T = unknown>(lorebookIds: string[]): Promise<T[]>;
+  createLorebookEntries<T = unknown>(lorebookId: string, entries: Array<Record<string, unknown>>): Promise<T[]>;
+  knowledgeSourceText?<T = unknown>(id: string): Promise<T>;
+  promptFull<T = unknown>(presetId: string): Promise<T | null>;
+}
