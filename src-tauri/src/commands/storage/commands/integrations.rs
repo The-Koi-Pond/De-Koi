@@ -27,7 +27,6 @@ pub async fn tts_speak(state: State<'_, AppState>, input: Value) -> Result<Value
     integrations::tts_call(&state, "POST", &["speak"], input).await
 }
 
-/// A character's voice note: speak the text and keep the audio as a managed file of the chat.
 #[tauri::command]
 pub async fn tts_voice_note(state: State<'_, AppState>, input: Value) -> Result<Value, AppError> {
     integrations::tts_call(&state, "POST", &["voice-note"], input).await
@@ -51,21 +50,12 @@ pub async fn discord_webhook_send(body: Value) -> Result<Value, AppError> {
     integrations::discord_webhook_send(body).await
 }
 
-async fn music_direct(
-    state: State<'_, AppState>,
-    method: &str,
-    rest: &[&str],
-    body: Value,
-) -> Result<Value, AppError> {
-    integrations::music_call(&state, method, rest, body).await
-}
-
 #[tauri::command]
 pub async fn music_status(
     state: State<'_, AppState>,
     body: Option<Value>,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["status"], body.unwrap_or(Value::Null)).await
+    integrations::music_call(&state, "POST", &["status"], body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]
@@ -73,12 +63,12 @@ pub async fn music_search_candidates(
     state: State<'_, AppState>,
     input: Value,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["search-candidates"], input).await
+    integrations::music_call(&state, "POST", &["search-candidates"], input).await
 }
 
 #[tauri::command]
 pub async fn music_play(state: State<'_, AppState>, body: Value) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["play"], body).await
+    integrations::music_call(&state, "POST", &["play"], body).await
 }
 
 #[tauri::command]
@@ -86,7 +76,7 @@ pub async fn music_pause(
     state: State<'_, AppState>,
     body: Option<Value>,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["pause"], body.unwrap_or(Value::Null)).await
+    integrations::music_call(&state, "POST", &["pause"], body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]
@@ -94,17 +84,17 @@ pub async fn music_stop(
     state: State<'_, AppState>,
     body: Option<Value>,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["stop"], body.unwrap_or(Value::Null)).await
+    integrations::music_call(&state, "POST", &["stop"], body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]
 pub async fn music_set_volume(state: State<'_, AppState>, body: Value) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["volume"], body).await
+    integrations::music_call(&state, "POST", &["volume"], body).await
 }
 
 #[tauri::command]
 pub async fn music_fresh_pick(state: State<'_, AppState>, input: Value) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["fresh-pick"], input).await
+    integrations::music_call(&state, "POST", &["fresh-pick"], input).await
 }
 
 #[tauri::command]
@@ -112,7 +102,7 @@ pub async fn music_resume(
     state: State<'_, AppState>,
     body: Option<Value>,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["resume"], body.unwrap_or(Value::Null)).await
+    integrations::music_call(&state, "POST", &["resume"], body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]
@@ -120,8 +110,8 @@ pub async fn music_playback_state(
     state: State<'_, AppState>,
     body: Option<Value>,
 ) -> Result<Value, AppError> {
-    music_direct(
-        state,
+    integrations::music_call(
+        &state,
         "POST",
         &["playback-state"],
         body.unwrap_or(Value::Null),
@@ -131,7 +121,7 @@ pub async fn music_playback_state(
 
 #[tauri::command]
 pub async fn music_settings(state: State<'_, AppState>) -> Result<Value, AppError> {
-    music_direct(state, "GET", &["settings"], Value::Null).await
+    integrations::music_call(&state, "GET", &["settings"], Value::Null).await
 }
 
 #[tauri::command]
@@ -139,15 +129,21 @@ pub async fn music_update_settings(
     state: State<'_, AppState>,
     body: Value,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["update-settings"], body).await
+    integrations::music_call(&state, "POST", &["update-settings"], body).await
 }
 
 #[tauri::command]
 pub async fn music_sign_in_start(
     state: State<'_, AppState>,
-    body: Value,
+    body: Option<Value>,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["sign-in-start"], body).await
+    integrations::music_call(
+        &state,
+        "POST",
+        &["sign-in-start"],
+        body.unwrap_or(Value::Null),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -155,7 +151,7 @@ pub async fn music_sign_in_status(
     state: State<'_, AppState>,
     body: Value,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["sign-in-status"], body).await
+    integrations::music_call(&state, "POST", &["sign-in-status"], body).await
 }
 
 #[tauri::command]
@@ -163,20 +159,29 @@ pub async fn music_sign_in_finish(
     state: State<'_, AppState>,
     body: Value,
 ) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["sign-in-finish"], body).await
+    integrations::music_call(&state, "POST", &["sign-in-finish"], body).await
 }
 
 #[tauri::command]
-pub async fn music_disconnect(state: State<'_, AppState>, body: Value) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["disconnect"], body).await
+pub async fn music_disconnect(
+    state: State<'_, AppState>,
+    body: Option<Value>,
+) -> Result<Value, AppError> {
+    integrations::music_call(&state, "POST", &["disconnect"], body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]
-pub async fn music_playlists(state: State<'_, AppState>, body: Value) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["playlists"], body).await
+pub async fn music_playlists(
+    state: State<'_, AppState>,
+    body: Option<Value>,
+) -> Result<Value, AppError> {
+    integrations::music_call(&state, "POST", &["playlists"], body.unwrap_or(Value::Null)).await
 }
 
 #[tauri::command]
-pub async fn music_devices(state: State<'_, AppState>, body: Value) -> Result<Value, AppError> {
-    music_direct(state, "POST", &["devices"], body).await
+pub async fn music_devices(
+    state: State<'_, AppState>,
+    body: Option<Value>,
+) -> Result<Value, AppError> {
+    integrations::music_call(&state, "POST", &["devices"], body.unwrap_or(Value::Null)).await
 }

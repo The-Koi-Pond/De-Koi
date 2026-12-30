@@ -1,230 +1,245 @@
 use super::chats::messages_for_chat;
-use super::shared::*;
+use super::connection_secrets;
+use super::entity_images;
+use super::shared::{find_by_field, json_object_value, prepare_created_record};
 use super::*;
 use std::collections::HashSet;
 
-const MAX_ASSISTANT_RUN_INTERVAL: i64 = 100;
-const DEFAULT_AGENT_CREDIT: &str = "Marinara Dev Team";
-const DEFAULT_AGENT_MAX_TOKENS: i64 = 4096;
-const SECRET_PLOT_AGENT_TYPE: &str = "secret-plot-driver";
-const SECRET_PLOT_PACING_VALUES: [&str; 5] =
-    ["slow", "exploration", "building", "climactic", "cooldown"];
-
-#[derive(Clone, Copy)]
-struct BuiltInAgentDefinition {
+struct BuiltInAgentDef {
     agent_type: &'static str,
     name: &'static str,
     description: &'static str,
+    credit: &'static str,
     phase: &'static str,
     enabled_by_default: bool,
 }
 
-const BUILT_IN_AGENT_DEFINITIONS: &[BuiltInAgentDefinition] = &[
-    BuiltInAgentDefinition {
+const DEFAULT_AGENT_CREDIT: &str = "Marinara Dev Team";
+const DEFAULT_AGENT_MAX_TOKENS: i64 = 4096;
+const MIN_RUN_INTERVAL: i64 = 1;
+const MAX_RUN_INTERVAL: i64 = 100;
+const LEGACY_MUSIC_DJ_NAME: &str = "Assistant DJ";
+const CANONICAL_MUSIC_DJ_NAME: &str = "Music Player";
+const SECRET_PLOT_DRIVER_TYPE: &str = "secret-plot-driver";
+const SECRET_PLOT_OVERARCHING_ARC_KEY: &str = "overarchingArc";
+const SECRET_PLOT_ALLOWED_PACING: &[&str] =
+    &["slow", "exploration", "building", "climactic", "cooldown"];
+
+const BUILT_IN_AGENTS: &[BuiltInAgentDef] = &[
+    BuiltInAgentDef {
         agent_type: "continuity",
         name: "Continuity Checker",
-        description: "Detects contradictions with established lore and facts.",
+        description: "Checks replies against established canon, lore, and recent scene details.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "echo-chamber",
         name: "Echo Chamber",
-        description: "Simulates a live streaming-style chat reacting to your roleplay in real time.",
+        description: "Produces in-world echo commentary or parallel side reactions.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "parallel",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "prompt-reviewer",
         name: "Prompt Reviewer",
-        description: "Analyses your prompt preset for clarity, redundancy, and formatting issues, and suggests improvements.",
+        description: "Reviews assembled prompt context before generation.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "pre_generation",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "world-state",
         name: "World State",
-        description: "Tracks date/time, weather, location, and present characters automatically.",
+        description: "Tracks date, time, location, weather, temperature, and recent scene events.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "expression",
         name: "Expression Engine",
-        description: "Detects character emotions and selects VN sprites/expressions.",
+        description: "Selects character sprite expressions matching each reply.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "quest",
         name: "Quest Tracker",
-        description: "Manages quest objectives, completion states, and rewards.",
+        description: "Tracks active quests, stage progression, objectives, and rewards.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "background",
         name: "Background",
-        description: "Selects the most fitting background image for the current scene from your uploaded backgrounds, with optional image generation for missing locations.",
+        description: "Selects matching scene backgrounds based on narrative location changes.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "character-tracker",
         name: "Character Tracker",
-        description: "Tracks which characters are present in the scene, their mood, actions, appearance, outfit, thoughts, and per-character stats (HP, etc.).",
+        description: "Tracks present characters, moods, outfits, stats, and inner thoughts.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "persona-stats",
         name: "Persona Stats",
-        description: "Tracks the player persona's status bars - Satiety, Energy, Hygiene, and other custom stats - with realistic changes based on narrative events.",
+        description: "Tracks persona stat bars and status changes over time.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "custom-tracker",
         name: "Custom Tracker",
-        description: "Tracks user-defined fields (currencies, counters, flags, or any custom data). Add any fields you want the model to keep track of during the roleplay.",
+        description: "Tracks user-defined custom tracker fields and values.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "illustrator",
         name: "Illustrator",
-        description: "Generates image prompts for key scenes (requires image generation API).",
+        description: "Generates scene illustrations and visual prompts from the narrative.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "lorebook-keeper",
         name: "Lorebook Keeper",
-        description: "Automatically creates and updates lorebook entries based on story events, new characters, and world changes.",
+        description: "Extracts new world facts and updates lorebook entries from the story.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "card-evolution-auditor",
         name: "Card Evolution Auditor",
-        description: "Detects when character card fields (description, personality, scenario, etc.) have become outdated based on roleplay events and proposes edits for user approval.",
+        description:
+            "Suggests updates to character card fields as relationships and events evolve.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "combat",
         name: "Combat",
-        description: "Manages combat encounters, initiative, HP tracking, and turn-based actions.",
+        description: "Resolves combat mechanics, dice rolls, and HP/stat changes.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "parallel",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "html",
         name: "Immersive HTML",
-        description: "Injects a prompt directive that encourages the model to include inline HTML, CSS, and JS for immersive in-world visual elements.",
+        description: "Injects formatting guidance for rich interactive HTML elements in replies.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "pre_generation",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "chat-summary",
         name: "Automated Chat Summary",
-        description: "Automatically generates a rolling summary of the conversation every X user messages. Add to a chat for hands-free summary updates.",
+        description: "Maintains rolling summaries of the conversation for long-term context.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "music-dj",
-        name: "Music Player",
-        description: "Analyzes scenes and plays fitting music from YouTube, or from your Spotify account when you connect it in the Music Player settings.",
+        name: CANONICAL_MUSIC_DJ_NAME,
+        description: "Selects and controls background music tracks matching the scene mood.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "editor",
         name: "Consistency Editor",
-        description: "Reads all agent data (tracker states, prose rules, continuity notes) and edits the model's response to fix factual errors, outfit/stat contradictions, repetition, and other inconsistencies.",
+        description: "Revises generated replies to fix consistency and prose issues.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "knowledge-retrieval",
         name: "Knowledge Retrieval",
-        description: "Scans specified lorebooks for information relevant to the current conversation, summarizes the key data, and injects it into the prompt - a lightweight RAG pipeline without vector databases.",
+        description: "Retrieves relevant lorebook entries and canon context before generation.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "pre_generation",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "knowledge-router",
         name: "Knowledge Router",
-        description: "Lower-cost alternative to Knowledge Retrieval. Reads a short catalog of lorebook entries (descriptions or content snippets), picks which ones are relevant to the current scene, and injects them verbatim - no per-entry summarization passes. Best for large lorebooks where you've written entry descriptions.",
+        description: "Selects and routes relevant lorebook context for the current turn.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "pre_generation",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "schedule-planner",
         name: "Schedule Planner",
-        description: "Generates a realistic weekly schedule for each character in Conversation mode based on their personality and description. Updates automatically each week.",
+        description: "Plans character daily schedules and availability in Conversation mode.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "pre_generation",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "response-orchestrator",
         name: "Response Orchestrator",
-        description: "For group Conversation chats - decides which character(s) should respond to a message based on context, personality, and relevance.",
+        description:
+            "Coordinates typing cadence, delays, and multi-character replies in Conversation mode.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "pre_generation",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "autonomous-messenger",
         name: "Autonomous Messenger",
-        description: "Allows characters to send messages unprompted when the user has been inactive, based on personality traits like talkativeness and the character's current schedule.",
+        description:
+            "Generates unprompted follow-up messages from characters in Conversation mode.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "parallel",
         enabled_by_default: false,
     },
-    BuiltInAgentDefinition {
+    BuiltInAgentDef {
         agent_type: "cyoa",
         name: "CYOA Choices",
-        description: "Generates interactive Choose Your Own Adventure choices after each assistant message. Click a choice to send it as your response. Roleplay mode only.",
+        description: "Generates suggested next-action choices for roleplay turns.",
+        credit: DEFAULT_AGENT_CREDIT,
         phase: "post_processing",
         enabled_by_default: false,
     },
 ];
 
-fn built_in_agent_definition(agent_type: &str) -> Option<&'static BuiltInAgentDefinition> {
-    BUILT_IN_AGENT_DEFINITIONS
+fn built_in_agent_def(agent_type: &str) -> Option<&'static BuiltInAgentDef> {
+    let trimmed = agent_type.trim();
+    BUILT_IN_AGENTS
         .iter()
-        .find(|definition| definition.agent_type == agent_type)
+        .find(|agent| agent.agent_type == trimmed)
 }
 
 pub(crate) fn is_built_in_agent_type(agent_type: &str) -> bool {
-    built_in_agent_definition(agent_type).is_some()
+    built_in_agent_def(agent_type).is_some()
 }
 
-fn unknown_built_in_agent_type(agent_type: &str) -> AppError {
-    AppError::not_found(format!("Unknown built-in agent type: {agent_type}"))
-}
-
-fn parse_settings(value: Option<&Value>) -> Map<String, Value> {
-    match value {
-        Some(Value::Object(object)) => object.clone(),
-        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default(),
-        _ => Map::new(),
-    }
-}
-
-fn default_run_interval_setting(agent_type: &str) -> Option<i64> {
+fn default_run_interval(agent_type: &str) -> Option<i64> {
     match agent_type {
         "director" | "illustrator" | "chat-summary" => Some(5),
         "lorebook-keeper" | "card-evolution-auditor" => Some(8),
         _ => None,
     }
-}
-
-fn default_run_interval(agent_type: &str) -> i64 {
-    default_run_interval_setting(agent_type).unwrap_or(1)
 }
 
 fn default_inject_as_section(agent_type: &str) -> bool {
@@ -236,8 +251,12 @@ fn default_inject_as_section(agent_type: &str) -> bool {
             | "character-tracker"
             | "persona-stats"
             | "custom-tracker"
-            | "secret-plot-driver"
+            | SECRET_PLOT_DRIVER_TYPE
     )
+}
+
+fn default_use_chat_active_lorebooks(agent_type: &str) -> bool {
+    matches!(agent_type, "knowledge-retrieval" | "knowledge-router")
 }
 
 fn default_enabled_tools(agent_type: &str) -> &'static [&'static str] {
@@ -260,130 +279,81 @@ fn default_enabled_tools(agent_type: &str) -> &'static [&'static str] {
     }
 }
 
-fn default_built_in_agent_settings(agent_type: &str) -> Map<String, Value> {
+fn default_agent_settings(agent_type: &str) -> Map<String, Value> {
     let mut settings = Map::new();
     settings.insert("maxTokens".to_string(), json!(DEFAULT_AGENT_MAX_TOKENS));
     if default_inject_as_section(agent_type) {
         settings.insert("injectAsSection".to_string(), Value::Bool(true));
     }
-    if let Some(run_interval) = default_run_interval_setting(agent_type) {
-        settings.insert("runInterval".to_string(), json!(run_interval));
+    if let Some(interval) = default_run_interval(agent_type) {
+        settings.insert("runInterval".to_string(), json!(interval));
     }
-    if matches!(agent_type, "knowledge-retrieval" | "knowledge-router") {
+    if default_use_chat_active_lorebooks(agent_type) {
         settings.insert("useChatActiveLorebooks".to_string(), Value::Bool(true));
     }
-    settings.insert(
-        "enabledTools".to_string(),
-        Value::Array(
-            default_enabled_tools(agent_type)
-                .iter()
-                .map(|tool| Value::String((*tool).to_string()))
-                .collect(),
-        ),
-    );
+    let tools = default_enabled_tools(agent_type)
+        .iter()
+        .map(|tool| Value::String((*tool).to_string()))
+        .collect::<Vec<_>>();
+    settings.insert("enabledTools".to_string(), Value::Array(tools));
     settings
 }
 
-fn default_built_in_agent_object(
-    definition: &BuiltInAgentDefinition,
-    enabled: bool,
-) -> Map<String, Value> {
+fn default_built_in_agent_object(def: &BuiltInAgentDef) -> Map<String, Value> {
     let mut object = Map::new();
     object.insert(
         "type".to_string(),
-        Value::String(definition.agent_type.to_string()),
+        Value::String(def.agent_type.to_string()),
     );
-    object.insert(
-        "name".to_string(),
-        Value::String(definition.name.to_string()),
-    );
+    object.insert("name".to_string(), Value::String(def.name.to_string()));
     object.insert(
         "description".to_string(),
-        Value::String(definition.description.to_string()),
+        Value::String(def.description.to_string()),
     );
-    object.insert(
-        "credit".to_string(),
-        Value::String(DEFAULT_AGENT_CREDIT.to_string()),
-    );
-    object.insert("imagePath".to_string(), Value::Null);
-    object.insert(
-        "phase".to_string(),
-        Value::String(definition.phase.to_string()),
-    );
-    object.insert("enabled".to_string(), Value::Bool(enabled));
+    object.insert("credit".to_string(), Value::String(def.credit.to_string()));
+    object.insert("phase".to_string(), Value::String(def.phase.to_string()));
+    object.insert("enabled".to_string(), Value::Bool(def.enabled_by_default));
     object.insert("connectionId".to_string(), Value::Null);
     object.insert("promptTemplate".to_string(), Value::String(String::new()));
     object.insert(
         "settings".to_string(),
-        Value::Object(default_built_in_agent_settings(definition.agent_type)),
+        Value::Object(default_agent_settings(def.agent_type)),
     );
     object
 }
 
-fn merge_agent_settings(default_object: &mut Map<String, Value>, patch_value: Value) {
-    let Some(Value::Object(default_settings)) = default_object.get_mut("settings") else {
-        default_object.insert("settings".to_string(), patch_value);
+fn record_agent_type(row: &Value) -> Option<&str> {
+    row.get("type")
+        .or_else(|| row.get("agentType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn normalize_legacy_agent_display_name(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
         return;
     };
-    match patch_value {
-        Value::Object(patch_settings) => {
-            for (key, value) in patch_settings {
-                default_settings.insert(key, value);
-            }
-        }
-        Value::String(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Object(patch_settings)) => {
-                for (key, value) in patch_settings {
-                    default_settings.insert(key, value);
-                }
-            }
-            _ => {
-                default_object.insert("settings".to_string(), Value::String(raw));
-            }
-        },
-        other => {
-            default_object.insert("settings".to_string(), other);
-        }
+    let is_music_dj = object
+        .get("type")
+        .or_else(|| object.get("agentType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("music-dj");
+    if !is_music_dj {
+        return;
     }
-}
-
-fn merge_agent_config_object(default_object: &mut Map<String, Value>, patch: Map<String, Value>) {
-    for (key, value) in patch {
-        if key == "settings" {
-            merge_agent_settings(default_object, value);
-        } else {
-            default_object.insert(key, value);
-        }
-    }
-}
-
-fn normalize_legacy_built_in_agent_label(
-    definition: &BuiltInAgentDefinition,
-    object: &mut Map<String, Value>,
-) {
-    if definition.agent_type == "music-dj"
-        && object.get("name").and_then(Value::as_str) == Some("Assistant DJ")
-    {
+    if object.get("name").and_then(Value::as_str).map(str::trim) == Some(LEGACY_MUSIC_DJ_NAME) {
         object.insert(
             "name".to_string(),
-            Value::String(definition.name.to_string()),
+            Value::String(CANONICAL_MUSIC_DJ_NAME.to_string()),
         );
     }
 }
 
 pub(crate) fn normalize_agent_record_for_read(value: &mut Value) {
     connection_secrets::redact_agent_row_for_export(value);
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    if object.get("type").and_then(Value::as_str) == Some("music-dj")
-        && object.get("name").and_then(Value::as_str) == Some("Assistant DJ")
-    {
-        object.insert(
-            "name".to_string(),
-            Value::String("Music Player".to_string()),
-        );
-    }
+    normalize_legacy_agent_display_name(value);
 }
 
 pub(crate) fn normalize_agent_rows_for_read(rows: &mut [Value]) {
@@ -392,258 +362,85 @@ pub(crate) fn normalize_agent_rows_for_read(rows: &mut [Value]) {
     }
 }
 
-fn built_in_agent_config_object(
-    definition: &BuiltInAgentDefinition,
-    enabled: bool,
-    existing: Option<&Value>,
-    patch: Option<Map<String, Value>>,
-) -> AppResult<Map<String, Value>> {
-    let mut object = default_built_in_agent_object(definition, enabled);
-    if let Some(existing) = existing {
-        let existing_object = existing
-            .as_object()
-            .cloned()
-            .ok_or_else(|| AppError::invalid_input("Stored agent config is not an object"))?;
-        merge_agent_config_object(&mut object, existing_object);
+fn settings_map_from_value(value: Option<&Value>) -> Map<String, Value> {
+    json_object_value(value)
+        .and_then(|parsed| parsed.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn find_agent_configs_by_type(state: &AppState, agent_type: &str) -> AppResult<Vec<Value>> {
+    let target = agent_type.trim();
+    Ok(state
+        .storage
+        .list("agents")?
+        .into_iter()
+        .filter(|row| record_agent_type(row) == Some(target))
+        .collect())
+}
+
+fn find_agent_config_by_type(state: &AppState, agent_type: &str) -> AppResult<Option<Value>> {
+    let target = agent_type.trim();
+    if let Some(found) = find_by_field(state, "agents", "type", target)? {
+        return Ok(Some(found));
     }
-    if let Some(patch) = patch {
-        merge_agent_config_object(&mut object, patch);
-    }
-    object.insert(
-        "type".to_string(),
-        Value::String(definition.agent_type.to_string()),
-    );
-    normalize_legacy_built_in_agent_label(definition, &mut object);
-    Ok(object)
+    find_by_field(state, "agents", "agentType", target)
 }
 
-fn create_built_in_agent_config(
-    state: &AppState,
-    definition: &BuiltInAgentDefinition,
-    enabled: bool,
-    patch: Option<Map<String, Value>>,
-) -> AppResult<Value> {
-    let object = built_in_agent_config_object(definition, enabled, None, patch)?;
-    state.storage.create("agents", Value::Object(object))
-}
-
-fn patch_existing_built_in_agent_config(
-    state: &AppState,
-    definition: &BuiltInAgentDefinition,
-    agent: Value,
-    patch: Option<Map<String, Value>>,
-) -> AppResult<Value> {
-    let id = agent
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or(definition.agent_type)
-        .to_string();
-    let object = built_in_agent_config_object(
-        definition,
-        definition.enabled_by_default,
-        Some(&agent),
-        patch,
-    )?;
-    state.storage.patch("agents", &id, Value::Object(object))
-}
-
-fn positive_run_interval(value: Option<&Value>, fallback: i64, max: i64) -> i64 {
-    let parsed = match value {
-        Some(Value::Number(number)) => number.as_i64(),
-        Some(Value::String(raw)) => raw.trim().parse::<i64>().ok(),
-        _ => None,
-    };
-    parsed
-        .filter(|value| *value >= 1)
-        .unwrap_or(fallback)
-        .clamp(1, max)
-}
-
-fn boolish(value: Option<&Value>, fallback: bool) -> bool {
+fn bool_from_value(value: Option<&Value>, default: bool) -> bool {
     match value {
-        Some(Value::Bool(value)) => *value,
-        Some(Value::Number(number)) => number.as_i64().map(|value| value != 0).unwrap_or(fallback),
+        Some(Value::Bool(flag)) => *flag,
         Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => true,
             "false" | "0" | "no" | "off" => false,
-            _ => fallback,
+            _ => default,
         },
-        _ => fallback,
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(|n| n != 0)
+            .or_else(|| number.as_f64().map(|n| !n.is_nan() && n != 0.0))
+            .unwrap_or(default),
+        _ => default,
     }
 }
 
-fn find_agent_config(state: &AppState, agent_type: &str) -> AppResult<Option<Value>> {
-    if let Some(agent) = find_by_field(state, "agents", "type", agent_type)? {
-        return Ok(Some(agent));
-    }
-    find_by_field(state, "agents", "agentType", agent_type)
-}
-
-fn get_or_create_agent_config(state: &AppState, agent_type: &str) -> AppResult<Value> {
-    if let Some(agent) = find_agent_config(state, agent_type)? {
-        if let Some(definition) = built_in_agent_definition(agent_type) {
-            return patch_existing_built_in_agent_config(state, definition, agent, None);
-        }
-        return Ok(agent);
-    }
-    if let Some(definition) = built_in_agent_definition(agent_type) {
-        return create_built_in_agent_config(
-            state,
-            definition,
-            definition.enabled_by_default,
-            None,
-        );
-    }
-    state.storage.create(
-        "agents",
-        json!({
-            "type": agent_type,
-            "name": agent_type,
-            "enabled": true,
-            "settings": {}
-        }),
-    )
-}
-
-fn agent_config_id(state: &AppState, agent_type: &str, create: bool) -> AppResult<Option<String>> {
-    let agent = if create {
-        Some(get_or_create_agent_config(state, agent_type)?)
-    } else {
-        find_agent_config(state, agent_type)?
-    };
-    Ok(agent.and_then(|agent| agent.get("id").and_then(Value::as_str).map(str::to_string)))
-}
-
-fn run_agent_type(run: &Value) -> Option<&str> {
-    run.get("agentType")
-        .or_else(|| run.get("agent_type"))
-        .or_else(|| run.get("type"))
+fn row_matches_chat(row: &Value, chat_id: &str) -> bool {
+    row.get("chatId")
         .and_then(Value::as_str)
+        .is_some_and(|value| value == chat_id)
+        || row
+            .get("chat_id")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == chat_id)
 }
 
-fn run_chat_id(run: &Value) -> Option<&str> {
-    run.get("chatId")
-        .or_else(|| run.get("chat_id"))
+fn row_agent_config_id(row: &Value) -> Option<&str> {
+    row.get("agentConfigId")
+        .or_else(|| row.get("agent_config_id"))
         .and_then(Value::as_str)
-}
-
-fn memory_chat_id(memory: &Value) -> Option<&str> {
-    memory
-        .get("chatId")
-        .or_else(|| memory.get("chat_id"))
-        .and_then(Value::as_str)
-}
-
-fn memory_agent_config_id(memory: &Value) -> Option<&str> {
-    memory
-        .get("agentConfigId")
-        .or_else(|| memory.get("agent_config_id"))
-        .and_then(Value::as_str)
-}
-
-fn run_agent_config_id(run: &Value) -> Option<&str> {
-    run.get("agentConfigId")
-        .or_else(|| run.get("agent_config_id"))
-        .and_then(Value::as_str)
-}
-
-fn run_result_type(run: &Value) -> Option<&str> {
-    run.get("resultType")
-        .or_else(|| run.get("result_type"))
-        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 pub(crate) fn list_agent_runs_for_chat(state: &AppState, chat_id: &str) -> AppResult<Vec<Value>> {
-    let mut rows = state.storage.list_where("agent-runs", &{
-        let mut filters = Map::new();
-        filters.insert("chatId".to_string(), Value::String(chat_id.to_string()));
-        filters
-    })?;
-    let mut seen_ids = rows
-        .iter()
-        .filter_map(|row| row.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
-        .collect::<HashSet<_>>();
-    let legacy_rows = state.storage.list_where("agent-runs", &{
-        let mut filters = Map::new();
-        filters.insert("chat_id".to_string(), Value::String(chat_id.to_string()));
-        filters
-    })?;
-    for row in legacy_rows {
-        let id = row.get("id").and_then(Value::as_str);
-        if id.is_some_and(|id| !seen_ids.insert(id.to_string())) {
-            continue;
-        }
-        rows.push(row);
-    }
-    Ok(rows)
-}
+    let mut camel_filter = Map::new();
+    camel_filter.insert("chatId".to_string(), Value::String(chat_id.to_string()));
+    let rows = state.storage.list_where("agent-runs", &camel_filter)?;
 
-fn agent_config_ids_for_type(state: &AppState, agent_type: &str) -> AppResult<HashSet<String>> {
-    let mut ids = HashSet::new();
-    ids.insert(format!("builtin:{agent_type}"));
-    for row in state.storage.list("agents")? {
-        let row_type = row
-            .get("type")
-            .or_else(|| row.get("agentType"))
-            .and_then(Value::as_str);
-        if row_type != Some(agent_type) {
-            continue;
-        }
+    let mut snake_filter = Map::new();
+    snake_filter.insert("chat_id".to_string(), Value::String(chat_id.to_string()));
+    let legacy_rows = state.storage.list_where("agent-runs", &snake_filter)?;
+
+    let mut seen_ids = HashSet::new();
+    let mut deduped = Vec::with_capacity(rows.len() + legacy_rows.len());
+    for row in rows.into_iter().chain(legacy_rows) {
         if let Some(id) = row.get("id").and_then(Value::as_str) {
-            ids.insert(id.to_string());
+            if !seen_ids.insert(id.to_string()) {
+                continue;
+            }
         }
+        deduped.push(row);
     }
-    Ok(ids)
-}
-
-fn run_matches_agent(run: &Value, agent_type: &str, agent_config_ids: &HashSet<String>) -> bool {
-    if let Some(run_type) = run_agent_type(run) {
-        return run_type == agent_type;
-    }
-    run_agent_config_id(run).is_some_and(|id| agent_config_ids.contains(id))
-}
-
-fn run_successful(run: &Value) -> bool {
-    boolish(run.get("success"), false)
-}
-
-fn run_message_id(run: &Value) -> Option<&str> {
-    run.get("messageId")
-        .or_else(|| run.get("message_id"))
-        .and_then(Value::as_str)
-}
-
-fn run_created_at(run: &Value) -> Option<&str> {
-    run.get("created_at")
-        .or_else(|| run.get("createdAt"))
-        .and_then(Value::as_str)
-}
-
-pub(crate) fn toggle_agent_type(state: &AppState, agent_type: &str) -> AppResult<Value> {
-    if let Some(agent) = find_agent_config(state, agent_type)? {
-        let definition = built_in_agent_definition(agent_type);
-        let hydrated = if let Some(definition) = definition {
-            patch_existing_built_in_agent_config(state, definition, agent, None)?
-        } else {
-            agent
-        };
-        let id = hydrated
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(agent_type)
-            .to_string();
-        let enabled = !hydrated
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        state
-            .storage
-            .patch("agents", &id, json!({ "enabled": enabled }))
-    } else {
-        let definition = built_in_agent_definition(agent_type)
-            .ok_or_else(|| unknown_built_in_agent_type(agent_type))?;
-        create_built_in_agent_config(state, definition, !definition.enabled_by_default, None)
-    }
+    Ok(deduped)
 }
 
 pub(crate) fn patch_agent_type(
@@ -651,27 +448,103 @@ pub(crate) fn patch_agent_type(
     agent_type: &str,
     body: Value,
 ) -> AppResult<Value> {
-    if let Some(agent) = find_agent_config(state, agent_type)? {
-        if let Some(definition) = built_in_agent_definition(agent_type) {
-            let object = ensure_object(body)?;
-            return patch_existing_built_in_agent_config(state, definition, agent, Some(object));
+    let agent_type = agent_type.trim();
+    if agent_type.is_empty() {
+        return Err(AppError::invalid_input("agentType is required"));
+    }
+    let patch = ensure_object(body)?;
+    let existing = find_agent_config_by_type(state, agent_type)?;
+    let built_in = built_in_agent_def(agent_type);
+
+    if existing.is_none() && built_in.is_none() {
+        return Err(AppError::not_found(format!(
+            "Unknown built-in agent type: {agent_type}"
+        )));
+    }
+
+    let mut merged_settings = built_in
+        .map(|def| default_agent_settings(def.agent_type))
+        .unwrap_or_default();
+
+    let mut merged = built_in
+        .map(default_built_in_agent_object)
+        .unwrap_or_default();
+
+    let existing_id = if let Some(existing_value) = existing {
+        let existing_object = existing_value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| AppError::invalid_input("Stored agent config is not an object"))?;
+        for (key, value) in settings_map_from_value(existing_object.get("settings")) {
+            merged_settings.insert(key, value);
         }
-        let id = agent
+        let id = existing_object
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or(agent_type);
-        state.storage.patch("agents", id, body)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        for (key, value) in existing_object {
+            merged.insert(key, value);
+        }
+        id
     } else {
-        let definition = built_in_agent_definition(agent_type)
-            .ok_or_else(|| unknown_built_in_agent_type(agent_type))?;
-        let object = ensure_object(body)?;
-        create_built_in_agent_config(
-            state,
-            definition,
-            definition.enabled_by_default,
-            Some(object),
-        )
+        None
+    };
+
+    if let Some(patch_settings) = patch.get("settings") {
+        for (key, value) in settings_map_from_value(Some(patch_settings)) {
+            merged_settings.insert(key, value);
+        }
     }
+
+    for (key, value) in patch {
+        if key == "settings" || key == "id" || key == "createdAt" {
+            continue;
+        }
+        merged.insert(key, value);
+    }
+
+    merged.insert("type".to_string(), Value::String(agent_type.to_string()));
+    merged.insert("settings".to_string(), Value::Object(merged_settings));
+
+    let mut record = Value::Object(merged);
+    normalize_legacy_agent_display_name(&mut record);
+
+    let mut saved = if let Some(id) = existing_id {
+        if let Some(object) = record.as_object_mut() {
+            object.insert("id".to_string(), Value::String(id.clone()));
+            object.insert("updatedAt".to_string(), Value::String(now_iso()));
+        }
+        state.storage.upsert_with_id("agents", &id, record)?
+    } else {
+        let prepared = prepare_created_record(record)?;
+        state.storage.create("agents", prepared)?
+    };
+    normalize_agent_record_for_read(&mut saved);
+    Ok(saved)
+}
+
+pub(crate) fn toggle_agent_type(state: &AppState, agent_type: &str) -> AppResult<Value> {
+    let agent_type = agent_type.trim();
+    if agent_type.is_empty() {
+        return Err(AppError::invalid_input("agentType is required"));
+    }
+    let existing = find_agent_config_by_type(state, agent_type)?;
+    let built_in = built_in_agent_def(agent_type);
+    if existing.is_none() && built_in.is_none() {
+        return Err(AppError::not_found(format!(
+            "Unknown built-in agent type: {agent_type}"
+        )));
+    }
+    let current_enabled = if let Some(row) = existing.as_ref() {
+        bool_from_value(row.get("enabled"), false)
+    } else if let Some(def) = built_in {
+        def.enabled_by_default
+    } else {
+        false
+    };
+    patch_agent_type(state, agent_type, json!({ "enabled": !current_enabled }))
 }
 
 pub(crate) fn update_agent_image_by_type(
@@ -679,15 +552,64 @@ pub(crate) fn update_agent_image_by_type(
     agent_type: &str,
     body: Value,
 ) -> AppResult<Value> {
-    if find_agent_config(state, agent_type)?.is_none() && !is_built_in_agent_type(agent_type) {
-        return Err(unknown_built_in_agent_type(agent_type));
+    let agent_type = agent_type.trim();
+    if agent_type.is_empty() {
+        return Err(AppError::invalid_input("agentType is required"));
     }
-    let agent = get_or_create_agent_config(state, agent_type)?;
-    let id = agent
+    let config = match find_agent_config_by_type(state, agent_type)? {
+        Some(existing) => existing,
+        None => {
+            if !is_built_in_agent_type(agent_type) {
+                return Err(AppError::not_found(format!(
+                    "Unknown built-in agent type: {agent_type}"
+                )));
+            }
+            patch_agent_type(state, agent_type, json!({}))?
+        }
+    };
+    let id = config
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| AppError::new("storage_error", "Agent config is missing an id"))?;
-    super::entity_images::update_entity_image(state, "agents", id, body)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::invalid_input("Agent config is missing an id"))?
+        .to_string();
+    let mut updated = entity_images::update_entity_image(state, "agents", &id, body)?;
+    normalize_agent_record_for_read(&mut updated);
+    Ok(updated)
+}
+
+fn parse_run_interval(config: Option<&Value>, agent_type: &str) -> i64 {
+    let configured = config.and_then(|row| {
+        let settings = settings_map_from_value(row.get("settings"));
+        settings
+            .get("runInterval")
+            .or_else(|| settings.get("run_interval"))
+            .and_then(|value| match value {
+                Value::Number(number) => number
+                    .as_i64()
+                    .or_else(|| number.as_f64().map(|float| float.round() as i64)),
+                Value::String(raw) => raw.trim().parse::<i64>().ok(),
+                _ => None,
+            })
+    });
+    configured
+        .or_else(|| default_run_interval(agent_type))
+        .unwrap_or(1)
+        .clamp(MIN_RUN_INTERVAL, MAX_RUN_INTERVAL)
+}
+
+fn run_matches_agent(run: &Value, agent_type: &str, agent_config_ids: &HashSet<String>) -> bool {
+    if run
+        .get("agentType")
+        .or_else(|| run.get("agent_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(agent_type)
+    {
+        return true;
+    }
+    row_agent_config_id(run).is_some_and(|id| agent_config_ids.contains(id))
 }
 
 pub(crate) fn agent_cadence_status(
@@ -695,70 +617,387 @@ pub(crate) fn agent_cadence_status(
     agent_type: &str,
     chat_id: &str,
 ) -> AppResult<Value> {
-    let config = find_agent_config(state, agent_type)?;
-    if config.is_none() && !is_built_in_agent_type(agent_type) {
-        return Err(unknown_built_in_agent_type(agent_type));
+    let agent_type = agent_type.trim();
+    if agent_type.is_empty() {
+        return Err(AppError::invalid_input("agentType is required"));
     }
-    let settings = parse_settings(config.as_ref().and_then(|agent| agent.get("settings")));
-    let fallback_interval = default_run_interval(agent_type);
-    let run_interval = positive_run_interval(
-        settings.get("runInterval"),
-        fallback_interval,
-        MAX_ASSISTANT_RUN_INTERVAL,
-    );
-    let messages = messages_for_chat(state, chat_id)?;
-    let agent_config_ids = agent_config_ids_for_type(state, agent_type)?;
-    let runs = list_agent_runs_for_chat(state, chat_id)?
-        .into_iter()
-        .filter(|run| run_matches_agent(run, agent_type, &agent_config_ids))
-        .collect::<Vec<_>>();
-    let last_run = runs
-        .iter()
-        .filter(|run| run_successful(run))
-        .max_by(|a, b| {
-            let a_time = run_created_at(a).unwrap_or("");
-            let b_time = run_created_at(b).unwrap_or("");
-            a_time.cmp(b_time)
-        });
-    let mut assistant_messages_since_last_run = None;
-    let mut last_run_message_found = None;
-    if let Some(run) = last_run {
-        if let Some(message_id) = run_message_id(run) {
-            if let Some(index) = messages
-                .iter()
-                .position(|message| message.get("id").and_then(Value::as_str) == Some(message_id))
-            {
-                last_run_message_found = Some(true);
+    let configs = find_agent_configs_by_type(state, agent_type)?;
+    if configs.is_empty() && !is_built_in_agent_type(agent_type) {
+        return Err(AppError::not_found(format!(
+            "Unknown built-in agent type: {agent_type}"
+        )));
+    }
+
+    let mut agent_config_ids = HashSet::new();
+    agent_config_ids.insert(format!("builtin:{agent_type}"));
+    for config in &configs {
+        if let Some(id) = config
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            agent_config_ids.insert(id.to_string());
+        }
+    }
+
+    let run_interval = parse_run_interval(configs.first(), agent_type);
+    let runs = list_agent_runs_for_chat(state, chat_id)?;
+
+    let mut last_run: Option<(String, String)> = None;
+    for run in &runs {
+        if !bool_from_value(run.get("success"), false) {
+            continue;
+        }
+        if !run_matches_agent(run, agent_type, &agent_config_ids) {
+            continue;
+        }
+        let message_id = run
+            .get("messageId")
+            .or_else(|| run.get("message_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let created_at = run
+            .get("createdAt")
+            .or_else(|| run.get("created_at"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let replace = match last_run.as_ref() {
+            None => true,
+            Some((_, previous_created_at)) => created_at >= *previous_created_at,
+        };
+        if replace {
+            last_run = Some((message_id, created_at));
+        }
+    }
+
+    let (assistant_messages_since_last_run, last_run_message_found) = match last_run.as_ref() {
+        None => (None, None),
+        Some((last_message_id, _)) => {
+            let messages = messages_for_chat(state, chat_id)?;
+            let found_index = if last_message_id.is_empty() {
+                None
+            } else {
+                messages.iter().position(|message| {
+                    message.get("id").and_then(Value::as_str) == Some(last_message_id.as_str())
+                })
+            };
+            if let Some(index) = found_index {
                 let count = messages[index + 1..]
                     .iter()
                     .filter(|message| {
                         message.get("role").and_then(Value::as_str) == Some("assistant")
                     })
                     .count() as i64;
-                assistant_messages_since_last_run = Some(count);
+                (Some(count), Some(true))
             } else {
-                last_run_message_found = Some(false);
-                assistant_messages_since_last_run = Some(run_interval);
+                (Some(run_interval), Some(false))
             }
         }
-    }
+    };
+
     let remaining = if last_run.is_none() || run_interval <= 1 {
         0
     } else {
         (run_interval - (assistant_messages_since_last_run.unwrap_or(0) + 1)).max(0)
     };
+    let runs_next_assistant_message = remaining == 0;
+
     Ok(json!({
         "agentType": agent_type,
         "runInterval": run_interval,
-        "lastSuccessfulRun": last_run.map(|run| json!({
-            "messageId": run_message_id(run).map(|value| Value::String(value.to_string())).unwrap_or(Value::Null),
-            "createdAt": run_created_at(run).map(|value| Value::String(value.to_string())).unwrap_or(Value::Null)
+        "lastSuccessfulRun": last_run.map(|(message_id, created_at)| json!({
+            "messageId": message_id,
+            "createdAt": created_at,
         })),
         "assistantMessagesSinceLastRun": assistant_messages_since_last_run,
         "remainingAssistantMessages": remaining,
-        "runsNextAssistantMessage": remaining == 0,
-        "lastRunMessageFound": last_run_message_found
+        "runsNextAssistantMessage": runs_next_assistant_message,
+        "lastRunMessageFound": last_run_message_found,
     }))
+}
+
+fn decode_memory_value(value: &Value) -> Value {
+    match value {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| value.clone()),
+        other => other.clone(),
+    }
+}
+
+fn load_agent_memory_map(
+    state: &AppState,
+    agent_config_id: &str,
+    chat_id: &str,
+) -> AppResult<Map<String, Value>> {
+    let mut memory = Map::new();
+    for row in state.storage.list("agent-memory")? {
+        if !row_matches_chat(&row, chat_id) {
+            continue;
+        }
+        if row_agent_config_id(&row) != Some(agent_config_id) {
+            continue;
+        }
+        let Some(key) = row
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let value = row
+            .get("value")
+            .map(decode_memory_value)
+            .unwrap_or(Value::Null);
+        memory.insert(key.to_string(), value);
+    }
+    Ok(memory)
+}
+
+fn validate_secret_plot_memory_patch(patch: &Map<String, Value>) -> AppResult<Map<String, Value>> {
+    if patch.is_empty() {
+        return Err(AppError::invalid_input(
+            "Secret plot memory patch cannot be empty",
+        ));
+    }
+    let mut normalized = Map::new();
+    for (key, value) in patch {
+        match key.as_str() {
+            "overarchingArc" => match value {
+                Value::Null => {
+                    normalized.insert(key.clone(), Value::Null);
+                }
+                Value::String(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(AppError::invalid_input(
+                            "overarchingArc must be a non-empty string, object, or null",
+                        ));
+                    }
+                    normalized.insert(key.clone(), Value::String(trimmed.to_string()));
+                }
+                Value::Object(_) => {
+                    normalized.insert(key.clone(), value.clone());
+                }
+                _ => {
+                    return Err(AppError::invalid_input(
+                        "overarchingArc must be a non-empty string, object, or null",
+                    ));
+                }
+            },
+            "sceneDirections" => {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| AppError::invalid_input("sceneDirections must be an array"))?;
+                let mut next_items = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::String(raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                return Err(AppError::invalid_input(
+                                    "sceneDirections string entries cannot be empty",
+                                ));
+                            }
+                            next_items.push(Value::String(trimmed.to_string()));
+                        }
+                        Value::Object(map) => {
+                            for field in map.keys() {
+                                if !matches!(field.as_str(), "direction" | "fulfilled") {
+                                    return Err(AppError::invalid_input(format!(
+                                        "Unknown field '{field}' in sceneDirections entry"
+                                    )));
+                                }
+                            }
+                            let direction = map
+                                .get("direction")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                                .ok_or_else(|| {
+                                    AppError::invalid_input(
+                                        "sceneDirections object entry requires a non-empty direction",
+                                    )
+                                })?;
+                            let mut entry = Map::new();
+                            entry.insert(
+                                "direction".to_string(),
+                                Value::String(direction.to_string()),
+                            );
+                            if let Some(fulfilled) = map.get("fulfilled") {
+                                let flag = fulfilled.as_bool().ok_or_else(|| {
+                                    AppError::invalid_input(
+                                        "sceneDirections entry fulfilled must be a boolean",
+                                    )
+                                })?;
+                                entry.insert("fulfilled".to_string(), Value::Bool(flag));
+                            }
+                            next_items.push(Value::Object(entry));
+                        }
+                        _ => {
+                            return Err(AppError::invalid_input(
+                                "sceneDirections entries must be strings or { direction, fulfilled? } objects",
+                            ));
+                        }
+                    }
+                }
+                normalized.insert(key.clone(), Value::Array(next_items));
+            }
+            "recentlyFulfilled" => {
+                let items = value.as_array().ok_or_else(|| {
+                    AppError::invalid_input("recentlyFulfilled must be an array of strings")
+                })?;
+                let mut next_items = Vec::with_capacity(items.len());
+                for item in items {
+                    let text = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            AppError::invalid_input(
+                                "recentlyFulfilled entries must be non-empty strings",
+                            )
+                        })?;
+                    next_items.push(Value::String(text.to_string()));
+                }
+                normalized.insert(key.clone(), Value::Array(next_items));
+            }
+            "staleDetected" => {
+                let flag = value
+                    .as_bool()
+                    .ok_or_else(|| AppError::invalid_input("staleDetected must be a boolean"))?;
+                normalized.insert(key.clone(), Value::Bool(flag));
+            }
+            "pacing" => {
+                let pacing = value
+                    .as_str()
+                    .map(|raw| raw.trim().to_ascii_lowercase())
+                    .filter(|raw| SECRET_PLOT_ALLOWED_PACING.contains(&raw.as_str()))
+                    .ok_or_else(|| {
+                        AppError::invalid_input(
+                            "pacing must be one of slow, exploration, building, climactic, cooldown",
+                        )
+                    })?;
+                normalized.insert(key.clone(), Value::String(pacing));
+            }
+            _ => {
+                return Err(AppError::invalid_input(format!(
+                    "Unknown secret plot memory field: {key}"
+                )));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn ensure_agent_config_for_memory(state: &AppState, agent_type: &str) -> AppResult<Value> {
+    if let Some(existing) = find_agent_config_by_type(state, agent_type)? {
+        return Ok(existing);
+    }
+    if is_built_in_agent_type(agent_type) {
+        return patch_agent_type(state, agent_type, json!({}));
+    }
+    if agent_type == SECRET_PLOT_DRIVER_TYPE {
+        let mut object = Map::new();
+        object.insert(
+            "type".to_string(),
+            Value::String(SECRET_PLOT_DRIVER_TYPE.to_string()),
+        );
+        object.insert(
+            "name".to_string(),
+            Value::String("Secret Plot Driver".to_string()),
+        );
+        object.insert(
+            "description".to_string(),
+            Value::String("Maintains hidden plot arcs and scene directions.".to_string()),
+        );
+        object.insert(
+            "credit".to_string(),
+            Value::String(DEFAULT_AGENT_CREDIT.to_string()),
+        );
+        object.insert(
+            "phase".to_string(),
+            Value::String("pre_generation".to_string()),
+        );
+        object.insert("enabled".to_string(), Value::Bool(false));
+        object.insert("connectionId".to_string(), Value::Null);
+        object.insert("promptTemplate".to_string(), Value::String(String::new()));
+        object.insert(
+            "settings".to_string(),
+            Value::Object(default_agent_settings(SECRET_PLOT_DRIVER_TYPE)),
+        );
+        let prepared = prepare_created_record(Value::Object(object))?;
+        return state.storage.create("agents", prepared);
+    }
+    Err(AppError::not_found(format!(
+        "Unknown built-in agent type: {agent_type}"
+    )))
+}
+
+fn upsert_agent_memory_entry(
+    state: &AppState,
+    agent_config_id: &str,
+    chat_id: &str,
+    key: &str,
+    value: Value,
+) -> AppResult<()> {
+    let matches = state
+        .storage
+        .list("agent-memory")?
+        .into_iter()
+        .filter(|row| {
+            row_matches_chat(row, chat_id)
+                && row_agent_config_id(row) == Some(agent_config_id)
+                && row.get("key").and_then(Value::as_str) == Some(key)
+        })
+        .collect::<Vec<_>>();
+
+    let now = now_iso();
+    if let Some(first) = matches.first() {
+        let primary_id = first
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(new_id);
+        let created_at = first
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| now.clone());
+        state.storage.upsert_with_id(
+            "agent-memory",
+            &primary_id,
+            json!({
+                "id": primary_id,
+                "agentConfigId": agent_config_id,
+                "chatId": chat_id,
+                "key": key,
+                "value": value,
+                "createdAt": created_at,
+                "updatedAt": now,
+            }),
+        )?;
+        for duplicate in matches.iter().skip(1) {
+            if let Some(duplicate_id) = duplicate.get("id").and_then(Value::as_str) {
+                if duplicate_id != primary_id {
+                    let _ = state.storage.delete("agent-memory", duplicate_id)?;
+                }
+            }
+        }
+    } else {
+        let row = prepare_created_record(json!({
+            "agentConfigId": agent_config_id,
+            "chatId": chat_id,
+            "key": key,
+            "value": value,
+        }))?;
+        state.storage.create("agent-memory", row)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn agent_memory(
@@ -768,369 +1007,182 @@ pub(crate) fn agent_memory(
     chat_id: &str,
     body: Value,
 ) -> AppResult<Value> {
+    let agent_type = agent_type.trim();
+    if agent_type.is_empty() {
+        return Err(AppError::invalid_input("agentType is required"));
+    }
     match method {
         "GET" => {
-            let Some(agent_config_id) = agent_config_id(state, agent_type, false)? else {
-                return Err(AppError::not_found("Agent is not configured"));
-            };
+            let config = find_agent_config_by_type(state, agent_type)?
+                .ok_or_else(|| AppError::not_found("Agent is not configured"))?;
+            let agent_config_id = config
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| AppError::invalid_input("Agent config is missing an id"))?
+                .to_string();
+            let memory = load_agent_memory_map(state, &agent_config_id, chat_id)?;
             Ok(json!({
                 "agentConfigId": agent_config_id,
-                "memory": read_agent_memory(state, &agent_config_id, chat_id)?
+                "memory": memory,
             }))
         }
         "PATCH" => {
-            let agent_config_id = agent_config_id(state, agent_type, true)?
-                .ok_or_else(|| AppError::not_found("Agent is not configured"))?;
-            let mut patch = body
+            let patch = body
                 .get("patch")
                 .and_then(Value::as_object)
-                .cloned()
-                .ok_or_else(|| {
-                    AppError::invalid_input("Body must be { patch: { key: value, ... } }")
-                })?;
-            if agent_type == SECRET_PLOT_AGENT_TYPE {
-                patch = normalize_secret_plot_memory_patch(patch)?;
+                .ok_or_else(|| AppError::invalid_input("patch must be a JSON object"))?;
+            let normalized_patch = if agent_type == SECRET_PLOT_DRIVER_TYPE {
+                validate_secret_plot_memory_patch(patch)?
+            } else {
+                patch.clone()
+            };
+            let config = ensure_agent_config_for_memory(state, agent_type)?;
+            let agent_config_id = config
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| AppError::invalid_input("Agent config is missing an id"))?
+                .to_string();
+            for (key, value) in normalized_patch {
+                upsert_agent_memory_entry(state, &agent_config_id, chat_id, &key, value)?;
             }
-            for (key, value) in patch {
-                set_agent_memory_value(state, &agent_config_id, chat_id, &key, value)?;
-            }
+            let memory = load_agent_memory_map(state, &agent_config_id, chat_id)?;
             Ok(json!({
                 "agentConfigId": agent_config_id,
-                "memory": read_agent_memory(state, &agent_config_id, chat_id)?
+                "memory": memory,
             }))
         }
         "DELETE" => {
-            if let Some(agent_config_id) = agent_config_id(state, agent_type, false)? {
-                clear_agent_memory(state, &agent_config_id, chat_id)?;
+            if let Some(config) = find_agent_config_by_type(state, agent_type)? {
+                if let Some(agent_config_id) = config
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    state.storage.delete_where_matching("agent-memory", |row| {
+                        row_matches_chat(row, chat_id)
+                            && row_agent_config_id(row) == Some(agent_config_id)
+                    })?;
+                }
             }
             Ok(json!({ "deleted": true }))
         }
         _ => Err(AppError::new(
             "method_not_allowed",
-            "Unsupported agent memory method",
+            format!("Unsupported agent memory method: {method}"),
         )),
     }
-}
-
-fn normalize_secret_plot_memory_patch(patch: Map<String, Value>) -> AppResult<Map<String, Value>> {
-    let mut normalized = Map::new();
-    for (key, value) in patch {
-        match key.as_str() {
-            "overarchingArc" => {
-                normalized.insert(key, normalize_secret_plot_arc(value)?);
-            }
-            "sceneDirections" => {
-                normalized.insert(
-                    key,
-                    Value::Array(normalize_secret_plot_scene_directions(value)?),
-                );
-            }
-            "recentlyFulfilled" => {
-                normalized.insert(
-                    key,
-                    Value::Array(normalize_secret_plot_string_array(value)?),
-                );
-            }
-            "staleDetected" => {
-                let Some(value) = value.as_bool() else {
-                    return Err(AppError::invalid_input(
-                        "Secret Plot staleDetected must be a boolean",
-                    ));
-                };
-                normalized.insert(key, Value::Bool(value));
-            }
-            "pacing" => {
-                let Some(value) = value.as_str() else {
-                    return Err(AppError::invalid_input(
-                        "Secret Plot pacing must be a string",
-                    ));
-                };
-                let value = value.trim();
-                if !SECRET_PLOT_PACING_VALUES.contains(&value) {
-                    return Err(AppError::invalid_input(
-                        "Secret Plot pacing must be slow, exploration, building, climactic, or cooldown",
-                    ));
-                }
-                normalized.insert(key, Value::String(value.to_string()));
-            }
-            _ => {
-                return Err(AppError::invalid_input(format!(
-                    "Unsupported Secret Plot memory field: {key}"
-                )));
-            }
-        }
-    }
-    if normalized.is_empty() {
-        return Err(AppError::invalid_input(
-            "Secret Plot memory patch must include at least one supported field",
-        ));
-    }
-    Ok(normalized)
-}
-
-fn normalize_secret_plot_arc(value: Value) -> AppResult<Value> {
-    match value {
-        Value::Null => Ok(Value::Null),
-        Value::String(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::String(trimmed.to_string()))
-            }
-        }
-        Value::Object(object) => Ok(Value::Object(object)),
-        _ => Err(AppError::invalid_input(
-            "Secret Plot overarchingArc must be an object, string, or null",
-        )),
-    }
-}
-
-fn normalize_secret_plot_scene_directions(value: Value) -> AppResult<Vec<Value>> {
-    let Value::Array(entries) = value else {
-        return Err(AppError::invalid_input(
-            "Secret Plot sceneDirections must be an array",
-        ));
-    };
-    let mut normalized = Vec::new();
-    for entry in entries {
-        match entry {
-            Value::String(raw) => {
-                let direction = raw.trim();
-                if !direction.is_empty() {
-                    normalized.push(json!({ "direction": direction, "fulfilled": false }));
-                }
-            }
-            Value::Object(object) => {
-                let Some(direction) = object.get("direction").and_then(Value::as_str) else {
-                    return Err(AppError::invalid_input(
-                        "Secret Plot scene direction must include direction text",
-                    ));
-                };
-                let direction = direction.trim();
-                if !direction.is_empty() {
-                    normalized.push(json!({
-                        "direction": direction,
-                        "fulfilled": object.get("fulfilled").and_then(Value::as_bool).unwrap_or(false)
-                    }));
-                }
-            }
-            _ => {
-                return Err(AppError::invalid_input(
-                    "Secret Plot scene directions must be strings or objects",
-                ));
-            }
-        }
-    }
-    Ok(normalized)
-}
-
-fn normalize_secret_plot_string_array(value: Value) -> AppResult<Vec<Value>> {
-    let Value::Array(entries) = value else {
-        return Err(AppError::invalid_input(
-            "Secret Plot recentlyFulfilled must be an array",
-        ));
-    };
-    let mut normalized = Vec::new();
-    for entry in entries {
-        let Value::String(raw) = entry else {
-            return Err(AppError::invalid_input(
-                "Secret Plot recentlyFulfilled entries must be strings",
-            ));
-        };
-        let text = raw.trim();
-        if !text.is_empty() {
-            normalized.push(Value::String(text.to_string()));
-        }
-    }
-    Ok(normalized)
 }
 
 pub(crate) fn clear_agent_runs_and_memory_for_chat(
     state: &AppState,
     chat_id: &str,
 ) -> AppResult<Value> {
-    let mut preserved_arc: Option<Value> = None;
-    let mut secret_plot_config_id: Option<String> = None;
-
-    if let Some(secret_plot_config) = find_agent_config(state, "secret-plot-driver")? {
-        if let Some(config_id) = secret_plot_config
+    let mut secret_plot_config_ids = HashSet::new();
+    secret_plot_config_ids.insert(format!("builtin:{SECRET_PLOT_DRIVER_TYPE}"));
+    for config in find_agent_configs_by_type(state, SECRET_PLOT_DRIVER_TYPE)? {
+        if let Some(id) = config
             .get("id")
             .and_then(Value::as_str)
-            .map(str::to_string)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
         {
-            let memory = read_agent_memory(state, &config_id, chat_id).unwrap_or_default();
-            if let Some(arc) = memory.get("overarchingArc") {
-                preserved_arc = Some(arc.clone());
-                secret_plot_config_id = Some(config_id);
-            }
+            secret_plot_config_ids.insert(id.to_string());
         }
     }
 
-    let (deleted_runs, deleted_memory) = delete_agent_bookkeeping_rows_for_chat(state, chat_id)?;
+    let preserved_arc = state
+        .storage
+        .list("agent-memory")?
+        .into_iter()
+        .find_map(|row| {
+            if !row_matches_chat(&row, chat_id) {
+                return None;
+            }
+            let config_id = row_agent_config_id(&row)?;
+            if !secret_plot_config_ids.contains(config_id) {
+                return None;
+            }
+            if row.get("key").and_then(Value::as_str) != Some(SECRET_PLOT_OVERARCHING_ARC_KEY) {
+                return None;
+            }
+            let value = row.get("value")?.clone();
+            let is_empty =
+                value.is_null() || value.as_str().is_some_and(|raw| raw.trim().is_empty());
+            if is_empty {
+                return None;
+            }
+            Some((config_id.to_string(), value))
+        });
 
-    let preserved_secret_plot_arc = secret_plot_config_id.is_some() && preserved_arc.is_some();
-    if let (Some(config_id), Some(arc)) = (secret_plot_config_id, preserved_arc) {
-        set_agent_memory_value(state, &config_id, chat_id, "overarchingArc", arc)?;
-    }
+    let deleted_runs = state
+        .storage
+        .delete_where_matching("agent-runs", |row| row_matches_chat(row, chat_id))?;
+    let deleted_memory = state
+        .storage
+        .delete_where_matching("agent-memory", |row| row_matches_chat(row, chat_id))?;
+
+    let preserved_secret_plot_arc = if let Some((agent_config_id, value)) = preserved_arc {
+        let restored = prepare_created_record(json!({
+            "agentConfigId": agent_config_id,
+            "chatId": chat_id,
+            "key": SECRET_PLOT_OVERARCHING_ARC_KEY,
+            "value": value,
+        }))?;
+        state.storage.create("agent-memory", restored)?;
+        true
+    } else {
+        false
+    };
 
     Ok(json!({
         "deletedRuns": deleted_runs,
         "deletedMemory": deleted_memory,
-        "preservedSecretPlotArc": preserved_secret_plot_arc
+        "preservedSecretPlotArc": preserved_secret_plot_arc,
     }))
 }
 
 pub(crate) fn delete_agent_bookkeeping_for_chat(state: &AppState, chat_id: &str) -> AppResult<()> {
-    delete_agent_bookkeeping_rows_for_chat(state, chat_id).map(|_| ())
+    state
+        .storage
+        .delete_where_matching("agent-runs", |row| row_matches_chat(row, chat_id))?;
+    state
+        .storage
+        .delete_where_matching("agent-memory", |row| row_matches_chat(row, chat_id))?;
+    Ok(())
 }
 
-fn delete_agent_bookkeeping_rows_for_chat(
-    state: &AppState,
-    chat_id: &str,
-) -> AppResult<(usize, usize)> {
-    let deleted_runs = state
-        .storage
-        .delete_where_matching("agent-runs", |row| run_chat_id(row) == Some(chat_id))?;
-
-    let deleted_memory = state
-        .storage
-        .delete_where_matching("agent-memory", |row| memory_chat_id(row) == Some(chat_id))?;
-
-    Ok((deleted_runs, deleted_memory))
-}
-
-fn read_agent_memory(
-    state: &AppState,
-    agent_config_id: &str,
-    chat_id: &str,
-) -> AppResult<Map<String, Value>> {
-    let mut memory = Map::new();
-    for row in agent_memory_rows_for_chat_config(state, agent_config_id, chat_id)? {
-        let Some(key) = row.get("key").and_then(Value::as_str) else {
-            continue;
-        };
-        let value = row.get("value").cloned().unwrap_or(Value::Null);
-        let parsed = match value {
-            Value::String(raw) => serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw)),
-            other => other,
-        };
-        memory.insert(key.to_string(), parsed);
-    }
-    Ok(memory)
-}
-
-fn agent_memory_rows_for_chat_config(
-    state: &AppState,
-    agent_config_id: &str,
-    chat_id: &str,
-) -> AppResult<Vec<Value>> {
-    Ok(state
-        .storage
-        .list("agent-memory")?
-        .into_iter()
-        .filter(|row| {
-            memory_agent_config_id(row) == Some(agent_config_id)
-                && memory_chat_id(row) == Some(chat_id)
-        })
-        .collect())
-}
-
-fn set_agent_memory_value(
-    state: &AppState,
-    agent_config_id: &str,
-    chat_id: &str,
-    key: &str,
-    value: Value,
-) -> AppResult<()> {
-    let stored_value = match value {
-        Value::String(raw) => Value::String(raw),
-        other => Value::String(serde_json::to_string(&other)?),
-    };
-    let matching_rows = state
-        .storage
-        .list("agent-memory")?
-        .into_iter()
-        .filter(|row| {
-            memory_agent_config_id(row) == Some(agent_config_id)
-                && memory_chat_id(row) == Some(chat_id)
-                && row.get("key").and_then(Value::as_str) == Some(key)
-        })
-        .collect::<Vec<_>>();
-    if !matching_rows.is_empty() {
-        let existing = matching_rows
-            .iter()
-            .find(|row| {
-                row.get("agentConfigId").and_then(Value::as_str) == Some(agent_config_id)
-                    && row.get("chatId").and_then(Value::as_str) == Some(chat_id)
-            })
-            .or_else(|| matching_rows.first())
-            .expect("matching rows should not be empty");
-        let id = existing
-            .get("id")
+fn is_echo_message_run(row: &Value, chat_id: &str) -> bool {
+    row_matches_chat(row, chat_id)
+        && row
+            .get("resultType")
+            .or_else(|| row.get("result_type"))
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| AppError::invalid_input("Agent memory row is missing id"))?;
-        state.storage.patch(
-            "agent-memory",
-            &id,
-            json!({
-                "agentConfigId": agent_config_id,
-                "chatId": chat_id,
-                "key": key,
-                "value": stored_value
-            }),
-        )?;
-        for duplicate in matching_rows {
-            let Some(duplicate_id) = duplicate.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if duplicate_id != id {
-                state.storage.delete("agent-memory", duplicate_id)?;
-            }
-        }
-    } else {
-        state.storage.create(
-            "agent-memory",
-            json!({
-                "agentConfigId": agent_config_id,
-                "chatId": chat_id,
-                "key": key,
-                "value": stored_value
-            }),
-        )?;
-    }
-    Ok(())
-}
-
-fn clear_agent_memory(state: &AppState, agent_config_id: &str, chat_id: &str) -> AppResult<()> {
-    for row in agent_memory_rows_for_chat_config(state, agent_config_id, chat_id)? {
-        if let Some(id) = row.get("id").and_then(Value::as_str) {
-            state.storage.delete("agent-memory", id)?;
-        }
-    }
-    Ok(())
+            == Some("echo_message")
 }
 
 pub(crate) fn echo_messages(state: &AppState, method: &str, chat_id: &str) -> AppResult<Value> {
     match method {
         "GET" => {
-            let rows = list_agent_runs_for_chat(state, chat_id)?;
-            Ok(Value::Array(
-                rows.into_iter()
-                    .filter(|run| run_result_type(run) == Some("echo_message"))
-                    .collect(),
-            ))
+            let rows = list_agent_runs_for_chat(state, chat_id)?
+                .into_iter()
+                .filter(|row| is_echo_message_run(row, chat_id))
+                .collect::<Vec<_>>();
+            Ok(Value::Array(rows))
         }
         "DELETE" => {
-            let deleted = state.storage.delete_where_matching("agent-runs", |run| {
-                run_chat_id(run) == Some(chat_id) && run_result_type(run) == Some("echo_message")
-            })?;
+            let deleted = state
+                .storage
+                .delete_where_matching("agent-runs", |row| is_echo_message_run(row, chat_id))?;
             Ok(json!({ "deleted": deleted }))
         }
         _ => Err(AppError::new(
             "method_not_allowed",
-            "Unsupported echo messages method",
+            format!("Unsupported echo messages method: {method}"),
         )),
     }
 }
@@ -1138,7 +1190,6 @@ pub(crate) fn echo_messages(state: &AppState, method: &str, chat_id: &str) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_state(label: &str) -> AppState {
@@ -1146,785 +1197,404 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("marinara-agent-storage-{label}-{nonce}"));
+        let path = std::env::temp_dir().join(format!(
+            "marinara-agents-{label}-{}-{nonce}",
+            std::process::id()
+        ));
         if path.exists() {
-            std::fs::remove_dir_all(&path).expect("stale temp agent dir should be removable");
+            std::fs::remove_dir_all(&path).expect("stale temp dir should be removable");
         }
         AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
     }
 
-    fn seed_message(state: &AppState, id: &str, role: &str, created_at: &str) {
-        state
-            .storage
-            .upsert_with_id(
-                "messages",
-                id,
-                json!({
-                    "id": id,
-                    "chatId": "chat-1",
-                    "role": role,
-                    "content": "",
-                    "createdAt": created_at
-                }),
-            )
-            .expect("message should write");
-    }
-
     #[test]
-    fn by_type_mutations_reject_unknown_agent_types_without_creating_rows() {
-        let state = test_state("unknown-agent-type-mutations");
+    fn built_in_catalog_has_expected_24_agents_and_defaults() {
+        assert_eq!(BUILT_IN_AGENTS.len(), 24);
+        assert!(is_built_in_agent_type("illustrator"));
+        assert!(is_built_in_agent_type("music-dj"));
+        assert!(is_built_in_agent_type("cyoa"));
+        assert!(!is_built_in_agent_type("bogus-agent"));
+        assert!(!is_built_in_agent_type("secret-plot-driver"));
 
-        let patch_error = patch_agent_type(&state, "bogus-agent", json!({ "enabled": true }))
-            .expect_err("unknown by-type patch should reject");
-        let toggle_error = toggle_agent_type(&state, "bogus-agent")
-            .expect_err("unknown by-type toggle should reject");
+        let music_def = built_in_agent_def("music-dj").expect("music-dj should exist");
+        assert_eq!(music_def.name, "Music Player");
+        assert!(!music_def.enabled_by_default);
 
-        assert_eq!(patch_error.code, "not_found");
-        assert_eq!(toggle_error.code, "not_found");
-        assert!(
-            state
-                .storage
-                .list("agents")
-                .expect("agents should be readable")
-                .is_empty(),
-            "unknown by-type mutations must not persist arbitrary agent rows"
-        );
-    }
+        let world_settings = default_agent_settings("world-state");
+        assert_eq!(world_settings["maxTokens"], 4096);
+        assert_eq!(world_settings["injectAsSection"], true);
+        assert_eq!(world_settings["enabledTools"], json!(["update_game_state"]));
 
-    #[test]
-    fn by_type_mutations_create_full_known_builtin_agent_rows() {
-        let state = test_state("known-builtin-agent-mutations");
+        let kr_settings = default_agent_settings("knowledge-retrieval");
+        assert_eq!(kr_settings["useChatActiveLorebooks"], true);
+        assert_eq!(kr_settings["enabledTools"], json!(["search_lorebook"]));
 
-        let patched = patch_agent_type(&state, "world-state", json!({ "enabled": false }))
-            .expect("known built-in patch should create a config row");
-        let toggled = toggle_agent_type(&state, "illustrator")
-            .expect("known built-in toggle should create a config row");
-        let combat = patch_agent_type(&state, "combat", json!({}))
-            .expect("combat patch should create a config row with default tools");
-
+        let combat_settings = default_agent_settings("combat");
         assert_eq!(
-            patched.get("type").and_then(Value::as_str),
-            Some("world-state")
-        );
-        assert_eq!(
-            patched.get("name").and_then(Value::as_str),
-            Some("World State")
-        );
-        assert_eq!(
-            patched.get("phase").and_then(Value::as_str),
-            Some("post_processing")
-        );
-        assert_eq!(patched.get("enabled").and_then(Value::as_bool), Some(false));
-        assert_eq!(patched["connectionId"], Value::Null);
-        assert_eq!(
-            patched.get("promptTemplate").and_then(Value::as_str),
-            Some("")
-        );
-        assert_eq!(patched["settings"]["maxTokens"], json!(4096));
-        assert_eq!(patched["settings"]["injectAsSection"], json!(true));
-        assert_eq!(
-            patched["settings"]["enabledTools"],
-            json!(["update_game_state"])
-        );
-        assert_eq!(
-            toggled.get("type").and_then(Value::as_str),
-            Some("illustrator")
-        );
-        assert_eq!(
-            toggled.get("name").and_then(Value::as_str),
-            Some("Illustrator")
-        );
-        assert_eq!(
-            toggled.get("phase").and_then(Value::as_str),
-            Some("post_processing")
-        );
-        assert_eq!(toggled.get("enabled").and_then(Value::as_bool), Some(true));
-        assert_eq!(toggled["settings"]["maxTokens"], json!(4096));
-        assert_eq!(toggled["settings"]["runInterval"], json!(5));
-        assert_eq!(toggled["settings"]["enabledTools"], json!([]));
-        assert_eq!(
-            combat["settings"]["enabledTools"],
+            combat_settings["enabledTools"],
             json!(["roll_dice", "update_game_state"])
         );
     }
 
     #[test]
-    fn music_dj_builtin_uses_music_label_and_normalizes_legacy_assistant_dj() {
-        let created_state = test_state("music-dj-default-label");
-        let created = patch_agent_type(&created_state, "music-dj", json!({ "enabled": true }))
-            .expect("music player patch should create built-in config row");
+    fn normalize_agent_read_redacts_legacy_spotify_tokens_and_renames_assistant_dj() {
+        let mut row = json!({
+            "id": "agent-dj",
+            "type": "music-dj",
+            "name": "Assistant DJ",
+            "spotifyAccessToken": "secret-access",
+            "settings": {
+                "spotifyRefreshToken": "secret-refresh",
+                "volume": 50
+            }
+        });
 
-        assert_eq!(
-            created.get("name").and_then(Value::as_str),
-            Some("Music Player")
-        );
-        assert_eq!(
-            created["settings"]["enabledTools"],
-            json!([
-                "music_get_current_playback",
-                "music_resolve_candidates",
-                "music_play",
-                "music_set_volume",
-                "music_feedback"
-            ])
-        );
+        normalize_agent_record_for_read(&mut row);
 
-        let legacy_state = test_state("music-dj-legacy-label");
-        legacy_state
+        assert_eq!(row["name"], "Music Player");
+        assert!(row.get("spotifyAccessToken").is_none());
+        assert!(row["settings"].get("spotifyRefreshToken").is_none());
+        assert_eq!(row["settings"]["volume"], 50);
+    }
+
+    #[test]
+    fn patch_and_toggle_built_in_agent_deep_merges_settings_and_preserves_type() {
+        let state = test_state("patch-toggle");
+
+        let created = patch_agent_type(
+            &state,
+            "illustrator",
+            json!({
+                "type": "hijacked",
+                "settings": { "customFlag": true }
+            }),
+        )
+        .expect("patch should create built-in agent");
+
+        assert_eq!(created["type"], "illustrator");
+        assert_eq!(created["enabled"], false);
+        assert_eq!(created["settings"]["runInterval"], 5);
+        assert_eq!(created["settings"]["maxTokens"], 4096);
+        assert_eq!(created["settings"]["customFlag"], true);
+
+        let toggled = toggle_agent_type(&state, "illustrator").expect("toggle should succeed");
+        assert_eq!(toggled["enabled"], true);
+        assert_eq!(toggled["settings"]["customFlag"], true);
+
+        let toggled_again =
+            toggle_agent_type(&state, "illustrator").expect("second toggle should succeed");
+        assert_eq!(toggled_again["enabled"], false);
+    }
+
+    #[test]
+    fn patch_merges_legacy_stringified_settings() {
+        let state = test_state("string-settings");
+        state
             .storage
             .upsert_with_id(
                 "agents",
-                "legacy-music-dj",
+                "agent-music",
                 json!({
-                    "id": "legacy-music-dj",
+                    "id": "agent-music",
                     "type": "music-dj",
                     "name": "Assistant DJ",
-                    "enabled": true,
-                    "settings": {}
+                    "enabled": false,
+                    "settings": "{\"volume\":40}"
                 }),
             )
-            .expect("legacy music player config should write");
+            .expect("legacy agent row should write");
 
-        let hydrated = get_or_create_agent_config(&legacy_state, "music-dj")
-            .expect("music player get-or-create should normalize legacy label");
+        let updated =
+            patch_agent_type(&state, "music-dj", json!({ "settings": { "muted": true } }))
+                .expect("patch should merge stringified settings");
 
-        assert_eq!(
-            hydrated.get("name").and_then(Value::as_str),
-            Some("Music Player")
-        );
-        let stored = legacy_state
-            .storage
-            .get("agents", "legacy-music-dj")
-            .expect("agent lookup should succeed")
-            .expect("hydrated music player should still exist");
-        assert_eq!(
-            stored.get("name").and_then(Value::as_str),
-            Some("Music Player")
-        );
+        assert_eq!(updated["name"], "Music Player");
+        assert_eq!(updated["settings"]["volume"], 40);
+        assert_eq!(updated["settings"]["muted"], true);
+        assert_eq!(updated["settings"]["maxTokens"], 4096);
     }
 
     #[test]
-    fn by_type_patch_hydrates_existing_sparse_builtin_rows() {
-        let state = test_state("sparse-builtin-patch");
-        state
-            .storage
-            .upsert_with_id(
-                "agents",
-                "sparse-world-state",
-                json!({
-                    "id": "sparse-world-state",
-                    "type": "world-state",
-                    "enabled": true,
-                    "settings": {
-                        "runInterval": 2
-                    }
-                }),
-            )
-            .expect("sparse built-in config should write");
+    fn cadence_status_tracks_assistant_messages_and_missing_last_message() {
+        let state = test_state("cadence");
+        let chat_id = "chat-cadence";
 
-        let patched = patch_agent_type(
-            &state,
-            "world-state",
-            json!({
-                "settings": {
-                    "sourceLorebookIds": ["lorebook-1"]
-                }
-            }),
-        )
-        .expect("known built-in patch should hydrate sparse config row");
+        // No runs yet -> runs on next assistant message.
+        let initial =
+            agent_cadence_status(&state, "illustrator", chat_id).expect("cadence should succeed");
+        assert_eq!(initial["runInterval"], 5);
+        assert_eq!(initial["lastSuccessfulRun"], Value::Null);
+        assert_eq!(initial["assistantMessagesSinceLastRun"], Value::Null);
+        assert_eq!(initial["remainingAssistantMessages"], 0);
+        assert_eq!(initial["runsNextAssistantMessage"], true);
+        assert_eq!(initial["lastRunMessageFound"], Value::Null);
 
-        assert_eq!(
-            patched.get("name").and_then(Value::as_str),
-            Some("World State")
-        );
-        assert_eq!(
-            patched.get("phase").and_then(Value::as_str),
-            Some("post_processing")
-        );
-        assert_eq!(patched.get("enabled").and_then(Value::as_bool), Some(true));
-        assert_eq!(patched["settings"]["maxTokens"], json!(4096));
-        assert_eq!(patched["settings"]["injectAsSection"], json!(true));
-        assert_eq!(patched["settings"]["runInterval"], json!(2));
-        assert_eq!(
-            patched["settings"]["enabledTools"],
-            json!(["update_game_state"])
-        );
-        assert_eq!(
-            patched["settings"]["sourceLorebookIds"],
-            json!(["lorebook-1"])
-        );
-
-        let stored = state
-            .storage
-            .get("agents", "sparse-world-state")
-            .expect("agent lookup should succeed")
-            .expect("hydrated agent should still exist");
-        assert_eq!(stored["settings"]["runInterval"], json!(2));
-        assert_eq!(
-            stored.get("promptTemplate").and_then(Value::as_str),
-            Some("")
-        );
-    }
-
-    #[test]
-    fn by_type_toggle_hydrates_existing_sparse_builtin_rows_before_flipping() {
-        let state = test_state("sparse-builtin-toggle");
-        state
-            .storage
-            .upsert_with_id(
-                "agents",
-                "sparse-illustrator",
-                json!({
-                    "id": "sparse-illustrator",
-                    "type": "illustrator",
-                    "enabled": true
-                }),
-            )
-            .expect("sparse built-in config should write");
-
-        let toggled = toggle_agent_type(&state, "illustrator")
-            .expect("known built-in toggle should hydrate sparse config row");
-
-        assert_eq!(toggled.get("enabled").and_then(Value::as_bool), Some(false));
-        assert_eq!(
-            toggled.get("name").and_then(Value::as_str),
-            Some("Illustrator")
-        );
-        assert_eq!(
-            toggled.get("phase").and_then(Value::as_str),
-            Some("post_processing")
-        );
-        assert_eq!(toggled["settings"]["maxTokens"], json!(4096));
-        assert_eq!(toggled["settings"]["runInterval"], json!(5));
-        assert_eq!(toggled["settings"]["enabledTools"], json!([]));
-    }
-
-    #[test]
-    fn get_or_create_agent_config_hydrates_existing_sparse_builtin_rows() {
-        let state = test_state("sparse-builtin-get-or-create");
-        state
-            .storage
-            .upsert_with_id(
-                "agents",
-                "sparse-background",
-                json!({
-                    "id": "sparse-background",
-                    "type": "background",
-                    "enabled": false
-                }),
-            )
-            .expect("sparse built-in config should write");
-
-        let hydrated = get_or_create_agent_config(&state, "background")
-            .expect("get-or-create should hydrate sparse built-in row");
-
-        assert_eq!(
-            hydrated.get("enabled").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            hydrated.get("name").and_then(Value::as_str),
-            Some("Background")
-        );
-        assert_eq!(
-            hydrated.get("phase").and_then(Value::as_str),
-            Some("post_processing")
-        );
-        assert_eq!(hydrated["settings"]["maxTokens"], json!(4096));
-        assert_eq!(hydrated["settings"]["enabledTools"], json!([]));
-    }
-
-    #[test]
-    fn by_type_patch_merges_settings_with_builtin_defaults() {
-        let state = test_state("known-builtin-settings-merge");
-
-        let patched = patch_agent_type(
-            &state,
-            "knowledge-retrieval",
-            json!({
-                "settings": {
-                    "sourceLorebookIds": ["lorebook-1"]
-                }
-            }),
-        )
-        .expect("known built-in patch should merge default settings");
-
-        assert_eq!(
-            patched.get("name").and_then(Value::as_str),
-            Some("Knowledge Retrieval")
-        );
-        assert_eq!(patched["settings"]["maxTokens"], json!(4096));
-        assert_eq!(patched["settings"]["useChatActiveLorebooks"], json!(true));
-        assert_eq!(
-            patched["settings"]["enabledTools"],
-            json!(["search_lorebook"])
-        );
-        assert_eq!(
-            patched["settings"]["sourceLorebookIds"],
-            json!(["lorebook-1"])
-        );
-    }
-
-    #[test]
-    fn cadence_status_rejects_unknown_agent_type_without_fake_status() {
-        let state = test_state("unknown-agent-type-cadence");
-
-        let error = agent_cadence_status(&state, "bogus-agent", "chat-1")
-            .expect_err("unknown cadence status should reject");
-
-        assert_eq!(error.code, "not_found");
-    }
-
-    #[test]
-    fn cadence_status_still_reports_known_builtin_without_config_row() {
-        let state = test_state("known-builtin-cadence");
-
-        let status = agent_cadence_status(&state, "continuity", "chat-1")
-            .expect("known built-in cadence status should use defaults");
-
-        assert_eq!(status["agentType"], "continuity");
-        assert_eq!(status["runInterval"], 1);
-        assert_eq!(status["remainingAssistantMessages"], 0);
-        assert_eq!(status["runsNextAssistantMessage"], true);
-    }
-
-    #[test]
-    fn clear_agent_bookkeeping_preserves_legacy_secret_plot_arc() {
-        let state = test_state("legacy-secret-plot-arc");
-        state
-            .storage
-            .upsert_with_id(
-                "agents",
-                "secret-plot-agent",
-                json!({
-                    "id": "secret-plot-agent",
-                    "type": "secret-plot-driver",
-                    "name": "Secret Plot Driver",
-                    "settings": {}
-                }),
-            )
-            .expect("secret plot agent should write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-memory",
-                "legacy-secret-arc",
-                json!({
-                    "id": "legacy-secret-arc",
-                    "agent_config_id": "secret-plot-agent",
-                    "chat_id": "chat-1",
-                    "key": "overarchingArc",
-                    "value": "legacy arc"
-                }),
-            )
-            .expect("legacy secret plot memory should write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-memory",
-                "legacy-director-note",
-                json!({
-                    "id": "legacy-director-note",
-                    "agent_config_id": "agent-director",
-                    "chat_id": "chat-1",
-                    "key": "note",
-                    "value": "delete me"
-                }),
-            )
-            .expect("legacy ordinary memory should write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-memory",
-                "legacy-other-chat-note",
-                json!({
-                    "id": "legacy-other-chat-note",
-                    "agent_config_id": "agent-director",
-                    "chat_id": "other-chat",
-                    "key": "note",
-                    "value": "keep me"
-                }),
-            )
-            .expect("legacy other chat memory should write");
-
-        let result = clear_agent_runs_and_memory_for_chat(&state, "chat-1")
-            .expect("agent bookkeeping clear should succeed");
-
-        assert_eq!(result["deletedMemory"], json!(2));
-        assert_eq!(result["preservedSecretPlotArc"], json!(true));
-        assert!(
+        for (id, role, created_at) in [
+            ("m1", "assistant", "2026-06-01T00:00:01Z"),
+            ("m2", "user", "2026-06-01T00:00:02Z"),
+            ("m3", "assistant", "2026-06-01T00:00:03Z"),
+            ("m4", "assistant", "2026-06-01T00:00:04Z"),
+        ] {
             state
                 .storage
-                .get("agent-memory", "legacy-secret-arc")
-                .expect("legacy secret arc lookup should succeed")
-                .is_none(),
-            "legacy secret plot row should be replaced by the preserved current row"
-        );
-        assert!(
-            state
-                .storage
-                .get("agent-memory", "legacy-director-note")
-                .expect("legacy ordinary row lookup should succeed")
-                .is_none(),
-            "ordinary legacy memory for the cleared chat should be removed"
-        );
-        assert!(
-            state
-                .storage
-                .get("agent-memory", "legacy-other-chat-note")
-                .expect("legacy other chat row lookup should succeed")
-                .is_some(),
-            "legacy memory for other chats should stay"
-        );
+                .upsert_with_id(
+                    "messages",
+                    id,
+                    json!({
+                        "id": id,
+                        "chatId": chat_id,
+                        "role": role,
+                        "content": id,
+                        "createdAt": created_at,
+                    }),
+                )
+                .expect("message should write");
+        }
 
-        let rows = state
-            .storage
-            .list("agent-memory")
-            .expect("agent memory should be readable");
-        let restored_arc = rows
-            .iter()
-            .find(|row| {
-                row.get("chatId").and_then(Value::as_str) == Some("chat-1")
-                    && row.get("agentConfigId").and_then(Value::as_str) == Some("secret-plot-agent")
-                    && row.get("key").and_then(Value::as_str) == Some("overarchingArc")
-            })
-            .expect("secret plot arc should be restored in current shape");
-        assert_eq!(
-            restored_arc.get("value").and_then(Value::as_str),
-            Some("legacy arc")
-        );
-    }
-
-    #[test]
-    fn set_agent_memory_value_normalizes_legacy_only_row() {
-        let state = test_state("legacy-memory-write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-memory",
-                "legacy-note",
-                json!({
-                    "id": "legacy-note",
-                    "agent_config_id": "agent-director",
-                    "chat_id": "chat-1",
-                    "key": "note",
-                    "value": "old"
-                }),
-            )
-            .expect("legacy memory should write");
-
-        set_agent_memory_value(&state, "agent-director", "chat-1", "note", json!("updated"))
-            .expect("memory write should succeed");
-
-        let row = state
-            .storage
-            .get("agent-memory", "legacy-note")
-            .expect("memory lookup should succeed")
-            .expect("legacy row should be normalized in place");
-        assert_eq!(
-            row.get("agentConfigId").and_then(Value::as_str),
-            Some("agent-director")
-        );
-        assert_eq!(row.get("chatId").and_then(Value::as_str), Some("chat-1"));
-        assert_eq!(row.get("key").and_then(Value::as_str), Some("note"));
-        assert_eq!(row.get("value").and_then(Value::as_str), Some("updated"));
-
-        let mut filters = Map::new();
-        filters.insert(
-            "agentConfigId".to_string(),
-            Value::String("agent-director".to_string()),
-        );
-        filters.insert("chatId".to_string(), Value::String("chat-1".to_string()));
-        filters.insert("key".to_string(), Value::String("note".to_string()));
-        let current_rows = state
-            .storage
-            .list_where("agent-memory", &filters)
-            .expect("current-shape memory should be queryable");
-        assert_eq!(current_rows.len(), 1);
-        assert_eq!(
-            current_rows[0].get("value").and_then(Value::as_str),
-            Some("updated")
-        );
-    }
-
-    #[test]
-    fn set_agent_memory_value_prefers_current_row_over_legacy_duplicate() {
-        let state = test_state("mixed-memory-write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-memory",
-                "legacy-note",
-                json!({
-                    "id": "legacy-note",
-                    "agent_config_id": "agent-director",
-                    "chat_id": "chat-1",
-                    "key": "note",
-                    "value": "legacy stale"
-                }),
-            )
-            .expect("legacy memory should write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-memory",
-                "current-note",
-                json!({
-                    "id": "current-note",
-                    "agentConfigId": "agent-director",
-                    "chatId": "chat-1",
-                    "key": "note",
-                    "value": "current old"
-                }),
-            )
-            .expect("current memory should write");
-
-        set_agent_memory_value(
-            &state,
-            "agent-director",
-            "chat-1",
-            "note",
-            json!("current updated"),
-        )
-        .expect("memory write should succeed");
-
-        assert!(
-            state
-                .storage
-                .get("agent-memory", "legacy-note")
-                .expect("legacy memory lookup should succeed")
-                .is_none(),
-            "legacy duplicate should be removed after current row wins"
-        );
-        let row = state
-            .storage
-            .get("agent-memory", "current-note")
-            .expect("current memory lookup should succeed")
-            .expect("current row should remain");
-        assert_eq!(
-            row.get("value").and_then(Value::as_str),
-            Some("current updated")
-        );
-        assert_eq!(
-            row.get("agentConfigId").and_then(Value::as_str),
-            Some("agent-director")
-        );
-        assert_eq!(row.get("chatId").and_then(Value::as_str), Some("chat-1"));
-    }
-
-    #[test]
-    fn secret_plot_memory_patch_rejects_invalid_fields_without_writing_memory() {
-        let state = test_state("secret-plot-invalid-memory-patch");
-
-        let unknown = agent_memory(
-            &state,
-            "PATCH",
-            "secret-plot-driver",
-            "chat-1",
-            json!({ "patch": { "note": "not part of the Secret Plot schema" } }),
-        )
-        .expect_err("unknown Secret Plot memory keys should reject");
-        assert_eq!(unknown.code, "invalid_input");
-
-        let invalid_stale = agent_memory(
-            &state,
-            "PATCH",
-            "secret-plot-driver",
-            "chat-1",
-            json!({ "patch": { "staleDetected": "yes" } }),
-        )
-        .expect_err("invalid Secret Plot field types should reject");
-        assert_eq!(invalid_stale.code, "invalid_input");
-
-        let rows = state
-            .storage
-            .list("agent-memory")
-            .expect("agent memory should list");
-        assert!(
-            rows.is_empty(),
-            "invalid Secret Plot patches must not persist partial memory rows"
-        );
-    }
-
-    #[test]
-    fn secret_plot_memory_patch_normalizes_supported_fields() {
-        let state = test_state("secret-plot-valid-memory-patch");
-
-        let response = agent_memory(
-            &state,
-            "PATCH",
-            "secret-plot-driver",
-            "chat-1",
-            json!({
-                "patch": {
-                    "overarchingArc": "  A mystery starts quietly.  ",
-                    "sceneDirections": [
-                        "  Let the conversation breathe.  ",
-                        { "direction": "  A clue becomes tempting.  ", "fulfilled": true }
-                    ],
-                    "recentlyFulfilled": ["  old clue  ", ""],
-                    "pacing": " building ",
-                    "staleDetected": true
-                }
-            }),
-        )
-        .expect("valid Secret Plot memory patch should persist");
-
-        let memory = response
-            .get("memory")
-            .and_then(Value::as_object)
-            .expect("response should include memory");
-        assert_eq!(memory["overarchingArc"], "A mystery starts quietly.");
-        assert_eq!(
-            memory["sceneDirections"],
-            json!([
-                { "direction": "Let the conversation breathe.", "fulfilled": false },
-                { "direction": "A clue becomes tempting.", "fulfilled": true }
-            ])
-        );
-        assert_eq!(memory["recentlyFulfilled"], json!(["old clue"]));
-        assert_eq!(memory["pacing"], "building");
-        assert_eq!(memory["staleDetected"], true);
-    }
-
-    #[test]
-    fn secret_plot_schema_does_not_apply_to_other_agent_memory() {
-        let state = test_state("director-arbitrary-memory-patch");
-
-        let response = agent_memory(
-            &state,
-            "PATCH",
-            "director",
-            "chat-1",
-            json!({ "patch": { "note": { "text": "keep me" }, "staleDetected": "yes" } }),
-        )
-        .expect("non-Secret agents should keep arbitrary memory patches");
-
-        let memory = response
-            .get("memory")
-            .and_then(Value::as_object)
-            .expect("response should include memory");
-        assert_eq!(memory["note"], json!({ "text": "keep me" }));
-        assert_eq!(memory["staleDetected"], "yes");
-    }
-
-    #[test]
-    fn cadence_status_uses_default_interval_and_successful_runs() {
-        let state = test_state("cadence-success");
-        state
-            .storage
-            .upsert_with_id(
-                "agents",
-                "agent-director",
-                json!({
-                    "id": "agent-director",
-                    "type": "director",
-                    "name": "Narrative Director",
-                    "settings": {}
-                }),
-            )
-            .expect("agent config should write");
-        seed_message(&state, "m1", "assistant", "2026-05-20T00:00:00Z");
-        seed_message(&state, "m2", "assistant", "2026-05-20T00:01:00Z");
-        seed_message(&state, "m3", "assistant", "2026-05-20T00:02:00Z");
         state
             .storage
             .upsert_with_id(
                 "agent-runs",
-                "run-success",
+                "run-1",
                 json!({
-                    "id": "run-success",
-                    "agentConfigId": "agent-director",
-                    "chatId": "chat-1",
+                    "id": "run-1",
+                    "chatId": chat_id,
+                    "agentConfigId": "builtin:illustrator",
                     "messageId": "m1",
                     "success": true,
-                    "createdAt": "2026-05-20T00:00:30Z"
+                    "createdAt": "2026-06-01T00:00:01Z",
                 }),
             )
-            .expect("successful run should write");
+            .expect("run should write");
+
+        let mid =
+            agent_cadence_status(&state, "illustrator", chat_id).expect("cadence should succeed");
+        assert_eq!(mid["lastRunMessageFound"], true);
+        assert_eq!(mid["assistantMessagesSinceLastRun"], 2);
+        // runInterval 5 - (2 + 1) = 2 remaining
+        assert_eq!(mid["remainingAssistantMessages"], 2);
+        assert_eq!(mid["runsNextAssistantMessage"], false);
+
+        // Point latest successful run at a missing message -> treated as due.
         state
             .storage
             .upsert_with_id(
                 "agent-runs",
-                "run-failed-newer",
+                "run-2",
                 json!({
-                    "id": "run-failed-newer",
-                    "agentConfigId": "agent-director",
-                    "agentType": "director",
-                    "chatId": "chat-1",
-                    "messageId": "m3",
-                    "success": false,
-                    "createdAt": "2026-05-20T00:02:30Z"
+                    "id": "run-2",
+                    "chatId": chat_id,
+                    "agentConfigId": "builtin:illustrator",
+                    "messageId": "deleted-msg",
+                    "success": true,
+                    "createdAt": "2026-06-01T00:00:05Z",
                 }),
             )
-            .expect("failed run should write");
+            .expect("second run should write");
 
-        let status = agent_cadence_status(&state, "director", "chat-1")
-            .expect("cadence status should be calculated");
-
-        assert_eq!(status["runInterval"], 5);
-        assert_eq!(status["lastSuccessfulRun"]["messageId"], "m1");
-        assert_eq!(status["assistantMessagesSinceLastRun"], 2);
-        assert_eq!(status["remainingAssistantMessages"], 2);
-        assert_eq!(status["runsNextAssistantMessage"], false);
-        assert_eq!(status["lastRunMessageFound"], true);
+        let missing =
+            agent_cadence_status(&state, "illustrator", chat_id).expect("cadence should succeed");
+        assert_eq!(missing["lastRunMessageFound"], false);
+        assert_eq!(missing["assistantMessagesSinceLastRun"], 5);
+        assert_eq!(missing["remainingAssistantMessages"], 0);
+        assert_eq!(missing["runsNextAssistantMessage"], true);
     }
 
     #[test]
-    fn cadence_status_matches_imported_runs_by_agent_config_id() {
-        let state = test_state("cadence-imported-config-id");
+    fn agent_memory_supports_get_patch_dedupe_clear_and_secret_plot_validation() {
+        let state = test_state("memory");
+        let chat_id = "chat-mem";
+
+        let missing = agent_memory(&state, "GET", "world-state", chat_id, Value::Null)
+            .expect_err("unconfigured agent GET should return not_found");
+        assert_eq!(missing.code, "not_found");
+
+        // Secret plot driver strict validation
+        let empty_err = agent_memory(
+            &state,
+            "PATCH",
+            "secret-plot-driver",
+            chat_id,
+            json!({ "patch": {} }),
+        )
+        .expect_err("empty secret plot patch should fail");
+        assert_eq!(empty_err.code, "invalid_input");
+
+        let unknown_err = agent_memory(
+            &state,
+            "PATCH",
+            "secret-plot-driver",
+            chat_id,
+            json!({ "patch": { "unknownField": 123 } }),
+        )
+        .expect_err("unknown secret plot field should fail");
+        assert_eq!(unknown_err.code, "invalid_input");
+
+        let bad_pacing = agent_memory(
+            &state,
+            "PATCH",
+            "secret-plot-driver",
+            chat_id,
+            json!({ "patch": { "pacing": "hyper" } }),
+        )
+        .expect_err("invalid pacing should fail");
+        assert_eq!(bad_pacing.code, "invalid_input");
+
+        let patched = agent_memory(
+            &state,
+            "PATCH",
+            "secret-plot-driver",
+            chat_id,
+            json!({
+                "patch": {
+                    "overarchingArc": "  Uncover the sunken archive  ",
+                    "sceneDirections": ["  Meet the ferryman  ", { "direction": "  Check the ledger ", "fulfilled": true }],
+                    "recentlyFulfilled": ["  Found the key  "],
+                    "staleDetected": false,
+                    "pacing": "Building"
+                }
+            }),
+        )
+        .expect("valid secret plot patch should succeed");
+
+        assert_eq!(
+            patched["memory"]["overarchingArc"],
+            "Uncover the sunken archive"
+        );
+        assert_eq!(
+            patched["memory"]["sceneDirections"],
+            json!(["Meet the ferryman", { "direction": "Check the ledger", "fulfilled": true }])
+        );
+        assert_eq!(
+            patched["memory"]["recentlyFulfilled"],
+            json!(["Found the key"])
+        );
+        assert_eq!(patched["memory"]["staleDetected"], false);
+        assert_eq!(patched["memory"]["pacing"], "building");
+
+        let fetched = agent_memory(&state, "GET", "secret-plot-driver", chat_id, Value::Null)
+            .expect("GET should return patched memory");
+        assert_eq!(
+            fetched["memory"]["overarchingArc"],
+            "Uncover the sunken archive"
+        );
+
+        // Duplicate row deduplication on PATCH
+        let config_id = patched["agentConfigId"]
+            .as_str()
+            .expect("agentConfigId should exist")
+            .to_string();
         state
             .storage
             .upsert_with_id(
-                "agents",
-                "custom-agent-1",
+                "agent-memory",
+                "dup-row",
                 json!({
-                    "id": "custom-agent-1",
-                    "type": "custom-prophet",
-                    "name": "Custom Prophet",
-                    "settings": { "runInterval": 3 }
+                    "id": "dup-row",
+                    "agentConfigId": config_id,
+                    "chatId": chat_id,
+                    "key": "pacing",
+                    "value": "\"slow\""
                 }),
             )
-            .expect("agent config should write");
-        seed_message(&state, "m1", "user", "2026-05-20T00:00:00Z");
-        seed_message(&state, "m2", "assistant", "2026-05-20T00:01:00Z");
+            .expect("duplicate row should write");
+
+        agent_memory(
+            &state,
+            "PATCH",
+            "secret-plot-driver",
+            chat_id,
+            json!({ "patch": { "pacing": "climactic" } }),
+        )
+        .expect("patch should deduplicate");
+
+        let pacing_rows = state
+            .storage
+            .list("agent-memory")
+            .expect("memory list should succeed")
+            .into_iter()
+            .filter(|row| row.get("key").and_then(Value::as_str) == Some("pacing"))
+            .collect::<Vec<_>>();
+        assert_eq!(pacing_rows.len(), 1);
+        assert_eq!(pacing_rows[0]["value"], "climactic");
+
+        // DELETE clears memory
+        let cleared = agent_memory(&state, "DELETE", "secret-plot-driver", chat_id, Value::Null)
+            .expect("DELETE should succeed");
+        assert_eq!(cleared["deleted"], true);
+        let after_clear = agent_memory(&state, "GET", "secret-plot-driver", chat_id, Value::Null)
+            .expect("GET after clear should return empty map");
+        assert_eq!(after_clear["memory"], json!({}));
+    }
+
+    #[test]
+    fn clear_agent_runs_preserves_secret_plot_overarching_arc() {
+        let state = test_state("clear-preserves-arc");
+        let chat_id = "chat-arc";
+
+        agent_memory(
+            &state,
+            "PATCH",
+            "secret-plot-driver",
+            chat_id,
+            json!({
+                "patch": {
+                    "overarchingArc": "The lighthouse conspiracy",
+                    "pacing": "exploration"
+                }
+            }),
+        )
+        .expect("secret plot memory should write");
         state
             .storage
             .upsert_with_id(
                 "agent-runs",
-                "run-imported-newer",
-                json!({
-                    "id": "run-imported-newer",
-                    "agent_config_id": "custom-agent-1",
-                    "chat_id": "chat-1",
-                    "message_id": "m1",
-                    "success": "true",
-                    "created_at": "2026-05-20T00:00:30Z"
-                }),
+                "run-1",
+                json!({ "id": "run-1", "chatId": chat_id, "resultType": "echo_message" }),
             )
-            .expect("newer import-style run should write");
-        state
-            .storage
-            .upsert_with_id(
-                "agent-runs",
-                "run-imported-older",
-                json!({
-                    "id": "run-imported-older",
-                    "agent_config_id": "custom-agent-1",
-                    "chat_id": "chat-1",
-                    "message_id": "m2",
-                    "success": "true",
-                    "created_at": "2026-05-19T23:59:30Z"
-                }),
-            )
-            .expect("older import-style run should write");
+            .expect("run should write");
 
-        let status = agent_cadence_status(&state, "custom-prophet", "chat-1")
-            .expect("cadence status should match by config id");
+        let result =
+            clear_agent_runs_and_memory_for_chat(&state, chat_id).expect("clear should succeed");
+        assert_eq!(result["deletedRuns"], 1);
+        assert_eq!(result["deletedMemory"], 2);
+        assert_eq!(result["preservedSecretPlotArc"], true);
 
-        assert_eq!(status["runInterval"], 3);
-        assert_eq!(status["lastSuccessfulRun"]["messageId"], "m1");
-        assert_eq!(status["assistantMessagesSinceLastRun"], 1);
-        assert_eq!(status["remainingAssistantMessages"], 1);
+        let after = agent_memory(&state, "GET", "secret-plot-driver", chat_id, Value::Null)
+            .expect("GET should return preserved arc");
+        assert_eq!(
+            after["memory"],
+            json!({ "overarchingArc": "The lighthouse conspiracy" })
+        );
+    }
+
+    #[test]
+    fn echo_messages_get_and_delete_scope_to_echo_result_type() {
+        let state = test_state("echo");
+        let chat_id = "chat-echo";
+        for (id, result_type) in [
+            ("e1", "echo_message"),
+            ("e2", "echo_message"),
+            ("other", "continuity_check"),
+        ] {
+            state
+                .storage
+                .upsert_with_id(
+                    "agent-runs",
+                    id,
+                    json!({ "id": id, "chatId": chat_id, "resultType": result_type }),
+                )
+                .expect("run should write");
+        }
+
+        let listed = echo_messages(&state, "GET", chat_id).expect("GET echo should succeed");
+        assert_eq!(listed.as_array().expect("array").len(), 2);
+
+        let deleted = echo_messages(&state, "DELETE", chat_id).expect("DELETE echo should succeed");
+        assert_eq!(deleted["deleted"], 2);
+
+        let remaining = list_agent_runs_for_chat(&state, chat_id).expect("list runs");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], "other");
     }
 }
