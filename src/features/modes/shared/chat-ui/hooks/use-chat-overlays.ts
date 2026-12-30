@@ -41,6 +41,19 @@ export function useChatOverlays(activeChatId: string | null) {
     cancel?.();
   }, []);
 
+  const clearPendingStoreSetupIntent = useCallback(() => {
+    const store = useChatStore.getState();
+    if (activeChatId && store.newChatSetupIntent?.chatId === activeChatId) {
+      store.consumeNewChatSetupIntent(activeChatId);
+      return;
+    }
+    if (!store.newChatSetupIntent && (store.shouldOpenSettings || store.shouldOpenWizard)) {
+      store.setShouldOpenSettings(false);
+      store.setShouldOpenWizard(false);
+      store.setShouldOpenWizardInShortcutMode(false);
+    }
+  }, [activeChatId]);
+
   // Reset per-chat overlay state whenever the active chat changes.
   useEffect(() => {
     cancelPendingSetup();
@@ -50,9 +63,6 @@ export function useChatOverlays(activeChatId: string | null) {
     setPendingDiscoverySection(null);
   }, [activeChatId, cancelPendingSetup]);
 
-  // Cancel any deferred setup schedule on unmount.
-  useEffect(() => cancelPendingSetup, [cancelPendingSetup]);
-
   // Handle discovery navigation events targeting Chat Settings sections.
   useEffect(() => {
     function handleDiscoveryEvent(event: Event) {
@@ -61,6 +71,7 @@ export function useChatOverlays(activeChatId: string | null) {
       if (!Object.prototype.hasOwnProperty.call(SETTINGS_SECTION_DESTINATIONS, detail.destination)) return;
 
       cancelPendingSetup();
+      clearPendingStoreSetupIntent();
       setNewChatSetupChatId(null);
       setWizardOpen(false);
       setSettingsOpen(true);
@@ -69,7 +80,7 @@ export function useChatOverlays(activeChatId: string | null) {
 
     window.addEventListener(DISCOVERY_APP_EVENT, handleDiscoveryEvent);
     return () => window.removeEventListener(DISCOVERY_APP_EVENT, handleDiscoveryEvent);
-  }, [cancelPendingSetup]);
+  }, [cancelPendingSetup, clearPendingStoreSetupIntent]);
 
   // Scroll the requested settings section into view once the lazy drawer renders it.
   useEffect(() => {
@@ -110,37 +121,23 @@ export function useChatOverlays(activeChatId: string | null) {
   }, [settingsOpen, pendingDiscoverySection]);
 
   // Defer opening fresh-chat setup overlays until the transcript frame settles.
+  // Store flags stay intact until the deferred open actually runs (or is explicitly superseded),
+  // so React StrictMode's mount -> cleanup -> remount cycle does not lose the setup intent.
   useEffect(() => {
     if (!activeChatId) return;
 
-    const store = useChatStore.getState();
-    let pending: { openSettings: boolean; openWizard: boolean; shortcutMode: boolean } | null = null;
+    const isTargeted = newChatSetupIntent?.chatId === activeChatId;
+    const isLegacy = !newChatSetupIntent && (shouldOpenSettings || shouldOpenWizard);
+    if (!isTargeted && !isLegacy) return;
 
-    if (newChatSetupIntent?.chatId === activeChatId) {
-      const consumed = store.consumeNewChatSetupIntent(activeChatId);
-      if (consumed) {
-        pending = {
-          openSettings: consumed.openSettings,
-          openWizard: consumed.openWizard,
-          shortcutMode: consumed.shortcutMode,
-        };
-      }
-    } else if (!newChatSetupIntent && (shouldOpenSettings || shouldOpenWizard)) {
-      const shortcutMode = store.shouldOpenWizardInShortcutMode;
-      pending = {
-        openSettings: shouldOpenSettings,
-        openWizard: shouldOpenWizard,
-        shortcutMode,
-      };
-      store.setShouldOpenSettings(false);
-      store.setShouldOpenWizard(false);
-      store.setShouldOpenWizardInShortcutMode(false);
-    }
-
-    if (!pending) return;
+    const openSettingsIntent = isTargeted ? newChatSetupIntent.openSettings : shouldOpenSettings;
+    const openWizardIntent = isTargeted ? newChatSetupIntent.openWizard : shouldOpenWizard;
+    const shortcutModeIntent = isTargeted
+      ? newChatSetupIntent.shortcutMode
+      : useChatStore.getState().shouldOpenWizardInShortcutMode;
 
     cancelPendingSetup();
-    if (pending.openWizard) {
+    if (openWizardIntent) {
       setNewChatSetupChatId(activeChatId);
     }
 
@@ -164,6 +161,9 @@ export function useChatOverlays(activeChatId: string | null) {
         window.clearTimeout(timeoutId);
         timeoutId = null;
       }
+      if (cancelPendingSetupRef.current === cleanup) {
+        cancelPendingSetupRef.current = null;
+      }
     };
 
     cancelPendingSetupRef.current = cleanup;
@@ -173,14 +173,27 @@ export function useChatOverlays(activeChatId: string | null) {
       if (cancelPendingSetupRef.current === cleanup) {
         cancelPendingSetupRef.current = null;
       }
-      if (pending.openWizard) {
-        if (pending.shortcutMode) {
+
+      const store = useChatStore.getState();
+      if (isTargeted) {
+        const consumed = store.consumeNewChatSetupIntent(activeChatId);
+        if (!consumed) return;
+      } else {
+        if (!store.shouldOpenSettings && !store.shouldOpenWizard) return;
+        store.setShouldOpenSettings(false);
+        store.setShouldOpenWizard(false);
+        store.setShouldOpenWizardInShortcutMode(false);
+      }
+
+      if (openWizardIntent) {
+        if (shortcutModeIntent) {
           useChatStore.getState().setShouldOpenWizardInShortcutMode(true);
         }
         setSettingsOpen(false);
         setPendingDiscoverySection(null);
+        setNewChatSetupChatId(activeChatId);
         setWizardOpen(true);
-      } else if (pending.openSettings) {
+      } else if (openSettingsIntent) {
         setSettingsOpen(true);
       }
     };
@@ -203,18 +216,17 @@ export function useChatOverlays(activeChatId: string | null) {
         }, SETUP_FALLBACK_DELAY_MS);
       }
     });
+
+    return cleanup;
   }, [activeChatId, cancelPendingSetup, newChatSetupIntent, shouldOpenSettings, shouldOpenWizard]);
 
   const openSettings = useCallback(() => {
     cancelPendingSetup();
+    clearPendingStoreSetupIntent();
     setNewChatSetupChatId(null);
-    const store = useChatStore.getState();
-    if (activeChatId && store.newChatSetupIntent?.chatId === activeChatId) {
-      store.consumeNewChatSetupIntent(activeChatId);
-    }
     setWizardOpen(false);
     setSettingsOpen(true);
-  }, [activeChatId, cancelPendingSetup]);
+  }, [cancelPendingSetup, clearPendingStoreSetupIntent]);
 
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
@@ -230,16 +242,18 @@ export function useChatOverlays(activeChatId: string | null) {
 
   const finishWizard = useCallback(() => {
     cancelPendingSetup();
+    clearPendingStoreSetupIntent();
     setWizardOpen(false);
     setNewChatSetupChatId(null);
-  }, [cancelPendingSetup]);
+  }, [cancelPendingSetup, clearPendingStoreSetupIntent]);
 
   const resumeSetup = useCallback(() => {
     cancelPendingSetup();
+    clearPendingStoreSetupIntent();
     setSettingsOpen(false);
     setPendingDiscoverySection(null);
     setWizardOpen(true);
-  }, [cancelPendingSetup]);
+  }, [cancelPendingSetup, clearPendingStoreSetupIntent]);
 
   return {
     settingsOpen,
