@@ -1,95 +1,86 @@
-# Onboarding Flow
+# De-Koi Onboarding Flow
 
-Use this reference for "how do I get started?" sessions.
+Step-by-step reference for getting a contributor or agent oriented, running De-Koi locally, and transitioning cleanly into real bugfixes or features.
 
-## 1. Run The Docs
+## 1. Serve Local Developer Docs
 
-Developer docs live in `docs/developer/`:
+Start the static developer docs server from the repo root:
 
-- `index.html`: main entry
-- `getting-started.html`: first-session guide
-- `run-build.html`: run/build guide
-- `architecture.html`: architecture guide
-- `modules.html`: module guide
-- `impact-areas.html`: impact guide
-
-Start the static docs server:
-
-```text
+```bash
 pnpm docs:dev
 ```
 
-Give the user:
+Open `http://127.0.0.1:4174/` in a browser (or open `docs/developer/index.html` directly).
 
-```text
-http://127.0.0.1:4174/
-```
+- **Never run `pnpm docs`**: it collides with pnpm/npm package documentation behavior and is intentionally absent from `package.json`.
 
-If port `4174` is busy, use:
+## 2. Layered Repo Map
 
-```text
-pnpm exec vite docs/developer --host 127.0.0.1 --port <free-port>
-```
+Explain ownership from top to bottom:
 
-Do not tell users to run `pnpm docs`; that collides with pnpm/npm package documentation behavior in this environment.
+- `src/app` — React bootstrap, app providers (theme/extensions), desktop chrome, nav rail/sidebars, and startup sync.
+- `src/features/shell` — Settings, connections management UI, Deki-senpai, discovery, plugins, imports, bot browser, onboarding, notifications, diagnostics, and music controls.
+- `src/features/modes` — Concrete user modes (`conversation`, `roleplay`, `fanfic`, `trance`), shared mode UI (`shared/chat-ui`, `shared/scene-ui`), and lazy composition (`router`).
+- `src/features/runtime` — Shared runtime UI (`generation`, `visuals`, `world-state`, `tracker`).
+- `src/features/catalog` — Resource hooks, query keys, and library editors (`chats`, `characters`, `personas`, `sprites`, `lorebooks`, `presets`, `connections`, `agents`, `knowledge`, `regex-scripts`, `memory-maintenance`, `gallery`).
+- `src/shared` — Generic UI components, frontend hooks, pure display helpers, shared UI stores, and `src/shared/api` runtime adapters.
+- `src/engine` — React-free product rules, mode orchestration (`modes/{chat,roleplay,fanfic,trance}`), generation pipeline, and capability ports (`engine/capabilities`).
+- `src-tauri` — Embedded Tauri host, hostable `de-koi-server` binary, HTTP server/dispatch, command implementations, and focused Rust crates (`core`, `security`, `storage`, `assets`, `llm`, `integrations`, `sidecar`).
 
-## 2. Teach The Repo In One Pass
+## 3. Run, Check, And Remote-Runtime Commands
 
-Explain this shape:
+### Install & Desktop Dev
 
-- `src/app`: React bootstrap, shell, providers, startup effects.
-- `src/features`: user-facing React feature UI and hooks.
-- `src/shared`: reusable frontend components, hooks, stores, and browser helpers.
-- `src/shared/api`: typed runtime adapters for embedded Tauri commands and the configured hostable Rust HTTP runtime.
-- `src/engine`: React-free product engine.
-- `src/engine/capabilities`: ports passed into engine services and implemented at the feature/app edge.
-- `src/engine/modes/chat`: normal chat and autonomous conversation.
-- `src/engine/modes/roleplay`: roleplay scenes, encounters, and visual-novel behavior.
-- `src/engine/modes/fanfic`: fanfic request, outline, chapter prompts, and export.
-- `src-tauri/src`: Tauri host, command registration, hostable HTTP server/dispatch, and `de-koi-server`.
-- `src-tauri/crates`: Rust local capabilities.
-
-## 3. Run The App
-
-Use these commands from the repo root:
-
-```text
+```bash
 pnpm install
 pnpm tauri dev
 ```
 
-Use checks as needed:
+- Vite runs on strict port `1420`; free port `1420` first if another process is using it.
+- Web shell only (no embedded Tauri host): `pnpm dev`
+- Production frontend build: `pnpm build`
+- Desktop bundle build: `pnpm tauri build`
+- Linux WebKit fallbacks (if the window opens blank or glitches):
+  - `WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm tauri dev`
+  - `GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm tauri dev`
 
-```text
-pnpm typecheck
-pnpm build
-cargo check --manifest-path src-tauri/Cargo.toml
-pnpm check:docs
-```
+### Remote Rust Runtime (`de-koi-server`)
 
-The hostable Rust runtime can be run separately when testing remote-supported paths:
+Run the standalone Rust HTTP runtime on `http://127.0.0.1:8787`:
 
-```text
+```bash
 cargo run --manifest-path src-tauri/Cargo.toml --bin de-koi-server
+curl http://127.0.0.1:8787/health
 ```
 
-Then set Settings -> Advanced -> Remote Runtime URL to `http://127.0.0.1:8787`.
+To point a desktop or browser client at it, open **Settings > Advanced > Remote Runtime URL** and set `http://127.0.0.1:8787`.
 
-## 4. First Manual Testing Pass
+### Core Verification Commands
 
-Test one workflow at a time and write down exact steps.
+- TypeScript / UI / engine: `pnpm typecheck`
+- Frontend bundling: `pnpm build`
+- Unit tests: `pnpm test`
+- Rust workspace: `cargo check --manifest-path src-tauri/Cargo.toml --workspace`
+- Architecture & import guards: `pnpm check:architecture`
+- Docs & skills: `pnpm check:docs`
+- Full PR baseline (including unused-code check): `pnpm check`
 
-- Chat: create/select connection, create/select character/persona, send a message, regenerate, retry, swipe/branch, test attachments and summaries if available.
-- Autonomous chat: enable/trigger autonomous behavior, observe schedule/status, verify persisted message changes.
-- Roleplay: create/fork/conclude a scene, use choices, test scene memory, sprites, and roleplay encounter flow.
-- Fanfic: submit a request, review or skip the outline, generate and redo a chapter, use Clean up prose and Listen.
-- Settings/providers: create connection, test connection, send test message, verify provider-specific errors are visible.
-- Imports/assets: import a character/lorebook/preset/persona, upload avatars/backgrounds/assets, export a current-format package.
-- Integrations: test TTS, translation, and Spotify only when credentials are available.
+## 4. First Manual Testing Checklist
 
-## 5. Bug Report Shape
+Walk through these workflows with real or throwaway test data:
 
-Ask the user to capture:
+- **Settings, Connections & Providers**: Create a provider connection (or configure the Local Model sidecar), run Test Connection, list models, and confirm errors display clearly without leaking keys.
+- **Conversation**: Select a connection, character, and persona; send a message, regenerate, swipe/branch, upload an attachment, and test summaries.
+- **Roleplay**: Start a scene, test choices/sprites/backgrounds, fork or conclude a scene, and verify scene memory writes back cleanly.
+- **Fanfic**: Submit a fic request, inspect or edit the outline, generate and revise a chapter, and export as HTML or Markdown.
+- **Scripts (Trance)**: Start a session with a character guide, step through Progressive beat reveal, toggle Focus/Full script, and test the always-visible "I need out" exit control.
+- **Deki-senpai**: Open Deki-senpai from the shell, pick a connection, ask a question about the app or library, and confirm read-only tools and dry-run approval cards behave as expected.
+- **Imports & Exports**: Import a character card or lorebook, upload an avatar or background, and export a profile or entity cleanly.
+- **Remote Runtime (optional)**: Start `de-koi-server`, set Remote Runtime URL to `http://127.0.0.1:8787`, and retest storage reads/writes, imports, connection tests, model listing, and streamed generation.
+
+## 5. Bug Report Shape And Owner Mapping
+
+When a manual pass hits a failure, capture it with this shape:
 
 ```text
 Workflow:
@@ -101,20 +92,18 @@ Data used:
 Screenshot or console error:
 ```
 
-Then map the bug to an owner:
+Map the symptom to its real owner before opening code:
 
-- UI display/action issue: `src/features` or `src/shared/components`.
-- Product behavior issue: `src/engine`, usually the owning mode or generation layer.
-- Runtime boundary issue: `src/shared/api` plus the matching embedded Tauri command or hostable HTTP dispatch; engine code should receive a capability port, not import the adapter.
-- Storage/assets/provider issue: `src-tauri` and Rust capability crates.
+- **Layout, click handling, form state, or rendering** -> `src/features/<layer>/<package>` or `src/app/shell`
+- **Prompt assembly, mode rules, state transitions, or replay** -> `src/engine/<layer>` or `src/engine/modes/<mode>`
+- **Frontend IPC / remote HTTP call shaping or allowlist** -> `src/shared/api/*` and `src/shared/api/remote-runtime.ts`
+- **Persistence, file safety, imports/exports, provider HTTP, sidecar, or `/api/invoke` dispatch** -> `src-tauri/src/commands/storage/*`, `src-tauri/src/http_dispatch.rs`, `src-tauri/src/http_server.rs`, or `src-tauri/crates/*`
 
-## 6. Fixing Mode
+## 6. Transition Into Fixing Mode
 
-When the user gives a concrete bug:
+Once onboarding surfaces a concrete bug or feature request:
 
-1. Load `de-koi-bugfix-discipline`.
-2. Load `de-koi-mode-separation` if the issue touches chat, roleplay, fanfic, prompts, or generation.
-3. State owner, impact area, likely files, and checks.
-4. Fix the root cause.
-5. Run targeted checks.
-6. Final response must include behavior changed, files touched, impact reviewed, verification, and remaining risk.
+1. Stop onboarding and switch lanes.
+2. Load `skills/de-koi-bugfix-discipline/SKILL.md` for diagnosis, cheapest repro loop, and root-cause repair.
+3. Load `skills/de-koi-architecture-guard/SKILL.md` before edits affecting imports, shared APIs, runtime dispatch, or Rust capabilities.
+4. Load `skills/de-koi-mode-separation/SKILL.md` if the change touches any mode or shared mode UI.

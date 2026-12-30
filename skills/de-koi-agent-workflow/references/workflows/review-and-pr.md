@@ -1,92 +1,57 @@
-# Review And PR Workflow Card
+# Review and PR Workflow Card
 
-Use this for quick checks, formal reviews, PR iteration, shipping, and ready-for-review gates.
+Use this card when reviewing local changes, reviewing a PR, or preparing and shipping a pull request to
+`The-Koi-Pond/De-Koi`.
 
-## Review Types
+## Review Framing
 
-- Code review/default: findings first, ordered by severity, with file/line references and concrete suggestions.
-- Quick check: short personal verdict, findings first, no formal PR-comment framing.
-- Formal team review: severity-grouped findings suitable for a PR, still grounded in exact files and lines.
+Match review depth to what the user asked for:
 
-If the user asks for a review without specifying the type, default to code-review stance. Ask only when posting format or external action is genuinely ambiguous.
+- **Quick check**: Fast pass over a small local diff for obvious bugs, architecture or mode boundary leaks, and missing
+  lane checks.
+- **Code review**: Thorough inspection of root cause, edge and negative cases, layer/import boundaries, embedded vs
+  remote-runtime parity, security/redaction, and verification gaps.
+- **Formal team review**: Structured PR review separating blocking findings from non-blocking notes, with exact file
+  paths, line references, reproduction/failure reasoning, and explicit readiness verdict.
 
 ## PR Shipping Gates
 
-Before push or PR creation:
+Do not commit, push, open a PR, or mark ready unless the user explicitly requested shipping. When shipping:
 
-1. Check dirty tree and include only intentional files.
-2. Read `CONTRIBUTING.md` and verify remotes and target branch from the current checkout. Pull requests target `main`.
-3. Confirm the branch name, commit subject or label, trailers, and PR title or body do not self-name AI/tool/provider authorship. Rename or reword explicit authorship phrases before pushing or opening the PR. Do not reject bare product/domain words in legitimate feature names, file paths, data fields, or app output.
-4. Confirm only intentional files will ship.
-5. Verify evidence exists for the PR claim.
-6. Run `pnpm check` after the final diff or reviewer-fix pass and before pushing or handing off the PR. It includes the unused-code check, so do not wait for CI to discover dead files or exports.
-   If it cannot run, record the exact blocker and why the PR is still being handed off.
-7. Confirm repo-defined docs/release notes are updated for user-facing changes when an appropriate source exists, or explicitly record why not needed.
-8. If `.github/pull_request_template.md` exists, use it as the PR body, preserve its sections, and fill applicable placeholders.
-9. If the work came from or references a GitHub issue, put a GitHub closing keyword in the linked-issue field, such as `Closes #123`, so GitHub links the PR to the issue and automatically closes the issue when the PR merges.
-10. Draft external text exactly.
+1. **Clean working tree and worktree**: Keep unrelated dirty changes untouched; ensure no files under `scratch/` are
+   tracked (`pnpm check:scratch`).
+2. **Target branch and remote**: Target `The-Koi-Pond/De-Koi` branch `main`. If an SSH push fails, use
+   `gh`-authenticated HTTPS (`gh auth setup-git` then HTTPS `git push` to `origin`). Never force-push without approval.
+3. **No AI/tool authorship self-naming**: Use task, owner, or problem names only in branch names, commit subjects, PR
+   titles/bodies, trailers, and labels (checked by `pnpm check:workflow-names`).
+4. **Full baseline validation**: Run full `pnpm check` (plus `pnpm format:check`, and `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check` when Rust files changed) before pushing or marking ready.
+5. **Durable-test rationale**: If the PR adds committed test artifacts, include `Durable test rationale` in the PR
+   validation notes (regression or risky invariant, why existing proof is insufficient, why the test is narrow).
+6. **PR template and closing keywords**: Use `.github/pull_request_template.md` headings (`Linked issue` with
+   `Closes #<n>` when applicable, `Why this change`, `What changed`, `Architecture impact`, `Validation`,
+   `Feature Discoverability`, `Docs and release impact`, and `UI evidence`). Keep checkboxes honest—leave human-only
+   verification boxes unchecked until verified.
+7. **Evidence links**: For UI/runtime changes, attach screenshots or recordings to GitHub/gist and record URLs via
+   `publish-evidence.mjs --url <url>`. Never cite local `scratch/` paths as reviewer proof and never commit temporary
+   screenshots under `docs/pr-evidence/`.
+8. **Draft default**: Open PRs as draft by default unless the user explicitly requested ready-for-review.
 
-`pnpm check` is the general pre-PR gate. It does not replace targeted proof
-such as existing test output, lint, build, size checks, clippy, native Tauri QA,
-or browser checks when the change needs them.
+## After-Push Thread Ledger and Check Monitoring
 
-Proof is session evidence, not permission to add durable test artifacts by
-reflex.
+- Check PR health using:
+  `node .agents/automation/scripts/pr-health.mjs <pr-number> [--ledger scratch/<ledger>.json] [--for-ready]`
+  (or use `--pr-json` and `--threads-json` when `gh` is blocked in the shell).
+- Record every inline review comment in a `scratch/` ledger matching `../templates/reviewer-thread-ledger.template.json`
+  with classification (`fix`, `defer`, or `pushback`), disposition, commit SHA or reason, and drafted reply text.
+- Keep `postedStatus` as `"not posted"` until the user approves posting review replies (unless explicitly authorized).
+- Never claim a PR is ready while CI checks are failing/pending, unresolved review threads remain, `pr-health.mjs`
+  reports blockers, or a risky PR lacks a passing `proof-health.mjs` ledger.
 
-Temporary tests and harnesses are allowed when they stay local and uncommitted.
-Cite their command output or resulting observation instead of submitting the
-artifacts.
+## Maintainer Self-Review Checklist
 
-New committed test artifacts are allowed only when at least one condition
-applies:
-
-- A maintainer explicitly asks for tests.
-- The change fixes a known regression that needs a small focused guard.
-- The behavior is risky and easy to break silently.
-- The touched area already has a nearby narrow/stable test pattern that is
-  cheaper than repeated manual proof.
-
-Before adding a durable test artifact, state `Durable test rationale` with:
-
-- The regression or risky invariant.
-- Why existing proof is insufficient.
-- Why this test is narrow.
-
-Prefer the smallest stable test near the owner:
-
-- Pure helper test.
-- Focused integration test.
-- Component test.
-- Browser/e2e only when browser behavior is the claim.
-
-Do not add broad fixture suites, snapshots, large e2e tests, or Rust inline
-tests merely to satisfy proof wording.
-
-If `pnpm check` fails, do not push or mark the PR ready. Classify the failure as
-in-scope or pre-existing/unrelated, fix in-scope failures, and report unrelated
-failures clearly instead of letting CI be the first place they appear.
-
-Open new PRs as draft unless the user or target workflow says it should be ready for review. Never push directly to protected branches or force-push without explicit approval.
-
-For new implementation work on De-Koi, start from current `origin/main` on a fresh topic branch unless the user explicitly says to continue the current branch.
-
-## After Push
-
-After creating a PR, re-read the submitted PR body and fix it immediately if the repo template sections or closing-keyword issue link did not survive the creation path.
-
-Wait for required checks when available. Inspect unresolved inline review threads, not only PR-level summaries. Address clear in-scope feedback; ask before posting arbitrary external replies.
-
-Use `references/templates/reviewer-thread-ledger.template.json` when handling inline review or automated review threads. Record each thread's finding, classification, fix/defer/pushback, commit or reason, approved reply text, posted status, and whether human resolution remains.
-
-## Maintainer-Equivalent Review
-
-Ask:
-
-- Does the implementation match the actual user problem?
-- Does proof demonstrate the real claim?
-- What user path did proof fail to prove?
-- What adjacent legacy/default path could contradict the PR body?
-- Are repo-defined docs/release notes handled when the change is user-facing?
-- Did the author name the owner, impact, callers, contracts, checks, and any risky boundary path before editing?
-- Is the diff narrow, current, and easy to review?
-- Did the diff worsen bloat, ownership, duplication, repeated conditionals, shotgun surgery, dead/speculative code, direct engine-to-Tauri coupling, or cross-mode coupling?
+- [ ] Diff is tightly scoped to one slice with no unrelated edits or tracked `scratch/` files.
+- [ ] Root cause is fixed in the owning lane; no fake success, silent catches, or UI-only masks.
+- [ ] Architecture, mode separation, and remote-runtime parity checks pass.
+- [ ] Risky claims have positive rows, contradiction/negative rows, legacy/default rows where needed, and a passing `contractLaneGate`.
+- [ ] PR template headings, `Feature Discoverability`, `Docs and release impact`, and `UI evidence` are accurate.
+- [ ] Full `pnpm check` and formatting checks pass cleanly.

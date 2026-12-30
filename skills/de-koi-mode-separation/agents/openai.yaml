@@ -1,4 +1,4 @@
 interface:
   display_name: "De-Koi Mode Separation"
-  short_description: "Keep chat, roleplay, and game as isolated product modes."
-  default_prompt: "Use this skill when changing chat, roleplay, game, generation prompts, autonomous flows, scene logic, or mode UI."
+  short_description: "Keep Conversation, Roleplay, Fanfic, and Trance isolated in De-Koi."
+  default_prompt: "Use this skill before editing De-Koi mode UI, mode engine folders, router, or shared mode UI."

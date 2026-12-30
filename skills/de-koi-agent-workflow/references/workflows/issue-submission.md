@@ -1,34 +1,48 @@
 # Issue Submission Workflow Card
 
-Use this when the user asks to make, post, submit, or file a GitHub issue from rough notes, screenshots, logs, or excerpts.
+Use this card when drafting or filing a GitHub bug report or feature request for `The-Koi-Pond/De-Koi`.
 
-## Routing
+## Bug vs Feature Routing
 
-- Broken behavior: bug issue.
-- Desired capability: feature request.
-- Unclear or missing required facts: ask one focused question.
-- Existing product behavior already covers the request: explain the existing path and do not file unless the user explicitly says to file anyway.
+Pick the matching repository template before writing:
 
-## Intake
+- **Bug, regression, broken check, or usability defect** -> `.github/ISSUE_TEMPLATE/issue_report.md` (default title
+  prefix `[Issue]: `, label `bug`).
+- **New capability, workflow improvement, or enhancement** -> `.github/ISSUE_TEMPLATE/feature_request.md` (default
+  title prefix `[Feature]: `, label `enhancement`).
 
-Extract only visible facts: title, reporter/source, timestamp, description, expected behavior, actual behavior, repro steps, environment, logs, screenshots, missing facts, and whether files/URLs exist for attachments.
+Run a duplicate check against open and recently closed issues in `The-Koi-Pond/De-Koi` first. If an existing issue
+covers the same problem, recommend commenting on or updating that issue instead of opening a duplicate.
 
-For bug reports, require enough information to state summary, expected behavior, actual behavior, reproduction, environment, and needed screenshot/log evidence honestly.
+## Visible-Facts-Only Intake
 
-For feature requests, check whether existing De-Koi features, settings, docs, prompts, lorebooks, or workflows already cover the requested outcome. If an existing path only partially covers it, explain the gap and file only the missing capability.
+- State only observed, verified facts in Summary, Expected behavior, Actual behavior, Steps to reproduce, and
+  Environment.
+- Do not fabricate root causes, guessed stack traces, or unverified reproduction steps.
+- If you add a short diagnostic hypothesis, place it under `Additional context` and explicitly label it as an
+  unverified hypothesis.
+- Mark only the `Impact area` / `Expected owner or impact area` checkboxes you actually observed or verified; leave
+  uncertain items unchecked.
 
-## Screenshot Gate
+## Screenshot and Log Attachment Gate
 
-Model-visible pasted images are enough for reading. They are not automatically uploadable GitHub attachments. If the issue needs images attached, require local files or URLs before claiming attachments.
+- Redact API keys, bearer/OAuth tokens, cookies, private chat transcripts, and unnecessary machine-local paths from all
+  logs and screenshots.
+- Never reference local `scratch/` file paths in a GitHub issue body.
+- If visual proof strengthens the report, capture screenshots locally in `scratch/` and confirm how they will be
+  uploaded or attached to GitHub before referencing them in `Logs, screenshots, or video`.
 
-## Template And Label Gate
+## Template and Live Labels Gate
 
-This repo currently has `.github/ISSUE_TEMPLATE/issue_report.md` and `.github/ISSUE_TEMPLATE/feature_request.md`. Use the matching template exactly. Do not pretend template fields, defaults, or labels exist if a future checkout removes them.
+- Preserve all required headings from `.github/ISSUE_TEMPLATE/issue_report.md` or
+  `.github/ISSUE_TEMPLATE/feature_request.md`.
+- Uncheck the intentional template-check trap box (`- [ ] I DID NOT read this template and provide the requested details.`)
+  only after every requested section has been filled honestly.
+- Check live repository labels before applying any extra labels beyond `bug` or `enhancement`; never invent nonexistent
+  label names.
+- Never include AI/tool/provider authorship wording in the issue title, body, or labels.
 
-When labels are available, apply only labels from the live repo label list. Leave uncertain labels off rather than guessing.
+## Draft-vs-Post Approval Rule
 
-## Posting Rule
-
-Do not invent facts. Leave template checkboxes unchecked unless the target team explicitly wants otherwise.
-
-If the user's wording grants standing approval to post, create the issue after the screenshot/template gates are satisfied. Otherwise draft exact text and wait for approval before posting.
+- Always present the complete drafted title, labels, duplicate-check note, and Markdown body for user approval first.
+- Do not run `gh issue create` or post external GitHub text until the user explicitly approves submitting it.

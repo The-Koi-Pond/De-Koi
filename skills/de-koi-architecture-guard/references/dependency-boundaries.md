@@ -1,74 +1,72 @@
-# Dependency Boundaries
+# Dependency Boundaries And Placement Rules
 
-Use this reference when deciding where a fix belongs or whether an import is valid.
+These rules are enforced automatically by `.dependency-cruiser.cjs`, `scripts/check-frontend-runtime-boundaries.mjs`, `scripts/check-remote-runtime-dispatch.mjs`, and `scripts/check-rust-structure.mjs` via `pnpm check:architecture`.
 
-## Import Direction
+## Allowed Import Direction
 
-Allowed:
+- `src/app` -> `src/features/*`, `src/shared/*`, `src/engine/*`
+- `src/features/shell/*` -> `src/features/modes/*` (public entrypoints), `src/features/runtime/*`, `src/features/catalog/*`, `src/shared/*`, `src/engine/*`
+- `src/features/modes/router` -> concrete mode public entrypoints (`conversation`, `roleplay`, `fanfic`, `trance`), `src/features/modes/shared/*`, `src/features/runtime/*`, `src/features/catalog/*`, `src/shared/*`, `src/engine/*`
+- Concrete modes (`conversation`, `roleplay`, `fanfic`, `trance`) -> `src/features/modes/shared/*`, `src/features/runtime/*`, `src/features/catalog/*`, `src/shared/*`, their own `src/engine/modes/<mode>`, and lower `src/engine/*` layers
+- `src/features/modes/shared/*` -> `src/features/runtime/*`, `src/features/catalog/*`, `src/shared/*`, lower `src/engine/*` layers
+- `src/features/runtime/*` -> `src/features/catalog/*`, `src/shared/*`, `src/engine/*`
+- `src/features/catalog/*` -> `src/shared/*`, `src/engine/*`
+- `src/engine/*` -> lower `src/engine/*` layers only (acyclic; capability interfaces from `src/engine/capabilities`)
+- `src/shared/api/*` -> `tauri-client.ts`, `remote-runtime.ts`, `@tauri-apps/api`, `src/engine/contracts`, `src/shared/types/generated`
 
-- Layered UI feature direction is `shell -> modes -> runtime -> catalog`.
-- Same-layer feature packages import each other only through public owner APIs.
-- Cross-package feature imports use curated public entry files such as `index.ts`, `shell.ts`, `query-keys.ts`, and `types.ts`.
-- UI features import `src/shared`, `src/shared/api`, contracts, engine entrypoints, and feature public APIs.
-- Engine higher layers import engine lower layers.
-- Engine repositories import capability ports.
-- Engine services receive capability ports from `src/engine/capabilities`; feature/runtime adapters bind those ports to `src/shared/api` wrappers.
-- `shared/api` imports Tauri invoke/listen helpers, remote-runtime HTTP helpers, and contract DTOs.
-- Rust command modules import Rust capability crates.
-- Hostable runtime routes call the same focused Rust modules as embedded Tauri commands through an explicit allowlist/dispatch layer.
+## Forbidden Imports
 
-Forbidden:
+- **No circular dependencies**: every module graph across `src/` must remain acyclic.
+- **No upward feature imports**:
+  - `src/features/catalog/*` must not import `runtime`, `modes`, or `shell`.
+  - `src/features/runtime/*` must not import `modes` or `shell`.
+  - `src/features/modes/*` must not import `shell`.
+  - `src/features/modes/shared/*` must not import concrete modes (`conversation`, `roleplay`, `fanfic`, `trance`).
+- **No cross-mode imports**:
+  - `src/engine/modes/{chat,roleplay,fanfic,trance}` and `src/features/modes/{conversation,roleplay,fanfic,trance}` must never import sibling concrete modes.
+- **No React, UI store, or concrete runtime imports inside `src/engine`**:
+  - `src/engine/*` must not import `react`, `react-dom`, `zustand`, `@tauri-apps/api`, or `src/shared/api/*`.
+- **No upward imports from `src/shared`**:
+  - `src/shared/*` must not import `src/features/*` or `src/app/*`.
+- **No cross-package private folder imports**:
+  - Outside a feature package's own root, never import from another package's `components/`, `hooks/`, `stores/`, `state/`, `lib/`, `api/`, or `encounter/` directories.
+- **No raw transport imports in `src/app` or `src/features`**:
+  - Never import `@tauri-apps/api` or `src/shared/api/tauri-client.ts` directly.
+  - Never namespace-import `src/shared/api/remote-runtime.ts` or import its transport-only helpers (`invokeRemote`, `streamRemoteJsonEvents`, `streamRemoteLlm`, `remoteFetchInit`, `remoteHeaders`, `remotePrivilegedHeaders`).
+  - Never call `de-koi-server` with raw `fetch` from feature or engine code; add or extend a focused wrapper under `src/shared/api`.
 
-- `src/engine/**` importing React, Zustand stores, `@tauri-apps/api`, or `src/features/**`.
-- `src/engine/**` importing concrete `src/shared/api/**` adapters.
-- `engine/modes/chat` importing `engine/modes/roleplay` or `engine/modes/fanfic`.
-- `engine/modes/roleplay` importing `engine/modes/chat` or `engine/modes/fanfic`.
-- `engine/modes/fanfic` importing `engine/modes/chat` or `engine/modes/roleplay`.
-- `src/shared/**` importing `src/features/**`.
-- `features/catalog/**` importing `features/runtime/**`, `features/modes/**`, or `features/shell/**`.
-- `features/runtime/**` importing `features/modes/**` or `features/shell/**`.
-- `features/modes/**` importing `features/shell/**`.
-- Concrete feature modes importing each other directly: `features/modes/conversation`, `features/modes/roleplay`, and `features/modes/fanfic` are composed only by `features/modes/router`.
-- `features/modes/shared/**` importing concrete mode packages.
-- Feature code importing another package's private `components`, `hooks`, `stores`, `state`, `lib`, `api`, or `encounter` folders.
-- New or touched feature code importing `src/shared/api/tauri-client` or `@tauri-apps/api` directly instead of a focused shared API wrapper.
-- Feature, engine, or mode code calling the hostable Rust server with raw `fetch` instead of routing through `src/shared/api`.
-- Rust capability crates depending on TypeScript product concepts beyond opaque DTOs.
+## Placement Decision Checklist
 
-## Placement Questions
+Ask these questions in order before creating or moving code:
 
-Ask these before adding a file:
+1. **Does it require OS, filesystem, secrets, SQLite/storage files, local process control, or external HTTP transport?**
+   Place it in `src-tauri/crates/*` (reusable capability) and expose a thin command in `src-tauri/src/commands/storage/*`, registered in `lib.rs` and wired into `http_dispatch.rs` or `http_server.rs` when remote-capable.
+2. **Is it a typed frontend bridge to a Tauri command or remote HTTP route?**
+   Place it in a focused wrapper under `src/shared/api/`. Keep domain decisions out of it.
+3. **Is it product logic, prompt shaping, normalization, state transition, or orchestration independent of React?**
+   Place it in `src/engine/`. If it is mode-specific, put it in `src/engine/modes/<mode>`. If multiple modes share the rule, place only the neutral primitive in `src/engine/shared` or `src/engine/generation-core`.
+4. **Is it a generic UI atom, non-domain hook, pure display helper, or cross-feature UI/session store?**
+   Place it in `src/shared/{components,hooks,lib,stores}`.
+5. **Is it a resource hook, query key, or library editor?**
+   Place it in `src/features/catalog/<resource>`.
+6. **Is it a shared runtime system (generation hook, visuals overlay, world state, tracker)?**
+   Place it in `src/features/runtime/<system>`.
+7. **Is it shared UI used by multiple modes without knowing concrete mode rules?**
+   Place it in `src/features/modes/shared/{chat-ui,scene-ui}`.
+8. **Is it concrete mode UI?**
+   Place it in `src/features/modes/{conversation,roleplay,fanfic,trance}`.
+9. **Is it an app-level panel, settings flow, onboarding, discovery, plugin host, or standalone shell tool?**
+   Place it in `src/features/shell/<tool>` (or `src/app/shell` for chrome composition only).
 
-1. Does it render UI? Put it in `features` or `shared/components`.
-2. Does it coordinate shell-level UI workflows? Put it in `features/shell`.
-3. Does it coordinate concrete mode UI? Put it in `features/modes/<mode>` or `features/modes/router`.
-4. Is it shared mode UI? Put it in `features/modes/shared`.
-5. Is it a shared runtime system used by modes or shell? Put it in `features/runtime`.
-6. Is it resource data, query keys, or library editing? Put it in `features/catalog`.
-7. Does it coordinate product behavior? Put it in `engine`, usually a mode or generation layer.
-8. Does it perform privileged local work? Put it in Rust and expose a narrow command.
-9. Does it only define what TS needs from Rust? Put it in `engine/capabilities`.
-10. Is it a runtime wrapper for embedded Tauri or hostable HTTP? Put it in `shared/api`.
-11. Is it pure and reused by multiple modes? Put it in `engine/shared`, `engine/entities`, or `engine/generation-core`.
-12. Is it capability implementation glue for an engine service? Keep the port in `engine/capabilities` and the concrete shared API-backed implementation at the feature/app edge.
-13. Is it a remote-capable Rust command? Reuse the focused Rust implementation, add an explicit `http_dispatch.rs` handler, and add the command to `remote-runtime.ts` only after checking the JSON/SSE HTTP contract.
+## File-Splitting Guidance
 
-## File Splitting
+- **Rust command facades**: keep top-level command files thin (for example, `src-tauri/src/commands/storage/imports.rs` is capped at 80 lines and must not contain parsing, `serde_json::from_*`, or `std::fs::*`). Delegate into focused submodules (`service.rs`, `normalization.rs`, provider-specific files, etc.).
+- **TypeScript engine modules**: split request/types, prompt builders, pure state transitions, and service orchestration into small single-purpose files so unit tests can target pure logic directly.
+- **React features**: keep view components focused on rendering; move state coordination into `hooks/`, pure transforms into `lib/`, and modal/panel sections into `components/`.
+- **Avoid premature splitting**: do not create single-use micro-files that add indirection without clarifying ownership. Split when responsibilities diverge or a file becomes hard to review as one unit.
 
-Split when a file mixes any two of these without a strong reason:
+## Public Entrypoints Vs Convenience Barrels
 
-- UI rendering
-- storage persistence
-- provider transport
-- prompt assembly
-- mode orchestration
-- agent execution
-- Tauri command registration
-- filesystem/path safety
-- import/export parsing
-
-Prefer one module per responsibility. A large owner module can expose a small public function while implementation details live in sibling files.
-
-## Barrels And Re-exports
-
-Avoid barrels whose only purpose is convenience or legacy compatibility. If a public API is needed, create an owner file that contains real behavior, types, or a curated facade. Public feature entrypoints should make ownership clear: `index.ts` for public hooks/components/APIs, `shell.ts` for app-shell composition surfaces, `query-keys.ts` for TanStack keys, and `types.ts` for shared DTO/view-model types.
+- **Curated public entrypoints are intentional contracts**: expose only what outside packages actually need through `index.ts`, `shell.ts`, `query-keys.ts`, or `types.ts`.
+- **Do not create catch-all re-export barrels**: avoid `export * from "./..."` across unrelated internals, because catch-all barrels blur ownership, inflate bundles, and trigger circular dependency failures.
+- **Import directly inside a package**: within the same feature package or engine module, import the direct sibling file rather than looping back through the package's own `index.ts`.

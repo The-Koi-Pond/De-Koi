@@ -1,74 +1,81 @@
 # Mode Impact Map
 
-Use this before touching chat, roleplay, fanfic, or shared generation behavior.
+Use this map to verify mode boundaries before editing concrete modes or shared lower layers.
 
-## Chat
+> Note: Game mode was removed in October 2026 and must not be reintroduced. Legacy `game` patterns remain in `.dependency-cruiser.cjs` strictly as regression guards.
 
-Owner paths:
+## Concrete Mode Owners
 
-- `src/engine/modes/chat`
-- `src/features/modes/conversation`
-- shared transcript/input UI under `src/features/modes/shared/chat-ui`
-- chat data hooks and query keys under `src/features/catalog/chats`
-- chat stores under `src/shared/stores` only when they are UI/session stores
+### Conversation (Chat)
 
-Owns:
+- **Owner paths**: `src/engine/modes/chat`, `src/features/modes/conversation`
+- **Owns**:
+  - Texting-style one-on-one and group conversation surfaces, recent chat cards, and per-character bubble styles.
+  - Autonomous messaging schedules, unprompted photos, voice notes, voice call port/session binding, delivery tags, and conversation summaries.
+  - Conversation-specific character commands (`[spotify: ...]`, `[scene: ...]` trigger handoff via neutral contracts) and echo chamber / connection gate UI.
+- **Forbidden**:
+  - Importing `roleplay`, `fanfic`, or `trance` engine/UI modules.
+  - Owning Roleplay scene lifecycle, campaigns, Continuity Director, encounters, Fanfic chapter layout, or Trance script playback.
 
-- normal message send/regenerate/branch/swipe flows
-- conversation/autonomous behavior
-- schedules, summaries, awareness, command side effects
-- impersonation and direct-message prompt behavior
+### Roleplay
 
-Must not own:
+- **Owner paths**: `src/engine/modes/roleplay`, `src/features/modes/roleplay`
+- **Owns**:
+  - Roleplay scenes (planning, creation, conclusion, forking, reopening, origin pointers), starter staging, and scene background switching.
+  - Campaigns (build, context projection, background tick runner, state rollback, swipe rejection), Continuity Director, World Tick ("Let time pass"), Coach, Flesh-it-out, and Combat Encounters.
+  - Roleplay HUD panels, CYOA choices, scene sound, Roleplay tracker UI, and Roleplay sprite/visual-novel presentation.
+- **Forbidden**:
+  - Importing `chat`/`conversation`, `fanfic`, or `trance` engine/UI modules.
+  - Owning Conversation autonomous schedules, texting voice notes, Fanfic outline/chapter rules, or Trance script controls.
 
-- roleplay scene lifecycle
-- roleplay-specific prompt constraints
+### Fanfic
 
-## Roleplay
+- **Owner paths**: `src/engine/modes/fanfic`, `src/features/modes/fanfic`
+- **Owns**:
+  - AO3-style fic requests, canon lookup/drafting from chats, living outlines, chapter layout (`chapter-refs.ts`), extra side chains (`N.x`), per-version history, and unfinished chapter recovery.
+  - Automatic chapter polish, continuity/voice review passes, AO3-style chapter comment threads, "Write all remaining" batching (`batch.ts`), story ledger, fic-to-chat continuation/branching, linked chat tracking, and HTML/Markdown export.
+- **Forbidden**:
+  - Importing `chat`/`conversation`, `roleplay`, or `trance` engine/UI modules.
+  - Pulling shared chat transcript UI (`modes/shared/chat-ui`) into Fanfic's reader/request flows or leaking Fanfic prompt/chapter rules into shared generation-core.
 
-Owner paths:
+### Scripts (Trance)
 
-- `src/engine/modes/roleplay`
-- `src/features/modes/roleplay`
-- roleplay encounter UI/hooks under `src/features/modes/roleplay/encounter`
+- **Owner paths**: `src/engine/modes/trance`, `src/features/modes/trance`
+- **Owns**:
+  - Three direct-to-you script styles (Scene, Unwind, Trance), request normalization, quick start, "Help me choose" pitches, single-call script generation, and beat/legacy-phase parsing.
+  - Progressive beat reveal player, Full script/Focus toggles, animated backdrop, offline Web Audio ambience, optional read-along TTS (skipping stage cues), shareable `.trance.json` import/export, always-visible "I need out" exit control, and after-check.
+- **Forbidden**:
+  - Importing `chat`/`conversation`, `roleplay`, or `fanfic` engine/UI modules.
+  - Adding hidden agents, chat-style message lists, memory recall, or sibling mode orchestration.
 
-Owns:
+## Allowed Shared Lower Layers
 
-- scene create/fork/conclude semantics
-- scene memory and scene continuity
-- roleplay scene analysis and postprocess
-- roleplay encounters
-- visual-novel choice flow when attached to roleplay
-- roleplay sprite behavior
+When multiple modes genuinely need the same primitive, place only the mode-neutral capability in one of these layers:
 
-Must not own:
-
-- chat autonomous schedules
-
-## Shared Lower Layers
-
-Allowed shared homes:
-
-- `engine/contracts`: DTOs, schemas, constants.
-- `engine/shared`: pure utilities such as macro/text/regex/parser helpers.
-- `engine/entities`: pure entity selectors and normalizers.
-- `engine/repositories`: storage-backed repositories.
-- `engine/generation-core`: prompt/lorebook/regex/LLM message building blocks.
-- `engine/generation`: shared generation lifecycle, but not mode-specific orchestration.
-- `shared/components`: generic UI atoms.
-- `features/modes/shared/chat-ui`: shared transcript, input, overlays, settings, branch, summary, and gallery UI.
-- `features/modes/shared/scene-ui`: shared scene banner UI.
-- `features/runtime/visuals`: shared visual primitives when more than one mode needs them.
-- `features/runtime/generation`, `features/runtime/world-state`, `features/runtime/tracker`: shared runtime systems used by mode surfaces.
-
-Shared mode UI should stay mode-neutral. If a shared component needs a concrete mode action, pass that action in from the owning mode/router or move the component to the owning mode package. Do not grow `features/modes/shared` with new direct imports from `engine/modes/chat`, `engine/modes/roleplay`, `engine/modes/fanfic`, or concrete mode feature packages.
+- **Engine lower layers**:
+  - `src/engine/contracts` — shared schemas, metadata types, and constants.
+  - `src/engine/shared` — pure deterministic helpers (`text/chat-transcript.ts`, `carry-on.ts`, `sound-cues.ts`, `expressions/detect-expression.ts`, `until-aborted.ts`, `voice-session/`, macros).
+  - `src/engine/entities` and `src/engine/repositories` — neutral domain entity helpers and storage port abstractions.
+  - `src/engine/generation-core` — provider-neutral prompt assembly primitives, lorebook scanning, regex transforms, and LLM DTOs.
+  - `src/engine/generation` — generation lifecycle, streaming, replay, helper connection picker, and prompt preview/review.
+- **Shared frontend primitives**:
+  - `src/shared/components` (plus `src/shared/{hooks,lib,stores}`) — generic UI atoms, modals, and non-mode helpers.
+- **Shared mode UI**:
+  - `src/features/modes/shared/chat-ui` — shared transcript, input (with render slots), setup wizard, overlays, prompt peek, swipes, and read-aloud hooks (`use-message-speech.ts`). Must never import concrete modes.
+  - `src/features/modes/shared/scene-ui` — shared scene bars, concluded-scene card, and origin banner used by Conversation and Roleplay. Must never import concrete modes.
+- **Shared runtime UI**:
+  - `src/features/runtime/visuals` — sprites, pinned images, weather effects, and visual display modes.
+  - `src/features/runtime/generation` — `useGenerate` and runner reattach hooks.
+  - `src/features/runtime/world-state` and `src/features/runtime/tracker` — world-state store, snapshot bridge, and tracker panels.
+- **Router exception**:
+  - `src/features/modes/router` composes lazy mode surfaces and Home choices only; never add mode business logic here.
 
 ## Impact Report Questions
 
-For every mode-related change, answer:
+Answer these before and after any mode or shared-mode edit:
 
-- Which mode owns the entry point?
-- Which lower layers changed?
-- Which sibling modes could observe the shared change?
-- What verifies the changed mode?
-- What verifies no accidental sibling mode behavior changed?
+1. Which single mode owns the behavior being changed?
+2. Does the diff touch any shared lower layer (`modes/shared/*`, `features/runtime/*`, `engine/shared/*`, `engine/generation*`, `engine/contracts`)?
+3. If a shared layer changed, how does each consuming mode behave (Conversation, Roleplay, Fanfic, Trance), and were unaffected modes kept untouched?
+4. Are any new mode-specific flags or branches leaking into shared components instead of using props/slots or mode-owned wrappers?
+5. Do `pnpm check:architecture` and `pnpm typecheck` confirm zero cross-mode or upward-layer imports?

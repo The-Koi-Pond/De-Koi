@@ -1,121 +1,82 @@
-# De-Koi Repo Layout
+# De-Koi Repository Layout
 
-Use this as a quick map. The detailed source of truth for current maintenance docs is `docs/developer/architecture.html`, `docs/developer/modules.html`, and `docs/developer/impact-areas.html`.
+Quick orientation map for architecture-sensitive edits. For interactive diagrams and deeper module guides, open:
 
-For architecture-sensitive changes, also consult `docs/uml/Refactor`. That folder contains PlantUML diagrams for current refactor-era boundaries, hotspots, and decision context. The `Refactor` name reflects De-Koi's origin as a Marinara Engine refactor, not a separate legacy branch.
+- `docs/developer/architecture.html`
+- `docs/developer/modules.html`
+- `docs/developer/impact-areas.html`
+- `docs/uml/Refactor`
 
-## TypeScript
+## TypeScript Source Tree
 
-```text
-src/app/
-  React bootstrap, shell, providers, startup effects.
-
-src/features/
-  Layered React feature packages. Import direction is shell -> modes -> runtime -> catalog.
-
-src/features/catalog/
-  Resource and data owners: chats, characters, personas, lorebooks, presets, chat-presets, connections, agents, gallery, knowledge.
-
-src/features/runtime/
-  Shared runtime systems: generation, world-state, visuals, tracker.
-
-src/features/modes/
-  User mode surfaces and mode-specific UI: shared, conversation, roleplay, fanfic, trance, router.
-
-src/features/shell/
-  App-level tools: settings, connections, spotify, onboarding, mari, bot-browser, imports, notifications.
-
-src/shared/
-  Reusable frontend-only components, hooks, lib helpers, UI stores, and runtime adapters.
-
-src/shared/api/
-  Typed runtime wrappers around embedded Tauri commands/channels and the configured hostable Rust HTTP runtime. Feature code may call these. Engine code may not.
-  Do not add new raw feature imports of tauri-client; add a focused wrapper here first.
-
-src/engine/
-  React-free product engine. Owns domain rules and orchestration.
-```
+- `src/app`: React bootstrap (`App.tsx`, `main.tsx`), app-wide `providers/` (theme, extensions), `shell/` (desktop chrome, sidebars, nav rail, panel composition, detail routes), and `startup/` (boot-only sync effects).
+- `src/features/catalog`: Resource data, query keys, storage-facing types, and library/editor surfaces (`agents`, `characters`, `chat-presets`, `chats`, `connections`, `gallery`, `knowledge`, `library-folders`, `lorebooks`, `memory-maintenance`, `personas`, `presets`, `regex-scripts`, `sprites`).
+- `src/features/runtime`: Shared runtime systems used by modes and shell (`generation`, `tracker`, `visuals`, `world-state`).
+- `src/features/modes`: Concrete user modes (`conversation`, `roleplay`, `fanfic`, `trance`), shared mode UI (`shared/chat-ui`, `shared/scene-ui`), and the sole lazy mode composition point (`router`).
+- `src/features/shell`: App-level panels, modals, settings, and tools (`bot-browser`, `connections`, `deki`, `diagnostics`, `discovery`, `imports`, `music`, `notifications`, `onboarding`, `plugins`, `settings`).
+- `src/shared`: Frontend-only shared primitives (`components`, `hooks`, `lib`, `stores`, `types/generated`).
+- `src/shared/api`: Typed wrappers for embedded Tauri commands and the configured hostable Rust HTTP runtime (`tauri-client.ts`, `remote-runtime.ts`, `storage-api.ts`, `llm-api.ts`, `deki-api.ts`, `import-api.ts`, `export-api.ts`, `profile-api.ts`, `image-generation-api.ts`, `visual-assets-api.ts`, `avatar-api.ts`, `tts-api.ts`, `music-api.ts`, `local-sidecar-api.ts`, `generation-runner-api.ts`, and focused feature wrappers).
+- `src/engine`: React-free product engine and mode orchestration.
+- `src/runner`: Hosted Node generation runner bundle (`vite.runner.config.ts`) supervised by `de-koi-server` for background chat replies, fanfic batching, and server-side autonomous polling.
 
 ## Engine Layers
 
-```text
-engine/contracts       Layer 0: types, schemas, constants
-engine/core            Layer 0: result, IDs, clock, JSON primitives
-engine/capabilities    Layer 1: TypeScript ports for Rust capabilities
-engine/shared          Layer 2: pure deterministic helpers
-engine/entities        Layer 3: pure entity operations
-engine/repositories    Layer 4: capability-backed repositories
-engine/generation-core Layer 5: prompt, lorebook, regex, LLM message building blocks
-engine/agents-runtime  Layer 6: agent executor, tools, knowledge, memory
-engine/generation      Layer 7: generation lifecycle and persistence
-engine/modes           Layer 8: chat, roleplay, fanfic, trance top-level mode engines
-```
+Engine dependencies flow downward from concrete modes toward core contracts and capability ports:
 
-Higher layers may import lower layers. Lower layers may not import higher layers.
-Engine capability ports are implemented by feature/runtime/app-edge adapter code that calls `src/shared/api`; the engine itself stays host-independent.
+1. `src/engine/contracts` and `src/engine/core` — domain types, Zod schemas, constants, IDs, clock, `Result`, and JSON primitives.
+2. `src/engine/capabilities` — TypeScript port interfaces for storage, LLM, assets, voice, events, and integrations (no concrete implementations).
+3. `src/engine/shared` — pure deterministic helpers reused across domains (text, transcripts, expressions, carry-on, sound cues, macros, tracker helpers, music metadata, voice-session state machine).
+4. `src/engine/entities` — domain entity helpers and normalizers where entity-level invariants live.
+5. `src/engine/repositories` — engine-side persistence abstractions over storage capability ports.
+6. `src/engine/generation-core` — provider-neutral prompt assembly, lorebook scanning, regex transforms, context fitting, and LLM DTOs.
+7. `src/engine/agents-runtime` — agent execution, tool wiring, knowledge routing, and memory pipeline behavior.
+8. `src/engine/generation` — generation lifecycle, streaming orchestration, replay records, helper connection selection, story continuity, and prompt preview/review (plus `src/engine/deki` for the Deki-senpai entry contract).
+9. `src/engine/modes/{chat,roleplay,fanfic,trance}` — mode-owned product rules and orchestration; sibling modes never import each other.
 
-## Rust
+## Rust Layout (`src-tauri`)
 
-```text
-src-tauri/src/
-  lib.rs, state, app setup, command facades, HTTP server/dispatch, and the hostable de-koi-server binary.
+- `src-tauri/src`: Tauri host bootstrap (`lib.rs`, `app.rs`, `state.rs`), hosted runner supervisor (`runner_supervisor.rs`), and the hostable server binary (`bin/de-koi-server.rs`).
+- `src-tauri/src/commands/`: Command registration facades (`storage.rs`) and focused implementation modules under `commands/storage/` (`admin`, `agents`, `avatars`, `backgrounds`, `bot_browser/`, `canonical_memory`, `characters`, `chats`, `custom_tools`, `deki.rs` + `deki/`, `exports`, `fonts`, `game_state_snapshots`, `generation`, `http`, `images/`, `imports/`, `integrations/`, `knowledge`, `knowledge_edges`, `llm`, `media_uploads`, `profile/`, `prompts`, `sidecar`, `sprites`, `translation`).
+- `src-tauri/src/http_server.rs` and `src-tauri/src/http_dispatch.rs`: Hostable HTTP routes (such as `/health`, `/api/invoke`, `/api/llm/stream`, `/api/deki/prompt/stream`, managed asset routes, and OAuth callbacks) and explicit JSON command dispatch reusing the same Rust implementations as Tauri desktop commands.
+- `src-tauri/crates/`: Focused workspace capability crates:
+  - `core` — shared IDs, path utilities, and error types.
+  - `security` — path-safety policy, network policy, and redaction/sanitization guards.
+  - `storage` — local JSON/record persistence and atomic writes.
+  - `assets` — managed media, thumbnails, avatars, backgrounds, sprites, and voice notes.
+  - `llm` — external provider transport, streaming, and model discovery.
+  - `integrations` — music (Spotify/YouTube), TTS, translation, and external helper gateways.
+  - `sidecar` — managed local `llama-server` process, GGUF downloads, embeddings, and `sidecar:local` connection support.
 
-src-tauri/src/commands/
-  Thin Tauri command modules grouped by capability.
-
-src-tauri/src/http_dispatch.rs and http_server.rs
-  Hostable Rust runtime facade. Remote-capable JSON commands go through the explicit dispatch allowlist; streaming routes use dedicated HTTP handlers.
-
-src-tauri/crates/core/
-  errors, IDs, paths, timestamps, basic foundations.
-
-src-tauri/crates/security/
-  path safety, outbound policy, secrets, safe fetch guards.
-
-src-tauri/crates/storage/
-  raw local storage, atomic writes, manifests, repositories.
-
-src-tauri/crates/assets/
-  managed media and file/blob handling.
-
-src-tauri/crates/llm/
-  provider transport, streaming, request shaping requiring secrets/network.
-
-src-tauri/crates/integrations/
-  Spotify, TTS, translation, and external integration transport.
-```
-
-Rust owns capability execution. TypeScript owns product meaning.
-
-Hostable runtime flow:
+## Hostable Runtime Flow
 
 ```text
-src/shared/api typed wrapper
-  -> tauri-client.ts
-  -> remote-runtime.ts allowlist when remoteRuntimeUrl is configured
-  -> /api/invoke or /api/llm/stream
-  -> src-tauri/src/http_dispatch.rs or http_server.rs
-  -> existing focused Rust command/capability module
+React feature / app edge
+  -> binds engine/capabilities ports to src/shared/api wrappers
+  -> src/shared/api/*
+       -> tauri-client.ts
+            |-- embedded Tauri desktop -> src-tauri/src/lib.rs -> commands/storage/* -> crates/*
+            `-- remote runtime active  -> remote-runtime.ts (REMOTE_COMMANDS allowlist)
+                                            -> http_server.rs (/api/invoke or SSE route)
+                                            -> http_dispatch.rs -> commands/storage/* -> crates/*
 ```
 
-## UI Feature Layers
+- Desktop-only commands stay out of `REMOTE_COMMANDS` and must be listed explicitly in `NON_REMOTE_COMMANDS` inside `src-tauri/src/http_dispatch.rs`.
+- `scripts/check-remote-runtime-dispatch.mjs` verifies parity across `src-tauri/src/lib.rs`, `src-tauri/src/http_dispatch.rs`, and `src/shared/api/remote-runtime.ts`.
 
-Important feature owners:
+## UI Feature Owners And Curated Entrypoints
 
-- `features/catalog/chats`: chat data hooks, mutations, folders, query keys, and storage-facing types.
-- `features/catalog/characters`, `features/catalog/personas`, `features/catalog/lorebooks`, `features/catalog/presets`, `features/catalog/chat-presets`: library data and editing surfaces.
-- `features/catalog/sprites`: shared sprite query keys, types, and React Query hooks for character and persona sprite owners.
-- `features/catalog/connections`, `features/catalog/agents`, `features/catalog/gallery`, `features/catalog/knowledge`: data owners and resource hooks.
-- `features/runtime/generation`: generation hook binding UI state and capability adapters to engine generation.
-- `features/runtime/world-state`, `features/runtime/visuals`, `features/runtime/tracker`: shared runtime systems used by modes and shell.
-- `features/modes/shared/chat-ui`: shared transcript, message, input, overlay, settings, branch, summary, gallery, and quick-switcher UI.
-- `features/modes/shared/scene-ui`: shared scene banner UI.
-- `features/modes/conversation`: conversation surface, setup, recent chats, and autonomous conversation UI.
-- `features/modes/roleplay`: roleplay surface, HUD, choices, encounters, scene controls, and roleplay tracker UI.
-- `features/modes/fanfic`: fanfic request form, outline review, and chapter reader; generation runs through `engine/modes/fanfic` on the shared pipeline.
-- `features/modes/trance`: trance session form, one-line-at-a-time player with its ways out, and the after-check; the script is written by `engine/modes/trance` in one model call.
-- `features/modes/router`: the only concrete mode composition point.
-- `features/shell/settings`, `features/shell/connections`, `features/shell/spotify`, `features/shell/onboarding`, `features/shell/mari`, `features/shell/bot-browser`, `features/shell/imports`, `features/shell/notifications`: app-level tools and shell workflows.
+Cross-package callers import only curated public entrypoints at a feature package root:
 
-Cross-package imports should use curated public files such as `index.ts`, `shell.ts`, `query-keys.ts`, and `types.ts`. Shared UI belongs in `src/shared/components` only when it is genuinely generic across the app, not merely shared by concrete modes.
-Existing broad files such as mode composition surfaces are not precedent for new product behavior; move new logic to the owning mode, runtime, catalog, engine, or capability module.
+- `index.ts` — primary public API for hooks, components, and types used by higher layers or peers.
+- `shell.ts` — app-shell lazy composition surface for panels, modals, detail routes, and top-level views.
+- `query-keys.ts` — TanStack Query key ownership for catalog resources.
+- `types.ts` — shared view-model and DTO types owned by the package.
+
+Key UI owner examples:
+
+- `catalog/chats`: chat records, messages, branches, swipes, memories, and query keys (rendering belongs in `modes/shared/chat-ui`).
+- `catalog/characters`, `catalog/personas`, `catalog/sprites`: library hooks, editors, and shared sprite hooks/editors.
+- `catalog/connections`, `catalog/lorebooks`, `catalog/presets`, `catalog/agents`, `catalog/knowledge`, `catalog/regex-scripts`, `catalog/memory-maintenance`: resource owners and reusable catalog editors.
+- `runtime/generation`, `runtime/world-state`, `runtime/visuals`, `runtime/tracker`: shared generation hook (`useGenerate`), world-state store/bridge, visual overlays, and tracker UI.
+- `modes/router`: `ModeSurface` and Home mode choices (the only React package allowed to compose concrete modes).
+- `shell/*`: settings, connections management UI, Deki-senpai, discovery, plugins, imports, bot browser, onboarding, notifications, diagnostics, and music controls.

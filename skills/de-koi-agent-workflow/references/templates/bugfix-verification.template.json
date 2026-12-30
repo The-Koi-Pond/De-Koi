@@ -30,7 +30,7 @@
   "pr": {
     "url": "",
     "evidencePublished": false,
-    "checks": "not run",
-    "automatedReview": "not checked"
+    "checks": [],
+    "automatedReview": ""
   }
 }

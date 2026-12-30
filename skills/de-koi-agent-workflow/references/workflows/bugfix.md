@@ -1,59 +1,70 @@
 # Bugfix Workflow Card
 
-Use this when the user gives a bug report, screenshot, failing check, broken UI action, provider/storage/import/generation problem, or "fix this" request.
+Use this card when fixing a bug, regression, broken check, or unexpected runtime behavior in De-Koi. Pair it with
+`skills/de-koi-bugfix-discipline/SKILL.md` for root-cause discipline and `skills/de-koi-architecture-guard/SKILL.md`
+whenever architecture-sensitive boundaries are involved.
 
 ## Core Loop
 
-1. Read the report completely.
-2. Restate the failing behavior in one short paragraph.
-3. Load `skills/de-koi-bugfix-discipline/SKILL.md`.
-4. Name the cheap gate first: core claim, likely owner/lane, risk level, and proof target.
-5. Name the main code-smell risk when the bug is not tiny.
-6. Reproduce before editing when practical; if not practical, state the closest representative proof.
-7. Trace one hypothesis at a time across UI, feature API/hook, engine, shared API adapter, Tauri command, and Rust capability as needed.
-8. Fix the lowest correct owner, not the most convenient caller.
-9. Remove obsolete fake-success, catch-and-ignore, old-shape compatibility, broad default, or placeholder branches exposed by the fix.
-10. Verify the original repro or closest representative path no longer fails.
-11. Run the checks that match the touched area.
-12. Report root cause, files changed, docs/release-note status when relevant, verification, related issues not fixed, and manual blockers.
+1. State the failing behavior in one concrete sentence and name the core claim.
+2. Establish the cheapest deterministic reproduction before editing (existing test, temporary uncommitted local
+   harness, route/module repro, jsdom component check, or browser/Tauri repro when visual/runtime behavior is the
+   claim).
+3. Trace the real owner boundary (`src/engine`, `src/features`, `src/shared/api`, `src-tauri`, or `cross-boundary`)
+   rather than patching a symptom in a consumer.
+4. Implement the narrow root-cause fix without fake success, silent catches, broad defaults, or UI-only masks over
+   broken contracts.
+5. Re-run the reproduction and the matching lane check (`pnpm typecheck`, `pnpm build`, `pnpm check:architecture`,
+   `cargo check --manifest-path src-tauri/Cargo.toml`, or targeted Vitest).
+6. Remove any temporary `[DEBUG-*]` logs and uncommitted repro harnesses before reporting.
 
-Ordinary bugfix language means local fix and verification. Commit, push, PR
-creation, CI polling, screenshot upload, ready marking, and merge
-start only after an explicit shipping request.
+## Local-by-Default vs PR Gate
 
-Do not run full `pnpm check` for every ordinary local bugfix. Use the focused
-proof and the matching lane validation command. When the user asks to ship, push,
-open a PR, or mark ready, switch to the PR workflow and run full `pnpm check`
-there before the PR leaves local hands.
+- Ordinary bugfix requests ("fix X", "why is Y broken") stay **local by default**: repair and verify in the working
+  tree, then report the receipt.
+- Do not commit, push, open a draft PR, poll CI, mark ready, or merge until the user explicitly requests shipping.
+- Escalate from the matching lane check to full `pnpm check` when transitioning to a PR, touching risky cross-lane
+  boundaries, or preparing a ready-for-review handoff.
 
-## Fast + Cheap Tiering
+## Fast/Cheap Tiering
 
-- Tiny local path: use this for narrow, low-risk, machine-provable bugs that do not touch schema/version/dependency/auth/storage/import/export/prompt/provider/security-sensitive paths, cross-entrypoint behavior, PR state, or browser-evidence-dependent claims. Do not create a full ledger by default. Finish with a compact receipt: `Claim`, `Proof`, `Validation`, `Files`, `Risk`, and `Vault`.
-- Full workflow path: use the ledger, proof-health, and fast-lane helpers for nontrivial, risky, PR-affecting, cross-boundary, browser-evidence-dependent, or uncertain bugs. If risk appears during a tiny fix, stop treating it as tiny and upgrade the workflow.
-- Exploration budget: read the report completely, then inspect the likely owner path and direct callers first. Pivot only after the current hypothesis is falsified; do not search broadly just to feel safer.
+Choose the lightest tier that honestly matches the risk:
+
+- **Tiny local bug path**: Use for narrow, low-risk, machine-provable fixes inside a single lane.
+  - Pre-edit gate: state only core claim, likely owner lane, risk level, and proof target.
+  - Skip the full automation ledger.
+  - Close with the compact receipt (`Claim / Proof / Validation / Files / Risk / Vault`).
+- **Full ledger path**: Escalate immediately when the bug is nontrivial, PR-affecting, cross-boundary,
+  storage/import/export/prompt/provider/security-sensitive, dependent on browser evidence, or uncertain.
+  - Initialize a `scratch/` ledger with `.agents/automation/scripts/automation-ledger.mjs` (or mirror
+    `../templates/bugfix-verification.template.json`).
+  - Complete `contractLaneGate` (`../templates/contract-lane-gate.template.json`) and `claimBoundary`/`proofRows`.
+  - Validate with `node .agents/automation/scripts/proof-health.mjs <ledger>`.
 
 ## Proof Rule
 
-Proof must cover the user-facing symptom or core behavior, not merely the edited line. Risky work needs representative positive rows, realistic negative controls, and explicit manual blockers for anything untested.
+For risky or boundary fixes, pick the matching pack in `../bug-class-proof-packs.md`:
 
-For risky or boundary fixes, consult `../bug-class-proof-packs.md` before
-PR handoff so adjacent invariants are checked with the focused proof
-instead of discovered later in review.
+- Prove at least one **positive row** (the intended path works).
+- Prove at least one **contradiction / negative-control row** (invalid, empty, unauthorized, or near-miss input fails
+  honestly without faking success).
+- Prove **legacy/default rows** whenever storage, migration, compatibility, or upgrade formats are involved.
+- Apply the `Durable test rationale` gate before committing any new test file: state the regression or risky invariant,
+  why existing proof is insufficient, and why the test is narrow.
 
-Before nontrivial edits, use the smallest useful architecture gate: tiny fixes name only the cheap gate; normal fixes also name callers and contracts; risky or cross-layer fixes trace boundary path, input/output/persistence/error behavior, dependency direction, shared-code justification, forbidden shortcuts avoided, and docs/skills impact.
+## Common Evidence by Bug Class
 
-When machine proof cannot cover the whole claim, manual tests must name the start command, exact app path or route, action sequence, expected result, failure signal, and any unverified mode/provider/viewport/platform/data coverage.
-
-The maintainer review must also check shape. A passing repro is not enough if the fix adds new bloat, repeated conditionals, shotgun surgery, duplicate/dead code, speculative wrappers, direct engine-to-Tauri coupling, or cross-mode coupling. Blocking smells get fixed before done; small contained smells become review notes.
-
-## Common Evidence
-
-- UI bug: cheapest proof that exercises the claim. Use existing test output,
-  temporary uncommitted tests or harnesses, route/module repros, or
-  jsdom/component proof before Playwright;
-  capture real-app before/after screenshots when visual/browser state is the
-  claim or when an explicit shipping flow needs reviewer-visible UI evidence.
-- Backend, engine, or logic bug: focused repro output before and after.
-- Build or type bug: failing command output before and passing command output after.
-- Risky data path: risk claim matrix plus focused proof review.
-- User-facing fix: repo-defined docs or release-note entry when one exists and the change belongs there, or explicit `Docs/release notes: not needed` reason.
+- **Storage / import / export**: Empty selection, omitted vs explicit empty fields, partial failure/rollback, path
+  traversal or reserved filenames, current + legacy fixtures, exact user-visible error/success copy, and Tauri vs HTTP
+  parity when remote-capable.
+- **Prompt / generation / hidden commands**: Advertised vs parsed vs executed command parity, mode gating across
+  `chat`/`roleplay`/`fanfic`/`trance`, unsupported-provider error path, failing executor does not emit success copy,
+  and assembled prompt/request snapshot or harness output.
+- **Stream / runtime contracts**: Producer/consumer event parity, legacy stream variant parsing, embedded Tauri vs
+  remote HTTP contract parity, and failing producer row proving the consumer does not invent success.
+- **Cache / file cleanup / media mutations**: Success-before-cleanup ordering, failed mutation leaving originals
+  intact, unchanged asset preserved, out-of-root path rejected, and no orphaned duplicates on retry.
+- **Metadata / schedule / memory / state shape**: Unknown fields preserved on round-trip, sibling identity untouched,
+  legacy/default rows still load, partial updates mutate only named fields, and normalized imports keep stable IDs.
+- **UI / visual / layout regressions**: Real browser or jsdom evidence matching the claim, with screenshots kept in
+  `scratch/` locally and attached via GitHub/gist URLs if shipping a PR.

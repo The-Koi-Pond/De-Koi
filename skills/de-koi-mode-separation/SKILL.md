@@ -1,49 +1,52 @@
 ---
 name: de-koi-mode-separation
-description: "Enforce De-Koi's strict separation between chat/conversation, roleplay, and fanfic mode. Use when changing mode engines, mode UI, autonomous chat, schedules, summaries, roleplay scenes, sprites, encounters, visual novel choices, fanfic chapters, generation guide routing, prompt assembly, or any shared code that could affect more than one mode."
+description: "Enforce strict ownership and isolation across De-Koi's sibling product modes (Conversation/Chat, Roleplay, Fanfic, and Trance/Scripts) while keeping shared lower layers neutral and preventing legacy Game mode reintroduction. Use before edits touching any mode UI, mode engine folder, mode router, or shared chat/scene UI."
 ---
 
 # De-Koi Mode Separation
 
-## Overview
+De-Koi ships four distinct product modes: **Conversation** (`chat`), **Roleplay** (`roleplay`), **Fanfic** (`fanfic`), and **Scripts** (`trance`). Each mode owns its own workflow, prompts, state transitions, and UI surface.
 
-Use this skill whenever a change touches chat, roleplay, fanfic, or shared generation paths. The goal is to keep each product path explicit so a fix in one mode does not silently change another.
-
-## Load First
-
-Read `references/mode-impact-map.md` when you need owner paths, allowed sharing, or impact checks.
+**Historical guard**: Game mode was removed in October 2026 and must not be reintroduced. Do not add new `game` mode routes, UI surfaces, engine orchestration, or mode-switch branches.
 
 ## Mode Owners
 
-- Chat owns normal conversation, autonomous messaging, schedules, summaries, awareness, direct messages, impersonation, and character commands.
-- Roleplay owns roleplay scenes, roleplay scene memory, scene analysis, roleplay encounters, roleplay sprites, and visual-novel choices.
-- Fanfic owns the request, outline, chapter generation guide, and reader. Game mode was removed in October 2026; do not reintroduce Game-only paths.
+- **Conversation / Chat**: `src/engine/modes/chat` + `src/features/modes/conversation`
+- **Roleplay**: `src/engine/modes/roleplay` + `src/features/modes/roleplay`
+- **Fanfic**: `src/engine/modes/fanfic` + `src/features/modes/fanfic`
+- **Scripts / Trance**: `src/engine/modes/trance` + `src/features/modes/trance`
+- **Mode Router (composition only)**: `src/features/modes/router` — the sole React package allowed to lazy-compose concrete mode surfaces and render Home mode choices. It owns no mode business rules.
 
-## Required Checks
+## Before Editing
 
-Before editing:
-
-1. Identify the active mode or modes.
-2. Identify the mode-owned entry point.
-3. Identify lower-layer helpers that are safe to share.
-4. Verify no top-level mode imports another top-level mode.
-5. Verify shared mode UI is receiving mode-owned callbacks or lower-layer data, not learning a concrete mode's orchestration.
-6. State whether generation, prompt assembly, storage, assets, or UI are also impacted.
-
-After editing:
-
-1. Verify the target mode path.
-2. Check sibling modes for accidental behavior changes when a shared layer changed.
-3. Document the mode impact in the final response.
+1. Identify the single owning mode (or confirm the change belongs in a lower shared layer).
+2. Read `references/mode-impact-map.md` to confirm what belongs inside that mode vs what is forbidden.
+3. Check whether any touched shared file (`features/modes/shared/*`, `features/runtime/*`, `engine/shared/*`, `engine/generation-core/*`, `engine/generation/*`) is consumed by other modes.
+4. Confirm you are not introducing cross-mode imports or mode-specific conditionals into neutral shared layers.
 
 ## Sharing Rules
 
-- Share only lower-layer primitives: contracts, storage ports, repositories, LLM transport, generic transcript helpers, deterministic parsers, asset IO, generic UI atoms.
-- Do not share orchestration, prompts, memory semantics, state transitions, or scene logic across modes.
-- If two modes need similar behavior, extract a smaller lower-layer primitive and keep each mode's orchestration separate.
-- Do not add a mode flag to a generic function when a mode-owned service would make the behavior explicit.
-- If a shared mode UI file needs concrete chat, roleplay, or fanfic behavior, move that UI to the owning mode or pass a mode-owned callback from the concrete mode/router. Do not add new concrete mode engine imports to shared UI as a shortcut.
+- **Share lower-layer primitives only**: reusable UI widgets, neutral transcript readers, generation pipeline mechanics, visual overlays, and world-state/tracker plumbing belong in allowed lower layers (`engine/{contracts,shared,entities,repositories,generation-core,generation}`, `shared/components`, `features/modes/shared/{chat-ui,scene-ui}`, `features/runtime/{visuals,generation,world-state,tracker}`).
+- **Never share mode semantics across siblings**: do not share prompt phrasing, turn/scene orchestration, autonomous scheduling, campaign/director logic, fic chapter/outline workflows, trance script pacing, or mode-specific memory semantics between sibling modes.
+- **Cross-mode bridges stay narrow and data-driven**: flows like carrying a chat into Roleplay, drafting a Fanfic from a chat, or opening a Script from a chat must read neutral transcript helpers (such as `src/engine/shared/text/chat-transcript.ts` or `src/engine/shared/carry-on.ts`) and persisted chat metadata rather than importing a sibling mode's internals.
+- **Use extension slots for mode-specific UI**: when `modes/shared/chat-ui` needs a mode-specific control (such as Roleplay's Coach or Flesh-it-out actions), pass render props or callbacks from the concrete mode instead of branching on mode internals inside shared UI.
+
+## After Editing
+
+1. Run `pnpm check:architecture` to verify `.dependency-cruiser.cjs` cross-mode and `modes/shared` isolation rules pass.
+2. Run `pnpm typecheck` (and `pnpm build:runner` if shared generation or Fanfic runner paths changed).
+3. Review every mode impacted by any shared-layer change and report the reviewed sibling modes explicitly.
 
 ## Rejection Rules
 
-Reject fixes that route fanfic through roleplay, roleplay through chat, or all modes through one generic prompt/orchestrator with guide strings. That hides product behavior and makes bugs spread.
+Reject and redesign any change that:
+
+- Imports one concrete mode (`chat`/`conversation`, `roleplay`, `fanfic`, `trance`) from another concrete mode.
+- Imports a concrete mode from `src/features/modes/shared/*`, `src/features/runtime/*`, or `src/features/catalog/*`.
+- Moves mode-specific prompt logic, memory policy, or turn orchestration into `engine/generation-core`, `engine/shared`, or `modes/shared/chat-ui`.
+- Copies a sibling mode's orchestration file instead of extracting a neutral primitive into a lower layer.
+- Reintroduces removed Game mode code, UI toggles, or routes.
+
+## References
+
+- `references/mode-impact-map.md` — per-mode owners, responsibilities, forbidden responsibilities, allowed shared layers, and impact review questions.

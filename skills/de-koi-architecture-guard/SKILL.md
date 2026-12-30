@@ -1,50 +1,59 @@
 ---
 name: de-koi-architecture-guard
-description: "Protect De-Koi's layered Tauri and hostable Rust runtime architecture, module ownership, dependency direction, explicit imports, Rust capability boundaries, shared-code placement, HTTP pipeline, and file-splitting discipline. Use when changing folders, imports, shared modules, TypeScript engine layers, Tauri/HTTP command wrappers, Rust capability crates, repositories, adapters, feature APIs, or any code structure that could widen impact area."
+description: "Protect De-Koi's layered Tauri desktop and hostable Rust runtime architecture across React features, the React-free engine, typed shared API adapters, HTTP dispatch, and Rust capability crates. Load before edits affecting imports, file layout, shared APIs, runtime adapters, Tauri or HTTP boundaries, Rust capabilities, storage, providers, import/export, or cross-feature behavior."
 ---
 
 # De-Koi Architecture Guard
 
-## Overview
+Use this skill before any architecture-sensitive change in De-Koi. It protects layer direction, explicit runtime boundaries, clean module ownership, and maintainable file sizes across TypeScript and Rust.
 
-Use this skill to keep De-Koi readable and modular while changing code. The goal is to build with stable bricks: small owner modules, explicit contracts, narrow adapters, and visible dependency direction.
+## Core Architecture Principles
 
-## Load First
+- **Own behavior in the right layer**: product rules and mode orchestration live in `src/engine`, React UI lives in `src/features`, typed runtime wrappers live in `src/shared/api`, and privileged or hostable capabilities live in `src-tauri`.
+- **Keep `src/engine` React-free and host-independent**: engine modules depend on capability ports from `src/engine/capabilities`, never on React, Zustand, `@tauri-apps/api`, or concrete `src/shared/api` adapters. Feature, runtime, or app-edge code binds those ports to `src/shared/api` wrappers.
+- **Flow UI dependencies strictly downward**: feature packages follow `shell -> modes -> runtime -> catalog`. Never import upward across feature layers or sideways across concrete sibling modes.
+- **Route all runtime calls through focused wrappers**: app and feature code calls focused modules under `src/shared/api`, never raw `@tauri-apps/api`, `tauri-client.ts`, transport-only `remote-runtime.ts` helpers, or raw remote-runtime `fetch`.
+- **Keep remote-capable behavior on one explicit HTTP pipeline**:
+  `src/shared/api` wrapper -> `tauri-client.ts` / `remote-runtime.ts` allowlist -> `/api/invoke` or dedicated `http_server.rs` route -> `http_dispatch.rs` -> focused Rust crate or command module.
+- **Import from public owner entrypoints**: cross-package imports must target curated public files (`index.ts`, `shell.ts`, `query-keys.ts`, `types.ts`), never another package's private `components`, `hooks`, `stores`, `state`, `lib`, `api`, or `encounter` folders.
 
-Read these references only when needed:
+## Before Editing Checklist
 
-- `references/repo-layout.md` for the current architecture map and owner paths.
-- `references/dependency-boundaries.md` for import direction and placement decisions.
-- `docs/uml/Refactor` for PlantUML architecture diagrams about refactor-era boundaries, current hotspots, and architecture decision context.
+1. Name the primary owner/lane: UI feature (`catalog`, `runtime`, `modes`, or `shell`), TypeScript engine layer, shared API adapter, embedded Tauri command, hostable HTTP dispatch, Rust capability crate, or docs/tooling.
+2. Check the current layout and rules in `references/repo-layout.md` and `references/dependency-boundaries.md`.
+3. Consult `docs/uml/Refactor` when modifying cross-layer boundaries, hotspots, or runtime contracts.
+4. If adding or changing a Tauri command that should work over `de-koi-server`, plan all five links in the pipeline together (`src/shared/api/*`, `src/shared/api/remote-runtime.ts`, `src-tauri/src/lib.rs`, `src-tauri/src/http_dispatch.rs` or `http_server.rs`, and the focused Rust module). If a command is desktop-only, list it explicitly in `NON_REMOTE_COMMANDS` in `src-tauri/src/http_dispatch.rs`.
+5. State the matching proof command up front, starting with `pnpm check:architecture`.
 
-Also keep the root `AGENTS.md` in force.
+## File-Splitting Discipline
 
-## Workflow
-
-1. Name the owner before editing: UI feature, TypeScript engine layer, shared API runtime adapter, embedded Tauri command, hostable HTTP dispatch, or Rust capability.
-2. List imports the changed module may use. If an import crosses a boundary, redesign before patching.
-3. Keep behavior in its owner. Move reusable logic down to a lower layer instead of sideways into another mode or feature.
-4. If engine code needs storage, LLM, assets, or integrations, pass a port from `src/engine/capabilities`; implement that port at the feature/app edge with `src/shared/api` wrappers.
-5. Prefer direct owner imports over barrels or compatibility shims.
-6. Split large mixed files when adding behavior would make the file broader.
-7. If the behavior is remote-capable, route it through the explicit HTTP pipeline: typed shared API wrapper -> `tauri-client.ts` / `remote-runtime.ts` allowlist -> `/api/invoke` or a dedicated `http_server.rs` route -> explicit `http_dispatch.rs` handler -> focused Rust module.
-8. Update docs or skill references when a durable architecture decision changes.
-9. Report the impact area and dependent areas reviewed.
-
-## Placement Rules
-
-- Product rules live in `src/engine`, not Rust and not React components.
-- React feature code lives in layered packages under `src/features/<layer>/<package>` and calls hooks, feature APIs, or shared API adapters through public entrypoints.
-- Generic UI and browser-only utilities live in `src/shared`.
-- Runtime wrappers live in `src/shared/api`; they may call embedded Tauri invoke or the configured hostable Rust HTTP runtime.
-- New or touched feature code should call typed wrappers in `src/shared/api`, not import `invokeTauri` from `tauri-client.ts` directly.
-- Remote-capable command names must be explicitly allowlisted in `src/shared/api/remote-runtime.ts` and explicitly handled in `src-tauri/src/http_dispatch.rs`.
-- Use `src-tauri/src/http_server.rs` for dedicated HTTP routes such as streaming SSE; keep JSON command reuse behind `http_dispatch.rs`.
-- Privileged local IO, storage, secrets, provider transport, and native integrations live in Rust.
-- Mode-neutral deterministic helpers live below modes in `engine/shared`, `engine/entities`, or `engine/generation-core`.
+- Keep Rust command facades (such as `src-tauri/src/commands/storage/imports.rs` and `sidecar.rs`) thin; delegate parsing, normalization, coordination, and filesystem work to focused submodules or crates.
+- Split growing React surfaces into focused subcomponents, hooks, and pure `lib/` helpers rather than turning one file into a catch-all controller.
+- Keep `src/shared/api` files narrow and typed. When orchestration, retries, or domain state accumulate in an adapter, move that logic to `src/engine` or the owning feature.
+- Prefer direct imports from the real owner over convenience barrel files that hide circular imports or expose private internals.
 
 ## Stop Conditions
 
-Pause and re-evaluate if the change requires a feature-level generic router, a broad catch-all helper, cross-mode imports, direct Tauri or HTTP calls from engine code, React imports from engine code, a feature-level raw `invokeTauri` call, or a new fallback branch for old runtime shapes. Those are architecture smells in this repo.
+Stop and redesign or raise the boundary decision before editing if any of the following occur:
 
-The hostable runtime's `/api/invoke` dispatch is the boundary exception. It must stay explicit, allowlisted, and backed by the same focused Rust capability modules as the embedded Tauri commands.
+- An engine module seems to need React hooks, Zustand stores, `@tauri-apps/api`, or a concrete `src/shared/api` import.
+- A lower UI layer (`catalog`, `runtime`, or `modes/shared`) needs to import from a higher layer or concrete mode.
+- Two sibling modes (`chat`/`conversation`, `roleplay`, `fanfic`, `trance`) need to import each other's internals.
+- A feature wants to bypass `src/shared/api` with raw `invokeTauri` or direct `fetch` to `de-koi-server`.
+- A remote-capable feature would require silent browser fallbacks or exposing raw host filesystem paths instead of managed asset/storage APIs.
+- A single Rust command facade or service module is absorbing unrelated parsers or crossing `scripts/check-rust-structure.mjs` limits.
+
+## Verification
+
+Run the checks that match the touched boundary:
+
+- Architecture, import graph, runtime boundaries, remote dispatch, and Rust structure: `pnpm check:architecture`
+- Frontend types and bundling: `pnpm typecheck` and `pnpm build`
+- Rust commands, HTTP server/dispatch, and crates: `cargo check --manifest-path src-tauri/Cargo.toml --workspace`
+- Docs and skills updates: `pnpm check:docs`
+
+## References
+
+- `references/repo-layout.md` — directory map, engine layers, Rust crate layout, hostable runtime flow, and UI feature owners.
+- `references/dependency-boundaries.md` — allowed vs forbidden imports, placement checklist, file splitting, and public entrypoint rules.
+- `docs/uml/Refactor` — PlantUML architecture diagrams for boundary and hotspot decisions.

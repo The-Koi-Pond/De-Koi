@@ -1,66 +1,73 @@
-# De-Koi Proof Template Index
+# Proof Templates and Automation Index
 
-Use these templates only when they add clarity. Tiny tasks do not need ceremony.
+Use this index to pick the right proof pack, template, automation helper, and self-review check for a De-Koi slice.
 
-## Pack-Derived Templates
+## Proof Packs and Templates
 
-- `bug-class-proof-packs.md`: targeted adjacent-invariant proof rows for risky
-  bug classes without making tiny bugfixes heavier.
-- `templates/bugfix-verification.template.json`: structured bugfix proof ledger for risky fixes, UI regressions with screenshots, or PR-affecting bugs.
-- `templates/risk-claim-matrix.template.json`: claim-boundary proof rows for storage, import/export, user data, prompt/provider/parser, auth/secrets, destructive actions, compatibility, and new abstractions.
-- `templates/reviewer-thread-ledger.template.json`: PR inline review or automated review thread tracking.
-- `templates/pr-proof-block.md`: PR proof block for the final PR body or ready-for-review update.
-- `templates/status-snippets.md`: compact status, verdict, PR, debt, and mud-risk report shapes.
+- `references/bug-class-proof-packs.md` — adjacent invariants, cheap proof rows, wrong fixes to avoid, and likely
+  validation commands for five risky bug classes (storage/import/export, prompt/generation/hidden commands,
+  stream/runtime contracts, cache/file cleanup/media mutations, and metadata/schedule/memory/state shape).
+- `references/templates/contract-lane-gate.template.json` — required owner-lane contract gate for risky or
+  cross-boundary work (`brokenContract`, `producer`, `consumer`, `impliedContract`, `actualEnforcement`,
+  `primaryOwnerLane`, `primaryOwnerDetail`, `consumerOnlyLanes`, `wrongLaneFixToAvoid`, `regressionProof`).
+- `references/templates/bugfix-verification.template.json` — structured bugfix verification record covering claim,
+  scope, before/after reproduction, risk matrix, manual blockers, and PR status.
+- `references/templates/risk-claim-matrix.template.json` — claim-boundary matrix capturing entrypoints, current and
+  legacy paths/formats, positive and negative rows, grounded facts, user-action copy, and manual blockers.
+- `references/templates/reviewer-thread-ledger.template.json` — structured tracking of inline PR review threads,
+  classifications (`fix`, `defer`, `pushback`), approved reply drafts, and human-resolution status.
+- `references/templates/pr-proof-block.md` — paste-ready PR proof summary block for validation notes.
+- `references/templates/status-snippets.md` — concise status and closeout report snippets for chat updates.
 
-## De-Koi Manual Verification
+## Manual Verification Script Shape
 
-Use when machine checks cannot prove the full claim.
+When a claim requires human or interactive verification (desktop Tauri packaging, live provider auth, hardware audio,
+or visual inspection), include a short repeatable script:
 
-```text
-Start command:
-App path or route:
-Action sequence:
-Expected result:
-Failure signal:
-Unverified coverage:
-```
+1. **Setup**: Branch/commit, run mode (Tauri desktop, web shell, remote runtime, or Docker), and required fixture or
+   setting.
+2. **Steps**: Exact numbered clicks, inputs, or commands.
+3. **Expected result**: Concrete observable state, copy, or persistence outcome.
+4. **Negative / edge check**: At least one invalid, empty, canceled, or sibling-mode check that confirms no silent
+   fallback or spillover.
+5. **Cleanup**: How to reset temporary fixtures or settings after verification.
 
-Name unverified mode, provider, viewport, platform, data shape, or legacy path explicitly.
+## Final Report Shape
 
-## Final Report
+Every code-changing task closes with a concise, outcome-first summary covering:
 
-```text
-Behavior changed:
-Files/modules:
-Impact area:
-Dependent areas reviewed:
-Verification:
-Manual QA:
-Risk:
-Debt:
-Mud risk:
-```
+- **Outcome / Claim**: What behavior changed and whether the core claim is proven.
+- **Files touched**: Primary files and modules modified, grouped by owner lane.
+- **Impact areas reviewed**: Adjacent callers, sibling modes, embedded vs remote runtime paths, or docs checked.
+- **Proof & validation**: Exact commands, tests, or harnesses run and their observed results (distinguishing CI/test
+  proof from browser/Tauri runtime proof).
+- **Debt**: `none`, `intentional` (tracked follow-up), `pre-existing` (untouched outside slice), or `introduced`
+  (explain why and where it is tracked).
+- **Mud risk**: `low`, `medium`, or `high` — likelihood that the touched boundary or coupling could create future
+  regressions, with a one-line reason.
+- **Remaining risk / blockers**: Untested paths, manual verification items, or open decisions.
 
-Use `Debt: none` when no known debt remains. Otherwise classify as `deliberate-prudent`, `inadvertent-prudent`, `deliberate-reckless`, or `inadvertent-reckless` and name the follow-up.
+## Canonical Automation Helpers
 
-Use `Mud risk: none` when the change keeps ownership clear. Otherwise classify as `throwaway-code-survived`, `piecemeal-growth`, `keep-it-working-pressure`, `shearing-layer-drift`, `swept-under-rug`, or `reconstruction-needed` and name containment.
+All workflow helpers live under `.agents/automation/scripts/` and read/write ledgers under untracked `scratch/`:
 
-## Repo Automation
+- `node .agents/automation/scripts/automation-ledger.mjs <init|start|set|append|event|finish|validate> <file> ...`
+- `node .agents/automation/scripts/proof-health.mjs <ledger> [--json]`
+- `node .agents/automation/scripts/pr-health.mjs <pr-number> [--repo The-Koi-Pond/De-Koi] [--ledger <path>] [--for-ready] [--pr-json <path>] [--threads-json <path>]`
+- `node .agents/automation/scripts/publish-evidence.mjs --url <github-or-gist-url> [--ledger <path>]`
 
-- Canonical proof-health script: `.agents/automation/scripts/proof-health.mjs`
-- Canonical automation-ledger script: `.agents/automation/scripts/automation-ledger.mjs`
-- Canonical risk classifier: `.agents/automation/scripts/risk-classifier.mjs`
-- PR health helper: `.agents/automation/scripts/pr-health.mjs`
-- Root fixture entrypoint: `pnpm check:agent-workflow`
+Run `pnpm check:agent-workflow` whenever modifying workflow scripts, templates, or proof-health rules to verify all
+proof-health fixtures, risk classification rules, `scratch/` cleanliness, and PR-health pagination guards.
 
-## Maintainer Self-Review
+## Maintainer Self-Review Checklist
 
-Ask before saying done:
+Before handing off a local fix or marking a PR ready:
 
-- Does the implementation match the actual user problem?
-- Does proof demonstrate the real claim?
-- What user path did proof fail to prove?
-- What adjacent legacy or default path could contradict the claim?
-- Did the diff preserve De-Koi's owner modules and dependency direction?
-- Did the diff add bloat, repeated conditionals, shotgun surgery, disposable code, or coupling?
-- Are docs, skills, or repo-defined release notes needed for the durable decision?
+- [ ] Root cause is fixed in the owning lane (`src/engine`, `src/features`, `src/shared/api`, or `src-tauri`), not masked in a consumer.
+- [ ] Architecture and mode boundaries hold (`pnpm check:architecture` passes when imports, wrappers, or Rust layout changed; no cross-mode spillover among `chat`, `roleplay`, `fanfic`, and `trance`).
+- [ ] Risky or boundary changes include positive rows, contradiction/negative rows, legacy/default rows where relevant, and a complete `contractLaneGate`.
+- [ ] Any committed test file includes a stated `Durable test rationale`; throwaway repro harnesses remain uncommitted.
+- [ ] No files under `scratch/` are tracked, no temporary screenshots are committed under `docs/pr-evidence/`, and no secrets or local paths appear in external text.
+- [ ] Branch name, commits, PR title/body, and issues contain zero AI/tool authorship labels (`pnpm check:workflow-names`).
+- [ ] `Feature Discoverability` (`src/features/shell/discovery/`) and `Docs and release impact` match the actual change.
+- [ ] Matching validation checks passed locally, and full `pnpm check` passed before PR push or ready-for-review.

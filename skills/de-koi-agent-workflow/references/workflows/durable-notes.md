@@ -1,37 +1,52 @@
 # Durable Notes Workflow Card
 
-Use this when a session produces durable repo memory.
+Use this card when deciding whether an observation, decision, bug, or follow-up should be recorded durably and where it
+belongs.
 
-## Classify Exactly One
+## Exactly-One Classification Rule
 
-- No durable note
-- Bug ownership/status update
-- Architecture decision
-- Reusable debugging lesson
-- Cross-issue or cross-PR task note
+Every piece of knowledge gets **exactly one** canonical home—or stays ephemeral in `scratch/` if it only matters for
+the current session. Never copy the same decision into a PR body, an issue, a repo doc, and a skill file at the same
+time; store it in its single owner and link to it from everywhere else.
 
-Default to no durable note for one-off bugs, routine issue filing, tiny PRs, and anything already fully represented in GitHub or the final response.
+## Capture Triggers
 
-## Capture When
+Create or update a durable record only when at least one trigger applies:
 
-- A bug changes owner or status in GitHub.
-- A team decision was made or confirmed.
-- A reusable debugging lesson was learned.
-- An architecture behavior was clarified.
-- Work spans more than one issue, PR, or session.
+- A bug, regression, or edge case is discovered outside the current slice and will not be fixed right now.
+- An architecture boundary, mode rule, or runtime contract changes permanently.
+- A durable feature area is added, moved, or deleted (requires updating `AGENTS.md` Current Map).
+- A user-discoverable feature, mode, panel, setting, or workflow is added or materially changed (requires updating
+  `src/features/shell/discovery/`).
+- A recurring contributor gotcha or verification failure would otherwise waste future sessions.
+- The user explicitly asks to save a note, decision, or follow-up item.
 
-## Where To Put It
+## Placement Rules: GitHub vs Repo Docs vs Scratch
 
-- Use GitHub issues or PRs for unowned bug reports, active bug ownership, active work status, and cross-issue task notes.
-- Use repo docs or skill references only when the decision changes durable architecture or agent guidance.
-- Do not create repo-local update folders or owner files for work status.
+- **GitHub Issue (`The-Koi-Pond/De-Koi`)**: Unfixed bugs, reproducible regressions, feature requests, and deferred
+  cleanup or debt items. Draft via `issue-submission.md` and get explicit approval before creating.
+- **GitHub PR Description / Review Threads**: Slice rationale, architecture impact, verification commands, proof links,
+  and reviewer thread dispositions tied to one specific change.
+- **Tracked Repo Docs (`AGENTS.md`, `docs/developer/`, `docs/`, `skills/`)**: Stable repository conventions, developer
+  onboarding/run/build docs, architecture/schema docs, and agent workflow rules. Remember that De-Koi has no root
+  `CHANGELOG.md`.
+- **Untracked `scratch/`**: Session automation ledgers, raw JSON captures, debug notes, temporary repro harnesses, and
+  local screenshots. Never commit anything under `scratch/` (`pnpm check:scratch`).
 
-## Bug Ownership Details
+## Bug Ownership Identity Lookup
 
-When a bug does not have an owner, draft or file a GitHub issue instead of creating a repo-local note.
+When recording ownership, attribution, or whether a local contributor authored a branch or issue:
 
-When someone starts fixing a bug, update the relevant GitHub issue or PR with the owner, status, next step, blockers, and resolution.
+- Inspect local git identity (`git config user.name`, `git config user.email`) and GitHub authentication status
+  (`gh auth status`) when relevant instead of guessing.
+- Attribute issues and commits strictly to measured repository or GitHub facts.
+- Never invent blame, speculate about maintainer intent, or add AI/tool authorship names to notes, issues, PRs, or
+  commits.
 
-Use the user's GitHub identity to choose the owner. If the user asks "who am I?" or asks how to track their bugs, check local identity first with `git config user.name`, then `git config user.email`, and use `gh auth status` when GitHub CLI is logged in.
+## Hygiene and Safety
 
-Do not store secrets, private user data, bulky raw logs, or machine-local paths in durable repo files.
+- Never place API keys, OAuth tokens, provider secrets, private chat transcripts, or user data in repo docs, commit
+  messages, issues, or PRs.
+- Strip machine-local absolute file paths (such as user home directories or local worktree paths) before publishing any
+  external text or updating tracked docs.
+- Run `pnpm check:docs` whenever editing `AGENTS.md`, `docs/developer/`, or `skills/` files.

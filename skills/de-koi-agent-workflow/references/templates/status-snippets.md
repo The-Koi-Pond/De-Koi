@@ -1,35 +1,37 @@
 # Status Snippets
 
-Use these as compact chat/report shapes.
+Use these compact templates for in-progress updates, local closeouts, PR handoffs, and open decisions.
+
+## In-Progress Update
 
 ```text
-Status: <phase>. Proof: <best evidence or "not yet">. Blocker: <none/specific>. Next: <one action>. Gate: <continue|pause|ship|ready|done>.
+Status: <current phase — investigating / editing / verifying / blocked>
+Claim: <one-sentence core claim and owner lane>
+Verdict: <in progress / hypothesis tested / blocked on X>
+Decision: <none, or exact question needing user input>
 ```
 
-```text
-Done: <result or root cause>. Files: <paths + tiny summaries>. Verification: <proof/checks>. Manual: <none or items>. Durable note: <none or classification>.
-```
+## Local Fix Receipt
 
 ```text
-Claim: <one sentence behavior proven>. Proof: <repro or targeted proof command/result>. Validation: <matching repo command/result>. Files: <paths + tiny summaries>. Risk: <none or explicit gap>. Durable note: <none or classification>.
+Done: <one-sentence outcome>
+Claim: <core claim proven + owner lane>
+Verdict: <proven locally / partial — gap noted>
+Debt: <none / intentional / pre-existing / introduced — brief note>
+Mud risk: <low / medium / high — one-line reason>
+PR: <not opened (local by default)>
+Decision: <none, or "ready to ship if you want a PR">
 ```
 
-```text
-Verdict: <ship|needs work|blocked>. Findings: <none or bullets>. Verification: <checks run or not run>. Risk: <gap>.
-```
+## PR Ready / Shipping Update
 
 ```text
-Debt: <none|quadrant + follow-up>.
-```
-
-```text
-Mud risk: <none|label + containment/follow-up>.
-```
-
-```text
-PR: <url or not opened>. Checks: <passed|failed|pending|not run>. Automated review: <clear|actionable threads|pending|not checked>. Health gate: <clean|blocked by reason>. Next: <one action>.
-```
-
-```text
-Decision: <one thing needed>. Autonomous next: <safe step or none>.
+Status: <draft PR opened / ready for review / waiting on CI or review>
+Done: <summary of behavior changed and checks run>
+Claim: <core claim + proof type (unit / harness / browser / Tauri)>
+Verdict: <pr-health ready / blocked by X>
+Debt: <none / tracked in #N>
+Mud risk: <low / medium / high — one-line reason>
+PR: <#N — URL (draft or ready)>
+Decision: <none, or exact approval/action needed>
 ```

@@ -1,18 +1,51 @@
-# Investigation Workflow Card
+# Investigate Workflow Card
 
-Use this when the user reports a symptom, log, screenshot, confusing runtime behavior, or suspected regression but has not clearly asked for a code fix or issue filing.
+Use this card when diagnosing an unclear failure, tracing a cross-layer regression, or answering "why does X happen?"
+before deciding whether or where to edit code. If the user asks for a read-only investigation, keep the workspace
+strictly read-only.
 
-## Core Loop
+## Evidence-First Symptom Capture
 
-1. Capture expected behavior, actual behavior, repro steps, environment, data involved, and intermittency from screenshots, logs, local inspection, or code before asking questions.
-2. Trace from the visible entrypoint through UI, hooks, routes, services, shared contracts, storage, prompt assembly, provider, or external capability as relevant.
-3. For traces crossing roughly 5 or more files, keep a short local trace when it helps continuity. Do not store secrets, private user data, or bulky raw logs.
-4. State the root cause or leading hypothesis, evidence, blast radius, likely files, core claim, and residual uncertainty before patching.
-5. If the first assumption was wrong, say so plainly and revise the diagnosis instead of stacking patches.
-6. Decide the lane: switch to bugfix when the bug is clear and the user wants it fixed; switch to feature-build when product intent is unclear; switch to issue-submission when GitHub needs a report first.
+Start from verified facts rather than guesses:
 
-## Avoid
+- Record the exact observed symptom, error message, or unexpected state.
+- Record expected behavior and whether this is a regression (and last known good state if known).
+- Record the exact run mode: Tauri desktop (`pnpm tauri dev`), web shell (`pnpm dev`), hosted/remote runtime
+  (`de-koi-server`), or Docker container.
+- Capture minimal reproduction inputs (mode, provider, fixture shape, settings) and confirm whether the failure
+  reproduces locally.
 
-- Do not patch before diagnosis except for tiny mechanical mistakes.
-- Do not quietly pivot when the diagnosis changes.
-- Do not invent issue facts or claim screenshots/files are attached when they are not available.
+## Cross-Layer Trace
+
+Trace the actual execution path end-to-end instead of stopping at the first layer that displays an error:
+
+1. **UI surface (`src/features`)**: Event handler, React Query hook, Zustand store, and rendered error/loading state.
+2. **Runtime adapter (`src/shared/api`)**: Focused wrapper, argument serialization, Tauri vs remote-runtime dispatch
+   path, and response/error normalization.
+3. **Engine (`src/engine`)**: Mode orchestrator (`chat`, `roleplay`, `fanfic`, `trance`), prompt assembly, generation
+   pipeline, or capability port invocation.
+4. **Rust boundary (`src-tauri/src`)**: Tauri command wrapper (`commands/`), HTTP route (`http_server.rs`,
+   `http_dispatch.rs`), and focused capability crate (`src-tauri/crates/*`).
+5. **External/data boundary**: SQLite storage rows, managed asset files, legacy import shapes, or provider responses.
+
+Identify the exact contract mismatch: what the producer emits vs what the consumer assumes.
+
+## Root Cause, Hypotheses, and Blast Radius Before Patching
+
+- For nontrivial problems, list 2-4 ranked falsifiable hypotheses and run the cheapest experiment to eliminate them.
+- Clearly label what is **measured/observed** versus what remains a **hypothesis** or **untested gap**.
+- Before proposing any edit, document:
+  - **Primary owner lane**: Where the broken contract actually lives (`src/engine`, `src/features`, `src/shared/api`,
+    `src-tauri`, or `cross-boundary`).
+  - **Wrong-lane fix to avoid**: What consumer-only guard or mask would hide the root cause.
+  - **Blast radius**: Affected sibling modes, embedded vs remote runtime paths, legacy stored data, and dependent
+    callers.
+
+## Lane Handoff
+
+End every investigation with a crisp handoff into the right next lane (or stop if read-only):
+
+- Confirmed defect ready to repair -> `bugfix.md` (with failing repro, owning lane, and proof pack if risky).
+- Confirmed defect or gap deferred for tracking -> `issue-submission.md` (visible facts only, duplicate check first).
+- Missing product capability rather than a defect -> `feature-build.md` (with sizing and boundary notes).
+- Structural coupling or architecture debt -> `refactor-handoff.md` (with safe extraction queue).

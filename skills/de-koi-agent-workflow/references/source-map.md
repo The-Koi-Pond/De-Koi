@@ -1,54 +1,63 @@
-# Workflow Pack Source Map
+# Source Map and Provenance
 
-Source: `cha1latte/chai-agent-workflow-pack` at GitHub HEAD `2dfc66070c476abffd0be520b6094319999ccdb5`.
+This directory (`skills/de-koi-agent-workflow/`) adapts `cha1latte/chai-agent-workflow-pack` at commit
+`2dfc66070c476abffd0be520b6094319999ccdb5` to De-Koi's repository layout, architecture boundaries, and verification
+tooling.
 
-This map explains how source files connect to this repo-local skill.
+## Derived Workflow Cards (`references/workflows/`)
 
-## Derived As Workflow Cards
+Adapted from the upstream pack's lane cards for De-Koi's local-by-default rules, verification commands, and templates:
 
-- `workflows/bugfix.md` -> `references/workflows/bugfix.md`
-- `workflows/feature-build.md` -> `references/workflows/feature-build.md`
-- `workflows/investigate.md` -> `references/workflows/investigate.md`
-- `workflows/issue-submission.md` -> `references/workflows/issue-submission.md`
-- `workflows/review-and-pr.md` -> `references/workflows/review-and-pr.md`
-- `workflows/vault-capture.md` -> `references/workflows/durable-notes.md`
-- `REFACTOR_HANDOFF.md` -> `references/workflows/refactor-handoff.md`
+- `references/workflows/bugfix.md` — local-by-default bugfix loop, fast/cheap vs full-ledger tiering, and bug-class
+  proof rules.
+- `references/workflows/durable-notes.md` — single-home placement across GitHub issues, PRs, repo docs, and untracked
+  `scratch/`.
+- `references/workflows/feature-build.md` — Small/Medium/Big sizing, architecture and UX risk gates, and discoverability
+  rules.
+- `references/workflows/investigate.md` — evidence-first cross-layer trace and pre-patch handoff.
+- `references/workflows/issue-submission.md` — visible-facts intake mapped to `.github/ISSUE_TEMPLATE/*` and approval
+  gates.
+- `references/workflows/refactor-handoff.md` — safe extraction queue, blocker classification, and architecture-checked
+  handoffs.
+- `references/workflows/review-and-pr.md` — review framing, PR shipping gates, `.github/pull_request_template.md`, and
+  after-push thread ledgers.
 
-These cards are source-derived but rewritten where needed so they do not assume a root `CHANGELOG.md`, legacy branch workflow, missing templates, missing labels, or Obsidian vaults. Repo-local `.agents/automation` helpers may be used when present, with direct checks as fallback.
+## Aligned Templates and Proof Packs
 
-## Imported As Templates
+- `references/templates/bugfix-verification.template.json` — bugfix verification schema aligned with De-Koi ledgers.
+- `references/templates/risk-claim-matrix.template.json` — claim-boundary matrix aligned with `proof-health.mjs`.
+- `references/templates/reviewer-thread-ledger.template.json` — review-thread disposition ledger aligned with
+  `pr-health.mjs` and `proof-health.mjs`.
+- `references/templates/pr-proof-block.md` — concise PR proof block for validation notes.
+- `references/templates/status-snippets.md` — compact chat and report closeout snippets.
+- `references/templates/contract-lane-gate.template.json` — De-Koi team-owned contract lane gate schema.
+- `references/bug-class-proof-packs.md` — De-Koi team-owned bug-class invariant packs.
 
-- `templates/bugfix-verification.template.json` -> `references/templates/bugfix-verification.template.json`
-- `templates/risk-claim-matrix.template.json` -> `references/templates/risk-claim-matrix.template.json`
-- `templates/reviewer-thread-ledger.template.json` -> `references/templates/reviewer-thread-ledger.template.json`
-- `templates/pr-proof-block.md` -> `references/templates/pr-proof-block.md`
-- `templates/contract-lane-gate.template.json` -> `references/templates/contract-lane-gate.template.json`
-- `templates/status-snippets.md` -> `references/templates/status-snippets.md`
+## Rewritten Core Documents
 
-The JSON and PR proof templates are kept source-shaped. `status-snippets.md` is lightly rewritten from `Vault` to `Durable note`. The index for when to use these is `references/proof-templates.md`.
+Authored specifically for De-Koi rather than copied verbatim from the upstream pack:
 
-Repo-specific tracked automation lives under `.agents/automation/scripts/`: `proof-health.mjs`, `risk-classifier.mjs`, `automation-ledger.mjs`, and `pr-health.mjs`. The root `scripts/check-agent-workflow.mjs` is the package-script fixture entrypoint for `pnpm check:agent-workflow`.
+- `SKILL.md` — De-Koi priority hierarchy, scaled boundary gate, credit-aware defaults, proof ladder, and code smell
+  guard.
+- `agents/openai.yaml` — De-Koi agent interface metadata.
+- `references/de-koi-overrides.md` — explicit mapping of upstream pack assumptions to De-Koi reality.
+- `references/proof-templates.md` — index of templates, `.agents/automation/scripts/*` commands, and self-review
+  checklist.
+- `references/source-map.md` — this provenance map.
 
-## Rewritten For De-Koi
+## Omitted Upstream Pack Components
 
-- `workflow/UNIVERSAL_AGENT_INSTRUCTIONS.md` -> `SKILL.md`, `references/proof-templates.md`, and workflow cards.
-- `workflow/OVERLAY_PROMPT.md` -> `SKILL.md` priority, core loop, risky-work, communication, and code-smell sections.
-- `workflow/ONE_FILE_AGENT_PROMPT.md` -> `SKILL.md` plus individual workflow cards and templates.
-- `reference/FULL_WORKFLOW_REFERENCE.md` -> `SKILL.md`, `references/de-koi-overrides.md`, `references/proof-templates.md`, and the workflow/template files.
-- `adapters/codex.md`, `adapters/claude.md`, `adapters/generic-chat.md` -> `SKILL.md` tool capability fallback.
+- Pack-distribution scripts, cross-repo sync installers, and external template-scaffolding CLIs from the upstream pack
+  are omitted. De-Koi maintains its own repo-local automation scripts under `.agents/automation/scripts/` and tests them
+  with `pnpm check:agent-workflow`.
 
-## Not Imported
+## Local De-Koi Assumptions
 
-- `README.md`, `GET_STARTED.md`, `SETUP.md`, `ADD_TO_EXISTING_WORKFLOW.md`, `manifest.json`, and `CHANGELOG.md`: distribution/setup files for sharing the workflow pack. They are represented by this source map and the skill metadata, not copied into the repo skill.
-- `scripts/check-workflow-pack.ps1` and `scripts/make-zip.ps1`: package validation/export scripts for the external workflow pack, not useful for De-Koi agent behavior.
-
-## Local Repo Assumptions
-
-- Repo instruction authority: `AGENTS.md`.
-- Additive workflow overlay: `.github/agents/chai-workflow.md`.
-- PR body source: `.github/pull_request_template.md`.
-- Issue templates: `.github/ISSUE_TEMPLATE/issue_report.md` and `.github/ISSUE_TEMPLATE/feature_request.md`.
-- Architecture docs: `docs/developer/architecture.html`, `modules.html`, and `impact-areas.html`.
-- Durable bug/work tracking: GitHub issues and PRs, not repo-local update files.
-- Current workflow target: `The-Koi-Pond/De-Koi`, branch `main`.
-- Repo-local automation scripts are present under `.agents/automation/scripts`.
+- Canonical repository and PR target: `The-Koi-Pond/De-Koi` (`main`).
+- Layered runtime: React-free `src/engine`, UI features in `src/features`, runtime wrappers in `src/shared/api`, and
+  privileged Tauri/HTTP Rust capabilities in `src-tauri`.
+- Four isolated product modes: `chat` (Conversation), `roleplay`, `fanfic`, and `trance`.
+- No root `CHANGELOG.md`; user-visible discoverability is tracked in `src/features/shell/discovery/`.
+- All local ledgers, captures, and temporary proof assets stay untracked in `scratch/`.
+- Baseline verification commands: `pnpm typecheck`, `pnpm build`, `pnpm check:architecture`, `pnpm check:docs`,
+  `pnpm check:agent-workflow`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `pnpm check`.
