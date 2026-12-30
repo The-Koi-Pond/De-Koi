@@ -1,11 +1,8 @@
 import "../styles/thought-bubble.css";
 
 export const TRACKER_PROFILE_THOUGHT_BUBBLE_SURFACE_CLASS = "tracker-profile-thought-bubble-surface";
-
 export const TRACKER_PROFILE_THOUGHT_BUBBLE_OVERLAY_CLASS = "tracker-profile-thought-bubble-overlay";
-
 export const TRACKER_PROFILE_THOUGHT_BUBBLE_EDIT_CLASS = "tracker-profile-thought-bubble-edit";
-
 export const TRACKER_PROFILE_THOUGHT_BUBBLE_TEXT_CLASS = "tracker-profile-thought-bubble-text";
 
 export const TRACKER_FLOATING_THOUGHT_DOT_CLASS = "tracker-floating-thought-dot";

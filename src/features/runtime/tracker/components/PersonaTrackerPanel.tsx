@@ -1,420 +1,365 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { HeartPulse, Package, Sparkles } from "lucide-react";
-import type { CharacterStat, InventoryItem } from "../../../../engine/contracts/types/tracker-state";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Backpack, User } from "lucide-react";
 import type { Persona } from "../../../../engine/contracts/types/persona";
-import type { TrackerPanelSide, TrackerPanelSizeProfile } from "../../../../shared/stores/ui.store";
-import { usePersonaSprites, type SpriteInfo } from "../../../catalog/sprites/index";
-import { personaKeys, useUpdatePersona } from "../../../catalog/personas/index";
+import type { CharacterStat, InventoryItem } from "../../../../engine/contracts/types/tracker-state";
 import {
+  cleanTrackerCardColorConfig,
   getTrackerCardPortraitView,
   parseTrackerCardColorConfig,
   serializeTrackerCardColorConfig,
   TRACKER_CARD_COLOR_PREVIEW_BASE_FIELD,
 } from "../../../../shared/lib/tracker-card-colors";
+import type { TrackerPanelSide } from "../../../../shared/stores/ui.store";
 import { cn } from "../../../../shared/lib/utils";
+import { useUpdatePersona } from "../../../catalog/personas/index";
+import { usePersonaSprites, type SpriteInfo } from "../../../catalog/sprites/index";
+import { getSpriteExpressionForPersona } from "../../visuals/sprite-expression-lookup";
 import {
-  TRACKER_PORTRAIT_EXPRESSION_DEFAULT_FOCUS_Y,
-  TRACKER_PROFILE_PORTRAIT_FRAME_STAGE_MAX_CLASS,
-  TRACKER_PROFILE_PORTRAIT_MEDIA_STAGE_REM,
-  TRACKER_PROFILE_PORTRAIT_ROOMY_MEDIA_STAGE_REM,
-} from "./tracker-data-sidebar.constants";
-import { visibleText } from "./tracker-display.helpers";
-import {
+  getOppositeTrackerProfileSide,
+  getTrackerProfilePortraitSide,
   TRACKER_PROFILE_DETAILS_SEAM_BORDER_CLASS_BY_SIDE,
   TRACKER_PROFILE_GRID_CLASS,
   TRACKER_PROFILE_GRID_CLASS_BY_PORTRAIT_SIDE,
   TRACKER_PROFILE_ORDER_CLASS_BY_SIDE,
-  getOppositeTrackerProfileSide,
-  getTrackerProfilePortraitSide,
 } from "../lib/tracker-profile-layout";
-import { resolveSpriteUrl } from "./tracker-sprite.helpers";
-import { getPersonaStatDensity } from "./tracker-stat-layout";
-import { getPersonaAmbienceStyle } from "./tracker-persona-profile-style";
-import { InlineAddRow, InlineEdit } from "./tracker-data-sidebar.controls";
-import { TrackerProfileNameplate } from "./TrackerProfileNameplate";
-import {
-  TRACKER_PROFILE_BODY_BOTTOM_RULE_CLASS,
-  TRACKER_PROFILE_BODY_TONE_OVERLAY_CLASS,
-  TRACKER_PROFILE_CARD_SURFACE_CLASS,
-  TRACKER_PROFILE_EMPTY_SURFACE_CLASS,
-  TRACKER_PROFILE_MATERIAL_PANEL_CLASS,
-  TRACKER_PROFILE_STATUS_STRIP_CLASS,
-  TrackerProfileDisplayWash,
-  TrackerProfileEdgeHighlight,
-  TrackerReadabilityVeil,
-  TRACKER_PROFILE_SURFACE_TEXTURE_CLASS,
-  TRACKER_PROFILE_SURFACE_TOP_RULE_CLASS,
-} from "./tracker-data-sidebar.controls";
-import { AddRowButton, SectionHeader } from "./tracker-data-sidebar.controls";
-import { StatList } from "./tracker-data-sidebar.stats";
 import { PersonaInventoryRow } from "./PersonaInventoryRow";
 import { PersonaPortraitStage } from "./PersonaPortraitStage";
-import { isRecord } from "../../../../engine/shared/value-readers";
+import {
+  TRACKER_PORTRAIT_DEFAULT_FOCUS_Y,
+  TRACKER_PORTRAIT_EXPRESSION_DEFAULT_FOCUS_Y,
+  TRACKER_PORTRAIT_EXPRESSION_FOCUS_Y_MAX,
+  TRACKER_PORTRAIT_MAX_ZOOM,
+  TRACKER_PORTRAIT_MIN_ZOOM,
+  TRACKER_PROFILE_PORTRAIT_FRAME_STAGE_MAX_CLASS,
+  TRACKER_PROFILE_PORTRAIT_MEDIA_STAGE_REM,
+  TRACKER_PROFILE_PORTRAIT_ROOMY_MEDIA_STAGE_REM,
+} from "./tracker-data-sidebar.constants";
+import {
+  AddRowButton,
+  EmptySection,
+  InlineAddRow,
+  InlineEdit,
+  SectionHeader,
+  TRACKER_PROFILE_BODY_BOTTOM_RULE_CLASS,
+  TRACKER_PROFILE_BODY_TONE_OVERLAY_CLASS,
+  TRACKER_PROFILE_CARD_FRAME_CLASS,
+  TRACKER_PROFILE_STATUS_STRIP_CLASS,
+  TRACKER_PROFILE_SURFACE_TEXTURE_CLASS,
+  TRACKER_PROFILE_SURFACE_TOP_RULE_CLASS,
+  TrackerProfileDisplayWash,
+  TrackerProfileEdgeHighlight,
+} from "./tracker-data-sidebar.controls";
+import { StatList } from "./tracker-data-sidebar.stats";
+import { clampNumber, visibleText } from "./tracker-display.helpers";
+import { getPersonaAmbienceStyle } from "./tracker-persona-profile-style";
+import { resolveSpriteUrl } from "./tracker-sprite.helpers";
+import { getPersonaStatDensity } from "./tracker-stat-layout";
+import type { TrackerPortraitStageMediaKind } from "./TrackerPortraitStage";
+import { TrackerProfileNameplate } from "./TrackerProfileNameplate";
 
-const PERSONA_COCKPIT_SHELF_CLASS = cn(
-  "pointer-events-none absolute inset-x-0 top-5 z-0 h-[9rem] overflow-hidden border-b border-[color-mix(in_srgb,var(--tracker-profile-dialogue-border)_46%,transparent)] shadow-[inset_0_10px_18px_color-mix(in_srgb,var(--background)_20%,transparent),inset_0_-12px_22px_color-mix(in_srgb,var(--background)_44%,transparent)] @min-[380px]:h-[10.5rem]",
-  TRACKER_PROFILE_MATERIAL_PANEL_CLASS,
-);
-const PERSONA_STAT_COLUMN_CLASS =
-  "relative z-[1] flex min-w-0 flex-col overflow-hidden border-[color-mix(in_srgb,var(--tracker-profile-dialogue-border)_52%,transparent)]";
-const PERSONA_STAT_SHELF_CLASS = "group/statbox relative min-h-0 min-w-0 flex-1 overflow-y-auto px-1.5 py-1.5";
-const PERSONA_LOWER_DECK_CLASS = cn(
-  "relative z-[1] order-3 col-span-2 flex flex-col gap-1 border-t border-[color-mix(in_srgb,var(--tracker-profile-dialogue-border)_50%,transparent)] px-1 py-1",
-  TRACKER_PROFILE_MATERIAL_PANEL_CLASS,
-);
-const PERSONA_STATUS_STRIP_CLASS = cn(TRACKER_PROFILE_STATUS_STRIP_CLASS, "mx-0.5 items-center px-1.5 py-[0.1875rem]");
-const PERSONA_INVENTORY_HEADER_CLASS =
-  "relative mx-0.5 flex min-h-6 items-center gap-1 overflow-hidden px-0.5 text-[0.625rem] leading-3";
-const PERSONA_INVENTORY_SHELF_CLASS = cn(TRACKER_PROFILE_EMPTY_SURFACE_CLASS, "min-h-0 flex-1");
+const PORTRAIT_FOCUS_SAVE_DEBOUNCE_MS = 180;
 
-interface PersonaPortraitPendingSave {
-  id: string;
-  portraitFocusX: number;
-  portraitFocusY: number;
-  portraitZoom: number;
+interface PendingPortraitSave {
+  personaId: string;
+  baseConfigRaw: unknown;
+  focusX: number;
+  focusY: number;
+  zoom: number;
 }
 
-function isSamePersonaPortraitPendingSave(
-  current: PersonaPortraitPendingSave | null,
-  expected: PersonaPortraitPendingSave,
-) {
-  return (
-    current?.id === expected.id &&
-    current.portraitFocusX === expected.portraitFocusX &&
-    current.portraitFocusY === expected.portraitFocusY &&
-    current.portraitZoom === expected.portraitZoom
-  );
+function getPersonaPreviewBaseConfig(persona: Persona | null): string | undefined {
+  if (!persona || typeof persona !== "object") return undefined;
+  const raw = (persona as unknown as Record<string, unknown>)[TRACKER_CARD_COLOR_PREVIEW_BASE_FIELD];
+  return typeof raw === "string" ? raw : undefined;
 }
 
 export function PersonaInventoryPanel({
   persona,
-  status,
-  spriteExpression,
-  trackerPanelSide,
-  trackerPanelSizeProfile,
   personaStats,
   inventory,
-  action,
-  onSaveStatus,
+  status,
+  spriteExpressions,
+  expressionSpritesEnabled,
+  trackerPanelSide,
   onUpdatePersonaStats,
   onAddPersonaStat,
-  onAddInventoryItem,
+  onSaveStatus,
   onUpdateInventoryItem,
   onRemoveInventoryItem,
-  deleteMode,
-  addMode,
+  onAddInventoryItem,
+  addMode = false,
+  deleteMode = false,
+  action,
   collapsed = false,
   onToggleCollapsed,
 }: {
   persona: Persona | null;
-  status: string;
-  spriteExpression?: string;
-  trackerPanelSide: TrackerPanelSide;
-  trackerPanelSizeProfile: TrackerPanelSizeProfile;
   personaStats: CharacterStat[];
   inventory: InventoryItem[];
+  status: string;
+  spriteExpressions: Record<string, string>;
+  expressionSpritesEnabled: boolean;
+  trackerPanelSide: TrackerPanelSide;
+  onUpdatePersonaStats?: (stats: CharacterStat[]) => void;
+  onAddPersonaStat?: () => void;
+  onSaveStatus?: (status: string) => void;
+  onUpdateInventoryItem?: (index: number, item: InventoryItem) => void;
+  onRemoveInventoryItem?: (index: number) => void;
+  onAddInventoryItem?: () => void;
+  addMode?: boolean;
+  deleteMode?: boolean;
   action?: ReactNode;
-  onSaveStatus: (status: string) => void;
-  onUpdatePersonaStats: (stats: CharacterStat[]) => void;
-  onAddPersonaStat: () => void;
-  onAddInventoryItem: () => void;
-  onUpdateInventoryItem: (index: number, item: InventoryItem) => void;
-  onRemoveInventoryItem: (index: number) => void;
-  deleteMode: boolean;
-  addMode: boolean;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
 }) {
-  const queryClient = useQueryClient();
   const updatePersona = useUpdatePersona();
-  const personaPortraitSaveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const personaPortraitPendingSaveRef = useRef<PersonaPortraitPendingSave | null>(null);
   const updatePersonaMutateRef = useRef(updatePersona.mutate);
-  const flushPersonaPortraitPendingSaveRef = useRef<(pendingSave: PersonaPortraitPendingSave) => void>(() => {});
-  const [personaPortraitFocusOverride, setPersonaPortraitFocusOverride] = useState<{
-    personaId: string;
+  updatePersonaMutateRef.current = updatePersona.mutate;
+
+  const { data: personaSprites } = usePersonaSprites(expressionSpritesEnabled && persona?.id ? persona.id : null);
+  const expression = expressionSpritesEnabled
+    ? getSpriteExpressionForPersona(spriteExpressions, persona?.id, persona?.name)
+    : undefined;
+  const spriteUrl = expression ? resolveSpriteUrl(personaSprites as SpriteInfo[] | undefined, expression) : null;
+  const media = spriteUrl ?? persona?.avatarPath ?? null;
+  const mediaKind: TrackerPortraitStageMediaKind | null = spriteUrl ? "expression" : media ? "art" : null;
+  const defaultPortraitFocusY =
+    mediaKind === "expression" ? TRACKER_PORTRAIT_EXPRESSION_DEFAULT_FOCUS_Y : TRACKER_PORTRAIT_DEFAULT_FOCUS_Y;
+  const portraitFocusYMax = mediaKind === "expression" ? TRACKER_PORTRAIT_EXPRESSION_FOCUS_Y_MAX : 100;
+
+  const parsedColorConfig = parseTrackerCardColorConfig(persona?.trackerCardColors);
+  const savedPortraitView = getTrackerCardPortraitView(parsedColorConfig, { y: defaultPortraitFocusY });
+
+  const [localPortraitView, setLocalPortraitView] = useState<{
+    personaId: string | null;
     x: number;
     y: number;
     zoom: number;
-  } | null>(null);
-  const personaName = visibleText(persona?.name, "Persona");
-  const personaExpression = spriteExpression?.trim() ?? "";
-  const spritePersonaId = personaExpression && persona?.id ? persona.id : null;
-  const { data: personaSprites } = usePersonaSprites(spritePersonaId);
-  const personaSpriteUrl = personaExpression
-    ? resolveSpriteUrl(personaSprites as SpriteInfo[] | undefined, personaExpression)
-    : null;
-  const personaPortraitMedia = personaSpriteUrl ?? persona?.avatarPath ?? null;
-  const personaPortraitMediaKind = personaSpriteUrl ? "expression" : persona?.avatarPath ? "art" : null;
-  const defaultPersonaPortraitFocusY =
-    personaPortraitMediaKind === "expression" ? TRACKER_PORTRAIT_EXPRESSION_DEFAULT_FOCUS_Y : undefined;
-  const personaTrackerCardColors = parseTrackerCardColorConfig(persona?.trackerCardColors);
-  const personaTrackerCardColorsRef = useRef(personaTrackerCardColors);
-  personaTrackerCardColorsRef.current = personaTrackerCardColors;
-  const personaSavedPortraitFocus = getTrackerCardPortraitView(personaTrackerCardColors, {
-    y: defaultPersonaPortraitFocusY,
+  }>({
+    personaId: persona?.id ?? null,
+    x: savedPortraitView.x,
+    y: savedPortraitView.y,
+    zoom: savedPortraitView.zoom,
   });
-  const personaPortraitFocus =
-    personaPortraitFocusOverride && personaPortraitFocusOverride.personaId === persona?.id
-      ? personaPortraitFocusOverride
-      : personaSavedPortraitFocus;
-  const flushPersonaPortraitPendingSave = (pendingSave: PersonaPortraitPendingSave) => {
-    const cachedPersonas = queryClient.getQueryData<unknown[] | undefined>(personaKeys.list);
-    const cachedPersona = Array.isArray(cachedPersonas)
-      ? cachedPersonas.find((candidate) => isRecord(candidate) && candidate.id === pendingSave.id)
-      : null;
-    const previewBaseTrackerCardColors = isRecord(cachedPersona)
-      ? cachedPersona[TRACKER_CARD_COLOR_PREVIEW_BASE_FIELD]
-      : null;
-    const latestTrackerCardColors = parseTrackerCardColorConfig(
-      typeof previewBaseTrackerCardColors === "string"
-        ? previewBaseTrackerCardColors
-        : isRecord(cachedPersona)
-          ? cachedPersona.trackerCardColors
-          : personaTrackerCardColorsRef.current,
-    );
-    const trackerCardColors = serializeTrackerCardColorConfig({
-      ...latestTrackerCardColors,
-      portraitFocusX: pendingSave.portraitFocusX,
-      portraitFocusY: pendingSave.portraitFocusY,
-      portraitZoom: pendingSave.portraitZoom,
+
+  const pendingPortraitSaveRef = useRef<PendingPortraitSave | null>(null);
+  const portraitSaveTimerRef = useRef<number | null>(null);
+
+  const flushPortraitSave = useCallback(() => {
+    if (portraitSaveTimerRef.current !== null) {
+      window.clearTimeout(portraitSaveTimerRef.current);
+      portraitSaveTimerRef.current = null;
+    }
+    const pending = pendingPortraitSaveRef.current;
+    if (!pending) return;
+    pendingPortraitSaveRef.current = null;
+
+    const baseConfig = parseTrackerCardColorConfig(pending.baseConfigRaw);
+    const nextConfig = cleanTrackerCardColorConfig({
+      ...baseConfig,
+      portraitFocusX: pending.focusX,
+      portraitFocusY: pending.focusY,
+      portraitZoom: pending.zoom,
     });
-
-    updatePersonaMutateRef.current({ id: pendingSave.id, trackerCardColors });
-  };
-  flushPersonaPortraitPendingSaveRef.current = flushPersonaPortraitPendingSave;
-  const updatePersonaPortraitFocus =
-    persona?.id && personaPortraitMediaKind
-      ? (portraitFocusX: number, portraitFocusY: number, portraitZoom: number) => {
-          setPersonaPortraitFocusOverride({
-            personaId: persona.id,
-            x: portraitFocusX,
-            y: portraitFocusY,
-            zoom: portraitZoom,
-          });
-          const pendingSave = { id: persona.id, portraitFocusX, portraitFocusY, portraitZoom };
-          personaPortraitPendingSaveRef.current = pendingSave;
-          if (personaPortraitSaveTimeoutRef.current) clearTimeout(personaPortraitSaveTimeoutRef.current);
-          personaPortraitSaveTimeoutRef.current = setTimeout(() => {
-            if (isSamePersonaPortraitPendingSave(personaPortraitPendingSaveRef.current, pendingSave)) {
-              flushPersonaPortraitPendingSaveRef.current(pendingSave);
-              personaPortraitPendingSaveRef.current = null;
-            }
-            personaPortraitSaveTimeoutRef.current = null;
-          }, 180);
-        }
-      : undefined;
-  const personaPortraitStageRem =
-    trackerPanelSizeProfile === "expanded"
-      ? TRACKER_PROFILE_PORTRAIT_ROOMY_MEDIA_STAGE_REM
-      : TRACKER_PROFILE_PORTRAIT_MEDIA_STAGE_REM;
-  const hasPersonaStats = personaStats.length > 0;
-  const showInventoryInStatColumn = !hasPersonaStats;
-  const hasPersonaStatBlock = hasPersonaStats || addMode || showInventoryInStatColumn;
-  const personaStatDensity = getPersonaStatDensity(personaStats.length, addMode, personaPortraitStageRem);
-  const fillPersonaStats = personaStatDensity === "normal" && personaStats.length >= 3;
-  const useExpandedPersonaStatColumns = trackerPanelSizeProfile === "expanded" && personaStats.length >= 6;
-  const personaPortraitSide = getTrackerProfilePortraitSide(trackerPanelSide);
-  const personaDetailsSide = getOppositeTrackerProfileSide(personaPortraitSide);
-  const renderInventoryShelf = (placement: "stat-column" | "lower-deck") => (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className={PERSONA_INVENTORY_HEADER_CLASS}>
-        <Package
-          size="0.6875rem"
-          className="relative z-[1] shrink-0 text-[color-mix(in_srgb,var(--tracker-profile-label-muted-text)_42%,var(--tracker-profile-label-icon)_58%)]"
-        />
-        <span className="relative z-[1] min-w-0 flex-1 truncate font-semibold uppercase tracking-[0.06em] text-[color-mix(in_srgb,var(--tracker-profile-label-muted-text)_62%,var(--tracker-profile-label-text)_38%)]">
-          Inventory
-        </span>
-        {addMode && (
-          <span className="relative z-[1]">
-            <AddRowButton title="Add item" onClick={onAddInventoryItem} />
-          </span>
-        )}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-[linear-gradient(90deg,transparent,color-mix(in_srgb,var(--tracker-profile-dialogue-border)_42%,transparent),transparent)] opacity-80" />
-      </div>
-      <div
-        className={cn(
-          PERSONA_INVENTORY_SHELF_CLASS,
-          inventory.length === 0
-            ? "flex items-center justify-center px-1 py-2"
-            : [
-                "grid auto-rows-max content-start items-start gap-px overflow-y-auto p-0.5 text-left",
-                placement === "stat-column"
-                  ? [
-                      "grid-cols-1",
-                      trackerPanelSizeProfile === "expanded" && inventory.length >= 6 && "@min-[420px]:grid-cols-2",
-                    ]
-                  : trackerPanelSizeProfile === "expanded"
-                    ? [
-                        inventory.length >= 2 && "@min-[380px]:grid-cols-2",
-                        inventory.length >= 9 && "@min-[380px]:grid-cols-3",
-                      ]
-                    : [
-                        inventory.length <= 4 && "@min-[380px]:grid-cols-1",
-                        inventory.length >= 9 && "@min-[380px]:grid-cols-3",
-                      ],
-              ],
-          placement === "stat-column" && "min-h-10",
-        )}
-      >
-        {inventory.length === 0 ? (
-          <span className="relative z-[1]">Inventory empty.</span>
-        ) : (
-          inventory.map((item, index) => (
-            <PersonaInventoryRow
-              key={item.inventoryItemId || `${item.name}-${index}`}
-              item={item}
-              onUpdate={(updated) => onUpdateInventoryItem(index, updated)}
-              onRemove={() => onRemoveInventoryItem(index)}
-              deleteMode={deleteMode}
-              fullWidth={inventory.length === 1}
-            />
-          ))
-        )}
-      </div>
-    </div>
-  );
+    updatePersonaMutateRef.current({
+      id: pending.personaId,
+      trackerCardColors: serializeTrackerCardColorConfig(nextConfig),
+    });
+  }, []);
 
   useEffect(() => {
-    setPersonaPortraitFocusOverride(null);
-  }, [persona?.id, persona?.trackerCardColors]);
+    if (pendingPortraitSaveRef.current && pendingPortraitSaveRef.current.personaId !== (persona?.id ?? null)) {
+      flushPortraitSave();
+    }
+    if (!pendingPortraitSaveRef.current) {
+      setLocalPortraitView({
+        personaId: persona?.id ?? null,
+        x: savedPortraitView.x,
+        y: savedPortraitView.y,
+        zoom: savedPortraitView.zoom,
+      });
+    }
+  }, [flushPortraitSave, persona?.id, savedPortraitView.x, savedPortraitView.y, savedPortraitView.zoom]);
 
-  useEffect(() => {
-    updatePersonaMutateRef.current = updatePersona.mutate;
-  }, [updatePersona.mutate]);
+  useEffect(() => () => flushPortraitSave(), [flushPortraitSave]);
 
-  useEffect(
-    () => () => {
-      if (personaPortraitSaveTimeoutRef.current) clearTimeout(personaPortraitSaveTimeoutRef.current);
-      const pendingSave = personaPortraitPendingSaveRef.current;
-      personaPortraitPendingSaveRef.current = null;
-      if (pendingSave) flushPersonaPortraitPendingSaveRef.current(pendingSave);
+  const handlePortraitFocusChange = useCallback(
+    (nextX: number, nextY: number, nextZoom: number) => {
+      if (!persona?.id) return;
+      const clampedX = clampNumber(Math.round(nextX), 0, 100);
+      const clampedY = clampNumber(Math.round(nextY), 0, portraitFocusYMax);
+      const clampedZoom =
+        Math.round(clampNumber(nextZoom, TRACKER_PORTRAIT_MIN_ZOOM, TRACKER_PORTRAIT_MAX_ZOOM) * 100) / 100;
+
+      setLocalPortraitView({
+        personaId: persona.id,
+        x: clampedX,
+        y: clampedY,
+        zoom: clampedZoom,
+      });
+
+      const previewBase = getPersonaPreviewBaseConfig(persona);
+      pendingPortraitSaveRef.current = {
+        personaId: persona.id,
+        baseConfigRaw: previewBase ?? persona.trackerCardColors,
+        focusX: clampedX,
+        focusY: clampedY,
+        zoom: clampedZoom,
+      };
+
+      if (portraitSaveTimerRef.current !== null) {
+        window.clearTimeout(portraitSaveTimerRef.current);
+      }
+      portraitSaveTimerRef.current = window.setTimeout(flushPortraitSave, PORTRAIT_FOCUS_SAVE_DEBOUNCE_MS);
     },
-    [],
+    [flushPortraitSave, persona, portraitFocusYMax],
   );
+
+  const portraitSide = getTrackerProfilePortraitSide(trackerPanelSide);
+  const detailsSide = getOppositeTrackerProfileSide(portraitSide);
+  const hasStats = personaStats.length > 0 || (addMode && !!onAddPersonaStat);
+  const statAllowance = status.trim()
+    ? TRACKER_PROFILE_PORTRAIT_MEDIA_STAGE_REM
+    : TRACKER_PROFILE_PORTRAIT_ROOMY_MEDIA_STAGE_REM;
+  const statDensity = getPersonaStatDensity(personaStats.length, Boolean(addMode && onAddPersonaStat), statAllowance);
+  const activePortraitView =
+    localPortraitView.personaId === (persona?.id ?? null) ? localPortraitView : savedPortraitView;
+  const addAction =
+    addMode && onAddInventoryItem ? <AddRowButton label="Add item" onClick={onAddInventoryItem} /> : undefined;
+
+  const renderInventoryItems = (inlineShelf: boolean) => {
+    if (inventory.length === 0) {
+      if (addMode && onAddInventoryItem) {
+        return <InlineAddRow label="Add item" onClick={onAddInventoryItem} />;
+      }
+      return <EmptySection text="Inventory empty." />;
+    }
+
+    return (
+      <div className={cn("grid gap-0.5", inlineShelf ? "grid-cols-1" : "grid-cols-1 @min-[260px]:grid-cols-2")}>
+        {inventory.map((item, index) => (
+          <PersonaInventoryRow
+            key={item.inventoryItemId || `${item.name}-${index}`}
+            item={item}
+            onUpdate={(next) => onUpdateInventoryItem?.(index, next)}
+            onRemove={() => onRemoveInventoryItem?.(index)}
+            deleteMode={deleteMode}
+            fullWidth={!inlineShelf && inventory.length % 2 === 1 && index === inventory.length - 1}
+          />
+        ))}
+        {addMode && onAddInventoryItem && (
+          <div className="col-span-full pt-0.5">
+            <InlineAddRow label="Add item" onClick={onAddInventoryItem} />
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
-    <div className="relative z-10 overflow-hidden border-b border-[color-mix(in_srgb,var(--border)_72%,transparent)] bg-[color-mix(in_srgb,var(--card)_5%,transparent)] shadow-inner transition-colors duration-200">
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-[color-mix(in_srgb,var(--foreground)_6%,transparent)]" />
-
+    <div className="relative border-b border-[var(--border)]">
       <SectionHeader
-        icon={<Sparkles size="0.6875rem" />}
+        icon={<User size="0.6875rem" />}
         title="Persona"
         action={action}
-        className="bg-[color-mix(in_srgb,var(--background)_86%,var(--card)_14%)] [--primary:var(--sidebar-accent-foreground)] [--tracker-profile-icon:var(--sidebar-accent-foreground)]"
+        addAction={addAction}
         collapsed={collapsed}
         onToggle={onToggleCollapsed}
       />
 
       {!collapsed && (
-        <div className="relative px-1 pb-1 @min-[380px]:pb-1.5">
+        <div className="px-1 py-1">
           <div
-            className={TRACKER_PROFILE_CARD_SURFACE_CLASS}
-            style={getPersonaAmbienceStyle(persona, { paintBackground: false })}
+            className={cn(TRACKER_PROFILE_CARD_FRAME_CLASS, "rounded-[0.5625rem]")}
+            style={getPersonaAmbienceStyle(persona)}
           >
-            <div className={TRACKER_PROFILE_BODY_TONE_OVERLAY_CLASS} />
-            <TrackerReadabilityVeil strength="strong" />
+            <div aria-hidden="true" className={TRACKER_PROFILE_BODY_TONE_OVERLAY_CLASS} />
+            <div aria-hidden="true" className={TRACKER_PROFILE_SURFACE_TEXTURE_CLASS} />
+            <div aria-hidden="true" className={TRACKER_PROFILE_SURFACE_TOP_RULE_CLASS} />
             <TrackerProfileDisplayWash />
-            <div className={TRACKER_PROFILE_BODY_BOTTOM_RULE_CLASS} />
-            <div
-              className={cn(
-                TRACKER_PROFILE_GRID_CLASS,
-                "@min-[380px]:grid-rows-[auto_minmax(0,1fr)]",
-                TRACKER_PROFILE_GRID_CLASS_BY_PORTRAIT_SIDE[personaPortraitSide],
-              )}
-            >
-              <TrackerProfileNameplate placeholder="Persona" value={persona?.name} />
-              <div aria-hidden="true" className={PERSONA_COCKPIT_SHELF_CLASS}>
-                <div className={TRACKER_PROFILE_SURFACE_TEXTURE_CLASS} />
-                <div className={TRACKER_PROFILE_SURFACE_TOP_RULE_CLASS} />
-              </div>
+            <TrackerProfileEdgeHighlight />
 
-              {hasPersonaStatBlock && (
-                <div
-                  className={cn(
-                    PERSONA_STAT_COLUMN_CLASS,
-                    TRACKER_PROFILE_PORTRAIT_FRAME_STAGE_MAX_CLASS,
-                    TRACKER_PROFILE_ORDER_CLASS_BY_SIDE[personaDetailsSide],
-                  )}
-                >
-                  <div
-                    className={cn(
-                      PERSONA_STAT_SHELF_CLASS,
-                      (fillPersonaStats || showInventoryInStatColumn) && "flex flex-col",
-                      TRACKER_PROFILE_DETAILS_SEAM_BORDER_CLASS_BY_SIDE[personaDetailsSide],
-                    )}
-                  >
-                    {showInventoryInStatColumn ? (
-                      <div className="flex min-h-0 flex-1 flex-col gap-1">
-                        {addMode && (
-                          <InlineAddRow
-                            onClick={onAddPersonaStat}
-                            title="Add stat"
-                            className="shrink-0 rounded-[5px] border border-[color-mix(in_srgb,var(--tracker-profile-dialogue-border)_32%,transparent)] bg-[image:var(--tracker-profile-field-material)] [background-blend-mode:var(--tracker-profile-field-material-blend)]"
-                          />
-                        )}
-                        {renderInventoryShelf("stat-column")}
-                      </div>
-                    ) : (
-                      <StatList
-                        stats={personaStats}
-                        onUpdate={onUpdatePersonaStats}
-                        onAdd={onAddPersonaStat}
-                        nameMode="truncate"
-                        deleteMode={deleteMode}
-                        addMode={addMode}
-                        density={personaStatDensity}
-                        fillAvailable={fillPersonaStats}
-                        wideColumns={useExpandedPersonaStatColumns}
-                        fillWideColumns={useExpandedPersonaStatColumns}
-                        visualTone="instrument"
-                      />
-                    )}
-                  </div>
-                </div>
-              )}
+            <div className={cn(TRACKER_PROFILE_GRID_CLASS, TRACKER_PROFILE_GRID_CLASS_BY_PORTRAIT_SIDE[portraitSide])}>
+              <TrackerProfileNameplate value={visibleText(persona?.name, "Persona")} placeholder="Persona" />
+
               <PersonaPortraitStage
                 persona={persona}
-                media={personaPortraitMedia}
-                mediaKind={personaPortraitMediaKind}
-                defaultPortraitFocusY={defaultPersonaPortraitFocusY}
-                portraitFocusX={personaPortraitFocus.x}
-                portraitFocusY={personaPortraitFocus.y}
-                portraitZoom={personaPortraitFocus.zoom}
-                side={personaPortraitSide}
-                onPortraitFocusChange={updatePersonaPortraitFocus}
+                media={media}
+                mediaKind={mediaKind}
+                defaultPortraitFocusY={defaultPortraitFocusY}
+                portraitFocusX={activePortraitView.x}
+                portraitFocusY={activePortraitView.y}
+                portraitZoom={activePortraitView.zoom}
+                side={portraitSide}
+                onPortraitFocusChange={persona?.id ? handlePortraitFocusChange : undefined}
               />
 
-              <div className={PERSONA_LOWER_DECK_CLASS}>
-                <div className={PERSONA_STATUS_STRIP_CLASS}>
-                  <HeartPulse
-                    size="0.75rem"
-                    className="relative z-[1] mt-0.5 shrink-0 text-[color-mix(in_srgb,var(--tracker-profile-accent-solid)_72%,var(--tracker-profile-text)_28%)]"
+              <div
+                className={cn(
+                  "relative z-[1] flex min-w-0 flex-col justify-center overflow-y-auto border-[color-mix(in_srgb,var(--tracker-profile-rule,var(--border))_68%,transparent)] p-1",
+                  TRACKER_PROFILE_PORTRAIT_FRAME_STAGE_MAX_CLASS,
+                  TRACKER_PROFILE_ORDER_CLASS_BY_SIDE[detailsSide],
+                  TRACKER_PROFILE_DETAILS_SEAM_BORDER_CLASS_BY_SIDE[detailsSide],
+                )}
+              >
+                {hasStats ? (
+                  <StatList
+                    stats={personaStats}
+                    onChange={onUpdatePersonaStats}
+                    onAdd={onAddPersonaStat}
+                    density={statDensity}
+                    visualTone="instrument"
+                    addMode={addMode}
+                    deleteMode={deleteMode}
                   />
-                  <InlineEdit
-                    value={status}
-                    onSave={onSaveStatus}
-                    placeholder="Status"
-                    className={cn(
-                      "relative z-[1] min-h-5 flex-1 rounded-[2px] px-0.5 py-0 text-[0.6875rem] font-medium leading-[0.875rem] text-[color-mix(in_srgb,var(--tracker-profile-text)_86%,var(--primary)_14%)] hover:bg-[var(--accent)]/18",
-                      trackerPanelSizeProfile === "compact" && "h-5",
-                    )}
-                    title={`${personaName} status`}
-                    scrollOnHover={trackerPanelSizeProfile === "compact"}
-                    previewLineCount={trackerPanelSizeProfile === "compact" ? undefined : 2}
-                    showEditHint={false}
-                  />
-                </div>
-                {!showInventoryInStatColumn && renderInventoryShelf("lower-deck")}
+                ) : (
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1 px-0.5 text-[0.5625rem] font-semibold uppercase tracking-wider text-[color:var(--tracker-profile-muted-text,var(--muted-foreground))]">
+                      <Backpack size="0.625rem" />
+                      <span>Inventory</span>
+                    </div>
+                    {renderInventoryItems(true)}
+                  </div>
+                )}
               </div>
             </div>
-            <TrackerProfileEdgeHighlight
-              strength="strong"
-              showBottom={false}
-              className="[mask-image:linear-gradient(180deg,black_0%,black_78%,transparent_100%)]"
-            />
+
+            {(status.trim() || onSaveStatus) && (
+              <div className="relative z-[1] px-1 pt-1">
+                <div className={cn(TRACKER_PROFILE_STATUS_STRIP_CLASS, "px-1.5 py-1")}>
+                  <span className="shrink-0 text-[0.5625rem] font-semibold uppercase tracking-wider text-[color:var(--tracker-profile-muted-text,var(--muted-foreground))]">
+                    Status
+                  </span>
+                  {onSaveStatus ? (
+                    <InlineEdit
+                      value={status}
+                      onSave={onSaveStatus}
+                      placeholder="Set status"
+                      title={visibleText(status, "Status")}
+                      previewLineCount={2}
+                      showEditHint={false}
+                      className="w-full min-w-0 px-0.5 py-0 text-[0.6875rem] leading-[0.875rem] text-[color:var(--tracker-profile-text,var(--foreground))]"
+                    />
+                  ) : (
+                    <span className="min-w-0 break-words text-[0.6875rem] leading-[0.875rem]">
+                      {visibleText(status, "")}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {hasStats && (inventory.length > 0 || (addMode && onAddInventoryItem)) && (
+              <div className="relative z-[1] space-y-1 border-t border-[color-mix(in_srgb,var(--tracker-profile-rule,var(--border))_68%,transparent)] p-1">
+                <div className="flex items-center gap-1 px-0.5 text-[0.5625rem] font-semibold uppercase tracking-wider text-[color:var(--tracker-profile-muted-text,var(--muted-foreground))]">
+                  <Backpack size="0.625rem" />
+                  <span>Inventory</span>
+                </div>
+                {renderInventoryItems(false)}
+              </div>
+            )}
+
+            <div aria-hidden="true" className={TRACKER_PROFILE_BODY_BOTTOM_RULE_CLASS} />
           </div>
         </div>
       )}

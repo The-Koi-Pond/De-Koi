@@ -1,27 +1,16 @@
 import type { CSSProperties } from "react";
 import type { Persona } from "../../../../engine/contracts/types/persona";
-import { parseTrackerCardColorConfig } from "../../../../shared/lib/tracker-card-colors";
-import { visibleText } from "./tracker-display.helpers";
-import { type TrackerProfileColors, getTrackerProfilePalette } from "./tracker-profile-colors";
+import { getTrackerProfilePalette } from "./tracker-profile-colors";
 import { withTrackerProfileStyle } from "./tracker-profile-style-vars";
 
-function getPersonaProfileColors(persona: Persona | null): TrackerProfileColors {
-  return {
-    dialogueColor: persona?.dialogueColor,
-    nameColor: persona?.nameColor,
-    boxColor: persona?.boxColor,
-    trackerCardColors: parseTrackerCardColorConfig(persona?.trackerCardColors),
-  };
-}
-
 export function getPersonaAmbienceStyle(
-  persona: Persona | null,
-  options: { paintBackground?: boolean } = {},
+  persona: Persona | null | undefined,
+  options?: { paintBackground?: boolean },
 ): CSSProperties {
-  const palette = getTrackerProfilePalette(getPersonaProfileColors(persona));
+  const palette = getTrackerProfilePalette(persona);
   const style = withTrackerProfileStyle(palette);
 
-  if (options.paintBackground === false) {
+  if (options?.paintBackground === false) {
     delete style.background;
     delete style.backgroundBlendMode;
   }
@@ -29,6 +18,16 @@ export function getPersonaAmbienceStyle(
   return style;
 }
 
-export function getPersonaInitial(persona: Persona | null) {
-  return (Array.from(visibleText(persona?.name, "P"))[0] ?? "P").toUpperCase();
+export function getPersonaInitial(persona: Pick<Persona, "name"> | null | undefined): string {
+  const trimmed = (persona?.name ?? "").trim();
+  if (!trimmed) return "P";
+
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    const first = segmenter.segment(trimmed)[Symbol.iterator]().next().value?.segment;
+    if (first) return first.toUpperCase();
+  }
+
+  const firstChar = Array.from(trimmed)[0];
+  return (firstChar || "P").toUpperCase();
 }

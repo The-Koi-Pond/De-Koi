@@ -1,5 +1,7 @@
 import type { CSSProperties } from "react";
+import type { TrackerCardColorConfig } from "../../../../engine/contracts/types/persona";
 import type { PresentCharacter } from "../../../../engine/contracts/types/tracker-state";
+import { isRecord } from "../../../../engine/shared/value-readers";
 import {
   DEFAULT_TRACKER_CARD_ACCENT,
   TRACKER_CARD_NEUTRAL_LIFT,
@@ -9,91 +11,110 @@ import {
   getTrackerCardCssPaintValue,
   getTrackerCardSkinFinish,
   getTrackerCardSolidColor,
-  parseTrackerCardColorConfig,
+  type TrackerCardSkinFinish,
 } from "../../../../shared/lib/tracker-card-colors";
-import { type TrackerProfileColors, getTrackerProfilePalette } from "./tracker-profile-colors";
+import {
+  getTrackerProfilePalette,
+  type TrackerProfileColors,
+  type TrackerProfilePalette,
+} from "./tracker-profile-colors";
 import { withTrackerProfileStyle } from "./tracker-profile-style-vars";
 
-function clampPercent(value: number) {
-  return Math.max(0, Math.min(100, Math.round(value)));
+function parseObject(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return isRecord(raw) ? raw : null;
 }
 
-function opacityWeight(value: number) {
-  return clampPercent(value) / 100;
+function readColorString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return getTrackerCardCssPaintValue(value) ?? undefined;
 }
 
-function scalePercent(value: number, opacity: number) {
-  return Math.round(value * opacityWeight(opacity));
-}
-
-function getStrengthAdjustedProfileColor(color: string, opacity: number, neutral: string) {
-  const clampedOpacity = clampPercent(opacity);
-  if (clampedOpacity >= 100) return color;
-  if (clampedOpacity <= 0) return neutral;
-  return `color-mix(in srgb, ${neutral} ${100 - clampedOpacity}%, ${color} ${clampedOpacity}%)`;
-}
-
-function getStringValue(value: unknown) {
-  return typeof value === "string" ? value : undefined;
-}
-
-function getSolidCssColor(value: string | null | undefined) {
-  return getTrackerCardSolidColor(value);
+function readTrackerCardColors(value: unknown): TrackerCardColorConfig | string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (isRecord(value)) {
+    return value as TrackerCardColorConfig;
+  }
+  return undefined;
 }
 
 export function getCharacterProfileColors(rawData: unknown): TrackerProfileColors | null {
-  try {
-    const parsed = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
-    const record = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-    const data = record?.data && typeof record.data === "object" ? (record.data as Record<string, unknown>) : record;
-    const extensions =
-      data?.extensions && typeof data.extensions === "object" && !Array.isArray(data.extensions)
-        ? (data.extensions as Record<string, unknown>)
-        : null;
+  const parsed = parseObject(rawData);
+  if (!parsed) return null;
 
-    const trackerCardColorsRaw = extensions?.trackerCardColors;
-    const profileColors: TrackerProfileColors = {
-      dialogueColor: getTrackerCardCssPaintValue(getStringValue(extensions?.dialogueColor)),
-      nameColor: getTrackerCardCssPaintValue(getStringValue(extensions?.nameColor)),
-      boxColor: getTrackerCardCssPaintValue(getStringValue(extensions?.boxColor)),
-      ...(trackerCardColorsRaw !== undefined && {
-        trackerCardColors: parseTrackerCardColorConfig(trackerCardColorsRaw),
-      }),
-    };
+  const nestedData = parseObject(parsed.data);
+  const extensions =
+    (nestedData && isRecord(nestedData.extensions) ? nestedData.extensions : null) ??
+    (isRecord(parsed.extensions) ? parsed.extensions : null);
+  if (!extensions) return null;
 
-    return profileColors.dialogueColor ||
-      profileColors.nameColor ||
-      profileColors.boxColor ||
-      profileColors.trackerCardColors
-      ? profileColors
-      : null;
-  } catch {
+  const dialogueColor = readColorString(extensions.dialogueColor);
+  const nameColor = readColorString(extensions.nameColor);
+  const boxColor = readColorString(extensions.boxColor);
+  const trackerCardColors = readTrackerCardColors(extensions.trackerCardColors);
+
+  if (!dialogueColor && !nameColor && !boxColor && trackerCardColors === undefined) {
     return null;
   }
+
+  return {
+    ...(dialogueColor ? { dialogueColor } : {}),
+    ...(nameColor ? { nameColor } : {}),
+    ...(boxColor ? { boxColor } : {}),
+    ...(trackerCardColors !== undefined ? { trackerCardColors } : {}),
+  };
+}
+
+function getCharacterFallbackAccent(character: PresentCharacter): string {
+  for (const stat of character.stats ?? []) {
+    const solid = getTrackerCardSolidColor(stat.color);
+    if (solid) return solid;
+  }
+  return DEFAULT_TRACKER_CARD_ACCENT;
+}
+
+function getCharacterAmbienceBackground(
+  palette: TrackerProfilePalette,
+  skinFinish: TrackerCardSkinFinish,
+): string | undefined {
+  if (palette.finish.materialBrightness !== 50) return undefined;
+
+  const surfaceStrength = palette.hasSurfacePaint
+    ? Math.max(0, Math.min(100, Math.round(palette.opacity.boxColorOpacity)))
+    : 0;
+  if (surfaceStrength <= 0) {
+    return `linear-gradient(135deg, ${TRACKER_CARD_NEUTRAL_SURFACE_TOP}, ${TRACKER_CARD_NEUTRAL_MATERIAL} 52%, ${TRACKER_CARD_NEUTRAL_SURFACE_BOTTOM})`;
+  }
+
+  const surfaceMix = Math.min(36, Math.round((skinFinish.surfaceBoxMix * surfaceStrength) / 100));
+  const backMix = Math.round(surfaceMix * 0.68);
+  const surfacePaint = `color-mix(in srgb, ${palette.box} 88%, ${TRACKER_CARD_NEUTRAL_LIFT} 12%)`;
+  return (
+    `linear-gradient(135deg, ` +
+    `color-mix(in srgb, ${TRACKER_CARD_NEUTRAL_SURFACE_TOP} ${100 - surfaceMix}%, ${surfacePaint} ${surfaceMix}%), ` +
+    `color-mix(in srgb, ${TRACKER_CARD_NEUTRAL_SURFACE_BOTTOM} ${100 - backMix}%, ${surfacePaint} ${backMix}%))`
+  );
 }
 
 export function getCharacterAmbienceStyle(
   character: PresentCharacter,
   profileColors?: TrackerProfileColors | null,
 ): CSSProperties {
-  const palette = getTrackerProfilePalette(
-    profileColors,
-    getSolidCssColor(character.stats?.find((stat) => stat.color)?.color) ?? DEFAULT_TRACKER_CARD_ACCENT,
-  );
-  const finish = getTrackerCardSkinFinish(palette.finish);
-  const surfaceOpacity = palette.hasSurfacePaint ? palette.opacity.boxColorOpacity : 0;
-  const hasActiveSurface = surfaceOpacity > 0;
-  const boxMix = scalePercent(Math.min(32, Math.round(finish.surfaceBoxMix * 0.9)), surfaceOpacity);
-  const backMix = Math.round(boxMix * 0.68);
-  const effectiveBox = getStrengthAdjustedProfileColor(palette.box, surfaceOpacity, TRACKER_CARD_NEUTRAL_MATERIAL);
-  const surfaceMaterialPaint = hasActiveSurface
-    ? `color-mix(in srgb, ${effectiveBox} 88%, ${TRACKER_CARD_NEUTRAL_LIFT} 12%)`
-    : effectiveBox;
-  const materialTopBase = TRACKER_CARD_NEUTRAL_SURFACE_TOP;
-  const materialDepthBase = TRACKER_CARD_NEUTRAL_SURFACE_BOTTOM;
-  return withTrackerProfileStyle(
-    palette,
-    `linear-gradient(135deg, color-mix(in srgb, ${materialTopBase} ${100 - boxMix}%, ${surfaceMaterialPaint} ${boxMix}%), ` +
-      `color-mix(in srgb, ${materialDepthBase} ${100 - backMix}%, ${surfaceMaterialPaint} ${backMix}%))`,
-  );
+  const palette = getTrackerProfilePalette(profileColors, getCharacterFallbackAccent(character));
+  const skinFinish = getTrackerCardSkinFinish(palette.finish);
+  const background = getCharacterAmbienceBackground(palette, skinFinish);
+  return withTrackerProfileStyle(palette, background);
 }
