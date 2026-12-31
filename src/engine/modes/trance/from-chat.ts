@@ -8,6 +8,7 @@
 // left as it is.
 import type { LlmGateway } from "../../capabilities/llm";
 import type { StorageGateway } from "../../capabilities/storage";
+import { loadPersona } from "../../generation/prompt-assembly";
 import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
 import {
   createDraftedCharacterCards,
@@ -143,7 +144,14 @@ async function draftFromChat(
     throw userFacingError("This chat has no character to guide a script.");
   }
 
-  const connectionId = await sourceConnectionId(deps.storage, chat);
+  const explicitPersonaId = readString(chat.personaId).trim();
+  const [connectionId, sourcePersona] = await Promise.all([
+    sourceConnectionId(deps.storage, chat),
+    explicitPersonaId || (mode !== "fanfic" && mode !== "trance")
+      ? loadPersona(deps.storage, chat)
+      : Promise.resolve(null),
+  ]);
+  const personaId = explicitPersonaId && sourcePersona ? explicitPersonaId : sourcePersona?.id || null;
   const createdCardIds: string[] = [];
   const castIds = [...selectedIds];
   const castNames = selectedIds.map((id) => linkedById.get(id)?.name ?? "").filter(Boolean);
@@ -177,7 +185,6 @@ async function draftFromChat(
       }
     }
 
-    const personaId = readString(chat.personaId).trim() || null;
     const pitches = await suggestTrancePitches(
       deps,
       {
@@ -261,11 +268,12 @@ export async function baseTranceOnChat(
     throw userFacingError("This session already has settings. Start a new script to base one on a chat.");
   }
   const draft = await draftFromChat(deps, input, options.signal);
+  const existingPersonaId = readString(session.personaId).trim() || null;
   try {
     await deps.storage.update("chats", input.tranceChatId, {
       characterIds: draft.castIds,
       connectionId: draft.connectionId,
-      ...(draft.personaId ? { personaId: draft.personaId } : {}),
+      ...(!existingPersonaId && draft.personaId ? { personaId: draft.personaId } : {}),
       ...(draft.castNames.length > 0 && isAppMadeTranceName(readString(session.name))
         ? { name: formatScriptTitle(draft.castNames) }
         : {}),
