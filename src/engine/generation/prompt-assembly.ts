@@ -4054,7 +4054,7 @@ function enforceStrictRoles(messages: ChatMLMessage[]): ChatMLMessage[] {
     });
   }
 
-  let expectedRole: "user" | "assistant" = "user";
+  let hasNonSystemMessage = false;
   for (; index < messages.length; index += 1) {
     const message = messages[index]!;
     if (message.contextKind === "injection") {
@@ -4068,8 +4068,14 @@ function enforceStrictRoles(messages: ChatMLMessage[]): ChatMLMessage[] {
         continue;
       }
 
+      if (message.role === "assistant" && !hasNonSystemMessage) {
+        result.push({ role: "user", content: "[Start]", contextKind: "prompt" });
+        hasNonSystemMessage = true;
+      }
       result.push(message);
-      expectedRole = message.role === "user" ? "assistant" : "user";
+      if (message.role !== "system") {
+        hasNonSystemMessage = true;
+      }
       continue;
     }
 
@@ -4080,17 +4086,10 @@ function enforceStrictRoles(messages: ChatMLMessage[]): ChatMLMessage[] {
         continue;
       }
       result.push(message);
-      expectedRole = "user";
       continue;
     }
 
     const effectiveRole = message.role;
-    if (effectiveRole === expectedRole) {
-      result.push(promptMessageWithRole(message, effectiveRole));
-      expectedRole = effectiveRole === "user" ? "assistant" : "user";
-      continue;
-    }
-
     const previous = result[result.length - 1];
     if (previous?.role === effectiveRole) {
       const sameRoleMessage = promptMessageWithRole(message, effectiveRole);
@@ -4102,8 +4101,11 @@ function enforceStrictRoles(messages: ChatMLMessage[]): ChatMLMessage[] {
       continue;
     }
 
-    result.push(promptMessageWithRole(message, expectedRole));
-    expectedRole = expectedRole === "user" ? "assistant" : "user";
+    if (effectiveRole === "assistant" && !hasNonSystemMessage) {
+      result.push({ role: "user", content: "[Start]", contextKind: "prompt" });
+    }
+    result.push(promptMessageWithRole(message, effectiveRole));
+    hasNonSystemMessage = true;
   }
 
   return result;
