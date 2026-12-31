@@ -14,19 +14,24 @@ export const createLorebookFolderSchema = z.object({
   parentFolderId: z.string().nullable().default(null),
   enabled: z.boolean().default(true),
   collapsed: z.boolean().default(false),
+  order: z.number().int().default(0),
   sortOrder: z.number().int().default(0),
 });
 
 export const updateLorebookFolderSchema = patchSchema(createLorebookFolderSchema);
 
+const lorebookGeneratedBySchema = z.enum(["user", "agent", "import", "lorebook-maker", "game-session"]);
+
 const createLorebookBaseSchema = z.object({
   name: z.string().trim().min(1).max(200),
   description: z.string().default(""),
   category: lorebookCategorySchema.default("uncategorized"),
+  imagePath: z.string().nullable().default(null),
   characterId: z.string().nullable().optional(),
   characterIds: z.array(z.string()).optional(),
   personaId: z.string().nullable().optional(),
   personaIds: z.array(z.string()).optional(),
+  chatId: z.string().nullable().default(null),
   isGlobal: z.boolean().default(false),
   enabled: z.boolean().default(true),
   scope: lorebookScopeSchema.optional(),
@@ -37,6 +42,8 @@ const createLorebookBaseSchema = z.object({
   excludeFromVectorization: z.boolean().default(false),
   tags: z.array(z.string()).default([]),
   folderId: z.string().nullable().optional(),
+  generatedBy: lorebookGeneratedBySchema.nullable().default(null),
+  sourceAgentId: z.string().nullable().default(null),
 });
 
 function validateLorebookScopeTargets(
@@ -112,6 +119,8 @@ export const createLorebookEntrySchema = z.object({
   name: z.string().trim().min(1).max(200),
   content: z.string().default(""),
   description: z.string().default(""),
+  sourceChatId: z.string().nullable().default(null),
+  sourceMessageId: z.string().nullable().default(null),
   keys: z.array(z.string()).default([]),
   secondaryKeys: z.array(z.string()).default([]),
   selective: z.boolean().default(false),
