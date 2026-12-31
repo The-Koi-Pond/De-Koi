@@ -92,7 +92,7 @@ import { conversationContextFocus, isFocusedConversationVoiceExamples } from "./
 import { characterWillNote } from "./character-will";
 import { buildConversationFreshnessGuidance } from "./conversation-freshness";
 import { buildReplySteeringGuidance } from "./reply-steering";
-import { habitScanGuidance, readHabitScan } from "./habit-scan";
+import { habitScanGuidance, readHabitScan, type HabitScanGuidanceOptions } from "./habit-scan";
 import { analyzeRoleplayHistory } from "./roleplay-quality-signals";
 import {
   generationParameterSources,
@@ -2901,16 +2901,60 @@ interface RoleplayQualityContext {
 export const ROLEPLAY_HABITS_NOTE_HEADER =
   "[Habits to avoid in this reply, do not mention it] Recent replies in this chat keep falling back on these. Explicit user steering wins over this note.";
 
-const MAX_ROLEPLAY_HABIT_LINES = 7;
+const MAX_ROLEPLAY_HABIT_LINES = 4;
+const MAX_ROLEPLAY_SCANNED_HABITS = 3;
+const ROLEPLAY_CONTINUATION_CUE_RE =
+  /^(?:continue|go on|keep going|carry on|keep writing|proceed|next|more|\.+|…+)[.!?\s]*$/i;
+const ROLEPLAY_CONTINUATION_LENGTH_NOTE =
+  "(OOC: the user asked to continue; advance the scene with a full, concrete beat rather than stopping short to wait for input.)";
+
+/** True when a user turn is a bare continuation cue handing the floor back to advance the scene. */
+function isRoleplayContinuationCue(text: string): boolean {
+  return ROLEPLAY_CONTINUATION_CUE_RE.test(text.trim());
+}
+
+function lastHistoryTurn(history: readonly ChatMLMessage[]): ChatMLMessage | undefined {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const message = history[index]!;
+    if (message.role === "user" || message.role === "assistant") return message;
+  }
+  return undefined;
+}
+
+function adjustRoleplayLengthReminderForContinuation(
+  section: JsonRecord,
+  resolved: string,
+  chatMode: string,
+  input: PromptAssemblyInput,
+  history: readonly ChatMLMessage[],
+): string {
+  if (chatMode !== "roleplay" && chatMode !== "visual_novel") return resolved;
+  const id = readString(section.id).trim();
+  const identifier = readString(section.identifier).trim();
+  const isLengthReminder =
+    id === "section_v2_length_reminder" ||
+    identifier === "universal_v2_length_reminder" ||
+    (resolved.includes("(OOC: reply length:") && resolved.includes("Treat it as a hard limit"));
+  // Only soften the flexible-length "short when the user needs room to act" squeeze; explicit Short/One Line picks stay authoritative.
+  if (!isLengthReminder || !resolved.includes("short when the user needs room to act")) return resolved;
+  const lastTurn = lastHistoryTurn(history);
+  const latestText = readString(input.latestUserInput).trim();
+  const lastUserText = lastTurn?.role === "user" ? readString(lastTurn.content).trim() : "";
+  const isContinuation =
+    isRoleplayContinuationCue(latestText || lastUserText) || (lastTurn?.role === "assistant" && !latestText);
+  return isContinuation ? ROLEPLAY_CONTINUATION_LENGTH_NOTE : resolved;
+}
 
 function storedMessageIds(messages: readonly JsonRecord[]): Set<string> {
   return new Set(messages.map((message) => readString(message.id).trim()).filter(Boolean));
 }
 
 /** The stored habit scan's lines, while the reply it ended on is still in the chat (a deleted reply drops it). */
-function currentHabitScanLines(input: PromptAssemblyInput): string[] {
+function currentHabitScanLines(input: PromptAssemblyInput, options?: HabitScanGuidanceOptions): string[] {
   const scan = readHabitScan(parseRecord(input.chat.metadata));
-  return scan && storedMessageIds(input.storedMessages).has(scan.throughMessageId) ? habitScanGuidance(scan) : [];
+  return scan && storedMessageIds(input.storedMessages).has(scan.throughMessageId)
+    ? habitScanGuidance(scan, options)
+    : [];
 }
 
 function buildRoleplayQualityContext(input: PromptAssemblyInput): RoleplayQualityContext | null {
@@ -2921,8 +2965,12 @@ function buildRoleplayQualityContext(input: PromptAssemblyInput): RoleplayQualit
     messages: input.storedMessages,
     latestUserInput: input.latestUserInput,
   });
-  // The model-read habits come first: they name what this chat actually repeats, props and closers included.
-  const scanLines = currentHabitScanLines(input);
+  // Keep only the highest-recurrence scanned habits with one compact quote each so the OOC tail stays lean.
+  const scanLines = currentHabitScanLines(input, {
+    maxHabits: MAX_ROLEPLAY_SCANNED_HABITS,
+    maxQuotes: 1,
+    maxQuoteChars: 64,
+  });
   const guidance = [...scanLines, ...(result.guidance ? result.guidance.split("\n") : [])]
     .slice(0, MAX_ROLEPLAY_HABIT_LINES)
     .join("\n");
@@ -3011,7 +3059,14 @@ function appendReplyNotesToLatestUserTurn(
       break;
     }
   }
-  if (latestTurnIndex < 0 || messages[latestTurnIndex]!.role !== "user") {
+  // A synthetic trailing user prompt section (such as Universal V2's Length Reminder) must not mask a
+  // trailing-assistant continue turn as if the user had written a fresh message.
+  const lastNonPromptTurn = [...messages]
+    .reverse()
+    .find((message) => message.role !== "system" && message.contextKind !== "prompt");
+  const isTrailingAssistantContinue =
+    lastNonPromptTurn?.role === "assistant" && messages[latestTurnIndex]?.contextKind === "prompt";
+  if (latestTurnIndex < 0 || messages[latestTurnIndex]!.role !== "user" || isTrailingAssistantContinue) {
     // Continuing a reply or texting first has no user turn to carry the notes; the conversation notes and the
     // habit note still go in as context (the clock matters most when a character decides to text first).
     const contextNotes = [
@@ -4788,7 +4843,13 @@ export async function assembleGenerationPrompt(
       });
       const resolvedContent =
         marker?.type === "character" ? rawContent : resolvePromptMacros(rawContent, macros, deferCharacterMacros);
-      const resolved = cleanPromptText(resolvedContent);
+      const resolved = adjustRoleplayLengthReminderForContinuation(
+        section,
+        cleanPromptText(resolvedContent),
+        chatMode,
+        input,
+        history,
+      );
       if (!resolved.trim()) continue;
       hasPresetPromptContent = true;
       if (marker?.type === "chat_summary" && summary?.trim()) insertedSummary = true;

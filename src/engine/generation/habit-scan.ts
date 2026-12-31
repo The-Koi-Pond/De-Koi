@@ -305,19 +305,34 @@ export async function runHabitScan(
   };
 }
 
-function clip(value: string): string {
+function clip(value: string, maxChars = 90): string {
   const compact = value.replace(/\s+/g, " ").trim();
-  return compact.length <= 90 ? compact : `${compact.slice(0, 89).trimEnd()}…`;
+  return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+export interface HabitScanGuidanceOptions {
+  /** Keep only the highest-recurrence habits (tie-breaking by scan order). */
+  maxHabits?: number;
+  /** Max example quotes included per habit line (defaults to 2). */
+  maxQuotes?: number;
+  /** Max characters per example quote (defaults to 90). */
+  maxQuoteChars?: number;
 }
 
 /** Steering lines for the next reply, one per habit. */
-export function habitScanGuidance(scan: HabitScan | null): string[] {
+export function habitScanGuidance(scan: HabitScan | null, options: HabitScanGuidanceOptions = {}): string[] {
   if (!scan) return [];
-  return scan.habits.map(
+  const maxQuotes = Math.max(1, options.maxQuotes ?? 2);
+  const maxQuoteChars = Math.max(20, options.maxQuoteChars ?? 90);
+  const entries =
+    options.maxHabits !== undefined
+      ? [...scan.habits].sort((left, right) => right.replies - left.replies).slice(0, Math.max(0, options.maxHabits))
+      : scan.habits;
+  return entries.map(
     (entry) =>
       `- ${entry.habit} (in ${entry.replies} of the last ${scan.scannedReplies} replies, e.g. ${entry.quotes
-        .slice(0, 2)
-        .map((quote) => `"${clip(quote)}"`)
+        .slice(0, maxQuotes)
+        .map((quote) => `"${clip(quote, maxQuoteChars)}"`)
         .join("; ")}). Leave it out of this reply, and don't swap in a new recurring move.`,
   );
 }

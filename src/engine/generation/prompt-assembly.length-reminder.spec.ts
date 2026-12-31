@@ -96,4 +96,74 @@ describe("universal preset length reminder", () => {
     expect(discipline).toBeGreaterThanOrEqual(0);
     expect(discipline).toBeLessThan(assembled.messages.length - 1);
   });
+
+  it("softens the flexible length squeeze on bare Continue turns while keeping explicit short caps", async () => {
+    const continued = await assembleGenerationPrompt(storage(), {
+      chat: {
+        id: "chat-continue",
+        mode: "roleplay",
+        characterIds: ["mira"],
+        promptPresetId: PRESET_ID,
+        metadata: {},
+      },
+      storedMessages: [
+        { id: "u1", role: "user", content: "I open the archive." },
+        { id: "a1", role: "assistant", content: "Mira looks up." },
+        { id: "u2", role: "user", content: "Continue" },
+      ],
+      connection: { provider: "openai", model: "qa-model" },
+      request: {},
+      latestUserInput: "Continue",
+    });
+
+    const last = continued.messages.at(-1)!;
+    expect(last.role).toBe("user");
+    expect(last.content).toContain("the user asked to continue; advance the scene with a full, concrete beat");
+    expect(last.content).not.toContain("Treat it as a hard limit");
+
+    const explicitShort = await assembleGenerationPrompt(storage(), {
+      chat: {
+        id: "chat-short-continue",
+        mode: "roleplay",
+        characterIds: ["mira"],
+        promptPresetId: PRESET_ID,
+        metadata: { presetChoices: { length: SHORT } },
+      },
+      storedMessages: [
+        { id: "u1", role: "user", content: "I open the archive." },
+        { id: "a1", role: "assistant", content: "Mira looks up." },
+        { id: "u2", role: "user", content: "Continue" },
+      ],
+      connection: { provider: "openai", model: "qa-model" },
+      request: {},
+      latestUserInput: "Continue",
+    });
+    expect(explicitShort.messages.at(-1)!.content).toContain(`(OOC: reply length: ${SHORT}. Treat it as a hard limit`);
+  });
+
+  it("does not bolt reply notes onto the synthetic Length Reminder on trailing-assistant continues", async () => {
+    const continued = await assembleGenerationPrompt(storage(), {
+      chat: {
+        id: "chat-trailing-assistant",
+        mode: "roleplay",
+        characterIds: ["mira"],
+        promptPresetId: PRESET_ID,
+        metadata: {},
+      },
+      storedMessages: [
+        { id: "u1", role: "user", content: "I open the archive." },
+        { id: "a1", role: "assistant", content: "Mira looks up." },
+      ],
+      connection: { provider: "openai", model: "qa-model" },
+      request: {},
+      latestUserInput: "",
+    });
+
+    const last = continued.messages.at(-1)!;
+    expect(last.role).toBe("user");
+    expect(last.content).toContain("the user asked to continue");
+    expect(last.content).not.toContain("[Style for this reply");
+    expect(last.content).not.toContain("[Pacing for this reply");
+    expect(last.content).not.toContain("[Dialogue for this reply");
+  });
 });
