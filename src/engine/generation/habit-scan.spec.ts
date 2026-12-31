@@ -283,4 +283,27 @@ describe("habit scan", () => {
     ]);
     expect(readHabitScan({ habitScan: { version: 99, habits: [] } })).toBeNull();
   });
+
+  it("supports bounding habit count and quote verbosity for lean roleplay tails", () => {
+    const scan: HabitScan = {
+      version: 2,
+      throughMessageId: "a3",
+      scannedReplies: 6,
+      habits: [
+        { habit: "Low count", replies: 2, quotes: ["Quote A1", "Quote A2"] },
+        { habit: "Top count", replies: 5, quotes: ["First long quote ".repeat(6).trim(), "Second quote"] },
+        { habit: "Mid count", replies: 4, quotes: ["Quote B1", "Quote B2"] },
+        { habit: "Third count", replies: 3, quotes: ["Quote C1", "Quote C2"] },
+      ],
+      scannedAt: "2026-10-19T12:00:00.000Z",
+    };
+
+    const compact = habitScanGuidance(scan, { maxHabits: 3, maxQuotes: 1, maxQuoteChars: 40 });
+    expect(compact).toHaveLength(3);
+    expect(compact[0]).toContain("Top count (in 5 of the last 6 replies");
+    expect(compact[0]).not.toContain("Second quote");
+    expect(compact[1]).toContain("Mid count");
+    expect(compact[2]).toContain("Third count");
+    expect(compact.join("\n")).not.toContain("Low count");
+  });
 });

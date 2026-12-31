@@ -270,4 +270,45 @@ describe("Roleplay quality prompt guidance", () => {
     );
     expect(promptText(result)).not.toContain(ROLEPLAY_HABITS_NOTE_HEADER);
   });
+
+  it("caps roleplay habit-scan injection to the top 3 highest-recurrence habits with one quote each", async () => {
+    const result = await assembleGenerationPrompt(storage(), {
+      chat: {
+        id: "chat-diet",
+        mode: "roleplay",
+        characterIds: ["mira"],
+        metadata: {
+          habitScan: {
+            version: 2,
+            throughMessageId: "assistant-3",
+            scannedReplies: 6,
+            habits: [
+              { habit: "Rare fidget", replies: 2, quotes: ["Rare quote 1", "Rare quote 2"] },
+              { habit: "Repeated smirk", replies: 6, quotes: ["Smirk quote 1", "Smirk quote 2"] },
+              { habit: "Lamp flicker", replies: 5, quotes: ["Lamp quote 1", "Lamp quote 2"] },
+              { habit: "Jaw clench", replies: 4, quotes: ["Jaw quote 1", "Jaw quote 2"] },
+              { habit: "Fifth habit", replies: 3, quotes: ["Fifth quote 1", "Fifth quote 2"] },
+            ],
+            scannedAt: "2026-10-20T12:00:00.000Z",
+          },
+        },
+      },
+      storedMessages: repeatedHistory,
+      connection: { provider: "openai", model: "qa-model" },
+      request: {},
+      latestUserInput: "I wait.",
+    });
+
+    const latestUser = result.messages.filter((message) => message.role === "user").at(-1)!;
+    expect(latestUser.content).toContain("Repeated smirk");
+    expect(latestUser.content).toContain("Lamp flicker");
+    expect(latestUser.content).toContain("Jaw clench");
+    expect(latestUser.content).not.toContain("Rare fidget");
+    expect(latestUser.content).not.toContain("Fifth habit");
+    expect(latestUser.content).not.toContain("Smirk quote 2");
+    const habitLines = latestUser.content
+      .split("\n")
+      .filter((line) => line.startsWith("- ") && line.includes("Leave it out of this reply"));
+    expect(habitLines).toHaveLength(3);
+  });
 });
