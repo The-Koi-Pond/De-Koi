@@ -53,7 +53,6 @@ const state = (approved = true, autoPolish = false): FanficState => ({
     autoPolish,
   }),
   outline: {
-    title: "Snow Day",
     summary: "Snowed in.",
     chapters: [1, 2, 3].map((number) => ({ number, title: `Ch ${number}`, summary: "Beats." })),
   },

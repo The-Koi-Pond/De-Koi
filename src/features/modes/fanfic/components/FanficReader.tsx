@@ -168,7 +168,7 @@ interface FanficReaderProps {
   onUsePlan: (proposal: FanficPlanProposal) => Promise<void>;
   onSaveVoices: (voices: FanficVoiceSheet[]) => Promise<void>;
   /** Saves the requester's edit of the outline; resolves false when it wasn't saved (the reason is on screen). */
-  onSaveOutline: (outline: FanficOutline) => Promise<boolean>;
+  onSaveOutline: (title: string, outline: FanficOutline) => Promise<boolean>;
 }
 
 function wordCount(text: string): number {
@@ -297,7 +297,7 @@ function WorkHeader({
   onToggleOutline: () => void;
   /** A write or a "write all" run is going, so the outline can't change under it. */
   outlineLocked: boolean;
-  onSaveOutline: (outline: FanficOutline) => Promise<boolean>;
+  onSaveOutline: (title: string, outline: FanficOutline) => Promise<boolean>;
   showQuality: boolean;
   onToggleQuality: () => void;
   showLedger: boolean;
@@ -355,9 +355,7 @@ function WorkHeader({
         </FanficChip>
         <FanficChip>{totalWords.toLocaleString()} words</FanficChip>
       </div>
-      <h2 className="mt-2 text-xl font-bold leading-tight text-[var(--foreground)] sm:text-2xl">
-        {outline?.title || chatName}
-      </h2>
+      <h2 className="mt-2 text-xl font-bold leading-tight text-[var(--foreground)] sm:text-2xl">{chatName}</h2>
       {outline?.summary && (
         <p className="mt-1.5 text-sm italic leading-relaxed text-[var(--foreground)]/80">{outline.summary}</p>
       )}
@@ -457,6 +455,7 @@ function WorkHeader({
         <div className="mt-3 border-t border-[var(--border)] pt-3">
           {editingOutline ? (
             <FanficOutlineEditor
+              title={chatName}
               outline={outline}
               writtenThrough={chapterCount}
               locked={outlineLocked}
@@ -1783,7 +1782,7 @@ export function FanficReader({
   };
 
   const exportFic = async (format: FanficExportFormat) => {
-    const file = buildFanficExport({ state, chapters: fanficExportChapters(rows), fallbackTitle: chatName }, format);
+    const file = buildFanficExport({ title: chatName, state, chapters: fanficExportChapters(rows) }, format);
     try {
       const result = await saveTextFileToUserSelectedLocation({
         filename: file.filename,

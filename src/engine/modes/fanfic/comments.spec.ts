@@ -16,7 +16,6 @@ import { createFanficState, defaultFanficRequest } from "./request";
 
 const request = { ...defaultFanficRequest(), fandom: "The Freak Circus", characters: ["Harlequin"], chapterCount: 3 };
 const outline = {
-  title: "Collection",
   summary: "",
   chapters: [
     { number: 1, title: "Terms", summary: "They set a safe word." },

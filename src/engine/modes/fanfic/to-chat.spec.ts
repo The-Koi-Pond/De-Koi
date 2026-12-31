@@ -14,7 +14,6 @@ const request = {
   chapterCount: 2,
 };
 const outline = {
-  title: "Collection",
   summary: "",
   chapters: [
     { number: 1, title: "Terms", summary: "They set a safe word." },
@@ -29,7 +28,7 @@ function setup(options: { chapters?: number } = {}) {
       "fic",
       {
         id: "fic",
-        name: "My fic",
+        name: "Collection",
         mode: "fanfic",
         connectionId: "conn",
         characterIds: ["harl"],

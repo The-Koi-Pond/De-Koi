@@ -127,7 +127,17 @@ function ResearchNotesEditor({
 
 type OutlineDraftSetter = Dispatch<SetStateAction<FanficOutline>>;
 
-function OutlineTitleFields({ draft, onChange }: { draft: FanficOutline; onChange: OutlineDraftSetter }) {
+function OutlineTitleFields({
+  title,
+  onTitleChange,
+  draft,
+  onChange,
+}: {
+  title: string;
+  onTitleChange: (title: string) => void;
+  draft: FanficOutline;
+  onChange: OutlineDraftSetter;
+}) {
   return (
     <>
       <label className="sr-only" htmlFor="fanfic-outline-title">
@@ -136,8 +146,8 @@ function OutlineTitleFields({ draft, onChange }: { draft: FanficOutline; onChang
       <input
         id="fanfic-outline-title"
         className={cn(fanficInputClass, "text-base font-semibold")}
-        value={draft.title}
-        onChange={(event) => onChange((current) => ({ ...current, title: event.target.value }))}
+        value={title}
+        onChange={(event) => onTitleChange(event.target.value)}
       />
       <label className="sr-only" htmlFor="fanfic-outline-summary">
         Summary
@@ -212,27 +222,32 @@ function OutlineChapterFields({
  * it. Saving changes the beats only; written chapters keep their text.
  */
 export function FanficOutlineEditor({
+  title,
   outline,
   writtenThrough,
   locked,
   onSave,
   onCancel,
 }: {
+  /** The fic's name, as the chat list shows it. */
+  title: string;
   outline: FanficOutline;
   /** Main chapters written so far. */
   writtenThrough: number;
   /** A write is running; saving waits until it ends. */
   locked: boolean;
   /** Resolves true once saved; false leaves the editor open (the reason is already on screen). */
-  onSave: (outline: FanficOutline) => Promise<boolean>;
+  onSave: (title: string, outline: FanficOutline) => Promise<boolean>;
   onCancel: () => void;
 }) {
+  // Null until edited, so a rename from the chat list meanwhile isn't undone by saving.
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const [draft, setDraft] = useState<FanficOutline>(outline);
   const [saving, setSaving] = useState(false);
   const save = async () => {
     setSaving(true);
     try {
-      if (await onSave(draft)) onCancel();
+      if (await onSave(titleDraft ?? title, draft)) onCancel();
     } finally {
       setSaving(false);
     }
@@ -243,7 +258,7 @@ export function FanficOutlineEditor({
         Every chapter write reads the whole outline, written chapters included. Saving changes the plan only: written
         chapters keep their text until you Redo or rewrite them.
       </p>
-      <OutlineTitleFields draft={draft} onChange={setDraft} />
+      <OutlineTitleFields title={titleDraft ?? title} onTitleChange={setTitleDraft} draft={draft} onChange={setDraft} />
       <OutlineChapterFields draft={draft} onChange={setDraft} writtenThrough={writtenThrough} />
       <div className="flex flex-wrap items-center justify-end gap-2">
         {locked && <p className="text-xs text-[var(--muted-foreground)]">Saving waits until the write ends.</p>}
@@ -264,6 +279,7 @@ export function FanficOutlineEditor({
 }
 
 export function FanficOutlineReview({
+  title,
   outline,
   research,
   voicesPanel,
@@ -273,6 +289,8 @@ export function FanficOutlineReview({
   onReplan,
   onEditRequest,
 }: {
+  /** The fic's name, as the chat list shows it. */
+  title: string;
   outline: FanficOutline;
   research: FanficResearch | null;
   /** The fic's voice sheets, editable here before chapter 1. */
@@ -280,10 +298,11 @@ export function FanficOutlineReview({
   /** Where this helper last ran for this fic, and why (Helper Models). */
   helperNote?: ReactNode;
   saving: boolean;
-  onApprove: (outline: FanficOutline, researchNotes: string | null) => void;
+  onApprove: (title: string, outline: FanficOutline, researchNotes: string | null) => void;
   onReplan: () => void;
   onEditRequest: () => void;
 }) {
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const [draft, setDraft] = useState<FanficOutline>(outline);
   const [notes, setNotes] = useState(research?.notes ?? "");
 
@@ -299,7 +318,12 @@ export function FanficOutlineReview({
       </header>
 
       <FanficSection title="Title & summary">
-        <OutlineTitleFields draft={draft} onChange={setDraft} />
+        <OutlineTitleFields
+          title={titleDraft ?? title}
+          onTitleChange={setTitleDraft}
+          draft={draft}
+          onChange={setDraft}
+        />
       </FanficSection>
 
       {research && <ResearchNotesEditor research={research} notes={notes} onChange={setNotes} />}
@@ -319,7 +343,7 @@ export function FanficOutlineReview({
         </FanficButton>
         <FanficButton
           tone="primary"
-          onClick={() => onApprove(draft, research ? notes : null)}
+          onClick={() => onApprove(titleDraft ?? title, draft, research ? notes : null)}
           disabled={saving}
           className="min-h-11 px-5"
         >

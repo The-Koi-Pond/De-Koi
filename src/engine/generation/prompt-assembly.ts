@@ -71,7 +71,7 @@ import {
   labelFanficChapterHistory,
   renderFanficCastCards,
 } from "../modes/fanfic/prompts";
-import { readFanficState } from "../modes/fanfic/request";
+import { fanficTitle, readFanficState } from "../modes/fanfic/request";
 import { fingerprintChatSummary } from "../shared/text/chat-summary-fingerprint";
 import { activeCharacterIds } from "./active-characters";
 import { buildCanonicalMemoryContext } from "./canonical-memory-context";
@@ -1844,6 +1844,7 @@ function fallbackSystemPrompt(
       : null;
     return finalize([
       ...buildFanficSystemSegments({
+        title: fanficTitle(input.chat),
         state,
         castCards: renderFanficCastCards(
           args.characters,

@@ -181,7 +181,7 @@ describe("planFanfic", () => {
 
     const planned = await planFanfic({ storage, llm, web }, { chatId: "chat-1" });
 
-    expect(planned.outline?.title).toBe("Pierrot.exe");
+    expect(planned.outline?.summary).toBe("S");
     expect(planned.research?.fromWeb).toBe(true);
     expect(planned.voices?.map((sheet) => sheet.name)).toEqual(["Pierrot", "Harlequin"]);
     expect(planned.voices?.[0]?.quotes).toEqual([
@@ -214,7 +214,7 @@ describe("planFanfic", () => {
       { onWarning: (m) => warnings.push(m) },
     );
 
-    expect(planned.outline?.title).toBe("Pierrot.exe");
+    expect(planned.outline?.summary).toBe("S");
     expect(planned.voices).toEqual([]);
     expect(warnings).toEqual([expect.stringMatching(/Voice sheets weren't written .*Voices panel/)]);
   });
@@ -239,7 +239,7 @@ describe("research notes in prompts", () => {
       ...createFanficState(request),
       research: { notes: "- Pierrot: golden eyes.", sources: [], fromWeb: false },
     };
-    const segments = buildFanficSystemSegments({ state, castCards: "", worldInfo: "" });
+    const segments = buildFanficSystemSegments({ title: "T", state, castCards: "", worldInfo: "" });
     expect(segments.find((segment) => segment.displayName === "Research Notes")?.content).toContain(
       "Pierrot: golden eyes.",
     );

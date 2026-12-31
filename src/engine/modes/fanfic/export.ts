@@ -14,10 +14,10 @@ export interface FanficExportChapter {
 }
 
 export interface FanficExportInput {
+  title: string;
   state: FanficState;
   /** Chapters in reading order (see fanficExportChapters). */
   chapters: readonly FanficExportChapter[];
-  fallbackTitle?: string;
 }
 
 /**
@@ -71,7 +71,7 @@ function workHeader(input: FanficExportInput): FanficWorkHeader {
     ["Chapters", `${input.chapters.filter((chapter) => !chapter.ref.extra).length}/${planned}`],
   ];
   return {
-    title: outline?.title || input.fallbackTitle?.trim() || "Untitled",
+    title: input.title.trim() || "Untitled",
     summary: outline?.summary ?? "",
     tags: tags.filter(([, value]) => value.trim().length > 0),
   };

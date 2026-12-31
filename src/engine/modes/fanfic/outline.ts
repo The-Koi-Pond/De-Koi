@@ -44,8 +44,8 @@ function jsonCandidate(text: string): string {
   return start >= 0 && end > start ? text.slice(start, end + 1) : text;
 }
 
-/** Reads the model's outline reply; throws when it holds no usable chapters. */
-export function parseFanficOutlineReply(raw: string): FanficOutline {
+/** Reads the model's outline reply and the title it suggests; throws when it holds no usable chapters. */
+export function parseFanficOutlineReply(raw: string): { title: string; outline: FanficOutline } {
   const clean = extractLeadingThinkingBlocks(raw).cleanText;
   let parsed: unknown = null;
   try {
@@ -55,7 +55,20 @@ export function parseFanficOutlineReply(raw: string): FanficOutline {
   }
   const outline = normalizeFanficOutline(parsed);
   if (!outline) throw new FanficOutlineParseError(raw);
-  return outline;
+  return { title: isRecord(parsed) ? readString(parsed.title).trim().slice(0, 200) : "", outline };
+}
+
+/** The name a fic starts with, until its first plan names it. */
+const DEFAULT_FIC_NAME = "New Fanfic";
+
+/** Names a fic that still has its starting name after the plan; a name the requester chose stays. */
+async function nameFanficFromPlan(storage: StorageGateway, chatId: string, title: string): Promise<void> {
+  if (!title || title === "Untitled") return;
+  // Read again: planning takes a while, and the fic may have been renamed meanwhile.
+  const chat = await storage.get("chats", chatId);
+  if (isRecord(chat) && readString(chat.name).trim() === DEFAULT_FIC_NAME) {
+    await storage.update("chats", chatId, { name: title });
+  }
 }
 
 export interface GenerateFanficOutlineInput {
@@ -108,12 +121,13 @@ export async function generateFanficOutline(
   const maxTokens = Math.max(FANFIC_HELPER_MAX_TOKENS, 4096 + state.request.chapterCount * 400);
   const raw = await completeFanficText(deps.llm, { connectionId, messages, maxTokens, temperature: 1 }, signal);
   if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-  const outline = parseFanficOutlineReply(raw);
+  const { title, outline } = parseFanficOutlineReply(raw);
   // The reader, progress, and export all count against the request, so only an exact plan is stored.
   if (outline.chapters.length !== state.request.chapterCount) {
     throw new FanficOutlineCountError(outline.chapters.length, state.request.chapterCount);
   }
   const next: FanficState = { ...state, outline, outlineApproved: !state.request.reviewOutline };
+  await nameFanficFromPlan(deps.storage, input.chatId, title);
   await deps.storage.patchChatMetadata(input.chatId, { fanfic: next });
   return next;
 }

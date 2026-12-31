@@ -12,7 +12,7 @@ import { userFacingError } from "../../shared/user-facing-error";
 import { fanficCanonLine, fanficChapterLayout, type FanficChapterRef } from "./chapter-refs";
 import { fanficLedgerStatus, readFanficLedger, renderFanficLedgerState } from "./ledger";
 import { stripFanficChapterHeading } from "./prompts";
-import { readFanficState } from "./request";
+import { fanficTitle, readFanficState } from "./request";
 
 /** The chat modes a fic can be linked with. */
 export const FANFIC_LINK_MODES: ReadonlySet<string> = new Set(["roleplay", "conversation"]);
@@ -225,8 +225,7 @@ export async function buildFanficLinkedChatsSection(
 function ficProgress(fic: JsonRecord, story: readonly FanficChapterRef[]): string {
   const state = readFanficState(fic.metadata);
   const planned = state?.outline?.chapters.length ?? state?.request.chapterCount ?? story.length;
-  const title = state?.outline?.title.trim() || readString(fic.name).trim() || "Untitled";
-  return `"${title}": ${story.length} of ${planned} planned chapters written.`;
+  return `"${fanficTitle(fic)}": ${story.length} of ${planned} planned chapters written.`;
 }
 
 /** Where the fic stands: the ledger's account when it covers every chapter, else how the latest chapter ends. */

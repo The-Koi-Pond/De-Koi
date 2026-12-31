@@ -157,7 +157,7 @@ describe("buildFanficVoiceSheets", () => {
           metadata: {
             fanfic: {
               ...metadata.fanfic,
-              outline: { title: "T", summary: "", chapters: [{ number: 1, title: "One", summary: "x" }] },
+              outline: { summary: "", chapters: [{ number: 1, title: "One", summary: "x" }] },
               outlineApproved: true,
             },
           },
@@ -209,7 +209,7 @@ describe("voice sheets in the chapter prompt", () => {
         quotes: [{ text: "I'm going to take you from him.", source: "w", url: "https://w.example/h" }],
       }),
     ]);
-    const segments = buildFanficSystemSegments({ state, castCards: "", worldInfo: "" });
+    const segments = buildFanficSystemSegments({ title: "T", state, castCards: "", worldInfo: "" });
     const voices = segments.find((segment) => segment.displayName === "Voice Sheets")?.content ?? "";
     expect(voices).toContain("### Harlequin");
     expect(voices).toContain("Never says: my dearest");

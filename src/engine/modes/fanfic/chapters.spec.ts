@@ -45,7 +45,6 @@ const approvedState: FanficState = {
     wordsPerChapter: 1500,
   }),
   outline: {
-    title: "Snow Day",
     summary: "Neither of them will admit it's on purpose.",
     chapters: [
       { number: 1, title: "First Flakes", summary: "Crowley arrives as the snow starts." },
@@ -1681,9 +1680,25 @@ describe("generateFanficOutline", () => {
 
     expect(state.outline?.chapters.map((chapter) => chapter.title)).toEqual(["A", "B"]);
     expect(state.outlineApproved).toBe(false);
-    expect((records["chat-1"]!.metadata as { fanfic: FanficState }).fanfic.outline?.title).toBe("Snow Day");
+    expect((records["chat-1"]!.metadata as { fanfic: FanficState }).fanfic.outline?.summary).toBe("S");
     expect(llm.requests[0]!.connectionId).toBe("conn-1");
     expect(promptText(llm.requests[0])).toContain("Outline this fic in exactly 2 chapters.");
+  });
+
+  it.each([
+    ["New Fanfic", "Snow Day"],
+    ["The Green Dot", "The Green Dot"],
+  ])("names a fic only while it has its starting name: %s", async (name, expected) => {
+    const { storage, records } = fanficStorage({ ...approvedState, outline: null, outlineApproved: false });
+    records["chat-1"]!.name = name;
+    const llm = proseLlm(
+      [],
+      '{"title":"Snow Day","summary":"S","chapters":[{"title":"A","summary":"a"},{"title":"B","summary":"b"}]}',
+    );
+
+    await generateFanficOutline({ storage, llm }, { chatId: "chat-1" });
+
+    expect(records["chat-1"]!.name).toBe(expected);
   });
 
   it("plans with the picked lore that the request mentions", async () => {

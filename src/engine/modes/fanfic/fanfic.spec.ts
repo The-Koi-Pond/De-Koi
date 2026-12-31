@@ -51,7 +51,6 @@ function writingState(overrides: Partial<FanficState["request"]> = {}): FanficSt
       ...overrides,
     }),
     outline: {
-      title: "Snow Day",
       summary: "Neither of them will admit it's on purpose.",
       chapters: [
         { number: 1, title: "First Flakes", summary: "Crowley arrives as the snow starts." },
@@ -121,6 +120,7 @@ describe("fanfic request", () => {
 describe("fanfic prompts", () => {
   it("puts the rating rule, the adults rule, the request, and the outline in the system prompt", () => {
     const segments = buildFanficSystemSegments({
+      title: "Snow Day",
       state: writingState({ rating: "explicit", adultsConfirmed: true }),
       castCards: "",
       worldInfo: "",
@@ -129,13 +129,19 @@ describe("fanfic prompts", () => {
     expect(text).toContain("Explicit: graphic sexual content");
     expect(text).toContain("Every character in sexual or sexualized content is an adult (18+)");
     expect(text).toContain("Relationships: Aziraphale/Crowley");
+    expect(text).toContain("Title: Snow Day");
     expect(text).toContain("Chapter 2: Thaw");
     expect(text).toContain("Output only the chapter's prose");
     expect(segments.map((segment) => segment.displayName)).not.toContain("Canon Reference");
   });
 
   it("keeps sexual content out of general and teen fics", () => {
-    const text = buildFanficSystemSegments({ state: writingState({ rating: "general" }), castCards: "", worldInfo: "" })
+    const text = buildFanficSystemSegments({
+      title: "T",
+      state: writingState({ rating: "general" }),
+      castCards: "",
+      worldInfo: "",
+    })
       .map((segment) => segment.content)
       .join("\n");
     expect(text).toContain("General Audiences: no sexual content");
@@ -284,10 +290,10 @@ describe("fanfic prompts", () => {
 
 describe("fanfic outline parsing", () => {
   it("reads fenced JSON after a thinking block", () => {
-    const outline = parseFanficOutlineReply(
+    const { title, outline } = parseFanficOutlineReply(
       '<think>plan it</think>\nHere you go:\n```json\n{"title":"Snow Day","summary":"S","chapters":[{"title":"A","summary":"a"},{"title":"B","beats":"b"}]}\n```',
     );
-    expect(outline.title).toBe("Snow Day");
+    expect(title).toBe("Snow Day");
     expect(outline.chapters).toEqual([
       { number: 1, title: "A", summary: "a" },
       { number: 2, title: "B", summary: "b" },
@@ -299,10 +305,13 @@ describe("fanfic outline parsing", () => {
   });
 
   it("reads the plan past the predictable version and doesn't keep that version", () => {
-    const outline = parseFanficOutlineReply(
+    const plan = parseFanficOutlineReply(
       '{"predictable":"Holmes finds a tunnel to the bank, like {The Red-Headed League}.","title":"Clocks","summary":"S","chapters":[{"title":"A","summary":"a"}]}',
     );
-    expect(outline).toEqual({ title: "Clocks", summary: "S", chapters: [{ number: 1, title: "A", summary: "a" }] });
+    expect(plan).toEqual({
+      title: "Clocks",
+      outline: { summary: "S", chapters: [{ number: 1, title: "A", summary: "a" }] },
+    });
   });
 });
 
@@ -337,6 +346,7 @@ describe("fanfic export", () => {
 
   it("escapes prose and tags in HTML and keeps AO3-style headers", () => {
     const file = buildFanficHtml({
+      title: "Snow Day",
       state: writingState({ tags: ["<script>"] }),
       chapters: fanficExportChapters(rows("He said *hi* & <left>.", "Second.")),
     });
@@ -349,6 +359,7 @@ describe("fanfic export", () => {
 
   it("writes markdown chapters with headings and progress", () => {
     const file = buildFanficMarkdown({
+      title: "Snow Day",
       state: writingState(),
       chapters: fanficExportChapters(rows("## Chapter 1\n\nSnow fell.")),
     });
@@ -360,10 +371,10 @@ describe("fanfic export", () => {
     const chapters = fanficExportChapters(
       rows("## Chapter 1\n\nSnow fell.\n\n* * *\n\nIt *kept* falling.", "Chapter 2: Thaw\n\nThey talked."),
     );
-    expect(buildFanficMarkdown({ state: writingState(), chapters }).content).toBe(
+    expect(buildFanficMarkdown({ title: "Snow Day", state: writingState(), chapters }).content).toBe(
       "# Snow Day\n\n**Rating:** Teen And Up Audiences  \n**Archive Warning:** No Archive Warnings Apply  \n**Fandom:** Good Omens  \n**Relationships:** Aziraphale/Crowley  \n**Additional Tags:** Third person limited  \n**Chapters:** 2/2  \n\n> Neither of them will admit it's on purpose.\n\n## Chapter 1: First Flakes\n\nSnow fell.\n\n* * *\n\nIt *kept* falling.\n\n## Chapter 2: Thaw\n\nThey talked.\n",
     );
-    expect(buildFanficHtml({ state: writingState(), chapters }).content).toContain(
+    expect(buildFanficHtml({ title: "Snow Day", state: writingState(), chapters }).content).toContain(
       '<dt>Chapters:</dt><dd>2/2</dd>\n</dl>\n<h1>Snow Day</h1>\n<p class="summary">Neither of them will admit it&#39;s on purpose.</p>\n<section class="chapter">\n<h2>Chapter 1: First Flakes</h2>\n<p>Snow fell.</p>\n<hr />\n<p>It <em>kept</em> falling.</p>\n</section>\n<section class="chapter">\n<h2>Chapter 2: Thaw</h2>\n<p>They talked.</p>\n</section>\n</body>',
     );
   });
@@ -378,7 +389,7 @@ describe("fanfic export", () => {
       extraRow("x15", "Canon extra.", 1, true),
       extraRow("x95", "Its chapter is gone.", 9, false),
     ]);
-    const markdown = buildFanficMarkdown({ state: writingState(), chapters }).content;
+    const markdown = buildFanficMarkdown({ title: "Snow Day", state: writingState(), chapters }).content;
     expect([...markdown.matchAll(/^## (.+)$/gm)].map((match) => match[1])).toEqual([
       "Chapter 1: First Flakes",
       "Chapter 1.5",
@@ -390,7 +401,7 @@ describe("fanfic export", () => {
     ]);
     expect(markdown).toContain("## Chapter 3.5 (side story)\n\nSide.\n");
     expect(markdown).toContain("**Chapters:** 4/2");
-    expect(buildFanficHtml({ state: writingState(), chapters }).content).toContain(
+    expect(buildFanficHtml({ title: "Snow Day", state: writingState(), chapters }).content).toContain(
       "<h2>Chapter 3.5 (side story)</h2>\n<p>Side.</p>",
     );
   });

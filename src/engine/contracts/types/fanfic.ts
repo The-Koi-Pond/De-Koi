@@ -60,8 +60,8 @@ export interface FanficOutlineChapter {
   summary: string;
 }
 
+/** The plan. The fic's title isn't part of it: that is the chat's name, the one the chat list shows. */
 export interface FanficOutline {
-  title: string;
   summary: string;
   chapters: FanficOutlineChapter[];
 }

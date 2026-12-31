@@ -68,7 +68,6 @@ vi.mock("../hooks/use-fanfic-narration", () => ({
 const state: FanficState = {
   ...createFanficState({ ...defaultFanficRequest(), fandom: "Good Omens", chapterCount: 3 }),
   outline: {
-    title: "Snow Day",
     summary: "",
     chapters: [
       { number: 1, title: "First Flakes", summary: "" },
