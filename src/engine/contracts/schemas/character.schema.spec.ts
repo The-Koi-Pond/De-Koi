@@ -25,4 +25,19 @@ describe("character memory persistence schema", () => {
   it("rejects unsupported explicit persistence values", () => {
     expect(() => updateCharacterSchema.parse({ memoryPersistence: "global" })).toThrow();
   });
+
+  it("accepts a null character book and keeps top-level character fields on update", () => {
+    const parsed = updateCharacterSchema.parse({
+      data: { name: "Mira", character_book: null },
+      comment: "Keeper",
+      memoryPersistence: "character",
+      skipVersionSnapshot: true,
+    });
+    expect(parsed).toMatchObject({
+      data: { name: "Mira", character_book: null },
+      comment: "Keeper",
+      memoryPersistence: "character",
+      skipVersionSnapshot: true,
+    });
+  });
 });

@@ -34,4 +34,9 @@ describe("regex script schemas", () => {
 
     expect(parsed.targetCharacterIds).toEqual(["char-b", "char-d"]);
   });
+
+  it("accepts negative depth values produced by the depth input parser", () => {
+    expect(createRegexScriptSchema.parse({ ...baseRegexScript, minDepth: -2 }).minDepth).toBe(-2);
+    expect(updateRegexScriptSchema.parse({ maxDepth: -1 }).maxDepth).toBe(-1);
+  });
 });

@@ -110,7 +110,7 @@ export const characterDataSchema = z
     creator: z.string().default(""),
     character_version: z.string().default("1.0"),
     extensions: characterExtensionsSchema.prefault({}),
-    character_book: characterBookSchema.optional(),
+    character_book: characterBookSchema.nullable().default(null),
   })
   .passthrough();
 
@@ -120,14 +120,30 @@ export const characterCardV2Schema = z.object({
   data: characterDataSchema,
 });
 
-export const createCharacterSchema = z.object({
-  data: characterDataSchema,
-  comment: z.string().nullable().optional(),
-  avatarPath: z.string().nullable().optional(),
-  memoryPersistence: characterMemoryPersistenceSchema.optional(),
-});
+export const createCharacterSchema = z
+  .object({
+    data: characterDataSchema,
+    comment: z.string().nullable().optional(),
+    avatarPath: z.string().nullable().optional(),
+    memoryPersistence: characterMemoryPersistenceSchema.optional(),
+  })
+  .passthrough();
 
-export const updateCharacterSchema = deepPatchSchema(createCharacterSchema);
+export const updateCharacterSchema = z
+  .object({
+    data: deepPatchSchema(characterDataSchema)
+      .extend({
+        character_book: patchSchema(characterBookSchema.omit({ entries: true }))
+          .extend({ entries: z.array(patchSchema(characterBookEntrySchema)).optional() })
+          .nullable()
+          .optional(),
+      })
+      .optional(),
+    comment: z.string().nullable().optional(),
+    avatarPath: z.string().nullable().optional(),
+    memoryPersistence: characterMemoryPersistenceSchema.optional(),
+  })
+  .passthrough();
 
 export const createGroupSchema = z.object({
   name: z.string().min(1).max(200),

@@ -14,8 +14,8 @@ export const createRegexScriptSchema = z.object({
   promptOnly: z.boolean().default(false),
   applyMode: z.enum(["prompt", "display", "both"]).optional(),
   order: z.number().int().default(0),
-  minDepth: z.number().int().min(0).nullable().default(null),
-  maxDepth: z.number().int().min(0).nullable().default(null),
+  minDepth: z.number().int().nullable().default(null),
+  maxDepth: z.number().int().nullable().default(null),
 });
 
 export const updateRegexScriptSchema = patchSchema(createRegexScriptSchema).extend({

@@ -73,9 +73,19 @@ export const createPromptGroupSchema = z.object({
 
 export const updatePromptGroupSchema = patchSchema(createPromptGroupSchema);
 
+const variableGroupSchema = z
+  .object({
+    name: z.string(),
+    label: z.string(),
+    options: z.array(z.object({ label: z.string(), value: z.string() }).passthrough()),
+  })
+  .passthrough();
+
 const createPromptPresetBaseSchema = z.object({
   name: z.string().min(1).max(200),
   description: z.string().default(""),
+  variableGroups: z.array(variableGroupSchema).prefault([]),
+  variableValues: z.record(z.string(), z.string()).prefault({}),
   parameters: patchSchema(generationParametersSchema).prefault({}),
   wrapFormat: z.enum(["xml", "markdown", "none"]).default("xml"),
   author: z.string().optional(),
@@ -85,6 +95,7 @@ const createPromptPresetBaseSchema = z.object({
   sectionOrder: z.array(z.string()).default([]),
   groupOrder: z.array(z.string()).optional(),
   variableOrder: z.array(z.string()).optional(),
+  defaultChoices: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional(),
 });
 
 function validateDefaultFlagConsistency(data: { isDefault?: boolean; default?: boolean }, ctx: z.RefinementCtx): void {
@@ -111,20 +122,30 @@ export const updatePromptPresetSchema = patchSchema(createPromptPresetBaseSchema
     return resolvedDefault === undefined ? rest : { ...rest, isDefault: resolvedDefault };
   });
 
-const markerConfigSchema = z.object({
-  type: z.enum([
-    "character",
-    "lorebook",
-    "persona",
-    "chat_history",
-    "chat_summary",
-    "world_info_before",
-    "world_info_after",
-    "dialogue_examples",
-    "agent_data",
-  ]),
-  agentType: z.string().nullable().optional(),
-});
+const markerConfigSchema = z
+  .object({
+    type: z.enum([
+      "character",
+      "lorebook",
+      "persona",
+      "chat_history",
+      "chat_summary",
+      "world_info_before",
+      "world_info_after",
+      "dialogue_examples",
+      "agent_data",
+    ]),
+    characterFields: z.array(z.string()).optional(),
+    lorebookFormat: z.enum(["full", "worldbook_only", "character_only"]).optional(),
+    chatHistoryOptions: z
+      .object({
+        maxMessages: z.number().int().min(1).optional(),
+        includeSystemMessages: z.boolean().optional(),
+      })
+      .optional(),
+    agentType: z.string().nullable().optional(),
+  })
+  .passthrough();
 
 export const createPromptSectionSchema = z.object({
   presetId: z.string().min(1),
