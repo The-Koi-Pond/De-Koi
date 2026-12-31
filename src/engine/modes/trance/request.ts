@@ -111,10 +111,10 @@ function paceOrDefault(linesPerMinute: number | undefined): number {
 
 /** Target beat counts by session length (5m=Short, 10m=Medium, 20m=Long, legacy 30m). */
 const BEAT_TARGETS: Record<TranceLength, number> = {
-  5: 14,
-  10: 26,
-  20: 42,
-  30: 52,
+  5: 16,
+  10: 32,
+  20: 64,
+  30: 76,
 };
 
 export function tranceTargetBeats(minutes: number): number {

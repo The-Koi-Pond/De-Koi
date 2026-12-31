@@ -8,6 +8,7 @@ import type { TranceRequest, TranceState } from "../../contracts/types/trance";
 import {
   buildTranceRequestPrompt,
   buildTranceSystemPrompt,
+  isTranceMultiCharacterCast,
   pickTranceShape,
   TRANCE_DEEPENERS,
   TRANCE_THREADS,
@@ -100,10 +101,10 @@ describe("trance request", () => {
       },
     );
     expect(normalizeTranceRequest({ style: "unwind", features: ["fractionation"] }).features).toEqual([]);
-    expect(tranceTargetBeats(5)).toBe(14);
-    expect(tranceTargetBeats(10)).toBe(26);
-    expect(tranceTargetBeats(20)).toBe(42);
-    expect(tranceTargetBeats(30)).toBe(52);
+    expect(tranceTargetBeats(5)).toBe(16);
+    expect(tranceTargetBeats(10)).toBe(32);
+    expect(tranceTargetBeats(20)).toBe(64);
+    expect(tranceTargetBeats(30)).toBe(76);
   });
 
   it("normalizes both beat-based and legacy line-based scripts", () => {
@@ -322,7 +323,7 @@ describe("trance prompt", () => {
     expect(prompt).toMatch(/In their words: long day/);
     expect(prompt).toMatch(/lonely/);
     expect(prompt).toMatch(/a puppet in a box/);
-    expect(prompt).toMatch(/about 26 beats/);
+    expect(prompt).toMatch(/about 32 beats/);
     expect(prompt).toMatch(/Obedience/);
   });
 });
@@ -463,7 +464,7 @@ describe("generateTranceScript", () => {
       }
       return origGet(entity, id);
     }) as StorageGateway["get"];
-    const { llm, complete } = llmReplying(beatBlocks("Listen closely", 20));
+    const { llm, complete } = llmReplying(beatBlocks("Listen closely", 24));
     const next = await generateTranceScript({ storage, llm }, "s1", { now: () => new Date("2026-11-12T00:00:00Z") });
     expect(complete).toHaveBeenCalledOnce();
     const sent = (
@@ -472,7 +473,7 @@ describe("generateTranceScript", () => {
     expect(sent.connectionId).toBe("conn");
     expect(sent.messages[1]!.content).toMatch(/### Jester/);
     expect(sent.messages[1]!.content).toMatch(/Voice and portrayal rules: Always speak in sharp riddles\./);
-    expect(next.script?.beats).toHaveLength(20);
+    expect(next.script?.beats).toHaveLength(24);
     expect(next.script?.lines).toEqual([]);
     expect(next.script?.exits).toEqual({ gentle: [], calm: [] });
     expect(next.script?.createdAt).toBe("2026-11-12T00:00:00.000Z");
@@ -501,7 +502,7 @@ describe("generateTranceScript", () => {
             },
           ]
         : []) as StorageGateway["listLorebookEntries"];
-    const { llm, complete } = llmReplying(beatBlocks("Stay still", 20));
+    const { llm, complete } = llmReplying(beatBlocks("Stay still", 24));
     await generateTranceScript({ storage, llm }, "s1");
     const sent = (complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0];
     expect(sent.messages[1]!.content).toMatch(/## World and lore/);
@@ -512,13 +513,13 @@ describe("generateTranceScript", () => {
       if (entity === "lorebooks") throw new Error("lore db offline");
       return origList(entity);
     }) as StorageGateway["list"];
-    const fallback = llmReplying(beatBlocks("Stay still", 20));
+    const fallback = llmReplying(beatBlocks("Stay still", 24));
     await expect(generateTranceScript({ storage, llm: fallback.llm }, "s1")).resolves.toBeTruthy();
   });
 
   it("retries once on a broken reply, then fails with what was wrong", async () => {
     const { storage } = storageFor(tranceState);
-    const ok = llmReplying("no headings at all", reply({ beats: 20 }));
+    const ok = llmReplying("no headings at all", reply({ beats: 24 }));
     await expect(generateTranceScript({ storage, llm: ok.llm }, "s1")).resolves.toBeTruthy();
     expect(ok.complete).toHaveBeenCalledTimes(2);
 
@@ -568,7 +569,7 @@ describe("generateTranceScript", () => {
     other("unwritten", ["jester"], null);
     chats.set("chat", { id: "chat", mode: "conversation", characterIds: ["jester"], metadata: {} });
 
-    const { llm, complete } = llmReplying(beatBlocks("Fresh beat", 20));
+    const { llm, complete } = llmReplying(beatBlocks("Fresh beat", 24));
     await generateTranceScript({ storage, llm }, "s1");
     const sent = (complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0];
     const earlier = sent.messages[1]!.content.split("## Earlier scripts with this character")[1] ?? "";
@@ -580,10 +581,35 @@ describe("generateTranceScript", () => {
 
   it("leaves the earlier-scripts part out for a first script with this character", async () => {
     const { storage } = storageFor(sceneState);
-    const { llm, complete } = llmReplying(beatBlocks("First", 20));
+    const { llm, complete } = llmReplying(beatBlocks("First", 24));
     await generateTranceScript({ storage, llm }, "s1");
     const sent = (complete.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }])[0];
     expect(sent.messages[1]!.content).not.toMatch(/Earlier scripts/);
+  });
+
+  it("retries short Long (20m) scripts under the 72% threshold and budgets reasoning headroom bounded by context", async () => {
+    const longState = createTranceState({ ...defaultTranceRequest(), minutes: 20 });
+    const { storage } = storageFor(longState);
+    const { llm, complete } = llmReplying(beatBlocks("Scene beat", 35), beatBlocks("Fuller beat", 58));
+    const next = await generateTranceScript({ storage, llm }, "s1");
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(next.script?.beats).toHaveLength(58);
+    const firstCall = (
+      complete.mock.calls[0] as unknown as [{ parameters: { maxTokens: number }; messages: Array<{ content: string }> }]
+    )[0];
+    expect(firstCall.messages[1]!.content).toContain("about 64 beats");
+    expect(firstCall.parameters.maxTokens).toBe(14896);
+
+    const smallCtx = storageFor(longState);
+    const origGet = smallCtx.storage.get.bind(smallCtx.storage);
+    smallCtx.storage.get = (async <T = unknown>(entity: StorageEntity, id: string): Promise<T | null> => {
+      if (entity === "connections" && id === "conn") return { id, maxContext: 8192 } as T;
+      return origGet(entity, id);
+    }) as StorageGateway["get"];
+    const bounded = llmReplying(beatBlocks("Bounded beat", 50));
+    await generateTranceScript({ storage: smallCtx.storage, llm: bounded.llm }, "s1");
+    const boundedCall = (bounded.complete.mock.calls[0] as unknown as [{ parameters: { maxTokens: number } }])[0];
+    expect(boundedCall.parameters.maxTokens).toBe(3686);
   });
 
   it("keeps a short script when the retry fails to parse", async () => {
@@ -1020,7 +1046,7 @@ describe("multi-character and optional persona scripts", () => {
       complete: vi.fn(async (call) => {
         capturedSystem = String(call.messages[0]?.content ?? "");
         capturedUser = String(call.messages[1]?.content ?? "");
-        return beatBlocks("Beat", 20);
+        return beatBlocks("Beat", 24);
       }),
       completeRich: vi.fn(),
       embed: vi.fn(),
@@ -1059,7 +1085,7 @@ describe("multi-character and optional persona scripts", () => {
       complete: vi.fn(async (call) => {
         capturedSystem = String(call.messages[0]?.content ?? "");
         capturedUser = String(call.messages[1]?.content ?? "");
-        return beatBlocks("Beat", 20);
+        return beatBlocks("Beat", 24);
       }),
       completeRich: vi.fn(),
       embed: vi.fn(),
@@ -1165,5 +1191,62 @@ describe("multi-character and optional persona scripts", () => {
     const parsed = parseTranceShare(JSON.parse(JSON.stringify(share)));
     await openSharedTrance(storage, "s1", parsed);
     expect(chats.get("s1")!.characterIds).toEqual(["pierrot", "harlequin"]);
+  });
+
+  it("detects single-card ensembles without false-positiving solo cards and enforces direct beat grammar", async () => {
+    expect(isTranceMultiCharacterCast([{ name: "The Freak Circus - All Five" }])).toBe(true);
+    expect(isTranceMultiCharacterCast([{ name: "Pierrot & Harlequin" }])).toBe(true);
+    expect(
+      isTranceMultiCharacterCast([
+        { name: "Circus Troupe", mesExample: "Pierrot: Stay close.\nHarlequin: Don't listen to him." },
+      ]),
+    ).toBe(true);
+    expect(
+      isTranceMultiCharacterCast([
+        {
+          name: "Harlequin",
+          description: "## Appearance\nTall.\n## Backstory\nKnown to Pierrot and Jester.",
+          mesExample: "{{char}}: Look at you.\nHarlequin: Stay still.\n{{user}}: No.",
+        },
+      ]),
+    ).toBe(false);
+
+    const req = { ...defaultTranceRequest(), style: "scene" as const, type: "kinky" as const };
+    const { storage } = storageFor(createTranceState(req), { characterIds: ["ensemble"] });
+    const origGet = storage.get.bind(storage);
+    storage.get = (async <T = unknown>(entity: StorageEntity, id: string): Promise<T | null> => {
+      if (entity === "characters" && id === "ensemble") {
+        return {
+          id,
+          data: {
+            name: "The Freak Circus - All Five",
+            description: "Pierrot, Harlequin, Jester, Ticket Taker, and Doctor surround {{user}}.",
+          },
+        } as T;
+      }
+      return origGet(entity, id);
+    }) as StorageGateway["get"];
+
+    let capturedSystem = "";
+    let capturedUser = "";
+    const llm: LlmGateway = {
+      complete: vi.fn(async (call) => {
+        capturedSystem = String(call.messages[0]?.content ?? "");
+        capturedUser = String(call.messages[1]?.content ?? "");
+        return beatBlocks("Pierrot: Stay.", 24);
+      }),
+      completeRich: vi.fn(),
+      embed: vi.fn(),
+      listModels: vi.fn(),
+      stream: vi.fn(),
+    };
+
+    await generateTranceScript({ storage, llm }, "s1");
+
+    expect(capturedSystem).toContain("Multiple characters are in this scene");
+    expect(capturedSystem).toContain("without quotation marks or prose dialogue tags");
+    expect(capturedSystem).toContain("Never call them 'the listener' or 'the user' aloud in dialogue.");
+    expect(capturedUser).toContain("## The characters");
+    expect(capturedUser).toContain("Write the complete script now featuring The Freak Circus - All Five.");
   });
 });

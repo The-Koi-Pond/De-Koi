@@ -139,8 +139,13 @@ describe("making a trance from a chat", () => {
       name: "Vex - Script",
       mode: "trance",
       characterIds: ["vex"],
+      personaId: "me",
       connectionId: "rp-conn",
     });
+    expect(prompt).toContain("## The listener (persona)");
+    expect(prompt).toContain("### Rook");
+    expect(prompt).toContain("Honor Rook's persona details, name, and pronouns naturally");
+    expect(prompt).not.toContain("never use their character's name");
     const metadata = session.metadata as Record<string, unknown>;
     expect(readTranceSource(metadata)).toEqual({ version: 1, chatId: "rp", mode: "roleplay", name: "Sky Heist" });
     const ideas = readTranceDraftPitches(metadata);
@@ -341,7 +346,12 @@ describe("making a trance from a chat", () => {
     await baseTranceOnChat({ storage, llm: llmReplying(ideasReply).llm }, { tranceChatId: "t1", chatId: "rp" });
     const session = chats.get("t1")!;
     expect(created).toHaveLength(0);
-    expect(session).toMatchObject({ name: "Vex - Script", characterIds: ["vex"], connectionId: "rp-conn" });
+    expect(session).toMatchObject({
+      name: "Vex - Script",
+      characterIds: ["vex"],
+      personaId: "me",
+      connectionId: "rp-conn",
+    });
     expect(readTranceSource(session.metadata)?.chatId).toBe("rp");
     expect(readTranceDraftPitches(session.metadata)).toHaveLength(3);
 
@@ -373,6 +383,58 @@ describe("making a trance from a chat", () => {
     expect(readTranceDraftPitches(metadata)).toEqual([]);
     expect(readTranceState(metadata)?.request.basis).toBe(idea!.request.basis);
     expect(readTranceSource(metadata)?.chatId).toBe("rp");
+  });
+
+  it("inherits the active persona for RP chats with null personaId, keeps non-reader fics anonymous, and preserves an already-picked persona on baseTranceOnChat", async () => {
+    const { storage, chats } = setup();
+    chats.set("rp", { ...chats.get("rp")!, personaId: null });
+    const activePersona = { id: "active-me", data: { name: "Chai", description: "They/them." }, isActive: true };
+    const origGet = storage.get.bind(storage);
+    const origList = storage.list.bind(storage);
+    storage.get = (async <T = unknown>(entity: StorageEntity, id: string): Promise<T | null> => {
+      if (entity === "personas" && id === "active-me") return activePersona as T;
+      return origGet(entity, id);
+    }) as StorageGateway["get"];
+    storage.list = (async <T = unknown>(entity: StorageEntity): Promise<T[]> => {
+      if (entity === "personas") return [activePersona] as T[];
+      return origList(entity);
+    }) as StorageGateway["list"];
+
+    const rpSession = await startTranceFromChat({ storage, llm: llmReplying(ideasReply).llm }, { chatId: "rp" });
+    expect(rpSession.personaId).toBe("active-me");
+
+    chats.set("fic", {
+      id: "fic",
+      name: "Canon Story",
+      mode: "fanfic",
+      characterIds: ["vex"],
+      personaId: null,
+      connectionId: "rp-conn",
+      metadata: {},
+    });
+    const origMessages = storage.listChatMessages.bind(storage);
+    storage.listChatMessages = (async <T = unknown>(chatId: string): Promise<T[]> => {
+      if (chatId === "fic") {
+        return [
+          { id: "f1", chatId: "fic", role: "assistant", content: "Chapter one.", createdAt: "2026-01-01T00:00:01Z" },
+        ] as T[];
+      }
+      return origMessages(chatId);
+    }) as StorageGateway["listChatMessages"];
+    const ficSession = await startTranceFromChat({ storage, llm: llmReplying(ideasReply).llm }, { chatId: "fic" });
+    expect(ficSession.personaId).toBeNull();
+
+    chats.set("t-picked", {
+      id: "t-picked",
+      name: "New Script",
+      mode: "trance",
+      characterIds: [],
+      personaId: "me",
+      connectionId: null,
+      metadata: {},
+    });
+    await baseTranceOnChat({ storage, llm: llmReplying(ideasReply).llm }, { tranceChatId: "t-picked", chatId: "rp" });
+    expect(chats.get("t-picked")!.personaId).toBe("me");
   });
 });
 
