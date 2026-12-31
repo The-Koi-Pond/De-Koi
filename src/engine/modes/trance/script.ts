@@ -5,9 +5,11 @@ import type { LlmGateway } from "../../capabilities/llm";
 import type { StorageGateway } from "../../capabilities/storage";
 import type {
   TranceBeat,
+  TranceChapter,
   TranceEnding,
   TrancePaceMode,
   TrancePhase,
+  TranceRequest,
   TranceScript,
   TranceState,
   TranceStyle,
@@ -25,10 +27,18 @@ import {
   pickTranceShape,
   tranceSessionExcerpt,
   tranceTooShortNote,
+  type TranceChapterContinuation,
   type TranceCharacterCard,
   type TrancePersonaCard,
 } from "./prompts";
-import { readTranceState, tranceTargetBeats } from "./request";
+import {
+  TRANCE_CHAPTER_NOTES_LIMIT,
+  TRANCE_CHAPTER_TITLE_LIMIT,
+  normalizeTranceRequest,
+  readTranceState,
+  tranceChapters,
+  tranceTargetBeats,
+} from "./request";
 
 /** The reply couldn't be read as a script; the message says what was wrong. */
 export class TranceScriptParseError extends Error {
@@ -293,29 +303,69 @@ export interface GenerateTranceScriptOptions {
   pace?: TrancePaceMode;
 }
 
-/**
- * Writes the script from the stored request in the chat character's voice and stores it on `metadata.trance`.
- * A reply that fails parsing retries once; a reply shorter than 55% of target beats retries once and keeps the
- * fuller valid parse.
- */
-export async function generateTranceScript(
-  deps: { storage: StorageGateway; llm: LlmGateway },
-  chatId: string,
-  options: GenerateTranceScriptOptions = {},
-): Promise<TranceState> {
+/** Max characters of prior chapters included in a chapter-continuation prompt. */
+const PRIOR_CHAPTERS_CHAR_BUDGET = 18_000;
+
+function fitPriorChapters(
+  chapters: readonly TranceChapter[],
+  maxChars = PRIOR_CHAPTERS_CHAR_BUDGET,
+): TranceChapterContinuation["priorChapters"] {
+  if (chapters.length === 0) return [];
+  const entries = chapters.map((chapter) => ({
+    number: chapter.number,
+    title: chapter.title,
+    beats: scriptBeats(chapter.script).map((beat) => beat.text),
+    truncated: false,
+  }));
+  const totalChars = (items: typeof entries) =>
+    items.reduce((sum, item) => sum + item.beats.reduce((bSum, text) => bSum + text.length + 2, 0) + 32, 0);
+  if (totalChars(entries) <= maxChars) return entries;
+
+  // Keep the immediately preceding chapter intact if possible; compress older chapters to representative excerpts first.
+  const out = entries.map((entry, index) => {
+    if (index === entries.length - 1) return entry;
+    const excerpt = tranceSessionExcerpt(entry.beats.map((text) => ({ text })));
+    return { ...entry, beats: excerpt, truncated: excerpt.length < entry.beats.length };
+  });
+  // If still over budget, drop oldest chapters while keeping at least the previous chapter.
+  while (out.length > 1 && totalChars(out) > maxChars) {
+    out.shift();
+  }
+  // If even the single immediately preceding chapter exceeds maxChars, keep its trailing beats.
+  if (out.length === 1 && totalChars(out) > maxChars) {
+    const last = out[0]!;
+    const kept: string[] = [];
+    let used = 0;
+    for (let i = last.beats.length - 1; i >= 0; i -= 1) {
+      const beat = last.beats[i]!;
+      if (used + beat.length + 2 > maxChars && kept.length > 0) break;
+      kept.push(beat);
+      used += beat.length + 2;
+    }
+    kept.reverse();
+    out[0] = { ...last, beats: kept, truncated: kept.length < last.beats.length };
+  }
+  return out;
+}
+
+async function writeTranceBeats(args: {
+  deps: { storage: StorageGateway; llm: LlmGateway };
+  chat: Record<string, unknown>;
+  chatId: string;
+  request: TranceRequest;
+  connectionId: string;
+  currentScript: TranceScript | null;
+  extraLoreScanParts?: ReadonlyArray<string | undefined | null>;
+  continuation?: TranceChapterContinuation | null;
+  options: GenerateTranceScriptOptions;
+}): Promise<TranceScript> {
+  const { deps, chat, chatId, request, connectionId, currentScript, extraLoreScanParts, continuation, options } = args;
   const { signal } = options;
-  const chat = await deps.storage.get("chats", chatId);
-  if (!isRecord(chat)) throw new Error("Chat was not found.");
-  if (readString(chat.mode) !== "trance") throw new Error("Scripts are only written for script sessions.");
-  const state = readTranceState(parseRecord(chat.metadata));
-  if (!state) throw userFacingError("Fill in the script request first.");
-  const connectionId = readString(chat.connectionId).trim();
-  if (!connectionId) throw userFacingError(TRANCE_NO_CONNECTION);
   const characters = await loadCharacters(deps.storage, chat);
   if (characters.length === 0) throw userFacingError(TRANCE_NO_CHARACTER);
 
   const cards = characters.map(toTranceCharacterCard);
-  const targetBeats = tranceTargetBeats(state.request.minutes);
+  const targetBeats = tranceTargetBeats(request.minutes);
   const maxTokens = tranceReplyTokens(targetBeats);
   const shape = pickTranceShape(options.random);
   const [earlier, lore, persona] = await Promise.all([
@@ -323,13 +373,13 @@ export async function generateTranceScript(
       deps.storage,
       chatId,
       characters.map((character) => character.id),
-      state.script,
+      currentScript,
     ),
     loadTranceLoreContext({
       storage: deps.storage,
       chat,
       characters,
-      scanParts: tranceLoreScanParts(state.request),
+      scanParts: [...tranceLoreScanParts(request), ...(extraLoreScanParts ?? [])],
     }),
     loadChosenTrancePersona(deps.storage, readString(chat.personaId)),
   ]);
@@ -339,7 +389,17 @@ export async function generateTranceScript(
       deps.llm.complete(
         {
           connectionId,
-          messages: buildTranceScriptMessages(state.request, cards, shape, earlier, retry, targetBeats, lore, persona),
+          messages: buildTranceScriptMessages(
+            request,
+            cards,
+            shape,
+            earlier,
+            retry,
+            targetBeats,
+            lore,
+            persona,
+            continuation ?? null,
+          ),
           parameters: { maxTokens, temperature: 1 },
         },
         signal,
@@ -352,16 +412,16 @@ export async function generateTranceScript(
   let raw = await call();
   let parsed: ParsedTranceReply;
   try {
-    parsed = parseTranceReply(raw, state.request.ending, state.request.style);
+    parsed = parseTranceReply(raw, request.ending, request.style);
   } catch (error) {
     if (!(error instanceof TranceScriptParseError)) throw error;
     raw = await call();
-    parsed = parseTranceReply(raw, state.request.ending, state.request.style);
+    parsed = parseTranceReply(raw, request.ending, request.style);
   }
   if (parsed.beats.length < targetBeats * TOO_SHORT_SHARE) {
     const retryRaw = await call({ previous: raw, note: tranceTooShortNote(parsed.beats.length, targetBeats) });
     try {
-      const longer = parseTranceReply(retryRaw, state.request.ending, state.request.style);
+      const longer = parseTranceReply(retryRaw, request.ending, request.style);
       if (longer.beats.length > parsed.beats.length) parsed = longer;
     } catch (error) {
       if (!(error instanceof TranceScriptParseError)) throw error;
@@ -369,14 +429,137 @@ export async function generateTranceScript(
   }
   if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
 
-  const script: TranceScript = {
+  return {
     beats: parsed.beats,
     lines: [],
     exits: parsed.exits,
     connectionId,
     createdAt: (options.now?.() ?? new Date()).toISOString(),
   };
-  const next: TranceState = { ...state, script };
+}
+
+/**
+ * Writes the script from the stored request in the chat character's voice and stores it on `metadata.trance`.
+ * A reply that fails parsing retries once; a reply shorter than 55% of target beats retries once and keeps the
+ * fuller valid parse.
+ */
+export async function generateTranceScript(
+  deps: { storage: StorageGateway; llm: LlmGateway },
+  chatId: string,
+  options: GenerateTranceScriptOptions = {},
+): Promise<TranceState> {
+  const chat = await deps.storage.get("chats", chatId);
+  if (!isRecord(chat)) throw new Error("Chat was not found.");
+  if (readString(chat.mode) !== "trance") throw new Error("Scripts are only written for script sessions.");
+  const state = readTranceState(parseRecord(chat.metadata));
+  if (!state) throw userFacingError("Fill in the script request first.");
+  const connectionId = readString(chat.connectionId).trim();
+  if (!connectionId) throw userFacingError(TRANCE_NO_CONNECTION);
+
+  const script = await writeTranceBeats({
+    deps,
+    chat,
+    chatId,
+    request: state.request,
+    connectionId,
+    currentScript: state.script,
+    options,
+  });
+  const nextChapters = state.chapters?.length
+    ? [{ ...state.chapters[0]!, request: state.request, script }, ...state.chapters.slice(1)]
+    : undefined;
+  const next: TranceState = { ...state, script, ...(nextChapters ? { chapters: nextChapters } : {}) };
   await deps.storage.patchChatMetadata(chatId, { trance: next });
   return next;
+}
+
+export interface GenerateTranceChapterInput {
+  /** Optional chapter title. */
+  title?: string;
+  /** Optional user direction / notes for what happens next. */
+  notes?: string;
+  /** Optional settings overrides (defaults to the previous chapter's settings). */
+  request?: Partial<TranceRequest>;
+  /** When set, rewrites this 1-based chapter in place instead of appending a new chapter. */
+  rewriteChapterNumber?: number;
+}
+
+/**
+ * Appends a new chapter (or rewrites an existing chapter) inside a Script, carrying forward prior chapters as
+ * continuity context. Legacy single-chapter scripts are upgraded cleanly into `chapters` on the first new chapter.
+ */
+export async function generateTranceChapter(
+  deps: { storage: StorageGateway; llm: LlmGateway },
+  chatId: string,
+  input: GenerateTranceChapterInput = {},
+  options: GenerateTranceScriptOptions = {},
+): Promise<{ state: TranceState; chapter: TranceChapter }> {
+  const chat = await deps.storage.get("chats", chatId);
+  if (!isRecord(chat)) throw new Error("Chat was not found.");
+  if (readString(chat.mode) !== "trance") throw new Error("Chapters are only written for script sessions.");
+  const state = readTranceState(parseRecord(chat.metadata));
+  if (!state) throw userFacingError("Fill in the script request first.");
+  const existing = tranceChapters(state);
+  if (existing.length === 0) throw userFacingError("Write the first chapter before requesting another.");
+  const connectionId = readString(chat.connectionId).trim();
+  if (!connectionId) throw userFacingError(TRANCE_NO_CONNECTION);
+
+  const rewriteNumber = input.rewriteChapterNumber;
+  const isRewrite = rewriteNumber !== undefined;
+  if (isRewrite && (!Number.isInteger(rewriteNumber) || rewriteNumber < 1 || rewriteNumber > existing.length)) {
+    throw userFacingError("That chapter isn't in this script any more.");
+  }
+
+  const targetNumber = isRewrite ? rewriteNumber : existing.length + 1;
+  const prior = isRewrite ? existing.slice(0, rewriteNumber - 1) : existing;
+  const templateChapter = isRewrite ? existing[rewriteNumber - 1]! : existing[existing.length - 1]!;
+  const mergedRequest = normalizeTranceRequest({
+    ...templateChapter.request,
+    // Chapter 2+ shouldn't force Chapter 1's opening pitch lines.
+    ...(targetNumber > 1 ? { pitch: null } : {}),
+    ...(input.request ?? {}),
+  });
+  const title = (input.title ?? (isRewrite ? templateChapter.title : "")).trim().slice(0, TRANCE_CHAPTER_TITLE_LIMIT);
+  const notes = (input.notes ?? (isRewrite ? templateChapter.notes : "")).trim().slice(0, TRANCE_CHAPTER_NOTES_LIMIT);
+
+  const continuation: TranceChapterContinuation | null =
+    prior.length > 0
+      ? {
+          chapterNumber: targetNumber,
+          title,
+          notes,
+          priorChapters: fitPriorChapters(prior),
+        }
+      : null;
+
+  const script = await writeTranceBeats({
+    deps,
+    chat,
+    chatId,
+    request: mergedRequest,
+    connectionId,
+    currentScript: isRewrite ? templateChapter.script : null,
+    extraLoreScanParts: [title, notes],
+    continuation,
+    options,
+  });
+
+  const chapter: TranceChapter = {
+    id: isRewrite ? templateChapter.id : `ch-${Date.now().toString(36)}-${targetNumber}`,
+    number: targetNumber,
+    title,
+    notes,
+    request: mergedRequest,
+    script,
+  };
+  const updatedChapters = isRewrite
+    ? existing.map((entry) => (entry.number === targetNumber ? chapter : entry))
+    : [...existing, chapter];
+  const next: TranceState = {
+    ...state,
+    script: updatedChapters[0]!.script,
+    chapters: updatedChapters,
+  };
+  await deps.storage.patchChatMetadata(chatId, { trance: next });
+  return { state: next, chapter };
 }

@@ -14,6 +14,7 @@ import {
   type TranceAfter,
   type TranceBeat,
   type TranceCategory,
+  type TranceChapter,
   type TranceEnding,
   type TranceExits,
   type TranceFeature,
@@ -91,6 +92,10 @@ export const TRANCE_ENDING_LABELS: Record<TranceEnding, string> = {
 export const TRANCE_NOTE_LIMIT = 600;
 /** Max characters of what a session made from a chat draws on. */
 export const TRANCE_BASIS_LIMIT = 1200;
+/** Max characters for an optional chapter title. */
+export const TRANCE_CHAPTER_TITLE_LIMIT = 120;
+/** Max characters for optional direction notes on a new chapter. */
+export const TRANCE_CHAPTER_NOTES_LIMIT = 1200;
 
 /**
  * Lines per minute when lines move on by themselves or are spoken: one short line at a slow pace and a beat to let
@@ -357,17 +362,70 @@ function normalizeRun(value: unknown): TranceAfter | null {
   };
 }
 
+export function normalizeTranceChapter(
+  value: unknown,
+  fallbackNumber: number,
+  fallbackRequest: TranceRequest,
+): TranceChapter | null {
+  if (!isRecord(value)) return null;
+  const script = normalizeTranceScript(value.script);
+  if (!script) return null;
+  const number =
+    typeof value.number === "number" && Number.isInteger(value.number) && value.number > 0
+      ? value.number
+      : fallbackNumber;
+  const id = readString(value.id).trim() || `ch-${number}`;
+  const request = isRecord(value.request) ? normalizeTranceRequest(value.request) : fallbackRequest;
+  return {
+    id,
+    number,
+    title: clip(value.title, TRANCE_CHAPTER_TITLE_LIMIT),
+    notes: clip(value.notes, TRANCE_CHAPTER_NOTES_LIMIT),
+    request,
+    script,
+  };
+}
+
 /** The session state stored on `metadata.trance`, or null when the request hasn't been filled in. */
 export function readTranceState(metadata: unknown): TranceState | null {
   const record = isRecord(metadata) ? metadata.trance : null;
   if (!isRecord(record) || !isRecord(record.request)) return null;
+  const request = normalizeTranceRequest(record.request);
+  const rawChapters = Array.isArray(record.chapters)
+    ? record.chapters
+        .map((item, index) => normalizeTranceChapter(item, index + 1, request))
+        .filter((chapter): chapter is TranceChapter => chapter !== null)
+        .map((chapter, index) => ({ ...chapter, number: index + 1 }))
+    : [];
+  const script = normalizeTranceScript(record.script) ?? rawChapters[0]?.script ?? null;
   return {
     version: 1,
-    request: normalizeTranceRequest(record.request),
-    script: normalizeTranceScript(record.script),
+    request,
+    script,
+    ...(rawChapters.length > 0 ? { chapters: rawChapters } : {}),
     runs: Array.isArray(record.runs) ? record.runs.map(normalizeRun).filter((run) => run !== null) : [],
     ...(readString(record.guideName).trim() ? { guideName: readString(record.guideName).trim().slice(0, 120) } : {}),
   };
+}
+
+/**
+ * Canonical ordered chapters for a Script: returns stored `chapters` when present, or synthesizes Chapter 1 from
+ * `state.script` for single-chapter and legacy scripts.
+ */
+export function tranceChapters(state: TranceState | null | undefined): TranceChapter[] {
+  if (!state) return [];
+  if (state.chapters && state.chapters.length > 0) return state.chapters;
+  if (!state.script) return [];
+  return [
+    {
+      id: "ch-1",
+      number: 1,
+      title: state.request.pitch?.title ?? "",
+      notes: "",
+      request: state.request,
+      script: state.script,
+    },
+  ];
 }
 
 export function createTranceState(request: TranceRequest): TranceState {
@@ -379,7 +437,7 @@ export type TranceStage = "request" | "script" | "ready";
 /** Where a session stands: no request yet, request but no script, or ready to play. */
 export function tranceStage(state: TranceState | null): TranceStage {
   if (!state) return "request";
-  return state.script ? "ready" : "script";
+  return tranceChapters(state).length > 0 ? "ready" : "script";
 }
 
 /** Keeps the last runs only; older ones say nothing new. */

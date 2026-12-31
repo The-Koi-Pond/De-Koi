@@ -112,16 +112,23 @@ function exitLines(lines: readonly string[], lastWord: string, style: TranceButt
   });
 }
 
-function mainBeats(beats: readonly TranceBeat[], ending: TranceEnding, style: TranceButtonStyle): PlayerLine[] {
+function mainBeats(
+  beats: readonly TranceBeat[],
+  ending: TranceEnding,
+  style: TranceButtonStyle,
+  hasNextChapter = false,
+): PlayerLine[] {
   let previous: string | null = null;
   return beats.map((beat, index) => {
     const last = index === beats.length - 1;
     const button = last
-      ? ending === "wake"
-        ? "I'm awake"
-        : ending === "sleep"
-          ? "Goodnight"
-          : "Done"
+      ? hasNextChapter
+        ? "Next chapter"
+        : ending === "wake"
+          ? "I'm awake"
+          : ending === "sleep"
+            ? "Goodnight"
+            : "Done"
       : tranceButtonLabel(beat.phase ?? "suggestions", beat.text, previous, style);
     previous = button;
     return { text: beat.text, button, phase: beat.phase };
@@ -332,6 +339,9 @@ export function TrancePlayer({
   saveError,
   onFinish,
   onClose,
+  chapterLabel,
+  hasNextChapter = false,
+  onNextChapter,
   style,
   viewMode: controlledViewMode = "progressive",
   onViewModeChange,
@@ -353,6 +363,12 @@ export function TrancePlayer({
   onFinish: (after: TranceAfter) => void;
   /** Called when closing a non-trance script directly (no hypnosis exit/after-check). */
   onClose?: () => void;
+  /** Optional chapter indicator shown in the top controls bar (e.g. "Chapter 2 of 3"). */
+  chapterLabel?: string;
+  /** True when another chapter follows this one in the same Script. */
+  hasNextChapter?: boolean;
+  /** Advances straight into the next chapter when the listener finishes this one. */
+  onNextChapter?: () => void;
   style?: TranceStyle;
   viewMode?: TranceViewMode;
   onViewModeChange?: (mode: TranceViewMode) => void;
@@ -418,18 +434,20 @@ export function TrancePlayer({
     return () => clearTimeout(timer);
   }, []);
 
+  const canContinueToNextChapter = hasNextChapter && !!onNextChapter && !useHypnosisExits && ending !== "sleep";
+
   const tracks = useMemo<Record<Track, PlayerLine[]>>(() => {
     const stop: PlayerLine[] = [{ text: TRANCE_STOP_LINE, button: "I'm back" }];
     const exit = (items: readonly string[], lastWord: string) =>
       items.length ? exitLines(items, lastWord, buttonWords) : stop;
     return {
-      main: mainBeats(scriptBeats(script), ending, buttonWords),
+      main: mainBeats(scriptBeats(script), ending, buttonWords, canContinueToNextChapter),
       gentle: exit(script.exits.gentle, "I'm awake"),
       calm: exit(script.exits.calm, "I'm okay"),
       stop,
       realert: exit(script.exits.gentle, "I'm awake"),
     };
-  }, [buttonWords, ending, script]);
+  }, [buttonWords, canContinueToNextChapter, ending, script]);
   const lines = tracks[track];
   const line = lines[Math.min(index, lines.length - 1)]!;
   const previousLine = index > 0 ? lines[index - 1] : null;
@@ -482,6 +500,10 @@ export function TrancePlayer({
     }
     if (track === "main") {
       endedAt.current = Date.now();
+      if (canContinueToNextChapter) {
+        onNextChapter?.();
+        return;
+      }
       if (ending === "sleep") {
         setFinishedBy("completed");
         setSleeping(true);
@@ -501,7 +523,7 @@ export function TrancePlayer({
     }
     endedAt.current = Date.now();
     setFinishedBy(track === "gentle" ? "gentle" : track === "calm" ? "calm" : "stop");
-  }, [ending, finishDirect, index, lines.length, track, useHypnosisExits]);
+  }, [canContinueToNextChapter, ending, finishDirect, index, lines.length, onNextChapter, track, useHypnosisExits]);
 
   const leaveVia = useCallback(
     (exit: "gentle" | "calm" | "stop") => {
@@ -653,6 +675,11 @@ export function TrancePlayer({
           controlsBright ? "opacity-100" : "opacity-25",
         )}
       >
+        {!inExit && chapterLabel && (
+          <span className="rounded-full border border-[#ece8ff]/20 px-2.5 py-1 text-xs font-medium text-[#ece8ff]/80">
+            {chapterLabel}
+          </span>
+        )}
         {!inExit && (
           <div
             role="group"
@@ -852,7 +879,17 @@ export function TrancePlayer({
               <BeatText text={item.text} />
             </p>
           ))}
-          <div className="mt-4 flex justify-center pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+          <div className="mt-4 flex flex-wrap justify-center gap-3 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+            {canContinueToNextChapter && (
+              <button
+                type="button"
+                onClick={() => onNextChapter?.()}
+                className="min-w-[10rem] rounded-full bg-[#ece8ff]/20 px-8 py-3 text-base font-medium text-[#ece8ff] hover:bg-[#ece8ff]/30"
+                style={colors ? { color: colors.words, backgroundColor: `${colors.words}2e` } : undefined}
+              >
+                Next chapter
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

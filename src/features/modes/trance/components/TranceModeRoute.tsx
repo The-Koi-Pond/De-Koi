@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, Loader2, Orbit, Play, RefreshCw, Share2, SlidersHorizontal } from "lucide-react";
+import { FolderOpen, Loader2, Orbit, Play, RefreshCw, Share2, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useChatSurfaceCharacterSummariesByIds } from "../../../catalog/characters/index";
 import { useChat } from "../../../catalog/chats/index";
 import type { TranceAfter, TranceFinish, TranceState } from "../../../../engine/contracts/types/trance";
@@ -10,22 +10,28 @@ import { readSourceUncardedNames } from "../../../../engine/shared/source-cast";
 import {
   TRANCE_ENDING_LABELS,
   defaultTranceRequest,
+  tranceChapters,
   tranceEstimatedMinutes,
   tranceStage,
   tranceTagSummary,
 } from "../../../../engine/modes/trance/request";
+import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
 import { toUserMessage } from "../../../../shared/lib/error-message";
+import { cn } from "../../../../shared/lib/utils";
 import { useChatStore } from "../../../../shared/stores/chat.store";
 import { useUIStore } from "../../../../shared/stores/ui.store";
 import {
   shareTranceSession,
   useOpenSharedTrance,
+  useTranceChapterDelete,
+  useTranceChapterWrite,
   useTranceChat,
   useTranceRecordRun,
   useTranceRequestSave,
   useTranceScript,
 } from "../hooks/use-trance";
 import { tranceCharacterColors } from "../lib/trance-colors";
+import { TranceNextChapterCard } from "./TranceNextChapterCard";
 import { TrancePlayer } from "./TrancePlayer";
 import { TranceRequestForm, type TranceRequestSubmit } from "./TranceRequestForm";
 import { TranceSessionOptions } from "./TranceSessionOptions";
@@ -123,10 +129,13 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
   const { chat, state, isLoading, error } = useTranceChat(activeChatId);
   const saveRequest = useTranceRequestSave(activeChatId);
   const script = useTranceScript(activeChatId);
+  const writeChapter = useTranceChapterWrite(activeChatId);
+  const deleteChapter = useTranceChapterDelete(activeChatId);
   const recordRun = useTranceRecordRun(activeChatId);
   const [editing, setEditing] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [makeFromOpen, setMakeFromOpen] = useState(false);
+  const [selectedChapter, setSelectedChapter] = useState<number | null>(null);
   const viewMode = useUIStore((state) => state.tranceViewMode);
   const setViewMode = useUIStore((state) => state.setTranceViewMode);
   const backdrop = useUIStore((state) => state.tranceBackdrop);
@@ -137,6 +146,17 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
   const ambience = useUIStore((state) => state.tranceAmbience);
   const ambienceVolume = useUIStore((state) => state.tranceAmbienceVolume);
   const stage = tranceStage(state);
+  const chapters = useMemo(() => tranceChapters(state), [state]);
+  const activeChapter = useMemo(() => {
+    if (chapters.length === 0) return null;
+    if (selectedChapter !== null) {
+      const matched = chapters.find((chapter) => chapter.number === selectedChapter);
+      if (matched) return matched;
+    }
+    return chapters[chapters.length - 1]!;
+  }, [chapters, selectedChapter]);
+  const activeIndex = activeChapter ? chapters.findIndex((chapter) => chapter.number === activeChapter.number) : -1;
+  const hasNextChapter = activeIndex >= 0 && activeIndex < chapters.length - 1;
   const characterIds = useMemo(() => chat?.characterIds ?? [], [chat?.characterIds]);
   // A session made from a chat, roleplay or fic: it opens on ideas drawn from it, and new ideas keep drawing on it
   // while that chat is still here.
@@ -166,6 +186,12 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
     if (chat) useChatStore.getState().setActiveChat(chat);
   }, [chat]);
 
+  useEffect(() => {
+    setSelectedChapter(null);
+    setPlaying(false);
+    setEditing(false);
+  }, [activeChatId]);
+
   // Started with New and left on the session form with nothing saved (no request or guide): drop it.
   useDiscardUntouchedNewChat(
     activeChatId,
@@ -188,7 +214,7 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
     );
   }
 
-  if (playing && state?.script) {
+  if (playing && activeChapter) {
     // The session covers the whole app: one line on a quiet screen, nothing else to read.
     return (
       <div
@@ -198,10 +224,20 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
         className="fixed inset-0 z-[100] flex flex-col overflow-y-auto pt-[env(safe-area-inset-top)]"
       >
         <TrancePlayer
-          key={state.script.createdAt}
-          script={state.script}
-          style={state.request.style}
-          ending={state.request.ending}
+          key={`${activeChapter.id}:${activeChapter.script.createdAt}`}
+          script={activeChapter.script}
+          style={activeChapter.request.style}
+          ending={activeChapter.request.ending}
+          chapterLabel={chapters.length > 1 ? `Chapter ${activeChapter.number} of ${chapters.length}` : undefined}
+          hasNextChapter={hasNextChapter}
+          onNextChapter={
+            hasNextChapter
+              ? () => {
+                  const nextChapter = chapters[activeIndex + 1];
+                  if (nextChapter) setSelectedChapter(nextChapter.number);
+                }
+              : undefined
+          }
           saving={recordRun.isPending}
           saveError={errorText(recordRun.error, "That couldn't be saved. Try again.")}
           onFinish={(after: TranceAfter) => recordRun.mutate(after, { onSuccess: () => setPlaying(false) })}
@@ -272,38 +308,122 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
     );
   }
 
-  const request = state!.request;
+  const request = activeChapter?.request ?? state!.request;
+  const activeScript = activeChapter?.script ?? state?.script ?? null;
   const writeError = errorText(script.error, "The session couldn't be written. Try again.");
+  const chapterWriteError = errorText(writeChapter.error, "The chapter couldn't be written. Try again.");
+  const chapterDeleteError = errorText(deleteChapter.error, "That chapter couldn't be deleted. Try again.");
+  const isRewritingChapter = writeChapter.isPending && writeChapter.variables?.rewriteChapterNumber !== undefined;
+  const isAppendingChapter = writeChapter.isPending && writeChapter.variables?.rewriteChapterNumber === undefined;
+  const anyWriting = script.isPending || writeChapter.isPending || deleteChapter.isPending;
   const minutes =
-    state?.script && (!state.script.beats || state.script.beats.length === 0)
-      ? tranceEstimatedMinutes(state.script.lines.length, state.script.linesPerMinute)
+    activeScript && (!activeScript.beats || activeScript.beats.length === 0)
+      ? tranceEstimatedMinutes(activeScript.lines.length, activeScript.linesPerMinute)
       : request.minutes;
+  const multiChapter = chapters.length > 1;
+  const headingTitle = activeChapter?.title || state!.request.pitch?.title || characterName;
+  const lastChapterRequest = chapters[chapters.length - 1]?.request ?? state!.request;
+
+  const handleChangeSettings = async () => {
+    if (multiChapter) {
+      const ok = await showConfirmDialog({
+        title: "Start this script over?",
+        message: `Changing the script setup will replace all ${chapters.length} chapters. To adjust just one chapter, use Request Chapter ${chapters.length + 1} below.`,
+        confirmLabel: "Start over",
+        cancelLabel: "Keep chapters",
+        tone: "destructive",
+      });
+      if (!ok) return;
+    }
+    setEditing(true);
+  };
+
+  const handleDeleteChapter = async () => {
+    if (!activeChapter || !multiChapter) return;
+    const ok = await showConfirmDialog({
+      title: `Delete Chapter ${activeChapter.number}?`,
+      message: `Chapter ${activeChapter.number}${activeChapter.title ? ` (${activeChapter.title})` : ""} will be removed and the remaining chapters will be renumbered.`,
+      confirmLabel: "Delete chapter",
+      cancelLabel: "Cancel",
+      tone: "destructive",
+    });
+    if (!ok) return;
+    deleteChapter.mutate(activeChapter.number, {
+      onSuccess: (nextState) => {
+        const remaining = tranceChapters(nextState);
+        setSelectedChapter(Math.min(activeChapter.number, remaining.length));
+      },
+    });
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-4 px-4 py-8 text-center">
         <Orbit size="2rem" className="text-[var(--primary)]" aria-hidden="true" />
         <div>
-          <h2 className="text-lg font-bold text-[var(--foreground)]">{request.pitch?.title ?? characterName}</h2>
-          {request.pitch && <p className="text-sm text-[var(--muted-foreground)]">with {characterName}</p>}
-          {request.pitch?.summary && (
-            <p className="mx-auto mt-1 max-w-md text-sm text-[var(--foreground)]">{request.pitch.summary}</p>
+          <h2 className="text-lg font-bold text-[var(--foreground)]">
+            {multiChapter && activeChapter
+              ? `Chapter ${activeChapter.number}${activeChapter.title ? `: ${activeChapter.title}` : ""}`
+              : headingTitle}
+          </h2>
+          {(state!.request.pitch || multiChapter) && (
+            <p className="text-sm text-[var(--muted-foreground)]">with {characterName}</p>
+          )}
+          {!multiChapter && state!.request.pitch?.summary && (
+            <p className="mx-auto mt-1 max-w-md text-sm text-[var(--foreground)]">{state!.request.pitch.summary}</p>
+          )}
+          {multiChapter && activeChapter?.notes && (
+            <p className="mx-auto mt-1 max-w-md text-xs text-[var(--muted-foreground)]">{activeChapter.notes}</p>
           )}
           <p className="mt-1 text-sm text-[var(--muted-foreground)]">
             {tranceTagSummary(request)} · about {minutes} min · {TRANCE_ENDING_LABELS[request.ending]}
           </p>
         </div>
 
-        {script.isPending ? (
+        {multiChapter && (
+          <nav
+            aria-label="Script chapters"
+            className="flex w-full flex-wrap items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--card)] p-2.5"
+          >
+            {chapters.map((chapter) => {
+              const selected = activeChapter?.number === chapter.number;
+              return (
+                <button
+                  key={chapter.id}
+                  type="button"
+                  disabled={anyWriting}
+                  aria-current={selected ? "page" : undefined}
+                  onClick={() => setSelectedChapter(chapter.number)}
+                  className={cn(
+                    "max-w-[14rem] truncate rounded-full border px-3 py-1.5 text-xs transition-colors disabled:opacity-50",
+                    selected
+                      ? "border-[var(--primary)] bg-[var(--primary)]/15 font-semibold text-[var(--foreground)]"
+                      : "border-[var(--border)] bg-[var(--secondary)]/40 text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                  )}
+                  title={chapter.title ? `Chapter ${chapter.number}: ${chapter.title}` : `Chapter ${chapter.number}`}
+                >
+                  Ch. {chapter.number}
+                  {chapter.title ? ` · ${chapter.title}` : ""}
+                </button>
+              );
+            })}
+          </nav>
+        )}
+
+        {script.isPending || isRewritingChapter ? (
           <div className="flex flex-col items-center gap-3 py-4" role="status">
             <Loader2 className="animate-spin text-[var(--primary)]" aria-hidden="true" />
-            <p className="text-sm text-[var(--foreground)]">Writing your script…</p>
+            <p className="text-sm text-[var(--foreground)]">
+              {isRewritingChapter && activeChapter
+                ? `Rewriting Chapter ${activeChapter.number}…`
+                : "Writing your script…"}
+            </p>
             <p className="text-xs text-[var(--muted-foreground)]">
               Get comfortable. Longer sessions take a little longer to write.
             </p>
             <button
               type="button"
-              onClick={script.stop}
+              onClick={() => (isRewritingChapter ? writeChapter.stop() : script.stop())}
               className="rounded-lg px-3 py-1.5 text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
             >
               Stop
@@ -321,9 +441,9 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
                   : pace === "auto"
                     ? "Each beat moves on by itself; pause at the top if you want a moment."
                     : "Read each beat as it comes and press the button (or Space) to go on."}{" "}
-              {scriptHasExits(state?.script) ||
+              {scriptHasExits(activeScript) ||
               request.style === "trance" ||
-              ((!state?.script?.beats || state.script.beats.length === 0) && (state?.script?.lines.length ?? 0) > 0) ? (
+              ((!activeScript?.beats || activeScript.beats.length === 0) && (activeScript?.lines.length ?? 0) > 0) ? (
                 <>
                   <strong className="font-semibold text-[var(--foreground)]">I need out</strong> is always at the top if
                   you want to stop. It stays dim so it won't catch your eye, and it always works.
@@ -337,14 +457,15 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
             </p>
             <button
               type="button"
+              disabled={anyWriting}
               onClick={() => {
                 recordRun.reset();
                 setPlaying(true);
               }}
-              className="inline-flex items-center gap-2 rounded-full bg-[var(--primary)] px-8 py-3 text-base font-semibold text-[var(--primary-foreground)]"
+              className="inline-flex items-center gap-2 rounded-full bg-[var(--primary)] px-8 py-3 text-base font-semibold text-[var(--primary-foreground)] disabled:opacity-50"
             >
               <Play size="1.125rem" aria-hidden="true" />
-              Start
+              {multiChapter && activeChapter ? `Play Chapter ${activeChapter.number}` : "Start"}
             </button>
           </>
         ) : (
@@ -366,23 +487,38 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
           </div>
         )}
 
-        {!script.isPending && (
+        {!script.isPending && !isRewritingChapter && (
           <div className="flex flex-wrap justify-center gap-2">
-            {stage === "ready" && (
+            {stage === "ready" && activeChapter && (
               <button
                 type="button"
-                onClick={() => script.mutate()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)]"
+                disabled={anyWriting}
+                onClick={() =>
+                  multiChapter ? writeChapter.mutate({ rewriteChapterNumber: activeChapter.number }) : script.mutate()
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)] disabled:opacity-50"
               >
                 <RefreshCw size="0.875rem" aria-hidden="true" />
-                New script, same settings
+                {multiChapter ? `Rewrite Chapter ${activeChapter.number}` : "New script, same settings"}
+              </button>
+            )}
+            {stage === "ready" && multiChapter && activeChapter && (
+              <button
+                type="button"
+                disabled={anyWriting}
+                onClick={() => void handleDeleteChapter()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)] disabled:opacity-50"
+              >
+                <Trash2 size="0.875rem" aria-hidden="true" />
+                Delete chapter
               </button>
             )}
             {stage === "ready" && state && (
               <button
                 type="button"
+                disabled={anyWriting}
                 onClick={() => shareTranceSession(state, guideName, castNames)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)]"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)] disabled:opacity-50"
               >
                 <Share2 size="0.875rem" aria-hidden="true" />
                 Share
@@ -390,11 +526,12 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
             )}
             <button
               type="button"
-              onClick={() => setEditing(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)]"
+              disabled={anyWriting}
+              onClick={() => void handleChangeSettings()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--foreground)] disabled:opacity-50"
             >
               <SlidersHorizontal size="0.875rem" aria-hidden="true" />
-              Change settings
+              {multiChapter ? "Start over" : "Change settings"}
             </button>
             {/* Turn this script into a fic, roleplay, chat or follow-up script. */}
             {stage === "ready" && (
@@ -419,6 +556,29 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
           <p role="alert" className="text-sm text-[var(--foreground)]">
             {writeError}
           </p>
+        )}
+        {stage === "ready" && isRewritingChapter === false && chapterDeleteError && (
+          <p role="alert" className="text-sm text-[var(--foreground)]">
+            {chapterDeleteError}
+          </p>
+        )}
+        {stage === "ready" && chapters.length > 0 && characterIds.length > 0 && (
+          <TranceNextChapterCard
+            nextNumber={chapters.length + 1}
+            previousRequest={lastChapterRequest}
+            writing={isAppendingChapter}
+            disabled={script.isPending || isRewritingChapter || deleteChapter.isPending}
+            error={isRewritingChapter ? null : chapterWriteError}
+            onWrite={(input, onSuccess) =>
+              writeChapter.mutate(input, {
+                onSuccess: ({ chapter }) => {
+                  setSelectedChapter(chapter.number);
+                  onSuccess();
+                },
+              })
+            }
+            onStop={writeChapter.stop}
+          />
         )}
         {state && <PastRuns state={state} />}
       </div>

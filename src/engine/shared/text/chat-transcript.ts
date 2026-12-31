@@ -118,22 +118,19 @@ function describeTranceFinish(finishedBy: string): string {
   }
 }
 
-export function tranceSessionLines(metadata: unknown, names: { guide: string; listener: string }): TranscriptLine[] {
-  const trance = parseObject(parseObject(metadata).trance);
-  const script = parseObject(trance.script);
+function scriptEntriesFromRaw(script: Record<string, unknown>, guide: string): TranscriptLine[] {
   const rawBeats = Array.isArray(script.beats) ? script.beats : [];
   const rawLines = Array.isArray(script.lines) ? script.lines : [];
-
-  const scriptEntries: TranscriptLine[] = [];
+  const entries: TranscriptLine[] = [];
 
   if (rawBeats.length > 0) {
     let currentPhase = "";
     let currentGroup: string[] = [];
     const flushBeatGroup = () => {
       if (currentGroup.length === 0) return;
-      scriptEntries.push({
+      entries.push({
         role: "assistant",
-        name: currentPhase ? `${names.guide} (${currentPhase})` : names.guide,
+        name: currentPhase ? `${guide} (${currentPhase})` : guide,
         content: currentGroup.join("\n\n"),
         note: false,
       });
@@ -154,14 +151,14 @@ export function tranceSessionLines(metadata: unknown, names: { guide: string; li
     flushBeatGroup();
   }
 
-  if (scriptEntries.length === 0 && rawLines.length > 0) {
+  if (entries.length === 0 && rawLines.length > 0) {
     let currentPhase = "";
     let currentGroup: string[] = [];
     const flushLineGroup = () => {
       if (currentGroup.length === 0) return;
-      scriptEntries.push({
+      entries.push({
         role: "assistant",
-        name: currentPhase ? `${names.guide} (${currentPhase})` : names.guide,
+        name: currentPhase ? `${guide} (${currentPhase})` : guide,
         content: currentGroup.join(" "),
         note: false,
       });
@@ -180,6 +177,32 @@ export function tranceSessionLines(metadata: unknown, names: { guide: string; li
       currentGroup.push(text);
     }
     flushLineGroup();
+  }
+
+  return entries;
+}
+
+export function tranceSessionLines(metadata: unknown, names: { guide: string; listener: string }): TranscriptLine[] {
+  const trance = parseObject(parseObject(metadata).trance);
+  const rawChapters = Array.isArray(trance.chapters) ? trance.chapters.filter(isRecord) : [];
+  const scriptEntries: TranscriptLine[] = [];
+
+  if (rawChapters.length > 0) {
+    const multiChapter = rawChapters.length > 1;
+    for (let index = 0; index < rawChapters.length; index += 1) {
+      const chapter = rawChapters[index]!;
+      const entries = scriptEntriesFromRaw(parseObject(chapter.script), names.guide);
+      if (entries.length === 0) continue;
+      if (multiChapter) {
+        const number = typeof chapter.number === "number" && chapter.number > 0 ? chapter.number : index + 1;
+        const title = readString(chapter.title).trim();
+        const heading = title ? `Chapter ${number}: ${title}` : `Chapter ${number}`;
+        scriptEntries.push({ role: "system", name: "", content: heading, note: true });
+      }
+      scriptEntries.push(...entries);
+    }
+  } else {
+    scriptEntries.push(...scriptEntriesFromRaw(parseObject(trance.script), names.guide));
   }
 
   if (scriptEntries.length === 0) {

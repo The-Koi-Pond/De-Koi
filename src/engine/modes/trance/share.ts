@@ -2,9 +2,15 @@
 // Trance mode: sharing a written session as a file
 // ──────────────────────────────────────────────
 import type { StorageGateway } from "../../capabilities/storage";
-import type { TranceRequest, TranceScript, TranceState } from "../../contracts/types/trance";
+import type { TranceChapter, TranceRequest, TranceScript, TranceState } from "../../contracts/types/trance";
 import { isRecord, parseRecord, readString } from "../../generation/runtime-records";
-import { normalizeTranceRequest, normalizeTranceScript, readTranceState } from "./request";
+import {
+  normalizeTranceChapter,
+  normalizeTranceRequest,
+  normalizeTranceScript,
+  readTranceState,
+  tranceChapters,
+} from "./request";
 import { isAppMadeTranceName } from "./session";
 
 /** A problem with a shared trance, worded for the person so the screen can show it as is. */
@@ -27,6 +33,15 @@ const TRANCE_SHARE_VERSION = 1;
  * settings it was written for and the guide's name. It never carries how the sharer felt (moods and their own
  * words), what it drew on from their chats, their past runs or their connection.
  */
+interface TranceShareChapter {
+  id: string;
+  number: number;
+  title: string;
+  notes: string;
+  request: TranceRequest;
+  script: Pick<TranceScript, "beats" | "lines" | "exits" | "createdAt">;
+}
+
 export interface TranceShareFile {
   type: typeof TRANCE_SHARE_TYPE;
   version: typeof TRANCE_SHARE_VERSION;
@@ -36,6 +51,8 @@ export interface TranceShareFile {
   guideNames?: string[];
   request: TranceRequest;
   script: Pick<TranceScript, "beats" | "lines" | "exits" | "createdAt">;
+  /** All chapters when sharing a multi-chapter Script. */
+  chapters?: TranceShareChapter[];
 }
 
 export interface SharedTrance {
@@ -43,6 +60,20 @@ export interface SharedTrance {
   guideNames?: string[];
   request: TranceRequest;
   script: TranceScript;
+  chapters?: TranceChapter[];
+}
+
+function sanitizeShareRequest(request: TranceRequest): TranceRequest {
+  return { ...request, moods: [], moodNote: "", basis: "" };
+}
+
+function shareScriptPayload(script: TranceScript): Pick<TranceScript, "beats" | "lines" | "exits" | "createdAt"> {
+  return {
+    ...(script.beats && script.beats.length > 0 ? { beats: script.beats } : {}),
+    lines: script.lines,
+    exits: script.exits,
+    createdAt: script.createdAt,
+  };
 }
 
 export function buildTranceShare(
@@ -51,7 +82,9 @@ export function buildTranceShare(
   now: Date,
   guideNames?: readonly string[],
 ): TranceShareFile {
-  if (!state.script) throw new TranceShareError("This session hasn't been written yet, so there's nothing to share.");
+  const chapters = tranceChapters(state);
+  const firstScript = chapters[0]?.script ?? state.script;
+  if (!firstScript) throw new TranceShareError("This session hasn't been written yet, so there's nothing to share.");
   const cleanedGuideNames = (guideNames ?? []).map((name) => name.trim().slice(0, 120)).filter(Boolean);
   return {
     type: TRANCE_SHARE_TYPE,
@@ -60,13 +93,20 @@ export function buildTranceShare(
     guideName: guideName.trim(),
     ...(cleanedGuideNames.length > 1 ? { guideNames: cleanedGuideNames } : {}),
     // What the sharer's own chat held stays private; the script already carries what it drew on.
-    request: { ...state.request, moods: [], moodNote: "", basis: "" },
-    script: {
-      ...(state.script.beats && state.script.beats.length > 0 ? { beats: state.script.beats } : {}),
-      lines: state.script.lines,
-      exits: state.script.exits,
-      createdAt: state.script.createdAt,
-    },
+    request: sanitizeShareRequest(state.request),
+    script: shareScriptPayload(firstScript),
+    ...(chapters.length > 1
+      ? {
+          chapters: chapters.map((chapter) => ({
+            id: chapter.id,
+            number: chapter.number,
+            title: chapter.title,
+            notes: chapter.notes,
+            request: sanitizeShareRequest(chapter.request),
+            script: shareScriptPayload(chapter.script),
+          })),
+        }
+      : {}),
   };
 }
 
@@ -92,9 +132,24 @@ export function parseTranceShare(value: unknown): SharedTrance {
   if (value.version !== TRANCE_SHARE_VERSION) {
     throw new TranceShareError("That shared script was made by a newer De-Koi. Update De-Koi and open it again.");
   }
-  const script = normalizeTranceScript({ ...parseRecord(value.script), connectionId: null });
+  const request = sanitizeShareRequest(normalizeTranceRequest(value.request));
+  const rawChapters = Array.isArray(value.chapters)
+    ? value.chapters
+        .map((item, index) => {
+          if (!isRecord(item)) return null;
+          const chapter = normalizeTranceChapter(
+            { ...item, script: { ...parseRecord(item.script), connectionId: null } },
+            index + 1,
+            request,
+          );
+          return chapter ? { ...chapter, request: sanitizeShareRequest(chapter.request) } : null;
+        })
+        .filter((chapter): chapter is TranceChapter => chapter !== null)
+        .map((chapter, index) => ({ ...chapter, number: index + 1 }))
+    : [];
+  const script =
+    normalizeTranceScript({ ...parseRecord(value.script), connectionId: null }) ?? rawChapters[0]?.script ?? null;
   if (!script) throw new TranceShareError("That shared script has no lines to play.");
-  const request = { ...normalizeTranceRequest(value.request), moods: [], moodNote: "", basis: "" };
   const guideNames = Array.isArray(value.guideNames)
     ? value.guideNames.map((entry) => readString(entry).trim().slice(0, 120)).filter(Boolean)
     : [];
@@ -103,6 +158,7 @@ export function parseTranceShare(value: unknown): SharedTrance {
     ...(guideNames.length > 0 ? { guideNames } : {}),
     request,
     script,
+    ...(rawChapters.length > 0 ? { chapters: rawChapters } : {}),
   };
 }
 
@@ -168,6 +224,7 @@ export async function openSharedTrance(
     version: 1,
     request: shared.request,
     script: shared.script,
+    ...(shared.chapters && shared.chapters.length > 0 ? { chapters: shared.chapters } : {}),
     runs: [],
     ...(shared.guideName ? { guideName: shared.guideName } : {}),
   };

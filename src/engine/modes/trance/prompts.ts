@@ -311,6 +311,23 @@ export function buildTranceSystemPrompt(
   ].join("\n");
 }
 
+/** Continuity context when writing Chapter 2+ (or rewriting a later chapter) of an existing Script. */
+export interface TranceChapterContinuation {
+  /** 1-based chapter number being written (2, 3, ...). */
+  chapterNumber: number;
+  /** Optional chapter title chosen by the requester. */
+  title?: string;
+  /** Optional direction/notes for what should happen in this chapter. */
+  notes?: string;
+  /** Earlier chapters in reading order, already trimmed to fit context. */
+  priorChapters: ReadonlyArray<{
+    number: number;
+    title: string;
+    beats: readonly string[];
+    truncated?: boolean;
+  }>;
+}
+
 export function buildTranceRequestPrompt(
   request: TranceRequest,
   cardsInput: TranceCharacterCard | readonly TranceCharacterCard[],
@@ -319,19 +336,21 @@ export function buildTranceRequestPrompt(
   targetBeats = tranceTargetBeats(request.minutes),
   lore = "",
   persona: TrancePersonaCard | null = null,
+  continuation: TranceChapterContinuation | null = null,
 ): string {
   const cards = normalizeCards(cardsInput);
   const listenerName = persona?.name.trim() || "the listener";
   const multiCharacter = cards.length > 1;
   const features = request.style === "trance" ? request.features.map((feature) => `- ${FEATURE_RULES[feature]}`) : [];
   const moods = request.moods.map((mood) => MOOD_OPENINGS[mood]);
+  const isChapterContinuation = !!continuation && continuation.priorChapters.length > 0;
   return [
     multiCharacter ? "## The characters" : "## The character",
     cards.map((card) => renderTranceCharacterCard(card, listenerName)).join("\n\n"),
     ...(persona ? ["", "## The listener (persona)", renderTrancePersonaCard(persona)] : []),
     ...(lore.trim() ? ["", "## World and lore", lore.trim()] : []),
     "",
-    "## This script",
+    isChapterContinuation ? `## Chapter ${continuation.chapterNumber} settings` : "## This script",
     `- Style: ${TRANCE_STYLE_LABELS[request.style]} — ${STYLE_GOALS[request.style]}`,
     `- Tone: ${TYPE_TONES[request.type]}`,
     `- ${endingRule(request.style, request.ending)}`,
@@ -353,7 +372,7 @@ export function buildTranceRequestPrompt(
           request.basis,
         ]
       : []),
-    ...(request.pitch
+    ...(!isChapterContinuation && request.pitch
       ? [
           "",
           "## The opening they picked",
@@ -361,6 +380,26 @@ export function buildTranceRequestPrompt(
           ...(request.pitch.summary ? [`What it is: ${request.pitch.summary}`] : []),
           "Open the script with these lines (keeping their voice and momentum), then carry straight on:",
           ...request.pitch.sample,
+        ]
+      : []),
+    ...(isChapterContinuation
+      ? [
+          "",
+          "## Earlier chapters in this script",
+          "Carry forward the exact setting, emotional thread, dynamic, pet names, and details established below. Pick up smoothly from where the previous chapter ended (or follow the direction below) without re-introducing the premise or repeating earlier beats.",
+          ...continuation.priorChapters.flatMap((chapter) => [
+            "",
+            `### Chapter ${chapter.number}${chapter.title ? `: ${chapter.title}` : ""}${chapter.truncated ? " (excerpt)" : ""}`,
+            chapter.beats.join("\n\n"),
+          ]),
+          ...(continuation.title?.trim() || continuation.notes?.trim()
+            ? [
+                "",
+                `## Direction for Chapter ${continuation.chapterNumber}`,
+                ...(continuation.title?.trim() ? [`Title: ${continuation.title.trim()}`] : []),
+                ...(continuation.notes?.trim() ? [continuation.notes.trim()] : []),
+              ]
+            : []),
         ]
       : []),
     ...(moods.length || request.moodNote
@@ -381,9 +420,13 @@ export function buildTranceRequestPrompt(
         ]
       : []),
     "",
-    multiCharacter
-      ? `Write the complete script now featuring ${formatCastNames(cards)}.`
-      : `Write the complete script now as ${formatCastNames(cards)}.`,
+    isChapterContinuation
+      ? multiCharacter
+        ? `Write only Chapter ${continuation.chapterNumber} now featuring ${formatCastNames(cards)}.`
+        : `Write only Chapter ${continuation.chapterNumber} now as ${formatCastNames(cards)}.`
+      : multiCharacter
+        ? `Write the complete script now featuring ${formatCastNames(cards)}.`
+        : `Write the complete script now as ${formatCastNames(cards)}.`,
   ].join("\n");
 }
 
@@ -401,6 +444,7 @@ export function buildTranceScriptMessages(
   targetBeats?: number,
   lore = "",
   persona: TrancePersonaCard | null = null,
+  continuation: TranceChapterContinuation | null = null,
 ): LlmMessage[] {
   const cards = normalizeCards(cardsInput);
   const messages: LlmMessage[] = [
@@ -411,7 +455,10 @@ export function buildTranceScriptMessages(
         hasPersona: !!persona,
       }),
     },
-    { role: "user", content: buildTranceRequestPrompt(request, cards, shape, earlier, targetBeats, lore, persona) },
+    {
+      role: "user",
+      content: buildTranceRequestPrompt(request, cards, shape, earlier, targetBeats, lore, persona, continuation),
+    },
   ];
   if (retry) {
     messages.push({ role: "assistant", content: retry.previous }, { role: "user", content: retry.note });

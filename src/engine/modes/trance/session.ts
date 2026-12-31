@@ -4,7 +4,8 @@
 import type { StorageGateway } from "../../capabilities/storage";
 import type { TranceAfter, TrancePhase, TranceRequest, TranceState } from "../../contracts/types/trance";
 import { isRecord, parseRecord, readString } from "../../generation/runtime-records";
-import { createTranceState, readTranceState, withTranceRun } from "./request";
+import { userFacingError } from "../../shared/user-facing-error";
+import { createTranceState, readTranceState, tranceChapters, withTranceRun } from "./request";
 
 /**
  * Affirming words: pressing the button is a small yes, so the words follow the session, agreement while going down
@@ -155,6 +156,35 @@ export async function recordTranceRun(storage: StorageGateway, chatId: string, r
   const state = readTranceState(parseRecord(chat.metadata));
   if (!state) throw new Error("This session has no request.");
   const next = withTranceRun(state, run);
+  await storage.patchChatMetadata(chatId, { trance: next });
+  return next;
+}
+
+/** Deletes a chapter from a multi-chapter Script and renumbers the remaining chapters cleanly. */
+export async function deleteTranceChapter(
+  storage: StorageGateway,
+  chatId: string,
+  chapterNumber: number,
+): Promise<TranceState> {
+  const chat = await storage.get("chats", chatId);
+  if (!isRecord(chat)) throw new Error("Chat was not found.");
+  const state = readTranceState(parseRecord(chat.metadata));
+  if (!state) throw new Error("This session has no request.");
+  const chapters = tranceChapters(state);
+  if (chapters.length <= 1) {
+    throw userFacingError("You can't delete the only chapter. Use Change settings to start over instead.");
+  }
+  const remaining = chapters
+    .filter((chapter) => chapter.number !== chapterNumber)
+    .map((chapter, index) => ({ ...chapter, number: index + 1 }));
+  if (remaining.length === chapters.length) {
+    throw userFacingError("That chapter isn't in this script any more.");
+  }
+  const next: TranceState = {
+    ...state,
+    script: remaining[0]!.script,
+    chapters: remaining,
+  };
   await storage.patchChatMetadata(chatId, { trance: next });
   return next;
 }
