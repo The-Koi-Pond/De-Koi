@@ -10,6 +10,7 @@ import { approveFanficOutline, editFanficOutline } from "../../../../engine/mode
 import { withFanficResearchNotes } from "../../../../engine/modes/fanfic/research";
 import { defaultFanficRequest, fanficStage } from "../../../../engine/modes/fanfic/request";
 import { useChatStore } from "../../../../shared/stores/chat.store";
+import { useUpdateChat } from "../../../catalog/chats/index";
 import { HelperRunNote } from "../../../catalog/connections/index";
 import { isReportedGenerationFailure } from "../../../runtime/generation/index";
 import { fanficAfterChapterSteps, type FanficFinishedChapter } from "../../../../engine/modes/fanfic/batch";
@@ -52,6 +53,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
   const { chat, state, chapters, isLoading, messagesComplete, error } = useFanficChat(activeChatId);
   const generation = useFanficGenerationState(activeChatId);
   const stateUpdate = useFanficStateUpdate(activeChatId);
+  const updateChat = useUpdateChat();
   const saveRequest = useFanficRequestSave(activeChatId);
   const outline = useFanficOutline(activeChatId);
   const connectionId = chat?.connectionId ?? null;
@@ -275,7 +277,13 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
     });
   };
 
-  const approveOutline = async (approved: FanficOutline, researchNotes: string | null) => {
+  // The title in the outline is the chat's own name, so a rename shows in the chat list too. A blank one changes nothing.
+  const renameFic = async (title: string) => {
+    const name = title.trim();
+    if (name && name !== chat?.name) await updateChat.mutateAsync({ id: activeChatId, name });
+  };
+
+  const approveOutline = async (title: string, approved: FanficOutline, researchNotes: string | null) => {
     if (!state) return;
     try {
       approveFanficOutline(state, approved);
@@ -284,6 +292,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
       return;
     }
     try {
+      await renameFic(title);
       await saveState((latest) => withFanficResearchNotes(approveFanficOutline(latest, approved), researchNotes));
     } catch (error) {
       const text = errorText(error, "Couldn't save the outline. Try again.");
@@ -304,7 +313,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
     }
   };
 
-  const saveOutline = async (edited: FanficOutline): Promise<boolean> => {
+  const saveOutline = async (title: string, edited: FanficOutline): Promise<boolean> => {
     if (!state) return false;
     try {
       editFanficOutline(state, edited);
@@ -313,6 +322,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
       return false;
     }
     try {
+      await renameFic(title);
       await saveState((latest) => editFanficOutline(latest, edited));
       toast.success("Outline saved. The next chapter follows it.");
       return true;
@@ -406,6 +416,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
       ) : stage === "outline_review" && state.outline ? (
         <FanficOutlineReview
           key={JSON.stringify(state.outline)}
+          title={chat.name}
           outline={state.outline}
           research={state.research}
           voicesPanel={
@@ -433,8 +444,8 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
               <HelperRunNote task="fanficPlanning" job="outline" chatId={activeChatId} className={PLANNING_NOTE} />
             </details>
           }
-          saving={stateUpdate.isPending}
-          onApprove={(approved, notes) => void approveOutline(approved, notes)}
+          saving={stateUpdate.isPending || updateChat.isPending}
+          onApprove={(title, approved, notes) => void approveOutline(title, approved, notes)}
           onReplan={replan}
           onEditRequest={() => setEditingRequest(true)}
         />

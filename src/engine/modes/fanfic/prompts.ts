@@ -159,9 +159,9 @@ export function renderFanficRequestForPrompt(request: FanficRequest): string {
   return lines.join("\n");
 }
 
-export function renderFanficOutline(outline: FanficOutline): string {
+export function renderFanficOutline(title: string, outline: FanficOutline): string {
   return [
-    `Title: ${outline.title}`,
+    `Title: ${title}`,
     outline.summary ? `Summary: ${outline.summary}` : "",
     ...outline.chapters.map((chapter) => `Chapter ${chapter.number}: ${chapter.title}\n${chapter.summary}`),
   ]
@@ -190,6 +190,7 @@ export function fanficContentRules(request: FanficRequest): string {
 
 /** System prompt sections for writing a chapter. Cast cards and world info are pre-rendered by the caller. */
 export function buildFanficSystemSegments(args: {
+  title: string;
   state: FanficState;
   castCards: string;
   worldInfo: string;
@@ -219,7 +220,7 @@ export function buildFanficSystemSegments(args: {
     { displayName: "Request", content: `## The request\n${renderFanficRequestForPrompt(request)}` },
     {
       displayName: "Outline",
-      content: outline ? `## The outline\n${renderFanficOutline(outline)}` : "",
+      content: outline ? `## The outline\n${renderFanficOutline(args.title, outline)}` : "",
     },
     { displayName: "Reader / Protagonist", content: renderFanficPersonaSection(args.persona) },
     {

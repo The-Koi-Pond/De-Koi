@@ -23,7 +23,7 @@ import {
   stripFanficChapterHeading,
   type FanficPromptSegment,
 } from "./prompts";
-import { readFanficState } from "./request";
+import { fanficTitle, readFanficState } from "./request";
 import { readFanficVersion } from "./versions";
 import { readFanficCommentThread } from "./comment-thread";
 
@@ -101,6 +101,7 @@ export async function listFanficCommentThreads(storage: StorageGateway, ficChatI
 /** What a comment reply's prompt is built from: the thread and the fic it belongs to, as they are now. */
 export interface FanficCommentContext {
   thread: FanficCommentThread;
+  title: string;
   state: FanficState;
   ficMetadata: JsonRecord;
   ficMessages: JsonRecord[];
@@ -115,7 +116,7 @@ export async function loadFanficCommentContext(
   if (!thread) return null;
   const { chat, state } = await readFic(storage, thread.ficChatId);
   const ficMessages = await storage.listChatMessages<JsonRecord>(thread.ficChatId);
-  return { thread, state, ficMetadata: parseRecord(chat.metadata), ficMessages };
+  return { thread, title: fanficTitle(chat), state, ficMetadata: parseRecord(chat.metadata), ficMessages };
 }
 
 const AUTHOR_RULES = [
@@ -163,7 +164,10 @@ function ficSegments(context: FanficCommentContext): FanficPromptSegment[] {
     // Markdown headings, not XML tags: a common outgoing-prompt regex ("Clean HTML") strips tags.
     { displayName: "Content Rules", content: `## Content rules\n${fanficContentRules(request)}` },
     { displayName: "Request", content: `## The request\n${renderFanficRequestForPrompt(request)}` },
-    { displayName: "Outline", content: outline ? `## The outline\n${renderFanficOutline(outline)}` : "" },
+    {
+      displayName: "Outline",
+      content: outline ? `## The outline\n${renderFanficOutline(context.title, outline)}` : "",
+    },
     { displayName: "Progress", content: writtenSection(context) },
     { displayName: "Story Ledger", content: renderFanficLedgerForPrompt(readFanficLedger(context.ficMetadata), canon) },
     { displayName: "Voice Sheets", content: renderFanficVoiceSheets(context.state.voices) },

@@ -214,7 +214,6 @@ describe("making a fic from a chat", () => {
           version: 1,
           request: { ...defaultFanficRequest(), fandom: "Skyfall", characters: ["Vex", "Rook"], rating: "mature" },
           outline: {
-            title: "The Sky Heist",
             summary: "Rook steals the map.",
             chapters: [{ number: 1, title: "The Fall", summary: "The city falls into the clouds." }],
           },
@@ -239,8 +238,8 @@ describe("making a fic from a chat", () => {
     expect(user!.content).toContain("Fandom: Skyfall");
     expect(user!.content).toContain("The city fell into the clouds.");
     expect(user!.content).not.toContain("Write chapter 1");
-    expect(sequel).toMatchObject({ name: "The Sky Heist (sequel)", mode: "fanfic", characterIds: ["vex"] });
-    expect(readFanficSource(sequel.metadata)).toMatchObject({ chatId: "rp", mode: "fanfic", name: "The Sky Heist" });
+    expect(sequel).toMatchObject({ name: "Sky Heist (sequel)", mode: "fanfic", characterIds: ["vex"] });
+    expect(readFanficSource(sequel.metadata)).toMatchObject({ chatId: "rp", mode: "fanfic", name: "Sky Heist" });
     expect(readFanficLinkedChatIds(ficSetup.chats.get(String(sequel.id))!.metadata)).toEqual([]);
 
     const emptyFic = setup({ mode: "fanfic", messages: [] });

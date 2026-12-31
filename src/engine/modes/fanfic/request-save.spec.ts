@@ -46,7 +46,7 @@ describe("saveFanficRequest on an edited request", () => {
   it("keeps voice sheets and banned phrases, and drops the outline and research made from the old request", async () => {
     const saved: FanficState = {
       ...createFanficState(request),
-      outline: { title: "Old", summary: "", chapters: [{ number: 1, title: "One", summary: "Beats." }] },
+      outline: { summary: "", chapters: [{ number: 1, title: "One", summary: "Beats." }] },
       research: { notes: "Old notes.", sources: [], fromWeb: false },
       voices: [voice],
       bannedPhrases: ["a beat passed"],

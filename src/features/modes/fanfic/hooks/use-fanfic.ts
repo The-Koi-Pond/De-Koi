@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { toUserMessage } from "../../../../shared/lib/error-message";
-import { chatKeys, useChat, useChatMessages, useDeleteMessages, useUpdateChat } from "../../../catalog/chats/index";
+import { chatKeys, useChat, useChatMessages, useDeleteMessages } from "../../../catalog/chats/index";
 import {
   followRunnerReply,
   runGenerationWithUi,
@@ -79,7 +79,6 @@ import { useChatStore } from "../../../../shared/stores/chat.store";
 
 /** Large enough that a whole fic loads as one page. */
 const FANFIC_MESSAGE_PAGE_SIZE = 200;
-const DEFAULT_CHAT_NAME = /^New Fanfic$/;
 
 export interface FanficChapterView {
   /** The main chapter's number; for an extra, the main chapter it follows. Labels come from the chapter layout. */
@@ -416,7 +415,6 @@ export function useFanficStateUpdate(chatId: string) {
  */
 export function useFanficOutline(chatId: string) {
   const queryClient = useQueryClient();
-  const updateChat = useUpdateChat();
   const [phase, setPhase] = useState<FanficPlanningPhase | null>(null);
   const mutation = useMutation({
     meta: { handlesOwnErrors: true },
@@ -426,14 +424,12 @@ export function useFanficOutline(chatId: string) {
         { chatId },
         { signal, onPhase: setPhase, onWarning: (message) => toast.warning(message) },
       ).finally(() => setPhase(null)),
-    onSuccess: async (state: FanficState) => {
-      await queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
-      const chatName = queryClient.getQueryData<{ name?: string }>(chatKeys.detail(chatId))?.name ?? "";
-      const title = state.outline?.title.trim();
-      if (title && title !== "Untitled" && DEFAULT_CHAT_NAME.test(chatName.trim())) {
-        updateChat.mutate({ id: chatId, name: title });
-      }
-    },
+    // The first plan names the fic, so the chat list changes too.
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
+        queryClient.invalidateQueries({ queryKey: chatKeys.list() }),
+      ]),
     onError: (error) => {
       if (error instanceof DOMException && error.name === "AbortError") return;
       toast.error(toUserMessage(error, { fallback: "The outline couldn't be written. Try again." }));

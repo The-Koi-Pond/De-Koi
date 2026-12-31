@@ -109,7 +109,6 @@ function helperLlm() {
       }
       if (/outline|plan/i.test(system) && !/continuity/i.test(system)) {
         return JSON.stringify({
-          title: "Sharing",
           summary: "Pierrot learns to share.",
           chapters: [1, 2, 3].map((number) => ({ number, title: `Part ${number}`, summary: `Beat ${number}.` })),
         });

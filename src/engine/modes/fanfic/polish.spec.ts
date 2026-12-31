@@ -51,7 +51,7 @@ function fic(voices = false): FanficState {
   return {
     ...state,
     outlineApproved: true,
-    outline: { title: "Snow", summary: "", chapters: [1, 2].map((n) => ({ number: n, title: `${n}`, summary: "" })) },
+    outline: { summary: "", chapters: [1, 2].map((n) => ({ number: n, title: `${n}`, summary: "" })) },
     ...(voices
       ? { voices: [{ name: "Crowley", speech: "Drawls.", neverSays: ["golly"], motives: "Comfort.", quotes: [] }] }
       : {}),

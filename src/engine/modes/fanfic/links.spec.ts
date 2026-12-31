@@ -14,7 +14,6 @@ import {
 import { createFanficState, defaultFanficRequest } from "./request";
 
 const outline = {
-  title: "Collection",
   summary: "",
   chapters: [
     { number: 1, title: "Terms", summary: "They set a safe word." },
@@ -26,7 +25,7 @@ const state: FanficState = { ...createFanficState(defaultFanficRequest()), outli
 
 function setup() {
   const chats = new Map<string, Record<string, unknown>>([
-    ["fic", { id: "fic", name: "My fic", mode: "fanfic", metadata: { fanfic: state } }],
+    ["fic", { id: "fic", name: "Collection", mode: "fanfic", metadata: { fanfic: state } }],
     ["fic2", { id: "fic2", name: "Other fic", mode: "fanfic", metadata: { fanfic: state } }],
     ["rp", { id: "rp", name: "Big Top", mode: "roleplay", characterIds: ["harl"], personaId: "me", metadata: {} }],
     ["dm", { id: "dm", name: "Texts", mode: "conversation", characterIds: ["harl"], metadata: {} }],

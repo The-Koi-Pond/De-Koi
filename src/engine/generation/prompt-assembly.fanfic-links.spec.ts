@@ -6,7 +6,6 @@ import { assembleGenerationPrompt } from "./prompt-assembly";
 import type { JsonRecord } from "./runtime-records";
 
 const outline = {
-  title: "Collection",
   summary: "",
   chapters: [1, 2, 3].map((number) => ({ number, title: `Ch ${number}`, summary: "Beats." })),
 };
@@ -14,7 +13,7 @@ const fanfic = { ...createFanficState(defaultFanficRequest()), outline, outlineA
 
 const fic: JsonRecord = {
   id: "fic",
-  name: "My fic",
+  name: "Collection",
   mode: "fanfic",
   characterIds: [],
   metadata: { fanfic, fanficLinkedChatIds: ["rp"] },

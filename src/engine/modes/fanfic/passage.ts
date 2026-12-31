@@ -46,7 +46,7 @@ import {
   repairFanficBannedPhrases,
 } from "./phrase-bans";
 import { buildFanficRepetitionGuide, detectFanficRepetition, fanficRepetitionNames } from "./repetition";
-import { readFanficState } from "./request";
+import { fanficTitle, readFanficState } from "./request";
 import { fanficModelRecord, fanficRewrittenVersion } from "./versions";
 import { userFacingError } from "../../shared/user-facing-error";
 
@@ -466,6 +466,7 @@ async function removeFanficBannedPhrases(
     fanficUserReplacement(target.state.request, fanficPersona),
   );
   const system = buildFanficSystemSegments({
+    title: fanficTitle(isRecord(chat) ? chat : {}),
     state: target.state,
     castCards,
     worldInfo: "",

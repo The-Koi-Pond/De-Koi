@@ -34,7 +34,7 @@ import {
   renderFanficRequestForPrompt,
   renderFanficVoiceSheets,
 } from "./prompts";
-import { readFanficState } from "./request";
+import { fanficTitle, readFanficState } from "./request";
 
 export type FanficChatMode = "roleplay" | "conversation";
 
@@ -179,7 +179,7 @@ function buildMessages(args: {
     `## Content rules\n${fanficContentRules(state.request)}`,
     `## The request\n${renderFanficRequestForPrompt(state.request)}`,
     // The outline plans chapters a branch never reaches.
-    state.outline && !branchAfter ? `## The outline\n${renderFanficOutline(state.outline)}` : "",
+    state.outline && !branchAfter ? `## The outline\n${renderFanficOutline(args.title, state.outline)}` : "",
     args.ledger,
     renderFanficVoiceSheets(state.voices),
     `## The fic ${branchAfter ? `through chapter ${branchAfter}` : "so far"}\n${args.story}`,
@@ -289,7 +289,7 @@ export async function startChatFromFanfic(
     fromFic: input.playAs.kind === "character",
     needsPersona: input.playAs.kind === "character" && !playCard,
   };
-  const title = state.outline?.title.trim() || readString(fic.name).trim() || "Untitled";
+  const title = fanficTitle(fic);
   const ledger = renderFanficLedgerForPrompt(readFanficLedger(fic.metadata), story);
   const frame = { state, title, branchAfter, ledger, mode: input.mode, cast, newCards, user };
   const budget = fanficCallBudget(effectiveMaxContext(connection, {}), {

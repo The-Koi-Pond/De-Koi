@@ -277,8 +277,7 @@ export async function startFanficFromChat(
         .filter(Boolean)
         .join("\n")
     : undefined;
-  const sourceTitle =
-    (mode === "fanfic" ? sourceFicState?.outline?.title.trim() : "") || readString(chat.name).trim() || "Untitled";
+  const sourceTitle = readString(chat.name).trim() || "Untitled";
   const frame = {
     chatName: sourceTitle,
     characters: characters.map((character) => profile(character.name, character.description)),

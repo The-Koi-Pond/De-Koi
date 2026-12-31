@@ -202,11 +202,12 @@ export function normalizeFanficOutline(raw: unknown): FanficOutline | null {
     .slice(0, FANFIC_MAX_CHAPTERS)
     .map((chapter, index) => ({ ...chapter, number: index + 1 }));
   if (chapters.length === 0) return null;
-  return {
-    title: text(raw.title, 200) || "Untitled",
-    summary: text(raw.summary, 2000),
-    chapters,
-  };
+  return { summary: text(raw.summary, 2000), chapters };
+}
+
+/** The fic's title: the chat's name. */
+export function fanficTitle(chat: { name?: unknown }): string {
+  return text(chat.name) || "Untitled";
 }
 
 const MAX_RESEARCH_SOURCES = 12;
