@@ -18,6 +18,7 @@ The sibling submodule `src-tauri/src/commands/storage/profile/v2/` (`mod.rs`, `c
 ### 1.1 Submodules Declared by `profile.rs`
 
 `src-tauri/src/commands/storage/profile.rs` declares:
+
 - `#[path = "profile/assets.rs"] mod assets;`
 - `#[path = "profile/legacy.rs"] mod legacy;`
 - `#[path = "profile/v2/mod.rs"] mod v2;`
@@ -54,6 +55,7 @@ External callers depend on these exact types and function signatures:
 The existing `profile/v2/` modules import these exact items from `super::` and `profile::assets::`:
 
 From `profile` (`super::` in `v2/mod.rs`):
+
 - `ProfileImportSourceFormat` enum with at least `V2`, `RefactorNative`, `LegacyFileStorage`, `LegacyArray`.
 - `ProfileImportProgress<'a>` with:
   - `pub(super) fn disabled() -> Self`
@@ -69,6 +71,7 @@ From `profile` (`super::` in `v2/mod.rs`):
 - `pub(super) fn with_profile_import_metadata(value: Value, source_format: ProfileImportSourceFormat) -> Value`
 
 From `profile::assets` (imported by `v2/mod.rs`, `v2/reader.rs`, `v2/export.rs`, `v2/sources.rs`):
+
 - `pub(super) const MAX_PROFILE_ASSET_BYTES: u64 = 256 * 1024 * 1024;`
 - `pub(super) const PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;`
 - `pub(super) struct ProfileExportAsset { pub relative: PathBuf, pub absolute: PathBuf, pub bytes: u64 }`
@@ -89,14 +92,18 @@ From `profile::assets` (imported by `v2/mod.rs`, `v2/reader.rs`, `v2/export.rs`,
 ## 2. Export Behavior & Routes
 
 ### 2.1 `profile_call` Dispatch
+
 Handles HTTP/Tauri sub-routes under `/profile`:
+
 - `("GET", ["export"])` -> `export_profile(state, route.query.get("format").map(String::as_str))`
 - `("POST", ["import", "preview"])` -> preview a JSON profile envelope (`body`)
 - `("POST", ["import"])` -> commit a JSON profile envelope (`body`)
 - Any other method/path -> `AppError::new("route_not_found", format!("Unknown profile route: {method} /{}", rest.join("/")))`
 
 ### 2.2 Snapshot & Secret Redaction
+
 Both `profile_snapshot` and `profile_backup_snapshot` return a JSON object:
+
 ```json
 {
   "type": "marinara_profile",
@@ -109,6 +116,7 @@ Both `profile_snapshot` and `profile_backup_snapshot` return a JSON object:
   }
 }
 ```
+
 - `collections` iterates `contracts::profile_collections()` in canonical order and uses redacted export readers for sensitive collections:
   - `"connections"` -> `connection_secrets::connections_for_export(state)`
   - `"custom-tools"` -> `custom_tools::custom_tools_for_export(state)`
@@ -120,13 +128,16 @@ Both `profile_snapshot` and `profile_backup_snapshot` return a JSON object:
 - `profile_backup_snapshot` includes manifest-only asset objects `{ "path": "<posix relative>", "size": <u64 bytes> }` (no inline bytes).
 
 ### 2.3 Format Selection & JSON Size Limit
+
 `export_profile(state, format)`:
+
 - `None` or `Some("native")`: builds `profile_snapshot(state)`. Serializes to JSON bytes to measure size; if `> 256 * 1024 * 1024` (256 MiB), returns `AppError::with_details("PROFILE_EXPORT_JSON_TOO_LARGE", "This profile is too large for the JSON profile exporter. Export it as a profile ZIP instead.", { "fallbackFormat": "zip", "estimatedBytes": <len>, "limitBytes": 268435456 })`. Otherwise returns the snapshot JSON value.
 - `Some("compatible")`: delegates to `super::exports::export_compatible_profile(state)`.
 - `Some("zip")`: delegates to `v2::export_profile_v2_download(state)`.
 - Any other value: `AppError::invalid_input("Profile export format must be native, compatible, or zip.")`.
 
 `export_profile_download(state, format)`:
+
 - `None` or `Some("native")` -> `ProfileExportDownload { bytes: serde_json::to_vec(&snapshot)?, filename: "de-koi-profile.json", content_type: "application/json" }`.
 - `Some("compatible")` -> `ProfileExportDownload { bytes: super::exports::export_compatible_profile_bytes(state)?, filename: "de-koi-compatible-export.zip", content_type: "application/zip" }`.
 - `Some("zip")` -> `ProfileExportDownload { bytes: v2::export_profile_v2_bytes(state)?, filename: "de-koi-profile.zip", content_type: "application/zip" }`.
@@ -137,7 +148,9 @@ Both `profile_snapshot` and `profile_backup_snapshot` return a JSON object:
 ## 3. File, Opened-File, and Upload Intake
 
 ### 3.1 Supported Formats & Errors
+
 Supported extensions (case-insensitive): `.json`, `.zip`, `.db`, `.sqlite`, `.sqlite3`.
+
 - Unsupported extension or unknown sniffed content -> `AppError::invalid_input("Profile import must be a .json, .zip, or legacy SQLite .db/.sqlite/.sqlite3 file")`.
 - SQLite formats (`.db`, `.sqlite`, `.sqlite3`, or sniffed header `SQLite format 3\0`) -> `AppError::with_details` with:
   - code: `"legacy_sqlite_profile_unsupported"`
@@ -147,6 +160,7 @@ Supported extensions (case-insensitive): `.json`, `.zip`, `.db`, `.sqlite`, `.sq
 - Invalid base64 in upload -> `AppError::invalid_input(format!("Invalid profile upload data: {error}"))`.
 
 ### 3.2 Path Validation & Nameless Opened-File Sniffing
+
 - Path-based entrypoints trim surrounding whitespace on string paths (`preview_profile_file_path`, `import_profile_file_path_with_progress`).
 - Empty path -> `AppError::invalid_input("Profile file path is required")`.
 - Non-file path (missing or directory) -> `AppError::invalid_input("Profile import path is not a file")`.
@@ -155,10 +169,12 @@ Supported extensions (case-insensitive): `.json`, `.zip`, `.db`, `.sqlite`, `.sq
   - Starts with `SQLite format 3\0` -> `"sqlite3"`
   - First non-ASCII-whitespace byte is `{` or `[` -> `"json"`
   - Anything else -> unsupported-file `invalid_input` error.
-  The sniffed head bytes are chained back ahead of the remainder of the `File` when copying the snapshot.
+    The sniffed head bytes are chained back ahead of the remainder of the `File` when copying the snapshot.
 
 ### 3.3 Snapshot Copy & Preview Fingerprint Verification
+
 Both file-path and opened-file preview/commit operations copy the input stream into a uniquely named temp file inside `<data_dir>/.profile-upload-imports/` (using `OpenOptions::create_new(true)` with retry up to 1000 attempts, failing with code `"profile_temp_file_unavailable"` if exhausted), computing lowercase hex SHA-256 while streaming (`"sha256:<64 hex chars>"`), and always remove the temp file afterward (even on error).
+
 - **Preview** attaches `"fileFingerprint": "<fingerprint>"` to the returned JSON object.
 - **Commit** checks `preview_fingerprint` (trimmed, ignored if `None` or empty): if it does not match the snapshot's SHA-256 fingerprint, fails immediately before parsing or writing with:
   - code: `"profile_file_changed"`
@@ -172,9 +188,11 @@ Both file-path and opened-file preview/commit operations copy the input stream i
 ## 4. Envelope Detection, Metadata & Warnings
 
 ### 4.1 Envelope Shape
+
 Top-level JSON must have `"type": "marinara_profile"` and an object `"data"`; otherwise fail with `AppError::invalid_input("Invalid Marinara profile export")`.
 
 Detection order on `data`:
+
 1. **`data.collections` present** -> format `refactor-native`:
    - If `data.collections` is not an object -> `profile_format_error("Profile export data.collections must be an object", "invalid-refactor-native")` (or `"Profile ZIP data.collections must be an object"` for ZIP).
 2. **`data.fileStorage.tables` present** -> format `legacy-modern-fileStorage`:
@@ -187,7 +205,9 @@ Detection order on `data`:
 `profile_format_error` returns `AppError::with_details("invalid_input", message, { "sourceFormat": source_format, "expectedFormats": ["refactor-native", "legacy-modern-fileStorage", "legacy-array"] })`.
 
 ### 4.2 Result Metadata & Aliases
+
 Every preview/commit response object includes:
+
 - `"success": true`
 - `"preview": true` (on preview only)
 - `"imported"`: object mapping each imported collection name to its row count, plus `"files": <restored_asset_count>`, optional `"unsupportedPromptOverrides"` (if > 0), optional `"conversation-notes"` / `"ooc-influences"` (legacy, if > 0), and `"presets"` aliased to the same count as `"prompts"` whenever `"prompts"` is present.
@@ -200,7 +220,9 @@ Every preview/commit response object includes:
 ## 5. Native Collection Validation, Normalization & Commit
 
 ### 5.1 Strict Native Envelope Validation (`validate_native_profile_import`)
+
 Before previewing or committing a `refactor-native` JSON or v1 ZIP envelope:
+
 - `data.assets` MUST exist (else `invalid_input`: `"Native profile export is missing data.assets"`) and MUST be a JSON array (else `invalid_input`: `"Profile export data.assets must be a JSON array"`).
 - Every collection in `contracts::profile_collections()` MUST exist in `collections` (except `"message-swipes"`, which is optional for backward compatibility with older exports) and MUST be a JSON array:
   - Missing required collection -> `invalid_input`: `format!("Native profile export is missing collection `{collection}`")`.
@@ -209,7 +231,9 @@ Before previewing or committing a `refactor-native` JSON or v1 ZIP envelope:
 Note: `preview_profile_collections_with_restored_assets` and `import_profile_collections_with_restored_assets_with_progress` themselves (also called by v2 and tests) support partial collection maps safely: absent collections are skipped (leaving existing user data untouched), present empty arrays clear that collection, and present non-arrays are rejected with `Profile collection \`{collection}\` must be a JSON array`.
 
 ### 5.2 Per-Collection Normalization (Native)
+
 For each collection in `contracts::profile_collections()` present in `collections`:
+
 1. Drop `Value::Null` entries from the row vector.
 2. `"prompt-overrides"`:
    - Keep only object rows with a non-empty trimmed `key` (falling back to `id`).
@@ -240,7 +264,9 @@ For each collection in `contracts::profile_collections()` present in `collection
 10. Game-mode cleanup: call `crate::storage_commands::game_mode_removal::drop_game_mode_rows_from_profile_import(&mut replacements, &mut imported)`.
 
 ### 5.3 Atomic Commit & Rollback
+
 On commit:
+
 1. Stage all assets into a temporary staging directory under `<data_dir>` first (before any storage write).
 2. Build the full replacement plan (so any validation/normalization error fails before touching storage or live assets).
 3. Emit `progress.prepare("write", "Writing profile data")?`.
@@ -255,6 +281,7 @@ On commit:
 ## 6. Managed Assets (`profile/assets.rs`)
 
 ### 6.1 Managed Directories & Path Validation
+
 Allowed managed asset roots (relative to `data_dir`):
 `avatars`, `sprites`, `backgrounds`, `entity-images`, `gallery`, `fonts`, `knowledge-sources`, `lorebooks/images`, `voice-notes`.
 
@@ -269,10 +296,12 @@ Allowed managed asset roots (relative to `data_dir`):
 - Arbitrary dotfiles/hidden directories (e.g. `avatars/.secret`) are STILL rejected by `safe_profile_asset_path`.
 
 ### 6.2 Asset Scanning & Deterministic Export Visitor
+
 - `profile_assets` (inline base64) and `profile_assets_manifest` (`size` in bytes): walk the 9 managed directories recursively, skipping missing roots, symlinks (directories and files), non-UTF-8 filenames, and dot-prefixed entries (`.marker`, `.cleanup-backups`, etc.). Paths are emitted with forward slashes (`/`).
 - `visit_profile_export_assets`: walks the 9 directories in sorted lexical order, sorting directory entries by filename at every level, skipping symlinks and dot-prefixed entries, validating each file via `safe_profile_asset_path`, and invoking the visitor with `ProfileExportAsset { relative, absolute, bytes }`. Returns total visited file count.
 
 ### 6.3 Size Budgets & Streaming Enforcement
+
 - `MAX_PROFILE_ASSET_BYTES = 256 * 1024 * 1024` (256 MiB per asset).
 - `PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES = 1024 * 1024 * 1024` (1 GiB aggregate across all assets in an import).
 - **Inline base64 assets** (JSON or ZIP manifest entries carrying `base64`, or `data` when legacy data field is enabled):
@@ -292,6 +321,7 @@ Allowed managed asset roots (relative to `data_dir`):
   - When `raw_assets` is `None`, return `RestoredProfileAssets` with `restored = 0`, no transaction, no warnings (existing live assets remain untouched).
 
 ### 6.4 Transactional Asset Install & Rollback
+
 - Creates two unique hidden sibling directories inside `data_dir`: `.profile-import-staging-<pid>-<nonce>-<attempt>` and `.profile-import-backup-<pid>-<nonce>-<attempt>`.
 - All assets are written/streamed into `staging_root` first.
 - `install()`: walks `staging_root` (ignoring symlinks); for each staged file, if the live target path exists (checked via `symlink_metadata` without following), moves the live target to `backup_root/<relative>`, then renames the staged file into `data_dir/<relative>`. Existing unmanaged or unmentioned files in managed directories are preserved (merge semantics). If any step fails, rolls back immediately (removing installed files in reverse order, restoring backed-up files in reverse order); if rollback fails, returns `profile_asset_rollback_failed`.
@@ -300,6 +330,7 @@ Allowed managed asset roots (relative to `data_dir`):
 - Directory removal uses a brief retry loop (up to 6 attempts with exponential backoff starting at 20 ms) on Windows transient lock errors (`ERROR_ACCESS_DENIED` 5, `ERROR_SHARING_VIOLATION` 32, `ERROR_DIR_NOT_EMPTY` 145), without retrying permanent errors.
 
 ### 6.5 Legacy Asset Path Rewriting
+
 - Recursively walks JSON objects, arrays, and stringified JSON strings containing known old asset URL markers (`/api/avatars/file/`, `/api/backgrounds/file/`, `/api/gallery/file/`, `/api/sprites/file/`, `/api/agents/images/file/`, `agents/images/`, `/api/connections/images/file/`, `connections/images/`, and variants without leading `/api/`).
 - Checks fields: `avatar`, `avatarPath`, `avatarUrl`, `imagePath`, `imageUrl`, `background`, `backgroundUrl`, `sprite`, `spritePath`, `spriteUrl`.
 - Maps old URL/path prefixes (stripping query/hash and leading `/`, ignoring `data:`, `http://`, `https://`, `asset:`, `marinara-`):
@@ -318,7 +349,9 @@ Allowed managed asset roots (relative to `data_dir`):
 ## 7. Legacy Table & Legacy Array Migration (`profile/legacy.rs`)
 
 ### 7.1 Legacy Top-Level Array Conversion (`legacy_array_profile_tables`)
+
 Recognizes optional top-level arrays under `data`:
+
 - `characters` -> table `characters` (normalizes `avatarBase64` into `avatar`, `avatarPath`, `avatarUrl`; adds `data:image/png;base64,` prefix if not already starting with `data:`, removes `avatarBase64`).
 - `personas` -> table `personas` (same `avatarBase64` normalization).
 - `agents` -> table `agent_configs`.
@@ -329,6 +362,7 @@ Recognizes optional top-level arrays under `data`:
 - Returns `Ok(None)` if none of the 6 fields are present.
 
 ### 7.2 Legacy Table-to-Collection Map
+
 32 primary tables mapped in order:
 `characters -> characters`, `character_groups -> character-groups`, `character_card_versions -> character-versions`, `personas -> personas`, `persona_groups -> persona-groups`, `lorebooks -> lorebooks`, `lorebook_entries -> lorebook-entries`, `lorebook_folders -> lorebook-folders`, `prompt_presets -> prompts`, `prompt_groups -> prompt-groups`, `prompt_sections -> prompt-sections`, `choice_blocks -> prompt-variables`, `prompt_overrides -> prompt-overrides`, `chat_presets -> chat-presets`, `agent_configs -> agents`, `agent_runs -> agent-runs`, `agent_memory -> agent-memory`, `custom_themes -> themes`, `installed_extensions -> extensions`, `api_connections -> connections`, `api_connection_folders -> connection-folders`, `chats -> chats`, `chat_folders -> chat-folders`, `messages -> messages`, `custom_tools -> custom-tools`, `regex_scripts -> regex-scripts`, `app_settings -> app-settings`, `chat_images -> gallery`, `character_images -> character-gallery`, `background_metadata -> background-metadata`, `knowledge_sources -> knowledge-sources`, `game_state_snapshots -> game-state-snapshots`.
 
@@ -338,6 +372,7 @@ Recognizes optional top-level arrays under `data`:
 Any present non-array primary or auxiliary table rejects the import with `AppError::invalid_input(format!("Legacy profile table \`{table}\` must be a JSON array"))` without modifying storage. Absent primary tables are skipped (partial-profile preservation); present empty tables explicitly clear their collection.
 
 ### 7.3 Per-Collection Legacy Transforms
+
 1. Drop `Value::Null` rows.
 2. `app-settings`: migrate non-empty trimmed `key` -> `id` if `id` is missing/blank; always remove `key`; strip reserved IDs and preserve existing reserved rows on Commit.
 3. `agents`: redact secrets via `connection_secrets::redact_agent_row_for_export`.
@@ -373,6 +408,7 @@ Any present non-array primary or auxiliary table rejects the import with `AppErr
 ## 9. Progress Events (`ProfileImportProgress`)
 
 When a progress callback is supplied, each emitted event is:
+
 ```json
 {
   "type": "progress",
@@ -386,6 +422,7 @@ When a progress callback is supplied, each emitted event is:
   }
 }
 ```
+
 - `prepare(phase, label)`: emits without advancing `current` or setting `item`.
 - `begin(total, phase, label)`: resets `current = 0`, `total = total.max(1)`, clears `imported`, emits without `item`.
 - `advance` / `advance_counted`: saturating-adds `processed_count` clamped to `total`, updates `imported[item]` if `imported_count` is `Some`, emits with `item`.
