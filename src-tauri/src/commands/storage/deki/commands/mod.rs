@@ -20,7 +20,7 @@ pub(super) const JSON_COMMAND_GUIDE: &str = r#"Deki command argument contracts (
 - read_deki_code_file: {"path":"relative/file","startLine":1,"endLine":200}
 - read_deki_library: {"itemType":"optional type","types":"optional comma-separated types","query":"optional text","limit":80,"offset":0}
 - read_deki_library_items: {"itemType":"type","id":"exact id","includeEntries":true,"entryQuery":"optional text","entryLimit":50,"entryOffset":0}
-- read_deki_chats: {"chatIds":["optional approved id"],"characterId":"optional id","modes":["conversation"],"limit":50,"offset":0}
+- read_deki_chats: {"chatIds":["optional approved id"],"characterId":"optional id","modes":["conversation"|"roleplay"|"visual_novel"|"fanfic"|"trance"],"limit":50,"offset":0}
 - read_deki_chat_messages: {"chatId":"approved id","limit":50,"before":"optional createdAt|id cursor"}
 - read_deki_memories: {"scopeType":"character or chat","scopeId":"exact id","query":"optional text","limit":50}
 - search_deki_web: {"query":"exact approved query","maxResults":5}

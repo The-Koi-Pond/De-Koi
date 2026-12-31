@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runDekiEntry, type DekiGateway } from "./deki-entry";
+import { normalizeDekiEntryAction, runDekiEntry, type DekiGateway } from "./deki-entry";
 
 const input = { sessionId: "session-1", userMessage: "hello", messages: [] };
 
@@ -35,5 +35,28 @@ describe("runDekiEntry usage", () => {
     };
 
     await expect(runDekiEntry(input, gateway)).resolves.toMatchObject({ usage: null });
+  });
+});
+
+describe("normalizeDekiEntryAction chat access modes", () => {
+  it("accepts trance, fanfic, visual_novel, and script aliases and rejects unknown modes", () => {
+    expect(
+      normalizeDekiEntryAction({
+        type: "request_chat_access",
+        scope: { type: "mode", modes: ["scripts", "trance", "fanfic", "visual_novel"] },
+        window: { messageCount: 25 },
+      }),
+    ).toMatchObject({
+      type: "request_chat_access",
+      scope: { type: "mode", modes: ["trance", "fanfic", "visual_novel"] },
+      window: { messageCount: 25 },
+    });
+
+    expect(
+      normalizeDekiEntryAction({
+        type: "request_chat_access",
+        scope: { type: "mode", modes: ["game"] },
+      }),
+    ).toMatchObject({ type: "none" });
   });
 });
