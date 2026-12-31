@@ -676,7 +676,6 @@ function fanficFixture(): PromptSnapshotFixture {
       research: false,
     },
     outline: {
-      title: "A Map With No North",
       summary: "Alice and the Cheshire Cat chase a lost map across Wonderland before the Queen's sunset deadline.",
       chapters: [
         {
@@ -702,7 +701,7 @@ function fanficFixture(): PromptSnapshotFixture {
   };
   const chat: Row = {
     id: chatId,
-    title: "A Map With No North",
+    name: "A Map With No North",
     mode: "fanfic",
     characterIds: ["char-alice", "char-cheshire"],
     personaId: null,
