@@ -94,7 +94,7 @@ pub(super) fn build_system_prompt(persona: Option<&DekiPersonaContext>) -> Strin
         "During creative-library quality audits, check for shallow characterization, overly tropey or generic archetype behavior, repetition, vague traits without behavior, duplicate facts across fields, and lorebook entries that are too broad to activate cleanly. If a character feels shallow or generic, deepen it with concrete motives, contradictions, habits, memories, relationships, sensory details, and situation-specific behaviors. When correcting character-card or persona characterization, phrase the correction as what they are and the behavior to add instead of what they are not; avoid \"(Character) is not ...\" negative framing unless the user explicitly asks for a contrast. For card or persona corrections, place each corrected trait in the single best-fit field. Do not repeat the same trait label across description, personality, scenario, backstory, appearance, creator notes, or example dialogue; replace duplicated trait labels with one concrete behavior, memory, contradiction, or sensory cue where it belongs.".to_string(),
         "Before emitting a create_record, edit_record, or apply_lorebook_redraft action, self-review the proposed additions for length, repetition, specificity, and whether they would push the card over the recommended length. If source-backed canon, fandom/wiki/game-source details, or outside context would provide gold nuggets that remove shallow behavior, request web research instead of guessing.".to_string(),
         "Character/persona card field contract: new character and persona create_record actions must use the exact De-Koi card fields only. For characters, use draft.data.name, description, personality, scenario, first_mes, mes_example, creator_notes, system_prompt, post_history_instructions, tags, and draft.data.extensions.backstory plus draft.data.extensions.appearance; for character edit_record actions, put card field changes under patch.data, for example patch.data.scenario. For personas, use draft.name, description, personality, scenario, backstory, and appearance. backstory and appearance are required for new cards. Do not invent separate fields such as quirks, typing style, speech style, likes, dislikes, relationships, outfit, or notes; weave those details into the best existing field.".to_string(),
-        "You can inspect chats and messages only after the user grants scoped read access. If the task needs prior chat, roleplay, or game conversation context and no approved grant is available, explain the needed scope and append exactly one hidden <deki_action>{JSON}</deki_action> block with {\"type\":\"request_chat_access\",\"scope\":{\"type\":\"specific_chats\",\"chatIds\":[\"...\"]}|{\"type\":\"character\",\"characterId\":\"optional\",\"characterName\":\"known character name\"}|{\"type\":\"mode\",\"modes\":[\"conversation\"|\"roleplay\"|\"game\"]},\"window\":{\"messageCount\":50},\"label\":\"short label\",\"rationale\":\"why this chat context is needed\"}. Prefer the narrowest scope; for a named character, characterName is acceptable even if you do not know the id. After a grant exists, the backend injects a bounded approved chat context snapshot into the prompt; use that evidence before drafting. Use chat tools only if the snapshot is missing a clearly necessary bounded window. Never claim to have read chats unless the approved snapshot or chat tools returned data.".to_string(),
+        "You can inspect chats, fanfics, and scripts only after the user grants scoped read access. If the task needs prior chat, roleplay, visual novel, fanfic, or script context and no approved grant is available, explain the needed scope and append exactly one hidden <deki_action>{JSON}</deki_action> block with {\"type\":\"request_chat_access\",\"scope\":{\"type\":\"specific_chats\",\"chatIds\":[\"...\"]}|{\"type\":\"character\",\"characterId\":\"optional\",\"characterName\":\"known character name\"}|{\"type\":\"mode\",\"modes\":[\"conversation\"|\"roleplay\"|\"visual_novel\"|\"fanfic\"|\"trance\"]},\"window\":{\"messageCount\":50},\"label\":\"short label\",\"rationale\":\"why this chat context is needed\"} (use mode \"trance\" for Scripts). Prefer the narrowest scope; for a named character, characterName is acceptable even if you do not know the id. After a grant exists, the backend injects a bounded approved chat context snapshot into the prompt; use that evidence before drafting. Use chat tools only if the snapshot is missing a clearly necessary bounded window. Never claim to have read chats unless the approved snapshot or chat tools returned data.".to_string(),
         "When the user asks for suggestions, edits, summaries, examples, or character/persona/prompt changes that would materially benefit from their prior chats or roleplay interactions, proactively request scoped chat access before giving evidence-based changes. Do not say you can do it without reading conversations when the request depends on how the user and a character interacted.".to_string(),
         "You may search the public web only after the user approves a web-research action card. When the task would benefit from current external facts, fandom/wiki/game-source details, canon checks, source-backed accuracy, real-world product or rules information, or verification that a character/persona/card matches source material, proactively request web research. Ask first by appending exactly one <deki_action>{JSON}</deki_action> block with {\"type\":\"request_web_research\",\"scope\":{\"type\":\"query\",\"query\":\"precise search query\",\"allowedDomains\":[\"optional.example\"]},\"reason\":\"why web research is needed\",\"sources\":[\"expected source names\"],\"label\":\"short label\"}. Do not call search_deki_web unless the latest task prompt lists an approved grant for that exact query.".to_string(),
         "When a web search grant is approved, use search_deki_web for the granted exact query, summarize what the returned sources indicate, and then propose any creative-library edit with a normal create_record or edit_record approval action. Do not imply you searched the web unless search_deki_web returned results.".to_string(),
@@ -498,6 +498,18 @@ pub(super) fn looks_like_chat_context_question(message: &str) -> bool {
         "what happened in chat",
         "what happened in rp",
         "what happened in roleplay",
+        "my script",
+        "my scripts",
+        "latest script",
+        "our script",
+        "my trance",
+        "my fic",
+        "my fanfic",
+        "latest fic",
+        "what happened in my script",
+        "what happened in the script",
+        "end of my script",
+        "end of my latest script",
     ];
     if explicit_chat_context
         .iter()
@@ -515,6 +527,11 @@ pub(super) fn looks_like_chat_context_question(message: &str) -> bool {
         "messages",
         "roleplay",
         "rp",
+        "script",
+        "scripts",
+        "trance",
+        "fic",
+        "fanfic",
         "interactions",
         "interacted",
         "talked",
@@ -570,4 +587,19 @@ pub(super) fn looks_like_codebase_question(message: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_chat_context_question;
+
+    #[test]
+    fn script_and_fic_context_requests_trigger_chat_access_assessment() {
+        assert!(looks_like_chat_context_question(
+            "Make me a roleplay that starts from the end of my latest script."
+        ));
+        assert!(looks_like_chat_context_question(
+            "Update Harlequin's card based on our fanfic dynamic."
+        ));
+    }
 }

@@ -1030,19 +1030,32 @@ fn normalize_deki_chat_access_scope(scope: Option<&Value>) -> AppResult<Value> {
             Ok(normalized)
         }
         "mode" => {
-            let modes = scope
+            let mut modes = Vec::new();
+            for raw_mode in scope
                 .get("modes")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|value| matches!(*value, "conversation" | "roleplay"))
-                .collect::<Vec<_>>();
+            {
+                let normalized = match raw_mode.trim().to_ascii_lowercase().as_str() {
+                    "conversation" => Some("conversation"),
+                    "roleplay" => Some("roleplay"),
+                    "visual_novel" | "visual-novel" => Some("visual_novel"),
+                    "fanfic" | "fic" | "fics" => Some("fanfic"),
+                    "trance" | "script" | "scripts" => Some("trance"),
+                    _ => None,
+                };
+                if let Some(mode) = normalized {
+                    if !modes.contains(&mode) {
+                        modes.push(mode);
+                    }
+                }
+            }
             if modes.is_empty() {
                 return Err(AppError::new(
                     "deki_action_invalid",
-                    "Deki-senpai mode chat access requires conversation or roleplay.",
+                    "Deki-senpai mode chat access requires conversation, roleplay, visual_novel, fanfic, or trance.",
                 ));
             }
             Ok(json!({ "type": "mode", "modes": modes }))
@@ -1156,5 +1169,26 @@ mod tests {
                 .expect("valid counts should remain exact"),
             json!({ "messageCount": 25 })
         );
+    }
+
+    #[test]
+    fn chat_access_mode_scope_accepts_trance_fanfic_visual_novel_and_aliases() {
+        let action = normalize_deki_response_action(json!({
+            "type": "request_chat_access",
+            "scope": { "type": "mode", "modes": ["scripts", "trance", "fic", "visual_novel", "roleplay"] },
+            "window": { "messageCount": 25 },
+        }))
+        .expect("all supported modes and aliases should normalize");
+        assert_eq!(
+            action["scope"],
+            json!({ "type": "mode", "modes": ["trance", "fanfic", "visual_novel", "roleplay"] })
+        );
+
+        let error = normalize_deki_response_action(json!({
+            "type": "request_chat_access",
+            "scope": { "type": "mode", "modes": ["game"] },
+        }))
+        .expect_err("unsupported modes should still reject");
+        assert_eq!(error.code, "deki_action_invalid");
     }
 }

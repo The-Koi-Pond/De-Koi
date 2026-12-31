@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_DEKI_COMPACTION } from "../../../../engine/deki/deki-history";
 import { dekiApi } from "../../../../shared/api/deki-api";
 import { DekiSurface } from "./deki-surface";
+import { formatChatAccessScopeLabel } from "./deki-surface/deki-surface-helpers";
 import { runDekiEntry } from "../../../../engine/deki/deki-entry";
 
 vi.mock("../../../../engine/deki/deki-entry", async (importOriginal) => {
@@ -1383,5 +1384,11 @@ describe("DekiSurface hero state", () => {
     });
 
     expect(heroState()).toBe("loading");
+  });
+
+  it("formats script, fanfic, and visual novel chat access scope labels cleanly", () => {
+    expect(formatChatAccessScopeLabel({ type: "mode", modes: ["trance"] })).toBe("Scripts");
+    expect(formatChatAccessScopeLabel({ type: "mode", modes: ["fanfic", "trance"] })).toBe("Fanfic & Scripts chats");
+    expect(formatChatAccessScopeLabel({ type: "mode", modes: ["visual_novel"] })).toBe("Visual Novel chats");
   });
 });

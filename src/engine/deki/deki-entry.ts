@@ -24,7 +24,7 @@ export type DekiWorkspaceToolName =
 
 export const DEKI_CHAT_ACCESS_MAX_MESSAGE_COUNT = 200;
 
-export type DekiChatAccessMode = "conversation" | "roleplay";
+export type DekiChatAccessMode = "conversation" | "roleplay" | "visual_novel" | "fanfic" | "trance";
 
 export type DekiChatAccessScope =
   | { type: "specific_chats"; chatIds: string[] }
@@ -568,7 +568,30 @@ function normalizeChatAccessScope(value: unknown): DekiChatAccessScope | null {
       if (!Array.isArray(value.modes)) return null;
       const modes = Array.from(
         new Set(
-          value.modes.filter((mode): mode is DekiChatAccessMode => mode === "conversation" || mode === "roleplay"),
+          value.modes
+            .map((raw): DekiChatAccessMode | null => {
+              if (typeof raw !== "string") return null;
+              switch (raw.trim().toLowerCase()) {
+                case "conversation":
+                  return "conversation";
+                case "roleplay":
+                  return "roleplay";
+                case "visual_novel":
+                case "visual-novel":
+                  return "visual_novel";
+                case "fanfic":
+                case "fic":
+                case "fics":
+                  return "fanfic";
+                case "trance":
+                case "script":
+                case "scripts":
+                  return "trance";
+                default:
+                  return null;
+              }
+            })
+            .filter((mode): mode is DekiChatAccessMode => mode !== null),
         ),
       );
       return modes.length > 0 ? { type: "mode", modes } : null;

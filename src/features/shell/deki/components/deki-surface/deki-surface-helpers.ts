@@ -101,7 +101,18 @@ export function deriveChatAccessGrantsFromMessages(messages: readonly DekiMessag
 }
 
 function formatChatAccessModeLabel(mode: DekiChatAccessMode): string {
-  return mode === "roleplay" ? "Roleplay" : "Conversation";
+  switch (mode) {
+    case "roleplay":
+      return "Roleplay";
+    case "visual_novel":
+      return "Visual Novel";
+    case "fanfic":
+      return "Fanfic";
+    case "trance":
+      return "Scripts";
+    default:
+      return "Conversation";
+  }
 }
 
 export function formatChatAccessScopeLabel(scope: DekiChatAccessScope): string {
@@ -117,6 +128,9 @@ export function formatChatAccessScopeLabel(scope: DekiChatAccessScope): string {
     case "specific_chats":
       return scope.chatIds.length === 1 ? "1 selected chat" : `${scope.chatIds.length} selected chats`;
     case "mode":
+      if (scope.modes.length === 1 && scope.modes[0] === "trance") {
+        return "Scripts";
+      }
       return `${scope.modes.map(formatChatAccessModeLabel).join(" & ")} chats`;
   }
 }

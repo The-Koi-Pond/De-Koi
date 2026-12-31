@@ -90,7 +90,7 @@ pub(super) fn overview(
     require_chat_grant(&allowed)?;
     let requested_ids = normalized_set(args.chat_ids.unwrap_or_default());
     let requested_character_id = normalized_string(args.character_id.as_deref());
-    let requested_modes = normalized_set(args.modes.unwrap_or_default());
+    let requested_modes = normalized_mode_set(args.modes.unwrap_or_default());
     let character_names = character_names(state)?;
     let mut items = state
         .storage
@@ -164,14 +164,28 @@ pub(super) fn messages(
     args: ReadDekiChatMessagesArgs,
 ) -> AppResult<Value> {
     let chat_id = ensure_chat_allowed(state, grants, &args.chat_id)?;
+    let chat = state
+        .storage
+        .get("chats", &chat_id)?
+        .ok_or_else(|| AppError::not_found(format!("Chat '{chat_id}' was not found")))?;
     let grant_limit = window_limit_for_chat(state, grants, &chat_id)?;
     let requested_limit = args.limit.unwrap_or(grant_limit);
     let limit = requested_limit
         .min(grant_limit)
         .clamp(1, CHAT_MESSAGES_MAX_LIMIT);
-    let mut window = state
-        .storage
-        .list_messages_for_chat_page(&chat_id, grant_limit, None, 0)?;
+    let stored_window =
+        state
+            .storage
+            .list_messages_for_chat_page(&chat_id, grant_limit, None, 0)?;
+    let is_trance_projection = stored_window.is_empty() && chat_mode(&chat) == "trance";
+    let (mut window, total_trance_beats) = if is_trance_projection {
+        let mut beats = trance_script_entries(&chat);
+        let total = beats.len();
+        let keep_from = total.saturating_sub(grant_limit);
+        (beats.split_off(keep_from), total)
+    } else {
+        (stored_window, 0)
+    };
     if let Some(before) = args
         .before
         .as_deref()
@@ -197,8 +211,12 @@ pub(super) fn messages(
         let keep_from = window.len() - limit;
         window.drain(0..keep_from);
     }
-    let rows = window.into_iter().map(project_message).collect::<Vec<_>>();
-    Ok(json!({
+    let rows = if is_trance_projection {
+        window
+    } else {
+        window.into_iter().map(project_message).collect::<Vec<_>>()
+    };
+    let mut response = json!({
         "chatId": chat_id,
         "messages": rows,
         "pageCount": rows.len(),
@@ -206,7 +224,13 @@ pub(super) fn messages(
         "windowLimit": grant_limit,
         "hasMore": has_more,
         "before": args.before
-    }))
+    });
+    if is_trance_projection {
+        if let Some(summary) = trance_script_request_summary(&chat, total_trance_beats) {
+            response["scriptRequest"] = summary;
+        }
+    }
+    Ok(response)
 }
 
 pub(super) fn ensure_chat_allowed(
@@ -239,17 +263,18 @@ pub(super) fn prompt_context(
     }
 
     let character_names = character_names(state)?;
-    let mut chats = state
-        .storage
-        .list("chats")?
-        .into_iter()
-        .filter(|chat| {
-            string_field(chat, "id")
-                .as_deref()
-                .is_some_and(|id| allowed.contains(id))
-        })
-        .map(|chat| overview_item(state, &chat, &character_names))
-        .collect::<AppResult<Vec<_>>>()?;
+    let mut raw_by_id = HashMap::new();
+    let mut chats = Vec::new();
+    for raw_chat in state.storage.list("chats")? {
+        let Some(id) = string_field(&raw_chat, "id") else {
+            continue;
+        };
+        if !allowed.contains(&id) {
+            continue;
+        }
+        chats.push(overview_item(state, &raw_chat, &character_names)?);
+        raw_by_id.insert(id, raw_chat);
+    }
     chats.sort_by(|left, right| {
         sort_time(right)
             .cmp(&sort_time(left))
@@ -270,16 +295,34 @@ pub(super) fn prompt_context(
         let limit = grant_limit
             .min(CHAT_PROMPT_CONTEXT_MAX_MESSAGES_PER_CHAT)
             .clamp(1, CHAT_MESSAGES_MAX_LIMIT);
-        let messages = state
+        let stored = state
             .storage
-            .list_messages_for_chat_page(chat_id, limit, None, 0)?
-            .into_iter()
-            .map(project_message)
-            .collect::<Vec<_>>();
-        excerpts.push(json!({
+            .list_messages_for_chat_page(chat_id, limit, None, 0)?;
+        let trance_chat = raw_by_id
+            .get(chat_id)
+            .filter(|row| stored.is_empty() && chat_mode(row) == "trance");
+        let (messages, script_request) = if let Some(raw_chat) = trance_chat {
+            let mut beats = trance_script_entries(raw_chat);
+            let total_beats = beats.len();
+            let keep_from = total_beats.saturating_sub(limit);
+            (
+                beats.split_off(keep_from),
+                trance_script_request_summary(raw_chat, total_beats),
+            )
+        } else {
+            (
+                stored.into_iter().map(project_message).collect::<Vec<_>>(),
+                None,
+            )
+        };
+        let mut excerpt = json!({
             "chat": chat,
             "messages": messages,
-        }));
+        });
+        if let Some(summary) = script_request {
+            excerpt["scriptRequest"] = summary;
+        }
+        excerpts.push(excerpt);
     }
 
     let payload = json!({
@@ -346,7 +389,7 @@ fn allowed_chat_ids(
                 }
             }
             DekiChatAccessScope::Mode { modes } => {
-                let modes = normalized_set(modes.clone());
+                let modes = normalized_mode_set(modes.clone());
                 for chat in &chats {
                     if modes.contains(&chat_mode(chat)) {
                         if let Some(id) = string_field(chat, "id") {
@@ -423,7 +466,7 @@ fn grant_allows_chat(
             .is_some_and(|latest_id| latest_id == id))
         }
         DekiChatAccessScope::Mode { modes } => {
-            Ok(normalized_set(modes.clone()).contains(&chat_mode(chat)))
+            Ok(normalized_mode_set(modes.clone()).contains(&chat_mode(chat)))
         }
     }
 }
@@ -510,10 +553,24 @@ fn chat_matches_character_scope(
     let Some(character_name) = normalized_key(character_name) else {
         return false;
     };
-    [string_field(chat, "name"), string_field(chat, "title")]
-        .into_iter()
-        .flatten()
-        .any(|value| normalized_key(Some(&value)).is_some_and(|value| value == character_name))
+    let guide_name = (chat_mode(chat) == "trance")
+        .then(|| {
+            trance_state_object(chat).and_then(|trance| {
+                trance
+                    .get("guideName")
+                    .and_then(Value::as_str)
+                    .and_then(|value| normalized_string(Some(value)))
+            })
+        })
+        .flatten();
+    [
+        string_field(chat, "name"),
+        string_field(chat, "title"),
+        guide_name,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| normalized_key(Some(&value)).is_some_and(|value| value == character_name))
 }
 
 fn overview_item(
@@ -533,6 +590,12 @@ fn overview_item(
         })
         .take(8)
         .collect::<Vec<_>>();
+    let stored_count = state.storage.count_messages_for_chat(&id)?;
+    let message_count = if stored_count == 0 && chat_mode(chat) == "trance" {
+        trance_script_entries(chat).len()
+    } else {
+        stored_count
+    };
     Ok(json!({
         "id": id,
         "mode": chat_mode(chat),
@@ -541,8 +604,234 @@ fn overview_item(
         "participantHints": participants,
         "createdAt": string_field(chat, "createdAt"),
         "updatedAt": string_field(chat, "updatedAt"),
-        "messageCount": state.storage.count_messages_for_chat(&id)?,
+        "messageCount": message_count,
     }))
+}
+
+fn parse_json_object(value: Option<&Value>) -> Option<Map<String, Value>> {
+    match value? {
+        Value::Object(map) => Some(map.clone()),
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|parsed| parsed.as_object().cloned()),
+        _ => None,
+    }
+}
+
+fn trance_state_object(chat: &Value) -> Option<Map<String, Value>> {
+    let metadata = parse_json_object(chat.get("metadata"))?;
+    parse_json_object(metadata.get("trance"))
+}
+
+fn trance_raw_beats_or_lines(script: &Map<String, Value>) -> Vec<(String, Option<String>)> {
+    let mut entries = Vec::new();
+    if let Some(beats) = script.get("beats").and_then(Value::as_array) {
+        for beat in beats {
+            if let Some(text) = beat
+                .get("text")
+                .and_then(Value::as_str)
+                .and_then(|value| normalized_string(Some(value)))
+            {
+                let phase = beat
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .and_then(|value| normalized_string(Some(value)));
+                entries.push((text, phase));
+            }
+        }
+    }
+    if entries.is_empty() {
+        if let Some(lines) = script.get("lines").and_then(Value::as_array) {
+            for line in lines {
+                if let Some(text) = line
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .and_then(|value| normalized_string(Some(value)))
+                {
+                    let phase = line
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .and_then(|value| normalized_string(Some(value)));
+                    entries.push((text, phase));
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn trance_script_timestamp(chat: &Value, trance: &Map<String, Value>) -> String {
+    if let Some(updated_at) = string_field(chat, "updatedAt") {
+        return updated_at;
+    }
+    if let Some(chapters) = trance.get("chapters").and_then(Value::as_array) {
+        for chapter in chapters.iter().rev() {
+            if let Some(script) = parse_json_object(chapter.get("script")) {
+                if let Some(created_at) = script
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(|value| normalized_string(Some(value)))
+                {
+                    return created_at;
+                }
+            }
+        }
+    }
+    if let Some(script) = parse_json_object(trance.get("script")) {
+        if let Some(created_at) = script
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .and_then(|value| normalized_string(Some(value)))
+        {
+            return created_at;
+        }
+    }
+    string_field(chat, "createdAt").unwrap_or_default()
+}
+
+fn trance_script_entries(chat: &Value) -> Vec<Value> {
+    let Some(trance) = trance_state_object(chat) else {
+        return Vec::new();
+    };
+    let chat_id = string_field(chat, "id").unwrap_or_default();
+    let primary_character_id = chat
+        .get("characterIds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|id| normalized_string(Some(id)));
+    let timestamp = trance_script_timestamp(chat, &trance);
+    let mut rows = Vec::new();
+
+    let push_row = |rows: &mut Vec<Value>,
+                    text: String,
+                    phase: Option<String>,
+                    chapter_number: Option<u64>,
+                    chapter_title: Option<&str>| {
+        let mut item = Map::new();
+        item.insert(
+            "id".to_string(),
+            json!(format!("trance-beat-{:04}", rows.len() + 1)),
+        );
+        item.insert("chatId".to_string(), json!(chat_id));
+        item.insert("role".to_string(), json!("assistant"));
+        if let Some(character_id) = primary_character_id.as_ref() {
+            item.insert("characterId".to_string(), json!(character_id));
+        }
+        item.insert("content".to_string(), json!(text));
+        if let Some(phase) = phase {
+            item.insert("phase".to_string(), json!(phase));
+        }
+        if let Some(number) = chapter_number {
+            item.insert("chapterNumber".to_string(), json!(number));
+        }
+        if let Some(title) = chapter_title.filter(|value| !value.is_empty()) {
+            item.insert("chapterTitle".to_string(), json!(title));
+        }
+        if !timestamp.is_empty() {
+            item.insert("createdAt".to_string(), json!(timestamp));
+        }
+        rows.push(Value::Object(item));
+    };
+
+    if let Some(chapters) = trance.get("chapters").and_then(Value::as_array) {
+        let valid_chapters = chapters
+            .iter()
+            .filter_map(|chapter| parse_json_object(Some(chapter)))
+            .collect::<Vec<_>>();
+        if !valid_chapters.is_empty() {
+            let multi_chapter = valid_chapters.len() > 1;
+            for (index, chapter) in valid_chapters.iter().enumerate() {
+                let Some(script) = parse_json_object(chapter.get("script")) else {
+                    continue;
+                };
+                let number = chapter
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
+                    .unwrap_or((index + 1) as u64);
+                let title = chapter
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .and_then(|value| normalized_string(Some(value)));
+                for (text, phase) in trance_raw_beats_or_lines(&script) {
+                    push_row(
+                        &mut rows,
+                        text,
+                        phase,
+                        multi_chapter.then_some(number),
+                        multi_chapter.then_some(title.as_deref()).flatten(),
+                    );
+                }
+            }
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
+    }
+
+    if let Some(script) = parse_json_object(trance.get("script")) {
+        for (text, phase) in trance_raw_beats_or_lines(&script) {
+            push_row(&mut rows, text, phase, None, None);
+        }
+    }
+    rows
+}
+
+fn trance_script_request_summary(chat: &Value, total_beats: usize) -> Option<Value> {
+    let trance = trance_state_object(chat)?;
+    let request = parse_json_object(trance.get("request")).unwrap_or_default();
+    let chapter_count = trance
+        .get("chapters")
+        .and_then(Value::as_array)
+        .map(|chapters| {
+            chapters
+                .iter()
+                .filter(|chapter| parse_json_object(chapter.get("script")).is_some())
+                .count()
+        })
+        .filter(|count| *count > 0)
+        .unwrap_or(if total_beats > 0 { 1 } else { 0 });
+    let mut summary = Map::new();
+    for field in ["style", "type", "ending", "idea", "basis"] {
+        if let Some(value) = request
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(|raw| normalized_string(Some(raw)))
+        {
+            summary.insert(field.to_string(), json!(value));
+        }
+    }
+    if let Some(minutes) = request.get("minutes").and_then(Value::as_u64) {
+        summary.insert("minutes".to_string(), json!(minutes));
+    }
+    if let Some(pitch) = parse_json_object(request.get("pitch")) {
+        if let Some(title) = pitch
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(|raw| normalized_string(Some(raw)))
+        {
+            summary.insert("pitchTitle".to_string(), json!(title));
+        }
+        if let Some(pitch_summary) = pitch
+            .get("summary")
+            .and_then(Value::as_str)
+            .and_then(|raw| normalized_string(Some(raw)))
+        {
+            summary.insert("pitchSummary".to_string(), json!(pitch_summary));
+        }
+    }
+    if let Some(guide_name) = trance
+        .get("guideName")
+        .and_then(Value::as_str)
+        .and_then(|raw| normalized_string(Some(raw)))
+    {
+        summary.insert("guideName".to_string(), json!(guide_name));
+    }
+    summary.insert("chapterCount".to_string(), json!(chapter_count));
+    summary.insert("totalBeats".to_string(), json!(total_beats));
+    (!summary.is_empty()).then_some(Value::Object(summary))
 }
 
 fn project_message(message: Value) -> Value {
@@ -601,6 +890,19 @@ fn normalized_set(values: Vec<String>) -> HashSet<String> {
     values
         .iter()
         .filter_map(|value| normalized_string(Some(value)))
+        .collect()
+}
+
+fn normalized_mode_set(values: Vec<String>) -> HashSet<String> {
+    values
+        .iter()
+        .filter_map(|value| normalized_string(Some(value)))
+        .map(|value| match value.to_ascii_lowercase().as_str() {
+            "visual-novel" => "visual_novel".to_string(),
+            "fic" | "fics" => "fanfic".to_string(),
+            "script" | "scripts" => "trance".to_string(),
+            other => other.to_string(),
+        })
         .collect()
 }
 
@@ -953,5 +1255,233 @@ mod tests {
         )
         .expect_err("older matching chat should not be covered by latest-character grant");
         assert_eq!(error.code, "invalid_input");
+    }
+
+    #[test]
+    fn trance_mode_grants_project_beats_chapters_legacy_lines_and_respect_window_bounds() {
+        let state = test_state("trance-access");
+        seed_chats(&state);
+        state
+            .storage
+            .create(
+                "chats",
+                json!({
+                    "id": "script-beats",
+                    "name": "Rina - Script",
+                    "mode": "trance",
+                    "characterIds": ["char-rina"],
+                    "createdAt": "2026-06-03T10:00:00.000Z",
+                    "updatedAt": "2026-06-03T10:05:00.000Z",
+                    "metadata": {
+                        "trance": {
+                            "version": 1,
+                            "request": {
+                                "style": "scene",
+                                "type": "kinky",
+                                "ending": "wrap",
+                                "minutes": 20,
+                                "idea": "backstage mirror",
+                                "pitch": { "title": "Backstage", "summary": "Quiet tension." }
+                            },
+                            "script": {
+                                "beats": [
+                                    { "text": "Beat one outside window." },
+                                    { "text": "Beat two inside window." },
+                                    { "text": "Beat three inside window." },
+                                    { "text": "Beat four ending line." }
+                                ],
+                                "lines": [],
+                                "exits": { "gentle": [], "calm": [] },
+                                "connectionId": "secret-conn-id",
+                                "createdAt": "2026-06-03T10:05:00.000Z"
+                            },
+                            "runs": []
+                        }
+                    }
+                }),
+            )
+            .expect("seed beat script");
+        state
+            .storage
+            .create(
+                "chats",
+                json!({
+                    "id": "script-chapters",
+                    "name": "Multi-Part Script",
+                    "mode": "trance",
+                    "characterIds": ["char-rina"],
+                    "createdAt": "2026-06-02T10:00:00.000Z",
+                    "updatedAt": "2026-06-02T10:05:00.000Z",
+                    "metadata": {
+                        "trance": {
+                            "version": 1,
+                            "request": { "style": "scene", "type": "gentle", "ending": "wrap", "minutes": 10, "idea": "rain" },
+                            "script": { "beats": [{ "text": "Chapter 1 beat." }], "lines": [], "exits": { "gentle": [], "calm": [] }, "createdAt": "2026-06-02T10:01:00.000Z" },
+                            "chapters": [
+                                {
+                                    "id": "ch-1",
+                                    "number": 1,
+                                    "title": "Arrival",
+                                    "script": { "beats": [{ "text": "Chapter 1 beat." }], "lines": [], "exits": { "gentle": [], "calm": [] }, "createdAt": "2026-06-02T10:01:00.000Z" }
+                                },
+                                {
+                                    "id": "ch-2",
+                                    "number": 2,
+                                    "title": "After",
+                                    "script": { "beats": [{ "text": "Chapter 2 beat." }], "lines": [], "exits": { "gentle": [], "calm": [] }, "createdAt": "2026-06-02T10:05:00.000Z" }
+                                }
+                            ],
+                            "runs": []
+                        }
+                    }
+                }),
+            )
+            .expect("seed multi-chapter script");
+        state
+            .storage
+            .create(
+                "chats",
+                json!({
+                    "id": "script-legacy",
+                    "name": "Legacy Script",
+                    "mode": "trance",
+                    "characterIds": ["char-rina"],
+                    "createdAt": "2026-06-01T09:00:00.000Z",
+                    "updatedAt": "2026-06-01T09:05:00.000Z",
+                    "metadata": {
+                        "trance": {
+                            "version": 1,
+                            "request": { "style": "trance", "type": "gentle", "ending": "wake", "minutes": 10 },
+                            "script": {
+                                "lines": [
+                                    { "phase": "induction", "text": "Legacy line one." },
+                                    { "phase": "deepener", "text": "Legacy line two." }
+                                ],
+                                "exits": { "gentle": ["Up."], "calm": ["Safe."] },
+                                "createdAt": "2026-06-01T09:05:00.000Z"
+                            },
+                            "runs": []
+                        }
+                    }
+                }),
+            )
+            .expect("seed legacy script");
+
+        let grants = vec![DekiChatAccessGrant {
+            id: "grant-trance".to_string(),
+            action_message_id: "message-action".to_string(),
+            scope: DekiChatAccessScope::Mode {
+                modes: vec!["trance".to_string()],
+            },
+            window: DekiChatAccessWindow {
+                message_count: Some(3),
+            },
+            granted_at: "2026-06-03T11:00:00.000Z".to_string(),
+            expires_at: None,
+        }];
+
+        let listed = overview(
+            &state,
+            &grants,
+            ReadDekiChatsArgs {
+                chat_ids: None,
+                character_id: None,
+                modes: Some(vec!["scripts".to_string()]),
+                limit: None,
+                offset: None,
+            },
+        )
+        .expect("trance mode overview should list scripts");
+        assert_eq!(listed["matchingTotal"], json!(3));
+        assert_eq!(listed["items"][0]["id"], json!("script-beats"));
+        assert_eq!(listed["items"][0]["messageCount"], json!(4));
+        assert_eq!(listed["items"][1]["id"], json!("script-chapters"));
+        assert_eq!(listed["items"][1]["messageCount"], json!(2));
+        assert_eq!(listed["items"][2]["id"], json!("script-legacy"));
+        assert_eq!(listed["items"][2]["messageCount"], json!(2));
+        let overview_json = serde_json::to_string(&listed).expect("serialize overview");
+        assert!(!overview_json.contains("Beat four ending line."));
+        assert!(!overview_json.contains("secret-conn-id"));
+
+        let page = messages(
+            &state,
+            &grants,
+            ReadDekiChatMessagesArgs {
+                chat_id: "script-beats".to_string(),
+                limit: Some(2),
+                before: None,
+            },
+        )
+        .expect("trance beats should project");
+        assert_eq!(page["pageCount"], json!(2));
+        assert_eq!(page["hasMore"], json!(true));
+        assert_eq!(page["messages"][0]["id"], json!("trance-beat-0003"));
+        assert_eq!(
+            page["messages"][1]["content"],
+            json!("Beat four ending line.")
+        );
+        assert_eq!(page["scriptRequest"]["pitchTitle"], json!("Backstage"));
+        assert_eq!(page["scriptRequest"]["totalBeats"], json!(4));
+        assert!(page["scriptRequest"].get("connectionId").is_none());
+
+        let earlier = messages(
+            &state,
+            &grants,
+            ReadDekiChatMessagesArgs {
+                chat_id: "script-beats".to_string(),
+                limit: Some(2),
+                before: Some("2026-06-03T10:05:00.000Z|trance-beat-0003".to_string()),
+            },
+        )
+        .expect("trance cursor pagination should stay within grant window");
+        assert_eq!(earlier["pageCount"], json!(1));
+        assert_eq!(earlier["hasMore"], json!(false));
+        assert_eq!(earlier["messages"][0]["id"], json!("trance-beat-0002"));
+
+        let chapters_page = messages(
+            &state,
+            &grants,
+            ReadDekiChatMessagesArgs {
+                chat_id: "script-chapters".to_string(),
+                limit: None,
+                before: None,
+            },
+        )
+        .expect("multi-chapter script should project");
+        assert_eq!(chapters_page["scriptRequest"]["chapterCount"], json!(2));
+        assert_eq!(chapters_page["messages"][0]["chapterNumber"], json!(1));
+        assert_eq!(
+            chapters_page["messages"][0]["chapterTitle"],
+            json!("Arrival")
+        );
+        assert_eq!(chapters_page["messages"][1]["chapterNumber"], json!(2));
+        assert_eq!(
+            chapters_page["messages"][1]["content"],
+            json!("Chapter 2 beat.")
+        );
+
+        let legacy_page = messages(
+            &state,
+            &grants,
+            ReadDekiChatMessagesArgs {
+                chat_id: "script-legacy".to_string(),
+                limit: None,
+                before: None,
+            },
+        )
+        .expect("legacy line script should project");
+        assert_eq!(legacy_page["messages"][0]["phase"], json!("induction"));
+        assert_eq!(
+            legacy_page["messages"][1]["content"],
+            json!("Legacy line two.")
+        );
+
+        let context = prompt_context(&state, &grants).expect("trance prompt context should build");
+        assert!(context.contains("Beat four ending line."));
+        assert!(context.contains("Chapter 2 beat."));
+        assert!(context.contains("Legacy line two."));
+        assert!(!context.contains("Beat one outside window."));
+        assert!(!context.contains("hello rina"));
+        assert!(!context.contains("secret-conn-id"));
     }
 }
