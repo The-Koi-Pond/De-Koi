@@ -135,10 +135,28 @@ export interface TranceAfter {
   at: string;
 }
 
+/** One chapter/part of a multi-chapter Script. */
+export interface TranceChapter {
+  /** Stable identifier for the chapter (e.g. "ch-1", "ch-2"). */
+  id: string;
+  /** 1-based chapter number in reading order. */
+  number: number;
+  /** Optional chapter title (e.g. from the picked idea or user direction). */
+  title: string;
+  /** Optional user direction/notes for what happens in this chapter. */
+  notes: string;
+  /** Settings this chapter was written with. */
+  request: TranceRequest;
+  /** Written beats and exits for this chapter. */
+  script: TranceScript;
+}
+
 export interface TranceState {
   version: 1;
   request: TranceRequest;
   script: TranceScript | null;
+  /** Ordered chapters when a Script has multiple chapters (or rewritten chapters). Legacy single-chapter scripts omit this and use `script`. */
+  chapters?: TranceChapter[];
   /** Newest first. */
   runs: TranceAfter[];
   /** The guide's name from a shared session, shown when no character of this library is linked. */

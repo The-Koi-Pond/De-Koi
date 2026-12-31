@@ -2,16 +2,21 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { characterKeys } from "../../../catalog/characters/index";
 import { chatKeys, useChat } from "../../../catalog/chats/index";
-import type { TranceAfter, TranceState } from "../../../../engine/contracts/types/trance";
+import type { TranceAfter, TranceChapter, TranceState } from "../../../../engine/contracts/types/trance";
 import { baseTranceOnChat } from "../../../../engine/modes/trance/from-chat";
 import { readTranceState } from "../../../../engine/modes/trance/request";
-import { generateTranceScript } from "../../../../engine/modes/trance/script";
+import {
+  generateTranceChapter,
+  generateTranceScript,
+  type GenerateTranceChapterInput,
+} from "../../../../engine/modes/trance/script";
 import {
   suggestTrancePitches,
   type SuggestTranceInput,
   type TrancePitch,
 } from "../../../../engine/modes/trance/pitches";
 import {
+  deleteTranceChapter,
   recordTranceRun,
   saveTranceRequest,
   type SaveTranceRequestInput,
@@ -78,6 +83,40 @@ export function useTranceScript(chatId: string) {
   });
   const stop = useCallback(() => controller.current?.abort(), []);
   return { ...mutation, stop };
+}
+
+/** Writes a new chapter (or rewrites an existing chapter) in this Script. `stop` cancels; nothing is saved then. */
+export function useTranceChapterWrite(chatId: string) {
+  const invalidate = useInvalidateChat(chatId);
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), [chatId]);
+  const mutation = useMutation({
+    meta: { handlesOwnErrors: true },
+    mutationFn: (input: GenerateTranceChapterInput): Promise<{ state: TranceState; chapter: TranceChapter }> => {
+      controller.current?.abort();
+      const next = new AbortController();
+      controller.current = next;
+      const ui = useUIStore.getState();
+      const pace = ui.trancePace === "press" && ui.tranceVoice === "off" ? "press" : "auto";
+      return generateTranceChapter({ storage: storageApi, llm: llmApi }, chatId, input, {
+        signal: next.signal,
+        pace,
+      });
+    },
+    onSettled: invalidate,
+  });
+  const stop = useCallback(() => controller.current?.abort(), []);
+  return { ...mutation, stop };
+}
+
+/** Deletes a chapter from a multi-chapter Script and renumbers the remaining chapters. */
+export function useTranceChapterDelete(chatId: string) {
+  const invalidate = useInvalidateChat(chatId);
+  return useMutation({
+    meta: { handlesOwnErrors: true },
+    mutationFn: (chapterNumber: number): Promise<TranceState> => deleteTranceChapter(storageApi, chatId, chapterNumber),
+    onSettled: invalidate,
+  });
 }
 
 /** Saves how one run of the session went. */

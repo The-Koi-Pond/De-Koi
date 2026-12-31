@@ -21,6 +21,7 @@ import {
   normalizeTranceRequest,
   normalizeTranceScript,
   readTranceState,
+  tranceChapters,
   tranceEstimatedMinutes,
   tranceStage,
   tranceReadingPace,
@@ -31,9 +32,15 @@ import {
   withTranceRun,
   TRANCE_RUN_LIMIT,
 } from "./request";
-import { generateTranceScript, parseTranceReply, splitTranceLine, TranceScriptParseError } from "./script";
+import {
+  generateTranceChapter,
+  generateTranceScript,
+  parseTranceReply,
+  splitTranceLine,
+  TranceScriptParseError,
+} from "./script";
 import { parseTrancePitchReply, suggestTrancePitches, TrancePitchParseError } from "./pitches";
-import { recordTranceRun, saveTranceRequest, tranceButtonLabel } from "./session";
+import { deleteTranceChapter, recordTranceRun, saveTranceRequest, tranceButtonLabel } from "./session";
 import { buildTranceShare, openSharedTrance, parseTranceShare, tranceShareFilename } from "./share";
 import { tranceSessionLines } from "../../shared/text/chat-transcript";
 
@@ -1248,5 +1255,100 @@ describe("multi-character and optional persona scripts", () => {
     expect(capturedSystem).toContain("Never call them 'the listener' or 'the user' aloud in dialogue.");
     expect(capturedUser).toContain("## The characters");
     expect(capturedUser).toContain("Write the complete script now featuring The Freak Circus - All Five.");
+  });
+
+  it("appends, rewrites, and deletes Script chapters with continuity, transcript export, and share round-trip", async () => {
+    const ch1State: TranceState = {
+      ...createTranceState({
+        ...defaultTranceRequest(),
+        style: "scene",
+        type: "kinky",
+        minutes: 5,
+        ending: "wrap",
+        pitch: { title: "Backstage", summary: "Late night", sample: ["Stay right there."] },
+      }),
+      script: {
+        beats: [{ text: "Pierrot: Stay right there." }, { text: "Harlequin: The curtain's down." }],
+        lines: [],
+        exits: { gentle: [], calm: [] },
+        connectionId: "conn",
+        createdAt: "2026-12-27T00:00:00Z",
+      },
+    };
+    expect(tranceChapters(ch1State)).toHaveLength(1);
+    expect(tranceChapters(ch1State)[0]!.title).toBe("Backstage");
+
+    const { storage, chats } = multiStorage(ch1State);
+    const prompts: string[] = [];
+    const llm: LlmGateway = {
+      complete: vi.fn(async (call) => {
+        prompts.push(String(call.messages[1]?.content ?? ""));
+        return beatBlocks("Morning light fills the dressing room", 12);
+      }),
+      completeRich: vi.fn(),
+      embed: vi.fn(),
+      listModels: vi.fn(),
+      stream: vi.fn(),
+    };
+
+    // Append Chapter 2 with direction and a style/length tweak.
+    const appended = await generateTranceChapter(
+      { storage, llm },
+      "s1",
+      {
+        title: "Morning After",
+        notes: "Pick up the next morning with coffee.",
+        request: { style: "unwind", minutes: 5, ending: "wrap" },
+      },
+      { now: () => new Date("2026-12-27T02:00:00Z") },
+    );
+
+    expect(appended.chapter.number).toBe(2);
+    expect(appended.chapter.title).toBe("Morning After");
+    expect(appended.chapter.request.style).toBe("unwind");
+    expect(appended.chapter.request.pitch).toBeNull();
+    expect(tranceChapters(appended.state)).toHaveLength(2);
+    expect(prompts[0]).toContain("## Earlier chapters in this script");
+    expect(prompts[0]).toContain("### Chapter 1: Backstage");
+    expect(prompts[0]).toContain("Pierrot: Stay right there.");
+    expect(prompts[0]).toContain("## Direction for Chapter 2");
+    expect(prompts[0]).toContain("Pick up the next morning with coffee.");
+    expect(prompts[0]).not.toContain("## The opening they picked");
+
+    // Multi-chapter transcript emits every chapter in order.
+    const transcript = tranceSessionLines(chats.get("s1")!.metadata, { guide: "Pierrot & Harlequin", listener: "You" });
+    const joined = transcript.map((line) => line.content).join("\n");
+    expect(joined).toContain("Chapter 1: Backstage");
+    expect(joined).toContain("Pierrot: Stay right there.");
+    expect(joined).toContain("Chapter 2: Morning After");
+    expect(joined).toContain("Morning light fills the dressing room 1.");
+
+    // Multi-chapter share round-trips all chapters while stripping personal moods/notes/basis.
+    const share = buildTranceShare(appended.state, "Pierrot & Harlequin", new Date("2026-12-27T03:00:00Z"), [
+      "Pierrot",
+      "Harlequin",
+    ]);
+    expect(share.chapters).toHaveLength(2);
+    const parsedShare = parseTranceShare(JSON.parse(JSON.stringify(share)));
+    expect(parsedShare.chapters).toHaveLength(2);
+    expect(parsedShare.chapters![1]!.title).toBe("Morning After");
+
+    // Rewriting Chapter 2 only replaces Chapter 2 and keeps Chapter 1 intact.
+    const rewritten = await generateTranceChapter(
+      { storage, llm },
+      "s1",
+      { rewriteChapterNumber: 2, notes: "Make it rain outside instead." },
+      { now: () => new Date("2026-12-27T04:00:00Z") },
+    );
+    expect(tranceChapters(rewritten.state)).toHaveLength(2);
+    expect(rewritten.chapter.notes).toBe("Make it rain outside instead.");
+    expect(prompts[1]).toContain("Make it rain outside instead.");
+
+    // Deleting Chapter 1 renumbers the remaining chapter cleanly and refuses deleting the last remaining chapter.
+    const afterDelete = await deleteTranceChapter(storage, "s1", 1);
+    expect(tranceChapters(afterDelete)).toHaveLength(1);
+    expect(tranceChapters(afterDelete)[0]!.number).toBe(1);
+    expect(tranceChapters(afterDelete)[0]!.title).toBe("Morning After");
+    await expect(deleteTranceChapter(storage, "s1", 1)).rejects.toThrow("only chapter");
   });
 });
