@@ -37,13 +37,17 @@ export function FanficField({
   label,
   htmlFor,
   hint,
+  count,
   children,
 }: {
   label: string;
   htmlFor?: string;
   hint?: ReactNode;
+  /** Shows how long the text is against the most the field takes. */
+  count?: { length: number; limit: number };
   children: ReactNode;
 }) {
+  const over = count ? count.length - count.limit : 0;
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <label htmlFor={htmlFor} className="text-[0.8125rem] font-semibold text-[var(--foreground)]">
@@ -51,6 +55,17 @@ export function FanficField({
       </label>
       {children}
       {hint && <p className="text-xs leading-snug text-[var(--muted-foreground)]">{hint}</p>}
+      {count && (
+        <p
+          className={cn(
+            "text-xs leading-snug tabular-nums",
+            over > 0 ? "font-semibold text-red-300" : "text-[var(--muted-foreground)]",
+          )}
+        >
+          {count.length.toLocaleString()} / {count.limit.toLocaleString()} characters
+          {over > 0 && `, ${over.toLocaleString()} too many`}
+        </p>
+      )}
     </div>
   );
 }

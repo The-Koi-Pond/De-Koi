@@ -4,6 +4,7 @@
 import type { LlmGateway, LlmMessage } from "../../capabilities/llm";
 import { extractLeadingThinkingBlocks } from "../../generation-core/llm/inline-thinking";
 import { isRecord, readString, type JsonRecord } from "../../generation/runtime-records";
+import { isEmptyAnswerError } from "../../shared/empty-answer-error";
 import { parseGameJsonish } from "../../shared/parsing-jsonish";
 import { untilAborted } from "../../shared/until-aborted";
 
@@ -86,6 +87,50 @@ export function fanficMessageChars(messages: readonly LlmMessage[]): number {
   return messages.reduce((sum, message) => sum + (typeof message.content === "string" ? message.content.length : 0), 0);
 }
 
+/** Reply room for the second try after a model spent all of the first one thinking. */
+const FANFIC_RETRY_MAX_TOKENS = 24_000;
+
+/**
+ * One helper call's raw reply. A thinking model can use up the whole reply before it answers; it then gets one more try
+ * with more room and less thinking. The larger room isn't asked for up front because some models reject it.
+ */
+export async function completeFanficText(
+  llm: LlmGateway,
+  request: { connectionId: string; messages: LlmMessage[]; maxTokens: number; temperature: number },
+  signal?: AbortSignal,
+): Promise<string> {
+  const call = (parameters: Record<string, unknown>) => {
+    signal?.throwIfAborted();
+    return untilAborted(
+      llm.complete(
+        {
+          connectionId: request.connectionId,
+          messages: request.messages,
+          parameters: { ...parameters, temperature: request.temperature },
+        },
+        signal,
+      ),
+      signal,
+    );
+  };
+  let emptyAnswer: unknown;
+  try {
+    const raw = await call({ maxTokens: request.maxTokens });
+    if (cleanFanficReply(raw).trim()) return raw;
+  } catch (error) {
+    if (signal?.aborted || !isEmptyAnswerError(error)) throw error;
+    emptyAnswer = error;
+  }
+  // Less than the usual ceiling means the reply was sized to a small window, which has no more room to give.
+  const maxTokens = request.maxTokens < FANFIC_HELPER_MAX_TOKENS ? request.maxTokens : FANFIC_RETRY_MAX_TOKENS;
+  try {
+    return await call({ maxTokens, reasoningEffort: "low" });
+  } catch (error) {
+    // The first error names the settings to change; a refused larger request would only hide that.
+    throw signal?.aborted ? error : (emptyAnswer ?? error);
+  }
+}
+
 /**
  * One model call at temperature 0, parsed by `parse`. A reply that breaks the format (FanficReplyParseError) gets one
  * retry: models occasionally drift from a reply format, and the whole job shouldn't fail on that.
@@ -97,18 +142,7 @@ export async function completeFanficJson<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
-    signal?.throwIfAborted();
-    const raw = await untilAborted(
-      llm.complete(
-        {
-          connectionId: request.connectionId,
-          messages: request.messages,
-          parameters: { maxTokens: request.maxTokens, temperature: 0 },
-        },
-        signal,
-      ),
-      signal,
-    );
+    const raw = await completeFanficText(llm, { ...request, temperature: 0 }, signal);
     try {
       return parse(raw);
     } catch (error) {

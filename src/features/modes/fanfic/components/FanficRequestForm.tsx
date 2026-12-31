@@ -27,6 +27,7 @@ import {
   FANFIC_RATING_LABELS,
   FANFIC_SETTING_LABELS,
   FANFIC_TENSE_LABELS,
+  FANFIC_TEXT_LIMITS,
   FANFIC_WARNING_LABELS,
   fanficRatingAllowsSexualContent,
   fanficRequestProblems,
@@ -343,6 +344,7 @@ export function FanficRequestForm({
           label="Prompt"
           htmlFor="fanfic-prompt"
           hint="What should happen? Scenes you want, the vibe, how it ends."
+          count={{ length: normalized.prompt.length, limit: FANFIC_TEXT_LIMITS.prompt }}
         >
           <textarea
             id="fanfic-prompt"
@@ -605,7 +607,11 @@ export function FanficRequestForm({
           </FanficField>
         </div>
         {request.setting !== "canon" && (
-          <FanficField label="What's different from canon" htmlFor="fanfic-setting-notes">
+          <FanficField
+            label="What's different from canon"
+            htmlFor="fanfic-setting-notes"
+            count={{ length: normalized.settingNotes.length, limit: FANFIC_TEXT_LIMITS.settingNotes }}
+          >
             <textarea
               id="fanfic-setting-notes"
               className={cn(fanficInputClass, "min-h-16 resize-y")}
@@ -619,6 +625,7 @@ export function FanficRequestForm({
           label="Style (optional)"
           htmlFor="fanfic-style"
           hint="Describe the voice you like, or paste a short sample to match."
+          count={{ length: normalized.styleNotes.length, limit: FANFIC_TEXT_LIMITS.styleNotes }}
         >
           <textarea
             id="fanfic-style"

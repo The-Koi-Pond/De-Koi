@@ -4,7 +4,8 @@
 import type { LlmMessage } from "../../../capabilities/llm";
 import type { StorageGateway } from "../../../capabilities/storage";
 import { resolveGenerationConnection } from "../../../generation/context";
-import { isRecord, readString, type JsonRecord } from "../../../generation/runtime-records";
+import { readString, type JsonRecord } from "../../../generation/runtime-records";
+import { isEmptyAnswerError } from "../../../shared/empty-answer-error";
 import { userFacingError } from "../../../shared/user-facing-error";
 import type { SceneCallKind, SceneCapabilities } from "./scene-types";
 
@@ -37,8 +38,6 @@ const RESOLVER_MISSING_CONNECTION: Record<string, string> = {
   "Connection was not found": MISSING_CONNECTION_MESSAGE,
   "No connections are marked for the random pool": EMPTY_RANDOM_POOL_MESSAGE,
 };
-
-const EMPTY_ANSWER_TEXT = /did not contain assistant text|empty assistant|no final assistant text/i;
 
 /**
  * Which connection a run of scene calls uses: the chat's own, or the override. It resolves once, on first use, so a
@@ -94,27 +93,6 @@ function callParameters(kind: SceneCallKind, maxTokens: number): Record<string, 
         }
       : {}),
   };
-}
-
-function errorTexts(error: unknown, depth = 0): string[] {
-  if (depth > 3 || error === null || error === undefined) return [];
-  if (typeof error === "string") return [error];
-  if (!isRecord(error) && !(error instanceof Error)) return [];
-  const record = error as Error & { cause?: unknown; details?: unknown };
-  const texts = [readString(record.message)];
-  if (record.details !== undefined) {
-    try {
-      texts.push(typeof record.details === "string" ? record.details : JSON.stringify(record.details));
-    } catch {
-      // Details that can't be written out can't say the answer was empty either.
-    }
-  }
-  return [...texts, ...errorTexts(record.cause, depth + 1)];
-}
-
-/** The provider answered without any assistant text (some spend the whole budget on hidden reasoning). */
-function isEmptyAnswerError(error: unknown): boolean {
-  return errorTexts(error).some((text) => EMPTY_ANSWER_TEXT.test(text));
 }
 
 /**

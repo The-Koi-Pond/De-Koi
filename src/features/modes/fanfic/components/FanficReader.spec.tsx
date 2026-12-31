@@ -337,7 +337,7 @@ describe("FanficReader", () => {
 
       const note = container.querySelector("[data-fanfic-polish-note]")!;
       expect(note.textContent).toBe(
-        "Polished automatically: cleaned up the prose; fixed 2 continuity slips; 1 slip it couldn't fix (Check continuity shows it); couldn't check the voices (The judge timed out.). The chapter as first written is one version back.",
+        "Polish didn't finish: cleaned up the prose; fixed 2 continuity slips; 1 slip it couldn't fix (Check continuity shows it); couldn't check the voices (The judge timed out.). The chapter as first written is one version back.",
       );
       expect(note.getAttribute("role")).toBe("alert");
     });

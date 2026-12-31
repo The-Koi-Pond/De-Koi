@@ -32,6 +32,7 @@ import {
 import {
   createFanficState,
   defaultFanficRequest,
+  FANFIC_TEXT_LIMITS,
   fanficRequestProblems,
   fanficStage,
   normalizeFanficRequest,
@@ -87,6 +88,17 @@ describe("fanfic request", () => {
     );
     expect(fanficRequestProblems({ ...base, rating: "explicit", adultsConfirmed: true })).toEqual([]);
     expect(fanficRequestProblems({ ...base, rating: "teen" })).toEqual([]);
+  });
+
+  it("keeps a long prompt whole, and blocks one over the limit instead of cutting it", () => {
+    const base = { ...defaultFanficRequest(), fandom: "Hades" };
+    const long = normalizeFanficRequest({ ...base, prompt: "a".repeat(12_000) });
+    expect(long.prompt).toHaveLength(12_000);
+    expect(fanficRequestProblems(long)).toEqual([]);
+
+    const tooLong = normalizeFanficRequest({ ...base, prompt: "a".repeat(FANFIC_TEXT_LIMITS.prompt + 1) });
+    expect(tooLong.prompt).toHaveLength(FANFIC_TEXT_LIMITS.prompt + 1);
+    expect(fanficRequestProblems(tooLong)).toEqual([expect.stringContaining("Shorten the prompt")]);
   });
 
   it("walks request -> outline -> review -> writing", () => {
@@ -251,6 +263,11 @@ describe("fanfic prompts", () => {
     expect(fanficInvolvesPersona(writingState().request, { explicitPersonaId: "persona-1" })).toBe(true);
   });
 
+  it("gives the writer a long card description whole", () => {
+    const description = "x".repeat(7000);
+    expect(renderFanficCastCards([{ name: "Crowley", description }])).toContain(description);
+  });
+
   it("numbers chapters from assistant messages only", () => {
     expect(
       fanficChapterLayout([
@@ -298,6 +315,13 @@ describe("fanfic outline prompt", () => {
     expect(system!.content).toContain(FANFIC_OUTLINE_PLOT_RULES);
     expect(user!.content).toContain('{"predictable": string, "title": string');
     expect(user!.content).toContain("exactly 4 chapters");
+  });
+
+  it("asks for the requester's own plot in order when the request lays one out", () => {
+    const [system, user] = buildFanficOutlineMessages({ request: writingState().request, castCards: "" });
+    expect(system!.content).toContain("When the request lays out its own plot");
+    expect(system!.content).toContain("When the request leaves the plot open");
+    expect(user!.content).toContain("in the chapters in that order");
   });
 });
 
