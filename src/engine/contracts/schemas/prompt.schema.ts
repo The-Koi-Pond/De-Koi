@@ -122,30 +122,28 @@ export const updatePromptPresetSchema = patchSchema(createPromptPresetBaseSchema
     return resolvedDefault === undefined ? rest : { ...rest, isDefault: resolvedDefault };
   });
 
-const markerConfigSchema = z
-  .object({
-    type: z.enum([
-      "character",
-      "lorebook",
-      "persona",
-      "chat_history",
-      "chat_summary",
-      "world_info_before",
-      "world_info_after",
-      "dialogue_examples",
-      "agent_data",
-    ]),
-    characterFields: z.array(z.string()).optional(),
-    lorebookFormat: z.enum(["full", "worldbook_only", "character_only"]).optional(),
-    chatHistoryOptions: z
-      .object({
-        maxMessages: z.number().int().min(1).optional(),
-        includeSystemMessages: z.boolean().optional(),
-      })
-      .optional(),
-    agentType: z.string().nullable().optional(),
-  })
-  .passthrough();
+const markerConfigSchema = z.object({
+  type: z.enum([
+    "character",
+    "lorebook",
+    "persona",
+    "chat_history",
+    "chat_summary",
+    "world_info_before",
+    "world_info_after",
+    "dialogue_examples",
+    "agent_data",
+  ]),
+  characterFields: z.array(z.string()).optional(),
+  lorebookFormat: z.enum(["full", "worldbook_only", "character_only"]).optional(),
+  chatHistoryOptions: z
+    .object({
+      maxMessages: z.number().int().min(1).optional(),
+      includeSystemMessages: z.boolean().optional(),
+    })
+    .optional(),
+  agentType: z.string().nullable().optional(),
+});
 
 export const createPromptSectionSchema = z.object({
   presetId: z.string().min(1),
