@@ -205,11 +205,60 @@ describe("making a fic from a chat", () => {
     expect(prompt).toMatch(/the first \d+ messages are left out/);
   });
 
-  it("refuses a fic, and a chat with nothing in it yet", async () => {
-    const fic = setup({ mode: "fanfic" });
+  it("spins a fic off into a sequel fic from its canon chapters, unlinked", async () => {
+    const ficSetup = setup({
+      mode: "fanfic",
+      metadata: {
+        activeLorebookIds: ["city-lore"],
+        fanfic: {
+          version: 1,
+          request: { ...defaultFanficRequest(), fandom: "Skyfall", characters: ["Vex", "Rook"], rating: "mature" },
+          outline: {
+            title: "The Sky Heist",
+            summary: "Rook steals the map.",
+            chapters: [{ number: 1, title: "The Fall", summary: "The city falls into the clouds." }],
+          },
+        },
+      },
+      messages: [
+        { id: "1", chatId: "rp", role: "user", content: "Write chapter 1", createdAt: "2026-01-01T00:00:01Z" },
+        {
+          id: "2",
+          chatId: "rp",
+          role: "assistant",
+          content: "The city fell into the clouds.",
+          createdAt: "2026-01-01T00:00:02Z",
+        },
+      ],
+    });
+    const { llm, requests } = llmReplying(JSON.stringify(draft));
+    const sequel = await startFanficFromChat({ storage: ficSetup.storage, llm }, { chatId: "rp" });
+
+    const [system, user] = requests[0]!.messages;
+    expect(system!.content).toContain("sequel or spin-off fanfic");
+    expect(user!.content).toContain("Fandom: Skyfall");
+    expect(user!.content).toContain("The city fell into the clouds.");
+    expect(user!.content).not.toContain("Write chapter 1");
+    expect(sequel).toMatchObject({ name: "The Sky Heist (sequel)", mode: "fanfic", characterIds: ["vex"] });
+    expect(readFanficSource(sequel.metadata)).toMatchObject({ chatId: "rp", mode: "fanfic", name: "The Sky Heist" });
+    expect(readFanficLinkedChatIds(ficSetup.chats.get(String(sequel.id))!.metadata)).toEqual([]);
+
+    const emptyFic = setup({ mode: "fanfic", messages: [] });
+    await expect(startFanficFromChat({ storage: emptyFic.storage, llm }, { chatId: "rp" })).rejects.toThrow(
+      "This fic has no chapters yet",
+    );
+  });
+
+  it("refuses unknown modes, comment threads, and a chat with nothing in it yet", async () => {
+    const unknown = setup({ mode: "other" });
     await expect(
-      startFanficFromChat({ storage: fic.storage, llm: llmReplying("{}").llm }, { chatId: "rp" }),
-    ).rejects.toThrow("Only chats, roleplays and scripts can be turned into a fic.");
+      startFanficFromChat({ storage: unknown.storage, llm: llmReplying("{}").llm }, { chatId: "rp" }),
+    ).rejects.toThrow("Only chats, roleplays, scripts and fics can be turned into a fic.");
+    const comment = setup({ mode: "fanfic" });
+    comment.chats.get("rp")!.ownerChatId = "parent-fic";
+    await expect(
+      startFanficFromChat({ storage: comment.storage, llm: llmReplying("{}").llm }, { chatId: "rp" }),
+    ).rejects.toThrow("Only chats, roleplays, scripts and fics can be turned into a fic.");
     const empty = setup({ messages: [] });
     await expect(
       startFanficFromChat({ storage: empty.storage, llm: llmReplying("{}").llm }, { chatId: "rp" }),

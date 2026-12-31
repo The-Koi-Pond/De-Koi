@@ -99,7 +99,9 @@ function sourceRules(source: TranceSourceContext, exact: boolean, personaName: s
     `The listener wants a script that grows out of the ${kind} below. Build ${exact ? "it" : "every suggestion"} from it: its places and images, the bond between the character and the listener, the names and phrases the character uses for them, the feeling it had.${exact ? "" : " Each suggestion picks a different thread."}`,
     kind === "fic"
       ? "- Speak to the listener as a reader who has been through this story with the character."
-      : `- The listener is ${source.listener} there; speak to them the way the character did by the end.`,
+      : kind === "script"
+        ? "- Treat the source script as a session that already happened: build follow-up or companion scripts that carry its dynamic forward to somewhere fresh, rather than repeating its opening or beats."
+        : `- The listener is ${source.listener} there; speak to them the way the character did by the end.`,
     personaName
       ? `- Honor ${personaName}'s persona details, name, and pronouns naturally; pet names the character gave them are welcome too. Never call them "the listener" or "the user" aloud in spoken lines.`
       : `- A pet name the character gave them is welcome; never use their character's name (the script is for the person reading it), never guess their gender, and never call them "the listener" or "the user" aloud in spoken lines.`,

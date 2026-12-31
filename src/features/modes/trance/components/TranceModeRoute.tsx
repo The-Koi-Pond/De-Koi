@@ -6,6 +6,7 @@ import type { TranceAfter, TranceFinish, TranceState } from "../../../../engine/
 import { scriptHasExits } from "../../../../engine/modes/trance/beats";
 import { readTranceDraftPitches } from "../../../../engine/modes/trance/from-chat";
 import { readTranceSource } from "../../../../engine/modes/trance/source";
+import { readSourceUncardedNames } from "../../../../engine/shared/source-cast";
 import {
   TRANCE_ENDING_LABELS,
   defaultTranceRequest,
@@ -395,8 +396,8 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
               <SlidersHorizontal size="0.875rem" aria-hidden="true" />
               Change settings
             </button>
-            {/* Talk it over with the guide, or turn the session into a fic. */}
-            {stage === "ready" && characterIds.length > 0 && (
+            {/* Turn this script into a fic, roleplay, chat or follow-up script. */}
+            {stage === "ready" && (
               <MakeFromThisButton onClick={() => setMakeFromOpen(true)} className="py-1.5 text-sm" />
             )}
           </div>
@@ -404,7 +405,15 @@ export function TranceModeRoute({ activeChatId }: TranceModeRouteProps) {
         <MakeFromThisDialog
           open={makeFromOpen}
           onClose={() => setMakeFromOpen(false)}
-          source={{ id: activeChatId, mode: "trance", characterIds }}
+          source={{
+            id: activeChatId,
+            mode: "trance",
+            characterIds,
+            castNames:
+              characterIds.length === 0
+                ? readSourceUncardedNames(chat as unknown as Record<string, unknown>)
+                : undefined,
+          }}
         />
         {stage === "ready" && writeError && (
           <p role="alert" className="text-sm text-[var(--foreground)]">

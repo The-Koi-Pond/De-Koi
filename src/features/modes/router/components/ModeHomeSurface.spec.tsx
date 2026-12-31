@@ -154,6 +154,23 @@ describe("ModeHomeSurface launch splash", () => {
     expect(words.every((word) => !word.includes(" "))).toBe(true);
   });
 
+  it("includes the original splash sayings and breaks multiline splashes on newlines", async () => {
+    expect(HOME_SPLASH_TEXTS).toContain("8008135");
+    expect(HOME_SPLASH_TEXTS).toContain("Where's my pizza?");
+    expect(HOME_SPLASH_TEXTS).toContain("Sponsored by Donkey Kong");
+
+    const multilineSplash = "No rules just\n(CODE BREAKING SOUNDS)";
+    vi.spyOn(Math, "random").mockReturnValue(HOME_SPLASH_TEXTS.indexOf(multilineSplash) / HOME_SPLASH_TEXTS.length);
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(<ModeHomeSurface />);
+    });
+
+    expect(container!.querySelectorAll(".koi-home-splash-text br")).toHaveLength(1);
+    const words = [...container!.querySelectorAll(".koi-home-splash-word")].map((word) => word.textContent ?? "");
+    expect(words).toEqual(["No", "rules", "just", "(CODE", "BREAKING", "SOUNDS)"]);
+  });
+
   it("keeps the plain logo outside the Pond theme", async () => {
     await act(async () => {
       root = createRoot(container!);

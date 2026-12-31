@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { LlmGateway, LlmRequest } from "../capabilities/llm";
 import type { StorageEntity, StorageGateway } from "../capabilities/storage";
-import { canLinkCarriedChat, carryChatOn, carryOnTarget } from "./carry-on";
+import { canLinkCarriedChat, carryChatOn, carryOnTarget, carryOnTargets } from "./carry-on";
 import { normalizeChatSummaryMetadata } from "./text/chat-summary-entries";
 import { fitTranscript, tranceSessionLines } from "./text/chat-transcript";
 
@@ -31,7 +31,12 @@ const setupReply = (opening: string) =>
   JSON.stringify({ storySoFar: "Rook washed up at the lighthouse and Vex took them in.", opening });
 
 function setup(
-  options: { mode?: string; messages?: Record<string, unknown>[]; metadata?: Record<string, unknown> } = {},
+  options: {
+    mode?: string;
+    characterIds?: string[];
+    messages?: Record<string, unknown>[];
+    metadata?: Record<string, unknown>;
+  } = {},
 ) {
   const chats = new Map<string, Record<string, unknown>>([
     [
@@ -40,7 +45,7 @@ function setup(
         id: "src",
         name: "Gull Rock",
         mode: options.mode ?? "roleplay",
-        characterIds: ["vex", "pip"],
+        characterIds: options.characterIds ?? ["vex", "pip"],
         personaId: "me",
         connectionId: "src-conn",
         metadata: options.metadata ?? { summary: "Earlier, Rook stole a map.", activeLorebookIds: ["coast"] },
@@ -59,6 +64,8 @@ function setup(
     { id: "2", chatId: "src", role: "user", content: "Don't call me that.", createdAt: "2" },
   ];
   const created: Record<string, unknown>[] = [];
+  const createdCards: Record<string, unknown>[] = [];
+  const deleted: Array<{ entity: StorageEntity; id: string }> = [];
   const sent: Record<string, unknown>[] = [];
   const cards: Record<string, string> = { vex: "Vex", pip: "Pip" };
   const storage = {
@@ -75,17 +82,25 @@ function setup(
     async listChatMessages<T = unknown>(chatId: string): Promise<T[]> {
       return messages.filter((message) => message.chatId === chatId) as T[];
     },
-    async create<T = unknown>(_entity: StorageEntity, value: Record<string, unknown>): Promise<T> {
+    async create<T = unknown>(entity: StorageEntity, value: Record<string, unknown>): Promise<T> {
+      if (entity === "characters") {
+        const row = { id: `card-${createdCards.length + 1}`, ...value };
+        createdCards.push(row);
+        return row as T;
+      }
       const row = { id: `new-${created.length + 1}`, ...value };
       created.push(row);
       return row as T;
+    },
+    async delete(entity: StorageEntity, id: string) {
+      deleted.push({ entity, id });
     },
     async createChatMessage(_chatId: string, value: Record<string, unknown>) {
       sent.push(value);
       return value;
     },
   } as unknown as StorageGateway;
-  return { storage, created, sent };
+  return { storage, created, createdCards, deleted, sent };
 }
 
 function llmReplying(...replies: string[]) {
@@ -226,12 +241,50 @@ describe("carrying a chat on in the other mode", () => {
     );
   });
 
+  it("carries a script on as a roleplay with all of its characters", async () => {
+    const { storage, created, sent } = setup({ mode: "trance", messages: [], metadata: tranceMetadata });
+    const { llm, requests } = llmReplying(setupReply("The lamp slows as Vex and Pip look over at Rook."));
+    const chat = await carryChatOn({ storage, llm }, { chatId: "src", target: "roleplay" });
+
+    const [system] = requests[0]!.messages;
+    expect(system!.content).toContain("carrying it on as a roleplay where they are together in person");
+    expect(system!.content).toContain("Vex, Pip");
+    expect(system!.content).toContain("never write Rook's actions, words or thoughts");
+    expect(chat).toMatchObject({ name: "Gull Rock (roleplay)", mode: "roleplay", characterIds: ["vex", "pip"] });
+    expect(sent[0]).toMatchObject({ characterId: "vex", content: "The lamp slows as Vex and Pip look over at Rook." });
+    expect(created).toHaveLength(1);
+  });
+
+  it("auto-creates a character card when carrying a shared script with no linked cards on as a roleplay", async () => {
+    const sharedMetadata = {
+      trance: { ...tranceMetadata.trance, guideName: "Lantern Keeper" },
+    };
+    const { storage, created, createdCards } = setup({
+      mode: "trance",
+      characterIds: [],
+      messages: [],
+      metadata: sharedMetadata,
+    });
+    const cardsReply = JSON.stringify({
+      cards: [{ name: "Lantern Keeper", description: "Watches the coast.", personality: "Calm, dry." }],
+    });
+    const { llm } = llmReplying(setupReply("The fog lifts around the lighthouse."), cardsReply);
+    const chat = await carryChatOn({ storage, llm }, { chatId: "src", target: "roleplay" });
+
+    expect(createdCards).toHaveLength(1);
+    expect(createdCards[0]).toMatchObject({ name: "Lantern Keeper" });
+    expect(chat).toMatchObject({ mode: "roleplay", characterIds: ["card-1"] });
+    expect(created).toHaveLength(1);
+  });
+
   it("knows which modes carry on as which, and when the two can be linked", () => {
     expect(carryOnTarget("roleplay")).toBe("conversation");
     expect(carryOnTarget("visual_novel")).toBe("conversation");
     expect(carryOnTarget("conversation")).toBe("roleplay");
     expect(carryOnTarget("trance")).toBe("conversation");
+    expect(carryOnTargets("trance")).toEqual(["conversation", "roleplay"]);
     expect(carryOnTarget("fanfic")).toBeNull();
+    expect(carryOnTargets("fanfic")).toEqual([]);
     expect(canLinkCarriedChat("roleplay", false)).toBe(true);
     expect(canLinkCarriedChat("roleplay", true)).toBe(false);
     expect(canLinkCarriedChat("visual_novel", false)).toBe(false);
