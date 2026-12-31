@@ -24,7 +24,14 @@ const pitch = (title: string, extra: Record<string, unknown> = {}) => ({
 });
 const ideasReply = JSON.stringify({ pitches: [pitch("Lamp Watch"), pitch("Low Tide"), pitch("Map Room")] });
 
-function setup(options: { mode?: string; characterIds?: string[]; messages?: Record<string, unknown>[] } = {}) {
+function setup(
+  options: {
+    mode?: string;
+    characterIds?: string[];
+    messages?: Record<string, unknown>[];
+    metadata?: Record<string, unknown>;
+  } = {},
+) {
   const chats = new Map<string, Record<string, unknown>>([
     [
       "rp",
@@ -35,7 +42,7 @@ function setup(options: { mode?: string; characterIds?: string[]; messages?: Rec
         characterIds: options.characterIds ?? ["vex", "pip"],
         personaId: "me",
         connectionId: "rp-conn",
-        metadata: { summary: "Earlier, Rook lost a bet to Vex." },
+        metadata: options.metadata ?? { summary: "Earlier, Rook lost a bet to Vex." },
       },
     ],
   ]);
@@ -51,12 +58,17 @@ function setup(options: { mode?: string; characterIds?: string[]; messages?: Rec
     { id: "2", chatId: "rp", role: "user", content: "Make me.", createdAt: "2026-01-01T00:00:02Z" },
   ];
   const created: Record<string, unknown>[] = [];
+  const createdCards = new Map<string, Record<string, unknown>>();
+  const deletedCards: string[] = [];
   const cards: Record<string, string> = { vex: "Vex", pip: "Pip" };
   const storage = {
     async get<T = unknown>(entity: StorageEntity, id: string): Promise<T | null> {
       if (entity === "chats") return (chats.get(id) ?? null) as T | null;
       if (entity === "connections" && id === "rp-conn") return { id, provider: "openai" } as T;
-      if (entity === "characters" && cards[id]) return { id, data: { name: cards[id], description: "Kind." } } as T;
+      if (entity === "characters") {
+        if (cards[id]) return { id, data: { name: cards[id], description: "Kind." } } as T;
+        return (createdCards.get(id) ?? null) as T | null;
+      }
       if (entity === "personas" && id === "me") return { id, data: { name: "Rook", description: "A smuggler." } } as T;
       return null;
     },
@@ -66,11 +78,22 @@ function setup(options: { mode?: string; characterIds?: string[]; messages?: Rec
     async listChatMessages<T = unknown>(chatId: string): Promise<T[]> {
       return messages.filter((message) => message.chatId === chatId) as T[];
     },
-    async create<T = unknown>(_entity: StorageEntity, value: Record<string, unknown>): Promise<T> {
+    async create<T = unknown>(entity: StorageEntity, value: Record<string, unknown>): Promise<T> {
+      if (entity === "characters") {
+        const row = { id: `card-${createdCards.size + 1}`, ...value };
+        createdCards.set(row.id, row);
+        return row as T;
+      }
       const row = { id: `trance-${created.length + 1}`, ...value };
       created.push(row);
       chats.set(row.id, row);
       return row as T;
+    },
+    async delete(entity: StorageEntity, id: string) {
+      if (entity === "characters") {
+        deletedCards.push(id);
+        createdCards.delete(id);
+      }
     },
     async update(_entity: StorageEntity, id: string, value: Record<string, unknown>) {
       chats.set(id, { ...chats.get(id), ...value });
@@ -81,7 +104,7 @@ function setup(options: { mode?: string; characterIds?: string[]; messages?: Rec
       chats.set(id, { ...row, metadata: { ...(row.metadata as Record<string, unknown>), ...patch } });
     },
   } as unknown as StorageGateway;
-  return { storage, created, chats };
+  return { storage, created, createdCards, deletedCards, chats };
 }
 
 function llmReplying(...replies: string[]) {
@@ -203,6 +226,80 @@ describe("making a trance from a chat", () => {
     expect(prompt).not.toContain("Orphaned extra.");
   });
 
+  it("supports multi-character casts, follow-up scripts, and uncarded fics (with card creation and rollback)", async () => {
+    const multi = setup();
+    const { llm: multiLlm } = llmReplying(ideasReply);
+    const multiSession = await startTranceFromChat(
+      { storage: multi.storage, llm: multiLlm },
+      { chatId: "rp", characterIds: ["vex", "pip"] },
+    );
+    expect(multiSession).toMatchObject({ name: "Vex & Pip - Script", characterIds: ["vex", "pip"] });
+
+    const scriptSource = setup({
+      mode: "trance",
+      messages: [],
+      metadata: {
+        trance: {
+          version: 1,
+          request: { style: "scene", idea: "midnight tower" },
+          script: {
+            beats: [{ text: "Come up to the roof." }],
+            lines: [],
+            exits: { gentle: [], calm: [] },
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+          runs: [],
+        },
+      },
+    });
+    const { llm: scriptLlm, requests: scriptReqs } = llmReplying(ideasReply);
+    const followUp = await startTranceFromChat({ storage: scriptSource.storage, llm: scriptLlm }, { chatId: "rp" });
+    const followUpPrompt = scriptReqs[0]!.messages.map((message) => message.content).join("\n");
+    expect(followUpPrompt).toContain("## The script it comes from: Sky Heist");
+    expect(followUpPrompt).toContain("Come up to the roof.");
+    expect(readTranceSource(followUp.metadata)).toMatchObject({ chatId: "rp", mode: "trance" });
+
+    const uncardedFic = setup({
+      mode: "fanfic",
+      characterIds: [],
+      metadata: {
+        fanfic: {
+          request: { characters: ["Lyra", "Sable"] },
+          voices: [{ name: "Lyra", cadence: "Crisp and teasing." }],
+        },
+      },
+      messages: [{ id: "1", chatId: "rp", role: "assistant", content: "Lyra tossed the keys across the bar." }],
+    });
+    const cardReply = JSON.stringify({
+      cards: [{ name: "Lyra", description: "Smuggler captain with sharp humor.", personality: "Bold, playful" }],
+    });
+    const { llm: ficLlm, requests: ficReqs } = llmReplying(cardReply, ideasReply);
+    const fromFic = await startTranceFromChat(
+      { storage: uncardedFic.storage, llm: ficLlm },
+      { chatId: "rp", characterNames: ["Lyra"] },
+    );
+    expect(ficReqs).toHaveLength(2);
+    expect(ficReqs[0]!.messages[1]!.content).toContain("Cadence: Crisp and teasing.");
+    expect(uncardedFic.createdCards.size).toBe(1);
+    expect(fromFic).toMatchObject({ name: "Lyra - Script", characterIds: ["card-1"] });
+
+    // Rolls back newly created card if pitch drafting fails.
+    const rollbackFic = setup({
+      mode: "fanfic",
+      characterIds: [],
+      metadata: { fanfic: { request: { characters: ["Lyra"] } } },
+      messages: [{ id: "1", chatId: "rp", role: "assistant", content: "Lyra tossed the keys." }],
+    });
+    await expect(
+      startTranceFromChat(
+        { storage: rollbackFic.storage, llm: llmReplying(cardReply, "fail").llm },
+        { chatId: "rp", characterNames: ["Lyra"] },
+      ),
+    ).rejects.toThrow("provider down");
+    expect(rollbackFic.deletedCards).toEqual(["card-1"]);
+    expect(rollbackFic.created).toHaveLength(0);
+  });
+
   it("creates nothing when the ideas can't be drafted, and refuses chats it can't use", async () => {
     const failing = setup();
     await expect(
@@ -215,10 +312,15 @@ describe("making a trance from a chat", () => {
       startTranceFromChat({ storage: noCast.storage, llm: llmReplying(ideasReply).llm }, { chatId: "rp" }),
     ).rejects.toThrow("no character");
 
-    const trance = setup({ mode: "trance" });
+    const unknown = setup({ mode: "other" });
     await expect(
-      startTranceFromChat({ storage: trance.storage, llm: llmReplying(ideasReply).llm }, { chatId: "rp" }),
-    ).rejects.toThrow("Only chats, roleplays and fics");
+      startTranceFromChat({ storage: unknown.storage, llm: llmReplying(ideasReply).llm }, { chatId: "rp" }),
+    ).rejects.toThrow("Only chats, roleplays, fics and scripts");
+
+    const unwrittenScript = setup({ mode: "trance", messages: [], metadata: { trance: { script: null } } });
+    await expect(
+      startTranceFromChat({ storage: unwrittenScript.storage, llm: llmReplying(ideasReply).llm }, { chatId: "rp" }),
+    ).rejects.toThrow("This script hasn't been written yet");
 
     const empty = setup({ messages: [] });
     await expect(

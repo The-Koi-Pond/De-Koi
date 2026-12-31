@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { characterKeys } from "../../../catalog/characters/index";
 import { chatKeys, useChat } from "../../../catalog/chats/index";
 import type { TranceAfter, TranceState } from "../../../../engine/contracts/types/trance";
 import { baseTranceOnChat } from "../../../../engine/modes/trance/from-chat";
@@ -138,6 +139,7 @@ export function useTrancePitches() {
  * character. `stop` drops the call; nothing is saved then.
  */
 export function useBaseTranceOnChat(chatId: string) {
+  const queryClient = useQueryClient();
   const invalidate = useInvalidateChat(chatId);
   const controller = useRef<AbortController | null>(null);
   const mutation = useMutation({
@@ -152,7 +154,7 @@ export function useBaseTranceOnChat(chatId: string) {
         { signal: next.signal },
       );
     },
-    onSettled: invalidate,
+    onSettled: () => Promise.all([invalidate(), queryClient.invalidateQueries({ queryKey: characterKeys.all })]),
   });
   const stop = useCallback(() => controller.current?.abort(), []);
   return { ...mutation, stop };
