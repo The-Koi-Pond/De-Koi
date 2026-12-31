@@ -23,16 +23,18 @@ import { HomeModeChoices } from "./HomeModeChoices";
 import { RecentChats } from "./RecentChats";
 
 export const HOME_SPLASH_TEXTS = [
+  "Where's my pizza?",
+  "Sponsored by Donkey Kong",
+  "How'd you find this repo?!",
+  "Lamp oil? Rope? Bombs?",
+  "Cloner? I hardly know-er.",
   '"We have AI roleplay at home!" (AI roleplay at home:)',
-  "Freshly brewed stories, zero pond scum!",
-  "Swim upstream, write anyway!",
-  "Your characters missed you!",
-  "Now with 100% more dramatic pauses!",
-  "Keep calm and roll for dialogue!",
-  "Certified cozy pond energy!",
-  "Plot twists served daily!",
-  "Local-first, drama-always!",
-  "One more chapter before bed!",
+  "Vibe code go BRRRRRRRR",
+  // "\n" starts a new line in the splash.
+  "No rules just\n(CODE BREAKING SOUNDS)",
+  "8008135",
+  // A non-breaking space (U+00A0) keeps the frog on the same line as "passion".
+  "Graphic design is my passion\u00A0🐸",
 ] as const;
 
 export function pickHomeSplashText(random: () => number = Math.random): string {
@@ -114,35 +116,42 @@ const QUICK_START_CARDS: readonly QuickStartCardConfig[] = [
 ];
 
 function HomeSplashLetters({ text }: { text: string }) {
-  const words = text.split(" ");
+  // Letters are grouped per word so long lines wrap between words, never mid-word;
+  // "\n" in the text forces a new line while the bounce wave counts across the whole splash.
+  const lines = text.split("\n").map((line) => line.split(" "));
   let letterCursor = 0;
 
   return (
     <div className="koi-home-splash">
       <span className="sr-only">Launch splash: {text}</span>
       <span className="koi-home-splash-text" aria-hidden="true">
-        {words.map((word, wordIndex) => {
-          const letters = Array.from(word);
-          return (
-            <span key={`${wordIndex}-${word}`}>
-              {wordIndex > 0 ? " " : null}
-              <span className="koi-home-splash-word">
-                {letters.map((char, charIndex) => {
-                  const index = letterCursor++;
-                  return (
-                    <span
-                      key={`${wordIndex}-${charIndex}`}
-                      className="koi-home-splash-letter"
-                      style={{ "--splash-letter-index": index } as CSSProperties}
-                    >
-                      {char}
-                    </span>
-                  );
-                })}
-              </span>
-            </span>
-          );
-        })}
+        {lines.map((words, lineIndex) => (
+          <span key={lineIndex}>
+            {lineIndex > 0 ? <br /> : null}
+            {words.map((word, wordIndex) => {
+              const letters = Array.from(word);
+              return (
+                <span key={`${lineIndex}-${wordIndex}-${word}`}>
+                  {wordIndex > 0 ? " " : null}
+                  <span className="koi-home-splash-word">
+                    {letters.map((char, charIndex) => {
+                      const index = letterCursor++;
+                      return (
+                        <span
+                          key={`${lineIndex}-${wordIndex}-${charIndex}`}
+                          className="koi-home-splash-letter"
+                          style={{ "--splash-letter-index": index } as CSSProperties}
+                        >
+                          {char}
+                        </span>
+                      );
+                    })}
+                  </span>
+                </span>
+              );
+            })}
+          </span>
+        ))}
       </span>
     </div>
   );

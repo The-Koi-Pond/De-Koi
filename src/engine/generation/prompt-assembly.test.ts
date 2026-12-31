@@ -819,3 +819,113 @@ describe("prompt assembly preset depth sections", () => {
     expect(providerPrompt).not.toContain("Repair the sluice gate");
   });
 });
+
+describe("prompt assembly strict role preservation", () => {
+  it("never relabels an assistant rant as user after a mid-history system depth note in conversation mode", async () => {
+    const rant = "ASSISTANT_WHOLE_RANT I cannot believe the printer ate my thesis three times in a row.";
+    const reply = "USER_SHORT_REPLY damn that's rough";
+    const prompt = await assembleGenerationPrompt(
+      promptAssemblyStorage({
+        sections: [],
+        character: {
+          id: "char-1",
+          name: "Mira",
+          description: "A friend who vents over text.",
+          extensions: {
+            depth_prompt: {
+              prompt: "Stay grounded and casual.",
+              depth: 3,
+              role: "system",
+            },
+          },
+          tags: [],
+        },
+      }),
+      {
+        chat: {
+          id: "conversation-strict-depth",
+          mode: "conversation",
+          characterIds: ["char-1"],
+          metadata: {},
+        },
+        storedMessages: [
+          { role: "user", content: "how was work?" },
+          { role: "assistant", characterId: "char-1", content: rant },
+          { role: "user", content: reply },
+        ],
+        connection: { provider: "anthropic", model: "claude-sonnet-4-5" },
+        request: {},
+        latestUserInput: reply,
+      },
+    );
+
+    const rantMessage = prompt.messages.find((message) => message.content.includes(rant));
+    const replyMessage = prompt.messages.find((message) => message.content.includes(reply));
+
+    expect(rantMessage?.role).toBe("assistant");
+    expect(replyMessage?.role).toBe("user");
+    expect(replyMessage?.content).not.toContain(rant);
+  });
+
+  it("never relabels a leading assistant greeting or merges the user reply onto it in conversation mode", async () => {
+    const greetingRant = "ASSISTANT_GREETING_RANT Okay sit down because you will not believe what just happened.";
+    const reply = "USER_FIRST_REPLY what happened?!";
+    const prompt = await assembleGenerationPrompt(promptAssemblyStorage({ sections: [] }), {
+      chat: {
+        id: "conversation-leading-assistant",
+        mode: "conversation",
+        characterIds: ["char-1"],
+        metadata: {},
+      },
+      storedMessages: [
+        { role: "assistant", characterId: "char-1", content: greetingRant },
+        { role: "user", content: reply },
+      ],
+      connection: { provider: "anthropic", model: "claude-sonnet-4-5" },
+      request: {},
+      latestUserInput: reply,
+    });
+
+    const nonSystem = prompt.messages.filter((message) => message.role !== "system");
+    expect(nonSystem[0]?.role).toBe("user");
+    const greetingMessage = prompt.messages.find((message) => message.content.includes(greetingRant));
+    const replyMessage = prompt.messages.find((message) => message.content.includes(reply));
+
+    expect(greetingMessage?.role).toBe("assistant");
+    expect(replyMessage?.role).toBe("user");
+    expect(replyMessage?.content).not.toContain(greetingRant);
+  });
+
+  it("never merges an assistant rant into the following user turn when a depth note sits right before it without commands", async () => {
+    const rant = "ASSISTANT_RANT_WITHOUT_COMMANDS Here is a five-paragraph vent about the landlord.";
+    const reply = "USER_SHORT_REPLY yeah that's awful";
+    const prompt = await assembleGenerationPrompt(promptAssemblyStorage({ sections: [] }), {
+      chat: {
+        id: "conversation-depth-no-commands",
+        mode: "conversation",
+        characterIds: ["char-1"],
+        metadata: {
+          conversationCommandsEnabled: false,
+          authorNotes: "Keep replies grounded.",
+          authorNotesDepth: 2,
+          authorNotesRole: "system",
+        },
+      },
+      storedMessages: [
+        { role: "user", content: "what's wrong?" },
+        { role: "assistant", characterId: "char-1", content: rant },
+        { role: "user", content: reply },
+      ],
+      connection: { provider: "openai", model: "qa-model" },
+      request: {},
+      latestUserInput: reply,
+    });
+
+    const rantMessage = prompt.messages.find((message) => message.content.includes(rant));
+    const replyMessage = prompt.messages.find((message) => message.content.includes(reply));
+
+    expect(rantMessage?.role).toBe("assistant");
+    expect(replyMessage?.role).toBe("user");
+    expect(replyMessage?.content).not.toContain(rant);
+  });
+});
