@@ -1,41 +1,217 @@
 use super::assets::{
-    normalize_zip_entry_name, preview_profile_zip_assets, restore_profile_zip_assets,
+    normalize_profile_path, preview_profile_zip_assets, restore_profile_zip_assets,
 };
-use super::legacy::preview_legacy_profile_tables;
+use super::legacy::{
+    import_legacy_profile_tables_with_progress, legacy_array_profile_tables,
+    preview_legacy_profile_tables,
+};
 use super::{
-    finish_profile_import_assets, import_profile_collections_with_restored_assets_with_progress,
-    legacy::{
-        import_legacy_profile_tables_with_restored_assets_with_progress,
-        legacy_array_profile_tables,
-    },
+    attach_profile_warnings, finish_profile_import_assets,
+    import_profile_collections_with_restored_assets_with_progress,
     preview_profile_collections_with_restored_assets, profile_format_error,
-    validate_native_profile_import, with_profile_import_metadata, with_profile_import_warnings,
-    ProfileImportMode, ProfileImportProgress, ProfileImportSourceFormat,
+    validate_native_profile_import, with_profile_import_metadata, ProfileImportProgress,
+    ProfileImportSourceFormat,
 };
 use crate::state::AppState;
 use marinara_core::{AppError, AppResult};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
-const PROFILE_JSON_ENTRY: &str = "marinara-profile.json";
-// Heavy real-world profiles inline their chat/message tables (and large
-// fields like `chats.memories`) into marinara-profile.json, so the file scales
-// with history size and can reach hundreds of MB. Keep a generous sanity cap
-// to guard against a pathological multi-GB entry while still allowing real
-// migrations through.
 const MAX_PROFILE_JSON_BYTES: u64 = 1024 * 1024 * 1024;
+const PROFILE_JSON_FILENAME: &str = "marinara-profile.json";
 
-struct ProfileZipAssetContext<'a> {
-    names: &'a [String],
-    profile_prefix: &'a str,
-    raw_assets: Option<&'a Value>,
+fn open_profile_zip(path: &Path) -> AppResult<(zip::ZipArchive<File>, Vec<String>)> {
+    let file = File::open(path)?;
+    let archive = zip::ZipArchive::new(file)
+        .map_err(|error| AppError::invalid_input(format!("Could not read profile ZIP: {error}")))?;
+    let names = archive
+        .file_names()
+        .map(|name| name.map(|value| value.into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| AppError::invalid_input(format!("Could not read profile ZIP: {error}")))?;
+    Ok((archive, names))
 }
 
-pub(super) fn import_profile_zip(state: &AppState, path: &Path) -> AppResult<Value> {
-    let mut progress = ProfileImportProgress::disabled();
-    import_profile_zip_with_progress(state, path, &mut progress)
+fn find_profile_json_entry(names: &[String]) -> AppResult<(String, String)> {
+    let mut nested_match: Option<(String, String)> = None;
+    for name in names {
+        let normalized = normalize_profile_path(name);
+        let trimmed = normalized.trim_start_matches('/');
+        if trimmed.eq_ignore_ascii_case(PROFILE_JSON_FILENAME) {
+            return Ok((name.clone(), String::new()));
+        }
+        if let Some((prefix, filename)) = trimmed.rsplit_once('/') {
+            if filename.eq_ignore_ascii_case(PROFILE_JSON_FILENAME) && nested_match.is_none() {
+                nested_match = Some((name.clone(), prefix.to_string()));
+            }
+        }
+    }
+    nested_match
+        .ok_or_else(|| AppError::invalid_input("Profile ZIP is missing marinara-profile.json"))
+}
+
+struct BoundedProfileJsonReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for BoundedProfileJsonReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining_plus_one = self.limit.saturating_sub(self.read).saturating_add(1);
+        let cap = (buf.len() as u64).min(remaining_plus_one) as usize;
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "marinara-profile.json in profile ZIP is too large",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn read_bounded_profile_json<R: Read>(
+    reader: R,
+    declared_size: u64,
+    max_bytes: u64,
+) -> AppResult<Value> {
+    if declared_size > max_bytes {
+        return Err(AppError::invalid_input(
+            "marinara-profile.json in profile ZIP is too large",
+        ));
+    }
+    let mut bounded = BoundedProfileJsonReader {
+        inner: reader,
+        read: 0,
+        limit: max_bytes,
+        exceeded: false,
+    };
+    let parsed = {
+        let mut buf_reader = BufReader::new(&mut bounded);
+        serde_json::from_reader(&mut buf_reader)
+    };
+    if bounded.exceeded {
+        return Err(AppError::invalid_input(
+            "marinara-profile.json in profile ZIP is too large",
+        ));
+    }
+    let value: Value = parsed
+        .map_err(|error| AppError::invalid_input(format!("Invalid profile JSON: {error}")))?;
+    let mut drain_buf = [0u8; 8192];
+    loop {
+        match bounded.read(&mut drain_buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) if bounded.exceeded => {
+                return Err(AppError::invalid_input(
+                    "marinara-profile.json in profile ZIP is too large",
+                ));
+            }
+            Err(error) => {
+                return Err(AppError::invalid_input(format!(
+                    "Invalid profile JSON: {error}"
+                )));
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn read_profile_json_from_zip(
+    archive: &mut zip::ZipArchive<File>,
+    entry_name: &str,
+) -> AppResult<Value> {
+    let entry = archive
+        .by_name(entry_name)
+        .map_err(|error| AppError::invalid_input(format!("Could not read profile ZIP: {error}")))?;
+    let declared_size = entry.size();
+    read_bounded_profile_json(entry, declared_size, MAX_PROFILE_JSON_BYTES)
+}
+
+fn validate_profile_envelope(envelope: &Value) -> AppResult<&Map<String, Value>> {
+    if envelope.get("type").and_then(Value::as_str) != Some("marinara_profile") {
+        return Err(AppError::invalid_input("Invalid Marinara profile export"));
+    }
+    envelope
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| AppError::invalid_input("Invalid Marinara profile export"))
+}
+
+fn legacy_zip_raw_assets(data: &Map<String, Value>) -> Option<&Value> {
+    data.get("fileStorage")
+        .and_then(|value| value.get("files"))
+        .or_else(|| data.get("assets"))
+}
+
+pub(super) fn preview_profile_zip(state: &AppState, path: &Path) -> AppResult<Value> {
+    let (mut archive, names) = open_profile_zip(path)?;
+    let (entry_name, profile_prefix) = find_profile_json_entry(&names)?;
+    let envelope = read_profile_json_from_zip(&mut archive, &entry_name)?;
+    let data = validate_profile_envelope(&envelope)?;
+
+    if let Some(raw_collections) = data.get("collections") {
+        let collections = raw_collections.as_object().ok_or_else(|| {
+            profile_format_error(
+                "Profile ZIP data.collections must be an object",
+                "invalid-refactor-native",
+            )
+        })?;
+        validate_native_profile_import(data, collections)?;
+        let (asset_count, warnings) =
+            preview_profile_zip_assets(&mut archive, data.get("assets"), &names, &profile_prefix)?;
+        let result =
+            preview_profile_collections_with_restored_assets(state, collections, asset_count)?;
+        return Ok(attach_profile_warnings(
+            with_profile_import_metadata(result, ProfileImportSourceFormat::RefactorNative),
+            warnings,
+        ));
+    }
+
+    if let Some(raw_tables) = data.get("fileStorage").and_then(|fs| fs.get("tables")) {
+        let tables = raw_tables.as_object().ok_or_else(|| {
+            profile_format_error(
+                "Profile ZIP data.fileStorage.tables must be an object",
+                "invalid-legacy-modern-fileStorage",
+            )
+        })?;
+        let (asset_count, warnings) = preview_profile_zip_assets(
+            &mut archive,
+            legacy_zip_raw_assets(data),
+            &names,
+            &profile_prefix,
+        )?;
+        let result = preview_legacy_profile_tables(state, tables, asset_count)?;
+        return Ok(attach_profile_warnings(
+            with_profile_import_metadata(result, ProfileImportSourceFormat::LegacyFileStorage),
+            warnings,
+        ));
+    }
+
+    if let Some(tables) = legacy_array_profile_tables(data)? {
+        let (asset_count, warnings) = preview_profile_zip_assets(
+            &mut archive,
+            legacy_zip_raw_assets(data),
+            &names,
+            &profile_prefix,
+        )?;
+        let result = preview_legacy_profile_tables(state, &tables, asset_count)?;
+        return Ok(attach_profile_warnings(
+            with_profile_import_metadata(result, ProfileImportSourceFormat::LegacyArray),
+            warnings,
+        ));
+    }
+
+    Err(profile_format_error(
+        "Profile ZIP must contain data.collections, data.fileStorage.tables, or legacy profile arrays",
+        "unknown",
+    ))
 }
 
 pub(super) fn import_profile_zip_with_progress(
@@ -43,578 +219,305 @@ pub(super) fn import_profile_zip_with_progress(
     path: &Path,
     progress: &mut ProfileImportProgress<'_>,
 ) -> AppResult<Value> {
-    import_profile_zip_file_with_progress(state, File::open(path)?, progress)
-}
+    progress.prepare("validate", "Reading profile ZIP archive")?;
+    let (mut archive, names) = open_profile_zip(path)?;
+    let (entry_name, profile_prefix) = find_profile_json_entry(&names)?;
+    let envelope = read_profile_json_from_zip(&mut archive, &entry_name)?;
+    let data = validate_profile_envelope(&envelope)?;
 
-pub(super) fn preview_profile_zip(state: &AppState, path: &Path) -> AppResult<Value> {
-    preview_profile_zip_file(state, File::open(path)?)
-}
-
-pub(super) fn import_profile_zip_file_with_progress<R: Read + Seek>(
-    state: &AppState,
-    reader: R,
-    progress: &mut ProfileImportProgress<'_>,
-) -> AppResult<Value> {
-    run_profile_zip_reader(state, reader, ProfileImportMode::Commit, progress)
-}
-
-pub(super) fn preview_profile_zip_file<R: Read + Seek>(
-    state: &AppState,
-    reader: R,
-) -> AppResult<Value> {
-    let mut progress = ProfileImportProgress::disabled();
-    run_profile_zip_reader(state, reader, ProfileImportMode::Preview, &mut progress)
-}
-
-fn run_profile_zip_reader<R: Read + Seek>(
-    state: &AppState,
-    reader: R,
-    mode: ProfileImportMode,
-    progress: &mut ProfileImportProgress<'_>,
-) -> AppResult<Value> {
-    let mut archive = zip::ZipArchive::new(reader)
-        .map_err(|error| AppError::invalid_input(format!("Could not read profile ZIP: {error}")))?;
-    let names = zip_entry_names(&mut archive)?;
-    let (profile_entry, profile_prefix) = profile_json_entry(&names)?;
-    let envelope = read_profile_zip_json(&mut archive, &profile_entry)?;
-    let data = envelope
-        .get("data")
-        .and_then(Value::as_object)
-        .filter(|_| envelope.get("type").and_then(Value::as_str) == Some("marinara_profile"))
-        .ok_or_else(|| AppError::invalid_input("Invalid Marinara profile export"))?;
-    let files = data
-        .get("fileStorage")
-        .and_then(|value| value.get("files"))
-        .or_else(|| data.get("assets"));
-    if let Some(collections_value) = data.get("collections") {
-        let collections = collections_value.as_object().ok_or_else(|| {
+    if let Some(raw_collections) = data.get("collections") {
+        let collections = raw_collections.as_object().ok_or_else(|| {
             profile_format_error(
                 "Profile ZIP data.collections must be an object",
                 "invalid-refactor-native",
             )
         })?;
         validate_native_profile_import(data, collections)?;
-        let assets = ProfileZipAssetContext {
-            names: &names,
-            profile_prefix: &profile_prefix,
-            raw_assets: files,
-        };
-        return run_profile_zip_collections(
+        progress.prepare("assets", "Restoring profile assets")?;
+        let mut restored = restore_profile_zip_assets(
             state,
             &mut archive,
-            assets,
+            &names,
+            &profile_prefix,
+            data.get("assets"),
+        )?;
+        let restored_count = restored.restored();
+        let result = import_profile_collections_with_restored_assets_with_progress(
+            state,
             collections,
-            mode,
+            restored_count,
             progress,
+            || restored.install(),
         );
+        return finish_profile_import_assets(restored, result).map(|value| {
+            with_profile_import_metadata(value, ProfileImportSourceFormat::RefactorNative)
+        });
     }
-    if let Some(tables_value) = data
-        .get("fileStorage")
-        .and_then(|file_storage| file_storage.get("tables"))
-    {
-        let tables = tables_value.as_object().ok_or_else(|| {
+
+    if let Some(raw_tables) = data.get("fileStorage").and_then(|fs| fs.get("tables")) {
+        let tables = raw_tables.as_object().ok_or_else(|| {
             profile_format_error(
                 "Profile ZIP data.fileStorage.tables must be an object",
                 "invalid-legacy-modern-fileStorage",
             )
         })?;
-        let assets = ProfileZipAssetContext {
-            names: &names,
-            profile_prefix: &profile_prefix,
-            raw_assets: files,
-        };
-        return run_profile_zip_legacy_tables(
+        progress.prepare("assets", "Restoring profile assets")?;
+        let mut restored = restore_profile_zip_assets(
             state,
             &mut archive,
-            assets,
+            &names,
+            &profile_prefix,
+            legacy_zip_raw_assets(data),
+        )?;
+        let restored_count = restored.restored();
+        let staging_root = restored.staging_root().map(Path::to_path_buf);
+        let result = import_legacy_profile_tables_with_progress(
+            state,
             tables,
-            ProfileImportSourceFormat::LegacyFileStorage,
-            mode,
+            restored_count,
+            staging_root.as_deref(),
             progress,
+            || restored.install(),
         );
+        return finish_profile_import_assets(restored, result).map(|value| {
+            with_profile_import_metadata(value, ProfileImportSourceFormat::LegacyFileStorage)
+        });
     }
+
     if let Some(tables) = legacy_array_profile_tables(data)? {
-        let assets = ProfileZipAssetContext {
-            names: &names,
-            profile_prefix: &profile_prefix,
-            raw_assets: files,
-        };
-        return run_profile_zip_legacy_tables(
+        progress.prepare("assets", "Restoring profile assets")?;
+        let mut restored = restore_profile_zip_assets(
             state,
             &mut archive,
-            assets,
+            &names,
+            &profile_prefix,
+            legacy_zip_raw_assets(data),
+        )?;
+        let restored_count = restored.restored();
+        let staging_root = restored.staging_root().map(Path::to_path_buf);
+        let result = import_legacy_profile_tables_with_progress(
+            state,
             &tables,
-            ProfileImportSourceFormat::LegacyArray,
-            mode,
+            restored_count,
+            staging_root.as_deref(),
             progress,
+            || restored.install(),
         );
+        return finish_profile_import_assets(restored, result).map(|value| {
+            with_profile_import_metadata(value, ProfileImportSourceFormat::LegacyArray)
+        });
     }
+
     Err(profile_format_error(
         "Profile ZIP must contain data.collections, data.fileStorage.tables, or legacy profile arrays",
         "unknown",
     ))
 }
 
-fn run_profile_zip_collections<R: Read + std::io::Seek>(
-    state: &AppState,
-    archive: &mut zip::ZipArchive<R>,
-    assets: ProfileZipAssetContext<'_>,
-    collections: &serde_json::Map<String, Value>,
-    mode: ProfileImportMode,
-    progress: &mut ProfileImportProgress<'_>,
-) -> AppResult<Value> {
-    match mode {
-        ProfileImportMode::Preview => {
-            let (restored_assets, warnings) = preview_profile_zip_assets(
-                archive,
-                assets.raw_assets,
-                assets.names,
-                assets.profile_prefix,
-            )?;
-            let result = preview_profile_collections_with_restored_assets(
-                state,
-                collections,
-                restored_assets,
-            )?;
-            Ok(with_profile_import_warnings(
-                with_profile_import_metadata(result, ProfileImportSourceFormat::RefactorNative),
-                warnings,
-            ))
-        }
-        ProfileImportMode::Commit => {
-            progress.prepare("assets", "Preparing profile ZIP assets")?;
-            let mut restored_assets = restore_profile_zip_assets(
-                state,
-                archive,
-                assets.names,
-                assets.profile_prefix,
-                assets.raw_assets,
-            )?;
-            let restored_count = restored_assets.restored();
-            let result = import_profile_collections_with_restored_assets_with_progress(
-                state,
-                collections,
-                restored_count,
-                progress,
-                || restored_assets.install(),
-            );
-            finish_profile_import_assets(restored_assets, result).map(|value| {
-                with_profile_import_metadata(value, ProfileImportSourceFormat::RefactorNative)
-            })
-        }
-    }
-}
-
-fn run_profile_zip_legacy_tables<R: Read + std::io::Seek>(
-    state: &AppState,
-    archive: &mut zip::ZipArchive<R>,
-    assets: ProfileZipAssetContext<'_>,
-    tables: &serde_json::Map<String, Value>,
-    source_format: ProfileImportSourceFormat,
-    mode: ProfileImportMode,
-    progress: &mut ProfileImportProgress<'_>,
-) -> AppResult<Value> {
-    match mode {
-        ProfileImportMode::Preview => {
-            let (restored_assets, warnings) = preview_profile_zip_assets(
-                archive,
-                assets.raw_assets,
-                assets.names,
-                assets.profile_prefix,
-            )?;
-            let result = preview_legacy_profile_tables(state, tables, restored_assets)?;
-            Ok(with_profile_import_warnings(
-                with_profile_import_metadata(result, source_format),
-                warnings,
-            ))
-        }
-        ProfileImportMode::Commit => {
-            progress.prepare("assets", "Preparing profile ZIP assets")?;
-            let mut restored_assets = restore_profile_zip_assets(
-                state,
-                archive,
-                assets.names,
-                assets.profile_prefix,
-                assets.raw_assets,
-            )?;
-            let restored_count = restored_assets.restored();
-            let staging_root = restored_assets.staging_root().map(Path::to_path_buf);
-            let result = import_legacy_profile_tables_with_restored_assets_with_progress(
-                state,
-                tables,
-                restored_count,
-                staging_root.as_deref(),
-                progress,
-                || restored_assets.install(),
-            );
-            finish_profile_import_assets(restored_assets, result)
-                .map(|value| with_profile_import_metadata(value, source_format))
-        }
-    }
-}
-
-fn zip_entry_names<R: Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-) -> AppResult<Vec<String>> {
-    let mut names = Vec::new();
-    for index in 0..archive.len() {
-        let file = archive.by_index(index).map_err(|error| {
-            AppError::invalid_input(format!("Could not read profile ZIP entry: {error}"))
-        })?;
-        let name = file.name().map_err(|error| {
-            AppError::invalid_input(format!("Could not read profile ZIP entry name: {error}"))
-        })?;
-        names.push(name.into_owned());
-    }
-    Ok(names)
-}
-
-fn profile_json_entry(names: &[String]) -> AppResult<(String, String)> {
-    for name in names {
-        let normalized = normalize_zip_entry_name(name);
-        if normalized == PROFILE_JSON_ENTRY
-            || normalized.ends_with(&format!("/{PROFILE_JSON_ENTRY}"))
-        {
-            let prefix = normalized
-                .strip_suffix(PROFILE_JSON_ENTRY)
-                .unwrap_or("")
-                .trim_end_matches('/')
-                .to_string();
-            return Ok((name.clone(), prefix));
-        }
-    }
-    Err(AppError::invalid_input(
-        "Profile ZIP is missing marinara-profile.json",
-    ))
-}
-
-fn read_profile_zip_json<R: Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    entry_name: &str,
-) -> AppResult<Value> {
-    let entry = archive.by_name(entry_name).map_err(|error| {
-        AppError::invalid_input(format!("Could not read marinara-profile.json: {error}"))
-    })?;
-    // Reject early on the declared uncompressed size so a pathological entry
-    // never starts streaming. The `.take` below still bounds the read in case
-    // the zip header understates the real size.
-    if entry.size() > MAX_PROFILE_JSON_BYTES {
-        return Err(AppError::invalid_input(
-            "marinara-profile.json in profile ZIP is too large",
-        ));
-    }
-    // Stream the parse straight off the zip entry instead of buffering the
-    // whole file into a Vec first. serde still materializes the Value tree, but
-    // dropping the intermediate byte buffer keeps peak memory lower on the
-    // hundreds-of-MB profiles this path has to handle.
-    let reader = BufReader::new(entry.take(MAX_PROFILE_JSON_BYTES));
-    Ok(serde_json::from_reader(reader)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
+    use crate::storage_commands::contracts;
     use serde_json::json;
-    use std::io::Write;
+    use std::fs;
+    use std::io::{Cursor, Write};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     use zip::write::SimpleFileOptions;
 
-    fn nonce() -> u128 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after unix epoch")
-            .as_nanos()
-    }
+    static ZIP_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    fn test_state(label: &str) -> AppState {
-        let path = std::env::temp_dir().join(format!("marinara-zip-import-{label}-{}", nonce()));
-        if path.exists() {
-            std::fs::remove_dir_all(&path).expect("stale temp dir should be removable");
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
     }
 
-    fn write_profile_zip(label: &str, profile_json: &str) -> PathBuf {
-        let zip_path =
-            std::env::temp_dir().join(format!("marinara-zip-import-{label}-{}.zip", nonce()));
-        let file = File::create(&zip_path).expect("zip file should be creatable");
-        let mut writer = zip::ZipWriter::new(file);
-        writer
-            .start_file(
-                PROFILE_JSON_ENTRY,
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-            )
-            .expect("zip entry should start");
-        writer
-            .write_all(profile_json.as_bytes())
-            .expect("zip entry should write");
-        writer.finish().expect("zip should finalize");
-        zip_path
+    fn temp_state(label: &str) -> (TempDir, AppState) {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let seq = ZIP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dekoi-zip-unit-{label}-{nonce}-{seq}"));
+        fs::create_dir_all(&dir).expect("temp dir should create");
+        let state = AppState::from_data_dir(dir.clone(), Vec::new()).expect("state should init");
+        (TempDir(dir), state)
     }
 
-    fn write_profile_zip_with_asset(
-        label: &str,
-        profile_json: &str,
-        asset_path: &str,
-        asset_bytes: &[u8],
-    ) -> PathBuf {
-        let zip_path =
-            std::env::temp_dir().join(format!("marinara-zip-import-{label}-{}.zip", nonce()));
-        let file = File::create(&zip_path).expect("zip file should be creatable");
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        writer
-            .start_file(PROFILE_JSON_ENTRY, options)
-            .expect("profile zip entry should start");
-        writer
-            .write_all(profile_json.as_bytes())
-            .expect("profile zip entry should write");
-        writer
-            .start_file(asset_path, options)
-            .expect("asset zip entry should start");
-        writer
-            .write_all(asset_bytes)
-            .expect("asset zip entry should write");
-        writer.finish().expect("zip should finalize");
-        zip_path
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn full_native_collections() -> Map<String, Value> {
+        let mut map = Map::new();
+        for collection in contracts::profile_collections() {
+            map.insert(collection.to_string(), Value::Array(Vec::new()));
+        }
+        map
     }
 
     #[test]
-    fn import_profile_zip_streams_legacy_tables_from_entry() {
-        let state = test_state("legacy-stream");
-        let profile_json = json!({
+    fn v1_refactor_native_zip_preview_and_commit_with_missing_asset_warning() {
+        let (_guard, state) = temp_state("v1-native");
+        let mut cols = full_native_collections();
+        cols.insert(
+            "characters".to_string(),
+            json!([{ "id": "zip-char", "name": "Zippy", "data": { "name": "Zippy" } }]),
+        );
+        let envelope = json!({
             "type": "marinara_profile",
+            "version": 1,
             "data": {
-                "fileStorage": {
-                    "tables": {
-                        "chats": [
-                            {
-                                "id": "chat-1",
-                                "name": "Imported Chat",
-                                "mode": "conversation",
-                                "metadata": {},
-                                "characterIds": []
-                            }
-                        ]
-                    }
-                }
-            }
-        })
-        .to_string();
-        let zip_path = write_profile_zip("legacy-stream", &profile_json);
-
-        let result = import_profile_zip(&state, &zip_path).expect("zip import should succeed");
-        assert_eq!(result["success"], true);
-        assert_eq!(result["sourceFormat"], "legacy-modern-fileStorage");
-
-        let chat = state
-            .storage
-            .get("chats", "chat-1")
-            .expect("chat lookup should not fail")
-            .expect("imported chat should be present");
-        assert_eq!(chat["name"], "Imported Chat");
-
-        let _ = std::fs::remove_file(&zip_path);
-    }
-
-    #[test]
-    fn import_profile_zip_imports_legacy_array_profile() {
-        let state = test_state("legacy-array");
-        let profile_json = json!({
-            "type": "marinara_profile",
-            "data": {
-                "characters": [
-                    {
-                        "id": "char-zip",
-                        "name": "Zip Hero",
-                        "data": "{\"name\":\"Zip Hero\"}",
-                        "avatarBase64": "emlw"
-                    }
+                "collections": Value::Object(cols),
+                "assets": [
+                    { "path": "avatars/present.png" },
+                    { "path": "avatars/absent.png" }
                 ]
             }
-        })
-        .to_string();
-        let zip_path = write_profile_zip("legacy-array", &profile_json);
-
-        let result = import_profile_zip(&state, &zip_path).expect("zip import should succeed");
-        assert_eq!(result["success"], true);
-        assert_eq!(result["sourceFormat"], "legacy-array");
-        assert_eq!(result["converted"]["applied"], true);
-        assert_eq!(result["imported"]["characters"], 1);
-
-        let character = state
-            .storage
-            .get("characters", "char-zip")
-            .expect("character lookup should not fail")
-            .expect("legacy array character should import");
-        assert_eq!(character["data"]["name"], "Zip Hero");
-        assert!(character["avatarPath"]
-            .as_str()
-            .expect("avatar path should be a string")
-            .starts_with("data:image/png;base64,"));
-
-        let _ = std::fs::remove_file(&zip_path);
-    }
-
-    #[test]
-    fn import_profile_zip_warns_and_preserves_data_when_asset_file_is_missing() {
-        let state = test_state("missing-asset-warning");
-        let profile_json = json!({
-            "type": "marinara_profile",
-            "data": {
-                "fileStorage": {
-                    "tables": {
-                        "chats": [
-                            {
-                                "id": "chat-1",
-                                "name": "Recovered Chat",
-                                "mode": "conversation",
-                                "metadata": {},
-                                "characterIds": []
-                            }
-                        ]
-                    },
-                    "files": [
-                        {
-                            "path": "avatars/missing-from-zip.png",
-                            "size": 12
-                        }
-                    ]
-                }
-            }
-        })
-        .to_string();
-        let zip_path = write_profile_zip("missing-asset-warning", &profile_json);
-
-        let result = import_profile_zip(&state, &zip_path)
-            .expect("zip import should preserve tables and warn about missing assets");
-
-        assert_eq!(result["success"], true);
-        assert_eq!(result["imported"]["files"], 0);
-        assert_eq!(result["warnings"][0]["type"], "missing_asset");
-        assert_eq!(
-            result["warnings"][0]["path"],
-            "avatars/missing-from-zip.png"
+        });
+        let zip_path = state.data_dir.join("native-v1.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("marinara-profile.json", envelope.to_string().as_bytes()),
+                ("avatars/present.png", b"png-data"),
+            ],
         );
-        let chat = state
-            .storage
-            .get("chats", "chat-1")
-            .expect("chat lookup should not fail")
-            .expect("recoverable profile data should import");
-        assert_eq!(chat["name"], "Recovered Chat");
 
-        let _ = std::fs::remove_file(&zip_path);
-    }
-
-    #[test]
-    fn preview_profile_zip_reports_counts_and_warnings_without_importing() {
-        let state = test_state("preview-missing-asset");
-        let profile_json = json!({
-            "type": "marinara_profile",
-            "data": {
-                "fileStorage": {
-                    "tables": {
-                        "chats": [
-                            {
-                                "id": "chat-preview",
-                                "name": "Preview Chat",
-                                "mode": "conversation",
-                                "metadata": {},
-                                "characterIds": []
-                            }
-                        ]
-                    },
-                    "files": [
-                        {
-                            "path": "avatars/missing-from-zip.png",
-                            "size": 12
-                        }
-                    ]
-                }
-            }
-        })
-        .to_string();
-        let zip_path = write_profile_zip("preview-missing-asset", &profile_json);
-
-        let preview = preview_profile_zip(&state, &zip_path)
-            .expect("zip preview should preserve counts and warn about missing assets");
-
-        assert_eq!(preview["success"], true);
+        let preview = preview_profile_zip(&state, &zip_path).unwrap();
         assert_eq!(preview["preview"], true);
-        assert_eq!(preview["sourceFormat"], "legacy-modern-fileStorage");
-        assert_eq!(preview["imported"]["chats"], 1);
-        assert_eq!(preview["imported"]["files"], 0);
+        assert_eq!(preview["sourceFormat"], "refactor-native");
+        assert_eq!(preview["converted"]["applied"], false);
+        assert_eq!(preview["imported"]["characters"], 1);
+        assert_eq!(preview["imported"]["files"], 1);
         assert_eq!(preview["warnings"][0]["type"], "missing_asset");
-        assert_eq!(
-            preview["warnings"][0]["path"],
-            "avatars/missing-from-zip.png"
-        );
+        assert_eq!(preview["warnings"][0]["path"], "avatars/absent.png");
         assert!(state
             .storage
-            .get("chats", "chat-preview")
-            .expect("chat lookup should not fail")
+            .get("characters", "zip-char")
+            .unwrap()
             .is_none());
 
-        let _ = std::fs::remove_file(&zip_path);
+        let mut progress = ProfileImportProgress::disabled();
+        let committed = import_profile_zip_with_progress(&state, &zip_path, &mut progress).unwrap();
+        assert_eq!(committed["success"], true);
+        assert_eq!(committed["sourceFormat"], "refactor-native");
+        assert_eq!(committed["warnings"][0]["path"], "avatars/absent.png");
+        assert!(state
+            .storage
+            .get("characters", "zip-char")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            fs::read(state.data_dir.join("avatars/present.png")).unwrap(),
+            b"png-data"
+        );
     }
 
     #[test]
-    fn preview_profile_zip_rejects_corrupt_asset_entry_without_importing() {
-        let state = test_state("preview-corrupt-asset");
-        let asset_bytes = b"valid-asset-bytes";
-        let profile_json = json!({
+    fn v1_legacy_array_zip_preview_and_commit() {
+        let (_guard, state) = temp_state("v1-legacy-array");
+        let envelope = json!({
             "type": "marinara_profile",
             "data": {
-                "fileStorage": {
-                    "tables": {
-                        "chats": [
-                            {
-                                "id": "chat-preview",
-                                "name": "Preview Chat",
-                                "mode": "conversation",
-                                "metadata": {},
-                                "characterIds": []
-                            }
-                        ]
-                    },
-                    "files": [
-                        {
-                            "path": "avatars/avatar.png",
-                            "size": asset_bytes.len()
-                        }
-                    ]
-                }
+                "characters": [{ "id": "arr-1", "name": "Legacy", "data": "{}" }],
+                "assets": [{ "path": "backgrounds/lake.png" }]
             }
-        })
-        .to_string();
-        let zip_path = write_profile_zip_with_asset(
-            "preview-corrupt-asset",
-            &profile_json,
-            "avatars/avatar.png",
-            asset_bytes,
+        });
+        let zip_path = state.data_dir.join("legacy-array.zip");
+        write_zip(
+            &zip_path,
+            &[
+                (
+                    "bundle/marinara-profile.json",
+                    envelope.to_string().as_bytes(),
+                ),
+                ("bundle/backgrounds/lake.png", b"lake-bytes"),
+            ],
         );
-        let mut zip_bytes = std::fs::read(&zip_path).expect("zip should be readable");
-        let offset = zip_bytes
-            .windows(asset_bytes.len())
-            .position(|window| window == asset_bytes)
-            .expect("asset bytes should be present in stored zip entry");
-        zip_bytes[offset] ^= 0xff;
-        std::fs::write(&zip_path, zip_bytes).expect("corrupted zip should write");
 
-        let error = preview_profile_zip(&state, &zip_path)
-            .expect_err("zip preview should reject corrupt asset entries");
+        let preview = preview_profile_zip(&state, &zip_path).unwrap();
+        assert_eq!(preview["sourceFormat"], "legacy-array");
+        assert_eq!(preview["converted"]["applied"], true);
+        assert_eq!(preview["imported"]["characters"], 1);
+        assert_eq!(preview["imported"]["files"], 1);
 
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("Could not read profile asset"));
-        assert!(state
-            .storage
-            .get("chats", "chat-preview")
-            .expect("chat lookup should not fail")
-            .is_none());
+        let mut progress = ProfileImportProgress::disabled();
+        let committed = import_profile_zip_with_progress(&state, &zip_path, &mut progress).unwrap();
+        assert_eq!(committed["success"], true);
+        assert_eq!(committed["sourceFormat"], "legacy-array");
+        assert!(state.storage.get("characters", "arr-1").unwrap().is_some());
+        assert_eq!(
+            fs::read(state.data_dir.join("backgrounds/lake.png")).unwrap(),
+            b"lake-bytes"
+        );
+    }
 
-        let _ = std::fs::remove_file(&zip_path);
+    #[test]
+    fn v1_zip_rejects_missing_json_invalid_zip_and_unknown_format() {
+        let (_guard, state) = temp_state("v1-errors");
+
+        // Invalid ZIP bytes
+        let corrupt = state.data_dir.join("not-a-zip.zip");
+        fs::write(&corrupt, b"not a zip archive").unwrap();
+        assert_eq!(
+            preview_profile_zip(&state, &corrupt).unwrap_err().code,
+            "invalid_input"
+        );
+
+        // Missing marinara-profile.json
+        let no_json = state.data_dir.join("no-json.zip");
+        write_zip(&no_json, &[("avatars/a.png", b"img")]);
+        let err = preview_profile_zip(&state, &no_json).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("missing marinara-profile.json"));
+
+        // Unknown format
+        let unknown = state.data_dir.join("unknown.zip");
+        write_zip(
+            &unknown,
+            &[(
+                "marinara-profile.json",
+                br#"{"type":"marinara_profile","data":{}}"#,
+            )],
+        );
+        let err = preview_profile_zip(&state, &unknown).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert_eq!(err.details.unwrap()["sourceFormat"], "unknown");
+    }
+
+    #[test]
+    fn bounded_profile_json_rejects_declared_and_forged_oversized_payloads() {
+        // Declared size > limit fails immediately.
+        let err = read_bounded_profile_json(Cursor::new(b"{}"), 100, 64).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("too large"));
+
+        // Forged small declared size whose actual JSON exceeds limit fails as too large.
+        let big_json = format!("{{\"k\":\"{}\"}}", "x".repeat(128));
+        let err = read_bounded_profile_json(Cursor::new(big_json.as_bytes()), 10, 64).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("too large"));
+
+        // Small valid JSON padded with trailing spaces past limit fails as too large.
+        let padded = format!("{{}}{}", " ".repeat(128));
+        let err = read_bounded_profile_json(Cursor::new(padded.as_bytes()), 2, 64).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("too large"));
+
+        // Honest payload within cap parses cleanly.
+        let ok = read_bounded_profile_json(Cursor::new(br#"{"ok":true}"#), 11, 64).unwrap();
+        assert_eq!(ok["ok"], true);
     }
 }

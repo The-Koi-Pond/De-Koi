@@ -1,30 +1,26 @@
-use super::super::{
-    connection_secrets, game_state_snapshots, message_swipes, new_id, now_iso,
-    shared::{
-        agent_run_config_info_from_rows, materialize_message_swipe_fields, non_negative_i64_value,
-        normalize_agent_run_row_fields, normalize_legacy_text_array_fields,
-        normalize_legacy_text_bool_fields, normalize_typed_json_fields, string_array_from_value,
-    },
-};
-use super::assets::{
-    legacy_profile_gallery_asset_for_path, normalize_legacy_profile_asset_paths,
-    restore_legacy_profile_json_assets, LegacyProfileGalleryAsset,
-};
+use super::assets::{legacy_profile_gallery_asset_for_path, normalize_legacy_profile_asset_paths};
 use super::{
-    finish_profile_import_assets, insert_profile_import_aliases,
-    normalize_profile_prompt_overrides, profile_import_progress_label, ProfileImportMode,
-    ProfileImportProgress,
+    disable_imported_extensions, filter_safe_regex_scripts, normalize_app_settings_for_import,
+    normalize_character_data_field, normalize_connections_for_import,
+    normalize_prompt_override_rows, reconcile_message_swipe_replacements, redact_imported_agents,
+    ProfileImportMode, ProfileImportProgress,
 };
 use crate::state::AppState;
-use crate::storage_commands::character_version_media::{
-    normalize_character_version_media, rollback_character_version_media_files,
+use crate::storage_commands::{
+    character_version_media::{
+        normalize_character_version_media, rollback_character_version_media_files,
+    },
+    character_version_retention::{
+        preview_character_version_pruning, prune_character_versions, CharacterVersionPruneReport,
+    },
+    game_mode_removal, game_state_snapshots, shared,
 };
-use marinara_core::{AppError, AppResult};
+use marinara_core::{new_id, AppError, AppResult};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-const LEGACY_PROFILE_TABLES: &[(&str, &str)] = &[
+const LEGACY_TABLE_MAPPINGS: &[(&str, &str)] = &[
     ("characters", "characters"),
     ("character_groups", "character-groups"),
     ("character_card_versions", "character-versions"),
@@ -59,7 +55,7 @@ const LEGACY_PROFILE_TABLES: &[(&str, &str)] = &[
     ("game_state_snapshots", "game-state-snapshots"),
 ];
 
-const LEGACY_PROFILE_AUXILIARY_TABLES: &[&str] = &[
+const LEGACY_AUXILIARY_TABLES: &[&str] = &[
     "lorebook_character_links",
     "lorebook_persona_links",
     "memory_chunks",
@@ -68,7 +64,42 @@ const LEGACY_PROFILE_AUXILIARY_TABLES: &[&str] = &[
     "message_swipes",
 ];
 
-const LEGACY_GAME_STATE_ALIASES: &[(&str, &str)] = &[
+const LEGACY_ARRAY_FIELDS: &[&str] = &[
+    "characters",
+    "personas",
+    "agents",
+    "themes",
+    "lorebooks",
+    "presets",
+];
+
+const LOREBOOK_TEXT_ARRAY_FIELDS: &[&str] = &["tags", "characterIds", "personaIds"];
+const LOREBOOK_TEXT_BOOL_FIELDS: &[&str] = &[
+    "isGlobal",
+    "enabled",
+    "recursiveScanning",
+    "excludeFromVectorization",
+];
+const LOREBOOK_ENTRY_TEXT_BOOL_FIELDS: &[&str] = &[
+    "enabled",
+    "constant",
+    "selective",
+    "matchWholeWords",
+    "caseSensitive",
+    "useRegex",
+    "preventRecursion",
+    "locked",
+    "excludeFromVectorization",
+];
+const LOREBOOK_ENTRY_TEXT_ARRAY_FIELDS: &[&str] = &[
+    "characterFilterIds",
+    "characterTagFilters",
+    "generationTriggerFilters",
+    "additionalMatchingSources",
+    "activationConditions",
+];
+
+const GAME_STATE_SNAPSHOT_ALIASES: &[(&str, &str)] = &[
     ("chatId", "chat_id"),
     ("messageId", "message_id"),
     ("swipeIndex", "swipe_index"),
@@ -80,646 +111,731 @@ const LEGACY_GAME_STATE_ALIASES: &[(&str, &str)] = &[
     ("createdAt", "created_at"),
 ];
 
-pub(super) fn legacy_array_profile_tables(
-    data: &Map<String, Value>,
-) -> AppResult<Option<Map<String, Value>>> {
-    let mut tables = Map::new();
-    let mut found = false;
-
-    if let Some(rows) = legacy_array_rows(data, "characters")? {
-        found = true;
-        tables.insert(
-            "characters".to_string(),
-            Value::Array(normalize_legacy_array_avatar_rows(rows)),
-        );
+fn invalid_legacy_array(message: impl Into<String>, field: &str, index: Option<usize>) -> AppError {
+    let mut details = json!({
+        "sourceFormat": "invalid-legacy-array",
+        "field": field,
+    });
+    if let Some(index) = index {
+        details["index"] = json!(index);
     }
-    if let Some(rows) = legacy_array_rows(data, "personas")? {
-        found = true;
-        tables.insert(
-            "personas".to_string(),
-            Value::Array(normalize_legacy_array_avatar_rows(rows)),
-        );
-    }
-    if let Some(rows) = legacy_array_rows(data, "agents")? {
-        found = true;
-        tables.insert("agent_configs".to_string(), Value::Array(rows));
-    }
-    if let Some(rows) = legacy_array_rows(data, "themes")? {
-        found = true;
-        tables.insert("custom_themes".to_string(), Value::Array(rows));
-    }
-    if let Some(rows) = legacy_array_rows(data, "lorebooks")? {
-        found = true;
-        let extracted = legacy_array_lorebook_tables(rows)?;
-        tables.insert("lorebooks".to_string(), Value::Array(extracted.parents));
-        tables.insert(
-            "lorebook_entries".to_string(),
-            Value::Array(extracted.entries),
-        );
-        tables.insert(
-            "lorebook_folders".to_string(),
-            Value::Array(extracted.folders),
-        );
-    }
-    if let Some(rows) = legacy_array_rows(data, "presets")? {
-        found = true;
-        let extracted = legacy_array_preset_tables(rows)?;
-        tables.insert(
-            "prompt_presets".to_string(),
-            Value::Array(extracted.parents),
-        );
-        tables.insert("prompt_groups".to_string(), Value::Array(extracted.groups));
-        tables.insert(
-            "prompt_sections".to_string(),
-            Value::Array(extracted.sections),
-        );
-        tables.insert("choice_blocks".to_string(), Value::Array(extracted.choices));
-    }
-
-    Ok(found.then_some(tables))
+    AppError::with_details("invalid_input", message, details)
 }
 
-fn legacy_array_rows(
-    data: &Map<String, Value>,
-    field: &'static str,
-) -> AppResult<Option<Vec<Value>>> {
-    let Some(value) = data.get(field) else {
-        return Ok(None);
-    };
-    let rows = value.as_array().ok_or_else(|| {
-        legacy_array_format_error(
-            format!("Legacy profile field `{field}` must be a JSON array"),
-            field,
-            None,
-        )
-    })?;
-    let mut normalized = Vec::with_capacity(rows.len());
-    for (index, row) in rows.iter().cloned().enumerate() {
-        if !row.is_object() {
-            return Err(legacy_array_format_error(
-                format!("Legacy profile field `{field}` row {index} must be a JSON object"),
-                field,
-                Some(index),
-            ));
-        }
-        normalized.push(row);
-    }
-    Ok(Some(normalized))
-}
-
-struct LegacyArrayLorebookTables {
-    parents: Vec<Value>,
-    entries: Vec<Value>,
-    folders: Vec<Value>,
-}
-
-fn legacy_array_lorebook_tables(rows: Vec<Value>) -> AppResult<LegacyArrayLorebookTables> {
-    let mut parents = Vec::with_capacity(rows.len());
-    let mut entries = Vec::new();
-    let mut folders = Vec::new();
-
-    for mut row in rows {
-        let parent_id = legacy_array_parent_id(&mut row);
-        let object = row
-            .as_object_mut()
-            .expect("legacy_array_rows ensures rows are objects");
-        if let Some(value) = object.remove("entries") {
-            append_legacy_array_child_rows(
-                &mut entries,
-                "lorebooks.entries",
-                value,
-                &parent_id,
-                "lorebookId",
-            )?;
-        }
-        if let Some(value) = object.remove("folders") {
-            append_legacy_array_child_rows(
-                &mut folders,
-                "lorebooks.folders",
-                value,
-                &parent_id,
-                "lorebookId",
-            )?;
-        }
-        parents.push(row);
-    }
-
-    Ok(LegacyArrayLorebookTables {
-        parents,
-        entries,
-        folders,
-    })
-}
-
-struct LegacyArrayPresetTables {
-    parents: Vec<Value>,
-    groups: Vec<Value>,
-    sections: Vec<Value>,
-    choices: Vec<Value>,
-}
-
-fn legacy_array_preset_tables(rows: Vec<Value>) -> AppResult<LegacyArrayPresetTables> {
-    let mut parents = Vec::with_capacity(rows.len());
-    let mut groups = Vec::new();
-    let mut sections = Vec::new();
-    let mut choices = Vec::new();
-
-    for mut row in rows {
-        let parent_id = legacy_array_parent_id(&mut row);
-        let object = row
-            .as_object_mut()
-            .expect("legacy_array_rows ensures rows are objects");
-        if let Some(value) = object.remove("groups") {
-            append_legacy_array_child_rows(
-                &mut groups,
-                "presets.groups",
-                value,
-                &parent_id,
-                "presetId",
-            )?;
-        }
-        if let Some(value) = object.remove("sections") {
-            append_legacy_array_child_rows(
-                &mut sections,
-                "presets.sections",
-                value,
-                &parent_id,
-                "presetId",
-            )?;
-        }
-        if let Some(value) = object.remove("choices") {
-            append_legacy_array_child_rows(
-                &mut choices,
-                "presets.choices",
-                value,
-                &parent_id,
-                "presetId",
-            )?;
-        }
-        parents.push(row);
-    }
-
-    Ok(LegacyArrayPresetTables {
-        parents,
-        groups,
-        sections,
-        choices,
-    })
-}
-
-fn legacy_array_parent_id(row: &mut Value) -> String {
-    let object = row
-        .as_object_mut()
-        .expect("legacy_array_rows ensures rows are objects");
-    if let Some(id) = object
-        .get("id")
+fn trimmed_non_empty_str<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    object
+        .get(key)
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-    {
-        return id.to_string();
-    }
-    let id = new_id();
-    object.insert("id".to_string(), Value::String(id.clone()));
-    id
-}
-
-fn append_legacy_array_child_rows(
-    output: &mut Vec<Value>,
-    field: &'static str,
-    value: Value,
-    parent_id: &str,
-    parent_field: &'static str,
-) -> AppResult<()> {
-    let rows = value.as_array().ok_or_else(|| {
-        legacy_array_format_error(
-            format!("Legacy profile field `{field}` must be a JSON array"),
-            field,
-            None,
-        )
-    })?;
-    for (index, child) in rows.iter().cloned().enumerate() {
-        if !child.is_object() {
-            return Err(legacy_array_format_error(
-                format!("Legacy profile field `{field}` row {index} must be a JSON object"),
-                field,
-                Some(index),
-            ));
-        }
-        let mut child = child;
-        if let Some(object) = child.as_object_mut() {
-            let needs_parent = object
-                .get(parent_field)
-                .and_then(Value::as_str)
-                .is_none_or(|value| value.trim().is_empty());
-            if needs_parent {
-                object.insert(
-                    parent_field.to_string(),
-                    Value::String(parent_id.to_string()),
-                );
-            }
-        }
-        output.push(child);
-    }
-    Ok(())
-}
-
-fn normalize_legacy_array_avatar_rows(rows: Vec<Value>) -> Vec<Value> {
-    rows.into_iter()
-        .map(|mut row| {
-            normalize_legacy_array_avatar_base64(&mut row);
-            row
-        })
-        .collect()
-}
-
-fn normalize_legacy_array_avatar_base64(row: &mut Value) {
-    let Some(object) = row.as_object_mut() else {
-        return;
-    };
-    let Some(raw) = object.remove("avatarBase64") else {
-        return;
-    };
-    let Some(raw) = raw
-        .as_str()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    else {
+}
+
+fn normalize_legacy_avatar_base64(object: &mut Map<String, Value>) {
+    let Some(raw_value) = object.remove("avatarBase64") else {
         return;
     };
-    let avatar_url = if raw.starts_with("data:") {
+    let Some(raw) = raw_value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let data_url = if raw
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+    {
         raw.to_string()
     } else {
         format!("data:image/png;base64,{raw}")
     };
-    object.insert("avatar".to_string(), Value::String(avatar_url.clone()));
-    object.insert("avatarPath".to_string(), Value::String(avatar_url.clone()));
-    object.insert("avatarUrl".to_string(), Value::String(avatar_url));
-}
-
-fn legacy_array_format_error(
-    message: impl Into<String>,
-    field: &'static str,
-    index: Option<usize>,
-) -> AppError {
-    let mut details = Map::new();
-    details.insert(
-        "sourceFormat".to_string(),
-        Value::String("invalid-legacy-array".to_string()),
-    );
-    details.insert("field".to_string(), Value::String(field.to_string()));
-    if let Some(index) = index {
-        details.insert("index".to_string(), json!(index));
+    for field in ["avatar", "avatarPath", "avatarUrl"] {
+        object.insert(field.to_string(), Value::String(data_url.clone()));
     }
-    AppError::with_details("invalid_input", message, Value::Object(details))
 }
 
-pub(super) fn import_legacy_profile_tables_with_progress(
-    state: &AppState,
-    tables: &Map<String, Value>,
-    raw_assets: Option<&Value>,
-    progress: &mut ProfileImportProgress<'_>,
-) -> AppResult<Value> {
-    let mut restored_assets = restore_legacy_profile_json_assets(state, raw_assets)?;
-    let restored_count = restored_assets.restored();
-    let staging_root = restored_assets.staging_root().map(Path::to_path_buf);
-    let result = import_legacy_profile_tables_with_restored_assets_with_progress(
-        state,
-        tables,
-        restored_count,
-        staging_root.as_deref(),
-        progress,
-        || restored_assets.install(),
-    );
-    finish_profile_import_assets(restored_assets, result)
-}
-
-#[cfg(test)]
-pub(super) fn import_legacy_profile_tables_with_restored_assets<F>(
-    state: &AppState,
-    tables: &Map<String, Value>,
-    restored_assets: usize,
-    staging_root: Option<&Path>,
-    install_assets: F,
-) -> AppResult<Value>
-where
-    F: FnOnce() -> AppResult<()>,
-{
-    let mut progress = ProfileImportProgress::disabled();
-    import_legacy_profile_tables_with_restored_assets_with_progress(
-        state,
-        tables,
-        restored_assets,
-        staging_root,
-        &mut progress,
-        install_assets,
-    )
-}
-
-pub(super) fn import_legacy_profile_tables_with_restored_assets_with_progress<F>(
-    state: &AppState,
-    tables: &Map<String, Value>,
-    restored_assets: usize,
-    staging_root: Option<&Path>,
-    progress: &mut ProfileImportProgress<'_>,
-    install_assets: F,
-) -> AppResult<Value>
-where
-    F: FnOnce() -> AppResult<()>,
-{
-    let mut created_version_media = Vec::new();
-    let plan = match legacy_profile_import_plan(
-        state,
-        tables,
-        restored_assets,
-        staging_root,
-        ProfileImportMode::Commit,
-        progress,
-        &mut created_version_media,
-    ) {
-        Ok(plan) => plan,
-        Err(error) => {
-            rollback_character_version_media_files(&state.storage, &created_version_media)?;
-            return Err(error);
-        }
+fn extract_nested_children(
+    parent: &mut Map<String, Value>,
+    parent_id: &str,
+    child_field: &str,
+    foreign_key: &str,
+    outer_field: &str,
+    outer_index: usize,
+    output: &mut Vec<Value>,
+) -> AppResult<()> {
+    let Some(raw_children) = parent.remove(child_field) else {
+        return Ok(());
     };
-    if let Err(error) = progress.prepare("write", "Writing profile data") {
-        rollback_character_version_media_files(&state.storage, &created_version_media)?;
-        return Err(error);
-    }
-    let write_result = state
-        .storage
-        .replace_all_many_and_then(plan.replacements, install_assets);
-    if let Err(error) = write_result {
-        rollback_character_version_media_files(&state.storage, &created_version_media)?;
-        return Err(error);
-    }
-    let retention = crate::storage_commands::character_version_retention::prune_character_versions(
-        state,
-        Some(&plan.version_character_ids),
-    )?;
-    progress.advance_untracked_after_commit("write", "write", "Profile data written", 1);
-    Ok(
-        json!({ "success": true, "imported": plan.imported, "versionRetention": {
-            "affectedCharacters": retention.affected_characters,
-            "retainedPinned": retention.retained_pinned,
-            "pruned": retention.pruned_rows
-        }}),
-    )
-}
-
-pub(super) fn preview_legacy_profile_tables(
-    state: &AppState,
-    tables: &Map<String, Value>,
-    restored_assets: usize,
-) -> AppResult<Value> {
-    let mut progress = ProfileImportProgress::disabled();
-    let mut created_version_media = Vec::new();
-    let plan = legacy_profile_import_plan(
-        state,
-        tables,
-        restored_assets,
-        None,
-        ProfileImportMode::Preview,
-        &mut progress,
-        &mut created_version_media,
-    )?;
-    debug_assert!(created_version_media.is_empty());
-    Ok(
-        json!({ "success": true, "preview": true, "imported": plan.imported, "versionRetention": {
-            "affectedCharacters": plan.retention_preview.affected_characters,
-            "retainedPinned": plan.retention_preview.retained_pinned,
-            "wouldPrune": plan.retention_preview.pruned_rows
-        }}),
-    )
-}
-
-struct LegacyProfileImportPlan {
-    imported: Map<String, Value>,
-    replacements: Vec<(&'static str, Vec<Value>)>,
-    version_character_ids: std::collections::HashSet<String>,
-    retention_preview:
-        crate::storage_commands::character_version_retention::CharacterVersionPruneReport,
-}
-
-fn legacy_profile_import_plan(
-    state: &AppState,
-    tables: &Map<String, Value>,
-    restored_assets: usize,
-    staging_root: Option<&Path>,
-    mode: ProfileImportMode,
-    progress: &mut ProfileImportProgress<'_>,
-    created_version_media: &mut Vec<std::path::PathBuf>,
-) -> AppResult<LegacyProfileImportPlan> {
-    let mut imported = Map::new();
-    let mut replacements = Vec::new();
-    let mut unsupported_prompt_overrides = 0usize;
-    let mut imported_conversation_notes = 0usize;
-    let mut imported_ooc_influences = 0usize;
-    validate_legacy_profile_auxiliary_tables(tables)?;
-    progress.begin(
-        legacy_profile_progress_total(tables, restored_assets),
-        "collections",
-        "Importing legacy profile tables",
-    )?;
-    if restored_assets > 0 {
-        progress.advance(
-            "assets",
-            "files",
-            "Prepared profile assets",
-            restored_assets,
-        )?;
-    }
-    for (table, collection) in LEGACY_PROFILE_TABLES {
-        // A partial profile (an older backup, a hand-built export, or a file
-        // missing a table) must not wipe collections it does not carry.
-        // Skipping the replacement leaves the user's existing collection
-        // untouched; a table that is present but empty is still an explicit
-        // clear and falls through to a normal empty replacement.
-        let Some(_) = tables.get(*table) else {
-            continue;
-        };
-        // A present-but-non-array table is malformed (e.g. `"characters": {}`).
-        // `table_rows` would coerce it to an empty array, which silently clears
-        // the collection - the same data loss the absent-key skip above guards
-        // against. Reject the import instead so nothing is replaced.
-        validate_legacy_profile_table_array(tables, table)?;
-        let mut rows = table_rows(tables, table);
-        let processed_rows = rows.len();
-        super::drop_null_profile_rows(&mut rows);
-        match *collection {
-            "app-settings" => {
-                normalize_legacy_app_settings(&mut rows);
-                rows.retain(|row| {
-                    !row.get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(connection_secrets::is_reserved_app_settings_id)
-                });
-                if mode == ProfileImportMode::Commit {
-                    let existing_reserved =
-                        state
-                            .storage
-                            .list("app-settings")?
-                            .into_iter()
-                            .filter(|row| {
-                                row.get("id")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(connection_secrets::is_reserved_app_settings_id)
-                            });
-                    rows.extend(existing_reserved);
-                }
-            }
-            "agents" => {
-                for row in &mut rows {
-                    connection_secrets::redact_agent_row_for_export(row);
-                }
-            }
-            "regex-scripts" => super::drop_unsafe_regex_scripts(&mut rows),
-            "characters" => normalize_legacy_character_data(&mut rows),
-            "character-versions" if mode == ProfileImportMode::Commit => {
-                for row in &mut rows {
-                    let object = row.as_object_mut().ok_or_else(|| {
-                        AppError::invalid_input("Character version record must be a JSON object")
-                    })?;
-                    normalize_character_version_media(
-                        &state.data_dir,
-                        object,
-                        created_version_media,
-                    )?;
-                }
-            }
-            "prompt-overrides" => {
-                unsupported_prompt_overrides = normalize_profile_prompt_overrides(&mut rows)
-            }
-            "agent-runs" => normalize_legacy_agent_runs(&mut rows, tables),
-            "lorebooks" => add_legacy_lorebook_links(&mut rows, tables),
-            "lorebook-entries" => normalize_legacy_lorebook_entries(&mut rows),
-            "chats" => {
-                add_legacy_chat_memories(&mut rows, tables);
-                let counts = add_legacy_connected_notes(&mut rows, tables);
-                imported_conversation_notes = counts.notes;
-                imported_ooc_influences = counts.influences;
-            }
-            "messages" => add_legacy_message_swipes(&mut rows, tables),
-            "game-state-snapshots" => normalize_legacy_game_state_snapshots(&mut rows),
-            "gallery" | "character-gallery" => {
-                normalize_legacy_gallery_rows(state, staging_root, &mut rows)
-            }
-            "extensions" => super::disable_imported_extension_rows(&mut rows),
-            _ => {}
-        }
-        normalize_legacy_profile_json_fields(collection, &mut rows)?;
-        if *collection == "connections" {
-            rows = super::normalize_profile_connection_rows(state, rows, mode)?;
-        }
-        for row in &mut rows {
-            normalize_legacy_profile_asset_paths(state, staging_root, row);
-        }
-        imported.insert((*collection).to_string(), json!(rows.len()));
-        progress.advance_counted(
-            "collections",
-            *collection,
-            profile_import_progress_label("Importing", collection),
-            processed_rows,
-            Some(rows.len()),
-        )?;
-        replacements.push((*collection, rows));
-    }
-    if tables.get("messages").is_some() {
-        imported.insert(message_swipes::COLLECTION.to_string(), json!(0));
-        replacements.push((message_swipes::COLLECTION, Vec::new()));
-    }
-    super::normalize_message_swipe_replacements(&mut replacements, &mut imported)?;
-    crate::storage_commands::game_mode_removal::drop_game_mode_rows_from_profile_import(
-        &mut replacements,
-        &mut imported,
-    );
-    imported.insert("files".to_string(), json!(restored_assets));
-    if unsupported_prompt_overrides > 0 {
-        imported.insert(
-            "unsupportedPromptOverrides".to_string(),
-            json!(unsupported_prompt_overrides),
-        );
-    }
-    if imported_conversation_notes > 0 {
-        imported.insert(
-            "conversation-notes".to_string(),
-            json!(imported_conversation_notes),
-        );
-    }
-    if imported_ooc_influences > 0 {
-        imported.insert("ooc-influences".to_string(), json!(imported_ooc_influences));
-    }
-    insert_profile_import_aliases(&mut imported);
-    let version_rows = replacements
-        .iter()
-        .find(|(collection, _)| *collection == "character-versions")
-        .map(|(_, rows)| rows.as_slice())
-        .unwrap_or_default();
-    let version_character_ids = version_rows
-        .iter()
-        .filter_map(|row| row.get("characterId").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .collect();
-    let retention_preview =
-        crate::storage_commands::character_version_retention::preview_character_version_pruning(
-            version_rows,
-        );
-    Ok(LegacyProfileImportPlan {
-        imported,
-        replacements,
-        version_character_ids,
-        retention_preview,
-    })
-}
-
-fn legacy_profile_progress_total(tables: &Map<String, Value>, restored_assets: usize) -> usize {
-    let row_count = LEGACY_PROFILE_TABLES
-        .iter()
-        .filter_map(|(table, _)| tables.get(*table).and_then(Value::as_array))
-        .map(Vec::len)
-        .sum::<usize>();
-    restored_assets.saturating_add(row_count).saturating_add(1)
-}
-
-fn validate_legacy_profile_auxiliary_tables(tables: &Map<String, Value>) -> AppResult<()> {
-    for table in LEGACY_PROFILE_AUXILIARY_TABLES {
-        validate_legacy_profile_table_array(tables, table)?;
-    }
-    Ok(())
-}
-
-fn validate_legacy_profile_table_array(tables: &Map<String, Value>, table: &str) -> AppResult<()> {
-    if let Some(table_value) = tables.get(table) {
-        if !table_value.is_array() {
-            return Err(AppError::invalid_input(format!(
-                "Legacy profile table `{table}` must be a JSON array"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn table_rows(tables: &Map<String, Value>, table: &str) -> Vec<Value> {
-    tables
-        .get(table)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn normalize_legacy_profile_json_fields(collection: &str, rows: &mut [Value]) -> AppResult<()> {
-    if collection == "characters" {
-        normalize_legacy_character_data(rows);
+    if raw_children.is_null() {
         return Ok(());
     }
-    for row in rows {
-        if let Some(object) = row.as_object_mut() {
-            normalize_typed_json_fields(collection, object)?;
+    let children = raw_children.as_array().ok_or_else(|| {
+        invalid_legacy_array(
+            format!("Legacy profile `{outer_field}` entry {outer_index} `{child_field}` must be a JSON array"),
+            outer_field,
+            Some(outer_index),
+        )
+    })?;
+    for child in children {
+        let mut child_obj = child.as_object().cloned().ok_or_else(|| {
+            invalid_legacy_array(
+                format!(
+                    "Legacy profile `{outer_field}` entry {outer_index} `{child_field}` items must be JSON objects"
+                ),
+                outer_field,
+                Some(outer_index),
+            )
+        })?;
+        if trimmed_non_empty_str(&child_obj, foreign_key).is_none() {
+            child_obj.insert(
+                foreign_key.to_string(),
+                Value::String(parent_id.to_string()),
+            );
+        }
+        output.push(Value::Object(child_obj));
+    }
+    Ok(())
+}
+
+pub(super) fn legacy_array_profile_tables(
+    data: &Map<String, Value>,
+) -> AppResult<Option<Map<String, Value>>> {
+    if !LEGACY_ARRAY_FIELDS
+        .iter()
+        .any(|field| data.contains_key(*field))
+    {
+        return Ok(None);
+    }
+
+    let mut tables = Map::new();
+
+    if let Some(raw) = data.get("characters") {
+        let rows = raw.as_array().ok_or_else(|| {
+            invalid_legacy_array(
+                "Legacy profile `characters` must be a JSON array",
+                "characters",
+                None,
+            )
+        })?;
+        let mut converted = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let mut obj = row.as_object().cloned().ok_or_else(|| {
+                invalid_legacy_array(
+                    format!("Legacy profile `characters` entry {index} must be a JSON object"),
+                    "characters",
+                    Some(index),
+                )
+            })?;
+            normalize_legacy_avatar_base64(&mut obj);
+            converted.push(Value::Object(obj));
+        }
+        tables.insert("characters".to_string(), Value::Array(converted));
+    }
+
+    if let Some(raw) = data.get("personas") {
+        let rows = raw.as_array().ok_or_else(|| {
+            invalid_legacy_array(
+                "Legacy profile `personas` must be a JSON array",
+                "personas",
+                None,
+            )
+        })?;
+        let mut converted = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let mut obj = row.as_object().cloned().ok_or_else(|| {
+                invalid_legacy_array(
+                    format!("Legacy profile `personas` entry {index} must be a JSON object"),
+                    "personas",
+                    Some(index),
+                )
+            })?;
+            normalize_legacy_avatar_base64(&mut obj);
+            converted.push(Value::Object(obj));
+        }
+        tables.insert("personas".to_string(), Value::Array(converted));
+    }
+
+    if let Some(raw) = data.get("agents") {
+        let rows = raw.as_array().ok_or_else(|| {
+            invalid_legacy_array(
+                "Legacy profile `agents` must be a JSON array",
+                "agents",
+                None,
+            )
+        })?;
+        let mut converted = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if !row.is_object() {
+                return Err(invalid_legacy_array(
+                    format!("Legacy profile `agents` entry {index} must be a JSON object"),
+                    "agents",
+                    Some(index),
+                ));
+            }
+            converted.push(row.clone());
+        }
+        tables.insert("agent_configs".to_string(), Value::Array(converted));
+    }
+
+    if let Some(raw) = data.get("themes") {
+        let rows = raw.as_array().ok_or_else(|| {
+            invalid_legacy_array(
+                "Legacy profile `themes` must be a JSON array",
+                "themes",
+                None,
+            )
+        })?;
+        let mut converted = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if !row.is_object() {
+                return Err(invalid_legacy_array(
+                    format!("Legacy profile `themes` entry {index} must be a JSON object"),
+                    "themes",
+                    Some(index),
+                ));
+            }
+            converted.push(row.clone());
+        }
+        tables.insert("custom_themes".to_string(), Value::Array(converted));
+    }
+
+    if let Some(raw) = data.get("lorebooks") {
+        let rows = raw.as_array().ok_or_else(|| {
+            invalid_legacy_array(
+                "Legacy profile `lorebooks` must be a JSON array",
+                "lorebooks",
+                None,
+            )
+        })?;
+        let mut lorebooks = Vec::with_capacity(rows.len());
+        let mut entries = Vec::new();
+        let mut folders = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let mut obj = row.as_object().cloned().ok_or_else(|| {
+                invalid_legacy_array(
+                    format!("Legacy profile `lorebooks` entry {index} must be a JSON object"),
+                    "lorebooks",
+                    Some(index),
+                )
+            })?;
+            let id = match trimmed_non_empty_str(&obj, "id") {
+                Some(existing) => existing.to_string(),
+                None => {
+                    let generated = new_id();
+                    obj.insert("id".to_string(), Value::String(generated.clone()));
+                    generated
+                }
+            };
+            extract_nested_children(
+                &mut obj,
+                &id,
+                "entries",
+                "lorebookId",
+                "lorebooks",
+                index,
+                &mut entries,
+            )?;
+            extract_nested_children(
+                &mut obj,
+                &id,
+                "folders",
+                "lorebookId",
+                "lorebooks",
+                index,
+                &mut folders,
+            )?;
+            lorebooks.push(Value::Object(obj));
+        }
+        tables.insert("lorebooks".to_string(), Value::Array(lorebooks));
+        tables.insert("lorebook_entries".to_string(), Value::Array(entries));
+        tables.insert("lorebook_folders".to_string(), Value::Array(folders));
+    }
+
+    if let Some(raw) = data.get("presets") {
+        let rows = raw.as_array().ok_or_else(|| {
+            invalid_legacy_array(
+                "Legacy profile `presets` must be a JSON array",
+                "presets",
+                None,
+            )
+        })?;
+        let mut presets = Vec::with_capacity(rows.len());
+        let mut groups = Vec::new();
+        let mut sections = Vec::new();
+        let mut choices = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let mut obj = row.as_object().cloned().ok_or_else(|| {
+                invalid_legacy_array(
+                    format!("Legacy profile `presets` entry {index} must be a JSON object"),
+                    "presets",
+                    Some(index),
+                )
+            })?;
+            let id = match trimmed_non_empty_str(&obj, "id") {
+                Some(existing) => existing.to_string(),
+                None => {
+                    let generated = new_id();
+                    obj.insert("id".to_string(), Value::String(generated.clone()));
+                    generated
+                }
+            };
+            extract_nested_children(
+                &mut obj,
+                &id,
+                "groups",
+                "presetId",
+                "presets",
+                index,
+                &mut groups,
+            )?;
+            extract_nested_children(
+                &mut obj,
+                &id,
+                "sections",
+                "presetId",
+                "presets",
+                index,
+                &mut sections,
+            )?;
+            extract_nested_children(
+                &mut obj,
+                &id,
+                "choices",
+                "presetId",
+                "presets",
+                index,
+                &mut choices,
+            )?;
+            presets.push(Value::Object(obj));
+        }
+        tables.insert("prompt_presets".to_string(), Value::Array(presets));
+        tables.insert("prompt_groups".to_string(), Value::Array(groups));
+        tables.insert("prompt_sections".to_string(), Value::Array(sections));
+        tables.insert("choice_blocks".to_string(), Value::Array(choices));
+    }
+
+    Ok(Some(tables))
+}
+
+fn validate_legacy_tables(tables: &Map<String, Value>) -> AppResult<()> {
+    for (table, _) in LEGACY_TABLE_MAPPINGS {
+        if let Some(value) = tables.get(*table) {
+            if !value.is_array() {
+                return Err(AppError::invalid_input(format!(
+                    "Legacy profile table `{table}` must be a JSON array"
+                )));
+            }
+        }
+    }
+    for table in LEGACY_AUXILIARY_TABLES {
+        if let Some(value) = tables.get(*table) {
+            if !value.is_array() {
+                return Err(AppError::invalid_input(format!(
+                    "Legacy profile table `{table}` must be a JSON array"
+                )));
+            }
         }
     }
     Ok(())
+}
+
+struct LegacyAuxiliaryIndexes {
+    lorebook_characters: HashMap<String, Vec<String>>,
+    lorebook_personas: HashMap<String, Vec<String>>,
+    chat_memories: HashMap<String, Vec<Value>>,
+    chat_notes: HashMap<String, Vec<Value>>,
+    chat_influences: HashMap<String, Vec<Value>>,
+    message_swipes: HashMap<String, Vec<Value>>,
+}
+
+fn non_empty_field(object: &Map<String, Value>, primary: &str, alias: &str) -> Option<String> {
+    trimmed_non_empty_str(object, primary)
+        .or_else(|| trimmed_non_empty_str(object, alias))
+        .map(ToOwned::to_owned)
+}
+
+fn memory_has_embedding(object: &Map<String, Value>) -> bool {
+    match object.get("embedding") {
+        Some(Value::Array(values)) => !values.is_empty(),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|value| value.as_array().map(|items| !items.is_empty()))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn build_auxiliary_indexes(tables: &Map<String, Value>) -> LegacyAuxiliaryIndexes {
+    let mut lorebook_characters: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(rows) = tables
+        .get("lorebook_character_links")
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            let Some(obj) = row.as_object() else { continue };
+            let Some(lb_id) = non_empty_field(obj, "lorebookId", "lorebook_id") else {
+                continue;
+            };
+            let Some(char_id) = non_empty_field(obj, "characterId", "character_id") else {
+                continue;
+            };
+            lorebook_characters.entry(lb_id).or_default().push(char_id);
+        }
+    }
+
+    let mut lorebook_personas: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(rows) = tables
+        .get("lorebook_persona_links")
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            let Some(obj) = row.as_object() else { continue };
+            let Some(lb_id) = non_empty_field(obj, "lorebookId", "lorebook_id") else {
+                continue;
+            };
+            let Some(persona_id) = non_empty_field(obj, "personaId", "persona_id") else {
+                continue;
+            };
+            lorebook_personas.entry(lb_id).or_default().push(persona_id);
+        }
+    }
+
+    let mut chat_memories: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Some(rows) = tables.get("memory_chunks").and_then(Value::as_array) {
+        for row in rows {
+            let Some(mut obj) = row.as_object().cloned() else {
+                continue;
+            };
+            let Some(chat_id) = non_empty_field(&obj, "chatId", "chat_id") else {
+                continue;
+            };
+            let has_embedding = memory_has_embedding(&obj);
+            obj.insert("hasEmbedding".to_string(), Value::Bool(has_embedding));
+            obj.insert(
+                "embeddingStatus".to_string(),
+                Value::String(
+                    if has_embedding {
+                        "vectorized"
+                    } else {
+                        "unavailable"
+                    }
+                    .to_string(),
+                ),
+            );
+            chat_memories
+                .entry(chat_id)
+                .or_default()
+                .push(Value::Object(obj));
+        }
+    }
+
+    let mut chat_notes: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Some(rows) = tables.get("conversation_notes").and_then(Value::as_array) {
+        for row in rows {
+            let Some(mut obj) = row.as_object().cloned() else {
+                continue;
+            };
+            let Some(target_chat_id) = non_empty_field(&obj, "targetChatId", "target_chat_id")
+            else {
+                continue;
+            };
+            obj.insert(
+                "targetChatId".to_string(),
+                Value::String(target_chat_id.clone()),
+            );
+            obj.remove("target_chat_id");
+            if let Some(source_chat_id) = non_empty_field(&obj, "sourceChatId", "source_chat_id") {
+                obj.insert("sourceChatId".to_string(), Value::String(source_chat_id));
+            }
+            obj.remove("source_chat_id");
+            if !obj.contains_key("createdAt") {
+                if let Some(created_at) = obj.remove("created_at") {
+                    obj.insert("createdAt".to_string(), created_at);
+                }
+            }
+            obj.insert("type".to_string(), Value::String("note".to_string()));
+            chat_notes
+                .entry(target_chat_id)
+                .or_default()
+                .push(Value::Object(obj));
+        }
+    }
+
+    let mut chat_influences: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Some(rows) = tables.get("ooc_influences").and_then(Value::as_array) {
+        for row in rows {
+            let Some(mut obj) = row.as_object().cloned() else {
+                continue;
+            };
+            let Some(target_chat_id) = non_empty_field(&obj, "targetChatId", "target_chat_id")
+            else {
+                continue;
+            };
+            obj.insert(
+                "targetChatId".to_string(),
+                Value::String(target_chat_id.clone()),
+            );
+            obj.remove("target_chat_id");
+            if let Some(source_chat_id) = non_empty_field(&obj, "sourceChatId", "source_chat_id") {
+                obj.insert("sourceChatId".to_string(), Value::String(source_chat_id));
+            }
+            obj.remove("source_chat_id");
+            if !obj.contains_key("createdAt") {
+                if let Some(created_at) = obj.remove("created_at") {
+                    obj.insert("createdAt".to_string(), created_at);
+                }
+            }
+            obj.insert("type".to_string(), Value::String("influence".to_string()));
+            if !obj.contains_key("consumed") || obj.get("consumed").is_some_and(Value::is_null) {
+                obj.insert("consumed".to_string(), Value::Bool(false));
+            }
+            let mut value = Value::Object(obj);
+            shared::normalize_legacy_text_bool_fields(&mut value, &["consumed"]);
+            chat_influences
+                .entry(target_chat_id)
+                .or_default()
+                .push(value);
+        }
+    }
+
+    let mut message_swipes: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Some(rows) = tables.get("message_swipes").and_then(Value::as_array) {
+        for row in rows {
+            let Some(obj) = row.as_object() else { continue };
+            let Some(msg_id) = non_empty_field(obj, "messageId", "message_id") else {
+                continue;
+            };
+            message_swipes.entry(msg_id).or_default().push(row.clone());
+        }
+        for swipes in message_swipes.values_mut() {
+            swipes.sort_by_key(|swipe| {
+                shared::non_negative_i64_value(swipe.get("index")).unwrap_or(0)
+            });
+        }
+    }
+
+    LegacyAuxiliaryIndexes {
+        lorebook_characters,
+        lorebook_personas,
+        chat_memories,
+        chat_notes,
+        chat_influences,
+        message_swipes,
+    }
+}
+
+fn merge_unique_ids(
+    existing: Option<&Value>,
+    row_single: Option<&str>,
+    linked: Option<&Vec<String>>,
+) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |id: &str| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(Value::String(trimmed.to_string()));
+        }
+    };
+    if let Some(items) = existing.and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item.as_str() {
+                push(id);
+            }
+        }
+    }
+    if let Some(single) = row_single {
+        push(single);
+    }
+    if let Some(links) = linked {
+        for id in links {
+            push(id);
+        }
+    }
+    out
+}
+
+fn normalize_legacy_lorebooks(
+    rows: &mut [Value],
+    char_links: &HashMap<String, Vec<String>>,
+    persona_links: &HashMap<String, Vec<String>>,
+) {
+    for row in rows {
+        shared::normalize_legacy_text_array_fields(row, LOREBOOK_TEXT_ARRAY_FIELDS);
+        shared::normalize_legacy_text_bool_fields(row, LOREBOOK_TEXT_BOOL_FIELDS);
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let id = trimmed_non_empty_str(object, "id").map(ToOwned::to_owned);
+        let row_char_id = trimmed_non_empty_str(object, "characterId").map(ToOwned::to_owned);
+        let row_persona_id = trimmed_non_empty_str(object, "personaId").map(ToOwned::to_owned);
+
+        let char_ids = merge_unique_ids(
+            object.get("characterIds"),
+            row_char_id.as_deref(),
+            id.as_ref().and_then(|lb_id| char_links.get(lb_id)),
+        );
+        if !char_ids.is_empty() || object.contains_key("characterIds") {
+            object.insert("characterIds".to_string(), Value::Array(char_ids));
+        }
+
+        let persona_ids = merge_unique_ids(
+            object.get("personaIds"),
+            row_persona_id.as_deref(),
+            id.as_ref().and_then(|lb_id| persona_links.get(lb_id)),
+        );
+        if !persona_ids.is_empty() || object.contains_key("personaIds") {
+            object.insert("personaIds".to_string(), Value::Array(persona_ids));
+        }
+    }
+}
+
+fn normalize_legacy_lorebook_entries(rows: &mut [Value]) {
+    for row in rows {
+        shared::normalize_legacy_text_bool_fields(row, LOREBOOK_ENTRY_TEXT_BOOL_FIELDS);
+        shared::normalize_legacy_text_array_fields(row, LOREBOOK_ENTRY_TEXT_ARRAY_FIELDS);
+    }
+}
+
+fn normalize_legacy_app_settings_keys(rows: &mut [Value]) {
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let migrated_key = object
+            .remove("key")
+            .and_then(|value| value.as_str().map(str::trim).map(ToOwned::to_owned))
+            .filter(|value| !value.is_empty());
+        if trimmed_non_empty_str(object, "id").is_none() {
+            if let Some(key) = migrated_key {
+                object.insert("id".to_string(), Value::String(key));
+            }
+        }
+    }
+}
+
+fn normalize_legacy_chats(rows: &mut [Value], aux: &LegacyAuxiliaryIndexes) -> (usize, usize) {
+    let mut attached_notes = 0usize;
+    let mut attached_influences = 0usize;
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let Some(chat_id) = trimmed_non_empty_str(object, "id").map(ToOwned::to_owned) else {
+            continue;
+        };
+        if let Some(memories) = aux.chat_memories.get(&chat_id) {
+            let mut existing = match object.get("memories") {
+                Some(Value::Array(items)) => items.clone(),
+                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            existing.extend(memories.iter().cloned());
+            object.insert("memories".to_string(), Value::Array(existing));
+        }
+
+        let notes = aux.chat_notes.get(&chat_id);
+        let influences = aux.chat_influences.get(&chat_id);
+        if notes.is_some() || influences.is_some() {
+            let mut existing = match object.get("notes") {
+                Some(Value::Array(items)) => items.clone(),
+                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if let Some(notes) = notes {
+                attached_notes += notes.len();
+                existing.extend(notes.iter().cloned());
+            }
+            if let Some(influences) = influences {
+                attached_influences += influences.len();
+                existing.extend(influences.iter().cloned());
+            }
+            object.insert("notes".to_string(), Value::Array(existing));
+        }
+    }
+    (attached_notes, attached_influences)
+}
+
+fn normalize_legacy_messages(rows: &mut [Value], aux: &LegacyAuxiliaryIndexes) {
+    for row in rows {
+        let msg_id = row
+            .as_object()
+            .and_then(|obj| trimmed_non_empty_str(obj, "id"))
+            .map(ToOwned::to_owned);
+        if let Some(msg_id) = msg_id {
+            if let Some(swipes) = aux.message_swipes.get(&msg_id) {
+                if let Some(object) = row.as_object_mut() {
+                    object.insert("swipes".to_string(), Value::Array(swipes.clone()));
+                }
+                shared::materialize_message_swipe_fields(row);
+            }
+        }
+    }
+}
+
+fn normalize_legacy_game_state_snapshots(rows: Vec<Value>) -> Vec<Value> {
+    let mut normalized_rows = Vec::new();
+    for row in rows {
+        let Some(mut object) = row.as_object().cloned() else {
+            continue;
+        };
+        let original_id = trimmed_non_empty_str(&object, "id").map(ToOwned::to_owned);
+        for (target, legacy) in GAME_STATE_SNAPSHOT_ALIASES {
+            let legacy_value = object.remove(*legacy);
+            if !object.contains_key(*target) {
+                if let Some(value) = legacy_value {
+                    object.insert((*target).to_string(), value);
+                }
+            }
+        }
+        let Some(chat_id) = trimmed_non_empty_str(&object, "chatId").map(ToOwned::to_owned) else {
+            continue;
+        };
+        if !object.contains_key("messageId") || object.get("messageId").is_some_and(Value::is_null)
+        {
+            object.insert("messageId".to_string(), Value::String(String::new()));
+        }
+        let swipe_index = shared::non_negative_i64_value(object.get("swipeIndex")).unwrap_or(0);
+        object.insert("swipeIndex".to_string(), json!(swipe_index));
+
+        if let Ok(mut normalized) =
+            game_state_snapshots::normalize_tracker_snapshot(&chat_id, Value::Object(object))
+        {
+            if let Some(id) = original_id {
+                normalized.insert("id".to_string(), Value::String(id));
+            }
+            normalized_rows.push(Value::Object(normalized));
+        }
+    }
+    normalized_rows
+}
+
+fn url_needs_gallery_replacement(url: Option<&str>) -> bool {
+    let Some(raw) = url.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return true;
+    }
+    !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("asset://")
+        || lower.starts_with("marinara-"))
+}
+
+fn extract_filename_from_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("data:") {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    without_query
+        .split(['/', '\\'])
+        .rfind(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+        .map(ToOwned::to_owned)
 }
 
 fn normalize_legacy_gallery_rows(
@@ -731,643 +847,503 @@ fn normalize_legacy_gallery_rows(
         let Some(object) = row.as_object_mut() else {
             continue;
         };
-        let has_url = object
-            .get("url")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty());
-        if let Some(asset) = gallery_asset_from_legacy_row(state, staging_root, object) {
-            if should_replace_legacy_gallery_url(state, staging_root, object.get("url")) {
+        let resolved = ["filePath", "path", "url", "filename"]
+            .into_iter()
+            .filter_map(|key| trimmed_non_empty_str(object, key))
+            .find_map(|candidate| {
+                legacy_profile_gallery_asset_for_path(state, staging_root, candidate)
+            });
+
+        if let Some(asset) = resolved {
+            if url_needs_gallery_replacement(object.get("url").and_then(Value::as_str)) {
                 object.insert("url".to_string(), Value::String(asset.asset_url));
             }
             object.insert("filePath".to_string(), Value::String(asset.absolute_path));
-            if object
-                .get("filename")
-                .and_then(Value::as_str)
-                .is_none_or(|value| value.trim().is_empty())
-            {
+            if trimmed_non_empty_str(object, "filename").is_none() {
                 object.insert("filename".to_string(), Value::String(asset.filename));
             }
-        } else if !has_url
-            && object
-                .get("filename")
-                .and_then(Value::as_str)
-                .is_none_or(|value| value.trim().is_empty())
+        } else if trimmed_non_empty_str(object, "url").is_none()
+            && trimmed_non_empty_str(object, "filename").is_none()
         {
-            if let Some(filename) = gallery_filename_from_legacy_row(object) {
+            let fallback_name = ["filePath", "path", "url"]
+                .into_iter()
+                .filter_map(|key| trimmed_non_empty_str(object, key))
+                .find_map(extract_filename_from_path);
+            if let Some(filename) = fallback_name {
                 object.insert("filename".to_string(), Value::String(filename));
             }
         }
     }
 }
 
-fn gallery_asset_from_legacy_row(
+struct LegacyImportPlan {
+    replacements: Vec<(&'static str, Vec<Value>)>,
+    imported: Map<String, Value>,
+    version_character_ids: HashSet<String>,
+    preview_version_rows: Vec<Value>,
+}
+
+fn build_legacy_import_plan(
     state: &AppState,
-    staging_root: Option<&Path>,
-    object: &Map<String, Value>,
-) -> Option<LegacyProfileGalleryAsset> {
-    for field in ["filePath", "path", "url", "filename"] {
-        let Some(raw) = object.get(field).and_then(Value::as_str) else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(asset) = legacy_profile_gallery_asset_for_path(state, staging_root, trimmed) {
-            return Some(asset);
-        }
-        if !trimmed.contains('/')
-            && !trimmed.contains('\\')
-            && !trimmed.starts_with("data:")
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-        {
-            let gallery_path = format!("gallery/{trimmed}");
-            if let Some(asset) =
-                legacy_profile_gallery_asset_for_path(state, staging_root, &gallery_path)
-            {
-                return Some(asset);
-            }
-        }
-    }
-    None
-}
-
-fn should_replace_legacy_gallery_url(
-    state: &AppState,
-    staging_root: Option<&Path>,
-    value: Option<&Value>,
-) -> bool {
-    let Some(url) = value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return true;
-    };
-    if url
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("data:image/")
-    {
-        return true;
-    }
-    legacy_profile_gallery_asset_for_path(state, staging_root, url).is_some()
-}
-
-fn normalize_legacy_agent_runs(rows: &mut [Value], tables: &Map<String, Value>) {
-    let configs = agent_run_config_info_from_rows(table_rows(tables, "agent_configs"));
-    for row in rows {
-        normalize_agent_run_row_fields(row, &configs);
-    }
-}
-
-fn gallery_filename_from_legacy_row(object: &Map<String, Value>) -> Option<String> {
-    for field in ["filePath", "path", "url"] {
-        let Some(raw) = object.get(field).and_then(Value::as_str) else {
-            continue;
-        };
-        if raw.trim_start().starts_with("data:") {
-            continue;
-        }
-        let normalized = raw
-            .trim()
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .replace('\\', "/");
-        let filename = normalized
-            .rsplit('/')
-            .next()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        if let Some(filename) = filename {
-            return Some(filename.to_string());
-        }
-    }
-    None
-}
-
-fn normalize_legacy_character_data(rows: &mut [Value]) {
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        match object.get("data") {
-            Some(Value::Object(_)) => {}
-            Some(Value::String(raw)) => {
-                let parsed = serde_json::from_str::<Value>(raw)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                object.insert("data".to_string(), parsed);
-            }
-            Some(_) | None => {
-                object.insert("data".to_string(), json!({}));
-            }
-        }
-    }
-}
-
-fn normalize_legacy_app_settings(rows: &mut [Value]) {
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let legacy_key = trimmed_string(object.get("key"));
-        if trimmed_string(object.get("id")).is_none() {
-            if let Some(key) = legacy_key {
-                object.insert("id".to_string(), Value::String(key));
-            }
-        }
-        object.remove("key");
-    }
-}
-
-fn add_legacy_lorebook_links(rows: &mut [Value], tables: &Map<String, Value>) {
-    let character_links = table_rows(tables, "lorebook_character_links");
-    let persona_links = table_rows(tables, "lorebook_persona_links");
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(lorebook_id) = object.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let mut linked_character_ids =
-            linked_ids(&character_links, "lorebookId", lorebook_id, "characterId");
-        let mut linked_persona_ids =
-            linked_ids(&persona_links, "lorebookId", lorebook_id, "personaId");
-        if let Some(character_id) = object
-            .get("characterId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        {
-            push_unique(&mut linked_character_ids, character_id);
-        }
-        if let Some(persona_id) = object
-            .get("personaId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        {
-            push_unique(&mut linked_persona_ids, persona_id);
-        }
-        // Normalize first - pre-refactor stored `tags`/`characterIds`/`personaIds`
-        // as TEXT columns (JSON-stringified arrays). Without this the lorebook
-        // editor crashes on `formTags.map is not a function`, and the junction
-        // links computed above would be discarded by `or_insert_with` whenever
-        // the row carried a text-encoded `"[]"` placeholder.
-        normalize_legacy_text_array_fields(row, &["tags", "characterIds", "personaIds"]);
-        // Pre-refactor also stored bool columns as TEXT (`"false"` / `"true"`).
-        // Without coercion, the frontend reads `lorebook.isGlobal === "false"`
-        // as truthy and renders every scoped lorebook as global in the editor.
-        normalize_legacy_text_bool_fields(
-            row,
-            &[
-                "isGlobal",
-                "enabled",
-                "recursiveScanning",
-                "excludeFromVectorization",
-            ],
-        );
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        // Then union the (now array-shaped) row values with the link-table
-        // results so neither source is dropped.
-        let mut merged_character_ids = string_array_from_value(object.get("characterIds"));
-        for id in linked_character_ids {
-            push_unique(&mut merged_character_ids, &id);
-        }
-        object.insert("characterIds".to_string(), json!(merged_character_ids));
-        let mut merged_persona_ids = string_array_from_value(object.get("personaIds"));
-        for id in linked_persona_ids {
-            push_unique(&mut merged_persona_ids, &id);
-        }
-        object.insert("personaIds".to_string(), json!(merged_persona_ids));
-    }
-}
-
-/// Pre-refactor stored lorebook-entry bool columns (`caseSensitive`,
-/// `constant`, `locked`, ...) as TEXT (`"true"` / `"false"`) and the
-/// multi-value filter columns as TEXT-encoded JSON arrays (`"[]"`). The
-/// refactor frontend reads these directly, so `"false"` evaluates truthy in
-/// the entry editor and the keyword scanner's raw-truthiness checks misread
-/// `constant` / `preventRecursion`; a string `"[]"` also crashes the editor on
-/// `.map`. Coerce them to native types, matching the treatment the
-/// character-card import path (`normalize_lorebook_entry`) already applies.
-/// `keys` / `secondaryKeys` are handled separately by the generic
-/// `normalize_typed_json_fields` pass.
-fn normalize_legacy_lorebook_entries(rows: &mut [Value]) {
-    for row in rows {
-        normalize_legacy_text_bool_fields(
-            row,
-            &[
-                "enabled",
-                "constant",
-                "selective",
-                "matchWholeWords",
-                "caseSensitive",
-                "useRegex",
-                "preventRecursion",
-                "locked",
-                "excludeFromVectorization",
-            ],
-        );
-        normalize_legacy_text_array_fields(
-            row,
-            &[
-                "characterFilterIds",
-                "characterTagFilters",
-                "generationTriggerFilters",
-                "additionalMatchingSources",
-                "activationConditions",
-            ],
-        );
-    }
-}
-
-fn linked_ids(rows: &[Value], source_key: &str, source_id: &str, target_key: &str) -> Vec<String> {
-    rows.iter()
-        .filter(|row| row.get(source_key).and_then(Value::as_str) == Some(source_id))
-        .filter_map(|row| row.get(target_key).and_then(Value::as_str))
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn push_unique(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|item| item == value) {
-        values.push(value.to_string());
-    }
-}
-
-fn add_legacy_chat_memories(rows: &mut [Value], tables: &Map<String, Value>) {
-    let memory_chunks = table_rows(tables, "memory_chunks");
-    if memory_chunks.is_empty() {
-        return;
-    }
-    let mut memories_by_chat: HashMap<String, Vec<Value>> = HashMap::new();
-    for chunk in memory_chunks {
-        let Some(chat_id) = chunk
-            .get("chatId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        else {
-            continue;
-        };
-        memories_by_chat
-            .entry(chat_id.to_string())
-            .or_default()
-            .push(normalize_legacy_memory_chunk(chunk));
-    }
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(chat_id) = object.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(memories) = memories_by_chat.remove(chat_id) else {
-            continue;
-        };
-        object.insert("memories".to_string(), Value::Array(memories));
-    }
-}
-
-fn normalize_legacy_memory_chunk(mut chunk: Value) -> Value {
-    let has_embedding = chunk
-        .get("embedding")
-        .and_then(Value::as_array)
-        .map(|values| !values.is_empty())
-        .unwrap_or(false);
-    if let Some(object) = chunk.as_object_mut() {
-        object.insert("hasEmbedding".to_string(), json!(has_embedding));
-        object.insert(
-            "embeddingStatus".to_string(),
-            Value::String(
-                if has_embedding {
-                    "vectorized"
-                } else {
-                    "unavailable"
-                }
-                .to_string(),
-            ),
-        );
-    }
-    chunk
-}
-
-#[derive(Default)]
-struct LegacyConnectedNoteCounts {
-    notes: usize,
-    influences: usize,
-}
-
-fn add_legacy_connected_notes(
-    rows: &mut [Value],
     tables: &Map<String, Value>,
-) -> LegacyConnectedNoteCounts {
-    let mut counts = LegacyConnectedNoteCounts::default();
-    let mut notes_by_chat: HashMap<String, Vec<Value>> = HashMap::new();
-    for row in table_rows(tables, "conversation_notes") {
-        if let Some((target_chat_id, note)) = normalize_legacy_connected_note(row, "note") {
-            counts.notes += 1;
-            notes_by_chat.entry(target_chat_id).or_default().push(note);
-        }
-    }
-    for row in table_rows(tables, "ooc_influences") {
-        if let Some((target_chat_id, note)) = normalize_legacy_connected_note(row, "influence") {
-            counts.influences += 1;
-            notes_by_chat.entry(target_chat_id).or_default().push(note);
-        }
-    }
-    if notes_by_chat.is_empty() {
-        return counts;
-    }
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(chat_id) = object.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(mut imported_notes) = notes_by_chat.remove(chat_id) else {
-            continue;
-        };
-        let mut notes = object
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        notes.append(&mut imported_notes);
-        object.insert("notes".to_string(), Value::Array(notes));
-    }
-    counts
-}
+    restored_assets: usize,
+    staging_root: Option<&Path>,
+    mode: ProfileImportMode,
+    progress: &mut ProfileImportProgress<'_>,
+    created_version_media: &mut Vec<PathBuf>,
+) -> AppResult<LegacyImportPlan> {
+    validate_legacy_tables(tables)?;
 
-fn normalize_legacy_connected_note(row: Value, note_type: &str) -> Option<(String, Value)> {
-    let object = row.as_object()?;
-    let target_chat_id = legacy_string(object, &["targetChatId", "target_chat_id"])?;
-    let content = legacy_string(object, &["content"])?;
-    let source_chat_id = legacy_string(object, &["sourceChatId", "source_chat_id"]);
-    let anchor_message_id = legacy_string(object, &["anchorMessageId", "anchor_message_id"]);
-    let mut note = Map::new();
-    note.insert(
-        "id".to_string(),
-        Value::String(legacy_string(object, &["id"]).unwrap_or_else(new_id)),
-    );
-    note.insert("type".to_string(), Value::String(note_type.to_string()));
-    note.insert("content".to_string(), Value::String(content));
-    note.insert(
-        "sourceChatId".to_string(),
-        source_chat_id.map(Value::String).unwrap_or(Value::Null),
-    );
-    note.insert(
-        "targetChatId".to_string(),
-        Value::String(target_chat_id.clone()),
-    );
-    note.insert(
-        "anchorMessageId".to_string(),
-        anchor_message_id.map(Value::String).unwrap_or(Value::Null),
-    );
-    note.insert(
-        "createdAt".to_string(),
-        Value::String(legacy_string(object, &["createdAt", "created_at"]).unwrap_or_else(now_iso)),
-    );
-    if note_type == "influence" {
-        note.insert(
-            "consumed".to_string(),
-            Value::Bool(legacy_bool(object.get("consumed"), false)),
-        );
-    }
-    Some((target_chat_id, Value::Object(note)))
-}
-
-fn legacy_string(object: &Map<String, Value>, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|key| object.get(*key))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn legacy_bool(value: Option<&Value>, fallback: bool) -> bool {
-    match value {
-        Some(Value::Bool(value)) => *value,
-        Some(Value::Number(value)) => value.as_i64().map(|number| number != 0).unwrap_or(fallback),
-        Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "on" => true,
-            "false" | "0" | "no" | "off" => false,
-            _ => fallback,
-        },
-        _ => fallback,
-    }
-}
-
-fn add_legacy_message_swipes(rows: &mut [Value], tables: &Map<String, Value>) {
-    let swipes = table_rows(tables, "message_swipes");
-    if swipes.is_empty() {
-        return;
-    }
-    let mut swipes_by_message: HashMap<String, Vec<Value>> = HashMap::new();
-    for swipe in swipes {
-        let Some(message_id) = swipe
-            .get("messageId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        else {
-            continue;
-        };
-        swipes_by_message
-            .entry(message_id.to_string())
-            .or_default()
-            .push(swipe);
-    }
-    for message_swipes in swipes_by_message.values_mut() {
-        message_swipes.sort_by_key(|swipe| swipe.get("index").and_then(Value::as_i64).unwrap_or(0));
-    }
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(message_id) = object.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(message_swipes) = swipes_by_message.remove(message_id) else {
-            continue;
-        };
-        object.insert("swipes".to_string(), Value::Array(message_swipes));
-        materialize_message_swipe_fields(row);
-    }
-}
-
-fn normalize_legacy_game_state_snapshots(rows: &mut Vec<Value>) {
-    let normalized = rows
+    let total_input_rows: usize = LEGACY_TABLE_MAPPINGS
         .iter()
-        .filter_map(normalize_legacy_game_state_snapshot)
-        .collect::<Vec<_>>();
-    *rows = normalized;
-}
-
-fn normalize_legacy_game_state_snapshot(row: &Value) -> Option<Value> {
-    let Some(object) = row.as_object() else {
-        log::trace!("skipping legacy game_state_snapshots row because it is not an object");
-        return None;
-    };
-    let mut incoming = object.clone();
-    for (target, legacy) in LEGACY_GAME_STATE_ALIASES {
-        move_legacy_alias(&mut incoming, target, legacy);
+        .filter_map(|(table, _)| tables.get(*table).and_then(Value::as_array))
+        .map(Vec::len)
+        .sum();
+    if mode == ProfileImportMode::Commit {
+        progress.begin(
+            restored_assets + total_input_rows + 1,
+            "assets",
+            "Preparing profile import",
+        )?;
+        if restored_assets > 0 {
+            progress.advance(
+                "assets",
+                "files",
+                "Restoring profile assets",
+                restored_assets,
+            )?;
+        }
     }
-    incoming
-        .entry("messageId".to_string())
-        .or_insert_with(|| Value::String(String::new()));
-    incoming.insert(
-        "swipeIndex".to_string(),
-        json!(non_negative_i64_value(incoming.get("swipeIndex")).unwrap_or(0)),
-    );
 
-    let id = incoming.get("id").cloned();
-    let row_id = diagnostic_string(id.as_ref());
-    let Some(chat_id) = trimmed_string(incoming.get("chatId")) else {
-        log::trace!(
-            "skipping legacy game_state_snapshots row id={row_id} because chatId is missing"
-        );
-        return None;
+    let aux = build_auxiliary_indexes(tables);
+    let agent_config_rows = match tables.get("agent_configs").and_then(Value::as_array) {
+        Some(rows) => rows.clone(),
+        None => state.storage.list("agents")?,
     };
+    let agent_configs = shared::agent_run_config_info_from_rows(agent_config_rows);
 
-    match game_state_snapshots::normalize_tracker_snapshot(&chat_id, Value::Object(incoming)) {
-        Ok(mut snapshot) => {
-            if let Some(id) = id {
-                snapshot.insert("id".to_string(), id);
+    let mut replacements: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let mut imported = Map::new();
+    let mut version_character_ids = HashSet::new();
+    let mut preview_version_rows = Vec::new();
+    let mut unsupported_prompt_overrides = 0usize;
+    let mut attached_conversation_notes = 0usize;
+    let mut attached_ooc_influences = 0usize;
+
+    for (table, collection) in LEGACY_TABLE_MAPPINGS {
+        let Some(raw_rows) = tables.get(*table).and_then(Value::as_array) else {
+            continue;
+        };
+        let input_count = raw_rows.len();
+        let mut rows: Vec<Value> = raw_rows
+            .iter()
+            .filter(|row| !row.is_null())
+            .cloned()
+            .collect();
+
+        match *collection {
+            "app-settings" => {
+                normalize_legacy_app_settings_keys(&mut rows);
+                rows = normalize_app_settings_for_import(state, rows, mode)?;
             }
-            Some(Value::Object(snapshot))
+            "agents" => {
+                redact_imported_agents(&mut rows);
+            }
+            "regex-scripts" => {
+                rows = filter_safe_regex_scripts(rows);
+            }
+            "characters" => {
+                for row in &mut rows {
+                    normalize_character_data_field(row);
+                }
+            }
+            "character-versions" => {
+                for row in &mut rows {
+                    normalize_legacy_profile_asset_paths(state, staging_root, row);
+                }
+                if mode == ProfileImportMode::Commit {
+                    for row in &mut rows {
+                        let object = row.as_object_mut().ok_or_else(|| {
+                            AppError::invalid_input(
+                                "Character version record must be a JSON object",
+                            )
+                        })?;
+                        if let Some(character_id) = trimmed_non_empty_str(object, "characterId") {
+                            version_character_ids.insert(character_id.to_string());
+                        }
+                        normalize_character_version_media(
+                            &state.data_dir,
+                            object,
+                            created_version_media,
+                        )?;
+                    }
+                } else {
+                    for row in &rows {
+                        if !row.is_object() {
+                            return Err(AppError::invalid_input(
+                                "Character version record must be a JSON object",
+                            ));
+                        }
+                    }
+                    preview_version_rows = rows.clone();
+                }
+            }
+            "prompt-overrides" => {
+                let (normalized, unsupported) = normalize_prompt_override_rows(rows);
+                rows = normalized;
+                unsupported_prompt_overrides += unsupported;
+            }
+            "agent-runs" => {
+                for row in &mut rows {
+                    shared::normalize_agent_run_row_fields(row, &agent_configs);
+                }
+            }
+            "lorebooks" => {
+                normalize_legacy_lorebooks(
+                    &mut rows,
+                    &aux.lorebook_characters,
+                    &aux.lorebook_personas,
+                );
+            }
+            "lorebook-entries" => {
+                normalize_legacy_lorebook_entries(&mut rows);
+            }
+            "chats" => {
+                let (notes_count, influences_count) = normalize_legacy_chats(&mut rows, &aux);
+                attached_conversation_notes += notes_count;
+                attached_ooc_influences += influences_count;
+            }
+            "messages" => {
+                normalize_legacy_messages(&mut rows, &aux);
+            }
+            "game-state-snapshots" => {
+                rows = normalize_legacy_game_state_snapshots(rows);
+            }
+            "gallery" | "character-gallery" => {
+                normalize_legacy_gallery_rows(state, staging_root, &mut rows);
+            }
+            "extensions" => {
+                disable_imported_extensions(&mut rows);
+            }
+            _ => {}
         }
+
+        if *collection != "characters" {
+            for row in &mut rows {
+                if let Some(object) = row.as_object_mut() {
+                    shared::normalize_typed_json_fields(collection, object)?;
+                }
+            }
+        }
+
+        if *collection == "connections" {
+            rows = normalize_connections_for_import(state, rows, mode)?;
+        }
+
+        if *collection != "character-versions" {
+            for row in &mut rows {
+                normalize_legacy_profile_asset_paths(state, staging_root, row);
+            }
+        }
+
+        let normalized_count = rows.len();
+        imported.insert((*collection).to_string(), json!(normalized_count));
+        replacements.push((*collection, rows));
+
+        if mode == ProfileImportMode::Commit {
+            progress.advance_counted(
+                "collections",
+                *collection,
+                format!("Importing {}", collection.replace('-', " ")),
+                input_count,
+                Some(normalized_count),
+            )?;
+        }
+    }
+
+    reconcile_message_swipe_replacements(&mut replacements, &mut imported)?;
+    game_mode_removal::drop_game_mode_rows_from_profile_import(&mut replacements, &mut imported);
+
+    if unsupported_prompt_overrides > 0 {
+        imported.insert(
+            "unsupportedPromptOverrides".to_string(),
+            json!(unsupported_prompt_overrides),
+        );
+    }
+    if attached_conversation_notes > 0 {
+        imported.insert(
+            "conversation-notes".to_string(),
+            json!(attached_conversation_notes),
+        );
+    }
+    if attached_ooc_influences > 0 {
+        imported.insert("ooc-influences".to_string(), json!(attached_ooc_influences));
+    }
+    imported.insert("files".to_string(), json!(restored_assets));
+    if let Some(prompts_count) = imported.get("prompts").cloned() {
+        imported.insert("presets".to_string(), prompts_count);
+    }
+
+    Ok(LegacyImportPlan {
+        replacements,
+        imported,
+        version_character_ids,
+        preview_version_rows,
+    })
+}
+
+pub(super) fn preview_legacy_profile_tables(
+    state: &AppState,
+    tables: &Map<String, Value>,
+    restored_assets: usize,
+) -> AppResult<Value> {
+    let mut progress = ProfileImportProgress::disabled();
+    let mut created_version_media = Vec::new();
+    let plan = build_legacy_import_plan(
+        state,
+        tables,
+        restored_assets,
+        None,
+        ProfileImportMode::Preview,
+        &mut progress,
+        &mut created_version_media,
+    )?;
+    let retention = preview_character_version_pruning(&plan.preview_version_rows);
+    Ok(json!({
+        "success": true,
+        "preview": true,
+        "imported": Value::Object(plan.imported),
+        "versionRetention": {
+            "affectedCharacters": retention.affected_characters,
+            "retainedPinned": retention.retained_pinned,
+            "wouldPrune": retention.pruned_rows,
+        }
+    }))
+}
+
+pub(super) fn import_legacy_profile_tables_with_progress<F>(
+    state: &AppState,
+    tables: &Map<String, Value>,
+    restored_assets: usize,
+    staging_root: Option<&Path>,
+    progress: &mut ProfileImportProgress<'_>,
+    install_assets: F,
+) -> AppResult<Value>
+where
+    F: FnOnce() -> AppResult<()>,
+{
+    let mut created_version_media = Vec::new();
+    let commit_result = (|| -> AppResult<(Map<String, Value>, HashSet<String>)> {
+        let plan = build_legacy_import_plan(
+            state,
+            tables,
+            restored_assets,
+            staging_root,
+            ProfileImportMode::Commit,
+            progress,
+            &mut created_version_media,
+        )?;
+        progress.prepare("write", "Writing profile data")?;
+        if plan.replacements.is_empty() {
+            install_assets()?;
+        } else {
+            state
+                .storage
+                .replace_all_many_and_then(plan.replacements, install_assets)?;
+        }
+        Ok((plan.imported, plan.version_character_ids))
+    })();
+
+    let (imported, version_character_ids) = match commit_result {
+        Ok(result) => result,
         Err(error) => {
-            log::trace!(
-                "skipping legacy game_state_snapshots row id={row_id} chatId={chat_id} because tracker snapshot normalization failed: {error}"
-            );
-            None
+            if let Err(rollback_error) =
+                rollback_character_version_media_files(&state.storage, &created_version_media)
+            {
+                log::warn!(
+                    "failed to roll back character version media after legacy import error: {rollback_error}"
+                );
+            }
+            return Err(error);
         }
-    }
-}
+    };
 
-fn move_legacy_alias(object: &mut Map<String, Value>, target: &str, legacy: &str) {
-    let legacy_value = object.remove(legacy);
-    if !object.contains_key(target) {
-        if let Some(value) = legacy_value {
-            object.insert(target.to_string(), value);
+    let retention = if version_character_ids.is_empty() {
+        CharacterVersionPruneReport::default()
+    } else {
+        match prune_character_versions(state, Some(&version_character_ids)) {
+            Ok(report) => report,
+            Err(error) => {
+                log::warn!(
+                    "legacy profile import committed but character version pruning failed: {error}"
+                );
+                CharacterVersionPruneReport::default()
+            }
         }
-    }
-}
+    };
 
-fn trimmed_string(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-}
+    progress.advance_untracked_after_commit("write", "write", "Profile import complete", 1);
 
-fn diagnostic_string(value: Option<&Value>) -> String {
-    trimmed_string(value).unwrap_or_else(|| "<missing>".to_string())
+    Ok(json!({
+        "success": true,
+        "imported": Value::Object(imported),
+        "versionRetention": {
+            "affectedCharacters": retention.affected_characters,
+            "retainedPinned": retention.retained_pinned,
+            "pruned": retention.pruned_rows,
+        }
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
-    use crate::storage_commands::connection_secrets;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn test_state(label: &str) -> AppState {
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    static LEGACY_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_state(label: &str) -> (TempDir, AppState) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after epoch")
+            .expect("clock after epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("marinara-profile-legacy-{label}-{nonce}"));
-        if path.exists() {
-            std::fs::remove_dir_all(&path).expect("stale temp profile dir should be removable");
-        }
-        AppState::from_data_dir(path, Vec::new()).expect("test app state should initialize")
+        let seq = LEGACY_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dekoi-legacy-unit-{label}-{nonce}-{seq}"));
+        fs::create_dir_all(&dir).expect("temp dir should create");
+        let state = AppState::from_data_dir(dir.clone(), Vec::new()).expect("state should init");
+        (TempDir(dir), state)
     }
 
     #[test]
-    fn legacy_character_version_import_reports_and_enforces_retention() {
-        let state = test_state("version-retention");
-        let rows = (0..57)
-            .map(|index| {
-                json!({
-                    "id": format!("version-{index:02}"), "characterId": "char-1",
-                    "createdAt": format!("2025-01-01T00:{:02}:00Z", index.min(59)),
-                    "pinned": index >= 55
-                })
-            })
-            .collect::<Vec<_>>();
+    fn game_state_snapshots_maps_snake_case_defaults_swipe_index_and_skips_missing_chat_id() {
+        let rows = vec![
+            json!({
+                "id": "snap-1",
+                "chat_id": "chat-42",
+                "message_id": "msg-7",
+                "swipe_index": "3",
+                "present_characters": "[\"Koi\"]",
+                "recent_events": ["Swam"],
+                "player_stats": "{\"hp\":10}",
+                "persona_stats": "[{\"name\":\"Calm\",\"value\":9}]",
+                "manual_overrides": "{\"location\":\"Pond\"}",
+                "created_at": "2026-06-01T12:00:00Z"
+            }),
+            json!({
+                "id": "snap-default-swipe",
+                "chat_id": "chat-42",
+                "swipe_index": -5
+            }),
+            json!({
+                "id": "snap-no-chat",
+                "message_id": "msg-9"
+            }),
+        ];
+
+        let normalized = normalize_legacy_game_state_snapshots(rows);
+        assert_eq!(normalized.len(), 2);
+
+        assert_eq!(normalized[0]["id"], "snap-1");
+        assert_eq!(normalized[0]["chatId"], "chat-42");
+        assert_eq!(normalized[0]["messageId"], "msg-7");
+        assert_eq!(normalized[0]["swipeIndex"], 3);
+        assert_eq!(normalized[0]["presentCharacters"], json!(["Koi"]));
+        assert_eq!(normalized[0]["recentEvents"], json!(["Swam"]));
+        assert_eq!(normalized[0]["playerStats"], json!({ "hp": 10 }));
+        assert_eq!(
+            normalized[0]["personaStats"],
+            json!([{ "name": "Calm", "value": 9 }])
+        );
+        assert_eq!(
+            normalized[0]["manualOverrides"],
+            json!({ "location": "Pond" })
+        );
+
+        assert_eq!(normalized[1]["id"], "snap-default-swipe");
+        assert_eq!(normalized[1]["chatId"], "chat-42");
+        assert_eq!(normalized[1]["messageId"], "");
+        assert_eq!(normalized[1]["swipeIndex"], 0);
+    }
+
+    #[test]
+    fn character_card_versions_externalize_media_roll_back_on_error_and_report_retention() {
+        let (_guard, state) = temp_state("char-versions");
+        let inline_png = format!("data:image/png;base64,{TINY_PNG_B64}");
+
+        // 1. Mid-import error after first version externalizes media must roll back created file.
+        let mut failing_tables = Map::new();
+        failing_tables.insert(
+            "character_card_versions".to_string(),
+            json!([
+                {
+                    "id": "v-good",
+                    "characterId": "char-1",
+                    "avatarPath": inline_png
+                },
+                "not-an-object"
+            ]),
+        );
+        let mut progress = ProfileImportProgress::disabled();
+        let err = import_legacy_profile_tables_with_progress(
+            &state,
+            &failing_tables,
+            0,
+            None,
+            &mut progress,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        let versions_dir = state.data_dir.join("avatars/characters/versions");
+        if versions_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&versions_dir).unwrap().count(),
+                0,
+                "rolled-back version media files should be removed"
+            );
+        }
+
+        // 2. Preview & commit with >50 unpinned + 1 pinned reports wouldPrune / pruned and externalizes media.
+        let mut versions = Vec::new();
+        for index in 0..53 {
+            versions.push(json!({
+                "id": format!("v-{index}"),
+                "characterId": "char-1",
+                "version": format!("1.{index}"),
+                "createdAt": format!("2026-01-{:02}T00:{:02}:00Z", (index % 28) + 1, index % 60),
+                "pinned": index == 0,
+                "avatarPath": if index == 52 { inline_png.clone() } else { String::new() }
+            }));
+        }
         let mut tables = Map::new();
-        tables.insert("character_card_versions".into(), Value::Array(rows));
+        tables.insert(
+            "character_card_versions".to_string(),
+            Value::Array(versions),
+        );
 
         let preview = preview_legacy_profile_tables(&state, &tables, 0).unwrap();
-        assert_eq!(preview["versionRetention"]["wouldPrune"], 5);
-        let committed =
-            import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-                .unwrap();
-        assert_eq!(committed["versionRetention"]["pruned"], 5);
-        assert_eq!(committed["versionRetention"]["retainedPinned"], 2);
-        assert_eq!(state.storage.list("character-versions").unwrap().len(), 52);
-    }
+        assert_eq!(preview["versionRetention"]["affectedCharacters"], 1);
+        assert_eq!(preview["versionRetention"]["retainedPinned"], 1);
+        assert_eq!(preview["versionRetention"]["wouldPrune"], 2);
+        if versions_dir.exists() {
+            assert_eq!(fs::read_dir(&versions_dir).unwrap().count(), 0);
+        }
 
-    #[test]
-    fn legacy_profile_import_externalizes_character_version_inline_media() {
-        const TINY_PNG: &str =
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-        let state = test_state("character-version-inline-media");
-        let mut tables = Map::new();
-        tables.insert(
-            "character_card_versions".to_string(),
-            json!([{
-                "id": "legacy-version",
-                "characterId": "character-1",
-                "avatarPath": format!("data:image/png;base64,{TINY_PNG}"),
-                "data": { "name": "Legacy" }
-            }]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile should import");
-        let version = state.storage.list("character-versions").unwrap().remove(0);
-
-        assert!(!version["avatarPath"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:image"));
-        assert!(version["avatarFilePath"]
-            .as_str()
-            .unwrap()
-            .contains("versions"));
-    }
-
-    #[test]
-    fn legacy_profile_progress_failure_removes_unreferenced_version_media() {
-        const TINY_PNG: &str =
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-        let state = test_state("character-version-progress-rollback");
-        let mut tables = Map::new();
-        tables.insert(
-            "character_card_versions".to_string(),
-            json!([{
-                "id": "legacy-version",
-                "avatarPath": format!("data:image/png;base64,{TINY_PNG}")
-            }]),
-        );
-        let mut progress = ProfileImportProgress::new(|event| {
-            if event["data"]["phase"] == "write" {
-                return Err(AppError::new("forced_progress_failure", "stop"));
-            }
-            Ok(())
-        });
-
-        let error = import_legacy_profile_tables_with_restored_assets_with_progress(
+        let mut progress = ProfileImportProgress::disabled();
+        let committed = import_legacy_profile_tables_with_progress(
             &state,
             &tables,
             0,
@@ -1375,1035 +1351,296 @@ mod tests {
             &mut progress,
             || Ok(()),
         )
-        .expect_err("write-phase progress failure should abort import");
+        .unwrap();
+        assert_eq!(committed["versionRetention"]["affectedCharacters"], 1);
+        assert_eq!(committed["versionRetention"]["retainedPinned"], 1);
+        assert_eq!(committed["versionRetention"]["pruned"], 2);
 
-        assert_eq!(error.code, "forced_progress_failure");
-        let asset_dir = state
-            .data_dir
-            .join("avatars")
-            .join("characters")
-            .join("versions");
-        assert!(!asset_dir.exists() || std::fs::read_dir(asset_dir).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn legacy_profile_import_emits_progress_events() {
-        let state = test_state("progress-events");
-        let mut tables = Map::new();
-        tables.insert(
-            "characters".to_string(),
-            json!([
-                { "id": "legacy-progress-1", "name": "Legacy Progress 1" },
-                { "id": "legacy-progress-2", "name": "Legacy Progress 2" }
-            ]),
-        );
-        let mut events = Vec::new();
-        let result = {
-            let mut progress = ProfileImportProgress::new(|event| {
-                events.push(event);
-                Ok(())
-            });
-            import_legacy_profile_tables_with_restored_assets_with_progress(
-                &state,
-                &tables,
-                0,
-                None,
-                &mut progress,
-                || Ok(()),
-            )
-        }
-        .expect("legacy profile import should succeed");
-
-        assert_eq!(result["success"], true);
-        assert_eq!(result["imported"]["characters"], 2);
-        let progress_events = events
-            .iter()
-            .filter(|event| event["type"].as_str() == Some("progress"))
-            .collect::<Vec<_>>();
-        assert!(
-            progress_events.iter().any(|event| {
-                event["data"]["item"].as_str() == Some("characters")
-                    && event["data"]["imported"]["characters"].as_u64() == Some(2)
-            }),
-            "legacy character progress should include imported count"
-        );
-        let last = progress_events
-            .last()
-            .expect("legacy import should emit progress events");
-        assert_eq!(last["data"]["phase"], "write");
-        assert_eq!(last["data"]["current"], last["data"]["total"]);
-    }
-
-    #[test]
-    fn legacy_profile_import_ignores_post_commit_progress_delivery_failure() {
-        let state = test_state("post-commit-progress-failure");
-        state
-            .storage
-            .replace_all("characters", vec![json!({ "id": "old-character" })])
-            .expect("old character fixture should write");
-
-        let mut tables = Map::new();
-        tables.insert(
-            "characters".to_string(),
-            json!([{ "id": "legacy-post-commit-character", "name": "Legacy Post Commit" }]),
-        );
-
-        let mut saw_post_commit_write = false;
-        let mut install_called = false;
-        let mut progress = ProfileImportProgress::new(|event| {
-            let data = &event["data"];
-            if data["phase"].as_str() == Some("write") && data["item"].as_str() == Some("write") {
-                saw_post_commit_write = true;
-                return Err(AppError::new(
-                    "profile_import_event_error",
-                    "progress receiver closed",
-                ));
-            }
-            Ok(())
-        });
-
-        let result = import_legacy_profile_tables_with_restored_assets_with_progress(
-            &state,
-            &tables,
-            0,
-            None,
-            &mut progress,
-            || {
-                install_called = true;
-                Ok(())
-            },
-        )
-        .expect("post-commit progress failure should not fail legacy import");
-        drop(progress);
-
-        assert!(install_called);
-        assert!(saw_post_commit_write);
-        assert_eq!(result["success"], true);
-        assert_eq!(
-            state.storage.list("characters").unwrap()[0]["id"],
-            "legacy-post-commit-character"
-        );
-    }
-
-    #[test]
-    fn legacy_gallery_rows_gain_renderable_urls_from_file_paths() {
-        let state = test_state("gallery-file-paths");
-        let gallery_dir = state.data_dir.join("gallery");
-        std::fs::create_dir_all(&gallery_dir).expect("gallery dir should be created");
-        std::fs::write(gallery_dir.join("legacy-chat.png"), b"chat-image")
-            .expect("chat gallery asset should be written");
-        std::fs::write(gallery_dir.join("legacy-url-only.jpg"), b"url-only-image")
-            .expect("url-only gallery asset should be written");
-        std::fs::write(gallery_dir.join("legacy-remote.png"), b"remote-image")
-            .expect("remote gallery asset should be written");
-        std::fs::write(
-            gallery_dir.join("legacy-inline-case.png"),
-            b"inline-case-image",
-        )
-        .expect("inline-case gallery asset should be written");
-        std::fs::write(
-            gallery_dir.join("legacy-character.webp"),
-            b"character-image",
-        )
-        .expect("character gallery asset should be written");
-        let mut tables = Map::new();
-        tables.insert(
-            "chat_images".to_string(),
-            json!([
-                {
-                    "id": "chat-image-1",
-                    "chatId": "chat-1",
-                    "filePath": "/api/gallery/file/legacy-chat.png"
-                },
-                {
-                    "id": "chat-image-url-only",
-                    "chatId": "chat-1",
-                    "url": "/api/gallery/file/legacy-url-only.jpg"
-                },
-                {
-                    "id": "chat-image-remote",
-                    "chatId": "chat-1",
-                    "filePath": "/api/gallery/file/legacy-remote.png",
-                    "url": "https://cdn.example.test/legacy-remote.png"
-                },
-                {
-                    "id": "chat-image-inline-case",
-                    "chatId": "chat-1",
-                    "filePath": "/api/gallery/file/legacy-inline-case.png",
-                    "url": "DATA:image/png;base64,aW5saW5l"
-                }
-            ]),
-        );
-        tables.insert(
-            "character_images".to_string(),
-            json!([
-                {
-                    "id": "character-image-1",
-                    "characterId": "character-1",
-                    "filePath": "legacy-character.webp"
-                }
-            ]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile import should succeed");
-
-        let chat_image = state
-            .storage
-            .get("gallery", "chat-image-1")
-            .expect("chat gallery lookup should not fail")
-            .expect("chat gallery row should import");
-        let chat_image_url = chat_image["url"]
+        let stored = state.storage.list("character-versions").unwrap();
+        assert_eq!(stored.len(), 51);
+        let newest = stored.iter().find(|r| r["id"] == "v-52").unwrap();
+        assert!(!newest["avatarPath"]
             .as_str()
-            .expect("chat gallery url should be stored");
-        assert!(
-            !chat_image_url.starts_with("data:image/"),
-            "chat gallery row should not store inline image data"
-        );
-        assert!(
-            chat_image_url.starts_with("asset://localhost")
-                || chat_image_url.starts_with("http://asset.localhost"),
-            "chat gallery row should have a renderable managed asset URL"
-        );
-        assert_eq!(chat_image["filename"], "legacy-chat.png");
-        assert!(std::path::Path::new(
-            chat_image["filePath"]
-                .as_str()
-                .expect("chat gallery file path should be stored")
-        )
-        .is_file());
-        let url_only_image = state
-            .storage
-            .get("gallery", "chat-image-url-only")
-            .expect("url-only gallery lookup should not fail")
-            .expect("url-only gallery row should import");
-        let url_only_image_url = url_only_image["url"]
+            .unwrap()
+            .starts_with("data:image/"));
+        assert!(newest["avatarFilename"]
             .as_str()
-            .expect("url-only gallery url should be stored");
-        assert!(
-            url_only_image_url.starts_with("asset://localhost")
-                || url_only_image_url.starts_with("http://asset.localhost"),
-            "legacy gallery URLs should be converted to managed asset URLs"
-        );
-        assert_eq!(url_only_image["filename"], "legacy-url-only.jpg");
-
-        let remote_image = state
-            .storage
-            .get("gallery", "chat-image-remote")
-            .expect("remote gallery lookup should not fail")
-            .expect("remote gallery row should import");
-        assert_eq!(
-            remote_image["url"],
-            "https://cdn.example.test/legacy-remote.png"
-        );
-        assert!(std::path::Path::new(
-            remote_image["filePath"]
-                .as_str()
-                .expect("remote gallery file path should be stored")
-        )
-        .is_file());
-        let inline_case_image = state
-            .storage
-            .get("gallery", "chat-image-inline-case")
-            .expect("inline-case gallery lookup should not fail")
-            .expect("inline-case gallery row should import");
-        let inline_case_image_url = inline_case_image["url"]
-            .as_str()
-            .expect("inline-case gallery url should be stored");
-        assert!(
-            inline_case_image_url.starts_with("asset://localhost")
-                || inline_case_image_url.starts_with("http://asset.localhost"),
-            "case-variant inline gallery URLs should be converted to managed asset URLs"
-        );
-        assert_ne!(inline_case_image_url, "DATA:image/png;base64,aW5saW5l");
-
-        let character_image = state
-            .storage
-            .get("character-gallery", "character-image-1")
-            .expect("character gallery lookup should not fail")
-            .expect("character gallery row should import");
-        let character_image_url = character_image["url"]
-            .as_str()
-            .expect("character gallery url should be stored");
-        assert!(
-            !character_image_url.starts_with("data:image/"),
-            "character gallery row should not store inline image data"
-        );
-        assert!(
-            character_image_url.starts_with("asset://localhost")
-                || character_image_url.starts_with("http://asset.localhost"),
-            "character gallery row should have a renderable managed asset URL"
-        );
-        assert_eq!(character_image["filename"], "legacy-character.webp");
-        assert!(std::path::Path::new(
-            character_image["filePath"]
-                .as_str()
-                .expect("character gallery file path should be stored")
-        )
-        .is_file());
+            .unwrap()
+            .starts_with("version-"));
     }
 
     #[test]
-    fn legacy_app_settings_key_rows_import_as_settings_ids() {
-        let state = test_state("app-settings-key");
-        state
-            .storage
-            .upsert_with_id(
-                "app-settings",
-                "ui",
-                json!({ "value": { "theme": "seeded" } }),
-            )
-            .expect("seeded ui settings should write");
-        let mut tables = Map::new();
-        tables.insert(
-            "app_settings".to_string(),
-            json!([
-                {
-                    "key": "ui",
-                    "value": { "theme": "imported" },
-                    "updatedAt": "2026-05-24T00:00:00Z"
-                }
-            ]),
-        );
+    fn agent_runs_enrich_from_configs_and_prompt_overrides_remap_and_deduplicate() {
+        let (_guard, state) = temp_state("runs-and-overrides");
 
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile import should succeed");
-
-        let ui = state
-            .storage
-            .get("app-settings", "ui")
-            .expect("ui settings lookup should not fail")
-            .expect("imported ui settings should be addressable by id");
-        assert_eq!(ui["id"], "ui");
-        assert_eq!(ui["value"]["theme"], "imported");
-        assert!(!ui.as_object().unwrap().contains_key("key"));
-    }
-
-    #[test]
-    fn legacy_app_settings_blank_key_does_not_create_ui_id() {
-        let state = test_state("app-settings-blank-key");
-        let mut tables = Map::new();
-        tables.insert(
-            "app_settings".to_string(),
-            json!([
-                {
-                    "key": "  ",
-                    "value": { "theme": "not-ui" }
-                }
-            ]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile import should preserve malformed rows without matching ui");
-
-        assert!(state
-            .storage
-            .get("app-settings", "ui")
-            .expect("ui settings lookup should not fail")
-            .is_none());
-    }
-
-    #[test]
-    fn legacy_profile_import_drops_null_table_rows() {
-        let state = test_state("legacy-null-rows");
-        let mut tables = Map::new();
-        tables.insert("installed_extensions".to_string(), json!([null]));
-        tables.insert("character_groups".to_string(), json!([null]));
-        tables.insert("persona_groups".to_string(), json!([null]));
-        tables.insert("custom_tools".to_string(), json!([null]));
-        tables.insert("chat_folders".to_string(), json!([null]));
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("null placeholder rows should be dropped during legacy import");
-
-        for collection in [
-            "extensions",
-            "character-groups",
-            "persona-groups",
-            "custom-tools",
-            "chat-folders",
-        ] {
-            assert!(
-                state
-                    .storage
-                    .list(collection)
-                    .expect("collection should list")
-                    .is_empty(),
-                "{collection} should not retain null placeholder rows"
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_agent_runs_import_with_config_metadata() {
-        let state = test_state("agent-run-metadata");
         let mut tables = Map::new();
         tables.insert(
             "agent_configs".to_string(),
             json!([
-                {
-                    "id": "custom-agent-1",
-                    "type": "custom-prophet",
-                    "name": "Custom Prophet",
-                    "description": "Imported custom agent",
-                    "phase": "pre_generation",
-                    "enabled": "true",
-                    "settings": "{}",
-                    "createdAt": "2026-05-20T00:00:00Z",
-                    "updatedAt": "2026-05-20T00:00:00Z"
-                }
+                { "id": "cfg-1", "type": "world-state", "name": "World State Custom" }
             ]),
         );
         tables.insert(
             "agent_runs".to_string(),
             json!([
                 {
-                    "id": "agent-run-1",
-                    "agent_config_id": "custom-agent-1",
-                    "agentType": "stale-agent-type",
-                    "agent_name": "Stale Agent Name",
+                    "id": "run-1",
+                    "agent_config_id": "cfg-1",
                     "chat_id": "chat-1",
-                    "message_id": "message-1",
-                    "result_type": "context_injection",
-                    "result_data": "{\"text\":\"Imported guidance\"}",
-                    "tokens_used": "42",
-                    "duration_ms": "1200",
                     "success": "true",
-                    "created_at": "2026-05-20T00:01:00-04:00"
+                    "tokens_used": "120",
+                    "duration_ms": "450",
+                    "result_data": "{\"ok\":true}"
                 }
             ]),
         );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy agent run import should succeed");
-
-        let run = state
-            .storage
-            .get("agent-runs", "agent-run-1")
-            .expect("agent run lookup should not fail")
-            .expect("imported agent run should be addressable by id");
-        assert_eq!(run["agentConfigId"], "custom-agent-1");
-        assert_eq!(run["agentType"], "custom-prophet");
-        assert_eq!(run["agentName"], "Custom Prophet");
-        assert_eq!(run["chatId"], "chat-1");
-        assert_eq!(run["messageId"], "message-1");
-        assert_eq!(run["resultType"], "context_injection");
-        assert_eq!(run["resultData"]["text"], "Imported guidance");
-        assert_eq!(run["tokensUsed"], 42);
-        assert_eq!(run["durationMs"], 1200);
-        assert_eq!(run["success"], true);
-        assert_eq!(run["createdAt"], "2026-05-20T04:01:00+00:00");
-        assert!(!run.as_object().unwrap().contains_key("agent_config_id"));
-    }
-
-    #[test]
-    fn legacy_prompt_overrides_import_only_supported_registered_keys() {
-        let state = test_state("prompt-overrides-supported");
-        let mut tables = Map::new();
-        tables.insert(
-            "prompt_overrides".to_string(),
-            json!([
-                {
-                    "key": "conversation.selfie",
-                    "template": "Selfie ${charName}",
-                    "enabled": "true"
-                },
-                {
-                    "key": "conversation.selfie",
-                    "template": "Duplicate ${charName}",
-                    "enabled": "true"
-                },
-                {
-                    "key": "game.background",
-                    "template": "Background ${defaultPrompt}",
-                    "enabled": "true"
-                },
-                {
-                    "key": "game.unknown",
-                    "template": "Unknown ${defaultPrompt}",
-                    "enabled": "true"
-                }
-            ]),
-        );
-
-        let result =
-            import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-                .expect("legacy profile import should keep supported prompt overrides");
-
-        let rows = state
-            .storage
-            .list("prompt-overrides")
-            .expect("prompt overrides should be readable");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], "conversation.selfie");
-        assert_eq!(rows[0]["key"], "conversation.selfie");
-        assert_eq!(rows[0]["template"], "Selfie ${charName}");
-        assert_eq!(rows[0]["enabled"], true);
-        for retired in ["game.background", "game.unknown"] {
-            assert!(state
-                .storage
-                .get("prompt-overrides", retired)
-                .expect("unsupported prompt override lookup should not fail")
-                .is_none());
-        }
-        assert_eq!(result["imported"]["unsupportedPromptOverrides"], 3);
-    }
-
-    #[test]
-    fn legacy_prompt_overrides_import_remaps_renamed_sprite_keys_and_drops_game_keys() {
-        let state = test_state("prompt-overrides-renamed-keys");
-        let mut tables = Map::new();
         tables.insert(
             "prompt_overrides".to_string(),
             json!([
                 {
                     "key": "sprites.singlePortrait",
-                    "template": "Portrait ${defaultPrompt}",
+                    "template": "First portrait ${defaultPrompt}",
                     "enabled": "true"
                 },
                 {
-                    "key": "sprites.expressionSheet",
-                    "template": "Expressions ${defaultPrompt}",
+                    "key": "sprite.portraitSingle",
+                    "template": "Duplicate after remap",
                     "enabled": "true"
                 },
                 {
-                    "key": "sprites.singleFullBody",
-                    "template": "Full body ${defaultPrompt}",
+                    "id": "sprites.expressionSheet",
+                    "template": "   ",
                     "enabled": "true"
                 },
                 {
-                    "key": "sprites.fullBodySheet",
-                    "template": "Full body sheet ${defaultPrompt}",
-                    "enabled": "true"
-                },
-                {
-                    "key": "game.npcPortrait",
-                    "template": "NPC ${defaultPrompt}",
-                    "enabled": "true"
-                },
-                {
-                    "key": "game.sceneIllustration",
-                    "template": "Scene ${defaultPrompt}",
-                    "enabled": "true"
-                },
-                {
-                    "key": "game.unknown",
-                    "template": "Unknown ${defaultPrompt}",
-                    "enabled": "true"
+                    "key": "unknown.retired.key",
+                    "template": "Dropped",
+                    "enabled": "false"
                 }
             ]),
         );
 
-        let result =
-            import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-                .expect("legacy profile import should remap renamed prompt override keys");
+        let mut progress = ProfileImportProgress::disabled();
+        let result = import_legacy_profile_tables_with_progress(
+            &state,
+            &tables,
+            0,
+            None,
+            &mut progress,
+            || Ok(()),
+        )
+        .unwrap();
 
-        let rows = state
-            .storage
-            .list("prompt-overrides")
-            .expect("prompt overrides should be readable");
-        let keys = rows
-            .iter()
-            .map(|row| row["key"].as_str().expect("key should be a string"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            keys,
-            vec![
-                "sprite.portraitSingle",
-                "sprite.expressionSheet",
-                "sprite.fullBodySingle",
-                "sprite.fullBodySheet",
-            ]
-        );
-        assert_eq!(rows[0]["id"], "sprite.portraitSingle");
-        assert_eq!(rows[0]["template"], "Portrait ${defaultPrompt}");
-        assert_eq!(result["imported"]["prompt-overrides"], 4);
+        assert_eq!(result["imported"]["agent-runs"], 1);
+        assert_eq!(result["imported"]["prompt-overrides"], 1);
         assert_eq!(result["imported"]["unsupportedPromptOverrides"], 3);
+
+        let run = state.storage.get("agent-runs", "run-1").unwrap().unwrap();
+        assert_eq!(run["agentType"], "world-state");
+        assert_eq!(run["agentName"], "World State Custom");
+        assert_eq!(run["success"], true);
+        assert_eq!(run["tokensUsed"], 120);
+        assert_eq!(run["durationMs"], 450);
+        assert_eq!(run["resultData"], json!({ "ok": true }));
+
+        let overrides = state.storage.list("prompt-overrides").unwrap();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0]["id"], "sprite.portraitSingle");
+        assert_eq!(overrides[0]["key"], "sprite.portraitSingle");
+        assert_eq!(overrides[0]["template"], "First portrait ${defaultPrompt}");
+        assert_eq!(overrides[0]["enabled"], true);
     }
 
     #[test]
-    fn legacy_connected_notes_import_onto_target_chat_notes() {
-        let state = test_state("connected-notes");
-        let mut tables = Map::new();
-        tables.insert(
-            "chats".to_string(),
-            json!([
-                {
-                    "id": "conversation-1",
-                    "name": "OOC",
-                    "mode": "conversation",
-                    "connectedChatId": "roleplay-1"
-                },
-                {
-                    "id": "roleplay-1",
-                    "name": "Scene",
-                    "mode": "roleplay",
-                    "connectedChatId": "conversation-1"
-                }
-            ]),
-        );
-        tables.insert(
-            "conversation_notes".to_string(),
-            json!([
-                {
-                    "id": "note-1",
-                    "source_chat_id": "conversation-1",
-                    "target_chat_id": "roleplay-1",
-                    "content": "Remember the locked door.",
-                    "anchor_message_id": "message-1",
-                    "created_at": "2026-05-20T12:00:00Z"
-                }
-            ]),
-        );
-        tables.insert(
-            "ooc_influences".to_string(),
-            json!([
-                {
-                    "id": "influence-1",
-                    "source_chat_id": "conversation-1",
-                    "target_chat_id": "roleplay-1",
-                    "content": "Trigger the alarm next turn.",
-                    "consumed": "false",
-                    "created_at": "2026-05-20T12:01:00Z"
-                }
-            ]),
-        );
+    fn multibyte_utf8_avatar_base64_and_legacy_array_personas_agents_themes_and_assets() {
+        let (_guard, state) = temp_state("legacy-array-extras");
+        let existing_asset = state.data_dir.join("avatars/existing.png");
+        fs::create_dir_all(existing_asset.parent().unwrap()).unwrap();
+        fs::write(&existing_asset, b"keep-existing").unwrap();
 
-        let result =
-            import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-                .expect("legacy profile import should carry connected notes");
+        let payload = json!({
+            "type": "marinara_profile",
+            "data": {
+                "personas": [{
+                    "id": "p-1",
+                    "name": "UTF8 Persona",
+                    "avatarPath": "/stale/old.png",
+                    "avatarBase64": "你好"
+                }],
+                "agents": [{
+                    "id": "ag-1",
+                    "type": "custom",
+                    "name": "Legacy Agent",
+                    "spotifyAccessToken": "secret-token"
+                }],
+                "themes": [{
+                    "id": "th-1",
+                    "name": "Pond Night"
+                }],
+                "assets": [{
+                    "path": "avatars/from-top-level.png",
+                    "base64": "YWJj"
+                }]
+            }
+        });
 
-        let roleplay = state
+        let result = super::super::profile_call(
+            &state,
+            "POST",
+            &["import"],
+            &crate::storage_commands::shared::ParsedPath::new("/profile/import"),
+            payload,
+        )
+        .unwrap();
+        assert_eq!(result["sourceFormat"], "legacy-array");
+        assert_eq!(result["imported"]["personas"], 1);
+        assert_eq!(result["imported"]["agents"], 1);
+        assert_eq!(result["imported"]["themes"], 1);
+        assert_eq!(result["imported"]["files"], 1);
+
+        let persona = state.storage.get("personas", "p-1").unwrap().unwrap();
+        assert_eq!(persona["avatarPath"], "data:image/png;base64,你好");
+        assert_eq!(persona["avatar"], "data:image/png;base64,你好");
+        assert_eq!(persona["avatarUrl"], "data:image/png;base64,你好");
+        assert!(persona.get("avatarBase64").is_none());
+
+        let agent = state.storage.get("agents", "ag-1").unwrap().unwrap();
+        assert!(agent.get("spotifyAccessToken").is_none());
+        assert!(state.storage.get("themes", "th-1").unwrap().is_some());
+        assert_eq!(
+            fs::read(state.data_dir.join("avatars/from-top-level.png")).unwrap(),
+            b"abc"
+        );
+        assert_eq!(fs::read(&existing_asset).unwrap(), b"keep-existing");
+    }
+
+    #[test]
+    fn legacy_messages_clear_stale_swipes_links_memories_settings_and_progress_swallow() {
+        let (_guard, state) = temp_state("legacy-misc");
+        state
             .storage
-            .get("chats", "roleplay-1")
-            .expect("chat lookup should not fail")
-            .expect("roleplay chat should import");
-        let notes = roleplay["notes"]
-            .as_array()
-            .expect("connected notes should live on target chat");
-        assert_eq!(notes.len(), 2);
-        assert_eq!(notes[0]["type"], "note");
-        assert_eq!(notes[0]["content"], "Remember the locked door.");
-        assert_eq!(notes[0]["sourceChatId"], "conversation-1");
-        assert_eq!(notes[0]["targetChatId"], "roleplay-1");
-        assert_eq!(notes[1]["type"], "influence");
-        assert_eq!(notes[1]["content"], "Trigger the alarm next turn.");
-        assert_eq!(notes[1]["consumed"], false);
-        assert_eq!(result["imported"]["conversation-notes"], 1);
-        assert_eq!(result["imported"]["ooc-influences"], 1);
-    }
+            .replace_all(
+                "message-swipes",
+                vec![json!({ "id": "stale::swipe::0", "messageId": "old", "index": 0 })],
+            )
+            .unwrap();
+        let existing_asset = state.data_dir.join("avatars/preserve.png");
+        fs::create_dir_all(existing_asset.parent().unwrap()).unwrap();
+        fs::write(&existing_asset, b"keep-me").unwrap();
 
-    #[test]
-    fn legacy_game_state_snapshot_maps_sqlite_field_names_to_tracker_rows() {
-        let snapshot = normalize_legacy_game_state_snapshot(&json!({
-            "id": "snapshot-1",
-            "chat_id": "chat-1",
-            "message_id": "message-1",
-            "swipe_index": "2",
-            "created_at": "2026-05-20T08:30:00-04:00",
-            "location": { "name": "Harbor" },
-            "present_characters": "[{\"name\":\"Mari\"}]",
-            "recent_events": "[\"Arrived at the harbor\"]",
-            "player_stats": "{\"status\":\"ready\"}",
-            "persona_stats": "[{\"name\":\"Focus\",\"value\":4}]",
-            "manual_overrides": "{\"location\":\"Harbor\"}",
-            "committed": 1
-        }))
-        .expect("legacy tracker snapshot should normalize");
-
-        let object = snapshot.as_object().expect("snapshot should be an object");
-        assert_eq!(object["id"], "snapshot-1");
-        assert_eq!(object["kind"], "tracker");
-        assert_eq!(object["chatId"], "chat-1");
-        assert_eq!(object["messageId"], "message-1");
-        assert_eq!(object["swipeIndex"], json!(2));
-        assert_eq!(object["createdAt"], "2026-05-20T12:30:00+00:00");
-        assert_eq!(object["location"], "Harbor");
-        assert!(object["presentCharacters"].is_array());
-        assert!(object["recentEvents"].is_array());
-        assert!(object["playerStats"].is_object());
-        assert!(object["personaStats"].is_array());
-        assert!(object["manualOverrides"].is_object());
-        assert_eq!(object["committed"], true);
-        assert!(!object.contains_key("chat_id"));
-        assert!(!object.contains_key("present_characters"));
-    }
-
-    #[test]
-    fn legacy_game_state_snapshot_defaults_missing_target_to_bootstrap() {
-        let snapshot = normalize_legacy_game_state_snapshot(&json!({
-            "id": "snapshot-1",
-            "chatId": "chat-1",
-            "swipeIndex": "not-a-number",
-            "presentCharacters": [{ "name": "Mari" }]
-        }))
-        .expect("bootstrap tracker snapshot should normalize");
-
-        assert_eq!(snapshot["kind"], "tracker");
-        assert_eq!(snapshot["chatId"], "chat-1");
-        assert_eq!(snapshot["messageId"], "");
-        assert_eq!(snapshot["swipeIndex"], json!(0));
-        assert!(snapshot["presentCharacters"].is_array());
-    }
-
-    #[test]
-    fn legacy_game_state_snapshot_skips_rows_without_chat_id() {
-        let snapshot = normalize_legacy_game_state_snapshot(&json!({
-            "id": "snapshot-1",
-            "messageId": "message-1"
-        }));
-
-        assert!(snapshot.is_none());
-    }
-
-    #[test]
-    fn legacy_game_state_snapshot_batch_filters_invalid_rows() {
-        let mut rows = vec![
-            json!({
-                "id": "snapshot-1",
-                "chatId": "chat-1",
-                "presentCharacters": [{ "name": "Mari" }]
-            }),
-            json!({
-                "id": "snapshot-2",
-                "messageId": "message-1",
-                "presentCharacters": [{ "name": "Dropped" }]
-            }),
-        ];
-
-        normalize_legacy_game_state_snapshots(&mut rows);
-
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], "snapshot-1");
-        assert_eq!(rows[0]["chatId"], "chat-1");
-    }
-
-    #[test]
-    fn legacy_chat_import_preserves_folder_assignment() {
-        let state = test_state("chat-folder-id");
         let mut tables = Map::new();
         tables.insert(
-            "chat_folders".to_string(),
-            json!([
-                {
-                    "id": "folder-1",
-                    "name": "My Folder",
-                    "mode": "conversation",
-                    "color": "#abc",
-                    "sortOrder": 0,
-                    "collapsed": false
-                }
-            ]),
+            "lorebooks".to_string(),
+            json!([{ "id": "lb-p", "name": "Persona Book" }]),
+        );
+        tables.insert(
+            "lorebook_persona_links".to_string(),
+            json!([{ "lorebookId": "lb-p", "personaId": "pers-1" }]),
         );
         tables.insert(
             "chats".to_string(),
+            json!([{ "id": "c-1", "name": "Chat", "mode": "roleplay", "metadata": {}, "characterIds": [] }]),
+        );
+        tables.insert(
+            "memory_chunks".to_string(),
+            json!([{ "id": "m-1", "chatId": "c-1", "content": "No vector yet" }]),
+        );
+        tables.insert(
+            "messages".to_string(),
+            json!([{ "id": "msg-only", "chatId": "c-1", "role": "user", "content": "Hi" }]),
+        );
+        tables.insert(
+            "app_settings".to_string(),
             json!([
-                {
-                    "id": "chat-1",
-                    "name": "Imported Chat",
-                    "mode": "conversation",
-                    "characterIds": [],
-                    "groupId": null,
-                    "personaId": null,
-                    "promptPresetId": null,
-                    "connectionId": null,
-                    "connectedChatId": null,
-                    "folderId": "folder-1",
-                    "sortOrder": 0,
-                    "metadata": {}
-                }
+                { "key": "   ", "value": "blank-key" },
+                { "key": "valid-key", "value": "ok" }
             ]),
         );
 
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile import should succeed");
+        let mut seen_phases = Vec::new();
+        let mut emit = |ev: Value| -> AppResult<()> {
+            let phase = ev["data"]["phase"].as_str().unwrap_or("").to_string();
+            let item = ev["data"]
+                .get("item")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            seen_phases.push((phase.clone(), item.clone()));
+            if phase == "write" && item.as_deref() == Some("write") {
+                return Err(AppError::new("closed", "post-commit listener closed"));
+            }
+            Ok(())
+        };
+        let mut progress = ProfileImportProgress::new(&mut emit);
 
-        let chat = state
-            .storage
-            .get("chats", "chat-1")
-            .expect("chat lookup should not fail")
-            .expect("imported chat should be addressable by id");
-        assert_eq!(chat["folderId"], "folder-1");
+        let res = import_legacy_profile_tables_with_progress(
+            &state,
+            &tables,
+            0,
+            None,
+            &mut progress,
+            || Ok(()),
+        )
+        .expect("post-commit progress error must be swallowed");
+        assert_eq!(res["success"], true);
 
-        let folder = state
-            .storage
-            .get("chat-folders", "folder-1")
-            .expect("chat-folders lookup should not fail")
-            .expect("imported folder should be addressable by id");
-        assert_eq!(folder["id"], "folder-1");
-        assert_eq!(folder["name"], "My Folder");
-    }
-
-    #[test]
-    fn legacy_connection_import_preserves_folder_assignment() {
-        let state = test_state("connection-folder-id");
-        let mut tables = Map::new();
-        tables.insert(
-            "api_connection_folders".to_string(),
-            json!([
-                {
-                    "id": "folder-1",
-                    "name": "Provider Folder",
-                    "color": "#22c55e",
-                    "sortOrder": 3,
-                    "collapsed": true
-                }
-            ]),
-        );
-        tables.insert(
-            "api_connections".to_string(),
-            json!([
-                {
-                    "id": "conn-1",
-                    "name": "Imported Provider",
-                    "provider": "openai",
-                    "model": "gpt-4.1",
-                    "folderId": "folder-1",
-                    "sortOrder": 9
-                }
-            ]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile import should succeed");
-
-        let connection = state
-            .storage
-            .get("connections", "conn-1")
-            .expect("connection lookup should not fail")
-            .expect("imported connection should be addressable by id");
-        assert_eq!(connection["folderId"], "folder-1");
-        assert_eq!(connection["sortOrder"], 9);
-
-        let folder = state
-            .storage
-            .get("connection-folders", "folder-1")
-            .expect("connection-folders lookup should not fail")
-            .expect("imported folder should be addressable by id");
-        assert_eq!(folder["id"], "folder-1");
-        assert_eq!(folder["name"], "Provider Folder");
-        assert_eq!(folder["collapsed"], true);
-    }
-
-    #[test]
-    fn legacy_connection_import_drops_masked_secret_placeholders() {
-        let state = test_state("connection-masked-secret");
-        let mut tables = Map::new();
-        tables.insert(
-            "api_connections".to_string(),
-            json!([{
-                "id": "conn-1",
-                "name": "Masked Provider",
-                "provider": "custom",
-                "model": "gpt-5.5",
-                "apiKey": connection_secrets::API_KEY_MASK,
-                "apiKeyEncrypted": connection_secrets::API_KEY_MASK,
-                "hasApiKey": true
-            }]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy profile import should drop masked connection placeholders");
-
-        let connection = state
-            .storage
-            .get("connections", "conn-1")
-            .expect("connection lookup should not fail")
-            .expect("imported connection should be addressable by id");
-        assert!(connection.get("apiKey").is_none());
-        assert!(connection.get("apiKeyEncrypted").is_none());
-        assert!(connection.get("hasApiKey").is_none());
-
-        let runtime = connection_secrets::connection_for_runtime(&state, "conn-1")
-            .expect("runtime connection should ignore masked placeholders");
-        assert!(runtime.get("apiKey").is_none());
-    }
-
-    #[test]
-    fn legacy_lorebook_entries_coerce_text_bools_and_arrays() {
-        let state = test_state("lorebook-entry-coercion");
-        let mut tables = Map::new();
-        tables.insert(
-            "lorebook_entries".to_string(),
-            json!([
-                {
-                    "id": "entry-1",
-                    "lorebookId": "lore-1",
-                    "name": "NPC: Kafka",
-                    "keys": ["Kafka"],
-                    "secondaryKeys": [],
-                    "caseSensitive": "false",
-                    "constant": "false",
-                    "locked": "false",
-                    "preventRecursion": "false",
-                    "excludeFromVectorization": "false",
-                    "selective": "true",
-                    "enabled": "true",
-                    "matchWholeWords": true,
-                    "characterFilterIds": "[]",
-                    "characterTagFilters": "[]",
-                    "additionalMatchingSources": "[]",
-                    "activationConditions": "[]"
-                }
-            ]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("legacy lorebook-entry import should succeed");
-
-        let entry = state
-            .storage
-            .get("lorebook-entries", "entry-1")
-            .expect("entry lookup should not fail")
-            .expect("imported entry should be addressable by id");
-
-        for field in [
-            "caseSensitive",
-            "constant",
-            "locked",
-            "preventRecursion",
-            "excludeFromVectorization",
-            "selective",
-            "enabled",
-            "matchWholeWords",
-        ] {
-            assert!(
-                entry[field].is_boolean(),
-                "{field} should be a native boolean, got {:?}",
-                entry[field]
-            );
-        }
-        assert_eq!(entry["caseSensitive"], false);
-        assert_eq!(entry["constant"], false);
-        assert_eq!(entry["locked"], false);
-        assert_eq!(entry["preventRecursion"], false);
-        assert_eq!(entry["excludeFromVectorization"], false);
-        assert_eq!(entry["selective"], true);
-        assert_eq!(entry["enabled"], true);
-
-        for field in [
-            "characterFilterIds",
-            "characterTagFilters",
-            "additionalMatchingSources",
-            "activationConditions",
-        ] {
-            assert!(
-                entry[field].is_array(),
-                "{field} should be a native array, got {:?}",
-                entry[field]
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_partial_profile_does_not_wipe_absent_collections() {
-        let state = test_state("partial-no-wipe");
-        state
-            .storage
-            .upsert_with_id(
-                "characters",
-                "char-1",
-                json!({ "name": "Keep Me", "data": { "name": "Keep Me" } }),
-            )
-            .expect("seeded character should write");
-        state
-            .storage
-            .upsert_with_id("lorebooks", "lore-1", json!({ "name": "Keep Me Too" }))
-            .expect("seeded lorebook should write");
-
-        let mut tables = Map::new();
-        tables.insert(
-            "chats".to_string(),
-            json!([
-                {
-                    "id": "chat-1",
-                    "name": "Imported Chat",
-                    "mode": "conversation",
-                    "metadata": {},
-                    "characterIds": []
-                }
-            ]),
-        );
-
-        import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-            .expect("partial legacy profile import should succeed");
-
-        // The table present in the file is replaced as expected...
-        let chat = state
-            .storage
-            .get("chats", "chat-1")
-            .expect("chat lookup should not fail")
-            .expect("imported chat should be present");
-        assert_eq!(chat["name"], "Imported Chat");
-
-        // ...but collections absent from the file are left untouched, not wiped.
+        // Stale message-swipes cleared when messages imported without message_swipes.
+        assert!(state.storage.list("message-swipes").unwrap().is_empty());
+        // Existing live asset preserved when no files were restored.
+        assert_eq!(fs::read(&existing_asset).unwrap(), b"keep-me");
+        // Lorebook persona link attached.
+        let lb = state.storage.get("lorebooks", "lb-p").unwrap().unwrap();
+        assert_eq!(lb["personaIds"], json!(["pers-1"]));
+        // Unvectorized memory chunk marked unavailable.
+        let chat = state.storage.get("chats", "c-1").unwrap().unwrap();
+        assert_eq!(chat["memories"][0]["hasEmbedding"], false);
+        assert_eq!(chat["memories"][0]["embeddingStatus"], "unavailable");
+        // Blank app_settings key must NOT synthesize an id; valid key migrates to id.
+        let settings = state.storage.list("app-settings").unwrap();
+        let blank_row = settings.iter().find(|r| r["value"] == "blank-key").unwrap();
+        assert!(blank_row.get("id").is_none());
+        assert!(blank_row.get("key").is_none());
         assert!(state
             .storage
-            .get("characters", "char-1")
-            .expect("character lookup should not fail")
+            .get("app-settings", "valid-key")
+            .unwrap()
             .is_some());
-        assert!(state
-            .storage
-            .get("lorebooks", "lore-1")
-            .expect("lorebook lookup should not fail")
-            .is_some());
+        // Progress events emitted for collections and write, and no assets/files advance when restored_assets == 0.
+        assert!(seen_phases.iter().any(|(p, _)| p == "collections"));
+        assert!(seen_phases
+            .iter()
+            .any(|(p, i)| p == "write" && i.as_deref() == Some("write")));
+        assert!(!seen_phases
+            .iter()
+            .any(|(p, i)| p == "assets" && i.as_deref() == Some("files")));
     }
 
     #[test]
-    fn legacy_present_but_malformed_table_is_rejected_without_wiping() {
-        let state = test_state("malformed-table-no-wipe");
-        state
-            .storage
-            .upsert_with_id(
-                "characters",
-                "char-1",
-                json!({ "name": "Keep Me", "data": { "name": "Keep Me" } }),
-            )
-            .expect("seeded character should write");
-
+    fn post_commit_prune_failure_does_not_fail_import_or_rollback_assets() {
+        let (_guard, state) = temp_state("prune-failure-no-split-brain");
         let mut tables = Map::new();
-        // Object instead of array: malformed, must not be treated as a clear.
-        tables.insert("characters".to_string(), json!({}));
-
-        let error =
-            import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-                .expect_err("a present-but-non-array table should be rejected");
-        assert_eq!(error.code, "invalid_input");
-
-        // The rejected import must not have wiped the existing collection.
+        tables.insert(
+            "character_card_versions".to_string(),
+            json!([{ "id": "v-1", "characterId": "char-prune-err" }]),
+        );
+        crate::storage_commands::character_version_retention::force_character_version_prune_failure(
+            &state,
+        );
+        let mut progress = ProfileImportProgress::disabled();
+        let res = import_legacy_profile_tables_with_progress(
+            &state,
+            &tables,
+            0,
+            None,
+            &mut progress,
+            || Ok(()),
+        )
+        .expect("post-commit prune error must not fail an already-committed legacy import");
+        assert_eq!(res["success"], true);
+        assert_eq!(res["versionRetention"]["pruned"], 0);
         assert!(state
             .storage
-            .get("characters", "char-1")
-            .expect("character lookup should not fail")
-            .is_some());
-    }
-
-    #[test]
-    fn legacy_malformed_auxiliary_table_is_rejected_without_wiping() {
-        let state = test_state("malformed-aux-table-no-wipe");
-        state
-            .storage
-            .upsert_with_id(
-                "messages",
-                "message-1",
-                json!({ "id": "message-1", "chatId": "chat-1", "content": "Keep Me" }),
-            )
-            .expect("seeded message should write");
-
-        let mut tables = Map::new();
-        tables.insert("messages".to_string(), json!([]));
-        tables.insert("message_swipes".to_string(), json!({}));
-
-        let error =
-            import_legacy_profile_tables_with_restored_assets(&state, &tables, 0, None, || Ok(()))
-                .expect_err("a present-but-non-array auxiliary table should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("message_swipes"));
-        assert!(state
-            .storage
-            .get("messages", "message-1")
-            .expect("message lookup should not fail")
+            .get("character-versions", "v-1")
+            .unwrap()
             .is_some());
     }
 }

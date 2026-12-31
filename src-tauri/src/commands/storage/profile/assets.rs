@@ -2,14 +2,21 @@ use super::super::images::percent_encode_component;
 use super::super::media_uploads::file_path_asset_url;
 use crate::state::AppState;
 use base64::{engine::general_purpose, Engine as _};
-use marinara_core::{AppError, AppResult};
-use serde_json::{json, Value};
+use marinara_core::{now_millis, AppError, AppResult};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
-const PROFILE_ASSET_DIRS: &[&str] = &[
+pub(super) const MAX_PROFILE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_LEGACY_INLINE_AVATAR_BYTES: u64 = 32 * 1024 * 1024;
+
+const MANAGED_ASSET_ROOTS: &[&str] = &[
     "avatars",
     "sprites",
     "backgrounds",
@@ -20,90 +27,318 @@ const PROFILE_ASSET_DIRS: &[&str] = &[
     "lorebooks/images",
     "voice-notes",
 ];
-pub(super) const MAX_PROFILE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
-pub(super) const PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
-const OLD_ASSET_MARKERS: &[&str] = &[
-    "/api/avatars/file/",
-    "api/avatars/file/",
-    "avatars/file/",
-    "/api/backgrounds/file/",
-    "api/backgrounds/file/",
-    "backgrounds/file/",
-    "/api/gallery/file/",
-    "api/gallery/file/",
-    "gallery/file/",
-    "/api/sprites/file/",
-    "api/sprites/file/",
-    "sprites/file/",
-    "/api/agents/images/file/",
-    "api/agents/images/file/",
-    "agents/images/file/",
-    "agents/images/",
-    "/api/connections/images/file/",
-    "api/connections/images/file/",
-    "connections/images/file/",
-    "connections/images/",
+const SORTED_MANAGED_ASSET_ROOTS: &[&str] = &[
+    "avatars",
+    "backgrounds",
+    "entity-images",
+    "fonts",
+    "gallery",
+    "knowledge-sources",
+    "lorebooks/images",
+    "sprites",
+    "voice-notes",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LegacyProfileAssetKind {
-    Avatar,
-    Background,
-    AgentImage,
-    ConnectionImage,
-    LorebookImage,
-    FileDataUrl,
-}
+const LEGACY_ASSET_FIELDS: &[&str] = &[
+    "avatar",
+    "avatarPath",
+    "avatarUrl",
+    "imagePath",
+    "imageUrl",
+    "background",
+    "backgroundUrl",
+    "sprite",
+    "spritePath",
+    "spriteUrl",
+];
 
-struct LegacyProfileAsset {
-    value: String,
-    absolute_path: String,
-    filename: String,
-    kind: LegacyProfileAssetKind,
-}
+const LEGACY_ASSET_STRING_MARKERS: &[&str] = &[
+    "/api/avatars/file/",
+    "avatars/file/",
+    "/api/backgrounds/file/",
+    "backgrounds/file/",
+    "/api/gallery/file/",
+    "gallery/file/",
+    "/api/sprites/file/",
+    "sprites/file/",
+    "/api/agents/images/file/",
+    "agents/images/",
+    "/api/connections/images/file/",
+    "connections/images/",
+    "/api/lorebook-images/file/",
+    "lorebooks/images/",
+];
 
-pub(super) struct LegacyProfileGalleryAsset {
-    pub(super) asset_url: String,
-    pub(super) absolute_path: String,
-    pub(super) filename: String,
-}
+static ASSET_TX_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ProfileExportAsset {
     pub relative: PathBuf,
     pub absolute: PathBuf,
     pub bytes: u64,
 }
 
-enum ProfileAssetSource {
-    Bytes(Vec<u8>),
-    ZipEntry(String),
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LegacyGalleryAsset {
+    pub asset_url: String,
+    pub absolute_path: String,
+    pub filename: String,
 }
 
-struct ProfileAssetRestore {
-    relative: PathBuf,
-    source: ProfileAssetSource,
-}
-
-type JsonProfileAssetPayload = (PathBuf, Vec<u8>);
-type JsonProfileAssetDecode = (Vec<JsonProfileAssetPayload>, Vec<Value>);
-
-pub(super) struct RestoredProfileAssets {
-    restored: usize,
-    transaction: Option<ProfileAssetTransaction>,
-    warnings: Vec<Value>,
-}
-
+#[derive(Debug)]
 struct ProfileAssetTransaction {
     data_dir: PathBuf,
     staging_root: PathBuf,
     backup_root: PathBuf,
-    backed_up: Vec<PathBuf>,
     installed: Vec<PathBuf>,
+    backed_up: Vec<PathBuf>,
     finished: bool,
+    rollback_failed: bool,
+}
+
+impl ProfileAssetTransaction {
+    fn new(data_dir: &Path) -> AppResult<Self> {
+        fs::create_dir_all(data_dir)?;
+        let pid = std::process::id();
+        let nonce = now_millis();
+        for attempt in 0..100u32 {
+            let seq = ASSET_TX_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let staging_root = data_dir.join(format!(
+                ".profile-import-staging-{pid}-{nonce}-{seq}-{attempt}"
+            ));
+            let backup_root = data_dir.join(format!(
+                ".profile-import-backup-{pid}-{nonce}-{seq}-{attempt}"
+            ));
+            match fs::create_dir(&staging_root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+            match fs::create_dir(&backup_root) {
+                Ok(()) => {
+                    return Ok(Self {
+                        data_dir: data_dir.to_path_buf(),
+                        staging_root,
+                        backup_root,
+                        installed: Vec::new(),
+                        backed_up: Vec::new(),
+                        finished: false,
+                        rollback_failed: false,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = remove_dir_all_with_retry(&staging_root);
+                    continue;
+                }
+                Err(error) => {
+                    let _ = remove_dir_all_with_retry(&staging_root);
+                    return Err(error.into());
+                }
+            }
+        }
+        Err(AppError::new(
+            "profile_asset_staging_unavailable",
+            "Could not create temporary staging directory for profile assets",
+        ))
+    }
+
+    fn staging_root(&self) -> &Path {
+        &self.staging_root
+    }
+
+    fn install(&mut self) -> AppResult<()> {
+        let mut staged_files = Vec::new();
+        collect_staged_files(&self.staging_root, Path::new(""), &mut staged_files)?;
+        let canonical_data_dir = fs::canonicalize(&self.data_dir)?;
+        for relative in staged_files {
+            let staged_path = self.staging_root.join(&relative);
+            let live_path = self.data_dir.join(&relative);
+
+            let step_result = (|| -> AppResult<()> {
+                ensure_no_symlink_ancestors(&self.data_dir, &relative)?;
+                match fs::symlink_metadata(&live_path) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(AppError::invalid_input(format!(
+                                "Refusing to overwrite symbolic link asset path: {}",
+                                relative.display()
+                            )));
+                        }
+                        if meta.is_dir() {
+                            return Err(AppError::invalid_input(format!(
+                                "Profile asset path conflicts with an existing directory: {}",
+                                relative.display()
+                            )));
+                        }
+                        let backup_path = self.backup_root.join(&relative);
+                        if let Some(parent) = backup_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::rename(&live_path, &backup_path)?;
+                        self.backed_up.push(relative.clone());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if let Some(parent) = live_path.parent() {
+                    fs::create_dir_all(parent)?;
+                    ensure_no_symlink_ancestors(&self.data_dir, &relative)?;
+                    let canonical_parent = fs::canonicalize(parent)?;
+                    if !canonical_parent.starts_with(&canonical_data_dir) {
+                        return Err(AppError::invalid_input(
+                            "Profile asset destination escapes data directory",
+                        ));
+                    }
+                }
+                fs::rename(&staged_path, &live_path)?;
+                self.installed.push(relative.clone());
+                Ok(())
+            })();
+
+            if let Err(install_error) = step_result {
+                if let Err(rollback_error) = self.rollback_installed_and_backups() {
+                    return Err(AppError::new(
+                        "profile_asset_rollback_failed",
+                        format!(
+                            "{install_error}; additionally failed to roll back profile assets: {rollback_error}"
+                        ),
+                    ));
+                }
+                return Err(install_error);
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_installed_and_backups(&mut self) -> AppResult<()> {
+        let mut errors = Vec::new();
+
+        let installed = std::mem::take(&mut self.installed);
+        let mut remaining_installed = Vec::new();
+        for relative in installed.into_iter().rev() {
+            let live_path = self.data_dir.join(&relative);
+            match fs::remove_file(&live_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    errors.push(format!(
+                        "failed to remove installed asset {}: {error}",
+                        relative.display()
+                    ));
+                    remaining_installed.push(relative);
+                }
+            }
+        }
+        remaining_installed.reverse();
+        self.installed = remaining_installed;
+
+        let backed_up = std::mem::take(&mut self.backed_up);
+        let mut remaining_backed_up = Vec::new();
+        for relative in backed_up.into_iter().rev() {
+            let backup_path = self.backup_root.join(&relative);
+            let live_path = self.data_dir.join(&relative);
+            if let Some(parent) = live_path.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    errors.push(format!(
+                        "failed to prepare restore directory for {}: {error}",
+                        relative.display()
+                    ));
+                    remaining_backed_up.push(relative);
+                    continue;
+                }
+            }
+            if let Err(error) = fs::rename(&backup_path, &live_path) {
+                errors.push(format!(
+                    "failed to restore backed-up asset {}: {error}",
+                    relative.display()
+                ));
+                remaining_backed_up.push(relative);
+            }
+        }
+        remaining_backed_up.reverse();
+        self.backed_up = remaining_backed_up;
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            self.rollback_failed = true;
+            Err(AppError::new(
+                "profile_asset_rollback_failed",
+                errors.join("; "),
+            ))
+        }
+    }
+
+    fn commit(mut self) {
+        self.finished = true;
+        if let Err(error) = remove_dir_all_with_retry(&self.staging_root) {
+            log::warn!(
+                "failed to remove profile asset staging dir {}: {error}",
+                self.staging_root.display()
+            );
+        }
+        if let Err(error) = remove_dir_all_with_retry(&self.backup_root) {
+            log::warn!(
+                "failed to remove profile asset backup dir {}: {error}",
+                self.backup_root.display()
+            );
+        }
+    }
+
+    fn rollback(mut self) -> AppResult<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let result = self.rollback_installed_and_backups();
+        if let Err(error) = remove_dir_all_with_retry(&self.staging_root) {
+            log::warn!(
+                "failed to remove profile asset staging dir {}: {error}",
+                self.staging_root.display()
+            );
+        }
+        if result.is_ok() && !self.rollback_failed {
+            if let Err(error) = remove_dir_all_with_retry(&self.backup_root) {
+                log::warn!(
+                    "failed to remove profile asset backup dir {}: {error}",
+                    self.backup_root.display()
+                );
+            }
+        }
+        result
+    }
+}
+
+impl Drop for ProfileAssetTransaction {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let rollback_ok = self.rollback_installed_and_backups().is_ok();
+        let _ = remove_dir_all_with_retry(&self.staging_root);
+        if rollback_ok && !self.rollback_failed {
+            let _ = remove_dir_all_with_retry(&self.backup_root);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct RestoredProfileAssets {
+    restored: usize,
+    warnings: Vec<Value>,
+    transaction: Option<ProfileAssetTransaction>,
 }
 
 impl RestoredProfileAssets {
+    pub(super) fn empty() -> Self {
+        Self {
+            restored: 0,
+            warnings: Vec::new(),
+            transaction: None,
+        }
+    }
+
     pub(super) fn restored(&self) -> usize {
         self.restored
     }
@@ -112,269 +347,308 @@ impl RestoredProfileAssets {
         &self.warnings
     }
 
-    /// Path where staged assets live before `install()` moves them into the
-    /// live data dir. Callers that normalize legacy asset paths during the
-    /// pre-install window need this so they can find the assets that have
-    /// just been staged but are not yet at `state.data_dir`.
     pub(super) fn staging_root(&self) -> Option<&Path> {
-        self.transaction
-            .as_ref()
-            .map(|transaction| transaction.staging_root.as_path())
+        self.transaction.as_ref().map(|tx| tx.staging_root())
     }
 
     pub(super) fn install(&mut self) -> AppResult<()> {
-        if let Some(transaction) = self.transaction.as_mut() {
-            transaction.install()?;
+        if let Some(tx) = self.transaction.as_mut() {
+            tx.install()?;
         }
         Ok(())
     }
 
     pub(super) fn commit(mut self) {
-        if let Some(transaction) = self.transaction.take() {
-            transaction.commit();
+        if let Some(tx) = self.transaction.take() {
+            tx.commit();
         }
     }
 
     pub(super) fn rollback(mut self) -> AppResult<()> {
-        if let Some(mut transaction) = self.transaction.take() {
-            transaction.rollback()?;
+        if let Some(tx) = self.transaction.take() {
+            tx.rollback()?;
         }
         Ok(())
     }
 }
 
-impl Drop for RestoredProfileAssets {
-    fn drop(&mut self) {
-        if let Some(mut transaction) = self.transaction.take() {
-            let _ = transaction.rollback();
-        }
-    }
-}
-
-impl ProfileAssetTransaction {
-    fn new(data_dir: &Path) -> AppResult<Self> {
-        fs::create_dir_all(data_dir)?;
-        let staging_root = create_profile_import_temp_dir(data_dir, "staging")?;
-        let backup_root = match create_profile_import_temp_dir(data_dir, "backup") {
-            Ok(path) => path,
-            Err(error) => {
-                let _ = remove_path_if_exists(&staging_root);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            data_dir: data_dir.to_path_buf(),
-            staging_root,
-            backup_root,
-            backed_up: Vec::new(),
-            installed: Vec::new(),
-            finished: false,
-        })
-    }
-
-    fn stage_bytes(&self, relative: &Path, bytes: &[u8]) -> AppResult<()> {
-        write_profile_asset_in_root(&self.staging_root, relative, bytes)
-    }
-
-    fn install(&mut self) -> AppResult<()> {
-        if let Err(error) = self.install_inner() {
-            return match self.rollback() {
-                Ok(()) => Err(error),
-                Err(rollback_error) => Err(AppError::new(
-                    "profile_asset_rollback_failed",
-                    format!(
-                        "{error}; additionally failed to roll back profile assets: {rollback_error}"
-                    ),
-                )),
-            };
-        }
-        Ok(())
-    }
-
-    fn install_inner(&mut self) -> AppResult<()> {
-        let mut staged = Vec::new();
-        collect_staged_profile_asset_files(&self.staging_root, Path::new(""), &mut staged)?;
-        for relative in staged {
-            let source = self.staging_root.join(&relative);
-            let target = self.data_dir.join(&relative);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if path_exists_no_follow(&target)? {
-                let backup = self.backup_root.join(&relative);
-                if let Some(parent) = backup.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::rename(&target, &backup)?;
-                self.backed_up.push(relative.clone());
-            }
-            fs::rename(&source, &target)?;
-            self.installed.push(relative);
-        }
-
-        remove_path_if_exists(&self.staging_root)?;
-        Ok(())
-    }
-
-    fn commit(mut self) {
-        self.finished = true;
-        let _ = remove_path_if_exists(&self.staging_root);
-        let _ = remove_path_if_exists(&self.backup_root);
-    }
-
-    fn rollback(&mut self) -> AppResult<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finished = true;
-        let mut first_error = None;
-        for relative in self.installed.iter().rev() {
-            let target = self.data_dir.join(relative);
-            if let Err(error) = remove_path_if_exists(&target) {
-                first_error.get_or_insert(error);
-            }
-        }
-        for relative in self.backed_up.iter().rev() {
-            let backup = self.backup_root.join(relative);
-            match path_exists_no_follow(&backup) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            }
-            let target = self.data_dir.join(relative);
-            if let Some(parent) = target.parent() {
-                if let Err(error) = fs::create_dir_all(parent) {
-                    first_error.get_or_insert(AppError::from(error));
-                    continue;
-                }
-            }
-            if let Err(error) = fs::rename(&backup, &target) {
-                first_error.get_or_insert(AppError::from(error));
-            }
-        }
-        let _ = remove_path_if_exists(&self.staging_root);
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        let _ = remove_path_if_exists(&self.backup_root);
-        Ok(())
-    }
-}
-
-impl Drop for ProfileAssetTransaction {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.rollback();
-        }
-    }
-}
-
-fn collect_staged_profile_asset_files(
-    root: &Path,
-    relative: &Path,
-    files: &mut Vec<PathBuf>,
+fn collect_staged_files(
+    base: &Path,
+    relative_dir: &Path,
+    output: &mut Vec<PathBuf>,
 ) -> AppResult<()> {
-    let dir = root.join(relative);
-    let metadata = match fs::symlink_metadata(&dir) {
-        Ok(metadata) => metadata,
+    let current = if relative_dir.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(relative_dir)
+    };
+    let entries = match fs::read_dir(&current) {
+        Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(&dir)? {
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
             continue;
         }
-        let Some(name) = path.file_name() else {
-            continue;
+        let rel = if relative_dir.as_os_str().is_empty() {
+            PathBuf::from(entry.file_name())
+        } else {
+            relative_dir.join(entry.file_name())
         };
-        let next_relative = relative.join(name);
         if metadata.is_dir() {
-            collect_staged_profile_asset_files(root, &next_relative, files)?;
+            collect_staged_files(base, &rel, output)?;
         } else if metadata.is_file() {
-            files.push(next_relative);
+            output.push(rel);
         }
     }
     Ok(())
 }
 
-pub(super) fn profile_assets(state: &AppState) -> AppResult<Vec<Value>> {
-    let mut assets = Vec::new();
-    for dir in PROFILE_ASSET_DIRS {
-        let relative = Path::new(dir);
-        collect_profile_assets(&state.data_dir, relative, &mut assets, true)?;
+fn is_transient_dir_remove_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32 | 145))
     }
-    Ok(assets)
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
-pub(super) fn profile_assets_manifest(state: &AppState) -> AppResult<Vec<Value>> {
-    let mut assets = Vec::new();
-    for dir in PROFILE_ASSET_DIRS {
-        let relative = Path::new(dir);
-        collect_profile_assets(&state.data_dir, relative, &mut assets, false)?;
+fn remove_dir_all_with_retry(path: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 6;
+    for attempt in 0..MAX_ATTEMPTS {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if attempt + 1 < MAX_ATTEMPTS && is_transient_dir_remove_error(&error) => {
+                thread::sleep(Duration::from_millis(20u64 << attempt));
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(assets)
+    Ok(())
 }
 
-pub(super) fn visit_profile_export_assets(
-    state: &AppState,
-    mut visit: impl FnMut(ProfileExportAsset) -> AppResult<()>,
-) -> AppResult<usize> {
-    let mut count = 0;
-    let mut dirs = PROFILE_ASSET_DIRS.to_vec();
-    dirs.sort_unstable();
-    for dir in dirs {
-        visit_profile_export_asset_dir(&state.data_dir, Path::new(dir), &mut visit, &mut count)?;
-    }
-    Ok(count)
+pub(super) fn normalize_profile_path(value: &str) -> String {
+    value.replace('\\', "/")
 }
 
-fn visit_profile_export_asset_dir(
-    root: &Path,
-    relative: &Path,
+fn has_only_clean_segments(normalized: &str) -> bool {
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.ends_with('/') {
+        return false;
+    }
+    let path = Path::new(normalized);
+    if path.is_absolute() {
+        return false;
+    }
+    if !path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return false;
+    }
+    normalized
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn starts_with_managed_root(normalized: &str) -> bool {
+    MANAGED_ASSET_ROOTS.iter().any(|root| {
+        normalized
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+pub(super) fn is_skipped_profile_asset_path(value: &str) -> bool {
+    let normalized = normalize_profile_path(value);
+    if !has_only_clean_segments(&normalized) {
+        return false;
+    }
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if segments.len() >= 2 && segments[0] == "game-assets" {
+        return true;
+    }
+    starts_with_managed_root(&normalized) && segments.contains(&".cleanup-backups")
+}
+
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_no_symlink_ancestors(base_dir: &Path, relative: &Path) -> AppResult<()> {
+    let mut current = base_dir.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(AppError::invalid_input(
+                                "Profile asset path traverses a symbolic link",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            _ => return Err(AppError::invalid_input("Invalid profile asset path")),
+        }
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_safe_asset_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.starts_with('.')
+        || segment.ends_with('.')
+        || segment.ends_with(' ')
+    {
+        return false;
+    }
+    if segment
+        .bytes()
+        .any(|byte| byte < 0x20 || matches!(byte, b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return false;
+    }
+    !is_windows_reserved_device_name(segment)
+}
+
+#[derive(Default)]
+struct ManifestPathRegistry {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+impl ManifestPathRegistry {
+    fn register(&mut self, raw_path: &str) -> AppResult<()> {
+        let folded = raw_path.to_ascii_lowercase();
+        if self.dirs.contains(&folded) {
+            return Err(AppError::invalid_input(format!(
+                "Profile asset path conflicts with another asset directory: {raw_path}"
+            )));
+        }
+        let mut ancestors = Vec::new();
+        let mut cursor = folded.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if self.files.contains(parent) {
+                return Err(AppError::invalid_input(format!(
+                    "Profile asset path conflicts with another asset file: {raw_path}"
+                )));
+            }
+            ancestors.push(parent.to_string());
+            cursor = parent;
+        }
+        self.files.insert(folded);
+        for ancestor in ancestors {
+            self.dirs.insert(ancestor);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn safe_profile_asset_path(value: &str) -> AppResult<PathBuf> {
+    let normalized = normalize_profile_path(value);
+    if !has_only_clean_segments(&normalized) {
+        return Err(AppError::invalid_input("Invalid profile asset path"));
+    }
+    if !normalized.split('/').all(is_safe_asset_segment) {
+        return Err(AppError::invalid_input("Invalid profile asset path"));
+    }
+    if !starts_with_managed_root(&normalized) {
+        return Err(AppError::invalid_input("Invalid profile asset path"));
+    }
+    Ok(PathBuf::from(normalized))
+}
+
+fn walk_export_dir(
+    data_dir: &Path,
+    relative_dir: &str,
     visit: &mut impl FnMut(ProfileExportAsset) -> AppResult<()>,
     count: &mut usize,
 ) -> AppResult<()> {
-    let dir = root.join(relative);
-    let dir_metadata = match fs::symlink_metadata(&dir) {
-        Ok(metadata) => metadata,
+    let dir_path = data_dir.join(relative_dir);
+    let read_dir = match fs::read_dir(&dir_path) {
+        Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if dir_metadata.file_type().is_symlink() || !dir_metadata.is_dir() {
-        return Ok(());
-    }
-
-    let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         if name.starts_with('.') {
             continue;
         }
-        let next_relative = relative.join(name);
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    for (name, path) in entries {
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse(&metadata) {
+            continue;
+        }
+        let child_relative = format!("{relative_dir}/{name}");
         if metadata.is_dir() {
-            visit_profile_export_asset_dir(root, &next_relative, visit, count)?;
+            walk_export_dir(data_dir, &child_relative, visit, count)?;
         } else if metadata.is_file() {
-            let safe_relative = safe_profile_asset_path(&profile_relative_path(&next_relative))?;
+            let safe_rel = safe_profile_asset_path(&child_relative)?;
             visit(ProfileExportAsset {
-                absolute: root.join(&safe_relative),
-                relative: safe_relative,
+                relative: safe_rel,
+                absolute: path,
                 bytes: metadata.len(),
             })?;
             *count += 1;
@@ -383,171 +657,411 @@ fn visit_profile_export_asset_dir(
     Ok(())
 }
 
-fn collect_profile_assets(
-    root: &Path,
-    relative: &Path,
-    assets: &mut Vec<Value>,
-    inline_bytes: bool,
-) -> AppResult<()> {
-    let dir = root.join(relative);
-    let dir_metadata = match fs::symlink_metadata(&dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if dir_metadata.file_type().is_symlink() || !dir_metadata.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(&dir)? {
-        let path = entry?.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-            continue;
+fn export_root_is_safe_directory(data_dir: &Path, root: &str) -> AppResult<bool> {
+    let mut current = data_dir.to_path_buf();
+    for part in root.split('/') {
+        current.push(part);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
         };
-        if name.starts_with('.') {
-            continue;
-        }
-        let next_relative = relative.join(name);
-        if metadata.is_dir() {
-            collect_profile_assets(root, &next_relative, assets, inline_bytes)?;
-        } else if metadata.is_file() {
-            let mut asset = json!({
-                "path": profile_relative_path(&next_relative),
-            });
-            let object = asset
-                .as_object_mut()
-                .expect("profile asset metadata should be an object");
-            if inline_bytes {
-                object.insert(
-                    "base64".to_string(),
-                    Value::String(general_purpose::STANDARD.encode(fs::read(path)?)),
-                );
-            } else {
-                object.insert("size".to_string(), json!(metadata.len()));
-            }
-            assets.push(asset);
+        if is_symlink_or_reparse(&metadata) || !metadata.is_dir() {
+            return Ok(false);
         }
     }
+    Ok(true)
+}
+
+pub(super) fn visit_profile_export_assets(
+    state: &AppState,
+    mut visit: impl FnMut(ProfileExportAsset) -> AppResult<()>,
+) -> AppResult<usize> {
+    let mut count = 0usize;
+    for root in SORTED_MANAGED_ASSET_ROOTS {
+        if !export_root_is_safe_directory(&state.data_dir, root)? {
+            continue;
+        }
+        walk_export_dir(&state.data_dir, root, &mut visit, &mut count)?;
+    }
+    Ok(count)
+}
+
+pub(super) fn profile_assets(state: &AppState) -> AppResult<Vec<Value>> {
+    let mut assets = Vec::new();
+    visit_profile_export_assets(state, |asset| {
+        let bytes = fs::read(&asset.absolute)?;
+        let path = normalize_profile_path(&asset.relative.to_string_lossy());
+        assets.push(json!({
+            "path": path,
+            "base64": general_purpose::STANDARD.encode(bytes),
+        }));
+        Ok(())
+    })?;
+    Ok(assets)
+}
+
+pub(super) fn profile_assets_manifest(state: &AppState) -> AppResult<Vec<Value>> {
+    let mut assets = Vec::new();
+    visit_profile_export_assets(state, |asset| {
+        let path = normalize_profile_path(&asset.relative.to_string_lossy());
+        assets.push(json!({
+            "path": path,
+            "size": asset.bytes,
+        }));
+        Ok(())
+    })?;
+    Ok(assets)
+}
+
+fn max_base64_encoded_len(limit: u64) -> u64 {
+    let groups = limit / 3;
+    let rem = if limit.is_multiple_of(3) { 0 } else { 4 };
+    groups.saturating_mul(4).saturating_add(rem)
+}
+
+fn decode_bounded_asset_base64(raw: &str, name: &str, per_entry_limit: u64) -> AppResult<Vec<u8>> {
+    let trimmed = raw.trim();
+    let payload = if trimmed
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+    {
+        match trimmed.find(',') {
+            Some(comma) => trimmed[comma + 1..].trim(),
+            None => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    let max_encoded = max_base64_encoded_len(per_entry_limit);
+    if (payload.len() as u64) > max_encoded {
+        return Err(AppError::invalid_input(format!(
+            "Profile asset {name} is too large (encoded {} bytes; limit is {per_entry_limit} bytes)",
+            payload.len()
+        )));
+    }
+    let decoded = general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|error| AppError::invalid_input(format!("Invalid profile asset data: {error}")))?;
+    if (decoded.len() as u64) > per_entry_limit {
+        return Err(AppError::invalid_input(format!(
+            "Profile asset {name} is too large ({} bytes; limit is {per_entry_limit} bytes)",
+            decoded.len()
+        )));
+    }
+    Ok(decoded)
+}
+
+fn charge_aggregate_budget(
+    total: &mut u64,
+    additional: u64,
+    name: &str,
+    aggregate_limit: u64,
+) -> AppResult<()> {
+    let next = total.checked_add(additional).ok_or_else(|| {
+        AppError::invalid_input(format!(
+            "Profile archive assets exceed the total uncompressed limit after {name} (overflow; limit is {aggregate_limit} bytes)"
+        ))
+    })?;
+    if next > aggregate_limit {
+        return Err(AppError::invalid_input(format!(
+            "Profile archive assets exceed the total uncompressed limit after {name} ({next} bytes; limit is {aggregate_limit} bytes)"
+        )));
+    }
+    *total = next;
     Ok(())
 }
 
-pub(super) fn restore_profile_assets(
-    state: &AppState,
-    raw_assets: Option<&Value>,
-) -> AppResult<RestoredProfileAssets> {
-    restore_profile_json_assets(state, raw_assets, false)
-}
-
-pub(super) fn preview_profile_assets(raw_assets: Option<&Value>) -> AppResult<(usize, Vec<Value>)> {
-    preview_profile_json_assets(raw_assets, false)
-}
-
-pub(super) fn preview_legacy_profile_json_assets(
-    raw_assets: Option<&Value>,
-) -> AppResult<(usize, Vec<Value>)> {
-    preview_profile_json_assets(raw_assets, true)
-}
-
-pub(super) fn restore_legacy_profile_json_assets(
-    state: &AppState,
-    raw_assets: Option<&Value>,
-) -> AppResult<RestoredProfileAssets> {
-    restore_profile_json_assets(state, raw_assets, true)
-}
-
-fn restore_profile_json_assets(
-    state: &AppState,
-    raw_assets: Option<&Value>,
-    allow_legacy_data_field: bool,
-) -> AppResult<RestoredProfileAssets> {
-    restore_profile_json_assets_in_root(&state.data_dir, raw_assets, allow_legacy_data_field)
-}
-
-fn restore_profile_json_assets_in_root(
-    data_dir: &Path,
-    raw_assets: Option<&Value>,
-    allow_legacy_data_field: bool,
-) -> AppResult<RestoredProfileAssets> {
-    if raw_assets.is_none() {
-        return Ok(RestoredProfileAssets {
-            restored: 0,
-            transaction: None,
-            warnings: Vec::new(),
-        });
+fn copy_bounded_zip_entry<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    entry_name: &str,
+    declared_size: u64,
+    total_uncompressed: &mut u64,
+    per_entry_limit: u64,
+    aggregate_limit: u64,
+) -> AppResult<u64> {
+    if declared_size > per_entry_limit {
+        return Err(AppError::invalid_input(format!(
+            "Profile asset {entry_name} is too large ({declared_size} bytes; limit is {per_entry_limit} bytes)"
+        )));
     }
-    let (assets, warnings) = decoded_profile_json_assets(raw_assets, allow_legacy_data_field)?;
-    let restored = assets.len();
-    let transaction = ProfileAssetTransaction::new(data_dir)?;
-    let mut total_bytes = 0;
-    for (relative, bytes) in assets {
-        add_profile_archive_asset_bytes(
-            &mut total_bytes,
-            &profile_relative_path(&relative),
-            bytes.len() as u64,
+    let total_before_entry = *total_uncompressed;
+    charge_aggregate_budget(
+        total_uncompressed,
+        declared_size,
+        entry_name,
+        aggregate_limit,
+    )?;
+    let remaining_budget = aggregate_limit.saturating_sub(total_before_entry);
+    let hard_limit = per_entry_limit.min(remaining_budget);
+
+    let mut buffer = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let allowance = hard_limit.saturating_sub(written).saturating_add(1);
+        let to_read = (buffer.len() as u64).min(allowance) as usize;
+        let read = reader.read(&mut buffer[..to_read]).map_err(|error| {
+            AppError::invalid_input(format!(
+                "Could not read profile asset {entry_name}: {error}"
+            ))
+        })?;
+        if read == 0 {
+            break;
+        }
+        let next_written = written.saturating_add(read as u64);
+        if next_written > hard_limit {
+            if next_written > per_entry_limit {
+                return Err(AppError::invalid_input(format!(
+                    "Profile asset {entry_name} is too large ({next_written} bytes; limit is {per_entry_limit} bytes)"
+                )));
+            }
+            let actual_total = total_before_entry.saturating_add(next_written);
+            return Err(AppError::invalid_input(format!(
+                "Profile archive assets exceed the total uncompressed limit after {entry_name} ({actual_total} bytes; limit is {aggregate_limit} bytes)"
+            )));
+        }
+        writer.write_all(&buffer[..read])?;
+        written = next_written;
+    }
+
+    if written > declared_size {
+        charge_aggregate_budget(
+            total_uncompressed,
+            written - declared_size,
+            entry_name,
+            aggregate_limit,
         )?;
-        transaction.stage_bytes(&relative, &bytes)?;
     }
-    Ok(RestoredProfileAssets {
-        restored,
-        transaction: Some(transaction),
-        warnings,
+
+    Ok(written)
+}
+
+fn manifest_entry_path(entry: &Value, index: usize) -> AppResult<String> {
+    entry
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_profile_path)
+        .ok_or_else(|| {
+            AppError::invalid_input(format!("Profile asset entry {index} is missing path"))
+        })
+}
+
+fn manifest_inline_base64(entry: &Value, allow_legacy_data: bool) -> Option<&str> {
+    entry
+        .get("base64")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if !allow_legacy_data {
+                return None;
+            }
+            entry
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+fn missing_json_asset_warning(path: &str) -> Value {
+    json!({
+        "type": "missing_asset",
+        "path": path,
+        "message": format!("Profile asset {path} is missing base64 data. Imported the rest of the profile without that asset."),
     })
 }
 
-fn decoded_profile_json_assets(
-    raw_assets: Option<&Value>,
-    allow_legacy_data_field: bool,
-) -> AppResult<JsonProfileAssetDecode> {
-    let Some(assets) = profile_asset_manifest(raw_assets)? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut decoded = Vec::new();
-    let mut warnings = Vec::new();
-    for (index, asset) in assets.iter().enumerate() {
-        let path = profile_asset_manifest_path(asset, index)?;
-        if is_legacy_cleanup_backup_or_game_asset_path(path) {
-            continue;
-        }
-        let relative = safe_profile_asset_path(path)?;
-        let raw_data = if allow_legacy_data_field {
-            asset
-                .get("base64")
-                .or_else(|| asset.get("data"))
-                .and_then(Value::as_str)
-        } else {
-            asset.get("base64").and_then(Value::as_str)
-        };
-        let Some(raw_data) = raw_data else {
-            warnings.push(json!({
-                "type": "missing_asset",
-                "path": path,
-                "message": format!("Profile asset {path} is missing base64 data. Imported the rest of the profile without that asset."),
-            }));
-            continue;
-        };
-        let bytes = decode_profile_asset_data(path, raw_data)?;
-        decoded.push((relative, bytes));
-    }
-    Ok((decoded, warnings))
+fn missing_zip_asset_warning(path: &str) -> Value {
+    json!({
+        "type": "missing_asset",
+        "path": path,
+        "message": format!("Profile ZIP is missing {path}. Imported the rest of the profile without that asset."),
+    })
 }
 
-fn preview_profile_json_assets(
+pub(super) fn preview_profile_json_assets(
     raw_assets: Option<&Value>,
-    allow_legacy_data_field: bool,
+    allow_legacy_data: bool,
 ) -> AppResult<(usize, Vec<Value>)> {
-    let (assets, warnings) = decoded_profile_json_assets(raw_assets, allow_legacy_data_field)?;
-    let mut total_bytes = 0;
-    for (relative, bytes) in &assets {
-        add_profile_archive_asset_bytes(
-            &mut total_bytes,
-            &profile_relative_path(relative),
-            bytes.len() as u64,
+    let Some(raw_assets) = raw_assets else {
+        return Ok((0, Vec::new()));
+    };
+    let entries = raw_assets
+        .as_array()
+        .ok_or_else(|| AppError::invalid_input("Profile assets manifest must be an array"))?;
+    let mut restored = 0usize;
+    let mut warnings = Vec::new();
+    let mut total_uncompressed = 0u64;
+    let mut path_registry = ManifestPathRegistry::default();
+    for (index, entry) in entries.iter().enumerate() {
+        let raw_path = manifest_entry_path(entry, index)?;
+        if is_skipped_profile_asset_path(&raw_path) {
+            continue;
+        }
+        let _safe = safe_profile_asset_path(&raw_path)?;
+        path_registry.register(&raw_path)?;
+        let Some(inline) = manifest_inline_base64(entry, allow_legacy_data) else {
+            warnings.push(missing_json_asset_warning(&raw_path));
+            continue;
+        };
+        let decoded = decode_bounded_asset_base64(inline, &raw_path, MAX_PROFILE_ASSET_BYTES)?;
+        charge_aggregate_budget(
+            &mut total_uncompressed,
+            decoded.len() as u64,
+            &raw_path,
+            PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
         )?;
+        restored += 1;
     }
-    Ok((assets.len(), warnings))
+    Ok((restored, warnings))
+}
+
+pub(super) fn restore_profile_json_assets(
+    state: &AppState,
+    raw_assets: Option<&Value>,
+    allow_legacy_data: bool,
+) -> AppResult<RestoredProfileAssets> {
+    let Some(raw_assets) = raw_assets else {
+        return Ok(RestoredProfileAssets::empty());
+    };
+    let entries = raw_assets
+        .as_array()
+        .ok_or_else(|| AppError::invalid_input("Profile assets manifest must be an array"))?;
+    let mut tx: Option<ProfileAssetTransaction> = None;
+    let mut restored = 0usize;
+    let mut warnings = Vec::new();
+    let mut total_uncompressed = 0u64;
+    let mut path_registry = ManifestPathRegistry::default();
+    for (index, entry) in entries.iter().enumerate() {
+        let raw_path = manifest_entry_path(entry, index)?;
+        if is_skipped_profile_asset_path(&raw_path) {
+            continue;
+        }
+        let relative = safe_profile_asset_path(&raw_path)?;
+        path_registry.register(&raw_path)?;
+        let Some(inline) = manifest_inline_base64(entry, allow_legacy_data) else {
+            warnings.push(missing_json_asset_warning(&raw_path));
+            continue;
+        };
+        let decoded = decode_bounded_asset_base64(inline, &raw_path, MAX_PROFILE_ASSET_BYTES)?;
+        charge_aggregate_budget(
+            &mut total_uncompressed,
+            decoded.len() as u64,
+            &raw_path,
+            PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
+        )?;
+        let staging_root = match tx.as_ref() {
+            Some(existing) => existing.staging_root().to_path_buf(),
+            None => {
+                let created = ProfileAssetTransaction::new(&state.data_dir)?;
+                let root = created.staging_root().to_path_buf();
+                tx = Some(created);
+                root
+            }
+        };
+        let staged_target = staging_root.join(&relative);
+        if let Some(parent) = staged_target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&staged_target, &decoded)?;
+        restored += 1;
+    }
+    Ok(RestoredProfileAssets {
+        restored,
+        warnings,
+        transaction: tx,
+    })
+}
+
+fn build_zip_entry_lookup(names: &[String]) -> HashMap<String, &str> {
+    let mut lookup = HashMap::with_capacity(names.len());
+    for name in names {
+        let normalized = normalize_profile_path(name)
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        lookup.entry(normalized).or_insert(name.as_str());
+    }
+    lookup
+}
+
+fn find_zip_asset_entry<'a>(
+    lookup: &HashMap<String, &'a str>,
+    profile_prefix: &str,
+    normalized_path: &str,
+) -> Option<&'a str> {
+    let prefix = normalize_profile_path(profile_prefix);
+    let prefix = prefix.trim_matches('/');
+    if !prefix.is_empty() {
+        let prefixed = format!("{prefix}/{normalized_path}").to_ascii_lowercase();
+        if let Some(found) = lookup.get(&prefixed) {
+            return Some(*found);
+        }
+    }
+    lookup.get(&normalized_path.to_ascii_lowercase()).copied()
+}
+
+pub(super) fn preview_profile_zip_assets<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    raw_assets: Option<&Value>,
+    names: &[String],
+    profile_prefix: &str,
+) -> AppResult<(usize, Vec<Value>)> {
+    let Some(raw_assets) = raw_assets else {
+        return Ok((0, Vec::new()));
+    };
+    let entries = raw_assets
+        .as_array()
+        .ok_or_else(|| AppError::invalid_input("Profile assets manifest must be an array"))?;
+    let lookup = build_zip_entry_lookup(names);
+    let mut restored = 0usize;
+    let mut warnings = Vec::new();
+    let mut total_uncompressed = 0u64;
+    let mut path_registry = ManifestPathRegistry::default();
+
+    for (index, entry) in entries.iter().enumerate() {
+        let raw_path = manifest_entry_path(entry, index)?;
+        if is_skipped_profile_asset_path(&raw_path) {
+            continue;
+        }
+        let _safe = safe_profile_asset_path(&raw_path)?;
+        path_registry.register(&raw_path)?;
+        if let Some(inline) = manifest_inline_base64(entry, true) {
+            let decoded = decode_bounded_asset_base64(inline, &raw_path, MAX_PROFILE_ASSET_BYTES)?;
+            charge_aggregate_budget(
+                &mut total_uncompressed,
+                decoded.len() as u64,
+                &raw_path,
+                PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
+            )?;
+            restored += 1;
+            continue;
+        }
+        let Some(zip_name) = find_zip_asset_entry(&lookup, profile_prefix, &raw_path) else {
+            warnings.push(missing_zip_asset_warning(&raw_path));
+            continue;
+        };
+        let mut zip_entry = archive.by_name(zip_name).map_err(|error| {
+            AppError::invalid_input(format!("Could not read profile asset {zip_name}: {error}"))
+        })?;
+        let declared_size = zip_entry.size();
+        let mut sink = std::io::sink();
+        copy_bounded_zip_entry(
+            &mut zip_entry,
+            &mut sink,
+            zip_name,
+            declared_size,
+            &mut total_uncompressed,
+            MAX_PROFILE_ASSET_BYTES,
+            PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
+        )?;
+        restored += 1;
+    }
+
+    Ok((restored, warnings))
 }
 
 pub(super) fn restore_profile_zip_assets<R: Read + Seek>(
@@ -557,1482 +1071,1085 @@ pub(super) fn restore_profile_zip_assets<R: Read + Seek>(
     profile_prefix: &str,
     raw_assets: Option<&Value>,
 ) -> AppResult<RestoredProfileAssets> {
-    if raw_assets.is_none() {
-        return Ok(RestoredProfileAssets {
-            restored: 0,
-            transaction: None,
-            warnings: Vec::new(),
-        });
-    }
-    let (assets, warnings) = decoded_profile_zip_assets(raw_assets, names, profile_prefix)?;
-    let restored = assets.len();
-    let transaction = ProfileAssetTransaction::new(&state.data_dir)?;
-    let mut total_bytes = 0;
-    for asset in assets {
-        match asset.source {
-            ProfileAssetSource::Bytes(bytes) => {
-                add_profile_archive_asset_bytes(
-                    &mut total_bytes,
-                    &profile_relative_path(&asset.relative),
-                    bytes.len() as u64,
-                )?;
-                transaction.stage_bytes(&asset.relative, &bytes)?;
-            }
-            ProfileAssetSource::ZipEntry(entry_name) => {
-                let target = transaction.staging_root.join(asset.relative);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut entry = archive.by_name(&entry_name).map_err(|error| {
-                    AppError::invalid_input(format!(
-                        "Could not read profile asset {entry_name}: {error}"
-                    ))
-                })?;
-                let declared_size = entry.size();
-                let mut output = File::create(target)?;
-                stream_profile_zip_entry_within_budget(
-                    &entry_name,
-                    &mut entry,
-                    &mut output,
-                    declared_size,
-                    MAX_PROFILE_ASSET_BYTES,
-                    PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
-                    &mut total_bytes,
-                )?;
-                output.flush()?;
-            }
+    let Some(raw_assets) = raw_assets else {
+        return Ok(RestoredProfileAssets::empty());
+    };
+    let entries = raw_assets
+        .as_array()
+        .ok_or_else(|| AppError::invalid_input("Profile assets manifest must be an array"))?;
+    let lookup = build_zip_entry_lookup(names);
+    let mut tx: Option<ProfileAssetTransaction> = None;
+    let mut restored = 0usize;
+    let mut warnings = Vec::new();
+    let mut total_uncompressed = 0u64;
+    let mut path_registry = ManifestPathRegistry::default();
+
+    for (index, entry) in entries.iter().enumerate() {
+        let raw_path = manifest_entry_path(entry, index)?;
+        if is_skipped_profile_asset_path(&raw_path) {
+            continue;
         }
+        let relative = safe_profile_asset_path(&raw_path)?;
+        path_registry.register(&raw_path)?;
+        if let Some(inline) = manifest_inline_base64(entry, true) {
+            let decoded = decode_bounded_asset_base64(inline, &raw_path, MAX_PROFILE_ASSET_BYTES)?;
+            charge_aggregate_budget(
+                &mut total_uncompressed,
+                decoded.len() as u64,
+                &raw_path,
+                PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
+            )?;
+            let staging_root = ensure_asset_tx(state, &mut tx)?;
+            let staged_target = staging_root.join(&relative);
+            if let Some(parent) = staged_target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&staged_target, &decoded)?;
+            restored += 1;
+            continue;
+        }
+        let Some(zip_name) = find_zip_asset_entry(&lookup, profile_prefix, &raw_path) else {
+            warnings.push(missing_zip_asset_warning(&raw_path));
+            continue;
+        };
+        let mut zip_entry = archive.by_name(zip_name).map_err(|error| {
+            AppError::invalid_input(format!("Could not read profile asset {zip_name}: {error}"))
+        })?;
+        let declared_size = zip_entry.size();
+        let staging_root = ensure_asset_tx(state, &mut tx)?;
+        let staged_target = staging_root.join(&relative);
+        if let Some(parent) = staged_target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&staged_target)?;
+        copy_bounded_zip_entry(
+            &mut zip_entry,
+            &mut out_file,
+            zip_name,
+            declared_size,
+            &mut total_uncompressed,
+            MAX_PROFILE_ASSET_BYTES,
+            PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
+        )?;
+        restored += 1;
     }
+
     Ok(RestoredProfileAssets {
         restored,
-        transaction: Some(transaction),
         warnings,
+        transaction: tx,
     })
 }
 
-pub(super) fn preview_profile_zip_assets<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    raw_assets: Option<&Value>,
-    names: &[String],
-    profile_prefix: &str,
-) -> AppResult<(usize, Vec<Value>)> {
-    let (assets, warnings) = decoded_profile_zip_assets(raw_assets, names, profile_prefix)?;
-    let mut total_bytes = 0;
-    for asset in &assets {
-        match &asset.source {
-            ProfileAssetSource::Bytes(bytes) => {
-                add_profile_archive_asset_bytes(
-                    &mut total_bytes,
-                    &profile_relative_path(&asset.relative),
-                    bytes.len() as u64,
-                )?;
-            }
-            ProfileAssetSource::ZipEntry(entry_name) => {
-                let mut entry = archive.by_name(entry_name).map_err(|error| {
-                    AppError::invalid_input(format!(
-                        "Could not read profile asset {entry_name}: {error}"
-                    ))
-                })?;
-                let declared_size = entry.size();
-                stream_profile_zip_entry_within_budget(
-                    entry_name,
-                    &mut entry,
-                    std::io::sink(),
-                    declared_size,
-                    MAX_PROFILE_ASSET_BYTES,
-                    PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
-                    &mut total_bytes,
-                )?;
-            }
+fn ensure_asset_tx(
+    state: &AppState,
+    tx: &mut Option<ProfileAssetTransaction>,
+) -> AppResult<PathBuf> {
+    if let Some(existing) = tx.as_ref() {
+        return Ok(existing.staging_root().to_path_buf());
+    }
+    let created = ProfileAssetTransaction::new(&state.data_dir)?;
+    let root = created.staging_root().to_path_buf();
+    *tx = Some(created);
+    Ok(root)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LegacyAssetKind {
+    Avatar,
+    Background,
+    Gallery,
+    Sprite,
+    AgentImage,
+    ConnectionImage,
+    LorebookImage,
+}
+
+impl LegacyAssetKind {
+    fn allowed_root(self) -> &'static str {
+        match self {
+            Self::Avatar => "avatars",
+            Self::Background => "backgrounds",
+            Self::Gallery => "gallery",
+            Self::Sprite => "sprites",
+            Self::AgentImage | Self::ConnectionImage => "entity-images",
+            Self::LorebookImage => "lorebooks/images",
         }
     }
-    Ok((assets.len(), warnings))
 }
 
-fn decoded_profile_zip_assets(
-    raw_assets: Option<&Value>,
-    names: &[String],
-    profile_prefix: &str,
-) -> AppResult<(Vec<ProfileAssetRestore>, Vec<Value>)> {
-    let Some(assets) = profile_asset_manifest(raw_assets)? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut decoded = Vec::new();
-    let mut warnings = Vec::new();
-    for (index, asset) in assets.iter().enumerate() {
-        let path = profile_asset_manifest_path(asset, index)?;
-        if is_legacy_cleanup_backup_or_game_asset_path(path) {
-            continue;
+struct LegacyAssetMatch {
+    kind: LegacyAssetKind,
+    relative: PathBuf,
+    tail: String,
+}
+
+fn percent_decode_path(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) =
+                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+            {
+                output.push((hi << 4) | lo);
+                index += 3;
+                continue;
+            }
         }
-        let relative = safe_profile_asset_path(path)?;
-        let source = if let Some(raw_data) = asset
-            .get("base64")
-            .or_else(|| asset.get("data"))
-            .and_then(Value::as_str)
-        {
-            ProfileAssetSource::Bytes(decode_profile_asset_data(path, raw_data)?)
-        } else if let Some(entry_name) = zip_asset_entry_name(names, profile_prefix, path) {
-            ProfileAssetSource::ZipEntry(entry_name)
-        } else {
-            warnings.push(json!({
-                "type": "missing_asset",
-                "path": path,
-                "message": format!("Profile ZIP is missing {path}. Imported the rest of the profile without that asset."),
-            }));
-            continue;
-        };
-        decoded.push(ProfileAssetRestore { relative, source });
+        output.push(bytes[index]);
+        index += 1;
     }
-    Ok((decoded, warnings))
+    String::from_utf8_lossy(&output).into_owned()
 }
 
-fn profile_asset_manifest(raw_assets: Option<&Value>) -> AppResult<Option<&Vec<Value>>> {
-    match raw_assets {
-        None => Ok(None),
-        Some(Value::Array(assets)) => Ok(Some(assets)),
-        Some(_) => Err(AppError::invalid_input(
-            "Profile assets manifest must be an array",
-        )),
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
-fn profile_asset_manifest_path(asset: &Value, index: usize) -> AppResult<&str> {
-    asset
-        .get("path")
+fn strip_ascii_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
+}
+
+fn match_legacy_asset_reference(raw: &str) -> Option<LegacyAssetMatch> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("asset:")
+        || lower.starts_with("marinara-")
+        || lower.starts_with("blob:")
+    {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    let normalized = normalize_profile_path(without_query);
+    let cleaned = normalized.trim_start_matches('/');
+
+    const PREFIX_RULES: &[(&str, LegacyAssetKind, &str)] = &[
+        ("api/avatars/file/", LegacyAssetKind::Avatar, "avatars"),
+        ("avatars/file/", LegacyAssetKind::Avatar, "avatars"),
+        ("avatars/", LegacyAssetKind::Avatar, "avatars"),
+        (
+            "api/backgrounds/file/",
+            LegacyAssetKind::Background,
+            "backgrounds",
+        ),
+        (
+            "backgrounds/file/",
+            LegacyAssetKind::Background,
+            "backgrounds",
+        ),
+        ("backgrounds/", LegacyAssetKind::Background, "backgrounds"),
+        ("api/gallery/file/", LegacyAssetKind::Gallery, "gallery"),
+        ("gallery/file/", LegacyAssetKind::Gallery, "gallery"),
+        ("gallery/", LegacyAssetKind::Gallery, "gallery"),
+        ("api/sprites/file/", LegacyAssetKind::Sprite, "sprites"),
+        ("sprites/file/", LegacyAssetKind::Sprite, "sprites"),
+        ("sprites/", LegacyAssetKind::Sprite, "sprites"),
+        (
+            "api/agents/images/file/",
+            LegacyAssetKind::AgentImage,
+            "entity-images/agents",
+        ),
+        (
+            "agents/images/file/",
+            LegacyAssetKind::AgentImage,
+            "entity-images/agents",
+        ),
+        (
+            "agents/images/",
+            LegacyAssetKind::AgentImage,
+            "entity-images/agents",
+        ),
+        (
+            "api/connections/images/file/",
+            LegacyAssetKind::ConnectionImage,
+            "entity-images/connections",
+        ),
+        (
+            "connections/images/file/",
+            LegacyAssetKind::ConnectionImage,
+            "entity-images/connections",
+        ),
+        (
+            "connections/images/",
+            LegacyAssetKind::ConnectionImage,
+            "entity-images/connections",
+        ),
+        (
+            "api/lorebook-images/file/",
+            LegacyAssetKind::LorebookImage,
+            "lorebooks/images",
+        ),
+        (
+            "lorebooks/images/file/",
+            LegacyAssetKind::LorebookImage,
+            "lorebooks/images",
+        ),
+        (
+            "lorebooks/images/",
+            LegacyAssetKind::LorebookImage,
+            "lorebooks/images",
+        ),
+    ];
+
+    for (prefix, kind, target_dir) in PREFIX_RULES {
+        if let Some(rest) = strip_ascii_prefix_ci(cleaned, prefix) {
+            let decoded_tail = percent_decode_path(rest);
+            let tail = decoded_tail.trim_start_matches('/').to_string();
+            if tail.is_empty() {
+                return None;
+            }
+            let relative_str = format!("{target_dir}/{tail}");
+            let relative = safe_profile_asset_path(&relative_str).ok()?;
+            return Some(LegacyAssetMatch {
+                kind: *kind,
+                relative,
+                tail,
+            });
+        }
+    }
+    None
+}
+
+fn resolve_regular_file_under_root(
+    base_dir: &Path,
+    relative: &Path,
+    allowed_root_name: &str,
+) -> Option<(PathBuf, u64)> {
+    ensure_no_symlink_ancestors(base_dir, Path::new(allowed_root_name)).ok()?;
+    ensure_no_symlink_ancestors(base_dir, relative).ok()?;
+    let candidate = base_dir.join(relative);
+    let metadata = fs::symlink_metadata(&candidate).ok()?;
+    if is_symlink_or_reparse(&metadata) || !metadata.is_file() {
+        return None;
+    }
+    let canonical_base = fs::canonicalize(base_dir).ok()?;
+    let canonical_root = fs::canonicalize(base_dir.join(allowed_root_name)).ok()?;
+    if !canonical_root.starts_with(&canonical_base) {
+        return None;
+    }
+    let canonical_file = fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    Some((canonical_file, metadata.len()))
+}
+
+fn resolve_staged_or_live_asset(
+    state: &AppState,
+    staging_root: Option<&Path>,
+    relative: &Path,
+    allowed_root_name: &str,
+) -> Option<(PathBuf, u64)> {
+    if let Some(staging) = staging_root {
+        if let Some(found) = resolve_regular_file_under_root(staging, relative, allowed_root_name) {
+            return Some(found);
+        }
+    }
+    resolve_regular_file_under_root(&state.data_dir, relative, allowed_root_name)
+}
+
+fn image_mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+fn read_inline_data_url(path: &Path, byte_len: u64) -> Option<String> {
+    if byte_len > MAX_LEGACY_INLINE_AVATAR_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if (bytes.len() as u64) > MAX_LEGACY_INLINE_AVATAR_BYTES {
+        return None;
+    }
+    let mime = image_mime_for_path(path);
+    Some(format!(
+        "data:{mime};base64,{}",
+        general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+fn field_is_missing_or_blank(object: &Map<String, Value>, key: &str) -> bool {
+    object
+        .get(key)
         .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| {
-            AppError::invalid_input(format!("Profile asset entry {index} is missing path"))
-        })
+        .map(str::trim)
+        .is_none_or(str::is_empty)
 }
 
-fn add_profile_archive_asset_bytes(total: &mut u64, entry_name: &str, size: u64) -> AppResult<()> {
-    add_profile_archive_asset_bytes_with_limit(
-        total,
-        entry_name,
-        size,
-        PROFILE_ARCHIVE_TOTAL_UNCOMPRESSED_LIMIT_BYTES,
-    )
-}
+fn rewrite_legacy_asset_field(
+    state: &AppState,
+    staging_root: Option<&Path>,
+    object: &mut Map<String, Value>,
+    field: &str,
+) -> bool {
+    let Some(raw) = object
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    let Some(matched) = match_legacy_asset_reference(&raw) else {
+        return false;
+    };
+    let Some((source_path, byte_len)) = resolve_staged_or_live_asset(
+        state,
+        staging_root,
+        &matched.relative,
+        matched.kind.allowed_root(),
+    ) else {
+        return false;
+    };
+    let installed_path = state.data_dir.join(&matched.relative);
+    let filename = matched
+        .relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(str::to_string);
 
-fn add_profile_archive_asset_bytes_with_limit(
-    total: &mut u64,
-    entry_name: &str,
-    size: u64,
-    limit: u64,
-) -> AppResult<()> {
-    *total = total
-        .checked_add(size)
-        .ok_or_else(|| profile_archive_too_large_error(entry_name, u64::MAX, limit))?;
-    if *total > limit {
-        return Err(profile_archive_too_large_error(entry_name, *total, limit));
-    }
-    Ok(())
-}
-
-/// Charge a zip entry against both the per-entry and the aggregate caps while
-/// streaming it, clipping the copy at the remaining aggregate budget so a forged
-/// declared size cannot write a full per-entry quota past the aggregate cap
-/// before the post-copy accounting runs. Honest entries (declared == actual)
-/// never trip the clipped limit because the declared-size charge already
-/// guarantees declared <= remaining budget at copy time.
-fn stream_profile_zip_entry_within_budget<R: Read, W: Write>(
-    entry_name: &str,
-    reader: R,
-    writer: W,
-    declared_size: u64,
-    per_entry_limit: u64,
-    aggregate_limit: u64,
-    total_bytes: &mut u64,
-) -> AppResult<()> {
-    validate_profile_zip_asset_declared_size_with_limit(
-        entry_name,
-        declared_size,
-        per_entry_limit,
-    )?;
-    add_profile_archive_asset_bytes_with_limit(
-        total_bytes,
-        entry_name,
-        declared_size,
-        aggregate_limit,
-    )?;
-    let remaining_budget =
-        aggregate_limit.saturating_sub(total_bytes.saturating_sub(declared_size));
-    let copied = copy_limited_profile_zip_asset_with_limit(
-        entry_name,
-        reader,
-        writer,
-        per_entry_limit.min(remaining_budget),
-    )?;
-    if copied > declared_size {
-        add_profile_archive_asset_bytes_with_limit(
-            total_bytes,
-            entry_name,
-            copied - declared_size,
-            aggregate_limit,
-        )?;
-    }
-    Ok(())
-}
-
-fn validate_profile_zip_asset_declared_size_with_limit(
-    entry_name: &str,
-    size: u64,
-    limit: u64,
-) -> AppResult<()> {
-    if size > limit {
-        return Err(profile_asset_too_large_error(entry_name, size, limit));
-    }
-    Ok(())
-}
-
-fn copy_limited_profile_zip_asset_with_limit<R: Read, W: Write>(
-    entry_name: &str,
-    mut reader: R,
-    mut writer: W,
-    limit: u64,
-) -> AppResult<u64> {
-    // Charge each chunk against the budget BEFORE forwarding it, so not even a
-    // single over-budget byte reaches the destination. The read is also capped at
-    // one byte past the remaining budget, so an over-budget (zip-bomb) stream is
-    // never decompressed beyond limit+1 bytes regardless of chunk size. The final
-    // probe byte is the established take(limit+1) idiom (read_zip_entry_with_limit):
-    // a streaming reader cannot detect "more than limit" without reading one byte,
-    // and a read-ahead buffer would consume MORE, not less.
-    let mut buffer = [0_u8; 8192];
-    let mut written: u64 = 0;
-    loop {
-        let allowed = limit.saturating_sub(written).saturating_add(1);
-        let want = (buffer.len() as u64).min(allowed) as usize;
-        let read = reader.read(&mut buffer[..want]).map_err(|error| {
-            AppError::invalid_input(format!(
-                "Could not read profile asset {entry_name}: {error}"
-            ))
-        })?;
-        if read == 0 {
-            break;
+    match matched.kind {
+        LegacyAssetKind::Avatar => {
+            let Some(data_url) = read_inline_data_url(&source_path, byte_len) else {
+                return false;
+            };
+            object.insert(field.to_string(), Value::String(data_url));
+            if field_is_missing_or_blank(object, "avatarFilePath") {
+                object.insert(
+                    "avatarFilePath".to_string(),
+                    Value::String(installed_path.to_string_lossy().to_string()),
+                );
+            }
+            if let Some(filename) = filename {
+                if field_is_missing_or_blank(object, "avatarFilename") {
+                    object.insert("avatarFilename".to_string(), Value::String(filename));
+                }
+            }
+            true
         }
-        if written.saturating_add(read as u64) > limit {
-            return Err(profile_asset_too_large_error(
-                entry_name,
-                written.saturating_add(read as u64),
-                limit,
-            ));
+        LegacyAssetKind::Background => {
+            let rewritten = format!(
+                "marinara-background:{}",
+                percent_encode_component(&matched.tail)
+            );
+            object.insert(field.to_string(), Value::String(rewritten));
+            true
         }
-        writer.write_all(&buffer[..read]).map_err(|error| {
-            AppError::invalid_input(format!(
-                "Could not write profile asset {entry_name}: {error}"
-            ))
-        })?;
-        written += read as u64;
+        LegacyAssetKind::Gallery | LegacyAssetKind::Sprite => {
+            let Some(data_url) = read_inline_data_url(&source_path, byte_len) else {
+                return false;
+            };
+            object.insert(field.to_string(), Value::String(data_url));
+            true
+        }
+        LegacyAssetKind::AgentImage | LegacyAssetKind::ConnectionImage => {
+            let asset_url = file_path_asset_url(&installed_path);
+            object.insert(field.to_string(), Value::String(asset_url));
+            if field_is_missing_or_blank(object, "imageFilePath") {
+                object.insert(
+                    "imageFilePath".to_string(),
+                    Value::String(installed_path.to_string_lossy().to_string()),
+                );
+            }
+            if let Some(filename) = filename {
+                if field_is_missing_or_blank(object, "imageFilename") {
+                    object.insert("imageFilename".to_string(), Value::String(filename));
+                }
+            }
+            true
+        }
+        LegacyAssetKind::LorebookImage => {
+            let rewritten = format!(
+                "marinara-lorebook-image:{}",
+                percent_encode_component(&matched.tail)
+            );
+            object.insert(field.to_string(), Value::String(rewritten));
+            if field_is_missing_or_blank(object, "imageFilePath") {
+                object.insert(
+                    "imageFilePath".to_string(),
+                    Value::String(installed_path.to_string_lossy().to_string()),
+                );
+            }
+            if let Some(filename) = filename {
+                if field_is_missing_or_blank(object, "imageFilename") {
+                    object.insert("imageFilename".to_string(), Value::String(filename));
+                }
+            }
+            true
+        }
     }
-    Ok(written)
 }
 
-fn profile_asset_too_large_error(entry_name: &str, size: u64, limit: u64) -> AppError {
-    AppError::invalid_input(format!(
-        "Profile asset {entry_name} is too large ({size} bytes; limit is {limit} bytes)"
-    ))
-}
-
-fn profile_archive_too_large_error(entry_name: &str, size: u64, limit: u64) -> AppError {
-    AppError::invalid_input(format!(
-        "Profile archive assets exceed the total uncompressed limit after {entry_name} ({size} bytes; limit is {limit} bytes)"
-    ))
+fn contains_legacy_asset_marker(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    LEGACY_ASSET_STRING_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 pub(super) fn normalize_legacy_profile_asset_paths(
     state: &AppState,
     staging_root: Option<&Path>,
     value: &mut Value,
-) {
+) -> bool {
     match value {
         Value::Object(object) => {
-            for nested in object.values_mut() {
-                normalize_legacy_profile_asset_paths(state, staging_root, nested);
-            }
-            for field in [
-                "avatar",
-                "avatarPath",
-                "avatarUrl",
-                "imagePath",
-                "imageUrl",
-                "background",
-                "backgroundUrl",
-                "sprite",
-                "spritePath",
-                "spriteUrl",
-            ] {
-                let Some(raw) = object.get(field).and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(asset) = legacy_profile_asset_for_path(state, staging_root, raw) else {
-                    continue;
-                };
-                object.insert(field.to_string(), Value::String(asset.value));
-                if matches!(field, "avatar" | "avatarPath" | "avatarUrl")
-                    && asset.kind == LegacyProfileAssetKind::Avatar
-                {
-                    object
-                        .entry("avatarFilePath".to_string())
-                        .or_insert_with(|| Value::String(asset.absolute_path.clone()));
-                    object
-                        .entry("avatarFilename".to_string())
-                        .or_insert_with(|| Value::String(asset.filename.clone()));
-                }
-                if matches!(field, "imagePath" | "imageUrl")
-                    && asset.kind == LegacyProfileAssetKind::LorebookImage
-                {
-                    object
-                        .entry("imageFilePath".to_string())
-                        .or_insert_with(|| Value::String(asset.absolute_path.clone()));
-                    object
-                        .entry("imageFilename".to_string())
-                        .or_insert_with(|| Value::String(asset.filename.clone()));
-                }
-                if matches!(field, "imagePath" | "imageUrl")
-                    && matches!(
-                        asset.kind,
-                        LegacyProfileAssetKind::AgentImage
-                            | LegacyProfileAssetKind::ConnectionImage
-                    )
-                {
-                    object
-                        .entry("imageFilePath".to_string())
-                        .or_insert_with(|| Value::String(asset.absolute_path.clone()));
-                    object
-                        .entry("imageFilename".to_string())
-                        .or_insert_with(|| Value::String(asset.filename.clone()));
+            let mut changed = false;
+            for field in LEGACY_ASSET_FIELDS {
+                if object.contains_key(*field) {
+                    changed |= rewrite_legacy_asset_field(state, staging_root, object, field);
                 }
             }
+            for child in object.values_mut() {
+                changed |= normalize_legacy_profile_asset_paths(state, staging_root, child);
+            }
+            changed
         }
         Value::Array(items) => {
+            let mut changed = false;
             for item in items {
-                normalize_legacy_profile_asset_paths(state, staging_root, item);
+                changed |= normalize_legacy_profile_asset_paths(state, staging_root, item);
             }
+            changed
         }
         Value::String(raw) => {
-            if !OLD_ASSET_MARKERS.iter().any(|marker| raw.contains(marker)) {
-                return;
+            let trimmed = raw.trim();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('['))
+                || !contains_legacy_asset_marker(trimmed)
+            {
+                return false;
             }
-            let trimmed = raw.trim_start();
-            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-                return;
-            }
-            if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
-                normalize_legacy_profile_asset_paths(state, staging_root, &mut parsed);
+            let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) else {
+                return false;
+            };
+            if normalize_legacy_profile_asset_paths(state, staging_root, &mut parsed) {
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     *raw = serialized;
+                    return true;
                 }
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
 pub(super) fn legacy_profile_gallery_asset_for_path(
     state: &AppState,
     staging_root: Option<&Path>,
-    value: &str,
-) -> Option<LegacyProfileGalleryAsset> {
-    let relative = legacy_profile_asset_relative_path(value)?;
-    if !relative.starts_with(Path::new("gallery")) {
+    raw_path: &str,
+) -> Option<LegacyGalleryAsset> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let staged_path = staging_root.map(|root| root.join(&relative));
-    let staged_present = staged_path
-        .as_ref()
-        .map(|path| path.is_file())
-        .unwrap_or(false);
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("asset:")
+        || lower.starts_with("marinara-")
+        || lower.starts_with("blob:")
+    {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    let normalized = normalize_profile_path(without_query);
+    let cleaned = normalized.trim_start_matches('/');
+    let tail = strip_ascii_prefix_ci(cleaned, "api/gallery/file/")
+        .or_else(|| strip_ascii_prefix_ci(cleaned, "gallery/file/"))
+        .or_else(|| strip_ascii_prefix_ci(cleaned, "gallery/"))
+        .or_else(|| (!cleaned.contains('/') && !cleaned.is_empty()).then_some(cleaned))?;
+    let decoded_tail = percent_decode_path(tail);
+    let decoded_tail = decoded_tail.trim_start_matches('/');
+    if decoded_tail.is_empty() {
+        return None;
+    }
+    let relative = safe_profile_asset_path(&format!("gallery/{decoded_tail}")).ok()?;
+    let _found = resolve_staged_or_live_asset(state, staging_root, &relative, "gallery")?;
     let installed_path = state.data_dir.join(&relative);
-    if !staged_present && !installed_path.is_file() {
-        return None;
-    }
-    let filename = relative
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .filter(|value| !value.trim().is_empty())?;
-    Some(LegacyProfileGalleryAsset {
+    let filename = relative.file_name()?.to_str()?.to_string();
+    Some(LegacyGalleryAsset {
         asset_url: file_path_asset_url(&installed_path),
         absolute_path: installed_path.to_string_lossy().to_string(),
         filename,
     })
 }
 
-fn legacy_profile_asset_for_path(
-    state: &AppState,
-    staging_root: Option<&Path>,
-    value: &str,
-) -> Option<LegacyProfileAsset> {
-    let relative = legacy_profile_asset_relative_path(value)?;
-    // Profile imports stage the asset files under a temporary `staging_root`
-    // and only move them into `state.data_dir` at install time, which happens
-    // AFTER row normalization. Read from whichever location currently holds
-    // the file so legacy paths (e.g. `/api/avatars/file/<hash>.png`) get
-    // rewritten - and, for avatars, embedded as data URLs - during this pass
-    // instead of being left as broken URLs.
-    let staged_path = staging_root.map(|root| root.join(&relative));
-    let staged_present = staged_path
-        .as_ref()
-        .map(|path| path.is_file())
-        .unwrap_or(false);
-    let installed_path = state.data_dir.join(&relative);
-    let (read_path, allowed_base) = if staged_present {
-        (
-            staged_path
-                .as_ref()
-                .expect("staged_present implies staging_root is Some")
-                .clone(),
-            staging_root.expect("staged_present implies staging_root is Some"),
-        )
-    } else if installed_path.is_file() {
-        (installed_path.clone(), state.data_dir.as_path())
-    } else {
-        return None;
-    };
-    let symlink_meta = fs::symlink_metadata(&read_path).ok()?;
-    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
-        return None;
-    }
-    let canonical_base = fs::canonicalize(allowed_base).ok()?;
-    let canonical_read = fs::canonicalize(&read_path).ok()?;
-    if !canonical_read.starts_with(&canonical_base) {
-        return None;
-    }
-    // `absolute` is the post-install location stored on the row, so the
-    // reference stays valid after the staging transaction commits.
-    let absolute = installed_path;
-    let filename = relative
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let kind = legacy_profile_asset_kind(&relative);
-    let value = match kind {
-        LegacyProfileAssetKind::Avatar | LegacyProfileAssetKind::FileDataUrl => {
-            // Read from `canonical_read` (staging or installed, whichever holds the
-            // bytes right now) - avatars are inlined as data URLs at this
-            // point, so the bytes need to actually be available.
-            data_url_from_file(&canonical_read)?
-        }
-        LegacyProfileAssetKind::Background => managed_asset_url(
-            "marinara-background:",
-            &relative_asset_tail(&relative, Path::new("backgrounds")),
-        ),
-        LegacyProfileAssetKind::AgentImage | LegacyProfileAssetKind::ConnectionImage => {
-            file_path_asset_url(&absolute)
-        }
-        LegacyProfileAssetKind::LorebookImage => managed_asset_url(
-            "marinara-lorebook-image:",
-            &relative_asset_tail(&relative, Path::new("lorebooks/images")),
-        ),
-    };
-    Some(LegacyProfileAsset {
-        value,
-        absolute_path: absolute.to_string_lossy().to_string(),
-        filename,
-        kind,
-    })
-}
-
-fn legacy_profile_asset_relative_path(value: &str) -> Option<PathBuf> {
-    let normalized = normalize_profile_path(value.trim());
-    if normalized.starts_with("data:")
-        || normalized.starts_with("http://")
-        || normalized.starts_with("https://")
-        || normalized.starts_with("asset:")
-        || normalized.starts_with("marinara-")
-    {
-        return None;
-    }
-    let path = normalized
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('/');
-    for (prefix, root) in [
-        ("api/avatars/file/", "avatars"),
-        ("avatars/file/", "avatars"),
-        ("avatars/", "avatars"),
-        ("api/backgrounds/file/", "backgrounds"),
-        ("backgrounds/file/", "backgrounds"),
-        ("backgrounds/", "backgrounds"),
-        ("api/gallery/file/", "gallery"),
-        ("gallery/file/", "gallery"),
-        ("gallery/", "gallery"),
-        ("api/sprites/file/", "sprites"),
-        ("sprites/file/", "sprites"),
-        ("sprites/", "sprites"),
-        ("api/agents/images/file/", "entity-images/agents"),
-        ("agents/images/file/", "entity-images/agents"),
-        ("agents/images/", "entity-images/agents"),
-        ("api/connections/images/file/", "entity-images/connections"),
-        ("connections/images/file/", "entity-images/connections"),
-        ("connections/images/", "entity-images/connections"),
-        ("api/lorebook-images/file/", "lorebooks/images"),
-        ("lorebooks/images/file/", "lorebooks/images"),
-        ("lorebooks/images/", "lorebooks/images"),
-    ] {
-        let Some(tail) = path.strip_prefix(prefix) else {
-            continue;
-        };
-        if tail.is_empty() || tail.contains(':') || tail.contains('\0') {
-            return None;
-        }
-        return safe_profile_asset_path(&format!("{root}/{tail}")).ok();
-    }
-    None
-}
-
-fn legacy_profile_asset_kind(relative: &Path) -> LegacyProfileAssetKind {
-    if relative.starts_with(Path::new("avatars")) {
-        LegacyProfileAssetKind::Avatar
-    } else if relative.starts_with(Path::new("backgrounds")) {
-        LegacyProfileAssetKind::Background
-    } else if relative.starts_with(Path::new("entity-images/agents")) {
-        LegacyProfileAssetKind::AgentImage
-    } else if relative.starts_with(Path::new("entity-images/connections")) {
-        LegacyProfileAssetKind::ConnectionImage
-    } else if relative.starts_with(Path::new("lorebooks/images")) {
-        LegacyProfileAssetKind::LorebookImage
-    } else {
-        LegacyProfileAssetKind::FileDataUrl
-    }
-}
-
-fn managed_asset_url(prefix: &str, path: &str) -> String {
-    format!("{prefix}{}", percent_encode_component(path))
-}
-
-fn data_url_from_file(path: &Path) -> Option<String> {
-    const MAX_LEGACY_ASSET_INLINE_BYTES: u64 = 32 * 1024 * 1024;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > MAX_LEGACY_ASSET_INLINE_BYTES
-    {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    Some(format!(
-        "data:{};base64,{}",
-        image_mime_from_path(path),
-        general_purpose::STANDARD.encode(bytes)
-    ))
-}
-
-fn image_mime_from_path(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "avif" => "image/avif",
-        "svg" => "image/svg+xml",
-        _ => "image/png",
-    }
-}
-
-fn decode_profile_asset_data(asset_name: &str, value: &str) -> AppResult<Vec<u8>> {
-    decode_profile_asset_data_with_limit(asset_name, value, MAX_PROFILE_ASSET_BYTES)
-}
-
-fn decode_profile_asset_data_with_limit(
-    asset_name: &str,
-    value: &str,
-    limit: u64,
-) -> AppResult<Vec<u8>> {
-    let payload = profile_asset_data_payload(value);
-    validate_profile_inline_asset_encoded_size(asset_name, payload, limit)?;
-    let bytes = general_purpose::STANDARD
-        .decode(payload)
-        .map_err(|error| AppError::invalid_input(format!("Invalid profile asset data: {error}")))?;
-    let decoded_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if decoded_size > limit {
-        return Err(profile_asset_too_large_error(
-            asset_name,
-            decoded_size,
-            limit,
-        ));
-    }
-    Ok(bytes)
-}
-
-fn profile_asset_data_payload(value: &str) -> &str {
-    value
-        .split_once(',')
-        .filter(|(header, _)| header.starts_with("data:"))
-        .map(|(_, payload)| payload)
-        .unwrap_or(value)
-        .trim()
-}
-
-fn validate_profile_inline_asset_encoded_size(
-    asset_name: &str,
-    payload: &str,
-    limit: u64,
-) -> AppResult<()> {
-    let encoded_len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    let max_encoded_len = max_base64_encoded_len_for_decoded_limit(limit);
-    if encoded_len > max_encoded_len {
-        return Err(AppError::invalid_input(format!(
-            "Profile asset {asset_name} is too large (encoded payload is {encoded_len} bytes; decoded limit is {limit} bytes)"
-        )));
-    }
-    Ok(())
-}
-
-fn max_base64_encoded_len_for_decoded_limit(limit: u64) -> u64 {
-    let full_groups = limit / 3;
-    let remainder = limit % 3;
-    full_groups
-        .saturating_mul(4)
-        .saturating_add(if remainder == 0 { 0 } else { 4 })
-}
-
-fn write_profile_asset_in_root(data_dir: &Path, relative: &Path, bytes: &[u8]) -> AppResult<()> {
-    let target = data_dir.join(relative);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(target, bytes)?;
-    Ok(())
-}
-
-fn create_profile_import_temp_dir(data_dir: &Path, kind: &str) -> AppResult<PathBuf> {
-    for attempt in 0..100 {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let path = data_dir.join(format!(
-            ".profile-import-{kind}-{}-{nonce}-{attempt}",
-            std::process::id()
-        ));
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(AppError::new(
-        "profile_import_temp_error",
-        "Could not create a unique profile import staging directory",
-    ))
-}
-
-fn path_exists_no_follow(path: &Path) -> AppResult<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn remove_path_if_exists(path: &Path) -> AppResult<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.is_dir() {
-        remove_dir_all_retrying(path)?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-/// Removes a directory tree, retrying briefly when Windows reports a transient
-/// lock. Antivirus and indexers often hold a just-written file open for a
-/// moment; the file is then only marked for deletion, and removing its folder
-/// fails with "directory not empty" or a sharing violation until they let go.
-fn remove_dir_all_retrying(path: &Path) -> std::io::Result<()> {
-    let mut delay = Duration::from_millis(20);
-    for attempt in 0..6 {
-        match fs::remove_dir_all(path) {
-            Ok(()) => return Ok(()),
-            // An earlier attempt removed the rest of the tree.
-            Err(error) if attempt > 0 && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(())
-            }
-            Err(error) if attempt < 5 && is_transient_windows_lock(&error) => {
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("the last attempt always returns")
-}
-
-/// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_DIR_NOT_EMPTY (145).
-fn is_transient_windows_lock(error: &std::io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 145))
-}
-
-pub(super) fn normalize_profile_path(value: &str) -> String {
-    value.replace('\\', "/")
-}
-
-fn is_legacy_cleanup_backup_asset_path(value: &str) -> bool {
-    let normalized = normalize_profile_path(value);
-    let parts = normalized.split('/').collect::<Vec<_>>();
-    if parts
-        .iter()
-        .any(|segment| segment.is_empty() || *segment == "..")
-    {
-        return false;
-    }
-    PROFILE_ASSET_DIRS
-        .iter()
-        .any(|allowed| normalized == *allowed || normalized.starts_with(&format!("{allowed}/")))
-        && parts.contains(&".cleanup-backups")
-}
-
-fn is_legacy_cleanup_backup_or_game_asset_path(value: &str) -> bool {
-    is_legacy_cleanup_backup_asset_path(value) || is_retired_game_asset_path(value)
-}
-
-/// Profiles made before the Game asset library was removed may still carry `game-assets/`
-/// files. They are skipped on import instead of rejecting the whole profile.
-fn is_retired_game_asset_path(value: &str) -> bool {
-    let normalized = normalize_profile_path(value);
-    let parts = normalized.split('/').collect::<Vec<_>>();
-    parts.len() >= 2
-        && parts.first().copied() == Some("game-assets")
-        && parts
-            .iter()
-            .all(|segment| !segment.is_empty() && *segment != "..")
-}
-
-pub(super) fn safe_profile_asset_path(value: &str) -> AppResult<PathBuf> {
-    let normalized = normalize_profile_path(value);
-    let path = Path::new(&normalized);
-    if path.is_absolute() {
-        return Err(AppError::invalid_input("Invalid profile asset path"));
-    }
-    let mut output = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(segment) => {
-                let segment = segment
-                    .to_str()
-                    .ok_or_else(|| AppError::invalid_input("Invalid profile asset path"))?;
-                if segment.is_empty() || segment.starts_with('.') {
-                    return Err(AppError::invalid_input("Invalid profile asset path"));
-                }
-                output.push(segment);
-            }
-            _ => return Err(AppError::invalid_input("Invalid profile asset path")),
-        }
-    }
-    if output.as_os_str().is_empty()
-        || !PROFILE_ASSET_DIRS
-            .iter()
-            .any(|allowed| output.starts_with(Path::new(allowed)))
-    {
-        return Err(AppError::invalid_input("Invalid profile asset path"));
-    }
-    Ok(output)
-}
-
-fn zip_asset_entry_name(
-    names: &[String],
-    profile_prefix: &str,
-    asset_path: &str,
-) -> Option<String> {
-    let normalized_asset = normalize_profile_path(asset_path);
-    let prefixed = if profile_prefix.is_empty() {
-        normalized_asset.clone()
-    } else {
-        format!("{}/{}", profile_prefix.trim_matches('/'), normalized_asset)
-    };
-    names
-        .iter()
-        .find(|name| normalize_zip_entry_name(name).eq_ignore_ascii_case(&prefixed))
-        .cloned()
-        .or_else(|| {
-            names
-                .iter()
-                .find(|name| normalize_zip_entry_name(name).eq_ignore_ascii_case(&normalized_asset))
-                .cloned()
-        })
-}
-
-pub(super) fn normalize_zip_entry_name(value: &str) -> String {
-    normalize_profile_path(value)
-        .trim_start_matches('/')
-        .to_string()
-}
-
-fn relative_asset_tail(relative: &Path, root: &Path) -> String {
-    relative
-        .strip_prefix(root)
-        .ok()
-        .map(profile_relative_path)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            relative
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("")
-                .to_string()
-        })
-}
-
-fn profile_relative_path(path: &Path) -> String {
-    path.components()
-        .filter_map(|component| match component {
-            Component::Normal(value) => value.to_str().map(ToOwned::to_owned),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_data_dir(test_name: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_state(label: &str) -> (TempDir, AppState) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after epoch")
+            .expect("clock after epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "marinara-profile-{test_name}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("temporary profile data dir should be created");
-        path
+        let seq = ASSET_TX_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dekoi-assets-unit-{label}-{nonce}-{seq}"));
+        fs::create_dir_all(&dir).expect("temp dir should create");
+        let state = AppState::from_data_dir(dir.clone(), Vec::new()).expect("state should init");
+        (TempDir(dir), state)
     }
 
-    #[test]
-    fn directory_removal_waits_out_a_briefly_held_file() {
-        // Like an antivirus scan of a just-written image: a handle stays open
-        // for a moment after the import wrote the file.
-        let data_dir = temp_data_dir("held-file");
-        let held_path = data_dir.join("avatars").join("scanned.png");
-        fs::create_dir_all(held_path.parent().unwrap()).unwrap();
-        fs::write(&held_path, b"png").unwrap();
-        // Scanners open files without delete sharing; that is what blocks removal.
-        #[cfg(windows)]
-        let handle = {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 0x1;
-            fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(&held_path)
-                .unwrap()
-        };
-        #[cfg(not(windows))]
-        let handle = File::open(&held_path).unwrap();
-
-        if cfg!(windows) {
-            // While the handle is open, a plain removal leaves a delete-pending
-            // file behind and cannot remove its folder.
-            let error = fs::remove_dir_all(&data_dir).expect_err("held file should block removal");
-            assert!(
-                is_transient_windows_lock(&error),
-                "unexpected error: {error:?}"
-            );
-        }
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            drop(handle);
-        });
-
-        remove_dir_all_retrying(&data_dir)
-            .expect("removal should succeed once the file is released");
-        release.join().unwrap();
-        assert!(!data_dir.exists());
+    struct CountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        bytes_read: usize,
+        chunk_cap: usize,
     }
 
-    #[test]
-    fn directory_removal_does_not_retry_real_errors() {
-        // A unique folder that this test creates and removes, so it is absent.
-        let missing = temp_data_dir("missing-dir");
-        fs::remove_dir(&missing).unwrap();
-        let error =
-            remove_dir_all_retrying(&missing).expect_err("a missing folder is a real error");
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn profile_asset_restore_merges_managed_asset_dirs() {
-        let data_dir = temp_data_dir("merge-assets");
-        fs::create_dir_all(data_dir.join("avatars")).unwrap();
-        fs::create_dir_all(data_dir.join("backgrounds/nested")).unwrap();
-        fs::create_dir_all(data_dir.join("lorebooks/images/old")).unwrap();
-        fs::create_dir_all(data_dir.join("unrelated")).unwrap();
-        fs::write(data_dir.join("avatars/stale.png"), b"stale").unwrap();
-        fs::write(data_dir.join("backgrounds/nested/stale.jpg"), b"stale").unwrap();
-        fs::write(data_dir.join("lorebooks/images/old/stale.webp"), b"stale").unwrap();
-        fs::write(data_dir.join("lorebooks/notes.txt"), b"keep").unwrap();
-        fs::write(data_dir.join("unrelated/keep.txt"), b"keep").unwrap();
-
-        let assets = json!([
-            {
-                "path": "avatars/new.png",
-                "base64": general_purpose::STANDARD.encode(b"new avatar"),
-            },
-            {
-                "path": "lorebooks/images/book/new.webp",
-                "base64": general_purpose::STANDARD.encode(b"new lorebook image"),
+    impl CountingReader {
+        fn new(data: Vec<u8>, chunk_cap: usize) -> Self {
+            Self {
+                data,
+                pos: 0,
+                bytes_read: 0,
+                chunk_cap,
             }
-        ]);
+        }
+    }
 
-        let restored =
-            restore_profile_json_assets_in_root(&data_dir, Some(&assets), false).unwrap();
-
-        assert_eq!(restored.restored(), 2);
-        assert_eq!(
-            fs::read(data_dir.join("avatars/stale.png")).unwrap(),
-            b"stale"
-        );
-        assert!(!data_dir.join("avatars/new.png").exists());
-
-        let mut restored = restored;
-        restored.install().unwrap();
-
-        assert_eq!(
-            fs::read(data_dir.join("avatars/new.png")).unwrap(),
-            b"new avatar"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("lorebooks/images/book/new.webp")).unwrap(),
-            b"new lorebook image"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("avatars/stale.png")).unwrap(),
-            b"stale"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("backgrounds/nested/stale.jpg")).unwrap(),
-            b"stale"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("lorebooks/images/old/stale.webp")).unwrap(),
-            b"stale"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("lorebooks/notes.txt")).unwrap(),
-            b"keep"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("unrelated/keep.txt")).unwrap(),
-            b"keep"
-        );
-
-        restored.commit();
-        remove_dir_all_retrying(&data_dir).unwrap();
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.data.len().saturating_sub(self.pos);
+            if remaining == 0 {
+                return Ok(0);
+            }
+            let n = remaining.min(buf.len()).min(self.chunk_cap);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            self.bytes_read += n;
+            Ok(n)
+        }
     }
 
     #[test]
-    fn legacy_agent_connection_image_paths_normalize_to_entity_images() {
-        let data_dir = temp_data_dir("legacy-entity-images");
-        let state = AppState::from_data_dir(data_dir.clone(), Vec::new())
-            .expect("test app state should initialize");
-        fs::create_dir_all(data_dir.join("entity-images/agents")).unwrap();
-        fs::create_dir_all(data_dir.join("entity-images/connections")).unwrap();
-        fs::write(data_dir.join("entity-images/agents/agent.png"), b"agent").unwrap();
+    fn zip_streaming_budget_enforces_declared_forged_zero_and_honest_limits() {
+        // 1. Declared size exceeding per-entry limit fails before reading any bytes.
+        let mut reader = CountingReader::new(vec![b'a'; 100], 64);
+        let mut sink = Vec::new();
+        let mut total = 0u64;
+        let err = copy_bounded_zip_entry(
+            &mut reader,
+            &mut sink,
+            "avatars/big.png",
+            11,
+            &mut total,
+            10,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert_eq!(reader.bytes_read, 0);
+        assert!(sink.is_empty());
+
+        // 2. Forged declared size inflating past per-entry limit: zero over-budget bytes written,
+        //    never decompresses past limit + 1.
+        let mut reader = CountingReader::new(vec![b'x'; 500], 64);
+        let mut sink = Vec::new();
+        let mut total = 0u64;
+        let err = copy_bounded_zip_entry(
+            &mut reader,
+            &mut sink,
+            "avatars/bomb.png",
+            4,
+            &mut total,
+            10,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(sink.len() <= 10);
+        assert_eq!(sink.len(), 0); // single chunk tried to read 11 bytes and rejected before writing
+        assert_eq!(reader.bytes_read, 11);
+
+        // 3. Forged declared size inflating past aggregate budget: stops at remaining + 1,
+        //    writes zero over-budget bytes.
+        let mut reader = CountingReader::new(vec![b'y'; 500], 4);
+        let mut sink = Vec::new();
+        let mut total = 94u64; // remaining budget = 6
+        let err = copy_bounded_zip_entry(
+            &mut reader,
+            &mut sink,
+            "avatars/agg.png",
+            2,
+            &mut total,
+            50,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(sink.len() <= 6);
+        assert_eq!(reader.bytes_read, 7);
+
+        // 4. Zero remaining budget writes nothing and rejects non-empty payload after 1 byte.
+        let mut reader = CountingReader::new(vec![b'z'; 16], 16);
+        let mut sink = Vec::new();
+        let mut total = 100u64;
+        let err = copy_bounded_zip_entry(
+            &mut reader,
+            &mut sink,
+            "avatars/zero.png",
+            0,
+            &mut total,
+            50,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(sink.is_empty());
+        assert_eq!(reader.bytes_read, 1);
+
+        // 5. Honest size within budget copies byte-identically.
+        let payload = b"honest-asset-payload".to_vec();
+        let mut reader = Cursor::new(payload.clone());
+        let mut sink = Vec::new();
+        let mut total = 10u64;
+        let copied = copy_bounded_zip_entry(
+            &mut reader,
+            &mut sink,
+            "avatars/ok.png",
+            payload.len() as u64,
+            &mut total,
+            64,
+            100,
+        )
+        .expect("honest copy should succeed");
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(sink, payload);
+        assert_eq!(total, 10 + payload.len() as u64);
+    }
+
+    #[test]
+    fn inline_base64_rejects_encoded_and_decoded_oversize() {
+        // Limit = 4 bytes -> max_base64_encoded_len(4) = 8 chars.
+        // 12 chars of garbage (not even valid base64) must fail pre-decode as "is too large".
+        let err = decode_bounded_asset_base64("!!!!!!!!!!!!", "avatars/huge.png", 4).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("is too large"));
+
+        // 6 bytes encodes to 8 base64 chars, which passes encoded-len check for limit=4 (max 8)
+        // and must be rejected on decoded byte length.
+        let encoded_six = general_purpose::STANDARD.encode(b"123456");
+        assert_eq!(encoded_six.len(), 8);
+        let err = decode_bounded_asset_base64(&encoded_six, "avatars/six.png", 4).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("is too large"));
+
+        // Exact limit with data URL prefix decodes cleanly.
+        let encoded_four = format!(
+            "data:image/png;base64,{}",
+            general_purpose::STANDARD.encode(b"1234")
+        );
+        let decoded = decode_bounded_asset_base64(&encoded_four, "avatars/four.png", 4)
+            .expect("exact limit should decode");
+        assert_eq!(decoded, b"1234");
+    }
+
+    #[test]
+    fn asset_transaction_rolls_back_on_rollback_and_drop() {
+        let (_guard, state) = temp_state("tx-rollback");
+        let existing = state.data_dir.join("avatars/keep.png");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"original-bytes").unwrap();
+
+        // Explicit rollback after install restores overwritten file and removes new file.
+        let mut tx = ProfileAssetTransaction::new(&state.data_dir).unwrap();
+        let staging_dir = tx.staging_root().to_path_buf();
+        let backup_dir = tx.backup_root.clone();
+        fs::create_dir_all(staging_dir.join("avatars")).unwrap();
+        fs::write(staging_dir.join("avatars/keep.png"), b"replacement-bytes").unwrap();
+        fs::write(staging_dir.join("avatars/added.png"), b"added-bytes").unwrap();
+
+        tx.install().unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"replacement-bytes");
+        assert_eq!(
+            fs::read(state.data_dir.join("avatars/added.png")).unwrap(),
+            b"added-bytes"
+        );
+
+        tx.rollback().unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"original-bytes");
+        assert!(!state.data_dir.join("avatars/added.png").exists());
+        assert!(!staging_dir.exists());
+        assert!(!backup_dir.exists());
+
+        // Drop without commit cleans up staging/backup and rolls back installed files.
+        let (drop_staging, drop_backup) = {
+            let mut tx = ProfileAssetTransaction::new(&state.data_dir).unwrap();
+            let s = tx.staging_root().to_path_buf();
+            let b = tx.backup_root.clone();
+            fs::create_dir_all(s.join("avatars")).unwrap();
+            fs::write(s.join("avatars/keep.png"), b"dropped-replacement").unwrap();
+            tx.install().unwrap();
+            assert_eq!(fs::read(&existing).unwrap(), b"dropped-replacement");
+            (s, b)
+        };
+        assert_eq!(fs::read(&existing).unwrap(), b"original-bytes");
+        assert!(!drop_staging.exists());
+        assert!(!drop_backup.exists());
+    }
+
+    #[test]
+    fn legacy_path_rewriting_and_skip_vs_dotfile_rules() {
+        let (_guard, state) = temp_state("legacy-paths");
+
+        // Skip rules vs dotfile rejection.
+        assert!(is_skipped_profile_asset_path(
+            "avatars/.cleanup-backups/old.png"
+        ));
+        assert!(is_skipped_profile_asset_path(
+            "game-assets/tiles/forest.png"
+        ));
+        assert!(!is_skipped_profile_asset_path("avatars/.secret"));
+        assert!(!is_skipped_profile_asset_path("game-assets/../escape.png"));
+        assert!(safe_profile_asset_path("avatars/.secret").is_err());
+        assert!(safe_profile_asset_path("avatars/ok.png").is_ok());
+        assert!(safe_profile_asset_path("lorebooks/images/cover.png").is_ok());
+
+        // Legacy agent, connection, and lorebook image path rewriting from staged dir.
+        let staging = state.data_dir.join(".staging-test");
+        fs::create_dir_all(staging.join("entity-images/agents")).unwrap();
+        fs::create_dir_all(staging.join("entity-images/connections")).unwrap();
+        fs::create_dir_all(staging.join("lorebooks/images")).unwrap();
+        fs::write(staging.join("entity-images/agents/bot.png"), b"agent-img").unwrap();
         fs::write(
-            data_dir.join("entity-images/connections/connection.png"),
-            b"connection",
+            staging.join("entity-images/connections/conn.png"),
+            b"conn-img",
         )
         .unwrap();
+        fs::write(staging.join("lorebooks/images/world map.png"), b"lb-img").unwrap();
+
+        let mut agent = json!({ "imagePath": "/api/agents/images/file/bot.png" });
+        assert!(normalize_legacy_profile_asset_paths(
+            &state,
+            Some(&staging),
+            &mut agent
+        ));
+        let expected_agent_path = state.data_dir.join("entity-images/agents/bot.png");
+        assert_eq!(
+            agent["imagePath"],
+            file_path_asset_url(&expected_agent_path)
+        );
+        assert_eq!(
+            agent["imageFilePath"],
+            expected_agent_path.to_string_lossy().to_string()
+        );
+        assert_eq!(agent["imageFilename"], "bot.png");
+
+        let mut connection = json!({ "imageUrl": "connections/images/conn.png?v=1" });
+        assert!(normalize_legacy_profile_asset_paths(
+            &state,
+            Some(&staging),
+            &mut connection
+        ));
+        let expected_conn_path = state.data_dir.join("entity-images/connections/conn.png");
+        assert_eq!(
+            connection["imageUrl"],
+            file_path_asset_url(&expected_conn_path)
+        );
+        assert_eq!(connection["imageFilename"], "conn.png");
+
+        let mut lorebook = json!({ "imagePath": "/api/lorebook-images/file/world%20map.png" });
+        assert!(normalize_legacy_profile_asset_paths(
+            &state,
+            Some(&staging),
+            &mut lorebook
+        ));
+        assert_eq!(
+            lorebook["imagePath"],
+            "marinara-lorebook-image:world%20map.png"
+        );
+        assert_eq!(lorebook["imageFilename"], "world map.png");
+        assert_eq!(
+            lorebook["imageFilePath"],
+            state
+                .data_dir
+                .join("lorebooks/images/world map.png")
+                .to_string_lossy()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn multibyte_utf8_base64_and_invalid_inline_base64_leave_existing_assets_intact() {
+        let (_guard, state) = temp_state("utf8-and-bad-b64");
+        let existing = state.data_dir.join("avatars/keep.png");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"keep-original").unwrap();
+
+        for input in ["你好", "ééé", "🦀🦀"] {
+            let err = decode_bounded_asset_base64(input, "avatars/utf8.png", 1024).unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+        }
+
+        let manifest = json!([
+            { "path": "avatars/good.png", "base64": general_purpose::STANDARD.encode(b"good") },
+            { "path": "avatars/bad.png", "base64": "%%%invalid-base64%%%" }
+        ]);
+        let err = restore_profile_json_assets(&state, Some(&manifest), false).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-original");
+        assert!(!state.data_dir.join("avatars/good.png").exists());
+    }
+
+    #[test]
+    fn zip_assets_skip_cleanup_backups_and_game_assets() {
+        let (_guard, state) = temp_state("zip-skips");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, bytes) in [
+                ("avatars/.cleanup-backups/old.png", &b"skip-1"[..]),
+                ("game-assets/cards/hero.png", &b"skip-2"[..]),
+                ("avatars/real.png", &b"real-bytes"[..]),
+            ] {
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.set_position(0);
+        let mut archive = zip::ZipArchive::new(cursor).unwrap();
+        let names = archive
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect::<Vec<_>>();
+        let manifest = json!([
+            { "path": "avatars/.cleanup-backups/old.png" },
+            { "path": "game-assets/cards/hero.png" },
+            { "path": "avatars/real.png" }
+        ]);
+
+        let (preview_count, preview_warnings) =
+            preview_profile_zip_assets(&mut archive, Some(&manifest), &names, "").unwrap();
+        assert_eq!(preview_count, 1);
+        assert!(preview_warnings.is_empty());
+
+        let mut restored =
+            restore_profile_zip_assets(&state, &mut archive, &names, "", Some(&manifest)).unwrap();
+        assert_eq!(restored.restored(), 1);
+        assert!(restored.warnings().is_empty());
+        restored.install().unwrap();
+        restored.commit();
+
+        assert_eq!(
+            fs::read(state.data_dir.join("avatars/real.png")).unwrap(),
+            b"real-bytes"
+        );
+        assert!(!state
+            .data_dir
+            .join("avatars/.cleanup-backups/old.png")
+            .exists());
+        assert!(!state.data_dir.join("game-assets/cards/hero.png").exists());
+    }
+
+    #[test]
+    fn transaction_rejects_dir_overwrite_rolls_back_mid_install_and_preserves_failed_backup() {
+        let (_guard, state) = temp_state("tx-hardening");
+        let existing_file = state.data_dir.join("avatars/a_first.png");
+        let existing_dir = state.data_dir.join("avatars/z_dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(&existing_file, b"original-first").unwrap();
+        fs::write(existing_dir.join("nested.png"), b"keep-nested").unwrap();
+
+        // 1. Mid-install failure when second staged file collides with an existing directory:
+        //    first file must roll back to original bytes and directory must remain untouched.
+        let mut tx = ProfileAssetTransaction::new(&state.data_dir).unwrap();
+        let s = tx.staging_root().to_path_buf();
+        fs::create_dir_all(s.join("avatars")).unwrap();
+        fs::write(s.join("avatars/a_first.png"), b"new-first").unwrap();
+        fs::write(s.join("avatars/z_dir"), b"file-over-dir").unwrap();
+
+        let err = tx.install().unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert_eq!(fs::read(&existing_file).unwrap(), b"original-first");
+        assert_eq!(
+            fs::read(existing_dir.join("nested.png")).unwrap(),
+            b"keep-nested"
+        );
+        drop(tx);
+
+        // 2. Failed rollback must preserve backup_root even after Drop.
+        let backup_root = {
+            let mut tx = ProfileAssetTransaction::new(&state.data_dir).unwrap();
+            let s = tx.staging_root().to_path_buf();
+            let b = tx.backup_root.clone();
+            fs::create_dir_all(s.join("avatars")).unwrap();
+            fs::write(s.join("avatars/a_first.png"), b"replaced").unwrap();
+            tx.install().unwrap();
+            // Replace live path with a non-empty directory so rollback rename fails.
+            fs::remove_file(&existing_file).unwrap();
+            fs::create_dir_all(&existing_file).unwrap();
+            fs::write(existing_file.join("blocker.txt"), b"block").unwrap();
+            let err = tx.rollback().unwrap_err();
+            assert_eq!(err.code, "profile_asset_rollback_failed");
+            b
+        };
+        assert!(
+            backup_root.join("avatars/a_first.png").is_file(),
+            "backup_root must be preserved when rollback fails"
+        );
+        assert_eq!(
+            fs::read(backup_root.join("avatars/a_first.png")).unwrap(),
+            b"original-first"
+        );
+    }
+
+    #[test]
+    fn manifest_file_directory_conflicts_rejected_in_preview_and_restore() {
+        let (_guard, state) = temp_state("manifest-conflicts");
+        let b64 = general_purpose::STANDARD.encode(b"img");
+        let conflict_a = json!([
+            { "path": "avatars/foo", "base64": b64 },
+            { "path": "avatars/foo/bar.png", "base64": b64 }
+        ]);
+        let conflict_b = json!([
+            { "path": "avatars/Sub/bar.png", "base64": b64 },
+            { "path": "avatars/sub", "base64": b64 }
+        ]);
+
+        for manifest in [&conflict_a, &conflict_b] {
+            assert_eq!(
+                preview_profile_json_assets(Some(manifest), false)
+                    .unwrap_err()
+                    .code,
+                "invalid_input"
+            );
+            assert_eq!(
+                restore_profile_json_assets(&state, Some(manifest), false)
+                    .unwrap_err()
+                    .code,
+                "invalid_input"
+            );
+        }
+
+        // Also check ZIP preview and restore reject manifest conflicts.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("avatars/foo", opts).unwrap();
+            writer.write_all(b"a").unwrap();
+            writer.finish().unwrap();
+        }
+        cursor.set_position(0);
+        let mut archive = zip::ZipArchive::new(cursor).unwrap();
+        let names = vec!["avatars/foo".to_string()];
+        let zip_conflict = json!([
+            { "path": "avatars/foo" },
+            { "path": "avatars/foo/bar.png" }
+        ]);
+        assert_eq!(
+            preview_profile_zip_assets(&mut archive, Some(&zip_conflict), &names, "")
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(
+            restore_profile_zip_assets(&state, &mut archive, &names, "", Some(&zip_conflict))
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+    }
+
+    #[test]
+    fn windows_unsafe_asset_paths_are_rejected() {
+        for bad in [
+            "avatars/host.png:ads",
+            "avatars/NUL",
+            "avatars/nul.png",
+            "avatars/com1.txt",
+            "avatars/LPT9.webp",
+            "avatars/alias.png.",
+            "avatars/alias.png ",
+            "avatars/bad\0.png",
+            "avatars/bad\x1f.png",
+            "avatars/bad?name.png",
+            "avatars/bad*name.png",
+            "avatars/bad<name>.png",
+        ] {
+            assert_eq!(
+                safe_profile_asset_path(bad).unwrap_err().code,
+                "invalid_input",
+                "unsafe path {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_rewriting_reparses_stringified_json_and_inlines_sprites_and_gallery() {
+        let (_guard, state) = temp_state("legacy-string-sprite-gallery");
+        fs::create_dir_all(state.data_dir.join("sprites")).unwrap();
+        fs::create_dir_all(state.data_dir.join("gallery")).unwrap();
+        fs::write(state.data_dir.join("sprites/happy.png"), b"sprite-bytes").unwrap();
+        fs::write(state.data_dir.join("gallery/scene.webp"), b"gallery-bytes").unwrap();
 
         let mut value = json!({
-            "agents": [
-                { "imagePath": "/api/agents/images/file/agent.png" }
-            ],
-            "connections": [
-                { "imageUrl": "connections/images/connection.png" }
-            ]
+            "spritePath": "/api/sprites/file/happy.png",
+            "nestedJson": "{\"imageUrl\":\"/api/gallery/file/scene.webp\"}"
         });
 
-        normalize_legacy_profile_asset_paths(&state, None, &mut value);
-
-        let agent = &value["agents"][0];
-        let agent_image_path = agent["imagePath"]
-            .as_str()
-            .expect("agent image path should normalize");
-        assert!(
-            agent_image_path.starts_with("asset://localhost/")
-                || agent_image_path.starts_with("http://asset.localhost/")
-        );
-        let agent_file_path = PathBuf::from(
-            agent["imageFilePath"]
-                .as_str()
-                .expect("agent file path should be stored"),
-        );
-        assert!(agent_file_path.is_file());
-        assert!(
-            agent_file_path.ends_with(Path::new("entity-images").join("agents").join("agent.png"))
-        );
-        assert_eq!(agent["imageFilename"], "agent.png");
-
-        let connection = &value["connections"][0];
-        let connection_image_path = connection["imageUrl"]
-            .as_str()
-            .expect("connection image path should normalize");
-        assert!(
-            connection_image_path.starts_with("asset://localhost/")
-                || connection_image_path.starts_with("http://asset.localhost/")
-        );
-        let connection_file_path = PathBuf::from(
-            connection["imageFilePath"]
-                .as_str()
-                .expect("connection file path should be stored"),
-        );
-        assert!(connection_file_path.is_file());
-        assert!(connection_file_path.ends_with(
-            Path::new("entity-images")
-                .join("connections")
-                .join("connection.png")
+        assert!(normalize_legacy_profile_asset_paths(
+            &state, None, &mut value
         ));
-        assert_eq!(connection["imageFilename"], "connection.png");
-
-        remove_dir_all_retrying(&data_dir).unwrap();
-    }
-
-    #[test]
-    fn invalid_profile_asset_payload_does_not_clear_existing_assets() {
-        let data_dir = temp_data_dir("invalid-keeps-assets");
-        fs::create_dir_all(data_dir.join("avatars")).unwrap();
-        fs::write(data_dir.join("avatars/stale.png"), b"stale").unwrap();
-        let assets = json!([
-            {
-                "path": "../escape.png",
-                "base64": general_purpose::STANDARD.encode(b"escape"),
-            }
-        ]);
-
-        let result = restore_profile_json_assets_in_root(&data_dir, Some(&assets), false);
-
-        assert!(result.is_err());
         assert_eq!(
-            fs::read(data_dir.join("avatars/stale.png")).unwrap(),
-            b"stale"
+            value["spritePath"],
+            format!(
+                "data:image/png;base64,{}",
+                general_purpose::STANDARD.encode(b"sprite-bytes")
+            )
         );
-
-        remove_dir_all_retrying(&data_dir).unwrap();
-    }
-
-    #[test]
-    fn profile_asset_restore_rolls_back_when_import_fails_later() {
-        let data_dir = temp_data_dir("rollback-assets");
-        fs::create_dir_all(data_dir.join("avatars")).unwrap();
-        fs::write(data_dir.join("avatars/stale.png"), b"stale").unwrap();
-        let assets = json!([
-            {
-                "path": "avatars/new.png",
-                "base64": general_purpose::STANDARD.encode(b"new avatar"),
-            }
-        ]);
-
-        let restored =
-            restore_profile_json_assets_in_root(&data_dir, Some(&assets), false).unwrap();
-        assert!(!data_dir.join("avatars/new.png").exists());
+        let reparsed: Value = serde_json::from_str(value["nestedJson"].as_str().unwrap()).unwrap();
         assert_eq!(
-            fs::read(data_dir.join("avatars/stale.png")).unwrap(),
-            b"stale"
+            reparsed["imageUrl"],
+            format!(
+                "data:image/webp;base64,{}",
+                general_purpose::STANDARD.encode(b"gallery-bytes")
+            )
         );
-
-        let mut restored = restored;
-        restored.install().unwrap();
-        assert_eq!(
-            fs::read(data_dir.join("avatars/new.png")).unwrap(),
-            b"new avatar"
-        );
-        assert_eq!(
-            fs::read(data_dir.join("avatars/stale.png")).unwrap(),
-            b"stale"
-        );
-
-        restored.rollback().unwrap();
-
-        assert_eq!(
-            fs::read(data_dir.join("avatars/stale.png")).unwrap(),
-            b"stale"
-        );
-        assert!(!data_dir.join("avatars/new.png").exists());
-
-        remove_dir_all_retrying(&data_dir).unwrap();
-    }
-
-    #[test]
-    fn unfinished_profile_asset_transaction_cleans_staging_on_drop() {
-        let data_dir = temp_data_dir("drop-cleans-staging");
-        let staging_root;
-        let backup_root;
-        {
-            let transaction = ProfileAssetTransaction::new(&data_dir).unwrap();
-            staging_root = transaction.staging_root.clone();
-            backup_root = transaction.backup_root.clone();
-            transaction
-                .stage_bytes(Path::new("avatars/staged.png"), b"staged")
-                .unwrap();
-        }
-
-        assert!(!staging_root.exists());
-        assert!(!backup_root.exists());
-
-        remove_dir_all_retrying(&data_dir).unwrap();
-    }
-
-    #[test]
-    fn legacy_cleanup_backup_asset_paths_do_not_reject_profile_assets() {
-        let assets = json!([
-            {
-                "path": "sprites/character-1/.cleanup-backups/backup-1/neutral.png",
-                "base64": general_purpose::STANDARD.encode(b"backup sprite"),
-            },
-            {
-                "path": "sprites/character-1/neutral.png",
-                "base64": general_purpose::STANDARD.encode(b"live sprite"),
-            }
-        ]);
-
-        let (decoded, warnings) = decoded_profile_json_assets(Some(&assets), true)
-            .expect("legacy cleanup backups should be skipped, not reject the profile");
-
-        assert!(warnings.is_empty());
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(
-            decoded[0].0,
-            PathBuf::from("sprites/character-1/neutral.png")
-        );
-        assert_eq!(decoded[0].1, b"live sprite");
-    }
-
-    #[test]
-    fn legacy_cleanup_backup_zip_paths_do_not_reject_profile_assets() {
-        let assets = json!([
-            {
-                "path": "sprites/character-1/.cleanup-backups/backup-1/neutral.png",
-            },
-            {
-                "path": "sprites/character-1/neutral.png",
-            }
-        ]);
-        let names = vec!["sprites/character-1/neutral.png".to_string()];
-
-        let (decoded, warnings) = decoded_profile_zip_assets(Some(&assets), &names, "")
-            .expect("legacy cleanup backups should be skipped, not reject the profile zip");
-
-        assert!(warnings.is_empty());
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(
-            decoded[0].relative,
-            PathBuf::from("sprites/character-1/neutral.png")
-        );
-        match &decoded[0].source {
-            ProfileAssetSource::ZipEntry(entry) => {
-                assert_eq!(entry, "sprites/character-1/neutral.png");
-            }
-            ProfileAssetSource::Bytes(_) => panic!("zip manifest should resolve to an entry"),
-        }
-    }
-
-    #[test]
-    fn retired_game_asset_paths_are_skipped_without_rejecting_the_profile() {
-        let assets = json!([
-            {
-                "path": "game-assets/.default-assets-seeded.sha256",
-                "base64": general_purpose::STANDARD.encode(b"seed marker"),
-            },
-            {
-                "path": "game-assets/music/dialogue/theme.mp3",
-                "base64": general_purpose::STANDARD.encode(b"theme"),
-            },
-            {
-                "path": "sprites/character-1/neutral.png",
-                "base64": general_purpose::STANDARD.encode(b"sprite"),
-            }
-        ]);
-
-        let (decoded, warnings) = decoded_profile_json_assets(Some(&assets), false)
-            .expect("old game asset files should be skipped, not reject the profile");
-
-        assert!(warnings.is_empty());
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(
-            decoded[0].0,
-            PathBuf::from("sprites/character-1/neutral.png")
-        );
-    }
-
-    #[test]
-    fn retired_game_asset_zip_paths_are_skipped_without_rejecting_the_profile() {
-        let assets = json!([
-            { "path": "game-assets/.native" },
-            { "path": "game-assets/music/dialogue/theme.mp3" }
-        ]);
-        let names = vec!["game-assets/music/dialogue/theme.mp3".to_string()];
-
-        let (decoded, warnings) = decoded_profile_zip_assets(Some(&assets), &names, "")
-            .expect("old game asset files should be skipped, not reject the profile zip");
-
-        assert!(warnings.is_empty());
-        assert!(decoded.is_empty());
-    }
-
-    #[test]
-    fn arbitrary_hidden_profile_asset_paths_still_reject() {
-        let assets = json!([
-            {
-                "path": "sprites/.unexpected/hidden.png",
-                "base64": general_purpose::STANDARD.encode(b"hidden"),
-            }
-        ]);
-
-        let error = decoded_profile_json_assets(Some(&assets), false)
-            .expect_err("arbitrary hidden paths should still reject");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("Invalid profile asset path"));
-    }
-
-    #[test]
-    fn profile_json_assets_warn_manifest_entries_without_payload() {
-        let assets = json!([
-            {
-                "path": "avatars/missing-data.png",
-            }
-        ]);
-
-        let (decoded, warnings) = decoded_profile_json_assets(Some(&assets), false)
-            .expect("missing JSON asset payload should warn without rejecting the import");
-
-        assert!(decoded.is_empty());
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0]["type"], "missing_asset");
-        assert_eq!(warnings[0]["path"], "avatars/missing-data.png");
-    }
-
-    #[test]
-    fn profile_zip_assets_warn_manifest_entries_without_matching_file() {
-        let assets = json!([
-            {
-                "path": "avatars/missing-from-zip.png",
-            }
-        ]);
-        let names = Vec::new();
-
-        let (decoded, warnings) = decoded_profile_zip_assets(Some(&assets), &names, "")
-            .expect("missing ZIP asset entries should warn without rejecting the import");
-
-        assert!(decoded.is_empty());
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0]["type"], "missing_asset");
-        assert_eq!(warnings[0]["path"], "avatars/missing-from-zip.png");
-    }
-
-    #[test]
-    fn profile_zip_asset_declared_size_over_limit_is_rejected() {
-        let error = validate_profile_zip_asset_declared_size_with_limit("avatars/huge.png", 6, 5)
-            .expect_err("declared oversized ZIP asset should reject");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("avatars/huge.png"));
-        assert!(error.message.contains("too large"));
-    }
-
-    #[test]
-    fn profile_zip_asset_stream_over_limit_is_rejected() {
-        let reader = std::io::repeat(0).take(6);
-        let error = copy_limited_profile_zip_asset_with_limit(
-            "avatars/huge.png",
-            reader,
-            std::io::sink(),
-            5,
-        )
-        .expect_err("streamed oversized ZIP asset should reject");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("avatars/huge.png"));
-        assert!(error.message.contains("too large"));
-    }
-
-    #[test]
-    fn profile_zip_entry_inflating_past_aggregate_budget_is_rejected() {
-        // Two entries each declare 1 byte but inflate to 40; with a 50-byte
-        // aggregate cap the second entry must be rejected, and no more than the
-        // remaining budget (plus the one-byte sentinel) may reach the writer.
-        let per_entry_limit = 1_000;
-        let aggregate_limit = 50;
-        let mut total = 0_u64;
-
-        let mut first = Vec::new();
-        stream_profile_zip_entry_within_budget(
-            "avatars/a.png",
-            std::io::repeat(1).take(40),
-            &mut first,
-            1,
-            per_entry_limit,
-            aggregate_limit,
-            &mut total,
-        )
-        .expect("first entry fits within the aggregate budget");
-        assert_eq!(first.len(), 40);
-        assert_eq!(total, 40);
-
-        let mut second = Vec::new();
-        let error = stream_profile_zip_entry_within_budget(
-            "avatars/b.png",
-            std::io::repeat(1).take(40),
-            &mut second,
-            1,
-            per_entry_limit,
-            aggregate_limit,
-            &mut total,
-        )
-        .expect_err("second entry overflows the aggregate budget");
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("too large"));
-        // Not one byte past the remaining budget (10) may reach the writer.
-        assert!(
-            second.len() <= 10,
-            "wrote {} bytes past the budget",
-            second.len()
-        );
-    }
-
-    #[test]
-    fn profile_zip_entry_with_zero_remaining_budget_writes_nothing() {
-        // The first entry consumes the entire aggregate budget; the second has
-        // zero remaining and must reach the writer with no bytes at all.
-        let mut total = 0_u64;
-        let mut first = Vec::new();
-        stream_profile_zip_entry_within_budget(
-            "avatars/a.png",
-            std::io::repeat(1).take(50),
-            &mut first,
-            50,
-            1_000,
-            50,
-            &mut total,
-        )
-        .expect("first entry exactly fills the aggregate budget");
-        assert_eq!(total, 50);
-
-        let mut second = Vec::new();
-        let error = stream_profile_zip_entry_within_budget(
-            "avatars/b.png",
-            std::io::repeat(1).take(8),
-            &mut second,
-            1,
-            1_000,
-            50,
-            &mut total,
-        )
-        .expect_err("no aggregate budget remains");
-        assert_eq!(error.code, "invalid_input");
-        assert!(
-            second.is_empty(),
-            "wrote {} bytes with zero budget",
-            second.len()
-        );
-    }
-
-    #[test]
-    fn profile_zip_entry_crossing_per_entry_cap_writes_no_overflow_byte() {
-        // The per-entry cap (not the aggregate budget) is the binding limit; the
-        // writer must still never receive a byte past that cap.
-        let mut total = 0_u64;
-        let mut out = Vec::new();
-        let error = stream_profile_zip_entry_within_budget(
-            "avatars/huge.png",
-            std::io::repeat(1).take(64),
-            &mut out,
-            1,
-            16,
-            1_000,
-            &mut total,
-        )
-        .expect_err("entry exceeds the per-entry cap");
-        assert_eq!(error.code, "invalid_input");
-        assert!(
-            out.len() <= 16,
-            "wrote {} bytes past the per-entry cap",
-            out.len()
-        );
-    }
-
-    #[test]
-    fn profile_zip_entry_does_not_decompress_past_budget() {
-        // A 4 KiB stream with a 1-byte budget must not be pulled from the reader
-        // beyond limit+1 bytes, so a zip bomb is never fully decompressed even on
-        // the preview sink path.
-        let mut reader = std::io::Cursor::new(vec![1_u8; 4096]);
-        let mut total = 0_u64;
-        stream_profile_zip_entry_within_budget(
-            "avatars/bomb.png",
-            &mut reader,
-            std::io::sink(),
-            1,
-            1_000_000,
-            1,
-            &mut total,
-        )
-        .expect_err("over-budget entry is rejected");
-        assert!(
-            reader.position() <= 2,
-            "decompressed {} bytes past the budget",
-            reader.position()
-        );
-    }
-
-    #[test]
-    fn profile_zip_entry_honest_size_is_byte_identical() {
-        // An honest entry (declared == actual) is charged once and streamed in
-        // full; the budget clip never trips because declared <= remaining.
-        let mut total = 0_u64;
-        let mut out = Vec::new();
-        stream_profile_zip_entry_within_budget(
-            "avatars/ok.png",
-            std::io::repeat(7).take(32),
-            &mut out,
-            32,
-            1_000,
-            1_000,
-            &mut total,
-        )
-        .expect("honest entry streams fully");
-        assert_eq!(out.len(), 32);
-        assert_eq!(total, 32);
-    }
-
-    #[test]
-    fn profile_inline_asset_encoded_size_over_limit_is_rejected_before_decode() {
-        let error = decode_profile_asset_data_with_limit("avatars/huge.png", "!!!!!!!!!!!!", 5)
-            .expect_err("encoded oversized inline asset should reject before base64 decode");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("avatars/huge.png"));
-        assert!(error.message.contains("too large"));
-        assert!(!error.message.contains("Invalid profile asset data"));
-    }
-
-    #[test]
-    fn profile_inline_asset_decoded_size_over_limit_is_rejected() {
-        let payload = format!(
-            "data:image/png;base64,{}",
-            general_purpose::STANDARD.encode(vec![0_u8; 6])
-        );
-        let error = decode_profile_asset_data_with_limit("avatars/huge.png", &payload, 5)
-            .expect_err("decoded oversized inline asset should reject");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(error.message.contains("avatars/huge.png"));
-        assert!(error.message.contains("too large"));
     }
 }
