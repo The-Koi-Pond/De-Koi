@@ -354,9 +354,10 @@ export function buildFanficContinueGuide(label: string, textSoFar: string): stri
  */
 export const FANFIC_OUTLINE_PLOT_RULES = [
   "Plot past the first idea:",
-  "- Your first idea is the one every reader expects. Name it (the predictable field), then plan a route they won't guess. Keep every beat, pairing, and tone the requester asked for: surprise comes from how the story gets there, never from dropping or softening what they asked for.",
+  "- When the request lays out its own plot (acts, chapters, or events in an order), that plot is the plan. Keep its events in their order, with their places, causes, motives, and who knows what, and spread them over the chapters so each one gets the build-up the request gives it. Don't bring an event forward, move it somewhere else, change why it happens, or add a rival plot; invent only what fills the gaps.",
+  "- When the request leaves the plot open, your first idea is the one every reader expects. Name it (the predictable field), then plan a route they won't guess. Keep every beat, pairing, and tone the requester asked for: surprise comes from how the story gets there, never from dropping or softening what they asked for.",
   "- Canon is the setting and the cast, not the plot. Unless the requester asked for a retelling, don't replay a canon story or episode beat for beat, and in a divergence fic, events after the divergence go differently.",
-  "- Run a second thread that pulls against the main one, and let obstacles cost something before they give.",
+  "- Run a second thread that pulls against the main one (the requester's own when their plot has one), and let obstacles cost something before they give.",
   "- Give every chapter an irreversible turn: something breaks, shifts, or costs enough that the next chapter cannot reset to status quo.",
   "- Track who knows what across chapters: state what is learned in each chapter and what stays hidden until later so no character acts on future knowledge.",
   "- Every threat, promise, or clue you set up pays off on the page. In a mystery, the solution isn't a famous canon solution, and every clue it needs appears before the reveal.",
@@ -389,7 +390,7 @@ export function buildFanficOutlineMessages(args: {
   const user = [
     `Outline this fic in exactly ${request.chapterCount} chapter${request.chapterCount === 1 ? "" : "s"}.`,
     'Reply with JSON only, no prose around it: {"predictable": string, "title": string, "summary": string (AO3-style 1-3 sentence summary), "chapters": [{"title": string, "summary": string}]}',
-    "Write predictable first: 2-3 sentences on the version a reader would guess from the request, and any canon plot or episode it would replay. Then plan the story that takes a different route.",
+    "Write predictable first. If the request lays out its own plot, list that plot's main events there in order, then place every one of them in the chapters in that order. Otherwise write 2-3 sentences on the version a reader would guess from the request, and any canon plot or episode it would replay, then plan the story that takes a different route.",
   ].join("\n");
   return [
     { role: "system", content: system },
@@ -441,7 +442,7 @@ export interface FanficCastCard {
   mesExample?: string;
 }
 
-const CAST_FIELD_LIMIT = 1600;
+const CAST_FIELD_LIMIT = 8000;
 
 function cardField(
   label: string,

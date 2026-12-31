@@ -14,8 +14,7 @@ import { userFacingError } from "../../shared/user-facing-error";
 import { fanficCanonLine, fanficChapterLayout } from "./chapter-refs";
 import { fanficChapterTextKey, readFanficLedger, renderFanficLedgerForPrompt } from "./ledger";
 import { loadConnectionRow } from "../../generation/helper-connection";
-import { FANFIC_HELPER_MAX_TOKENS, cleanFanficReply, FANFIC_NO_CONNECTION } from "./llm-json";
-import { untilAborted } from "../../shared/until-aborted";
+import { cleanFanficReply, completeFanficText, FANFIC_HELPER_MAX_TOKENS, FANFIC_NO_CONNECTION } from "./llm-json";
 import {
   fanficContentRules,
   renderFanficOutline,
@@ -295,16 +294,14 @@ export async function draftFanficCommentNotes(
     throw userFacingError("Wait for the author's reply before using the thread.");
   }
   const connectionId = await notesConnectionId(deps.storage, chat, context.thread.ficChatId);
-  options.signal?.throwIfAborted();
-  const raw = await untilAborted(
-    deps.llm.complete(
-      {
-        connectionId,
-        messages: buildFanficCommentNotesMessages(context, messages, input.use),
-        parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 0 },
-      },
-      options.signal,
-    ),
+  const raw = await completeFanficText(
+    deps.llm,
+    {
+      connectionId,
+      messages: buildFanficCommentNotesMessages(context, messages, input.use),
+      maxTokens: FANFIC_HELPER_MAX_TOKENS,
+      temperature: 0,
+    },
     options.signal,
   );
   const notes = cleanFanficReply(raw).trim();

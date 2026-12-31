@@ -15,7 +15,7 @@ import {
 import { normalizeFanficOutline, readFanficState } from "./request";
 import { userFacingError } from "../../shared/user-facing-error";
 import { pickHelperConnection } from "../../generation/helper-connection";
-import { FANFIC_HELPER_MAX_TOKENS, FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
+import { completeFanficText, FANFIC_HELPER_MAX_TOKENS, FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
 
 export class FanficOutlineParseError extends Error {
   readonly raw: string;
@@ -104,14 +104,9 @@ export async function generateFanficOutline(
     researchNotes: state.research?.notes,
     persona: fanficPersona,
   });
-  const raw = await deps.llm.complete(
-    {
-      connectionId,
-      messages,
-      parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 1 },
-    },
-    signal,
-  );
+  // A long fic's outline outgrows the usual ceiling: room to think, plus each chapter's title and summary.
+  const maxTokens = Math.max(FANFIC_HELPER_MAX_TOKENS, 4096 + state.request.chapterCount * 400);
+  const raw = await completeFanficText(deps.llm, { connectionId, messages, maxTokens, temperature: 1 }, signal);
   if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
   const outline = parseFanficOutlineReply(raw);
   // The reader, progress, and export all count against the request, so only an exact plan is stored.

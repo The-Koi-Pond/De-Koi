@@ -1,4 +1,4 @@
-import { fanficCallBudget } from "./llm-json";
+import { completeFanficText, fanficCallBudget } from "./llm-json";
 import { describe, expect, it, vi } from "vitest";
 
 import type { LlmGateway, LlmRequest } from "../../capabilities/llm";
@@ -485,5 +485,41 @@ describe("fanficCallBudget", () => {
       proseChars: 100_000,
     });
     expect(fanficCallBudget(0, { ...base, fixedChars: 9000 })).toEqual({ replyTokens: 8000, proseChars: 100_000 });
+  });
+});
+
+describe("completeFanficText", () => {
+  const spent = new Error("Provider returned reasoning but no final assistant text. Increase Max Output Tokens.");
+  const call = (complete: ReturnType<typeof vi.fn>, maxTokens = 8192) =>
+    completeFanficText({ complete } as unknown as LlmGateway, {
+      connectionId: "c1",
+      messages: [{ role: "user", content: "Check it." }],
+      maxTokens,
+      temperature: 0,
+    });
+  const sent = (complete: ReturnType<typeof vi.fn>) =>
+    complete.mock.calls.map(([request]) => (request as LlmRequest).parameters);
+
+  it("retries once with more room and less thinking when the model only thought", async () => {
+    const complete = vi.fn().mockRejectedValueOnce(spent).mockResolvedValueOnce("Done.");
+    await expect(call(complete)).resolves.toBe("Done.");
+    expect(sent(complete)).toEqual([
+      { maxTokens: 8192, temperature: 0 },
+      { maxTokens: 24_000, reasoningEffort: "low", temperature: 0 },
+    ]);
+  });
+
+  it("asks for no more room when the reply was already sized to a small window", async () => {
+    const complete = vi.fn().mockResolvedValueOnce("<think>hmm</think>").mockResolvedValueOnce("Done.");
+    await expect(call(complete, 1000)).resolves.toBe("Done.");
+    expect(sent(complete)[1]).toMatchObject({ maxTokens: 1000, reasoningEffort: "low" });
+  });
+
+  it("reports the first error when the retry fails, and doesn't retry other errors", async () => {
+    const rejected = vi.fn().mockRejectedValueOnce(spent).mockRejectedValueOnce(new Error("max_tokens too large"));
+    await expect(call(rejected)).rejects.toBe(spent);
+    const blocked = vi.fn().mockRejectedValue(new Error("blocked by safety filters"));
+    await expect(call(blocked)).rejects.toThrow("blocked by safety filters");
+    expect(blocked).toHaveBeenCalledTimes(1);
   });
 });

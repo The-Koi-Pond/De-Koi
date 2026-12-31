@@ -15,7 +15,7 @@ import type { FanficWebResearchGateway, FanficWebSource } from "./web-research";
 import { buildFanficVoiceSheets, fanficVoiceCharacters, type FanficVoicePhase } from "./voices";
 import { userFacingError } from "../../shared/user-facing-error";
 import { pickHelperConnection } from "../../generation/helper-connection";
-import { FANFIC_HELPER_MAX_TOKENS, FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
+import { completeFanficText, FANFIC_HELPER_MAX_TOKENS, FANFIC_CONNECTION_GONE, FANFIC_NO_CONNECTION } from "./llm-json";
 
 const MAX_QUERIES = 5;
 const SOURCE_TEXT_CHARS = 4000;
@@ -156,11 +156,13 @@ export async function runFanficResearch(
 
   const castCards = renderFanficCastCards(await loadCharacters(deps.storage, chat));
   onPhase?.("choosing_searches");
-  const rawQueries = await deps.llm.complete(
+  const rawQueries = await completeFanficText(
+    deps.llm,
     {
       connectionId,
       messages: buildFanficResearchQueryMessages({ request: state.request, castCards }),
-      parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 0.3 },
+      maxTokens: FANFIC_HELPER_MAX_TOKENS,
+      temperature: 0.3,
     },
     signal,
   );
@@ -181,11 +183,13 @@ export async function runFanficResearch(
   throwIfAborted();
 
   onPhase?.("writing_notes");
-  const rawNotes = await deps.llm.complete(
+  const rawNotes = await completeFanficText(
+    deps.llm,
     {
       connectionId,
       messages: buildFanficResearchNotesMessages({ request: state.request, castCards, sources }),
-      parameters: { maxTokens: FANFIC_HELPER_MAX_TOKENS, temperature: 0.3 },
+      maxTokens: FANFIC_HELPER_MAX_TOKENS,
+      temperature: 0.3,
     },
     signal,
   );

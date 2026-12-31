@@ -1,25 +1,8 @@
 import type { LlmGateway, LlmMessage } from "../../../capabilities/llm";
-import { isRecord, readString } from "../../../generation/runtime-records";
+import { isEmptyAnswerError } from "../../../shared/empty-answer-error";
 
 /** Room the retry adds on top of the answer's own budget for a model that thinks anyway. */
 const COACH_THINKING_ROOM_TOKENS = 4096;
-
-// The text a provider error carries when the model sent no assistant text (it spent the whole budget thinking).
-const EMPTY_ANSWER_TEXT = /did not contain assistant text|empty assistant|no final assistant text/i;
-
-function errorTexts(error: unknown, depth = 0): string[] {
-  if (depth > 3 || error === null || error === undefined) return [];
-  if (typeof error === "string") return [error];
-  if (!isRecord(error) && !(error instanceof Error)) return [];
-  const record = error as Error & { cause?: unknown; details?: unknown };
-  const texts = [readString(record.message)];
-  if (typeof record.details === "string") texts.push(record.details);
-  return [...texts, ...errorTexts(record.cause, depth + 1)];
-}
-
-function isEmptyAnswerError(error: unknown): boolean {
-  return errorTexts(error).some((text) => EMPTY_ANSWER_TEXT.test(text));
-}
 
 /**
  * One plain-text call for the scene coach and Flesh it out. Both answer in a few hundred tokens, so the request

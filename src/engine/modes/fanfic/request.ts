@@ -27,6 +27,8 @@ export const FANFIC_MIN_WORDS_PER_CHAPTER = 500;
 export const FANFIC_MAX_WORDS_PER_CHAPTER = 6000;
 const MAX_LIST_ITEMS = 24;
 const MAX_ITEM_LENGTH = 120;
+/** Most characters each free-text field may hold. Longer text blocks writing with a message; it is never cut. */
+export const FANFIC_TEXT_LIMITS = { prompt: 40_000, settingNotes: 2000, styleNotes: 4000 } as const;
 
 export const FANFIC_RATING_LABELS: Record<FanficRating, string> = {
   general: "General Audiences",
@@ -89,7 +91,7 @@ export function fanficRequestIsBlank(request: FanficRequest): boolean {
   );
 }
 
-function text(value: unknown, max: number): string {
+function text(value: unknown, max = Infinity): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
@@ -133,7 +135,7 @@ export function normalizeFanficRequest(raw: unknown): FanficRequest {
     warnings,
     tags: textList(record.tags),
     setting: oneOf(record.setting, FANFIC_SETTINGS, defaults.setting),
-    settingNotes: text(record.settingNotes, 2000),
+    settingNotes: text(record.settingNotes),
     pov: oneOf(record.pov, FANFIC_POVS, defaults.pov),
     povCharacter: text(record.povCharacter, MAX_ITEM_LENGTH),
     tense: oneOf(record.tense, FANFIC_TENSES, defaults.tense),
@@ -144,8 +146,8 @@ export function normalizeFanficRequest(raw: unknown): FanficRequest {
       FANFIC_MAX_WORDS_PER_CHAPTER,
       defaults.wordsPerChapter,
     ),
-    prompt: text(record.prompt, 6000),
-    styleNotes: text(record.styleNotes, 4000),
+    prompt: text(record.prompt),
+    styleNotes: text(record.styleNotes),
     reviewOutline: typeof record.reviewOutline === "boolean" ? record.reviewOutline : defaults.reviewOutline,
     adultsConfirmed: record.adultsConfirmed === true,
     // Requests saved before research existed never opted in.
@@ -169,6 +171,18 @@ export function fanficRequestProblems(request: FanficRequest): string[] {
   if (fanficRatingAllowsSexualContent(request.rating) && !request.adultsConfirmed) {
     problems.push("Mature and Explicit fics need confirmation that every character in sexual content is an adult.");
   }
+  const tooLong = (label: string, value: string, limit: number) => {
+    if (value.length <= limit) return;
+    problems.push(
+      `Shorten ${label}: it's ${value.length.toLocaleString()} characters, and the most is ${limit.toLocaleString()}.`,
+    );
+  };
+  tooLong("the prompt", request.prompt, FANFIC_TEXT_LIMITS.prompt);
+  // The form hides these notes for canon settings, where they couldn't be shortened.
+  if (request.setting !== "canon") {
+    tooLong("what's different from canon", request.settingNotes, FANFIC_TEXT_LIMITS.settingNotes);
+  }
+  tooLong("the style notes", request.styleNotes, FANFIC_TEXT_LIMITS.styleNotes);
   return problems;
 }
 

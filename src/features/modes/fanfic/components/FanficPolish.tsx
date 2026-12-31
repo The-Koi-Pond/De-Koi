@@ -1,8 +1,9 @@
-import { Sparkles } from "lucide-react";
+import { Sparkles, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import type { FanficPolishReport, FanficPolishStep, FanficState } from "../../../../engine/contracts/types/fanfic";
 import { fanficAutoPolishOn } from "../../../../engine/modes/fanfic/polish";
 import { toUserMessage } from "../../../../shared/lib/error-message";
+import { cn } from "../../../../shared/lib/utils";
 import { useFanficStateUpdate } from "../hooks/use-fanfic";
 import { FANFIC_AUTO_POLISH_HINT } from "./fanfic-ui";
 
@@ -65,14 +66,18 @@ export function FanficPolishNote({ report }: { report: FanficPolishReport }) {
   const text =
     parts.length === 0
       ? "Polished automatically: no AI habits, repeats, continuity slips or out-of-character lines found."
-      : `Polished automatically: ${parts.join("; ")}.${changed ? " The chapter as first written is one version back." : ""}`;
+      : `${failed ? "Polish didn't finish" : "Polished automatically"}: ${parts.join("; ")}.${changed ? " The chapter as first written is one version back." : ""}`;
+  const Icon = failed ? TriangleAlert : Sparkles;
   return (
     <p
       role={failed ? "alert" : undefined}
-      className="flex items-start gap-1.5 text-xs leading-snug text-[var(--muted-foreground)]"
+      className={cn(
+        "flex items-start gap-1.5 text-xs leading-snug",
+        failed ? "text-amber-300" : "text-[var(--muted-foreground)]",
+      )}
       data-fanfic-polish-note=""
     >
-      <Sparkles size="0.8rem" className="mt-0.5 shrink-0 text-[var(--primary)]" aria-hidden="true" />
+      <Icon size="0.8rem" className={cn("mt-0.5 shrink-0", !failed && "text-[var(--primary)]")} aria-hidden="true" />
       <span>{text}</span>
     </p>
   );
