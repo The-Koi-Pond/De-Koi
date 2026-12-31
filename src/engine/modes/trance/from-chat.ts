@@ -6,6 +6,7 @@
 // it, or builds their own) and nothing is written until then. The source itself is left as it is.
 import type { LlmGateway } from "../../capabilities/llm";
 import type { StorageGateway } from "../../capabilities/storage";
+import { loadPersona } from "../../generation/prompt-assembly";
 import { isRecord, parseRecord, readString, type JsonRecord } from "../../generation/runtime-records";
 import { sourceConnectionId } from "../../shared/text/chat-source";
 import { userFacingError } from "../../shared/user-facing-error";
@@ -42,6 +43,7 @@ interface TranceDraftFromChat {
   guideId: string;
   guideName: string;
   connectionId: string;
+  personaId: string | null;
   metadata: { tranceSource: TranceSource; tranceDraft: { version: 1; pitches: TrancePitch[] } };
 }
 
@@ -61,10 +63,15 @@ async function draftFromChat(
   const guideId = wanted && ids.includes(wanted) ? wanted : ids[0];
   if (!guideId) throw userFacingError("This chat has no character to guide a script.");
 
-  const connectionId = await sourceConnectionId(deps.storage, chat);
+  const explicitPersonaId = readString(chat.personaId).trim();
+  const [connectionId, sourcePersona] = await Promise.all([
+    sourceConnectionId(deps.storage, chat),
+    explicitPersonaId || mode !== "fanfic" ? loadPersona(deps.storage, chat) : Promise.resolve(null),
+  ]);
+  const personaId = explicitPersonaId && sourcePersona ? explicitPersonaId : sourcePersona?.id || null;
   const pitches = await suggestTrancePitches(
     deps,
-    { connectionId, characterId: guideId, moods: [], moodNote: "", idea: "", sourceChatId: input.chatId },
+    { connectionId, characterId: guideId, personaId, moods: [], moodNote: "", idea: "", sourceChatId: input.chatId },
     signal,
   );
   if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
@@ -73,6 +80,7 @@ async function draftFromChat(
     guideId,
     guideName: await characterName(deps.storage, guideId),
     connectionId,
+    personaId,
     metadata: { tranceSource: source, tranceDraft: { version: 1, pitches } },
   };
 }
@@ -94,7 +102,7 @@ export async function startTranceFromChat(
     characterIds: [draft.guideId],
     groupId: null,
     folderId: null,
-    personaId: null,
+    personaId: draft.personaId,
     promptPresetId: null,
     connectionId: draft.connectionId,
     connectedChatId: null,
@@ -117,9 +125,11 @@ export async function baseTranceOnChat(
     throw userFacingError("This session already has settings. Start a new script to base one on a chat.");
   }
   const draft = await draftFromChat(deps, input, options.signal);
+  const existingPersonaId = readString(session.personaId).trim() || null;
   await deps.storage.update("chats", input.tranceChatId, {
     characterIds: [draft.guideId],
     connectionId: draft.connectionId,
+    ...(!existingPersonaId && draft.personaId ? { personaId: draft.personaId } : {}),
     ...(draft.guideName && isAppMadeTranceName(readString(session.name))
       ? { name: `${draft.guideName} - Script` }
       : {}),

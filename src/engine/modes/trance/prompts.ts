@@ -84,6 +84,56 @@ function normalizeCards(cards: TranceCharacterCard | readonly TranceCharacterCar
   return Array.isArray(cards) ? [...cards] : [cards as TranceCharacterCard];
 }
 
+const ENSEMBLE_CARD_NAME_RE =
+  /\b(?:all\s+(?:two|three|four|five|six|seven|eight|nine|ten|\d+|of\s+them|cast|members)|ensemble|full\s+cast|cast\s+card|the\s+cast)\b/i;
+const MULTI_NAME_TITLE_RE = /\b[A-Z][a-zA-Z'-]{1,}\s*(?:&|\+)\s*[A-Z][a-zA-Z'-]{1,}\b/;
+const EXAMPLE_SPEAKER_LINE_RE = /^\s*([A-Z][A-Za-z'-]{1,20}(?:\s+[A-Z][A-Za-z'-]{1,20})?)\s*:/gm;
+const IGNORED_EXAMPLE_SPEAKERS = new Set([
+  "user",
+  "you",
+  "char",
+  "character",
+  "narrator",
+  "listener",
+  "the listener",
+  "system",
+  "assistant",
+  "scene",
+  "setting",
+  "note",
+  "notes",
+  "example",
+  "examples",
+  "context",
+  "appearance",
+  "personality",
+  "backstory",
+  "scenario",
+  "start",
+  "end",
+]);
+
+function isEnsembleCharacterCard(card: TranceCharacterCard): boolean {
+  const name = card.name.trim();
+  if (ENSEMBLE_CARD_NAME_RE.test(name) || MULTI_NAME_TITLE_RE.test(name)) return true;
+  const examples = (card.mesExample ?? "").trim();
+  if (!examples) return false;
+  const cardNameKey = name.toLowerCase();
+  const speakers = new Set<string>();
+  for (const match of examples.matchAll(EXAMPLE_SPEAKER_LINE_RE)) {
+    const key = (match[1] ?? "").trim().toLowerCase();
+    if (!key || key === cardNameKey || IGNORED_EXAMPLE_SPEAKERS.has(key)) continue;
+    speakers.add(key);
+    if (speakers.size >= 2) return true;
+  }
+  return false;
+}
+
+/** True when multiple character cards are selected or a single selected card represents an ensemble cast. */
+export function isTranceMultiCharacterCast(cards: readonly TranceCharacterCard[]): boolean {
+  return cards.length > 1 || cards.some(isEnsembleCharacterCard);
+}
+
 function formatCastNames(cards: readonly TranceCharacterCard[]): string {
   const names = cards.map((card) => card.name.trim() || "the character");
   if (names.length === 0) return "the character";
@@ -232,8 +282,9 @@ export function buildTranceSystemPrompt(
     "- Write in cohesive beats separated by a single blank line. Each beat is 1 to 4 short lines: one spoken thought, sensory moment, or turn in the scene.",
     "- Readers read this on screen (TTS is optional). Write for strong reading rhythm and momentum, not padded 10-word fragments.",
     options.hasPersona
-      ? "- Second person ('you'), honoring the listener persona's details, name, and pronouns faithfully."
-      : "- Second person ('you'). Never invent a name for the listener or assume their gender.",
+      ? "- Second person ('you'), honoring the listener persona's details, name, and pronouns faithfully. Never call them 'the listener' or 'the user' aloud in dialogue."
+      : "- Second person ('you'). Never invent a name for the listener or assume their gender. Never call them 'the listener' or 'the user' aloud in dialogue.",
+    "- Write spoken lines directly without quotation marks or prose dialogue tags (never '\"Hold still,\" he whispers' — write '(whispers) Hold still.' or 'Name: (whispers) Hold still.').",
     "- Non-spoken actions, sounds, and pacing cues go in parentheses, e.g. (leans in closer), (soft chuckle), (a quiet pause). Use them purposefully where they sharpen presence or timing — never clutter every beat with them.",
     "- Never mention buttons, screens, apps, exits, or this format inside the script.",
     "- Put every idea in the character's own words; never echo these instructions.",
@@ -322,7 +373,7 @@ export function buildTranceRequestPrompt(
 ): string {
   const cards = normalizeCards(cardsInput);
   const listenerName = persona?.name.trim() || "the listener";
-  const multiCharacter = cards.length > 1;
+  const multiCharacter = isTranceMultiCharacterCast(cards);
   const features = request.style === "trance" ? request.features.map((feature) => `- ${FEATURE_RULES[feature]}`) : [];
   const moods = request.moods.map((mood) => MOOD_OPENINGS[mood]);
   return [
@@ -407,7 +458,7 @@ export function buildTranceScriptMessages(
     {
       role: "system",
       content: buildTranceSystemPrompt(request.style, request.type, {
-        multiCharacter: cards.length > 1,
+        multiCharacter: isTranceMultiCharacterCast(cards),
         hasPersona: !!persona,
       }),
     },

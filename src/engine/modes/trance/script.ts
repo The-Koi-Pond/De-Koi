@@ -14,6 +14,7 @@ import type {
 } from "../../contracts/types/trance";
 import { extractLeadingThinkingBlocks } from "../../generation-core/llm/inline-thinking";
 import { activeCharacterIds } from "../../generation/active-characters";
+import { effectiveMaxContext } from "../../generation/context-window";
 import { loadCharacters } from "../../generation/prompt-assembly";
 import { isRecord, parseRecord, readString } from "../../generation/runtime-records";
 import { untilAborted } from "../../shared/until-aborted";
@@ -43,15 +44,16 @@ export class TranceScriptParseError extends Error {
   }
 }
 
-/** Fewer beats than this share of the target counts as far too short: worth one retry. */
-const TOO_SHORT_SHARE = 0.55;
+/** Fewer beats than this share of the target counts as too short: worth one retry. */
+const TOO_SHORT_SHARE = 0.72;
 const MIN_BEATS = 3;
 const MIN_EXIT_LINES = 3;
 /** Lines longer than this are split at sentence ends by legacy splitTranceLine helper. */
 const LONG_LINE = 140;
-const TOKENS_PER_BEAT = 140;
-const REPLY_TOKEN_FLOOR = 2500;
-const REPLY_TOKEN_CAP = 16000;
+const TOKENS_PER_BEAT = 150;
+const REPLY_TOKEN_FLOOR = 4096;
+const REPLY_TOKEN_HEADROOM = 4096;
+const REPLY_TOKEN_CAP = 24000;
 
 type SectionKey = "session" | TrancePhase | "exit-gentle" | "exit-calm";
 
@@ -204,8 +206,15 @@ export function parseTranceReply(
   return { beats, exits: { gentle, calm } };
 }
 
-function tranceReplyTokens(targetBeats: number): number {
-  return Math.min(REPLY_TOKEN_CAP, Math.max(REPLY_TOKEN_FLOOR, Math.round((targetBeats + 8) * TOKENS_PER_BEAT)));
+function tranceReplyTokens(targetBeats: number, maxContext?: number | null): number {
+  const target = Math.min(
+    REPLY_TOKEN_CAP,
+    Math.max(REPLY_TOKEN_FLOOR, Math.round((targetBeats + 8) * TOKENS_PER_BEAT) + REPLY_TOKEN_HEADROOM),
+  );
+  if (typeof maxContext === "number" && Number.isFinite(maxContext) && maxContext > 0) {
+    return Math.min(target, Math.max(2048, Math.floor(maxContext * 0.45)));
+  }
+  return target;
 }
 
 export function toTranceCharacterCard(character: {
@@ -295,7 +304,7 @@ export interface GenerateTranceScriptOptions {
 
 /**
  * Writes the script from the stored request in the chat character's voice and stores it on `metadata.trance`.
- * A reply that fails parsing retries once; a reply shorter than 55% of target beats retries once and keeps the
+ * A reply that fails parsing retries once; a reply shorter than 72% of target beats retries once and keeps the
  * fuller valid parse.
  */
 export async function generateTranceScript(
@@ -316,9 +325,8 @@ export async function generateTranceScript(
 
   const cards = characters.map(toTranceCharacterCard);
   const targetBeats = tranceTargetBeats(state.request.minutes);
-  const maxTokens = tranceReplyTokens(targetBeats);
   const shape = pickTranceShape(options.random);
-  const [earlier, lore, persona] = await Promise.all([
+  const [earlier, lore, persona, connectionRow] = await Promise.all([
     earlierTranceExcerpts(
       deps.storage,
       chatId,
@@ -332,7 +340,10 @@ export async function generateTranceScript(
       scanParts: tranceLoreScanParts(state.request),
     }),
     loadChosenTrancePersona(deps.storage, readString(chat.personaId)),
+    deps.storage.get("connections", connectionId).catch(() => null),
   ]);
+  const maxContext = isRecord(connectionRow) ? effectiveMaxContext(connectionRow, {}) : 0;
+  const maxTokens = tranceReplyTokens(targetBeats, maxContext);
   const call = (retry?: { previous: string; note: string }) => {
     signal?.throwIfAborted();
     return untilAborted(

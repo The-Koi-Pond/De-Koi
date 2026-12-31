@@ -24,6 +24,7 @@ import { userFacingError } from "../../shared/user-facing-error";
 import { sourceTranscriptBudget } from "../../shared/text/chat-source";
 import { loadTranceLoreContext } from "./lore";
 import {
+  isTranceMultiCharacterCast,
   renderTranceCharacterCard,
   renderTrancePersonaCard,
   type TranceCharacterCard,
@@ -87,24 +88,32 @@ export class TrancePitchParseError extends Error {
 
 const optionList = (values: readonly string[]) => values.map((value) => `"${value}"`).join(", ");
 
-function sourceRules(source: TranceSourceContext, exact: boolean): string[] {
+function sourceRules(source: TranceSourceContext, exact: boolean, personaName: string | null): string[] {
   const kind = source.kind;
   return [
-    `- basis: 1 to 3 plain sentences naming exactly what from the ${kind} this script draws on (a place, what the character calls the listener, a moment or promise they share), for whoever writes the full script. Call the listener "the listener" there, not by name.`,
+    personaName
+      ? `- basis: 1 to 3 plain sentences naming exactly what from the ${kind} this script draws on (a place, what the character calls ${personaName}, a moment or promise they share), for whoever writes the full script.`
+      : `- basis: 1 to 3 plain sentences naming exactly what from the ${kind} this script draws on (a place, what the character calls the listener, a moment or promise they share), for whoever writes the full script. Call the listener "the listener" there, not by name.`,
     "",
     `## Made from a ${kind}`,
     `The listener wants a script that grows out of the ${kind} below. Build ${exact ? "it" : "every suggestion"} from it: its places and images, the bond between the character and the listener, the names and phrases the character uses for them, the feeling it had.${exact ? "" : " Each suggestion picks a different thread."}`,
     kind === "fic"
       ? "- Speak to the listener as a reader who has been through this story with the character."
       : `- The listener is ${source.listener} there; speak to them the way the character did by the end.`,
-    "- A pet name the character gave them is welcome; never use their character's name (the script is for the person reading it) and never guess their gender.",
+    personaName
+      ? `- Honor ${personaName}'s persona details, name, and pronouns naturally; pet names the character gave them are welcome too. Never call them "the listener" or "the user" aloud in spoken lines.`
+      : `- A pet name the character gave them is welcome; never use their character's name (the script is for the person reading it), never guess their gender, and never call them "the listener" or "the user" aloud in spoken lines.`,
     "- The character speaks as themself, to the listener: never about themself in the third person, even when the source is told that way.",
     "- Don't retell it or quote long stretches; a detail or two they will recognise is enough.",
     "- Keep to what it shows; don't invent shared history.",
   ];
 }
 
-function buildTrancePitchSystemPrompt(exact: boolean, source: TranceSourceContext | null): string {
+function buildTrancePitchSystemPrompt(
+  exact: boolean,
+  source: TranceSourceContext | null,
+  options: { multiCharacter?: boolean; personaName?: string | null } = {},
+): string {
   return [
     exact
       ? "You give a taste of one direct-to-you character script before it is written, in the character's true voice."
@@ -114,7 +123,10 @@ function buildTrancePitchSystemPrompt(exact: boolean, source: TranceSourceContex
     "## Each suggestion",
     "- title: a short, evocative name (2 to 6 words).",
     "- summary: one plain sentence saying what happens and how it feels. No jargon.",
-    "- sample: the first 2 to 4 lines of the script, in the character's real voice (following their Voice and portrayal rules): second person ('you'), optional brief parenthetical stage cues like (leans closer) where natural. Never mention buttons, screens, apps, or stopping. Do not use hypnosis disclaimers or stock relaxation openings unless style is \"trance\".",
+    '- sample: the first 2 to 4 lines of the script, in the character\'s real voice (following their Voice and portrayal rules): second person (\'you\'), written directly without quotation marks or prose dialogue tags (\'"Hold still," he whispers\'), with optional brief parenthetical stage cues like (leans closer) where natural. Never mention buttons, screens, apps, or stopping, and never call the reader "the listener" or "the user" aloud. Do not use hypnosis disclaimers or stock relaxation openings unless style is "trance".',
+    ...(options.multiCharacter
+      ? ["- Multiple characters are in this scene: label speakers cleanly (e.g., Name: ...) when dialogue switches."]
+      : []),
     `- style: one of ${optionList(TRANCE_STYLES)} ("scene" = direct character monologue/ASMR-style scene, "unwind" = slow bedtime/comfort with no hypnosis framing, "trance" = guided hypnosis).`,
     `- type: one of ${optionList(TRANCE_TYPES)}.`,
     `- category: one of ${optionList(TRANCE_CATEGORIES)}.`,
@@ -122,7 +134,7 @@ function buildTrancePitchSystemPrompt(exact: boolean, source: TranceSourceContex
     `- minutes: one of ${TRANCE_LENGTHS.join(", ")} (5 = short, 10 = medium, 20 = long).`,
     `- ending: one of ${optionList(TRANCE_ENDINGS)} ("wrap" = clean scene close, "sleep" = drift to sleep, "wake" = wake count for trance).`,
     "- idea: the script's premise or central image in one short phrase.",
-    ...(source ? sourceRules(source, exact) : []),
+    ...(source ? sourceRules(source, exact, options.personaName ?? null) : []),
     ...(exact
       ? []
       : [
@@ -155,8 +167,9 @@ function buildTrancePitchUserPrompt(
   ];
   const exact = input.exact;
   const listenerName = persona?.name.trim() || "the listener";
+  const multiCharacter = isTranceMultiCharacterCast(cards);
   return [
-    cards.length > 1 ? "## The characters" : "## The character",
+    multiCharacter ? "## The characters" : "## The character",
     cards.map((card) => renderTranceCharacterCard(card, listenerName)).join("\n\n"),
     ...(persona ? ["", "## The listener (persona)", renderTrancePersonaCard(persona)] : []),
     ...(lore.trim() ? ["", "## World and lore", lore.trim()] : []),
@@ -194,7 +207,13 @@ function buildTrancePitchMessages(
   persona: TrancePersonaCard | null = null,
 ): LlmMessage[] {
   return [
-    { role: "system", content: buildTrancePitchSystemPrompt(!!input.exact, source) },
+    {
+      role: "system",
+      content: buildTrancePitchSystemPrompt(!!input.exact, source, {
+        multiCharacter: isTranceMultiCharacterCast(cards),
+        personaName: persona?.name.trim() || null,
+      }),
+    },
     { role: "user", content: buildTrancePitchUserPrompt(input, cards, source, lore, persona) },
   ];
 }
