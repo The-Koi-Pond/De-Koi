@@ -3,12 +3,13 @@ import { useCallback, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { isRecord, readString, type JsonRecord } from "../../../../../engine/generation/runtime-records";
-import { canLinkCarriedChat, carryChatOn } from "../../../../../engine/shared/carry-on";
+import { canLinkCarriedChat, carryChatOn, type CarryOnMode } from "../../../../../engine/shared/carry-on";
 import { chatCommandApi } from "../../../../../shared/api/chat-command-api";
 import { llmApi } from "../../../../../shared/api/llm-api";
 import { storageApi } from "../../../../../shared/api/storage-api";
 import { toUserMessage } from "../../../../../shared/lib/error-message";
 import { useChatStore } from "../../../../../shared/stores/chat.store";
+import { characterKeys } from "../../../../catalog/characters/index";
 import { chatKeys } from "../../../../catalog/chats/index";
 
 // One at a time, and it outlives the picker that started it: closing the picker doesn't throw the work away.
@@ -42,7 +43,7 @@ export function useCarryChatOn() {
   const carrying = useSyncExternalStore(subscribe, carryingChatId, carryingChatId);
 
   const start = useCallback(
-    async (chatId: string, characterId?: string | null) => {
+    async (chatId: string, characterId?: string | null, target?: CarryOnMode | null) => {
       if (running) return;
       const controller = new AbortController();
       running = { chatId, controller };
@@ -50,7 +51,7 @@ export function useCarryChatOn() {
       try {
         const chat = await carryChatOn(
           { storage: storageApi, llm: llmApi },
-          { chatId, characterId },
+          { chatId, characterId, target },
           { signal: controller.signal },
         );
         const newId = readString(chat.id);
@@ -62,6 +63,7 @@ export function useCarryChatOn() {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: chatKeys.list() }),
           queryClient.invalidateQueries({ queryKey: chatKeys.detail(chatId) }),
+          queryClient.invalidateQueries({ queryKey: characterKeys.all }),
         ]);
         useChatStore.getState().setActiveChatId(newId);
         const kind = readString(chat.mode) === "roleplay" ? "roleplay" : "chat";

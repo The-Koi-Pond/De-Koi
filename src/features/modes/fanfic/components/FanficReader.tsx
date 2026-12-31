@@ -1900,7 +1900,12 @@ export function FanficReader({
       <MakeFromThisDialog
         open={makeFromOpen}
         onClose={() => setMakeFromOpen(false)}
-        source={{ id: chatId, mode: "fanfic", characterIds: chat?.characterIds }}
+        source={{
+          id: chatId,
+          mode: "fanfic",
+          characterIds: chat?.characterIds,
+          castNames: state.request.characters,
+        }}
         onContinueAsChat={() => setShowContinue(true)}
       />
       {showContinue && chapterCount > 0 && (

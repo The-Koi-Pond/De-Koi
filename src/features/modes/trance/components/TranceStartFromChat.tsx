@@ -11,11 +11,12 @@ const MODE_LABELS: Record<string, string> = {
   roleplay: "Roleplay",
   visual_novel: "Roleplay",
   fanfic: "Fic",
+  trance: "Script",
 };
 
 /**
- * "Start from one of your chats" on a new session: pick a chat, roleplay or fic and the session opens on three ideas
- * drawn from it, with its character as the guide.
+ * "Start from one of your chats" on a new session: pick a chat, roleplay, fic or script and the session opens on three
+ * ideas drawn from it, with its character as the guide.
  */
 export function TranceStartFromChat({ chatId }: { chatId: string }) {
   const { data: chats } = useChatSummaries();
@@ -23,9 +24,14 @@ export function TranceStartFromChat({ chatId }: { chatId: string }) {
   const sources = useMemo(
     () =>
       (chats ?? [])
-        .filter((chat) => TRANCE_SOURCE_MODES.has(chat.mode) && (chat.characterIds?.length ?? 0) > 0)
+        .filter(
+          (chat) =>
+            chat.id !== chatId &&
+            TRANCE_SOURCE_MODES.has(chat.mode) &&
+            (chat.mode === "fanfic" || (chat.characterIds?.length ?? 0) > 0),
+        )
         .sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""))),
-    [chats],
+    [chatId, chats],
   );
   const [picked, setPicked] = useState("");
   const sourceId = picked || sources[0]?.id || "";
@@ -43,8 +49,8 @@ export function TranceStartFromChat({ chatId }: { chatId: string }) {
           <div>
             <h3 className="text-sm font-bold text-[var(--foreground)]">Start from one of your chats</h3>
             <p className="text-xs leading-snug text-[var(--muted-foreground)]">
-              Pick a chat, roleplay or fic. Its character guides you, and you get three ideas built from what happened
-              there.
+              Pick a chat, roleplay, fic or script. Its character guides you, and you get three ideas built from what
+              happened there.
             </p>
           </div>
         </div>
@@ -63,7 +69,7 @@ export function TranceStartFromChat({ chatId }: { chatId: string }) {
         ) : (
           <div className="flex flex-col gap-2 sm:flex-row">
             <select
-              aria-label="Chat, roleplay or fic to start from"
+              aria-label="Chat, roleplay, fic or script to start from"
               value={sourceId}
               onChange={(event) => setPicked(event.target.value)}
               className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--secondary)] px-3 py-2 text-sm text-[var(--foreground)]"
