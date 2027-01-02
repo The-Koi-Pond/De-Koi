@@ -1,6 +1,6 @@
 import type { GenerationParameters } from "../types/prompt";
 
-export const APP_VERSION = "1.15.0";
+export const APP_VERSION = "1.16.0";
 
 export const DEFAULT_CONNECTION_ID = "__default_openrouter__";
 
