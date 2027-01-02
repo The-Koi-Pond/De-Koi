@@ -8,7 +8,7 @@ import { applyFanficPlan, type FanficPlanProposal } from "../../../../engine/mod
 import { fanficVoiceCharacters, withFanficVoices } from "../../../../engine/modes/fanfic/voices";
 import { approveFanficOutline, editFanficOutline } from "../../../../engine/modes/fanfic/outline";
 import { withFanficResearchNotes } from "../../../../engine/modes/fanfic/research";
-import { defaultFanficRequest, fanficStage } from "../../../../engine/modes/fanfic/request";
+import { defaultFanficRequest, fanficStage, withFanficStyleNotes } from "../../../../engine/modes/fanfic/request";
 import { useChatStore } from "../../../../shared/stores/chat.store";
 import { useUpdateChat } from "../../../catalog/chats/index";
 import { HelperRunNote } from "../../../catalog/connections/index";
@@ -313,6 +313,17 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
     }
   };
 
+  const saveStyleNotes = async (styleNotes: string) => {
+    if (!state) return;
+    try {
+      await saveState((latest) => withFanficStyleNotes(latest, styleNotes));
+      toast.success("Style notes saved. The next chapter uses them.");
+    } catch (error) {
+      const text = errorText(error, "Couldn't save the style notes. Try again.");
+      if (text) toast.error(text);
+    }
+  };
+
   const saveOutline = async (title: string, edited: FanficOutline): Promise<boolean> => {
     if (!state) return false;
     try {
@@ -421,6 +432,8 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
           research={state.research}
           voicesPanel={
             <FanficVoicesPanel
+              styleNotes={state.request.styleNotes}
+              onSaveStyleNotes={saveStyleNotes}
               voices={state.voices ?? []}
               controller={voices}
               canBuild={fanficVoiceCharacters(state.request).length > 0}
@@ -470,6 +483,7 @@ export function FanficModeRoute({ activeChatId }: FanficModeRouteProps) {
           ledger={ledger}
           voices={voices}
           onSaveVoices={saveVoices}
+          onSaveStyleNotes={saveStyleNotes}
           onSaveOutline={saveOutline}
           editor={editor}
           plan={plan}

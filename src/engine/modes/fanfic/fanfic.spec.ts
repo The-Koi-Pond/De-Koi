@@ -37,6 +37,7 @@ import {
   fanficStage,
   normalizeFanficRequest,
   readFanficState,
+  withFanficStyleNotes,
 } from "./request";
 
 function writingState(overrides: Partial<FanficState["request"]> = {}): FanficState {
@@ -98,6 +99,18 @@ describe("fanfic request", () => {
     const tooLong = normalizeFanficRequest({ ...base, prompt: "a".repeat(FANFIC_TEXT_LIMITS.prompt + 1) });
     expect(tooLong.prompt).toHaveLength(FANFIC_TEXT_LIMITS.prompt + 1);
     expect(fanficRequestProblems(tooLong)).toEqual([expect.stringContaining("Shorten the prompt")]);
+  });
+
+  it("updates style notes without touching the outline or voices", () => {
+    const before: FanficState = {
+      ...writingState({ styleNotes: "Old style." }),
+      voices: [{ name: "Aziraphale", speech: "Polite.", neverSays: [], motives: "Keep the shop.", quotes: [] }],
+    };
+    const after = withFanficStyleNotes(before, "  Direct and spare.  ");
+    expect(after.request.styleNotes).toBe("Direct and spare.");
+    expect(after.outline).toBe(before.outline);
+    expect(after.outlineApproved).toBe(true);
+    expect(after.voices).toBe(before.voices);
   });
 
   it("walks request -> outline -> review -> writing", () => {

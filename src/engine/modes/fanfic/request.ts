@@ -329,6 +329,17 @@ export function withSavedFanficRequest(previous: FanficState | null, request: Fa
   };
 }
 
+/** Updates style notes on an in-progress fic without resetting the outline, research, or chapters. */
+export function withFanficStyleNotes(state: FanficState, styleNotes: string): FanficState {
+  return {
+    ...state,
+    request: {
+      ...state.request,
+      styleNotes: styleNotes.trim(),
+    },
+  };
+}
+
 export type FanficStage = "request" | "outline" | "outline_review" | "writing";
 
 export function fanficStage(state: FanficState | null): FanficStage {

@@ -192,6 +192,7 @@ describe("FanficReader", () => {
           ledger={{} as FanficLedgerController}
           voices={{} as FanficVoicesController}
           onSaveVoices={vi.fn()}
+          onSaveStyleNotes={vi.fn()}
           onSaveOutline={vi.fn()}
           editor={{} as FanficEditorController}
           plan={{ running: false, propose: vi.fn() } as unknown as FanficPlanController}
@@ -365,6 +366,27 @@ describe("FanficReader", () => {
       const update = metadataUpdate.mutate.mock.calls[0]![0] as (latest: FanficState) => FanficState;
       const latest: FanficState = { ...state, bannedPhrases: ["a beat"] };
       expect(update(latest)).toEqual({ ...latest, request: { ...latest.request, autoPolish: false } });
+    });
+
+    it("edits style notes from Style & voices and blocks saving past the limit", async () => {
+      const onSaveStyleNotes = vi.fn().mockResolvedValue(undefined);
+      await render([chapterMessage("m1", "One.")], {
+        state: { ...state, request: { ...state.request, styleNotes: "Direct." } },
+        onSaveStyleNotes,
+      });
+
+      await click(button("Tools"));
+      await click(button("Style & voices"));
+      const box = container.querySelector<HTMLTextAreaElement>("#fanfic-reader-style-notes")!;
+      expect(box.value).toBe("Direct.");
+
+      await type(box, "a".repeat(4001));
+      expect(button("Save style notes")?.disabled).toBe(true);
+
+      await type(box, "  Direct and spare.  ");
+      expect(button("Save style notes")?.disabled).toBe(false);
+      await click(button("Save style notes"));
+      expect(onSaveStyleNotes).toHaveBeenCalledWith("Direct and spare.");
     });
   });
 
