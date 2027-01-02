@@ -36,6 +36,7 @@ on:
       - src-tauri/src/commands/storage/updates.rs
       - src-tauri/src/runner_supervisor.rs
       - src-tauri/src/state.rs
+      - src-tauri/src/state/**
   workflow_dispatch:
   schedule:
     - cron: "41 9 * * 1,4"
