@@ -1,12 +1,12 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Loader2, MessageSquareQuote, RefreshCw, Save, Square, X } from "lucide-react";
 import type { FanficVoiceSheet } from "../../../../engine/contracts/types/fanfic";
-import { FANFIC_VOICE_LIMITS } from "../../../../engine/modes/fanfic/request";
+import { FANFIC_TEXT_LIMITS, FANFIC_VOICE_LIMITS } from "../../../../engine/modes/fanfic/request";
 import type { FanficVoicePhase } from "../../../../engine/modes/fanfic/voices";
 import { showConfirmDialog } from "../../../../shared/lib/app-dialogs";
 import { cn } from "../../../../shared/lib/utils";
 import type { FanficVoicesController } from "../hooks/use-fanfic";
-import { FanficButton, FanficWaitNote, fanficInputClass } from "./fanfic-ui";
+import { FanficButton, FanficField, FanficWaitNote, fanficInputClass } from "./fanfic-ui";
 
 const PHASE_LABELS: Record<FanficVoicePhase, string> = {
   finding_quotes: "Reading pages that quote the characters…",
@@ -140,11 +140,73 @@ function SheetEditor({
   );
 }
 
+function StyleNotesEditor({
+  styleNotes,
+  onSave,
+}: {
+  styleNotes: string;
+  onSave: (styleNotes: string) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState(styleNotes);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setDraft(styleNotes), [styleNotes]);
+  const trimmed = draft.trim();
+  const dirty = trimmed !== styleNotes.trim();
+  const overLimit = trimmed.length > FANFIC_TEXT_LIMITS.styleNotes;
+
+  const save = async () => {
+    if (overLimit) return;
+    setSaving(true);
+    try {
+      await onSave(trimmed);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2 border-b border-[var(--border)] pb-3">
+      <FanficField
+        label="Style notes"
+        htmlFor="fanfic-reader-style-notes"
+        hint="Guides prose, tone, and wording in every new chapter and rewrite. The first 600 characters are also repeated right next to the write instruction."
+        count={{ length: trimmed.length, limit: FANFIC_TEXT_LIMITS.styleNotes }}
+      >
+        <textarea
+          id="fanfic-reader-style-notes"
+          rows={4}
+          placeholder="Describe the voice you like, or paste a short sample to match."
+          className={cn(fanficInputClass, "resize-y text-xs leading-relaxed")}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </FanficField>
+      {dirty && (
+        <div className="flex flex-wrap items-center gap-2">
+          <FanficButton tone="primary" disabled={saving || overLimit} onClick={() => void save()}>
+            {saving ? (
+              <Loader2 size="0.85rem" className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Save size="0.85rem" aria-hidden="true" />
+            )}
+            Save style notes
+          </FanficButton>
+          <FanficButton disabled={saving} onClick={() => setDraft(styleNotes)}>
+            Undo
+          </FanficButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
- * The fic's voice sheets: how each character talks, words they'd never use, what drives them, and real canon lines.
- * Chapters are written to them and the voice check measures lines against them. Edits save on Save.
+ * The fic's style notes and voice sheets: prose guidance, how each character talks, words they'd never use, what
+ * drives them, and real canon lines. Chapters are written to them and the voice check measures lines against them.
  */
 export function FanficVoicesPanel({
+  styleNotes,
+  onSaveStyleNotes,
   voices,
   controller,
   canBuild,
@@ -152,6 +214,8 @@ export function FanficVoicesPanel({
   onSave,
   helperNote,
 }: {
+  styleNotes?: string;
+  onSaveStyleNotes?: (styleNotes: string) => Promise<void>;
   voices: FanficVoiceSheet[];
   controller: FanficVoicesController;
   /** False when the request names no characters. */
@@ -191,9 +255,10 @@ export function FanficVoicesPanel({
 
   return (
     <section
-      aria-label="Voice sheets"
+      aria-label={onSaveStyleNotes ? "Style and voice sheets" : "Voice sheets"}
       className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 shadow-sm sm:p-4"
     >
+      {onSaveStyleNotes && <StyleNotesEditor styleNotes={styleNotes ?? ""} onSave={onSaveStyleNotes} />}
       <div>
         <h3 className="flex items-center gap-1.5 text-sm font-bold text-[var(--foreground)]">
           <MessageSquareQuote size="0.95rem" aria-hidden="true" />

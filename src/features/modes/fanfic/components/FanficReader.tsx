@@ -167,6 +167,7 @@ interface FanficReaderProps {
   /** Uses a re-plan of the remaining chapters (the outline changes). */
   onUsePlan: (proposal: FanficPlanProposal) => Promise<void>;
   onSaveVoices: (voices: FanficVoiceSheet[]) => Promise<void>;
+  onSaveStyleNotes: (styleNotes: string) => Promise<void>;
   /** Saves the requester's edit of the outline; resolves false when it wasn't saved (the reason is on screen). */
   onSaveOutline: (title: string, outline: FanficOutline) => Promise<boolean>;
 }
@@ -430,7 +431,7 @@ function WorkHeader({
             </FanficButton>
             <FanficButton onClick={onToggleVoices} aria-expanded={showVoices}>
               <MessageSquareQuote size="0.9rem" aria-hidden="true" />
-              {showVoices ? "Hide voices" : "Voices"}
+              {showVoices ? "Hide style & voices" : "Style & voices"}
             </FanficButton>
             <FanficButton onClick={onToggleEditor} aria-expanded={showEditor} disabled={chapterCount === 0}>
               <PenTool size="0.9rem" aria-hidden="true" />
@@ -1579,6 +1580,7 @@ export function FanficReader({
   ledger,
   voices,
   onSaveVoices,
+  onSaveStyleNotes,
   onSaveOutline,
   editor,
   plan,
@@ -1943,6 +1945,8 @@ export function FanficReader({
       )}
       {showVoices && (
         <FanficVoicesPanel
+          styleNotes={state.request.styleNotes}
+          onSaveStyleNotes={onSaveStyleNotes}
           voices={state.voices ?? []}
           controller={voices}
           canBuild={fanficVoiceCharacters(state.request).length > 0}
